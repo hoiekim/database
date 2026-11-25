@@ -92,7 +92,14 @@ Pages are held in three places:
   (to pages nothing refers to yet), so a huge transaction does not need
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
-  durable; the next checkpoint writes them.
+  durable; the next checkpoint writes them. When too many wait, the
+  committing writer writes them to the file early, so that they can
+  leave memory. A dirty page may be freed while that writing is under
+  way, and nothing can read it any more; its number is still not given
+  out until the writing is over. A fork, or the merging of full-text
+  segments, writes its own pages to the file without the write lock: one
+  given that number could write it first, and the late write of the old
+  page would then stand in the file where the new one should be.
 - **The cache**: clean pages read from the file, shared by all databases,
   with a byte budget (`DATABASE_CACHE_MB`, 32 by default) and CLOCK
   eviction. Every query passes through the same few pages at the top of

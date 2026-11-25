@@ -95,6 +95,10 @@ impl Meta {
 struct Mem {
     dirty: PageMap<Page>,
     flushing: PageMap<Page>,
+    /// Dirty pages being written to the file to leave memory (see
+    /// `flush_dirty_if_many`). Their numbers are not given out again
+    /// until that is done: the write would land on the page's next user.
+    writing: PageSet,
 }
 
 /// Which page numbers may be in `Mem`, for a reader to ask without its
@@ -172,6 +176,9 @@ struct Alloc {
     /// uses them, so a checkpoint counts them free: after a crash they
     /// are, the fork having died with the process.
     lent: PageSet,
+    /// Freed pages nothing can read any more, held back from `free`
+    /// until the dirty pages being written out (`Mem::writing`) are.
+    after_writing: Vec<PageId>,
     meta: Meta,
 }
 
@@ -203,6 +210,9 @@ pub struct Store {
     mem: RwLock<Mem>,
     alloc: Mutex<Alloc>,
     pins: Mutex<Pins>,
+    /// Held while dirty pages are written out to leave memory: one such
+    /// writing at a time, as `Mem::writing` is the set of one.
+    writing_out: Mutex<()>,
     limits: Limits,
     /// Set when a write to the file failed: nothing more is written.
     failed: AtomicBool,
@@ -353,9 +363,11 @@ impl Store {
                 durable: meta.version,
                 chain_pages,
                 lent: PageSet::default(),
+                after_writing: Vec::new(),
                 meta: meta.clone(),
             }),
             pins: Mutex::new(Pins { published: meta.version, counts: BTreeMap::new() }),
+            writing_out: Mutex::new(()),
             limits,
             failed: AtomicBool::new(false),
             serials: Mutex::new(HashMap::new()),
@@ -551,16 +563,19 @@ impl Store {
         if released.is_empty() {
             return;
         }
-        {
-            let mut mem = self.mem.write().unwrap();
-            for id in &released {
-                mem.dirty.remove(id);
-            }
-            self.count_mem(&mem, false);
+        let mut mem = self.mem.write().unwrap();
+        for id in &released {
+            mem.dirty.remove(id);
         }
+        self.count_mem(&mem, false);
         for id in &released {
             self.cache.remove(self.id, *id);
         }
+        // A page still being written out waits until it has been: given
+        // out now, its next user's write could come first.
+        let (held, released): (Vec<PageId>, Vec<PageId>) = released.into_iter().partition(|id| mem.writing.contains(id));
+        drop(mem);
+        alloc.after_writing.extend(held);
         alloc.free.extend(released);
     }
 
@@ -577,27 +592,41 @@ impl Store {
 
     /// Writes dirty pages to the file when there are too many, so they
     /// can leave memory. They become durable with the next checkpoint.
+    ///
+    /// A dirty page may be freed meanwhile, by a commit made before and
+    /// a reader that lets go now. Its number is not given out again until
+    /// the write is over (see `release`): else a fork, which writes its
+    /// pages to the file without the write lock, could be given it and
+    /// write it first, and this write would then replace the fork's page
+    /// with one that is no longer anybody's.
     fn flush_dirty_if_many(&self) -> Result<()> {
+        if self.mem.read().unwrap().dirty.len() <= self.limits.max_dirty {
+            return Ok(());
+        }
+        let _one = self.writing_out.lock().unwrap();
         let pages: Vec<(PageId, Page)> = {
-            let mem = self.mem.read().unwrap();
-            if mem.dirty.len() <= self.limits.max_dirty {
-                return Ok(());
-            }
-            mem.dirty.iter().map(|(id, page)| (*id, page.clone())).collect()
+            let mut mem = self.mem.write().unwrap();
+            let pages: Vec<(PageId, Page)> = mem.dirty.iter().map(|(id, page)| (*id, page.clone())).collect();
+            mem.writing.extend(pages.iter().map(|(id, _)| *id));
+            pages
         };
-        for (id, page) in &pages {
-            self.write_page(*id, page)?;
-        }
+        let written = pages.iter().try_for_each(|(id, page)| self.write_page(*id, page));
+        let mut alloc = self.alloc.lock().unwrap();
         let mut mem = self.mem.write().unwrap();
-        for (id, page) in pages {
-            // Skip a page freed and given out again while it was written.
-            if mem.dirty.get(&id).is_some_and(|current| Arc::ptr_eq(current, &page)) {
-                self.cache.insert(self.id, id, page);
-                mem.dirty.remove(&id);
+        if written.is_ok() {
+            for (id, page) in pages {
+                // Skip a page freed meanwhile, or taken by a checkpoint.
+                if mem.dirty.get(&id).is_some_and(|current| Arc::ptr_eq(current, &page)) {
+                    self.cache.insert(self.id, id, page);
+                    mem.dirty.remove(&id);
+                }
             }
         }
+        mem.writing.clear();
+        let held = std::mem::take(&mut alloc.after_writing);
+        alloc.free.extend(held);
         self.count_mem(&mem, true);
-        Ok(())
+        written
     }
 
     // --------------------------------------------------------- checkpoint
@@ -652,6 +681,7 @@ impl Store {
         free.extend(alloc.wait_readers.values().flatten());
         free.extend(alloc.wait_checkpoint.values().flatten());
         free.extend(&alloc.lent);
+        free.extend(&alloc.after_writing);
         free.extend(&old_chain);
         // Its own pages come from the end of the file, so that taking
         // them does not change the list being written.
@@ -740,6 +770,7 @@ impl Store {
         free.extend(alloc.wait_readers.values().flatten());
         free.extend(alloc.wait_checkpoint.values().flatten());
         free.extend(&alloc.lent);
+        free.extend(&alloc.after_writing);
         (free, alloc.next_page, alloc.chain_pages.clone())
     }
 
@@ -1089,5 +1120,98 @@ impl PagesMut for Writer {
         } else {
             self.freed.push(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::{MemVfs, Vfs};
+
+    /// What to do, once, just before the page at an offset is written.
+    type Before = Option<(u64, Box<dyn FnOnce() + Send>)>;
+
+    /// A data file that, once, does something of the test's just before
+    /// the page at `at` is written.
+    struct Racing {
+        file: Arc<dyn File>,
+        at: Mutex<Before>,
+    }
+
+    impl File for Racing {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            let mut at = self.at.lock().unwrap();
+            if at.as_ref().is_some_and(|(when, _)| *when == offset) {
+                let (_, then) = at.take().unwrap();
+                drop(at);
+                then();
+            }
+            self.file.write_at(buf, offset)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.file.sync()
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.file.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.file.set_len(len)
+        }
+    }
+
+    fn page_of(byte: u8) -> Vec<u8> {
+        let mut buf = vec![0u8; PAGE_SIZE];
+        buf[HEADER..].fill(byte);
+        buf
+    }
+
+    #[test]
+    fn a_page_freed_while_dirty_pages_are_written_out_is_not_overwritten_by_them() {
+        // A committed page waits in memory, is freed by a later commit
+        // while a reader still holds it, and is then written out with the
+        // other dirty pages. The moment the writing has copied it and not
+        // yet written it, the reader lets go and a fork takes a page and
+        // writes it to the file: whatever number it was given, the file
+        // must then hold what the fork wrote.
+        let vfs = MemVfs::new();
+        let racing = Arc::new(Racing { file: vfs.open(std::path::Path::new("test.db"), true).unwrap(), at: Mutex::new(None) });
+        let limits = Limits { max_dirty: 1, max_private: 64 };
+        let store = Arc::new(Store::create(racing.clone(), Arc::new(PageCache::new(1 << 20)), 1, [7; 16], limits).unwrap());
+
+        let mut writer = Writer::new(store.clone());
+        let old = writer.alloc(page_of(0xAA)).unwrap();
+        writer.commit(1).unwrap();
+        store.publish(1);
+        let reader = store.pin();
+
+        let fork: Arc<Mutex<Option<(Writer, PageId)>>> = Arc::new(Mutex::new(None));
+        {
+            let (store, fork) = (store.clone(), fork.clone());
+            *racing.at.lock().unwrap() = Some((u64::from(old) * PAGE_SIZE as u64, Box::new(move || {
+                store.unpin(reader);
+                let mut writer = Writer::fork(store.clone());
+                let id = writer.alloc(page_of(0xBB)).unwrap();
+                writer.spill_all().unwrap();
+                *fork.lock().unwrap() = Some((writer, id));
+            })));
+        }
+        // `old` is freed, and waits for the reader.
+        let mut writer = Writer::new(store.clone());
+        writer.free(old);
+        writer.commit(2).unwrap();
+        store.publish(2);
+        // The next commit leaves two pages dirty, one more than may wait,
+        // and writes them out.
+        let mut writer = Writer::new(store.clone());
+        writer.alloc(page_of(0xCC)).unwrap();
+        writer.commit(3).unwrap();
+        store.publish(3);
+
+        let (writer, id) = fork.lock().unwrap().take().expect("the dirty pages were written out");
+        let page = writer.page(id).unwrap();
+        assert!(page[HEADER..].iter().all(|b| *b == 0xBB), "page {id} holds what the fork wrote (the freed page was {old})");
     }
 }
