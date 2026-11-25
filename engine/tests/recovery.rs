@@ -591,6 +591,47 @@ fn a_rolled_back_savepoint_leaves_what_came_before_it() {
 }
 
 #[test]
+fn a_statement_that_failed_before_writing_can_be_let_go_and_one_that_wrote_cannot() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let db = create(&engine);
+    let mut model = Model::new();
+    let item = |n: i64| Item { owner: n % 4, name: format!("n{n}"), body: "delta ".repeat(n as usize % 7), tags: vec![format!("t{}", n % 5)] };
+
+    let mut txn = db.begin_write(WAIT, true).unwrap();
+    for n in 1..=40 {
+        txn.insert(&insert_of(n, &item(n)), None).unwrap();
+        model.insert(n, item(n));
+    }
+    // A name already taken is found before anything is written: the
+    // transaction goes on with what came before it.
+    let before = txn.before();
+    assert!(txn.insert(&insert_of(41, &Item { name: "n7".into(), ..item(41) }), None).is_err());
+    assert!(txn.forgive(before));
+    txn.insert(&insert_of(42, &item(42)), None).unwrap();
+    model.insert(42, item(42));
+    txn.commit().unwrap();
+    verify(&db, &model);
+
+    // Two rows, the second with a name taken: the first was written when
+    // the statement failed, and the transaction can only be rolled back.
+    let mut txn = db.begin_write(WAIT, true).unwrap();
+    let before = txn.before();
+    let columns = ["id", "owner", "name"];
+    let two = Insert::into("items").columns(columns).values([Value::Int(43), Value::Int(0), Value::from("n43")]).values([Value::Int(44), Value::Int(0), Value::from("n8")]);
+    assert!(txn.insert(&two, None).is_err());
+    assert!(!txn.forgive(before));
+    assert!(txn.insert(&insert_of(45, &item(45)), None).is_err());
+    drop(txn);
+    verify(&db, &model);
+
+    drop(db);
+    drop(engine);
+    let engine = open(&vfs);
+    verify(&engine.database("test").unwrap(), &model);
+}
+
+#[test]
 fn readers_keep_their_version_while_writers_go_on() {
     let vfs = MemVfs::new();
     let engine = open(&vfs);

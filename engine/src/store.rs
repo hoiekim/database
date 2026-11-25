@@ -793,6 +793,8 @@ pub struct Writer {
     leaves_beside: bool,
     /// Whether it has left such work.
     left_due: bool,
+    /// Page writes made so far, of any kind: see `changes`.
+    changes: u64,
 }
 
 /// A point in a transaction's page writes to return to.
@@ -817,6 +819,7 @@ impl Writer {
             fork: false,
             leaves_beside: false,
             left_due: false,
+            changes: 0,
         }
     }
 
@@ -903,6 +906,13 @@ impl Writer {
 
     fn owns(&self, id: PageId) -> bool {
         self.private.contains_key(&id) || self.spilled.contains(&id)
+    }
+
+    /// A count that moves with every page the transaction allocates,
+    /// changes or frees: equal at two moments, nothing was written
+    /// between them.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Whether the transaction has written anything.
@@ -1052,6 +1062,7 @@ impl PagesMut for Writer {
             Some(id) => id,
             None => self.store.take_page(self.fork),
         };
+        self.changes += 1;
         self.alloc_log.push(id);
         self.private.insert(id, page);
         self.spill_if_many()?;
@@ -1064,6 +1075,7 @@ impl PagesMut for Writer {
 
     fn replace(&mut self, id: PageId, buf: Vec<u8>) {
         debug_assert!(self.is_private(id));
+        self.changes += 1;
         self.spilled.remove(&id);
         self.private.insert(id, Arc::from(buf));
     }
@@ -1074,6 +1086,7 @@ impl PagesMut for Writer {
         }
         match self.private.get_mut(&id).and_then(Arc::get_mut) {
             Some(buf) => {
+                self.changes += 1;
                 change(buf);
                 true
             }
@@ -1082,6 +1095,7 @@ impl PagesMut for Writer {
     }
 
     fn free(&mut self, id: PageId) {
+        self.changes += 1;
         if self.frozen.contains(&id) {
             self.frozen_freed.push(id);
         } else if self.private.remove(&id).is_some() | self.spilled.remove(&id) {

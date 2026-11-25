@@ -938,6 +938,14 @@ pub struct WriteTxn {
     pinned: Option<u64>,
 }
 
+/// Where a transaction's writes stood before a statement: see
+/// `WriteTxn::forgive`.
+#[derive(Clone, Copy, Debug)]
+pub struct Before {
+    changes: u64,
+    log_len: usize,
+}
+
 fn aborted() -> Error {
     Error::db(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
 }
@@ -1062,6 +1070,30 @@ impl WriteTxn {
     /// Whether this is a fork that still runs beside the writer.
     pub fn is_fork(&self) -> bool {
         self.guard.is_none()
+    }
+
+    /// Where its writes stand, before a statement.
+    pub fn before(&self) -> Before {
+        self.tx.as_ref().map_or(Before { changes: 0, log_len: 0 }, |tx| Before { changes: tx.writer.changes(), log_len: tx.log.buf.len() })
+    }
+
+    /// Lets the transaction go on after a statement that failed without
+    /// writing anything since `before`: what came before it stands, as
+    /// it would after a rollback to a savepoint taken there. Returns
+    /// false, the transaction still failed, if the statement wrote.
+    pub fn forgive(&mut self, before: Before) -> bool {
+        let wrote = self.tx.as_ref().is_none_or(|tx| tx.writer.changes() != before.changes || tx.log.buf.len() != before.log_len);
+        if wrote {
+            return false;
+        }
+        self.failed = false;
+        true
+    }
+
+    /// Whether what a statement writes to the table goes to the log. A
+    /// table that is not there is taken to be logged.
+    pub fn logs(&self, table: &str) -> bool {
+        self.tx.as_ref().is_none_or(|tx| tx.catalog.table(table).map_or(true, |t| !t.volatile))
     }
 
     /// Whether a statement has failed, so that only a rollback is left.
