@@ -93,7 +93,7 @@ pub(crate) struct State {
     /// Requests received, ever.
     pub requests: AtomicU64,
     /// Each database's queue of writers.
-    pub gates: Mutex<HashMap<String, Arc<gate::Gate>>>,
+    pub gates: Mutex<HashMap<String, Arc<gate::Gate<session::Group>>>>,
     /// Optimistic transactions that wrote, by how their commit went: the
     /// copy they ran on became the next version as it stood; they were
     /// run again on a newer version and answered the same; or they were

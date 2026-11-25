@@ -709,6 +709,110 @@ async fn where_conflicts_are_the_rule_a_transaction_goes_straight_to_the_lock() 
     Ok(())
 }
 
+// ------------------------------------------- statements committed together
+
+/// The newest version of the database `test`: one more with each commit.
+async fn version(db: &Client) -> u64 {
+    stat(db, "database test:", 0).await
+}
+
+/// Sends each insert from a connection of its own, as a statement on its
+/// own, while another connection holds the turn to write; each is sent
+/// once the one before it is waiting. Then lets the turn go, and returns
+/// what each was answered and how many versions they were committed as.
+async fn behind_a_writer(server: &TestServer, inserts: Vec<Insert>) -> (Vec<DbResult<Rows>>, u64) {
+    let db = server.client("test").await;
+    let holder = server.client("test").await.begin().await.unwrap();
+    holder.insert(hit("kept", "holder")).await.unwrap();
+    let mut sent = Vec::new();
+    for insert in inserts {
+        let writer = server.client_with("test", |config| config.pool_size = 1).await;
+        sent.push(tokio::spawn(async move { writer.insert(insert).await }));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let before = version(&db).await;
+    holder.commit().await.unwrap();
+    let mut answers = Vec::new();
+    for sent in sent {
+        answers.push(sent.await.unwrap());
+    }
+    // The holder's commit is one of the versions.
+    (answers, version(&db).await - before - 1)
+}
+
+async fn counters(db: &Client) -> DbResult<()> {
+    db.create_table(TableDef::new("throttle").column(ColumnDef::new("key", Type::Text)).column(ColumnDef::new("hits", Type::Int)).primary_key(["key"]).volatile()).await?;
+    db.create_table(TableDef::new("kept").column(ColumnDef::new("key", Type::Text)).column(ColumnDef::new("hits", Type::Int).default(0)).primary_key(["key"])).await?;
+    Ok(())
+}
+
+fn hit(table: &str, key: &str) -> Insert {
+    Insert::into(table).set("key", key).set("hits", 1).on_conflict_update(PRIMARY).update("hits", col("hits") + 1).returning(["hits"])
+}
+
+fn hits(answer: &DbResult<Rows>) -> i64 {
+    answer.as_ref().unwrap().clone().one().unwrap().get("hits").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statements_that_wait_behind_a_writer_are_committed_as_one_version_and_answered_each() -> DbResult<()> {
+    // R-X2, R-X4
+    let server = TestServer::start().await;
+    let db = server.client("test").await;
+    counters(&db).await?;
+    let (answers, versions) = behind_a_writer(&server, (0..6).map(|_| hit("throttle", "ip")).collect()).await;
+    // Each answer is its own statement's, in the order they waited.
+    assert_eq!(answers.iter().map(hits).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(versions, 1, "six statements, one commit");
+    // And what was answered is there for every connection to read.
+    assert_eq!(db.get("throttle", ["ip"]).await?.unwrap().get::<i64>("hits")?, 6);
+
+    // The same for a table whose rows are logged.
+    let (answers, versions) = behind_a_writer(&server, (0..6).map(|_| hit("kept", "ip")).collect()).await;
+    assert_eq!(answers.iter().map(hits).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(versions, 1);
+    assert_eq!(db.get("kept", ["ip"]).await?.unwrap().get::<i64>("hits")?, 6);
+
+    // Statements on tables that are not logged are not committed with
+    // those on tables that are, whose commit waits for the disk.
+    let mixed = vec![hit("throttle", "a"), hit("throttle", "a"), hit("kept", "a"), hit("throttle", "a")];
+    let (answers, versions) = behind_a_writer(&server, mixed).await;
+    assert_eq!(answers.iter().map(hits).collect::<Vec<_>>(), [1, 2, 1, 3]);
+    assert_eq!(versions, 3);
+    db.admin().check().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_that_fails_beside_others_is_undone_alone() -> DbResult<()> {
+    // R-X1, R-W11
+    let server = TestServer::start().await;
+    let db = server.client("test").await;
+    counters(&db).await?;
+    db.insert(Insert::into("throttle").set("key", "taken").set("hits", 0)).await?;
+    let taken = || Insert::into("throttle").set("key", "taken").set("hits", 1);
+    // Two rows, the second with a key taken: the first is written before
+    // the statement fails.
+    let half = || Insert::into("throttle").columns(["key", "hits"]).values([val("new"), val(1)]).values([val("taken"), val(1)]);
+    let (answers, versions) = behind_a_writer(&server, vec![hit("throttle", "ip"), half(), hit("throttle", "ip"), taken(), hit("throttle", "ip"), half(), taken()]).await;
+    for failed in [1, 3, 5, 6] {
+        assert_eq!(answers[failed].as_ref().unwrap_err().code, ErrorCode::UniqueViolation, "statement {failed}");
+    }
+    assert_eq!([0, 2, 4].map(|n| hits(&answers[n])), [1, 2, 3]);
+    assert_eq!(versions, 1);
+    assert_eq!(db.get("throttle", ["ip"]).await?.unwrap().get::<i64>("hits")?, 3);
+    assert!(db.get("throttle", ["new"]).await?.is_none(), "nothing of a failed statement stays");
+    assert_eq!(db.get("throttle", ["taken"]).await?.unwrap().get::<i64>("hits")?, 0);
+
+    // Alone, the statement that wrote before it failed changes nothing.
+    let (answers, versions) = behind_a_writer(&server, vec![half()]).await;
+    assert_eq!(answers[0].as_ref().unwrap_err().code, ErrorCode::UniqueViolation);
+    assert_eq!(versions, 0);
+    assert!(db.get("throttle", ["new"]).await?.is_none());
+    db.admin().check().await?;
+    Ok(())
+}
+
 // ----------------------------------------------------------- unix socket
 
 #[cfg(unix)]

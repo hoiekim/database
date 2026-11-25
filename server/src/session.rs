@@ -45,8 +45,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{same, sha256};
-use crate::gate::{Gate, Turn};
+use crate::gate::Shift;
 use crate::State;
+
+type Gate = crate::gate::Gate<Group>;
+type Turn = crate::gate::Turn<Group>;
 
 /// What a statement answered, in a few bytes: enough to tell whether it
 /// answers the same when asked again.
@@ -652,6 +655,151 @@ fn lone_write(
         Err(e) => {
             drop(txn);
             (Err(e), base, read)
+        }
+    }
+}
+
+/// Statements that are each their own transaction, run back to back by
+/// whoever holds the turn and committed together, as one version, when
+/// its run of jobs ends (see `Gate`). Each is answered as if it had
+/// committed alone: after the commit, with its own outcome. A statement
+/// that fails is undone alone: having written nothing it leaves the rest
+/// as they were, and one that wrote has the others run again without it.
+/// What a run commits stays as small as the jobs it runs.
+#[derive(Default)]
+pub(crate) struct Group {
+    open: Option<Box<Open>>,
+}
+
+/// The most statements a group holds. Each waits for the last to be
+/// answered: past a few, a statement saves the next little, and the first
+/// waits longer.
+const GROUP: usize = 8;
+
+/// A transaction that statements have joined.
+struct Open {
+    db: Arc<Database>,
+    txn: WriteTxn,
+    base: u64,
+    /// Whether its statements write to the log, once a second statement
+    /// comes to ask. Those that do not are never kept waiting by the disk
+    /// for those that do.
+    logs: Option<bool>,
+    wait: Duration,
+    joined: Vec<Joined>,
+}
+
+/// What a statement's connection is told: its outcome, the version that
+/// must be on disk before it is answered and what it read; and the
+/// statement itself, to be taken apart where the turn is not held.
+type Outcome = ((DbResult<Vec<Response>>, u64, Read), Box<Stmt>);
+
+/// How it is told.
+type Tell = Box<dyn FnOnce(Outcome) + Send>;
+
+/// A statement that has run in a group's transaction.
+struct Joined {
+    /// Boxed, so that it is not copied each time it moves.
+    stmt: Box<Stmt>,
+    deadline: Option<Instant>,
+    /// The clock it read.
+    now: i64,
+    answer: DbResult<Vec<Response>>,
+    read: Read,
+    tell: Tell,
+}
+
+/// Whether a statement that may join a group writes to the log.
+fn logs(txn: &WriteTxn, request: &Request) -> bool {
+    match request {
+        Request::Insert(insert) => txn.logs(&insert.table),
+        Request::Update(update) => txn.logs(&update.rows.table),
+        _ => true,
+    }
+}
+
+impl Group {
+    /// Runs a statement that is its own transaction in the group's
+    /// transaction, beginning one if there is none. Its connection is
+    /// told the outcome when the group ends.
+    fn join(&mut self, db: &Arc<Database>, stmt: Box<Stmt>, deadline: Option<Instant>, wait: Duration, tell: Tell) {
+        self.run(db, stmt, deadline, wait, None, tell);
+    }
+
+    /// `join`, reading the clock at `now` if given, as a statement run
+    /// again does.
+    fn run(&mut self, db: &Arc<Database>, mut stmt: Box<Stmt>, deadline: Option<Instant>, wait: Duration, now: Option<i64>, tell: Tell) {
+        if let Some(open) = &mut self.open {
+            let same = open.joined.len() < GROUP && Arc::ptr_eq(&open.db, db) && {
+                let first = *open.logs.get_or_insert_with(|| open.joined.first().is_none_or(|first| logs(&open.txn, &first.stmt.request)));
+                first == logs(&open.txn, &stmt.request)
+            };
+            if !same {
+                self.end();
+            }
+        }
+        let open = match &mut self.open {
+            Some(open) => {
+                // Each statement reads the clock when it runs, as it
+                // would in a transaction of its own.
+                open.txn.set_now(now.unwrap_or_else(now_micros));
+                open
+            }
+            None => {
+                let mut txn = match begin_write(db, wait, false) {
+                    Ok(txn) => txn,
+                    Err(e) => return tell(((Err(e), 0, Read::default()), stmt)),
+                };
+                if let Some(now) = now {
+                    txn.set_now(now);
+                }
+                self.open.insert(Box::new(Open { db: db.clone(), base: txn.base(), txn, logs: None, wait, joined: Vec::new() }))
+            }
+        };
+        let before = open.txn.before();
+        let now = open.txn.now();
+        let answer = run_write(&mut open.txn, &mut stmt, deadline);
+        let read = open.txn.take_read();
+        if open.txn.has_failed() && !open.txn.forgive(before) {
+            // It failed having written: what the others did is undone
+            // with it, and they are run again in a new transaction.
+            let Open { db, txn, base, wait, joined, .. } = *self.open.take().expect("open");
+            drop(txn);
+            let failed = Joined { stmt, deadline, now, answer, read, tell };
+            for earlier in joined.into_iter().chain([failed]) {
+                if earlier.answer.is_ok() {
+                    self.run(&db, earlier.stmt, earlier.deadline, wait, Some(earlier.now), earlier.tell);
+                    continue;
+                }
+                // One that failed left nothing, and fails as it did.
+                match &mut self.open {
+                    Some(open) => open.joined.push(earlier),
+                    // Nothing that ran before it stands: what it read was
+                    // committed already.
+                    None => (earlier.tell)(((earlier.answer, base, earlier.read), earlier.stmt)),
+                }
+            }
+            return;
+        }
+        open.joined.push(Joined { stmt, deadline, now, answer, read, tell });
+    }
+}
+
+impl Shift for Group {
+    /// Commits what the statements wrote, and tells each its outcome.
+    fn end(&mut self) {
+        let Some(open) = self.open.take() else { return };
+        let Open { txn, base, joined, .. } = *open;
+        let (version, failure) = match txn.commit_start() {
+            Ok(committed) => (committed.map_or(base, |c| c.version()), None),
+            Err(e) => (base, Some(e.into_db())),
+        };
+        for joined in joined {
+            let answer = match (&failure, joined.answer) {
+                (Some(e), Ok(_)) => Err(e.clone()),
+                (_, answer) => answer,
+            };
+            (joined.tell)(((answer, version, joined.read), joined.stmt));
         }
     }
 }
@@ -1339,13 +1487,12 @@ impl Session {
                 let wait = self.state.config.lock_wait;
                 let (result, version, read) = if brief {
                     let db = db.clone();
-                    // The request comes back with the outcome, to be
-                    // taken apart here and not while the turn is held.
+                    // It joins the statements that run in this turn, and
+                    // its outcome comes when they are committed. The
+                    // request comes back with it, to be taken apart here
+                    // and not while the turn is held.
                     let (outcome, _statement) = self
-                        .in_turn(wait, move || {
-                            let outcome = lone_write(&db, &mut statement, deadline, wait);
-                            (outcome, statement)
-                        })
+                        .in_shift(wait, move |group, tell| group.join(&db, Box::new(statement), deadline, wait, tell))
                         .await?;
                     outcome
                 } else {
@@ -1488,10 +1635,25 @@ impl Session {
     /// Runs `work` when the connection's turn to write comes, wherever
     /// the turn finds it (see `Gate::run`), and returns what it returned.
     /// `work` must be brief. Fails if the turn has not come within `wait`.
+    /// Statements that joined a group in this turn are committed first.
     async fn in_turn<T: Send + 'static>(
         &mut self,
         wait: Duration,
         work: impl FnOnce() -> T + Send + 'static,
+    ) -> DbResult<T> {
+        self.in_shift(wait, move |group, tell| {
+            group.end();
+            tell(work());
+        })
+        .await
+    }
+
+    /// `in_turn`, for work that is given the run's group and says its
+    /// outcome through `tell`, now or when the group ends.
+    async fn in_shift<T: Send + 'static>(
+        &mut self,
+        wait: Duration,
+        work: impl FnOnce(&mut Group, Box<dyn FnOnce(T) + Send>) + Send + 'static,
     ) -> DbResult<T> {
         const WAITING: u8 = 0;
         const BEGUN: u8 = 1;
@@ -1500,20 +1662,38 @@ impl Session {
         let state = Arc::new(AtomicU8::new(WAITING));
         let (tell, mut told) = oneshot::channel();
         let job_state = state.clone();
-        self.gate().run(Box::new(move || {
+        let soon = self.gate().run(Box::new(move |group: &mut Group| {
             // Not if its connection has stopped waiting for it.
             if job_state
                 .compare_exchange(WAITING, BEGUN, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                let _ = tell.send(work());
+                work(
+                    group,
+                    Box::new(move |outcome| {
+                        let _ = tell.send(outcome);
+                    }),
+                );
             }
         }));
-        // With nobody ahead of it, it has run already.
-        match told.try_recv() {
-            Ok(outcome) => return Ok(outcome),
-            Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
-            Err(oneshot::error::TryRecvError::Empty) => {}
+        // With nobody ahead of it, it has run already. Behind jobs, it
+        // runs in a moment, and its outcome comes as theirs are committed:
+        // sooner than this task could be put to sleep and woken.
+        let mut began = None;
+        let mut tries = 0u32;
+        loop {
+            match told.try_recv() {
+                Ok(outcome) => return Ok(outcome),
+                Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            tries += 1;
+            if !soon || (tries.is_multiple_of(16) && began.get_or_insert_with(Instant::now).elapsed() > crate::gate::SPIN) {
+                break;
+            }
+            for _ in 0..8 {
+                std::hint::spin_loop();
+            }
         }
         match tokio::time::timeout(wait, &mut told).await {
             Ok(outcome) => outcome.map_err(|_| lost()),
