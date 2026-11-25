@@ -147,6 +147,42 @@ hashes fit for their keys. By the profiler's count an upsert went from
 of which 13 are the statement. Postgres runs eight of them at once on
 four cores.
 
+*Writes that wait run as one transaction.* With eight connections on
+three CPUs (`taskset -c 1-3`, server and client both, at a moment when
+the shared machine was otherwise idle), a build that timed the gate
+found a fifth to a quarter of the upserts arriving while the turn was
+held, and an upsert taking 11 to 13 µs under the turn, against 4 µs
+with one connection on the same CPUs when they were busy with other
+work: with eight, the pages, the catalog and the counters an upsert
+touches were last touched on another core. Such a write spun for the
+turn and then ran as a transaction of its own. Now it joins the queue,
+and the thread that holds the turn runs up to eight waiting writes as
+one transaction and commits them as one version (`DESIGN.md`, "The
+server"); a connection whose write waits sleeps until it is answered.
+In the engine alone, by the profiler, an upsert costs 35,500
+instructions as a transaction of its own, 29,900 four to a transaction
+and 28,500 eight to one. Measured on the server:
+
+| | before | after |
+|---|---:|---:|
+| Server instructions per upsert, one connection (profiler) | 51,900 | 52,100 |
+| Server instructions per durable upsert, one connection (three runs each) | 206,100 to 208,600 | 207,100 to 209,800 |
+| Versions committed per upsert, eight connections | 1 | 0.54 |
+| Server CPU per upsert, eight connections on the three CPUs (four runs each, alternating) | 32.6 to 45.1 µs | 26.8 to 30.8 µs |
+| Upserts a second, the same runs | 34,700 to 42,000 | 38,800 to 42,300 |
+| Server CPU per upsert, server on one CPU (`BENCH_SERVER_CPUS=1`, six runs each, alternating) | 21.0 to 25.8 µs | 21.2 to 25.7 µs |
+| Upserts a second, the same runs | 38,200 to 44,300 | 37,200 to 42,800 |
+
+Counts of instructions are the difference of two runs of different
+length divided by the difference in upserts; CPU time is the server's
+`utime+stime` over the same difference. The rate did not move by more
+than runs differ: on these three CPUs the rate goes on rising past
+eight connections (42,500 a second with eight, 46,900 with sixteen, in
+one series), and one connection's round trip took 47 µs, against 42 µs
+for Postgres in the same moment. What holds eight connections back
+there is not the turn alone but the round trip: the wake-ups of idle
+threads and the CPU each request costs on both sides.
+
 ### The mailbox page: 0.67× to 0.70×, or 0.8×
 
 *What was wrong.* Not the disk: the pages the workload reads fit in the
@@ -336,11 +372,20 @@ What is left of the options:
 | Option | What it changes | Expected effect | Cost |
 |---|---|---|---|
 | **Keep volatile tables in memory only**: they are empty after a restart anyway | No page copies and no version per write; such a table could take a lock of its own and be written beside the database's writer | Probably past Postgres for this workload | Moderate; such a table would no longer roll back with a transaction or be read from a snapshot, which has to be acceptable for what is kept in it |
-| **One version for a batch of jobs**: the thread that runs waiting writes back to back begins and commits once for all of them | About 4 µs of the 17 | About a fifth at eight connections, nothing at one | Small to moderate: a failed statement must undo only itself |
 
 A prepared form of the request, which was a third option here, is done:
 an upsert is 52,600 instructions in the server where it was 67,100 (see
-"What a request costs").
+"What a request costs"). So is one version for the writes that wait
+behind the turn (see "Unlogged upserts from eight connections").
+
+Keeping volatile tables in memory only changes what a transaction is
+for such a table. A write in place, with no version, is seen by readers
+before it is committed and stays when its transaction rolls back, and a
+reading transaction does not see one moment of the table: R-X1, R-X2
+and R-Q21 would stop holding for it, and the rate limiter's own test
+(`scenario_identity.rs`) writes to its volatile table inside a
+transaction. It is a choice for the owner, as a new kind of table whose
+weaker promise is its definition, not a change to `volatile()`.
 
 ### 3. The bulk load (0.73×)
 

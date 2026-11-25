@@ -492,6 +492,22 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
   waiting behind it, back to back, before passing it on. Each
   connection then sends its own answer. Between two small writes
   nothing waits for a task to be woken, which costs more than the write.
+- **Brief writes that run back to back are one transaction.** Each is
+  its own transaction to its client, but the thread that runs them
+  begins one transaction of the database for up to eight of them and
+  commits it, as one version, when its run of jobs ends and before the
+  turn is passed on; each is answered after that, with its own outcome.
+  So they share one copy of the pages they change (the second write to
+  a leaf changes the copy the first one made), one catalog and one
+  publication, and the data they touch stays on one thread. Each reads
+  the clock when it runs. One that fails is undone alone: having
+  written nothing (a key taken, a check broken: what is checked is
+  checked before a row is written) it leaves the others as they were;
+  one that wrote has the others run again, in a new transaction,
+  without it. Writes to tables that are not logged are not put in one
+  transaction with writes to tables that are, so that their answers
+  never wait for the disk. A job that is not a brief write (a batch,
+  the commit of a fork) commits the writes before it first.
 - Anything else, and every delete not by key, for what it may cascade
   to, takes the turn itself and runs on a thread of its own.
 - An **insert of more than 8 rows, or of more than 64 KiB**, that is
