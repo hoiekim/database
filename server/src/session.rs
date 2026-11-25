@@ -1662,7 +1662,7 @@ impl Session {
         let state = Arc::new(AtomicU8::new(WAITING));
         let (tell, mut told) = oneshot::channel();
         let job_state = state.clone();
-        let soon = self.gate().run(Box::new(move |group: &mut Group| {
+        self.gate().run(Box::new(move |group: &mut Group| {
             // Not if its connection has stopped waiting for it.
             if job_state
                 .compare_exchange(WAITING, BEGUN, Ordering::AcqRel, Ordering::Acquire)
@@ -1676,24 +1676,13 @@ impl Session {
                 );
             }
         }));
-        // With nobody ahead of it, it has run already. Behind jobs, it
-        // runs in a moment, and its outcome comes as theirs are committed:
-        // sooner than this task could be put to sleep and woken.
-        let mut began = None;
-        let mut tries = 0u32;
-        loop {
-            match told.try_recv() {
-                Ok(outcome) => return Ok(outcome),
-                Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-            tries += 1;
-            if !soon || (tries.is_multiple_of(16) && began.get_or_insert_with(Instant::now).elapsed() > crate::gate::SPIN) {
-                break;
-            }
-            for _ in 0..8 {
-                std::hint::spin_loop();
-            }
+        // With nobody ahead of it, it has run already. Behind others, it
+        // is told when they are done; meanwhile this thread serves other
+        // connections, rather than wait here.
+        match told.try_recv() {
+            Ok(outcome) => return Ok(outcome),
+            Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
+            Err(oneshot::error::TryRecvError::Empty) => {}
         }
         match tokio::time::timeout(wait, &mut told).await {
             Ok(outcome) => outcome.map_err(|_| lost()),

@@ -17,8 +17,7 @@
 //! woken and scheduled, which costs more than a small write does, the
 //! data the writes touch stays at hand on one thread, and the reading,
 //! decoding and answering of requests goes on on the other threads
-//! meanwhile. A connection whose job waits behind jobs waits a moment on
-//! its own thread for the outcome before it is put to sleep.
+//! meanwhile.
 //!
 //! The jobs of one such run share a `Shift`: what one job leaves open
 //! (statements that are each their own transaction, run in one
@@ -79,10 +78,6 @@ pub(crate) struct Turn<S: Shift + 'static = ()> {
 /// answer meanwhile.
 const BATCH: usize = 16;
 
-/// How long a connection whose job waits behind others waits on its own
-/// thread for the outcome, before it is put to sleep until it comes.
-pub(crate) const SPIN: std::time::Duration = std::time::Duration::from_micros(30);
-
 impl<S: Shift + 'static> Gate<S> {
     /// Must be called inside the runtime that will serve the connections.
     pub fn new() -> Arc<Gate<S>> {
@@ -97,19 +92,14 @@ impl<S: Shift + 'static> Gate<S> {
     }
 
     /// Runs `job` when its turn comes: now, on this thread, if nobody
-    /// has the turn; otherwise later, on the thread of whoever does.
-    /// Returns whether it waits behind jobs, which end within
-    /// microseconds: its outcome is then worth waiting for a moment on
-    /// this thread, rather than be put to sleep and woken.
-    pub fn run(self: &Arc<Self>, job: Job<S>) -> bool {
+    /// has the turn; otherwise later, on the thread of whoever does,
+    /// with the others that gathered, in the same run.
+    pub fn run(self: &Arc<Self>, job: Job<S>) {
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.held {
-                // Whoever holds the turn runs it with the others that
-                // gathered, in the same run.
-                let soon = inner.brief;
                 inner.queue.push_back(Waiter::Job(job));
-                return soon;
+                return;
             }
             inner.held = true;
             inner.brief = true;
@@ -125,7 +115,6 @@ impl<S: Shift + 'static> Gate<S> {
         // touch is at hand, the rest as the turn is passed on.
         turn.run_some(BATCH, &mut shift);
         shift.end();
-        false
     }
 
     /// Waits for the turn itself, for at most `wait`.
@@ -350,13 +339,11 @@ mod tests {
         for name in ["a", "b", "c"] {
             let (tell, done) = oneshot::channel();
             let runs = runs.clone();
-            // Behind a holder that is not running jobs: not worth waiting
-            // for on this thread.
-            assert!(!gate.run(Box::new(move |shift: &mut Kept| {
+            gate.run(Box::new(move |shift: &mut Kept| {
                 shift.runs = Some(runs);
                 shift.jobs.push(name);
                 let _ = tell.send(());
-            })));
+            }));
             told.push(done);
         }
         let next = {
@@ -377,11 +364,11 @@ mod tests {
         // A job with the turn free runs at once, in a shift of its own.
         let (tell, done) = oneshot::channel();
         let seen = runs.clone();
-        assert!(!gate.run(Box::new(move |shift: &mut Kept| {
+        gate.run(Box::new(move |shift: &mut Kept| {
             shift.runs = Some(seen);
             shift.jobs.push("d");
             let _ = tell.send(());
-        })));
+        }));
         done.await.unwrap();
         assert_eq!(runs.lock().unwrap().last().unwrap(), &vec!["d"]);
     }
