@@ -249,9 +249,16 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, largest: us
     if len > largest {
         return Err(std::io::Error::other("frame larger than allowed"));
     }
-    // Room for an ordinary request at once; beyond that, grown as the
-    // bytes arrive, so that a length alone reserves little.
-    let mut frame = Vec::with_capacity(len.min(64 * 1024));
+    // An ordinary request is read into room made for it at once; a
+    // larger one into room grown as the bytes arrive, so that a length
+    // alone reserves little.
+    const AT_ONCE: usize = 64 * 1024;
+    if len <= AT_ONCE {
+        let mut frame = vec![0; len];
+        reader.read_exact(&mut frame).await?;
+        return Ok(Some(frame));
+    }
+    let mut frame = Vec::with_capacity(AT_ONCE);
     let read = reader.take(len as u64).read_to_end(&mut frame).await?;
     if read != len {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -369,16 +376,24 @@ where
         // A connection sitting on the write lock is given only so long.
         // One sitting on a snapshot is given longer, but not for ever:
         // while it is held, no page freed since can be used again.
+        // One that holds nothing may wait as long as it likes, and is
+        // given no timer.
         let patience = match session.txn {
-            Some(Txn::Write(..)) => state.config.idle_transaction,
+            Some(Txn::Write(..)) => Some(state.config.idle_transaction),
             // A fork holds a version as a reader does, and nobody up.
-            Some(Txn::Read(_) | Txn::Fork(_) | Txn::Dead(_)) => state.config.idle_transaction.saturating_mul(IDLE_READ_FACTOR),
-            None => Duration::from_secs(u64::from(u32::MAX)),
+            Some(Txn::Read(_) | Txn::Fork(_) | Txn::Dead(_)) => Some(state.config.idle_transaction.saturating_mul(IDLE_READ_FACTOR)),
+            None => None,
         };
         // The frame is read whole before anything shared is taken for
         // it: a client slow to send its bytes keeps only itself waiting.
+        let reading = async {
+            match patience {
+                Some(patience) => tokio::time::timeout(patience, read_frame(&mut reader, MAX_FRAME)).await,
+                None => Ok(read_frame(&mut reader, MAX_FRAME).await),
+            }
+        };
         let frame = tokio::select! {
-            frame = tokio::time::timeout(patience, read_frame(&mut reader, MAX_FRAME)) => frame,
+            frame = reading => frame,
             _ = stopping.changed() => break,
         };
         let Ok(Ok(Some(frame))) = frame else { break };

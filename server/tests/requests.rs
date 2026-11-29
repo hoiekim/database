@@ -839,3 +839,36 @@ async fn the_answers_to_the_new_requests_are_what_the_old_ones_gave() -> DbResul
     assert_eq!(set.rows, vec![vec![Value::Int(1), Value::Int(100)]]);
     Ok(())
 }
+
+// A request is read whole whatever its size, and a frame that ends
+// before its length does ends its connection, unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_is_read_whole_at_any_size_and_one_cut_short_ends_its_connection() -> DbResult<()> {
+    let (server, db) = fresh().await;
+    accounts(&db, 1, 100).await?;
+    let hello = encode_request(&Request::Hello { version: PROTOCOL_VERSION, database: "test".into(), password: PASSWORD.into(), client: "raw".into() }, 0);
+    // Below, at and above the size a frame is given room for at once.
+    for len in [10, 65_000, 66_000, 300_000] {
+        let long = "x".repeat(len);
+        let query = Query::table("accounts").key([0]).filter(val(long.as_str()).eq(val(long.as_str())));
+        let answers = raw(server.port, &[hello.clone(), encode_request(&Request::Query(query), 0)]).await;
+        assert!(matches!(answers.get(1), Some(Response::Rows { set, .. }) if set.rows.len() == 1), "{len}: {:?}", answers.get(1));
+    }
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+    stream.write_all(&(hello.len() as u32).to_le_bytes()).await.unwrap();
+    stream.write_all(&hello).await.unwrap();
+    let mut len = [0u8; 4];
+    stream.read_exact(&mut len).await.unwrap();
+    let mut greeting = vec![0u8; u32::from_le_bytes(len) as usize];
+    stream.read_exact(&mut greeting).await.unwrap();
+    // A thousand bytes said, ten sent, and nothing more to come.
+    stream.write_all(&1000u32.to_le_bytes()).await.unwrap();
+    stream.write_all(&[0u8; 10]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut answer = [0u8; 1];
+    let closed = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut answer)).await.expect("the server closes the connection");
+    assert!(matches!(closed, Ok(0) | Err(_)), "the connection was closed unanswered");
+    // The server is none the worse for it.
+    assert_eq!(balance(&db, 0).await?, 100);
+    Ok(())
+}
