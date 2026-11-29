@@ -453,7 +453,7 @@ eight pools rather than the six it makes on the three cores these runs
 had; with eight, five runs held 82.1 to 87.3 MB. The peak no longer
 rests on the trims made as large requests are answered: without them it
 was 94 to 96 MB with six pools and 102 MB with eight (two runs each).
-The load's statements a second moved between 6.8 and 14.4 in both builds
+The load's statements a second moved between 6.8 and 14.8 in both builds
 with the machine's other work, and say nothing either way.
 
 Merging beside the writer leaves the data file larger. Stopped as soon
