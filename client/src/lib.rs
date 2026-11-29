@@ -21,22 +21,25 @@
 //! let ann = db.query_opt(Query::table("users").index("users_username_key", KeyRange::eq(["ann"]))).await?;
 //! ```
 //!
-//! There is no SQL and no planner: a query says which key or index to
-//! read and in what range, and the server does exactly that. See
-//! `docs/CLIENT.md` in the repository for the common patterns.
+//! There is no SQL: a query says which key or index to read and in what
+//! range, and the server does exactly that. A query that says neither is
+//! given a range by the server where its filter is one, and answers the
+//! same either way. See `docs/CLIENT.md` in the repository for the
+//! common patterns.
 
 mod client;
 mod config;
 mod conn;
 mod row;
 
-pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, Statement, Transaction};
+pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, RoleRights, Roles, Statement, Transaction};
 pub use config::{Config, DEFAULT_PORT};
 pub use row::{FromRow, Row, Rows};
 
 pub use database_protocol::decimal::Decimal;
 pub use database_protocol::error::{DbError, DbResult, ErrorCode};
 pub use database_protocol::expr::{self, *};
+pub use database_protocol::rights::Rights;
 pub use database_protocol::query::{Access, Assign, Bound, Delete, Direction, Insert, InsertSource, Join, JoinKind, KeyRange, OnConflict, Order, Query, Select, Update, ALL};
 pub use database_protocol::schema::{Check, ColumnDef, ForeignKey, IndexDef, IndexKey, IndexKind, OnDelete, TableDef, TextConfig, TextField, PRIMARY};
 pub use database_protocol::value::{Date, FromValue, Json, Timestamp, Type, Uuid, Value};
