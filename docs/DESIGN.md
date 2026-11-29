@@ -92,7 +92,14 @@ Pages are held in three places:
   (to pages nothing refers to yet), so a huge transaction does not need
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
-  durable; the next checkpoint writes them.
+  durable; the next checkpoint writes them. When too many wait, the
+  committing writer writes them to the file early, so that they can
+  leave memory. A dirty page may be freed while that writing is under
+  way, and nothing can read it any more; its number is still not given
+  out until the writing is over. A fork, or the merging of full-text
+  segments, writes its own pages to the file without the write lock: one
+  given that number could write it first, and the late write of the old
+  page would then stand in the file where the new one should be.
 - **The cache**: clean pages read from the file, shared by all databases,
   with a byte budget (`DATABASE_CACHE_MB`, 32 by default) and CLOCK
   eviction. Every query passes through the same few pages at the top of
@@ -390,6 +397,16 @@ list); the filter; grouping; ordering; offset and limit; the selected
 values. With no `order_by` the pipeline stops as soon as the limit is
 reached, which is what makes "the newest 50" cost 50 rows.
 
+A row read by a scan is lent to the rest of the pipeline, never given:
+what is kept of it is the values made from it. So a scan copies each
+row out of its page into one buffer, which it takes back for the next
+row. And where a query reads one table, with no join and no `each`, a
+name among the selected items can mean nothing but that table's
+column: each item is worked out once for the whole query (`Pick`), a
+column by its place, a function that can answer from part of a large
+value by the column it reads, and the rest evaluated as written, row
+by row.
+
 **What a statement read is counted as it reads**: an entry for each
 index entry a range or a tree walk gives and each hit of a search, a
 row for each row read from a table, by any path. The two counts are
@@ -515,7 +532,14 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
   log it syncs it itself, once, and otherwise it is told by whoever is.
   Only when its version is on disk and published does the client hear.
   A commit that put nothing in the log (it changed only tables that
-  need not survive a crash) is published at once.
+  need not survive a crash) is published at once. Where the pool has
+  one thread (one CPU), the commit that syncs first hands the thread's
+  other connections to another thread, and syncs where it is: otherwise
+  none of them could read a request or write a record while the sync
+  runs, and each commit would take a sync of its own. The hand-over
+  happens while the disk works and the CPU would be idle; with more
+  threads than one, the others serve meanwhile and nothing is handed
+  over.
 
 **What a small request costs is mostly not the engine**: the trip
 through the network stack, decoding the request into a tree of

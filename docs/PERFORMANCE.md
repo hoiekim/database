@@ -323,12 +323,59 @@ a process starts, not by `mallopt`, so the server cannot enlarge them
 for itself. What was done takes away most of what threads contended
 for: a count makes a quarter of the allocations it made.
 
+*Done: columns found once, rows read into one buffer.* Profiled again
+(callgrind, as above, but through the benchmark itself: one
+connection, prepared statements, `BENCH_KEEP=1` data loaded natively,
+`BENCH_REPEAT` of 1 and 3, the difference over 16,000 pages), the page
+spent its instructions on things that do not depend on the data: each
+selected column was looked up by name twice for every row, the preview
+read the body's reference three times through the codec's reader and
+checked its 256 bytes as UTF-8 and as ASCII twice, each row was copied
+into an allocation of its own, the rows were gathered in a vector grown
+a step at a time, and moved into another one to be cut into responses
+that were one response. Now a query of one table works out once how
+each selected item is evaluated (`DESIGN.md`, "Executing requests"), a
+reference is read where it lies, a scan reads every row into one buffer,
+and a result smaller than one response is sent as it is.
+
+| Request | Before | After | | Allocations per request, before and after |
+|---|---:|---:|---:|---:|
+| Mailbox page | 730,200 | 539,500 | −26% | 334 to 224 |
+| Count over a user's 5,000 mails | 35.9 million | 35.0 million | −2% | 5,842 to 582 |
+| Full-text search | 1,415,800 | 1,389,700 | −2% | 358 to 352 |
+| Session lookup | 133,600 | 130,700 | −2% | 108 to 100 |
+| Flag update by key | 75,200 | 75,500 | | 58 to 58 |
+
+(These are counted through the benchmark's prepared statements, on the
+data the load leaves, and are not comparable with the tables above,
+which a probe of its own counted.)
+
+The allocator's contention after writes went with the allocations.
+With `strace -c -f` attached to the server only while the page ran on
+four connections (24,000 pages), after the two upsert workloads of
+eight connections: 1.1 to 1.6 `futex` calls per page before (three
+runs), 0.53 to 0.73 after (two runs), as on a server that has only read
+(0.46 to 0.50 before, 0.69 after, one or two runs each). With the
+stack of each call (`strace -k`, 8,000 pages after the upserts), 1,900
+of the 5,300 calls before were the allocator's locks, taken in growing
+the rows' vectors, in making values and in dropping them; after, 7 of
+3,200 were. The rest are the runtime's threads parking and waking.
+Raising the allocator's per-thread caches (`GLIBC_TUNABLES=
+glibc.malloc.tcache_count=32` to `128`) gave 0.54 to 0.70 calls per
+page after: within the noise of the default, so nothing was changed in
+how the allocator is set up. The server's CPU time per page on four
+connections after the upserts (`/proc/<pid>/stat`, a machine shared
+with other work, three runs each) was 121 to 168 µs before and 78 to
+111 µs after; on one connection 95 to 124 µs before and 75 to 80 µs
+after. Memory after a run of the reading workloads was 41.8 to 43.5 MB
+before and 41.8 to 42.4 MB after.
+
 What is left of the options:
 
 | Option | What it changes | Expected effect | Cost |
 |---|---|---|---|
-| **Read a row's bytes where they lie** in their page, instead of copying them out: the one allocation a row still costs | A count makes about one allocation per row; this would make it none | A few percent of a count; little for a page of fifty | Moderate: the row's lifetime runs through the executor, and the page must stay pinned while the row is read |
-| **An allocator with larger per-thread caches** | Threads contend for its locks less | Whatever is still lost after writes, which has to be timed again first | A dependency, where there are three; or `GLIBC_TUNABLES=glibc.malloc.tcache_count=...`, which only the container image can set |
+| **Read a row's bytes where they lie** in their page, instead of copying them into the scan's buffer | The copy of each row; no allocation is left to save | A few percent of a page | Moderate: the row's lifetime runs through the executor, and the page must stay pinned while the row is read |
+| **Encode the rows as they are read**, instead of making a value of each column, keeping them, encoding them and dropping them | Three of a page's four allocations per row, and the 46,000 instructions of dropping a page's values | Perhaps a sixth of a page | Large: the executor answers in values, which joins, sorting and the server's own callers all take |
 | **A preview column** kept by the application | No large value is read | A fifth, with nothing to build | None in the server; a column to maintain |
 
 ### 2. Unlogged upserts from many connections (0.80×)
@@ -575,6 +622,61 @@ The large end needs nothing set: run it on a machine with 16 cores or
 more. `BENCH_SERVER_CPUS=16` there keeps the client off the server's
 cores. One writer per database is expected to cost more there on the
 workloads that write.
+
+### One CPU: commits that share syncs
+
+On one CPU the server's pool has one thread. A commit that syncs the log
+on that thread holds up every other connection while it does: none of
+their requests is read and none of their records is written. Synced
+there, 16 connections making durable inserts took one sync per commit
+(16,056 `fdatasync` calls for 16,000 commits, counted with
+`strace -c -f`) and reached about 4,200 a second against Postgres'
+12,500, though the server used a fraction of its CPU. So the commit that
+syncs first hands the thread's other connections to another thread
+before it syncs (see "The server" in `DESIGN.md`). Without that and with
+it, measured on a shared machine with the server on CPU 0 and the client
+on the other three, each figure from `BENCH_DETAILS=1` (syncs) and
+`/proc` (CPU time and context switches of all the server's threads), on
+a fresh database:
+
+| `BENCH_SERVER_CPUS=1` | synced on the thread | handed over |
+|---|---:|---:|
+| durable insert, 16 connections | 3,500-5,900/s | 22,800-30,600/s |
+| syncs of the log, 16,000 inserts on 16 connections | 16,056 (`strace`) | 3,440-3,550, with 2,000 lone inserts, a sync each |
+| server CPU per insert, 16 connections | 57-63 µs | 27-32 µs |
+| context switches per insert, 16 connections | 2.0-2.1 | 0.7-1.0 |
+| durable insert, 1 connection: p50 (four runs of 20,000) | 184-245 µs | 192-235 µs |
+| CPU per insert, 1 connection (the same runs) | 69-87 µs | 69-84 µs |
+| context switches per insert, 1 connection | 3.1 | 4.1 |
+
+A lone commit pays one more context switch, made while the disk works,
+and no measurable time. Against Postgres in the same runs (two runs, on
+a database without the bulk load before it), the one-CPU workloads that
+were behind are ahead: durable inserts on 16 connections 2.0-2.3×,
+durable upserts 1.5-2.1×, the transfer transaction 1.9-2.0×, the
+transfer sent whole 2.4-2.6×, a durable insert on one connection
+1.1-1.3×, a session lookup on one connection 0.95-1.01×. On four cores
+nothing is handed over: context switches per request are the same with
+the change and without, and a lone durable insert takes the same 62,000 instructions
+in the server (callgrind, the difference between runs of 2,000 and
+10,000 inserts).
+
+What remains is the quarter of a minute after the bulk load. The
+engine's thread that merges full-text segments goes on with the segments
+the load left due, and on one CPU it takes a third to a half of it from
+the requests: during the session lookups that follow the load, the
+request threads spent 300-370 ms of each second waiting for the CPU
+while it ran, and under 15 ms once it was done
+(`/proc/<pid>/task/*/schedstat`). The workloads that run in that window
+in the benchmark's order came out, in one run against Postgres, at 0.71×
+(session lookup, one connection), 0.85× (durable insert, one connection)
+and 0.66× (durable insert, 16 connections); the same workloads on a
+fresh database are at par or ahead. Running the merging thread at the
+lowest priority (`nice` 19) cut the requests' wait to 70-85 ms a second,
+but starved the merges during the bulk load itself: 1-2 merges beside
+the writers instead of 67-70, the writers merging for themselves
+instead, and the load slower (6.8-7.0 statements a second against
+7.6-7.7, p99 1.4-2.6 s against 0.8-1.2 s). It was not kept.
 
 ## Running it
 
