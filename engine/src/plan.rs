@@ -392,6 +392,10 @@ impl<'a> Env<'a> {
             return None;
         }
         let table: &'a Table = self.ctx.catalog.table(&inner.table).ok()?;
+        // A table the role may not read is refused for every row.
+        if let Some(role) = self.ctx.role {
+            role.need(&inner.table, database_protocol::rights::Rights::READ).ok()?;
+        }
         let parts = match &inner.access {
             Access::Whole => None,
             Access::Primary { ranges, .. } => Some((Cow::Borrowed(crate::exec::pk_parts(table)), ranges)),

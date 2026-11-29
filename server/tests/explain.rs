@@ -457,3 +457,50 @@ async fn nothing_is_logged_unless_asked_for() -> DbResult<()> {
     assert!(lines.iter().all(|line| !line.contains("slow")), "{lines:#?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_way_in_chosen_for_a_role_reads_no_table_the_role_may_not() -> DbResult<()> {
+    // R-Q23, R-A2
+    let server = TestServer::start().await;
+    let owner = server.client("test").await;
+    notes(&owner).await?;
+    // A role that may read the notes and nothing else: what an agent
+    // looking into a problem connects as.
+    owner.roles().create("reader", "reader-password").await?;
+    owner.roles().grant("reader", Rights::READ, "notes").await?;
+    let reader = server
+        .client_with("test", |config| {
+            config.role = Some("reader".to_string());
+            config.password = "reader-password".to_string();
+        })
+        .await;
+    // Its query that names no way in is chosen for like anyone's.
+    let by_owner = Query::table("notes").filter(col("owner").eq(3));
+    let explained = reader.explain(by_owner.clone()).await?;
+    assert_eq!(explained.way, r#""notes" by index "notes_owner_day", chosen"#);
+    assert_eq!(read(explained), (50, 50, 50));
+    assert_eq!(reader.query(by_owner.clone().order_by(col("day")).limit(5)).await?.len(), 5);
+    // A table it may not read is refused, whichever way it is come to:
+    // by its own filter, as the inner side of a join that would have
+    // been a lookup by primary key, in a subquery.
+    let refused = |q: Query| {
+        let reader = &reader;
+        async move { reader.explain(q).await.map(|e| e.way).unwrap_err().code }
+    };
+    assert_eq!(refused(Query::table("owners").filter(col("id").eq(3))).await, ErrorCode::AccessDenied);
+    let joined = Query::table("notes").alias("n").filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner"))));
+    assert_eq!(refused(joined.clone()).await, ErrorCode::AccessDenied);
+    assert_eq!(refused(Query::table("notes").filter(col("owner").eq(3).and(exists(Query::table("owners").filter(col("owners.id").eq(col("notes.owner"))))))).await, ErrorCode::AccessDenied);
+    // Also where the range chosen for the notes would have held no row,
+    // and so never have come to the join: the whole table read is
+    // refused on its first row, and so is this.
+    let none = Query::table("notes").alias("n").filter(col("n.owner").eq(300)).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner"))));
+    assert_eq!(refused(none.clone()).await, ErrorCode::AccessDenied);
+    assert_eq!(owner.query(none).await?.len(), 0);
+    assert_eq!(owner.query(joined).await?.len(), 50);
+    // A filter is no way to change what it may only read.
+    assert_eq!(reader.update(Update::table("notes").filter(col("owner").eq(3)).set("day", 0)).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(reader.delete(Delete::from("notes").filter(col("id").eq(7))).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(owner.query_one(Query::table("notes").filter(col("owner").eq(3).and(col("day").eq(0))).select("n", count())).await?.get::<i64>("n")?, 1);
+    Ok(())
+}
