@@ -118,8 +118,9 @@ would have to rewrite them); a cursor keeps the path it came down by.
 
 A change to one entry moves the bytes after it within its page, on the
 page itself if the writer made the page in this transaction and on one
-copy otherwise; a page is taken apart into its cells only when it must
-split. Keys that arrive in rising order fill their pages: a full
+copy otherwise; an entry replaced by one of the same size (a branch's
+child that moved, most rows written again) moves nothing else. A page
+is taken apart into its cells only when it must split. Keys that arrive in rising order fill their pages: a full
 rightmost page is left as it is and a new one started. A `Builder`
 writes a whole tree from sorted entries, each page once.
 
