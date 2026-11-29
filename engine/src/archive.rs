@@ -584,10 +584,20 @@ pub struct Progress {
     /// Bases and log files removed for being older than the archive
     /// keeps.
     pub removed: u64,
+    /// Why the last attempt to remove what is old failed, if it did.
+    /// The log is in the archive all the same: this refuses nothing.
+    pub unremoved: Option<String>,
+}
+
+/// The time before which the archive lets go, for one that keeps
+/// `keep`: now less that, and the beginning of time for a `keep` longer
+/// than time has been counted.
+pub fn horizon(keep: std::time::Duration) -> i64 {
+    database_protocol::time::now_micros().saturating_sub(i64::try_from(keep.as_micros()).unwrap_or(i64::MAX))
 }
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0 }
+        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None }
     }
 }

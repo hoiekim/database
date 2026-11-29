@@ -73,6 +73,7 @@ fn history(vfs: &MemVfs) -> String {
 struct Made {
     model: Model,
     position: (u64, u64),
+    at: std::time::Instant,
 }
 
 fn moment(made: &Made) -> Moment {
@@ -125,8 +126,9 @@ fn workload(db: &Arc<Database>, seed: u64, commits: usize, model: &mut Model, ma
     let mut rng = Rng::new(seed);
     let mut next_id = model.keys().next_back().map_or(1, |id| id + 1);
     for n in 0..commits {
+        let before = std::time::Instant::now();
         if change(db, &mut rng, model, &mut next_id) {
-            made.push(Made { model: model.clone(), position: db.log_position() });
+            made.push(Made { model: model.clone(), position: db.log_position(), at: before });
             noted();
         }
         if n % 5 == 4 {
@@ -160,7 +162,7 @@ fn written(seed: u64, commits: usize) -> (MemVfs, Model, Vec<Made>) {
     let vfs = MemVfs::new();
     let engine = start(&vfs);
     let db = create(&engine);
-    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position() }]);
+    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position(), at: std::time::Instant::now() }]);
     workload(&db, seed, commits, &mut model, &mut made, &mut || {});
     db.checkpoint().unwrap();
     drop(db);
@@ -487,7 +489,7 @@ fn a_kill_before_any_operation_loses_no_commit_from_the_database_or_from_its_arc
     vfs.start_journal();
     let engine = start(&vfs);
     let db = create(&engine);
-    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position() }]);
+    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position(), at: std::time::Instant::now() }]);
     // How many operations had been made when each commit was acknowledged.
     let mut told: Vec<usize> = vec![vfs.journal_len()];
     workload(&db, 7, 24, &mut model, &mut made, &mut || told.push(vfs.journal_len()));
@@ -543,7 +545,7 @@ fn through_a_failing_archive(seed: u64, plan: impl FnMut(&Op) -> Fault + Send + 
     let vfs = MemVfs::new();
     let engine = start(&vfs);
     let db = create(&engine);
-    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position() }]);
+    let (mut model, mut made) = (Model::new(), vec![Made { model: Model::new(), position: db.log_position(), at: std::time::Instant::now() }]);
     workload(&db, seed, 6, &mut model, &mut made, &mut || {});
     db.checkpoint().unwrap();
     vfs.set_plan(Some(Box::new(plan)));
@@ -839,12 +841,14 @@ fn an_archive_keeps_what_restores_the_last_while_and_lets_go_of_what_is_older() 
     let (mut model, mut made) = (Model::new(), Vec::new());
     let mut most = 0;
     let mut bases = std::collections::BTreeSet::new();
+    let mut checkpointed = std::time::Instant::now();
     for round in 0..12 {
         // A while of commits and checkpoints, some of it longer ago
         // than the archive keeps by the time the next begins.
         workload(&db, 100 + round, 6, &mut model, &mut made, &mut || {});
         std::thread::sleep(keep / 2);
         db.checkpoint().unwrap();
+        checkpointed = std::time::Instant::now();
         let listing = archive_of(&vfs).list(&history(&vfs)).unwrap();
         bases.extend(listing.bases.iter().copied());
         most = most.max(listing.bases.len() + listing.logs.len());
@@ -861,9 +865,15 @@ fn an_archive_keeps_what_restores_the_last_while_and_lets_go_of_what_is_older() 
     assert!(now.bases[0] > 1, "the first base is gone: {now:?}");
     assert!(now.logs.first().unwrap() >= &now.bases[0], "and the log before the oldest base it keeps: {now:?}");
     assert!(most < 60 && db.stats().contains("files removed for their age"), "{most} files at most\n{}", db.stats());
-    // What it keeps, it restores: the newest commits, and the end.
-    for made in made.iter().rev().take(4) {
-        verify(&restore(&engine, moment(made), "then"), &made.model);
+    // What it keeps, it restores: every commit begun within what it
+    // keeps of the last time it let go, however long a round took; any
+    // commit since its oldest base; and the end.
+    for made in &made {
+        let within = made.at + keep >= checkpointed;
+        assert!(!within || made.position.0 >= now.bases[0], "a commit of the last while is before the oldest base, {now:?}");
+        if made.position.0 >= now.bases[0] {
+            verify(&restore(&engine, moment(made), "then"), &made.model);
+        }
     }
     verify(&restore(&engine, Moment::End, "then"), &model);
     // What it let go of, it refuses, and says why.
@@ -961,5 +971,74 @@ fn a_kill_while_the_archive_lets_go_of_what_is_old_leaves_it_whole() {
             engine.archive_report("test", false).unwrap_or_else(|e| panic!("killed before operation {at}, cut {way}: {e}"));
             verify(&restore(&engine, Moment::End, "then"), &got);
         }
+    }
+}
+
+// R-O10, R-O11
+#[test]
+fn what_the_archive_cannot_remove_is_said_and_refuses_no_log_and_no_drop() {
+    let keep = std::time::Duration::from_millis(250);
+    let vfs = MemVfs::new();
+    let engine = keeping(&vfs, keep);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    workload(&db, 500, 3, &mut model, &mut made, &mut || {});
+    std::thread::sleep(keep + keep / 10);
+    db.checkpoint().unwrap();
+    // Two bases by now, and the older one loses its last bytes: it no
+    // longer says when it was taken.
+    let (archive, history) = (archive_of(&vfs), history(&vfs));
+    let before = archive.list(&history).unwrap();
+    assert!(before.bases.len() >= 2, "{before:?}");
+    let damaged = Path::new(ARCHIVE).join(&history).join(format!("base-{:010}", before.bases[0]));
+    let file = vfs.open(&damaged, false).unwrap();
+    file.write_at(&[0xEE; 8], file.len().unwrap() - 8).unwrap();
+    // The newest base is not old yet, so the next checkpoint looks at
+    // the one before it, and cannot read it. It passes it over: the log
+    // goes on being taken, and nothing is refused.
+    workload(&db, 510, 3, &mut model, &mut made, &mut || {});
+    db.checkpoint().unwrap();
+    assert!(db.stats().contains("whole up to log file") && !db.stats().contains("could not be removed"), "{}", db.stats());
+    assert!(archive.list(&history).unwrap().bases.contains(&before.bases[0]));
+    // It goes with what is before a later base, once that one is old.
+    std::thread::sleep(keep + keep / 10);
+    workload(&db, 511, 3, &mut model, &mut made, &mut || {});
+    db.checkpoint().unwrap();
+    let after = archive.list(&history).unwrap();
+    assert!(after.bases[0] > before.bases[0], "{before:?} then {after:?}");
+    assert!(db.stats().contains("whole up to log file"), "{}", db.stats());
+    verify(&restore(&engine, Moment::End, "then"), &model);
+
+    // A removal that fails outright is said, and tried again; the log
+    // is in the archive all the same, and the database can be dropped.
+    workload(&db, 520, 3, &mut model, &mut made, &mut || {});
+    std::thread::sleep(keep * 2);
+    vfs.set_plan(Some(Box::new(|op| if in_archive(op) && op.kind == OpKind::Remove { Fault::Fail(std::io::ErrorKind::PermissionDenied) } else { Fault::None })));
+    db.checkpoint().unwrap();
+    let stats = db.stats();
+    assert!(stats.contains("whole up to log file") && stats.contains("could not be removed"), "{stats}");
+    drop(db);
+    engine.drop_database("test").unwrap();
+    vfs.set_plan(None);
+    engine.recover_database(&history, Moment::End, "back", false).unwrap();
+    verify(&engine.database("back").unwrap(), &model);
+}
+
+// R-O11
+#[test]
+fn an_archive_told_to_keep_longer_than_there_has_been_time_keeps_everything() {
+    for keep in [std::time::Duration::MAX, std::time::Duration::from_secs(200_000_000 * 24 * 3600)] {
+        assert!(database_engine::archive::horizon(keep) < 0, "{keep:?}");
+        let vfs = MemVfs::new();
+        let engine = keeping(&vfs, keep);
+        let db = create(&engine);
+        let (mut model, mut made) = (Model::new(), Vec::new());
+        for round in 0..3 {
+            workload(&db, 600 + round, 6, &mut model, &mut made, &mut || {});
+            db.checkpoint().unwrap();
+        }
+        let all = archive_of(&vfs).list(&history(&vfs)).unwrap();
+        assert!(all.bases[0] == 1 && all.logs[0] == 1 && db.stats().contains(" 0 files removed"), "{all:?}\n{}", db.stats());
+        assert_eq!(engine.forget_ended_histories().unwrap(), 0);
     }
 }

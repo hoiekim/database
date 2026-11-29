@@ -77,11 +77,6 @@ struct Inner {
 }
 
 impl Inner {
-    /// Takes a database into the engine's care: the merging of its
-    /// full-text segments is left to the engine's thread from here on.
-    /// The thread looks at it once now: segments left due when the
-    /// engine last stopped, with a merge given up on or not yet begun,
-    /// are merged without waiting for a write to make more due.
     /// Removes from the archive every history that ended longer ago
     /// than the archive keeps.
     fn forget_ended_histories(&self) -> Result<usize> {
@@ -89,7 +84,7 @@ impl Inner {
         if keep.is_zero() {
             return Ok(0);
         }
-        let horizon = database_protocol::time::now_micros().saturating_sub(keep.as_micros() as i64);
+        let horizon = archive::horizon(keep);
         let mut removed = 0;
         for history in archive.histories()? {
             if archive.ended(&history)?.is_some_and(|ended| ended <= horizon) {
@@ -111,6 +106,11 @@ impl Inner {
         options
     }
 
+    /// Takes a database into the engine's care: the merging of its
+    /// full-text segments is left to the engine's thread from here on.
+    /// The thread looks at it once now: segments left due when the
+    /// engine last stopped, with a merge given up on or not yet begun,
+    /// are merged without waiting for a write to make more due.
     fn adopt(&self, db: Arc<Database>) -> Arc<Database> {
         let due = self.due.clone();
         db.merge_beside(Box::new(move || due.say()));

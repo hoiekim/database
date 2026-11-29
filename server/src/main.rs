@@ -108,7 +108,8 @@ async fn serve() -> Result<(), String> {
         config.archive_every = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_ARCHIVE_SECONDS is not a number of seconds".to_string())?);
     }
     if let Some(days) = env("DATABASE_ARCHIVE_DAYS") {
-        config.archive_keep = std::time::Duration::from_secs(days.parse::<u64>().map_err(|_| "DATABASE_ARCHIVE_DAYS is not a number of days".to_string())? * 24 * 3600);
+        let days = days.parse::<u64>().ok().filter(|days| *days <= 36_500).ok_or_else(|| "DATABASE_ARCHIVE_DAYS is not a number of days up to 36500; 0 keeps everything".to_string())?;
+        config.archive_keep = std::time::Duration::from_secs(days * 24 * 3600);
     }
     let data_dir = config.data_dir.clone();
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
