@@ -466,6 +466,25 @@ would be hundreds of writes all over a tree for each row. Instead:
   search never meets many. A merge given up on when the engine stops is
   made again when it next opens the database: the thread looks for due
   segments in each database it opens.
+- **Merging gives way to requests when it is only tidying up.** Merges
+  are urgent while writers make segments due or searches meet them, and
+  then each follows the last at once. Otherwise what is due is a backlog
+  that nothing adds to, as a bulk load leaves. Then, after a merge during
+  which the server's other threads spent more than a tenth of its time
+  waiting for a CPU (as the kernel counts it in
+  `/proc/self/task/*/schedstat`), the thread pauses before the next for
+  nineteen times what the merge cost: its CPU time, and its disk traffic
+  counted at 128 MiB a second. For as long as requests keep coming,
+  tidying up takes at most a twentieth of the CPU and of the disk. The
+  pause ends early when a commit leaves segments due, when a search meets
+  them, or when the other threads have used less than a tenth of a CPU
+  for a tenth of a second. It falls between merges and never inside one,
+  because a merge holds the version it reads and with it every page
+  freed meanwhile: durable inserts beside merges paused from within grew
+  the file by 15,000 to 20,000 pages a second. Where cores are idle
+  nobody waits for one, and merges follow one another as they always
+  did. Elsewhere than on Linux the counts are not there, and merging
+  never gives way.
 
 A search looks each word up in every segment (a handful), intersects the
 lists, and adds the scores. Text is cut into words and, for English,

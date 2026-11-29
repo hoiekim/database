@@ -95,6 +95,17 @@ static PENDING_BYTES: AtomicU64 = AtomicU64::new(256 * 1024);
 pub fn set_pending_bytes(bytes: u64) {
     PENDING_BYTES.store(bytes, Ordering::Relaxed);
 }
+
+/// Searches that met segments due to be merged, in any index: each paid
+/// for every segment it read. Whoever merges beside the writers takes a
+/// rise as a sign that its merges are wanted now.
+static SEARCHES_BEHIND: AtomicU64 = AtomicU64::new(0);
+
+/// How many searches have met segments due to be merged, ever.
+pub fn searches_behind() -> u64 {
+    SEARCHES_BEHIND.load(Ordering::Relaxed)
+}
+
 /// Segments are merged when this many of about one size have gathered.
 /// More would make writing cheaper in principle, as each entry is
 /// rewritten once per step of size, and searching dearer, as there are
@@ -1048,6 +1059,9 @@ pub fn search(ctx: &Ctx, table: &Table, index: usize, lead: &[u8], query: &str, 
         return Ok(Vec::new());
     }
     let state = load(ctx.pages, root)?;
+    if due(&state.segments).is_some() {
+        SEARCHES_BEHIND.fetch_add(1, Ordering::Relaxed);
+    }
     // Indexed rows: each word's lists, narrowed word by word.
     let mut matched: Option<HashMap<u64, u32>> = None;
     let mut run: Vec<(u64, u32)> = Vec::new();
@@ -1248,7 +1262,7 @@ pub fn verify(ctx: &Ctx, table: &Table, index: usize, on_page: &mut dyn FnMut(Pa
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::btree::tests::MemPages;
     use crate::vfs::Rng;
@@ -1326,7 +1340,7 @@ mod tests {
     /// which pending rows become a segment is one for the whole process,
     /// and the tests whose counts of segments rest on it must not undo
     /// each other's.
-    struct SmallSegments(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub(crate) struct SmallSegments(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
     fn small_segments() -> SmallSegments {
         segments_of(600)
@@ -1338,7 +1352,7 @@ mod tests {
         segments_of(256 * 1024)
     }
 
-    fn segments_of(bytes: u64) -> SmallSegments {
+    pub(crate) fn segments_of(bytes: u64) -> SmallSegments {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let held = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         set_pending_bytes(bytes);
