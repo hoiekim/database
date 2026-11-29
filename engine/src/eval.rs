@@ -262,27 +262,36 @@ fn resolve<'s, 'a>(scope: &'s Scope<'a>, table: Option<&str>, name: &str) -> Opt
 }
 
 fn column(ctx: &Ctx, scope: &Scope, table: Option<&str>, name: &str) -> Result<Value> {
-    if table.is_none() {
-        let mut s = Some(scope);
-        while let Some(sc) = s {
-            if let Some((item, value)) = sc.item {
-                if item == name {
-                    return Ok(value.clone());
+    let found = match table {
+        Some(_) => resolve(scope, table, name),
+        // A bare name is the item of `each` or a named value of the
+        // innermost scope that has it, or the column of the innermost
+        // table that has it: a table's own column hides an outer query's
+        // names. Each scope is looked through once, outward.
+        None => 'outward: {
+            let mut s = Some(scope);
+            while let Some(sc) = s {
+                if let Some((item, value)) = sc.item {
+                    if item == name {
+                        return Ok(value.clone());
+                    }
                 }
-            }
-            if let Some((names, values)) = sc.named {
-                if let Some(i) = names.iter().position(|n| n == name) {
-                    return Ok(values[i].clone());
+                if let Some((names, values)) = sc.named {
+                    if let Some(i) = names.iter().position(|n| n == name) {
+                        return Ok(values[i].clone());
+                    }
                 }
+                for frame in sc.frames.iter().rev() {
+                    if let Some(i) = frame.table.by_name.get(name) {
+                        break 'outward Some((frame, *i));
+                    }
+                }
+                s = sc.outer;
             }
-            // A table's own column hides an outer query's names.
-            if sc.frames.iter().any(|f| f.table.by_name.contains_key(name)) {
-                break;
-            }
-            s = sc.outer;
+            None
         }
-    }
-    match resolve(scope, table, name) {
+    };
+    match found {
         Some((frame, i)) => frame_value(ctx, frame, i),
         None => Err(Error::Db(DbError::not_found(match table {
             Some(t) => format!("no column {t}.{name}"),
