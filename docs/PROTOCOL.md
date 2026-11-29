@@ -1360,7 +1360,7 @@ e8 07                 timeout_ms: 1000
 03 e0 03                int, zigzag 480 = 240
 ```
 
-That answer is what a client of version 4 or 5 reads. From version 7
+That answer is what a client of versions 4 to 6 reads. From version 7
 there is a fifth column. A query of every row of `t`, asked for as the
 whole table (the access `Whole`), explained, and its answer to a client
 of version 7: no index entries, 50 rows read and returned, in 240
