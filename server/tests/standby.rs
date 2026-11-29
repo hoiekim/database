@@ -254,7 +254,7 @@ async fn ended(stop: Arc<AtomicBool>, tasks: Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
-// R-O11, R-O12, R-O14
+// R-O12, R-O13, R-O15
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standby_holds_whole_commits_through_cuts_and_kills_and_all_of_them_afterwards() -> DbResult<()> {
     let (primary_dir, standby_dir) = (TempDir::new(), TempDir::new());
@@ -348,7 +348,7 @@ async fn a_standby_holds_whole_commits_through_cuts_and_kills_and_all_of_them_af
     Ok(())
 }
 
-// R-O13
+// R-O14
 #[tokio::test(flavor = "multi_thread")]
 async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primary_it_left() -> DbResult<()> {
     let (primary_dir, standby_dir) = (TempDir::new(), TempDir::new());
@@ -422,7 +422,7 @@ async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primar
     Ok(())
 }
 
-// R-O12
+// R-O13
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standby_behind_what_its_primary_keeps_reads_the_archive_or_begins_again() -> DbResult<()> {
     for with_archive in [false, true] {

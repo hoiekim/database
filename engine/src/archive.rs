@@ -51,6 +51,19 @@
 //! its last commit's time alone would not say. The copy reads as the
 //! file does (`wal::replay_file`).
 //!
+//! **The archive does not grow without end.** It keeps what restores any
+//! moment of the last while, a week unless told otherwise, and lets go
+//! of what is older. A database whose newest base is older than that is
+//! given a new one at its next checkpoint, and then everything from
+//! before the newest base that is itself that old is removed: what is
+//! left is a base at least that old, the log since, and the base just
+//! written. So a history holds between one and two such periods of log
+//! and two or three bases, however long the database lives. A history
+//! whose database was dropped or replaced is marked as ended, and is
+//! removed whole once it ended that long ago. A history nobody marked,
+//! another server's or one whose server never came back, is not
+//! touched.
+//!
 //! Restoring is recovery (`Database::open`) on a base and copies of the
 //! log files after it, the last cut after the commit the moment names:
 //! see `Engine::recover_database`.
@@ -67,6 +80,8 @@ use crate::wal::{self, Commit, End, Replayed};
 /// Ends the name a file of the archive is written under, before it is
 /// whole.
 const WRITING: &str = "--writing";
+/// The file that says a history has ended, and when.
+const ENDED: &str = "ended";
 const BASE_MAGIC: &[u8; 8] = b"dbbase01";
 const TRAILER_LEN: u64 = 40;
 /// What a seal says of a file that holds no commit with a time, when
@@ -305,6 +320,67 @@ impl Archive {
                 Ok(())
             })
         })
+    }
+
+    /// Removes what a history holds from before log file `generation`:
+    /// the bases and log files a restore that begins at the base of
+    /// that number has no use for.
+    ///
+    /// The bases go first, and the directory is synced before any log
+    /// file goes. A power cut keeps or loses each removal that was not
+    /// synced on its own, whatever order they were made in. Of bases
+    /// alone, any that are left are followed by every log file there
+    /// ever was. Once they are gone for good, the log files before the
+    /// oldest base that is left apply to nothing, and any of them may
+    /// be there or not: whoever reads the history begins at a base.
+    pub fn remove_before(&self, history: &str, generation: u64) -> Result<usize> {
+        let listing = self.list(history)?;
+        let dir = self.history_dir(history);
+        let bases: Vec<String> = listing.bases.iter().filter(|g| **g < generation).map(|g| base_file(*g)).collect();
+        let logs: Vec<String> = listing.logs.iter().filter(|g| **g < generation).map(|g| log_file(*g)).collect();
+        for names in [&bases, &logs] {
+            for name in names {
+                self.vfs.remove(&dir.join(name))?;
+            }
+            if !names.is_empty() {
+                self.vfs.sync_dir(&dir)?;
+            }
+        }
+        Ok(bases.len() + logs.len())
+    }
+
+    /// Notes that a history has ended at `time`: its database was
+    /// dropped, or replaced. Nothing more will be written to it, and
+    /// once it is older than the archive keeps, all of it may go.
+    pub fn end(&self, history: &str, time: i64) -> Result<()> {
+        self.put(history, ENDED, &mut |out| Ok(out.write_at(&time.to_le_bytes(), 0)?))
+    }
+
+    /// When a history ended, if it has.
+    pub fn ended(&self, history: &str) -> Result<Option<i64>> {
+        let file = match self.vfs.open(&self.history_dir(history).join(ENDED), false) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let mut time = [0u8; 8];
+        read_exact_at(&*file, &mut time, 0)?;
+        Ok(Some(i64::from_le_bytes(time)))
+    }
+
+    /// Removes a history whole: every file of it, then its directory.
+    pub fn remove_history(&self, history: &str) -> Result<()> {
+        let dir = self.history_dir(history);
+        // The note that it ended goes last: until then it is still a
+        // history that may be removed, however far this got.
+        let mut files = self.vfs.list(&dir)?;
+        files.sort_by_key(|name| name == ENDED);
+        for name in files {
+            self.vfs.remove(&dir.join(name))?;
+        }
+        self.vfs.sync_dir(&dir)?;
+        self.vfs.remove_dir(&dir)?;
+        Ok(self.vfs.sync_dir(&self.dir)?)
     }
 
     /// Whether the history has a base under this number, as far as the
@@ -546,10 +622,15 @@ pub struct Progress {
     pub known: Option<u64>,
     /// The newest base the archive was seen to hold.
     pub base: Option<u64>,
+    /// The time that base says it was taken at.
+    pub base_time: i64,
+    /// Bases and log files removed for being older than the archive
+    /// keeps.
+    pub removed: u64,
 }
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None }
+        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0 }
     }
 }

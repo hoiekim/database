@@ -30,6 +30,11 @@ use tokio::sync::{watch, Notify};
 pub use access::sha256;
 pub use standby::Primary;
 
+/// Blocks the size of a page from a pool of their own (`memory`), in the
+/// server and in its tests alike.
+#[global_allocator]
+static ALLOCATOR: memory::Allocator = memory::Allocator;
+
 /// How a server is started.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -80,6 +85,12 @@ pub struct ServerConfig {
     /// of each of its databases and answers reads from them. `None` for
     /// a server that follows nothing.
     pub primary: Option<Primary>,
+    /// With an archive: how far back it restores to. What is older is
+    /// removed from it. Zero keeps everything, for ever.
+    pub archive_keep: Duration,
+    /// Whether a query that names no way in has one chosen for it. Where
+    /// not, such a query reads its whole table.
+    pub plan: bool,
 }
 
 impl ServerConfig {
@@ -98,6 +109,8 @@ impl ServerConfig {
             archive_every: Duration::from_secs(60),
             keep_log_bytes: 0,
             primary: None,
+            archive_keep: Duration::from_secs(7 * 24 * 3600),
+            plan: true,
         }
     }
 }
@@ -208,7 +221,7 @@ impl Server {
         // quarter in the pages of an open transaction.
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
-        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, keep_log_bytes: config.keep_log_bytes, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
+        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, keep_log_bytes: config.keep_log_bytes, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
         let dir = config.data_dir.clone();
         // Recovery reads and writes files: keep it off the async threads.
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;

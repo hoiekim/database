@@ -15,7 +15,9 @@ list forced.
 Nothing here is SQL. An application talks to the database through a
 typed Rust client, and where a SQL database did the work in a planner or
 a stored function, the application now states the access path or builds
-the expression itself. `docs/CLIENT.md` has the SQL-to-API equivalents.
+the expression itself. A query whose access path is left unstated is
+given one by the server where its filter allows (R-Q23); what is stated
+is what runs. `docs/CLIENT.md` has the SQL-to-API equivalents.
 
 The scenario suites in `server/tests/` exercise the list the way four
 kinds of application would: an identity service, a mail store, a document
@@ -30,7 +32,7 @@ auto-incrementing ids, triggers and stored functions (each is an
 expression the application can build, see R-Q20 and R-Q17), views,
 explicit isolation levels, cursors, `COPY`; of replication, more than
 one standby that follows one primary and is promoted by an operator
-(R-O11 to R-O14): no failover of its own accord, no standby of a
+(R-O12 to R-O15): no failover of its own accord, no standby of a
 standby, no writes on two servers.
 
 ## A. Values
@@ -90,6 +92,8 @@ standby, no writes on two servers.
 | R-Q20 | Filters and sort orders built at run time from a user's choices: nested and/or to depth 10, up to ten sort keys with empty values last, a sort key looked up in another table, text read as a number or a time | Expressions are data: the application builds them; `try_cast`, `Func::ParseTimestamp`, `nulls_last`, a subquery as a sort key |
 | R-Q21 | Several reads that see one moment of the database | A reading transaction |
 | R-Q22 | Converting between types, failing loudly or giving NULL; a wrong-typed comparison is an error, not an empty result | `cast`, `try_cast`; comparing text with a number is `TypeMismatch` |
+| R-Q23 | A query that names no way in does not read the whole table where its filter is a range of a key: equality on the leading parts of the primary key or of an index, then a range on the next; the same for the query inside a join or a subquery. It answers exactly what it would have, reading every row: the same rows in the same order, or the same error. A way in that is named is read as named, and a query can ask for the whole table | The server chooses by rule when the statement runs (`engine/src/plan.rs`); `Query::whole`; `DATABASE_PLAN=off` |
+| R-Q24 | A sorted page of a table (`order_by`, `limit`) that names no way in is read from an index that is in that order, and the read stops when the page is full, where its rows come out exactly as the sort would leave them | The same choice; rows that tie must come in primary key order |
 
 ## D. Writes
 
@@ -108,6 +112,7 @@ standby, no writes on two servers.
 | R-W11 | Constraint errors the caller can tell apart: unique (with the index's name), foreign key, not-null, check, out of range | `ErrorCode`, `DbError::constraint` |
 | R-W12 | Allocate the next number of a counter atomically, seeding it from the data the first time | An upsert whose inserted value is `scalar(max query)` |
 | R-W13 | Change a whole subtree in one step: trash it, restore what was trashed together, delete it returning what was removed, move it | `Update`/`Delete` over `descendants` |
+| R-W14 | An update or a delete by a filter that names no way in finds its rows as R-Q23 has a query find them, and changes exactly the rows it would have, to the same values, returning the same | Its rows are found by the same function as a query's, all of them before any is written |
 
 ## E. Transactions and concurrency
 
@@ -136,11 +141,24 @@ standby, no writes on two servers.
 | R-O4 | A way to verify the files | `database check` |
 | R-O5 | A fixed memory budget well under what a Postgres of the same job needs, and little CPU when idle | One page cache with a byte limit; no background work when nothing changes |
 | R-O6 | An application on the server's own host reaches it without the network stack | A Unix domain socket beside the TCP port: `DATABASE_SOCKET`, `?socket=` |
-| R-O7 | A slow statement can be seen and understood: how many index entries and rows a query read against how many it returned, on request and, for statements over a threshold, in the server's log (what `EXPLAIN ANALYZE` and `log_min_duration_statement` are used for) | `Db::explain`; `DATABASE_SLOW_MS` |
+| R-O7 | A slow statement can be seen and understood: how many index entries and rows a query read against how many it returned, and by which way in, named by the query or chosen by the server; on request and, for statements over a threshold, in the server's log (what `EXPLAIN ANALYZE` and `log_min_duration_statement` are used for) | `Db::explain`; `DATABASE_SLOW_MS` |
 | R-O8 | The log kept beyond its checkpoints, in a place the operator names, with copies of the data files to apply it to: every acknowledged commit is in that archive or still in a log file of the data directory, whatever the server is killed in the middle of | `DATABASE_ARCHIVE`: a checkpoint copies each log file there, whole and synced, before it removes it; `database base`; `database archive` verifies what is there |
 | R-O9 | A database as it stood at a moment: at a time, or at a commit. It holds every commit acknowledged by then and none made after; a moment the archive cannot give exactly is refused; a restore that fails or is cut short leaves the server as it was | `database recover`: a base and the log after it, applied as recovery applies a log, built aside and renamed into place |
 | R-O10 | An archive that cannot be written (full, unreachable) costs no commit and no availability: commits go on, and the log waits in the data directory until the archive takes it | A log file is removed only once its copy is in the archive |
-| R-O11 | A second server that follows the first: it receives what the first commits and applies it, and answers reads. What it shows is the first server as of one of its commits, whole, and never an earlier one than it showed before | `DATABASE_PRIMARY`: a standby is sent its primary's log as the primary syncs it, writes it to files of its own, and applies whole records as one version |
-| R-O12 | Either server killed, the primary restarted, the network between them cut, the standby left behind: the standby is at every moment a prefix of the primary's history, and has all of it again once the two can talk | The standby's copy of the log is the primary's bytes at the primary's places; it asks from where its copy ends; behind what the primary keeps, it reads the archive or begins again from a base |
-| R-O13 | A standby made the primary by an operator; and no two servers taking writes into one history, whatever is restarted with whatever settings | `database promote`: recovery of the copy, then a new identity. A copy takes no writes until then, because a mark beside its data file says what it is, not the server's settings |
-| R-O14 | How far behind a standby is, said by the server | `database stats`, on the standby: where its copy ends, where the primary's log was when it last said, and how long ago that was |
+| R-O11 | The archive does not grow without end: it holds what restores any moment of the last while, a week unless set otherwise, and what is older goes by itself, as does the history of a database that was dropped that long ago. What it removes never leaves it unable to restore a moment it still claims, whatever the server is killed in the middle of | `DATABASE_ARCHIVE_DAYS`: a base whenever the newest is that old, then everything before the newest base that old is removed, bases first |
+| R-O12 | A second server that follows the first: it receives what the first commits and applies it, and answers reads. What it shows is the first server as of one of its commits, whole, and never an earlier one than it showed before | `DATABASE_PRIMARY`: a standby is sent its primary's log as the primary syncs it, writes it to files of its own, and applies whole records as one version |
+| R-O13 | Either server killed, the primary restarted, the network between them cut, the standby left behind: the standby is at every moment a prefix of the primary's history, and has all of it again once the two can talk | The standby's copy of the log is the primary's bytes at the primary's places; it asks from where its copy ends; behind what the primary keeps, it reads the archive or begins again from a base |
+| R-O14 | A standby made the primary by an operator; and no two servers taking writes into one history, whatever is restarted with whatever settings | `database promote`: recovery of the copy, then a new identity. A copy takes no writes until then, because a mark beside its data file says what it is, not the server's settings |
+| R-O15 | How far behind a standby is, said by the server | `database stats`, on the standby: where its copy ends, where the primary's log was when it last said, and how long ago that was |
+
+## G. Access
+
+| Id | Requirement | How |
+|---|---|---|
+| R-A1 | Several users of one database, each known by a name and a password of its own, from a client of any protocol version and in any of the three languages | A role, named in the greeting after the database: `shop/reader`, `?role=reader` |
+| R-A2 | A user is held to what it was allowed on each table: to read it, to insert into it, to update it, to delete from it, to change its schema. No statement reads or changes a table without the right, by whatever way it comes to the table: a join, a subquery, `returning`, an upsert, a foreign key's check, a delete that cascades, a batch, a prepared statement, a transaction of any kind, `explain`. A refusal does not say whether the table exists | `Rights`, held on a table or on every table; the engine asks at every table a statement comes to |
+| R-A3 | Who may do what is decided by the database's own password or the administrator's, and by no role, whatever it holds; a role is answered no administrative request | `Client::roles`: `create`, `grant`, `revoke`, `drop`; `database role` |
+| R-A4 | Once a revoke, or the dropping of a role, has been answered, no statement that begins runs by what it took: not one a connection kept prepared, not one in a transaction that was open, and no transaction commits a write past it | Rights are part of each version of the database; a role's open reading or optimistic transaction is ended when its role changes |
+| R-A5 | A user that may only read cannot hold up those who write | A named lock takes some right beyond reading |
+| R-A6 | Who may do what is as durable as the rows: there after a crash at any moment, whole or not at all; carried by a dump and restored with it; and gone with the table or the database it was about | Roles are stored in the catalog and changed through the log |
+| R-A7 | A database with one password and no roles is served as it always was, to clients of every version, and is stored as it always was | The database's password may do anything in it; a catalog without roles is the bytes it was |

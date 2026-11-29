@@ -8,14 +8,14 @@
 //!
 //! - what the standby's readers see is the primary as of one of its
 //!   commits, never part of one, and never an earlier one than they saw
-//!   before (R-O11);
+//!   before (R-O12);
 //! - killed before any operation it makes on its disk, the standby
 //!   starts as a prefix of the primary's history and is brought up to
-//!   it by being sent the rest (R-O12);
+//!   it by being sent the rest (R-O13);
 //! - promoted, it is a history of its own that takes writes; killed
 //!   before any operation of its promotion, it is a standby still or a
 //!   promoted database, and never one that would take both its
-//!   primary's log and writes of its own (R-O13).
+//!   primary's log and writes of its own (R-O14).
 //!
 //! The same with real servers and connections cut on purpose is
 //! `server/tests/standby.rs`.
@@ -169,7 +169,7 @@ impl Pair {
     }
 }
 
-// R-O11, R-O14
+// R-O12, R-O15
 #[test]
 fn a_standby_reads_its_primary_as_of_one_commit_and_never_an_earlier_one_than_before() {
     let mut pair = pair(1);
@@ -234,7 +234,7 @@ fn cuts(journal: &[Entry], at: usize, seed: u64) -> Vec<Cut> {
     ]
 }
 
-// R-O12
+// R-O13
 #[test]
 fn a_standby_killed_before_any_operation_of_applying_starts_as_a_prefix_and_is_brought_up() {
     let mut pair = pair(10);
@@ -266,7 +266,7 @@ fn a_standby_killed_before_any_operation_of_applying_starts_as_a_prefix_and_is_b
     assert!(least < pair.made.len() - 10, "the kills left the standby at many places");
 }
 
-// R-O12
+// R-O13
 #[test]
 fn a_standby_follows_its_primary_through_the_primarys_crash_and_restart() {
     let mut pair = pair(20);
@@ -297,7 +297,7 @@ fn a_standby_follows_its_primary_through_the_primarys_crash_and_restart() {
     }
 }
 
-// R-O12
+// R-O13
 #[test]
 fn a_standby_behind_what_its_primary_keeps_is_told_so_and_begins_again_from_a_base() {
     let primary_disk = MemVfs::new();
@@ -336,7 +336,7 @@ fn a_standby_behind_what_its_primary_keeps_is_told_so_and_begins_again_from_a_ba
     verify(&following, &model);
 }
 
-// R-O12
+// R-O13
 #[test]
 fn a_standby_is_begun_from_the_archive_and_reads_there_what_its_primary_no_longer_keeps() {
     // One disk for the primary's files and the archive, which the
@@ -372,9 +372,19 @@ fn a_standby_is_begun_from_the_archive_and_reads_there_what_its_primary_no_longe
     verify(&following, &model);
     // An archive without that history begins nothing.
     assert!(!standby.seed_from_archive("other", &db.uuid()).unwrap());
+    // The history in the archive is the primary's to end. A standby
+    // that drops its copy leaves it there, to be begun from again.
+    drop(following);
+    assert!(standby.drop_copy("test").unwrap());
+    assert_eq!(standby.forget_ended_histories().unwrap(), 0);
+    assert!(standby.seed_from_archive("test", &db.uuid()).unwrap());
+    let again = standby.database("test").unwrap();
+    standby.catch_up_from_archive("test").unwrap();
+    send_all(&db, &again);
+    verify(&again, &model);
 }
 
-// R-O13
+// R-O14
 #[test]
 fn a_standby_started_without_its_primary_is_a_standby_still_until_it_is_promoted() {
     let mut pair = pair(60);
@@ -425,7 +435,7 @@ fn a_standby_started_without_its_primary_is_a_standby_still_until_it_is_promoted
     verify(&promoted, &own);
 }
 
-// R-O13
+// R-O14
 #[test]
 fn a_promotion_killed_before_any_of_its_operations_leaves_a_standby_or_a_promoted_database() {
     let mut pair = pair(70);
@@ -480,7 +490,7 @@ fn a_promotion_killed_before_any_of_its_operations_leaves_a_standby_or_a_promote
     assert!(standbys > 0 && promoted > 0, "{standbys} standbys and {promoted} promoted");
 }
 
-// R-O12
+// R-O13
 #[test]
 fn a_seeding_killed_before_any_of_its_operations_leaves_no_database_or_a_standby() {
     let primary_disk = MemVfs::new();
@@ -518,7 +528,7 @@ fn a_seeding_killed_before_any_of_its_operations_leaves_no_database_or_a_standby
     }
 }
 
-// R-O13
+// R-O14
 #[test]
 fn a_copy_on_its_way_does_not_replace_a_database_made_or_promoted_meanwhile() {
     let primary_disk = MemVfs::new();

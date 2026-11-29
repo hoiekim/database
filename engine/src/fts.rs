@@ -1322,16 +1322,26 @@ mod tests {
         assert!(p.pages.is_empty(), "{} pages leaked", p.pages.len());
     }
 
-    /// Segments of a handful of rows, for as long as this is held: the
-    /// size at which pending rows become a segment is one for the whole
-    /// process, and the tests that need it small must not undo each
-    /// other's.
+    /// A size of segments, for as long as this is held: the size at
+    /// which pending rows become a segment is one for the whole process,
+    /// and the tests whose counts of segments rest on it must not undo
+    /// each other's.
     struct SmallSegments(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
     fn small_segments() -> SmallSegments {
+        segments_of(600)
+    }
+
+    /// Segments of the size the index makes outside tests, for as long as
+    /// this is held: for a test whose counts of segments rest on it.
+    fn default_segments() -> SmallSegments {
+        segments_of(256 * 1024)
+    }
+
+    fn segments_of(bytes: u64) -> SmallSegments {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let held = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        set_pending_bytes(600);
+        set_pending_bytes(bytes);
         SmallSegments(held)
     }
 
@@ -1486,6 +1496,7 @@ mod tests {
 
     #[test]
     fn many_rows_keep_few_segments_and_lose_their_dead() {
+        let _size = default_segments();
         let mut rng = Rng::new(7);
         let mut p = MemPages::new();
         let mut root = NO_PAGE;
