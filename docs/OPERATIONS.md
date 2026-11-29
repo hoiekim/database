@@ -389,7 +389,8 @@ keeps. It takes it
 
 Then it asks the primary for the log from where the base, or the
 archive, ends, and is sent it from there on for as long as the two are
-connected. A standby reads the archive and writes nothing there.
+connected. For as long as it is a standby it reads the archive and
+writes nothing there.
 
 ### What the primary guarantees, and what it does not
 
@@ -481,6 +482,17 @@ had been sent, and becomes a database of that server's own, which takes
 writes. Point the applications at it. Then take `DATABASE_PRIMARY` out
 of its settings; until then it goes on looking at its old primary and
 leaves the promoted databases alone.
+
+**A promoted database keeps its log in the archive, if the server has
+one.** It is a new history, so it writes a base and then its log files
+to a directory of its own under `DATABASE_ARCHIVE`, as any database of
+a server with an archive does. A standby that was given the primary's
+archive to read needs it writable from the moment it is promoted, or
+another directory in `DATABASE_ARCHIVE` before it is: an archive that
+cannot be written is no obstacle to the promotion or to commits, but
+the promoted database's log files then stay in its data directory
+until it can ("When the archive cannot be written"), on the one disk
+that now matters.
 
 What was acknowledged on the old primary and not yet sent is not on the
 promoted server (see above). If the old primary's disk still exists,

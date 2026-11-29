@@ -384,6 +384,7 @@ impl Engine {
     /// the old database or the new one.
     pub(crate) fn replace_database(&self, temp: &str, name: &str) -> Result<()> {
         check_database_name(name)?;
+        let _one = self.inner.recovering.lock().unwrap();
         let built = self.inner.dbs.lock().unwrap().remove(temp).ok_or_else(|| Error::Db(DbError::not_found(format!("no database {temp:?}"))))?;
         built.checkpoint()?;
         built.retire();
@@ -422,18 +423,20 @@ impl Engine {
 
     /// Begins a database that follows another server's, from a base of
     /// it that the caller feeds in as the primary sends it: see `Seed`.
+    ///
+    /// For as long as the base arrives, no database is restored from
+    /// the archive and none is promoted: those are the other things
+    /// that give a data file a name, and one of them at a time does.
     pub fn seed(&self, name: &str) -> Result<Seed<'_>> {
         check_database_name(name)?;
+        let one = self.inner.recovering.lock().unwrap();
         if self.inner.dbs.lock().unwrap().contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
         let temp = format!("{name}{RECOVERING}");
-        // Log files left by an earlier database of this name are not
-        // the primary's.
-        wal::remove_logs(&*self.inner.vfs, &self.inner.dir, name, |_| true)?;
         let file = self.inner.vfs.open(&data_path(&self.inner.dir, &temp), true)?;
         file.set_len(0)?;
-        Ok(Seed { engine: self, name: name.to_string(), temp, file, written: 0, hasher: crc32fast::Hasher::new(), held: Vec::new() })
+        Ok(Seed { engine: self, name: name.to_string(), temp, file, written: 0, hasher: crc32fast::Hasher::new(), held: Vec::new(), _one: one })
     }
 
     /// Begins a database that follows another server's from the
@@ -452,25 +455,66 @@ impl Engine {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
         let temp = format!("{name}{RECOVERING}");
-        wal::remove_logs(&*self.inner.vfs, &self.inner.dir, name, |_| true)?;
         self.build_from_archive(&archive, &history, Moment::End, &temp, false)?;
-        self.install_following(&temp, name)?;
+        self.install_following(&temp, name, None)?;
         Ok(true)
     }
 
     /// Gives the data file built as `temp` the name `name`, marked as a
-    /// database that follows, and opens it so.
-    fn install_following(&self, temp: &str, name: &str) -> Result<()> {
+    /// database that follows, and opens it so. `log` is the log file
+    /// that continues from it and the uuid it is of, where the copy of
+    /// the primary's log is to begin at a file of that number; without
+    /// it the copy begins where the data file says.
+    ///
+    /// The name must be free, and is looked at here, with the engine's
+    /// list of databases held until the copy is in it: a base takes a
+    /// while to arrive, and a database made under the name meanwhile,
+    /// by `create` or by anything else, is not a standby's to replace.
+    fn install_following(&self, temp: &str, name: &str, log: Option<(u64, [u8; 16])>) -> Result<()> {
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
-        // The mark first: without it the file would be a database of
-        // this server's own, that takes writes.
+        let mut dbs = self.inner.dbs.lock().unwrap();
+        if dbs.contains_key(name) || vfs.exists(&data_path(dir, name)) {
+            drop(dbs);
+            let _ = vfs.remove(&data_path(dir, temp));
+            let _ = wal::remove_logs(vfs, dir, temp, |_| true);
+            return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} was made on this server while a copy of the primary's was on its way, and is left as it is")));
+        }
+        // Log files left by an earlier database of this name are not
+        // the primary's.
+        wal::remove_logs(vfs, dir, name, |_| true)?;
+        if let Some((generation, uuid)) = log {
+            let file = vfs.open(&wal::wal_path(dir, name, generation), true)?;
+            file.set_len(0)?;
+            file.write_at(&wal::file_header(generation, &uuid), 0)?;
+            file.sync()?;
+        }
+        // The mark before the name: without it the file would be a
+        // database of this server's own, that takes writes.
         self.inner.set_mark(name, FOLLOWING)?;
         vfs.rename(&data_path(dir, temp), &data_path(dir, name))?;
         wal::remove_logs(vfs, dir, temp, |_| true)?;
         vfs.sync_dir(dir)?;
         let db = self.inner.adopt(self.inner.open(name)?);
-        self.inner.dbs.lock().unwrap().insert(name.to_string(), db);
+        dbs.insert(name.to_string(), db);
         Ok(())
+    }
+
+    /// Drops a database if it is a copy of another server's, and says
+    /// whether it was: for a standby that begins a copy again. The
+    /// check and the removal are of one database: a copy that was
+    /// promoted meanwhile, or dropped and made anew, is not touched.
+    pub fn drop_copy(&self, name: &str) -> Result<bool> {
+        let _one = self.inner.recovering.lock().unwrap();
+        let Ok(db) = self.database(name) else { return Ok(false) };
+        if db.followed().is_none() {
+            return Ok(false);
+        }
+        self.take(name, &db)?;
+        db.retire();
+        Database::destroy(&*self.inner.vfs, &self.inner.dir, name)?;
+        self.inner.vfs.remove(&self.inner.mark_path(name))?;
+        self.inner.vfs.sync_dir(&self.inner.dir)?;
+        Ok(true)
     }
 
     /// Gives a following database what the archive holds of its
@@ -504,6 +548,10 @@ impl Engine {
     /// last commit it was sent, under a new uuid: from here it takes
     /// writes and follows nothing. Returns what it was and is.
     pub fn promote(&self, name: &str) -> Result<String> {
+        // The database is out of the engine's list while it is
+        // recovered. Nothing that would give the name to another data
+        // file meanwhile (a standby's new copy, a restore) runs beside.
+        let _one = self.inner.recovering.lock().unwrap();
         let db = self.database(name)?;
         let Some(followed) = db.followed() else {
             return Err(Error::db(ErrorCode::InvalidRequest, format!("database {name:?} follows no other: there is nothing to promote")));
@@ -856,6 +904,7 @@ pub struct Seed<'a> {
     hasher: crc32fast::Hasher,
     /// The last bytes fed, which may be the trailer.
     held: Vec<u8>,
+    _one: std::sync::MutexGuard<'a, ()>,
 }
 
 impl Seed<'_> {
@@ -883,18 +932,17 @@ impl Seed<'_> {
                 return Err(bad());
             }
             self.file.sync()?;
-            // The log file that continues from the base, empty: it is
-            // where the copy of the primary's log begins.
-            let log = vfs.open(&wal::wal_path(dir, &self.name, base.generation), true)?;
-            log.set_len(0)?;
-            log.write_at(&wal::file_header(base.generation, uuid), 0)?;
-            log.sync()?;
-            Ok(())
+            Ok(base.generation)
         })();
-        if let Err(e) = checked {
-            let _ = vfs.remove(&data_path(dir, &self.temp));
-            return Err(e);
-        }
-        self.engine.install_following(&self.temp, &self.name)
+        let generation = match checked {
+            Ok(generation) => generation,
+            Err(e) => {
+                let _ = vfs.remove(&data_path(dir, &self.temp));
+                return Err(e);
+            }
+        };
+        // The log file that continues from the base, empty, is where
+        // the copy of the primary's log begins.
+        self.engine.install_following(&self.temp, &self.name, Some((generation, *uuid)))
     }
 }

@@ -270,16 +270,11 @@ async fn behind(state: &Arc<State>, name: &str, told: DbError) -> Result<Ended, 
         return Ok(Ended::Again("behind what the primary keeps: read on from the archive".into()));
     }
     let (engine_state, of) = (state.clone(), name.to_string());
-    let dropped = blocking(move || {
-        // Only a copy is dropped: never a database that takes writes.
-        match engine_state.engine.database(&of) {
-            Ok(db) if db.followed().is_some() => engine_state.engine.drop_database(&of),
-            _ => Ok(()),
-        }
-    })
-    .await?;
+    // Only a copy is dropped, and by one look at it: never a database
+    // that takes writes, were it promoted this very moment.
+    let dropped = blocking(move || engine_state.engine.drop_copy(&of)).await?;
     match dropped {
-        Ok(()) => Ok(Ended::Again(format!("behind what the primary keeps ({}), and the archive does not reach: the copy is begun again from a base", told.message))),
+        Ok(_) => Ok(Ended::Again(format!("behind what the primary keeps ({}), and the archive does not reach: the copy is begun again from a base", told.message))),
         Err(e) => Ok(Ended::Again(format!("behind what the primary keeps, and the copy could not be dropped to begin again: {e}"))),
     }
 }

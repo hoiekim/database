@@ -361,6 +361,8 @@ async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primar
     let next = Arc::new(AtomicI64::new(1));
     let acknowledged: Arc<Mutex<Vec<(i64, i64)>>> = Arc::default();
     let standby = Process::start(standby_dir.path(), standby_port, &standby_settings).await;
+    // The standby answers before it has its copy: wait for the copy.
+    caught_up(&primary, &standby, "begun from a base").await;
     let (stop, tasks) = load(&primary, Some(&standby), &next, &acknowledged, 40).await;
     ended(stop, tasks).await;
     let held = caught_up(&primary, &standby, "before the primary is lost").await;

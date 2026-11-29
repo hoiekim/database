@@ -517,3 +517,60 @@ fn a_seeding_killed_before_any_of_its_operations_leaves_no_database_or_a_standby
         }
     }
 }
+
+// R-O13
+#[test]
+fn a_copy_on_its_way_does_not_replace_a_database_made_or_promoted_meanwhile() {
+    let primary_disk = MemVfs::new();
+    let primary = start(&primary_disk, primary_options());
+    let db = create(&primary);
+    let (mut model, mut made) = (Model::new(), vec![Model::new()]);
+    workload(&db, 90, 6, &mut model, &mut made);
+    // A base is on its way to a server that has no database of the name.
+    let disk = MemVfs::new();
+    let engine = Arc::new(start(&disk, standby_options()));
+    let mut base = Vec::new();
+    let (_, _pin) = db.base_to(&mut |bytes| {
+        base.extend_from_slice(bytes);
+        Ok(())
+    })
+    .unwrap();
+    // While it arrives nothing is promoted or restored beside it: a
+    // promotion waits for the seeding to end, one way or the other.
+    let mut seed = engine.seed("test").unwrap();
+    seed.feed(&base[..base.len() / 2]).unwrap();
+    // A database is made under the name before the base is whole.
+    let own = create(&engine);
+    let mut txn = own.begin_write(WAIT, false).unwrap();
+    let item = Item { owner: 1, name: "made here".into(), body: String::new(), tags: Vec::new() };
+    txn.insert(&insert_of(7, &item), None).unwrap();
+    txn.commit().unwrap();
+    seed.feed(&base[base.len() / 2..]).unwrap();
+    let refused = seed.finish(&db.uuid()).unwrap_err();
+    assert!(matches!(&refused, Error::Db(e) if e.code == ErrorCode::AlreadyExists), "{refused}");
+    // It is what it was: this server's own, with its row, taking writes.
+    let still = engine.database("test").unwrap();
+    assert!(Arc::ptr_eq(&still, &own) && still.followed().is_none());
+    verify(&still, &Model::from([(7, item.clone())]));
+    assert!(!engine.drop_copy("test").unwrap(), "a database of its own is no copy to drop");
+    verify(&engine.database("test").unwrap(), &Model::from([(7, item)]));
+    drop((still, own));
+    engine.drop_database("test").unwrap();
+
+    // The same for a copy that is promoted: a standby that would begin
+    // the copy again finds a database there, and one that would drop a
+    // copy it thinks is behind finds none to drop.
+    let mut seed = engine.seed("test").unwrap();
+    seed.feed(&base).unwrap();
+    seed.finish(&db.uuid()).unwrap();
+    let promoting = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.promote("test"))
+    };
+    promoting.join().unwrap().unwrap();
+    assert!(matches!(engine.seed("test"), Err(Error::Db(e)) if e.code == ErrorCode::AlreadyExists));
+    assert!(!engine.drop_copy("test").unwrap());
+    let promoted = engine.database("test").unwrap();
+    assert!(promoted.followed().is_none());
+    verify(&promoted, &model);
+}
