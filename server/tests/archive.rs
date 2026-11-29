@@ -225,9 +225,12 @@ async fn a_server_killed_under_load_is_restored_from_its_archive_to_moments_of_t
                 assert!(!held.contains_key(id), "moment {i}: batch {id} was sent after it and is there");
             }
         }
-        // A moment of the load: something was committed before it, and,
-        // unless the last kill followed it at once, something after.
-        assert!(!held.is_empty() && (held.len() < live.len() || i + 1 == moments.len()), "moment {i} is a moment of the load");
+        // A moment of the load: something was committed before it, and
+        // something after. The last round is killed as soon as its
+        // second moment is noted, and where commits are quick both of
+        // its moments are noted between two looks at the count: nothing
+        // need have been committed after either.
+        assert!(!held.is_empty() && (held.len() < live.len() || i + 2 >= moments.len()), "moment {i} is a moment of the load: {} batches of {}", held.len(), live.len());
         then.admin().check().await?;
     }
     // The database restored from is as it was throughout.
