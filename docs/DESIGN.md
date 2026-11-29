@@ -55,7 +55,7 @@ A database named `shop` is three kinds of file in the data directory:
 ```text
 shop.db             pages of 8 KiB
 shop.wal-0000000007 the log of commits since the last checkpoint
-ACCESS              every database's password hash (one file for the server)
+ACCESS              every database's password hash (one file for the server); roles are in each database
 LOCK                held while a server has the directory open
 ```
 
@@ -98,13 +98,31 @@ Pages are held in three places:
   (to pages nothing refers to yet), so a huge transaction does not need
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
-  durable; the next checkpoint writes them.
+  durable; the next checkpoint writes them. When too many wait, the
+  committing writer writes them to the file early, so that they can
+  leave memory. A dirty page may be freed while that writing is under
+  way, and nothing can read it any more; its number is still not given
+  out until the writing is over. A fork, or the merging of full-text
+  segments, writes its own pages to the file without the write lock: one
+  given that number could write it first, and the late write of the old
+  page would then stand in the file where the new one should be.
 - **The cache**: clean pages read from the file, shared by all databases,
   with a byte budget (`DATABASE_CACHE_MB`, 32 by default) and CLOCK
   eviction. Every query passes through the same few pages at the top of
   each tree, so finding a page there takes no lock that another reader
   could hold: a lookup only reads its part of the cache, and a query
   keeps the upper pages it has met at hand for its next row.
+
+In the server, the memory of a page in any of the three comes from a
+pool of page-sized slots (`server/src/memory/pages.rs`), not from the C
+library's per-thread pools. A page lives as long as the cache keeps it,
+and in those pools it was allocated among the short-lived memory of the
+request that read or wrote it; once that was freed, the page still in
+use kept the pool around it from shrinking, and under a bulk load the
+library's pools held two to three times what was in use. A slot freed
+is taken again before more memory is mapped, so the pool holds at most
+the most pages that were in use at once, and a trim gives the memory of
+free slots beyond 4 MB back to the system.
 
 ### Trees (`btree.rs`)
 
@@ -396,6 +414,16 @@ list); the filter; grouping; ordering; offset and limit; the selected
 values. With no `order_by` the pipeline stops as soon as the limit is
 reached, which is what makes "the newest 50" cost 50 rows.
 
+A row read by a scan is lent to the rest of the pipeline, never given:
+what is kept of it is the values made from it. So a scan copies each
+row out of its page into one buffer, which it takes back for the next
+row. And where a query reads one table, with no join and no `each`, a
+name among the selected items can mean nothing but that table's
+column: each item is worked out once for the whole query (`Pick`), a
+column by its place, a function that can answer from part of a large
+value by the column it reads, and the rest evaluated as written, row
+by row.
+
 **What a statement read is counted as it reads**: an entry for each
 index entry a range or a tree walk gives and each hit of a search, a
 row for each row read from a table, by any path. A statement's cost is
@@ -587,7 +615,7 @@ read off the statement alone, since it depends on which indexes exist;
 and an application that relied on a whole-table read's timing, or on
 its failing by deadline, sees that change. Two things answer that. A
 query can say it wants the whole table, `Query::whole()` (a way in of
-its own on the wire, from protocol version 6), and is then never chosen
+its own on the wire, from protocol version 7), and is then never chosen
 for. And a server started with `DATABASE_PLAN=off` chooses for nobody,
 which is also how a client of an older protocol version gets the old
 behaviour.
@@ -694,7 +722,14 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
   log it syncs it itself, once, and otherwise it is told by whoever is.
   Only when its version is on disk and published does the client hear.
   A commit that put nothing in the log (it changed only tables that
-  need not survive a crash) is published at once.
+  need not survive a crash) is published at once. Where the pool has
+  one thread (one CPU), the commit that syncs first hands the thread's
+  other connections to another thread, and syncs where it is: otherwise
+  none of them could read a request or write a record while the sync
+  runs, and each commit would take a sync of its own. The hand-over
+  happens while the disk works and the CPU would be idle; with more
+  threads than one, the others serve meanwhile and nothing is handed
+  over.
 
 **What a small request costs is mostly not the engine**: the trip
 through the network stack, decoding the request into a tree of
@@ -738,6 +773,85 @@ from the environment and may do anything). The protocol is not
 encrypted: the server is meant for a private network, such as the one
 between an application's containers.
 
+### Roles (`catalog.rs`, `write.rs`, `exec.rs`, `session/role.rs`)
+
+A database's own password may do anything in it. Beside it a database
+may have **roles**: each a name, a password of its own, and rights on
+tables (`PROTOCOL.md`, "Roles", has the list of what each statement
+needs). Three decisions shape the code.
+
+**Roles are part of the catalog.** A version of the database is its
+tables and, with them, who may do what to them. So a change of rights
+is a commit like any other: one writer at a time makes it, the log
+holds it (one record per role changed, the role whole), it is answered
+when it is durable, a reader sees it whole or not at all, a rollback or
+a savepoint undoes it with the rest, a checkpoint stores it with the
+tables, and a dump carries it. Nothing about rights is kept anywhere
+else, so nothing about them can disagree with the tables after a crash:
+`engine/tests/faults.rs` changes roles through its workload and
+compares them, with the rows, after every cut. The rights held on a
+table are removed in the transaction that drops the table, and by
+replaying the same record, so a table made later under the same name
+is one nobody was granted. A catalog without roles is stored as the
+bytes it always was.
+
+**The engine asks, at the table.** A transaction is given the role its
+statements run as, and every place where a statement comes to a table
+asks whether the role may: `exec::table_of`, through which a query
+reads its own table, each table it joins and the table of every
+subquery in any of its expressions; the statements `insert`, `update`,
+`delete` and `ddl` of a writing transaction; the check of a foreign
+key's parent; and, before a delete looks at a row, the tables its rows
+can take with them. There is no walk over a statement beforehand that
+lists the tables it will touch: such a list would have to be kept true
+to every expression that can hold a query, and one that was missed
+would be a hole. Asked where the table is opened, a way to a table
+that is added later is asked too. The price is that a read is refused
+when the statement comes to it: a subquery that no row calls for reads
+nothing and is not refused. A delete is not left to that, because what
+it removes by cascade should not depend on which rows it finds. The
+log's replay and the loading of a dump run as no role, and are asked
+nothing. The question is asked before the table is looked for, so the
+answer is the same for a table that does not exist. And a refusal names
+only tables the role could know of: the one its statement named, and
+the ones that table's definition names. A table that points at the
+statement's own (which a definition does not say) is named in a refusal
+only to a role that holds some right on it.
+
+**The session cannot begin a transaction any other way.** Every
+transaction a connection's statements run in is begun through `As`,
+the database as that connection may use it, whose `begin_read`,
+`begin_write` and `begin_fork` stand in front of the database's own and
+give the transaction the connection's role. A statement on its own, a
+batch, a bulk load, a prepared statement, an `explain`, a fork run
+again at its commit: each begins its transaction there, so none has a
+check of its own to forget. A role's rights are those of the version
+its transaction is on. For a statement on its own, a batch and an
+exclusive transaction that is the newest, so a revoke that was answered
+binds them. A reading or an optimistic transaction stays on the version
+it began at, and would go on by the rights of that version; so the
+session compares the role as it was then with the role as it is, before
+each statement, and ends the transaction if what the role holds has
+changed. (A role is the same allocation in every version from one
+change of it to the next, so the comparison is mostly of two pointers;
+where they differ the rights themselves are compared, so that a change
+of the role's password alone ends nothing.) An optimistic transaction that
+wrote cannot commit past a change of rights in any case: the change is
+a commit, so the fork is run again on the newest version, as its role
+now is.
+
+A role is named in the greeting's `database`, after a `/` that no
+database's name can hold: every client of every protocol version has
+that field, so every one can connect as a role, and a server from
+before roles answers such a greeting as it answers any database it does
+not have. The password sent with a role's name is compared with the
+role's alone, the administrator's not at all. A role's password is
+stored in the catalog as the database's is stored in `ACCESS`: a salt
+and a SHA-256.
+
+A connection that is not a role's pays for none of this but a branch
+where a table is opened.
+
 Given a path, the server also listens on a **Unix domain socket**
 there. A connection is served the same whichever way it came (the
 session is written over any pair of byte streams), and is asked for the
@@ -767,17 +881,16 @@ requests (an exclusive transaction) never waits for the budget, since
 whoever holds the budget may be waiting for that turn: it takes what is
 free of its share, which may be less than the share or nothing, and
 runs. As a large request is answered, the memory it held is
-handed back to the system, at most five times a second; left in the
-allocator's pool of the thread that decoded it, it was most of what the
-server held during a bulk load. Only the GNU C library keeps such pools
-and is asked to (`memory.rs`); built for any other, the server has the
-budget alone.
+handed back to the system, at most five times a second, rather than
+left in the allocator's pool of the thread that decoded it. Only the GNU
+C library keeps such pools and is asked to (`memory.rs`); built for any
+other, the server has the budget alone.
 
 ## Dump and restore (`dump.rs`)
 
 A dump is a stream: a header, then for each database its name and
-password hash, each table's definition and rows in batches, and a
-closing record with counts; every record carries a CRC, and the stream
+password hash, each table's definition and rows in batches, its roles
+if it has any, and a closing record with counts; every record carries a CRC, and the stream
 ends with a count of databases. It is taken from one snapshot per
 database, so it is consistent however long it takes and writers are not
 held up.
