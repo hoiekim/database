@@ -598,6 +598,18 @@ callgrind, as the difference between a run of 3,000 inserts and one of
 | Memory held at the end | 6.3 MB | 6.3 MB | 6.2 MB |
 | Seconds | 3.7 | 3.6 | 3.7 |
 
+| The server at rest | Before the archive existed | With this, no archive | With an archive |
+|---|---:|---:|---:|
+| The binary | 3,427,304 bytes | 3,514,720 bytes | the same |
+| Memory of its own when idle (heap and stacks) | 360 kB | 368 kB | 368 kB |
+| Idle resident memory in all | 4.5 to 4.6 MB | 5.1 to 5.4 MB | 5.0 MB |
+
+The binary is 87 kB larger. An idle server holds the memory of its own
+that it held; what its resident size gains, half a megabyte, is pages
+of the larger binary that the system has mapped in from the file, which
+it shares with the file cache and takes back when it wants them (four
+starts of each build, an empty data directory, read after two seconds).
+
 **Without an archive** the commit path has seven instructions it did
 not have: two tests of whether to stamp and one of whether the commit
 is the first since a checkpoint. The rest of the 80 is the compiler

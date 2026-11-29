@@ -243,7 +243,10 @@ database recover shop --replace                  # the end of the archive, over 
   the disk at that instant are in.
 - **A position**, `file:byte`, as `database archive --commits` prints
   beside each commit's time and size: every commit up to that one.
-  This is the handle for "everything before that one statement".
+  This is the handle for "everything before that one statement". It
+  must be a position that is printed there, or the one `stats` gives
+  for the newest commit: a byte at which no commit ends is refused
+  rather than taken for the commit before it.
 - **`end`**: every commit the archive holds.
 
 `--as` names the database to make; without it the database is restored
@@ -267,7 +270,7 @@ exactly what was asked for:
 - a time later than the archive is known to be whole up to, which is
   when its last log file was closed: run `database checkpoint` on the
   running server first, or ask for `end`;
-- a position the archive does not reach;
+- a position the archive does not reach, or at which no commit ends;
 - a base that is damaged, or a log file on the way that is missing,
   damaged, or does not end where the next one says it ended;
 - a database of the target's name that exists, without `--replace`;
@@ -331,9 +334,15 @@ moments, remove a history's files older than a base you keep: that
 base and every `wal-` file numbered from it on are all a restore needs.
 A history whose database is gone can be removed whole.
 
-The archive takes the room of the log, which with an archive is nine
-bytes longer for each commit (its time), and each base the size of its
-data file. A commit costs the server the reading of a clock
+**Disk.** Every log file is written twice: once in the data directory,
+as ever, and once in the archive at the checkpoint that passes it. The
+copy in the data directory then goes, so the data directory is no
+larger for it while the archive works; the archive grows by the size of
+the log, for as long as nothing is removed from it, and by a data file
+for each base. On one small disk that holds both, that is the log of
+all time beside the data: put the archive elsewhere, or remove what is
+older than a base on a schedule. The log itself is nine bytes longer
+for each commit (its time). A commit costs the server the reading of a clock
 and nine bytes of log; the copying is done at checkpoints, beside the
 writers, and is two syncs on the archive for each log file, not for
 each commit. A base is copied with checkpoints of that database held

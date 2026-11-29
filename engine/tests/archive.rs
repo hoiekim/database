@@ -206,10 +206,103 @@ fn a_database_is_restored_as_it_stood_at_each_commit_it_made() {
     // The database itself is as it was, and takes commits.
     let db = engine.database("test").unwrap();
     verify(&db, &model);
-    // A position between two commits is the commit before it.
+    // A position at which no commit ends names no moment: between two
+    // commits, or past the last of its file.
     let (generation, offset) = made[made.len() - 2].position;
-    let between = if made[made.len() - 1].position.0 == generation { Moment::Position { generation, offset: offset + 1 } } else { Moment::Position { generation, offset: u64::MAX } };
-    verify(&restore(&engine, between, "then"), &made[made.len() - 2].model);
+    for nowhere in [offset + 1, offset - 1, u64::MAX] {
+        let refused = engine.recover_database("test", Moment::Position { generation, offset: nowhere }, "nowhere", false).unwrap_err().to_string();
+        assert!(refused.contains("no commit ends at byte"), "{refused}");
+    }
+    assert!(engine.database("nowhere").is_err());
+}
+
+// R-O9
+#[test]
+fn an_archive_that_took_part_of_what_was_kept_for_it_restores_no_time_it_does_not_hold() {
+    let vfs = MemVfs::new();
+    let engine = start(&vfs);
+    let db = create(&engine);
+    let put = |id: i64| {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        txn.insert(&insert_of(id, &Item { owner: 0, name: format!("row {id}"), body: String::new(), tags: Vec::new() }), None).unwrap();
+        txn.commit().unwrap();
+        db.log_position()
+    };
+    let ids = |db: &Arc<Database>| read_model(db).keys().copied().collect::<Vec<i64>>();
+    put(1);
+    db.checkpoint().unwrap();
+    // The archive is away while two log files fill and are passed.
+    vfs.set_plan(Some(Box::new(|op| if in_archive(op) { Fault::Fail(std::io::ErrorKind::NotConnected) } else { Fault::None })));
+    let second = put(2);
+    db.checkpoint().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let third = put(3);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let after_third = database_protocol::time::now_micros();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    db.checkpoint().unwrap();
+    // It comes back and takes the first of them, and not the second.
+    let refused = format!("{}/wal-{:010}", history(&vfs), third.0);
+    vfs.set_plan(Some(Box::new(move |op| if in_archive(op) && op.path.to_string_lossy().contains(&refused) { Fault::Fail(std::io::ErrorKind::NotConnected) } else { Fault::None })));
+    db.checkpoint().unwrap();
+    let listing = archive_of(&vfs).list(&history(&vfs)).unwrap();
+    assert!(listing.logs.contains(&second.0) && !listing.logs.contains(&third.0), "{listing:?}");
+    // A time after the third row was committed is not one the archive
+    // can give: it does not hold that row, and does not say it does.
+    let refused = engine.recover_database("test", Moment::Time(after_third), "then", false).unwrap_err().to_string();
+    assert!(refused.contains("is the whole of what was committed up to"), "{refused}");
+    // What it holds, it gives.
+    assert_eq!(ids(&restore(&engine, Moment::End, "then")), [1, 2]);
+    assert_eq!(ids(&restore(&engine, Moment::Position { generation: second.0, offset: second.1 }, "then")), [1, 2]);
+    // Whole again, it gives that time with the row.
+    vfs.set_plan(None);
+    db.checkpoint().unwrap();
+    assert_eq!(ids(&restore(&engine, Moment::Time(after_third), "then")), [1, 2, 3]);
+}
+
+// R-O2
+#[test]
+fn a_drop_that_waited_does_not_remove_a_database_made_under_the_name_meanwhile() {
+    let vfs = MemVfs::new();
+    let engine = Arc::new(start(&vfs));
+    let db = create(&engine);
+    // A transaction holds the database, so that a drop waits to make
+    // the database's last checkpoint for the archive.
+    let holding = db.begin_write(WAIT, false).unwrap();
+    drop(db);
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let engine = engine.clone();
+            std::thread::spawn(move || engine.drop_database("test"))
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(holding);
+    let outcomes: Vec<_> = waiting.into_iter().map(|drop| drop.join().unwrap()).collect();
+    // One of the two dropped it. The other finds the name gone, or
+    // given away, and removes nothing.
+    assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1, "{outcomes:?}");
+    assert!(engine.database("test").is_err());
+    // And a database made under the name while a drop of the old one
+    // still waits is not that drop's to remove.
+    let old = create(&engine);
+    let holding = old.begin_write(WAIT, false).unwrap();
+    let late = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.drop_database("test"))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let first = {
+        let engine = engine.clone();
+        std::thread::spawn(move || engine.drop_database("test"))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(holding);
+    drop(old);
+    let (late, first) = (late.join().unwrap(), first.join().unwrap());
+    assert!(late.is_ok() != first.is_ok(), "{late:?} {first:?}");
+    let new = create(&engine);
+    verify(&new, &Model::new());
 }
 
 /// Every commit the archive holds of `test`: where its record ends and
