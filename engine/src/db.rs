@@ -853,10 +853,14 @@ impl Database {
                 }
             }
         }
-        // Every file before `generation` was full before the moment the
-        // data file's checkpoint was made, or the start found: no commit
-        // in one of them is later than that.
-        let sealed = self.moment.load(Ordering::Relaxed);
+        // The moment the file being written was begun: what the file
+        // before it is sealed with. An older file was closed at a moment
+        // nobody kept, and is sealed with the time of its own last
+        // commit. Were it given this moment too, and the archive then
+        // refused the file after it, the archive would end with a seal
+        // later than commits it does not hold, and would restore a time
+        // in between without them.
+        let closed = self.moment.load(Ordering::Relaxed);
         let mut removed = false;
         while let Some(&local) = locals.first() {
             match progress.chain {
@@ -866,7 +870,7 @@ impl Database {
                 // Copied already, or from before the base.
                 Chain::Next(next) if local < next => {}
                 Chain::Next(next) if local == next => {
-                    let copied = self.vfs.open(&wal::wal_path(&self.dir, &self.name, local), false).map_err(Error::Io).and_then(|file| archive.put_log(history, &uuid, local, &*file, sealed));
+                    let copied = self.vfs.open(&wal::wal_path(&self.dir, &self.name, local), false).map_err(Error::Io).and_then(|file| archive.put_log(history, &uuid, local, &*file, (local + 1 == generation).then_some(closed)));
                     if let Err(e) = copied {
                         refused = Some(said(e));
                         break;

@@ -42,9 +42,11 @@
 //!
 //! **A log file's copy** is its header and its records: the room the file
 //! was grown by is left out, and so is a tail a crash tore, which was
-//! never acknowledged. After them comes a **seal**: a time, taken when
-//! the next file was begun, that no commit in this file was made after
-//! and none in a later file before. The archive ends with a seal, and so
+//! never acknowledged. After them comes a **seal**: a time that no
+//! commit in this file was made after and every commit in a later file
+//! was. It is the moment the next file was begun, where the copy is made
+//! by the checkpoint that began it, and otherwise the time of the file's
+//! own last commit. The archive ends with a seal, and so
 //! knows up to what time it is the whole of what was committed, which
 //! its last commit's time alone would not say. The copy reads as the
 //! file does (`wal::replay_file`).
@@ -67,6 +69,10 @@ use crate::wal::{self, Commit, End, Replayed};
 const WRITING: &str = "--writing";
 const BASE_MAGIC: &[u8; 8] = b"dbbase01";
 const TRAILER_LEN: u64 = 40;
+/// What a seal says of a file that holds no commit with a time, when
+/// nobody knows when it was closed: a time before any commit, by which
+/// nothing is claimed.
+const NO_TIME: i64 = 1;
 /// How much of a file is read and written at a time.
 const CHUNK: usize = 1 << 20;
 
@@ -259,12 +265,21 @@ impl Archive {
     /// header and the records that check. What follows them is room the
     /// file was grown by, or the tail of a crash.
     ///
-    /// The copy ends with a seal: `sealed` is a time no commit in the
-    /// file was made after and none in a later file before. It is how
-    /// the archive knows, of a time after its last commit, that nothing
-    /// was committed between the two.
-    pub fn put_log(&self, history: &str, uuid: &[u8; 16], generation: u64, local: &dyn File, sealed: i64) -> Result<()> {
-        let read = wal::replay_file(local, uuid, generation, &mut |_| Ok(()))?;
+    /// The copy ends with a seal: a time no commit in the file was made
+    /// after, and every commit in a later file was. It is how the
+    /// archive knows, of a time after its last commit, that nothing was
+    /// committed between the two. `closed` is the moment the next file
+    /// was begun, for whoever knows it: that is the latest time a seal
+    /// can say. Without it the seal is the time of the file's own last
+    /// commit, which says less and is as true: a later file's commits
+    /// are all after the moment this one was closed (`Wal::moment`).
+    pub fn put_log(&self, history: &str, uuid: &[u8; 16], generation: u64, local: &dyn File, closed: Option<i64>) -> Result<()> {
+        let mut last = NO_TIME;
+        let read = wal::replay_file(local, uuid, generation, &mut |commit| {
+            last = last.max(commit.time.unwrap_or(NO_TIME));
+            Ok(())
+        })?;
+        let sealed = closed.unwrap_or(last).max(NO_TIME);
         self.put(history, &log_file(generation), &mut |out| {
             let mut at = read.at;
             if at == 0 {

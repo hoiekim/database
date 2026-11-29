@@ -278,7 +278,7 @@ impl Engine {
         if self.has_archive() && !db.has_failed() {
             db.checkpoint_archived(LAST_CHECKPOINT_WAIT)?;
         }
-        self.inner.dbs.lock().unwrap().remove(name);
+        self.take(name, &db)?;
         db.retire();
         Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
     }
@@ -305,7 +305,7 @@ impl Engine {
             // on disk until the rename replaces it; and with an archive,
             // its history is there to its last commit.
             old.checkpoint_archived(Duration::from_secs(3600))?;
-            self.inner.dbs.lock().unwrap().remove(name);
+            self.take(name, &old)?;
             old.retire();
         }
         crate::wal::remove_logs(vfs, dir, name, |_| true)?;
@@ -315,6 +315,20 @@ impl Engine {
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
         let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
         self.inner.dbs.lock().unwrap().insert(name.to_string(), db);
+        Ok(())
+    }
+
+    /// Takes `db` out of the engine's care, if it is still the database
+    /// of that name. Whoever looked a database up and then waited (for
+    /// its last checkpoint, which may take long) finds out here whether
+    /// the name was meanwhile dropped by another, and perhaps given to
+    /// a new database, which is not theirs to remove.
+    fn take(&self, name: &str, db: &Arc<Database>) -> Result<()> {
+        let mut dbs = self.inner.dbs.lock().unwrap();
+        if !dbs.get(name).is_some_and(|now| Arc::ptr_eq(now, db)) {
+            return Err(Error::Db(DbError::not_found(format!("database {name:?} was dropped or replaced meanwhile"))));
+        }
+        dbs.remove(name);
         Ok(())
     }
 
@@ -374,7 +388,8 @@ impl Engine {
     ///
     /// Refused, with nothing changed: a moment before the oldest base; a
     /// time after the one up to which the archive is known to be whole,
-    /// which is when its last log file was closed; a position the archive does not reach; a base or
+    /// which is when its last log file was closed; a position at which
+    /// no commit ends; a position the archive does not reach; a base or
     /// a log file on the way that is missing, damaged, or does not end
     /// where the next says it ended.
     pub fn recover_database(&self, from: &str, to: Moment, target: &str, replace: bool) -> Result<String> {
@@ -481,7 +496,12 @@ impl Engine {
             }
             let mut cut = wal::FIRST_RECORD;
             let mut passed = false;
+            // Whether the position asked for is one: where a commit
+            // ends, or where a file's commits begin, which is the last
+            // commit before that file.
+            let mut exact = matches!(to, Moment::Position { offset, .. } if offset == wal::FIRST_RECORD);
             let read = archive.read_log(history, &uuid, generation, &mut |commit| {
+                exact |= matches!(to, Moment::Position { generation: g, offset } if (g, offset) == (generation, commit.end));
                 let within = !passed
                     && match to {
                         Moment::End => true,
@@ -502,6 +522,14 @@ impl Engine {
             whole_until = whole_until.max(read.sealed);
             if !passed && (read.end == wal::End::Torn || read.at == 0 || read.sealed == 0) {
                 return Err(refused(format!("log file {generation} in the archive is damaged after byte {}", read.at)));
+            }
+            if let Moment::Position { generation: g, offset } = to {
+                // A position names a commit, by where its record ends.
+                // One that names none is a mistake, and would otherwise
+                // be taken for the commit before it.
+                if g == generation && !exact {
+                    return Err(refused(format!("no commit ends at byte {offset} of log file {g}, nor do its commits begin there: the commits of the archive and their positions are listed by `database archive --commits`")));
+                }
             }
             if before.is_some_and(|ended| read.after > 0 && ended != read.after) {
                 return Err(refused(format!("log file {} in the archive ends at byte {}, and log file {generation} says it ended at byte {}", generation - 1, before.unwrap_or(0), read.after)));

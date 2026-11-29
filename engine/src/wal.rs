@@ -71,7 +71,8 @@ const LINK_LEN: usize = 9;
 const STAMP: u8 = 0xF1;
 /// The first byte of a seal: the record that ends a log file's copy in
 /// the archive, with a time no commit in the file was made after and
-/// none in a later file before. A file in the data directory has none.
+/// every commit in a later file was. A file in the data directory has
+/// none.
 const SEAL: u8 = 0xF2;
 /// What a stamp adds to a record: that byte and the time.
 pub const STAMP_LEN: usize = 9;
@@ -197,16 +198,19 @@ impl Wal {
         self
     }
 
-    /// A time no commit made so far is stamped after, and none made from
-    /// now on before. The caller holds the write lock, so that no commit
-    /// is being made. 0 for a log that does not stamp.
+    /// A time no commit made so far is stamped after, and every commit
+    /// made from now on is stamped after: the two sides of it share no
+    /// time, so that "the commits made up to this time" is exactly one
+    /// side. The caller holds the write lock, so that no commit is being
+    /// made. 0 for a log that does not stamp.
     pub fn moment(&self) -> i64 {
         if !self.stamp {
             return 0;
         }
         let mut tail = self.tail.lock().unwrap();
-        tail.stamped = tail.stamped.max(database_protocol::time::now_micros());
-        tail.stamped
+        let moment = tail.stamped.max(database_protocol::time::now_micros());
+        tail.stamped = moment + 1;
+        moment
     }
 
     /// Where the newest record ends: the file and the byte.
