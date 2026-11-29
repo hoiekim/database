@@ -25,7 +25,7 @@ use crate::blob;
 use crate::btree::{self, Cursor};
 use crate::catalog::{plain_columns, Catalog, Table, TableMeta};
 use crate::error::{Error, Result};
-use crate::eval::{eval, frame_value, holds, Cost, Ctx, Frame, Scope, Tape};
+use crate::eval::{eval, frame_value, holds, Assignments, Cost, Ctx, Frame, Scope, Tape};
 use crate::exec::{self, encode_prefix, entry_pk, fetch, for_each_match, index_parts, pk_parts};
 use crate::fts;
 use crate::keys;
@@ -884,7 +884,8 @@ impl Tx {
                                 continue;
                             }
                         }
-                        set.iter().map(|a| Ok((table.col(&a.column)?, eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
+                        let mut assignments = Assignments::new();
+                        set.iter().map(|a| Ok((table.col(&a.column)?, assignments.eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
                     };
                     let new = self.update_row(&ins.table, &holder, changes, Some(&current))?;
                     (new, Some(current))
@@ -963,8 +964,9 @@ impl Tx {
         // First find every row and work out its new values and what to
         // return, all read from the rows as they are now; then write.
         let targets = self.targets(&upd.rows, &mut |ctx, scope, hit| {
+            let mut assignments = Assignments::new();
             let changes: Vec<(usize, Value)> =
-                cols.iter().zip(&upd.set).map(|(i, a)| Ok((*i, Self::fit_column(&table, *i, eval(ctx, scope, &a.value)?)?))).collect::<Result<_>>()?;
+                cols.iter().zip(&upd.set).map(|(i, a)| Ok((*i, Self::fit_column(&table, *i, assignments.eval(ctx, scope, &a.value)?)?))).collect::<Result<_>>()?;
             let returned = if returning.is_empty() {
                 Vec::new()
             } else {
