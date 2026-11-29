@@ -1039,7 +1039,7 @@ impl Database {
         // That takes a base to remove up to: one is written when the
         // newest is as old as the archive keeps.
         let keep = self.options.archive_keep;
-        let horizon = database_protocol::time::now_micros().saturating_sub(keep.as_micros() as i64);
+        let horizon = archive::horizon(keep);
         let aged = !keep.is_zero() && progress.base_time < horizon;
         if continues && (base || aged) && refused.is_none() {
             // A base that was asked for, or is due. It is written after
@@ -1050,7 +1050,10 @@ impl Database {
             refused = put_base(progress).err();
         }
         if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {
-            refused = self.forget_old(archive, history, horizon, progress).err().map(said);
+            // Every log file is in the archive by now. What cannot be
+            // removed from it is said by `stats` and tried again at the
+            // next checkpoint; it is not the archive refusing the log.
+            progress.unremoved = self.forget_old(archive, history, horizon, progress).err().map(|e| e.to_string());
         }
         Ok(refused)
     }
@@ -1066,7 +1069,9 @@ impl Database {
             return Ok(());
         }
         for base in listing.bases.iter().rev() {
-            if archive.base(history, *base)?.time <= horizon {
+            // A base that cannot be read says no time: it is passed
+            // over, and goes with what is before an older or a later one.
+            if archive.base(history, *base).is_ok_and(|base| base.time <= horizon) {
                 progress.removed += archive.remove_before(history, *base)? as u64;
                 break;
             }
@@ -1522,7 +1527,8 @@ impl Database {
                     (None, Chain::Next(next)) => format!("whole up to log file {next}"),
                     (None, _) => "without a base yet".to_string(),
                 };
-                format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {} files removed for their age, {stands}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written, progress.removed)
+                let unremoved = progress.unremoved.as_ref().map(|why| format!("; what is older than it keeps could not be removed: {why}")).unwrap_or_default();
+                format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {} files removed for their age, {stands}{unremoved}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written, progress.removed)
             }
         };
         let standby = match self.followed() {

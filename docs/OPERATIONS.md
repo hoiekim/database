@@ -457,7 +457,13 @@ A server started while its archive is away starts, and keeps the log.
   server's that shares the directory, or one whose server never came
   back. Remove such a directory by hand.
 
-`DATABASE_ARCHIVE_DAYS=0` keeps everything, and the archive then grows
+Removing is apart from keeping: if the archive cannot remove what is
+old (a base it cannot read, a directory it may not change), `database
+stats` says "what is older than it keeps could not be removed" and
+why, the next checkpoint tries again, and meanwhile the log is taken
+as ever and nothing is refused for it.
+
+`DATABASE_ARCHIVE_DAYS` takes up to 36500. `DATABASE_ARCHIVE_DAYS=0` keeps everything, and the archive then grows
 for as long as the server commits. To let go of old moments by hand,
 remove a history's files older than a base you keep: that base and
 every `wal-` file numbered from it on are all a restore needs.
