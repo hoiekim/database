@@ -137,3 +137,15 @@ replication, explicit isolation levels, cursors, `COPY`.
 | R-O8 | A client on another host reaches the server over an encrypted connection, and knows it is the server before it sends its password: by the certificate authorities its system trusts, by an authority it is given, or by the certificate itself. A client asked to do so never talks in the clear instead | TLS 1.3 on the TCP port: `DATABASE_TLS_CERT`, `DATABASE_TLS_KEY`; `?tls=on`, `tls_ca=`, `tls_name=`, `tls_cert=` |
 | R-O9 | A server given a certificate serves nothing over TCP in the clear unless it is told to: a greeting that comes so is refused, in an answer the client can read. A server that cannot serve the TLS it is asked for does not start | `DATABASE_TLS`: `required` unless set to `optional` |
 | R-O10 | A certificate is renewed without a restart and without disturbing open connections; a renewal that cannot be used leaves the server on the certificate it has | The files are read again when they change |
+
+## G. Access
+
+| Id | Requirement | How |
+|---|---|---|
+| R-A1 | Several users of one database, each known by a name and a password of its own, from a client of any protocol version and in any of the three languages | A role, named in the greeting after the database: `shop/reader`, `?role=reader` |
+| R-A2 | A user is held to what it was allowed on each table: to read it, to insert into it, to update it, to delete from it, to change its schema. No statement reads or changes a table without the right, by whatever way it comes to the table: a join, a subquery, `returning`, an upsert, a foreign key's check, a delete that cascades, a batch, a prepared statement, a transaction of any kind, `explain`. A refusal does not say whether the table exists | `Rights`, held on a table or on every table; the engine asks at every table a statement comes to |
+| R-A3 | Who may do what is decided by the database's own password or the administrator's, and by no role, whatever it holds; a role is answered no administrative request | `Client::roles`: `create`, `grant`, `revoke`, `drop`; `database role` |
+| R-A4 | Once a revoke, or the dropping of a role, has been answered, no statement that begins runs by what it took: not one a connection kept prepared, not one in a transaction that was open, and no transaction commits a write past it | Rights are part of each version of the database; a role's open reading or optimistic transaction is ended when its role changes |
+| R-A5 | A user that may only read cannot hold up those who write | A named lock takes some right beyond reading |
+| R-A6 | Who may do what is as durable as the rows: there after a crash at any moment, whole or not at all; carried by a dump and restored with it; and gone with the table or the database it was about | Roles are stored in the catalog and changed through the log |
+| R-A7 | A database with one password and no roles is served as it always was, to clients of every version, and is stored as it always was | The database's password may do anything in it; a catalog without roles is the bytes it was |

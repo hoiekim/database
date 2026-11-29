@@ -138,6 +138,29 @@ async fn a_server_that_requires_tls_refuses_a_greeting_in_the_clear_and_says_why
     connect(&server, Tls::authority(fixture("ca.pem"))).await?.ping().await
 }
 
+// R-O9, R-A2: a role is held to TLS as the database's own password is,
+// and under TLS to its rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_is_refused_in_the_clear_and_held_to_its_rights_under_tls() -> DbResult<()> {
+    let server = tls_server(false).await;
+    let owner = connect(&server, Tls::authority(fixture("ca.pem"))).await?;
+    notes(&owner).await?;
+    owner.roles().create("reader", "reader-password").await?;
+    owner.roles().grant("reader", Rights::READ, "notes").await?;
+    let mut reader = Config::new("localhost", server.port, "test", "reader-password");
+    reader.role = Some("reader".to_string());
+    let refused = Client::connect(reader.clone()).await.err().expect("a role in the clear is refused");
+    assert_eq!(refused.code, ErrorCode::AccessDenied);
+    assert!(refused.message.contains("TLS"), "{}", refused.message);
+    reader.tls = Some(Tls::authority(fixture("ca.pem")));
+    let reader = Client::connect(reader).await?;
+    assert_eq!(reader.query(Query::table("notes")).await?.len(), 0);
+    let written = reader.insert(Insert::into("notes").set("id", 1).set("body", "a")).await.err().expect("a role that only reads does not write");
+    assert_eq!(written.code, ErrorCode::AccessDenied);
+    assert!(!written.message.contains("TLS"), "{}", written.message);
+    Ok(())
+}
+
 // R-O9: where TLS is optional, one port serves both, and both see the
 // same database.
 #[tokio::test(flavor = "multi_thread")]

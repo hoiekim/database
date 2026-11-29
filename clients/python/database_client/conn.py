@@ -25,6 +25,10 @@ _IDLE_CHECK_SECONDS = 20.0
 #: is taken in pieces.
 _LONGEST_WAIT = 86_400.0
 
+#: What stands between a database's name and a role's in the greeting:
+#: ``shop/reader``.
+_ROLE_SEPARATOR = "/"
+
 
 def _lost(what: object) -> DbError:
     return DbError(ErrorCode.CONNECTION, f"connection to the database lost: {what}")
@@ -103,6 +107,11 @@ class Config:
     lock_wait: float = 30.0
     #: Sent to the server in the greeting.
     name: str = ""
+    #: The role of the database to connect as, if any: ``password`` is
+    #: then the role's, and the client may do what the role was granted
+    #: and nothing else. ``None`` connects with the database's own
+    #: password, which may do anything in it.
+    role: Optional[str] = None
     #: Whether connections are encrypted, and how the server is then
     #: known to be the server. ``None`` sends everything in the clear, the
     #: password included, which is right only on a network nobody else
@@ -114,16 +123,18 @@ class Config:
     def from_url(url: str) -> "Config":
         """Reads ``database://<database>:<password>@<host>[:<port>][/<database>]``
         with optional ``?pool=8&connect_timeout=10&statement_timeout=60&lock_wait=30&name=app``
-        (times in seconds). ``&tls=on`` encrypts the connection and
+        (times in seconds), and ``&role=reader`` to connect as a role of
+        the database, with the role's password in the password's place.
+        ``&tls=on`` encrypts the connection and
         verifies the server against the system's certificate authorities;
         ``&tls_ca=<file>`` against the authorities in that file instead;
         ``&tls_name=<name>`` names what the certificate must be for, where
         that is not the host. Each of the last two turns TLS on by itself,
         and ``&tls=off`` is the default: see ``Config.tls``. The database
         may be named before the password or as the path; an
-        administrator's URL names none (``database://<password>@<host>``).
-        Percent-encoding is decoded in the database, the password and the
-        settings."""
+        administrator's URL names none (``database://<password>@<host>``),
+        and so can name no role. Percent-encoding is decoded in the
+        database, the password and the settings."""
 
         def bad(why: str) -> DbError:
             return DbError(ErrorCode.INVALID_REQUEST, f"invalid database URL: {why}")
@@ -191,6 +202,10 @@ class Config:
                 if not value:
                     raise bad("tls_name must be a name")
                 how.name = value
+            elif key == "role":
+                if not value or not config.database:
+                    raise bad("role must be the name of a role, of a database the URL names")
+                config.role = value
             else:
                 raise bad("an unknown setting")
         # A setting that says how to verify the server is not one to drop
@@ -223,6 +238,12 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         raise failed(f"{e}: the server closed the connection, as one that does not serve TLS does") from None
     except (OSError, ValueError) as e:
         raise failed(e) from None
+
+
+def _greeting_database(config: Config) -> str:
+    """What the greeting names: the database, and the role after it if
+    the connection is a role's."""
+    return config.database if config.role is None else f"{config.database}{_ROLE_SEPARATOR}{config.role}"
 
 
 class Conn:
@@ -260,7 +281,7 @@ class Conn:
                 # Nothing is sent before the server is known to be the
                 # server: the greeting carries the password.
                 self.sock = _secure(self.sock, context, config.tls.name or host, where)
-            hello = codec.request(codec.HELLO, codec.PROTOCOL_VERSION, config.database, config.password, config.name)
+            hello = codec.request(codec.HELLO, codec.PROTOCOL_VERSION, _greeting_database(config), config.password, config.name)
             answer = self._exchange(hello, time.monotonic() + config.connect_timeout)
             if answer.kind != codec.R_HELLO:
                 raise _lost("unexpected answer to the greeting")

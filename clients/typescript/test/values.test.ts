@@ -184,6 +184,11 @@ test("reads a URL", () => {
   assert.deepEqual(configFromUrl("database://shop:pw@db?tls=on").tls, {});
   assert.deepEqual(configFromUrl("database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com").tls, { ca: "/etc/database/ca.pem", name: "db.example.com" });
   assert.deepEqual(configFromUrl("database://shop:pw@db?tls_name=db.example.com&tls=on").tls, { name: "db.example.com" });
+  assert.equal(c.role, undefined);
+  // A role is a setting, and the password before the host is then the role's.
+  const role = configFromUrl("database://shop:rolepw@db?role=reader");
+  assert.deepEqual([role.database, role.role, role.password], ["shop", "reader", "rolepw"]);
+  assert.equal(configFromUrl("database://rolepw@db/shop?role=night%20reader").role, "night reader");
   for (const bad of [
     "database://a:b@h/d?statement_timeout=-1",
     "database://a:b@h/d?lock_wait=NaN",
@@ -203,6 +208,10 @@ test("reads a URL", () => {
     "database://a:b@h/d?tls_ca=",
     "database://a:b@h/d?tls_name=",
     "database://a:b@h/d?tls_cert=server.pem",
+    "database://a:b@h/d?role=",
+    "database://a:b@h/d?role",
+    // A role is a role of a database, and this URL names none.
+    "database://adminpw@h?role=reader",
   ]) {
     assert.throws(
       () => configFromUrl(bad),
