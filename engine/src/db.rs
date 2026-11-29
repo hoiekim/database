@@ -94,6 +94,11 @@ pub struct Options {
     /// not much longer than this in the data directory alone. Zero
     /// leaves checkpoints to come when they otherwise would.
     pub archive_every: Duration,
+    /// How far back the archive restores to. What is older than the
+    /// newest base that is itself this old is removed from it, and a
+    /// base is written whenever the newest is this old, so that there is
+    /// one to remove up to. Zero keeps everything, for ever.
+    pub archive_keep: Duration,
     /// Whether a query that names no way in has one chosen for it
     /// (`plan.rs`). Where not, such a query reads its whole table, as
     /// one that asks for it with `Access::Whole` always does.
@@ -102,7 +107,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60) }
+        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60), archive_keep: Duration::from_secs(7 * 24 * 3600) }
     }
 }
 
@@ -817,6 +822,9 @@ impl Database {
                 // failed, and a power cut would take that one back.
                 Ok(listing) => {
                     progress.base = listing.bases.last().copied();
+                    // A base that does not say when it was taken is
+                    // taken for an old one: a new one follows it.
+                    progress.base_time = progress.base.and_then(|base| archive.base(history, base).ok()).map_or(0, |base| base.time);
                     progress.chain = listing.next().map_or(Chain::Broken, |next| Chain::Next(progress.known.take().map_or(next, |known| known.min(next))));
                 }
                 Err(e) => return Ok(Some(said(e))),
@@ -840,6 +848,7 @@ impl Database {
             if put.is_ok() {
                 progress.bases_written += 1;
                 progress.base = Some(generation);
+                progress.base_time = self.moment.load(Ordering::Relaxed);
             }
             put.map_err(said)
         };
@@ -896,15 +905,43 @@ impl Database {
             self.vfs.sync_dir(&self.dir)?;
         }
         progress.kept = locals.len();
-        if continues && base && refused.is_none() {
-            // A base that was asked for. It is written after the log
-            // files before it: the archive's newest base is then always
-            // one that every log file it holds leads to or follows, and
-            // a server that starts on it knows from the base alone
-            // which file the archive lacks next.
+        // The archive keeps what restores the last while, and no more.
+        // That takes a base to remove up to: one is written when the
+        // newest is as old as the archive keeps.
+        let keep = self.options.archive_keep;
+        let horizon = database_protocol::time::now_micros().saturating_sub(keep.as_micros() as i64);
+        let aged = !keep.is_zero() && progress.base_time < horizon;
+        if continues && (base || aged) && refused.is_none() {
+            // A base that was asked for, or is due. It is written after
+            // the log files before it: the archive's newest base is
+            // then always one that every log file it holds leads to or
+            // follows, and a server that starts on it knows from the
+            // base alone which file the archive lacks next.
             refused = put_base(progress).err();
         }
+        if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {
+            refused = self.forget_old(archive, history, horizon, progress).err().map(said);
+        }
         Ok(refused)
+    }
+
+    /// Removes from the archive what is older than it keeps: everything
+    /// from before the newest base taken before `horizon`. A restore to
+    /// any moment since the horizon begins at that base or a later one.
+    fn forget_old(&self, archive: &Archive, history: &str, horizon: i64, progress: &mut Progress) -> Result<()> {
+        let listing = archive.list(history)?;
+        // Nothing to remove while one base is all there is and no log
+        // file lies before it, left by a removal a stop cut short.
+        if listing.bases.len() < 2 && listing.logs.first() >= listing.bases.first() {
+            return Ok(());
+        }
+        for base in listing.bases.iter().rev() {
+            if archive.base(history, *base)?.time <= horizon {
+                progress.removed += archive.remove_before(history, *base)? as u64;
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Writes a base of the database to the archive, after a checkpoint
@@ -1093,7 +1130,7 @@ impl Database {
                     (None, Chain::Next(next)) => format!("whole up to log file {next}"),
                     (None, _) => "without a base yet".to_string(),
                 };
-                format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {stands}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written)
+                format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {} files removed for their age, {stands}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written, progress.removed)
             }
         };
         format!(

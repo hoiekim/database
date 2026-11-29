@@ -418,6 +418,22 @@ first start with an archive, an archive that was emptied, a server run
 without one for a while), a base is written first and the archive
 begins again from it.
 
+**What is old goes.** The archive keeps what restores the last while (a
+week by default) and removes the rest itself; an archive that only
+grew would in the end be the reason a disk filled. Removing needs a
+base to remove up to, so a database whose newest base is as old as the
+archive keeps is given a new one at its next checkpoint, and then
+everything from before the newest base that is itself that old goes.
+The bases go first and the directory is synced before any log file
+does: a power cut keeps or loses each unsynced removal on its own, and
+a log file missing after a base that is still there would be a hole,
+where log files left before the oldest base are only litter, removed
+the next time round. (The test that kills the engine at each of these
+steps found the first order tried, oldest file first, to leave exactly
+that hole.) A history whose database was dropped or replaced is marked
+as ended and removed whole once it ended that long ago; one that nobody
+marked is left alone, since it may be another server's.
+
 **Restoring is recovery.** `Engine::recover_database` copies a base
 into the data directory under a temporary name, and after it copies of
 the archived log files, the last one cut after the commit the moment

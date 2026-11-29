@@ -37,6 +37,7 @@
 //! | `DATABASE_SLOW_MS` | (none) | log statements that take this many milliseconds or more, with what they read |
 //! | `DATABASE_ARCHIVE` | (none) | a directory to keep the log in beyond its checkpoints, for restoring to a moment |
 //! | `DATABASE_ARCHIVE_SECONDS` | `60` | with an archive: the longest a commit waits before its log file is copied there |
+//! | `DATABASE_ARCHIVE_DAYS` | `7` | with an archive: how far back it restores to; what is older is removed from it. `0` keeps everything |
 //! | `DATABASE_PLAN` | `on` | `off` reads the whole table for every query that names no way in, instead of choosing one |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
@@ -105,6 +106,9 @@ async fn serve() -> Result<(), String> {
     config.archive = env("DATABASE_ARCHIVE").map(Into::into);
     if let Some(seconds) = env("DATABASE_ARCHIVE_SECONDS") {
         config.archive_every = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_ARCHIVE_SECONDS is not a number of seconds".to_string())?);
+    }
+    if let Some(days) = env("DATABASE_ARCHIVE_DAYS") {
+        config.archive_keep = std::time::Duration::from_secs(days.parse::<u64>().map_err(|_| "DATABASE_ARCHIVE_DAYS is not a number of days".to_string())? * 24 * 3600);
     }
     let data_dir = config.data_dir.clone();
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;

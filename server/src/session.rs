@@ -1980,6 +1980,9 @@ mod tests {
         fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
             self.0.list_dirs(dir)
         }
+        fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.0.remove_dir(dir)
+        }
         fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
             self.0.create_dir_all(dir)
         }

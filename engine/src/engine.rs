@@ -82,6 +82,24 @@ impl Inner {
     /// The thread looks at it once now: segments left due when the
     /// engine last stopped, with a merge given up on or not yet begun,
     /// are merged without waiting for a write to make more due.
+    /// Removes from the archive every history that ended longer ago
+    /// than the archive keeps.
+    fn forget_ended_histories(&self) -> Result<usize> {
+        let (Some(archive), keep) = (&self.options.db.archive, self.options.db.archive_keep) else { return Ok(0) };
+        if keep.is_zero() {
+            return Ok(0);
+        }
+        let horizon = database_protocol::time::now_micros().saturating_sub(keep.as_micros() as i64);
+        let mut removed = 0;
+        for history in archive.histories()? {
+            if archive.ended(&history)?.is_some_and(|ended| ended <= horizon) {
+                archive.remove_history(&history)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     /// How a database of this name is opened. One that is being built
     /// under a temporary name keeps no log: it has no history until it
     /// is given its own name.
@@ -186,7 +204,16 @@ impl Engine {
             }
         }
         let background = inner.clone();
+        // Histories that ended long ago go from the archive when the
+        // engine starts and about every ten minutes after: seldom,
+        // since it reads the archive's directory.
+        let mut looks = 0u32;
         let checkpointer = std::thread::Builder::new().name("checkpointer".into()).spawn(move || loop {
+            if looks.is_multiple_of(2400) {
+                // An archive that cannot be read now is read later.
+                let _ = background.forget_ended_histories();
+            }
+            looks = looks.wrapping_add(1);
             {
                 // Told to stop before it first waited, it would otherwise
                 // sleep through the wake-up it was sent.
@@ -280,7 +307,25 @@ impl Engine {
         }
         self.take(name, &db)?;
         db.retire();
+        self.end_history(&db);
         Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
+    }
+
+    /// Notes in the archive that a database's history has ended, so
+    /// that it is removed from there once it is older than the archive
+    /// keeps. A note that cannot be written leaves a history that stays:
+    /// that is no reason to keep the database.
+    fn end_history(&self, db: &Database) {
+        if let (Some(archive), Some((history, _))) = (&self.inner.options.db.archive, db.archive_progress()) {
+            let _ = archive.end(&history, database_protocol::time::now_micros());
+        }
+    }
+
+    /// Removes from the archive every history that ended longer ago
+    /// than the archive keeps: of databases that were dropped, restored
+    /// over or replaced on this server. Returns how many.
+    pub fn forget_ended_histories(&self) -> Result<usize> {
+        self.inner.forget_ended_histories()
     }
 
     /// Puts the database built as `temp` in the place of `name`, which
@@ -307,6 +352,7 @@ impl Engine {
             old.checkpoint_archived(Duration::from_secs(3600))?;
             self.take(name, &old)?;
             old.retire();
+            self.end_history(&old);
         }
         crate::wal::remove_logs(vfs, dir, name, |_| true)?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
@@ -630,5 +676,29 @@ impl std::fmt::Display for Restored {
             Some((generation, end, time)) => write!(f, "{} commits after it, the last at {}, made {}", self.commits, archive::position_text(generation, end), archive::time_text(time.unwrap_or(0))),
             None => write!(f, "no commit after it"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::MemVfs;
+
+    // R-O2
+    #[test]
+    fn a_database_is_taken_out_only_by_whoever_holds_that_very_database() {
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions::default(), None).unwrap();
+        // Someone looked the database up, and waited. Meanwhile it was
+        // dropped and another made under its name.
+        let old = engine.create_database("shop").unwrap();
+        engine.drop_database("shop").unwrap();
+        let new = engine.create_database("shop").unwrap();
+        // The name is not theirs to take any more.
+        assert!(matches!(engine.take("shop", &old), Err(Error::Db(e)) if e.code == ErrorCode::NotFound));
+        assert!(Arc::ptr_eq(&engine.database("shop").unwrap(), &new));
+        assert!(!new.has_failed());
+        // It is the new one's holder's.
+        engine.take("shop", &new).unwrap();
+        assert!(engine.database("shop").is_err());
     }
 }

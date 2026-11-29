@@ -73,6 +73,9 @@ pub struct ServerConfig {
     /// directory before a checkpoint is made to copy its log file
     /// there. Zero leaves checkpoints to come when they otherwise would.
     pub archive_every: Duration,
+    /// With an archive: how far back it restores to. What is older is
+    /// removed from it. Zero keeps everything, for ever.
+    pub archive_keep: Duration,
     /// Whether a query that names no way in has one chosen for it. Where
     /// not, such a query reads its whole table.
     pub plan: bool,
@@ -92,6 +95,7 @@ impl ServerConfig {
             slow_statement: None,
             archive: None,
             archive_every: Duration::from_secs(60),
+            archive_keep: Duration::from_secs(7 * 24 * 3600),
             plan: true,
         }
     }
@@ -197,7 +201,7 @@ impl Server {
         // quarter in the pages of an open transaction.
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
-        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
+        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
         let dir = config.data_dir.clone();
         // Recovery reads and writes files: keep it off the async threads.
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;

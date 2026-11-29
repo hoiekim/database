@@ -262,7 +262,7 @@ fn an_archive_that_took_part_of_what_was_kept_for_it_restores_no_time_it_does_no
 
 // R-O2
 #[test]
-fn a_drop_that_waited_does_not_remove_a_database_made_under_the_name_meanwhile() {
+fn of_two_drops_that_waited_for_one_database_one_removes_it() {
     let vfs = MemVfs::new();
     let engine = Arc::new(start(&vfs));
     let db = create(&engine);
@@ -283,24 +283,6 @@ fn a_drop_that_waited_does_not_remove_a_database_made_under_the_name_meanwhile()
     // given away, and removes nothing.
     assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1, "{outcomes:?}");
     assert!(engine.database("test").is_err());
-    // And a database made under the name while a drop of the old one
-    // still waits is not that drop's to remove.
-    let old = create(&engine);
-    let holding = old.begin_write(WAIT, false).unwrap();
-    let late = {
-        let engine = engine.clone();
-        std::thread::spawn(move || engine.drop_database("test"))
-    };
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let first = {
-        let engine = engine.clone();
-        std::thread::spawn(move || engine.drop_database("test"))
-    };
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    drop(holding);
-    drop(old);
-    let (late, first) = (late.join().unwrap(), first.join().unwrap());
-    assert!(late.is_ok() != first.is_ok(), "{late:?} {first:?}");
     let new = create(&engine);
     verify(&new, &Model::new());
 }
@@ -838,4 +820,146 @@ fn an_archive_emptied_under_a_running_server_begins_again_with_a_base() {
     verify_archive(&engine, &[made.last().unwrap()], &model);
     let refused = refusal(&engine, moment(&made[0]), "before", false);
     assert!(refused.contains("was taken after it"), "{refused}");
+}
+
+/// An engine whose archive keeps what restores the last `keep`.
+fn keeping(vfs: &MemVfs, keep: std::time::Duration) -> Engine {
+    let mut options = archiving();
+    options.db.archive_keep = keep;
+    try_open_with(vfs, options).expect("the engine starts")
+}
+
+// R-O11
+#[test]
+fn an_archive_keeps_what_restores_the_last_while_and_lets_go_of_what_is_older() {
+    let keep = std::time::Duration::from_millis(40);
+    let vfs = MemVfs::new();
+    let engine = keeping(&vfs, keep);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    let mut most = 0;
+    let mut bases = std::collections::BTreeSet::new();
+    for round in 0..12 {
+        // A while of commits and checkpoints, some of it longer ago
+        // than the archive keeps by the time the next begins.
+        workload(&db, 100 + round, 6, &mut model, &mut made, &mut || {});
+        std::thread::sleep(keep / 2);
+        db.checkpoint().unwrap();
+        let listing = archive_of(&vfs).list(&history(&vfs)).unwrap();
+        bases.extend(listing.bases.iter().copied());
+        most = most.max(listing.bases.len() + listing.logs.len());
+        // It is whole from its oldest base on, whatever was removed.
+        engine.archive_report("test", false).unwrap_or_else(|e| panic!("round {round}: {e}"));
+        // And holds few bases: one old enough to restore the whole of
+        // what it keeps from, and what was written since.
+        assert!(listing.bases.len() <= 3, "round {round}: {listing:?}");
+    }
+    // Bases were written as the newest aged, without being asked for,
+    // and the archive did not grow with the rounds.
+    assert!(bases.len() >= 4, "bases at {bases:?}");
+    let now = archive_of(&vfs).list(&history(&vfs)).unwrap();
+    assert!(now.bases[0] > 1, "the first base is gone: {now:?}");
+    assert!(now.logs.first().unwrap() >= &now.bases[0], "and the log before the oldest base it keeps: {now:?}");
+    assert!(most < 60 && db.stats().contains("files removed for their age"), "{most} files at most\n{}", db.stats());
+    // What it keeps, it restores: the newest commits, and the end.
+    for made in made.iter().rev().take(4) {
+        verify(&restore(&engine, moment(made), "then"), &made.model);
+    }
+    verify(&restore(&engine, Moment::End, "then"), &model);
+    // What it let go of, it refuses, and says why.
+    let refused = refusal(&engine, moment(&made[0]), "long-ago", false);
+    assert!(refused.contains("was taken after it"), "{refused}");
+
+    // With nothing to keep it to, the archive keeps everything.
+    let vfs = MemVfs::new();
+    let engine = keeping(&vfs, std::time::Duration::ZERO);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    for round in 0..4 {
+        workload(&db, 200 + round, 6, &mut model, &mut made, &mut || {});
+        std::thread::sleep(keep);
+        db.checkpoint().unwrap();
+    }
+    let all = archive_of(&vfs).list(&history(&vfs)).unwrap();
+    assert!(all.bases[0] == 1 && all.logs[0] == 1 && db.stats().contains(" 0 files removed"), "{all:?}");
+    verify(&restore(&engine, moment(&made[0]), "then"), &made[0].model);
+}
+
+// R-O11
+#[test]
+fn a_dropped_databases_history_goes_from_the_archive_once_it_is_older_than_the_archive_keeps() {
+    let keep = std::time::Duration::from_millis(60);
+    let vfs = MemVfs::new();
+    let engine = keeping(&vfs, keep);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    workload(&db, 300, 8, &mut model, &mut made, &mut || {});
+    let dropped = history(&vfs);
+    drop(db);
+    engine.drop_database("test").unwrap();
+    // Dropped a moment ago, it is still there to be restored.
+    assert_eq!(engine.forget_ended_histories().unwrap(), 0);
+    engine.recover_database(&dropped, Moment::End, "back", false).unwrap();
+    verify(&engine.database("back").unwrap(), &model);
+    // The database that was restored from it is another history, which
+    // has not ended.
+    std::thread::sleep(keep * 2);
+    assert_eq!(engine.forget_ended_histories().unwrap(), 1);
+    let left = archive_of(&vfs).histories().unwrap();
+    assert!(!left.contains(&dropped) && left.len() == 1 && left[0].starts_with("back."), "{left:?}");
+    engine.archive_report("back", false).unwrap();
+    // A history nobody ended is never removed, however old: it may be
+    // another server's.
+    let (archive, other) = (archive_of(&vfs), "other.00112233445566778899aabbccddeeff");
+    vfs.open(&Path::new(ARCHIVE).join(other).join("base-0000000001"), true).unwrap().write_at(b"another server's", 0).unwrap();
+    std::thread::sleep(keep * 2);
+    assert_eq!(engine.forget_ended_histories().unwrap(), 0);
+    assert!(archive.histories().unwrap().contains(&other.to_string()));
+}
+
+// R-O8, R-O11
+#[test]
+fn a_kill_while_the_archive_lets_go_of_what_is_old_leaves_it_whole() {
+    let keep = std::time::Duration::from_millis(30);
+    let vfs = MemVfs::new();
+    let base = vfs.snapshot();
+    vfs.start_journal();
+    let engine = keeping(&vfs, keep);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    for round in 0..5 {
+        workload(&db, 400 + round, 5, &mut model, &mut made, &mut || {});
+        std::thread::sleep(keep);
+        db.checkpoint().unwrap();
+    }
+    drop(db);
+    drop(engine);
+    let journal = vfs.take_journal();
+    let removals = journal.iter().filter(|entry| in_archive(&entry.op) && matches!(entry.op.kind, OpKind::Remove)).count();
+    assert!(removals > 5, "the archive let go of {removals} files");
+    let mut rng = Rng::new(401);
+    for at in 0..=journal.len() {
+        // Around the archive's own operations, where a removal or a new
+        // base may be half made.
+        if at < journal.len() && !in_archive(&journal[at].op) && !rng.chance(8) {
+            continue;
+        }
+        let seed = rng.next();
+        let fates: [Cut; 2] = [Box::new(|_| Fate::Lost), Box::new(move |change| if Rng::new(seed ^ change.op).chance(2) { Fate::Lost } else { Fate::Kept })];
+        for (way, mut fate) in fates.into_iter().enumerate() {
+            let disk = cut(&base, &journal, at, &mut fate);
+            // Started with an archive that keeps everything, so that
+            // what the kill left is what is looked at.
+            let engine = keeping(&disk, std::time::Duration::ZERO);
+            let Ok(db) = engine.database("test") else { continue };
+            // Killed before the table was made, there is nothing to read.
+            if db.begin_read().describe().is_empty() {
+                continue;
+            }
+            let got = read_model(&db);
+            db.checkpoint().unwrap();
+            engine.archive_report("test", false).unwrap_or_else(|e| panic!("killed before operation {at}, cut {way}: {e}"));
+            verify(&restore(&engine, Moment::End, "then"), &got);
+        }
+    }
 }

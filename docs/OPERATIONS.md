@@ -39,6 +39,7 @@ database recover <name> [--to <moment>] [--as <name>] [--replace]
 | `DATABASE_CACHE_MB` | `32` | memory for cached pages (see "Memory") |
 | `DATABASE_SLOW_MS` | (none) | log every statement that takes this many milliseconds or more (see "Checking") |
 | `DATABASE_ARCHIVE` | (none) | a directory to keep the log in beyond its checkpoints (see "Restoring to a moment") |
+| `DATABASE_ARCHIVE_DAYS` | `7` | with an archive: how far back it restores to. What is older is removed from it; `0` keeps everything, for ever |
 | `DATABASE_ARCHIVE_SECONDS` | `60` | with an archive: the longest a commit waits before its log file is copied there; `0` leaves it to the ordinary checkpoints |
 | `DATABASE_PLAN` | `on` | `off`: a query that names no way in reads its whole table, where the server would otherwise choose a range for it (see "Checking") |
 
@@ -433,19 +434,41 @@ A server started while its archive is away starts, and keeps the log.
 
 ### What to keep, and what it costs
 
-The server never removes anything from the archive. To let go of old
-moments, remove a history's files older than a base you keep: that
-base and every `wal-` file numbered from it on are all a restore needs.
-A history whose database is gone can be removed whole.
+**The archive keeps a week, and no more**, unless told otherwise
+(`DATABASE_ARCHIVE_DAYS`). The server does the keeping:
+
+- When a database's newest base is that old, the next checkpoint
+  writes a new one, and then removes everything from before the newest
+  base that is itself that old. What is left restores any moment of
+  the last week: one base at least a week old, the log since, and the
+  base just written. So a database's history holds between one and two
+  weeks of its log and two or three copies of its data file, however
+  long the database lives. A moment older than the oldest base is
+  refused by `recover`, which says so.
+- A database that is dropped, restored over or replaced leaves a
+  history that has ended. It stays for a week from then, to be
+  restored from (a database dropped by mistake is the first thing an
+  archive is for), and is then removed whole.
+- A history that no server marked as ended is never removed: another
+  server's that shares the directory, or one whose server never came
+  back. Remove such a directory by hand.
+
+`DATABASE_ARCHIVE_DAYS=0` keeps everything, and the archive then grows
+for as long as the server commits. To let go of old moments by hand,
+remove a history's files older than a base you keep: that base and
+every `wal-` file numbered from it on are all a restore needs.
+
+A base is the one thing here that costs a running server something: a
+read of the whole data file, with that database's checkpoints held off
+meanwhile, once every `DATABASE_ARCHIVE_DAYS`.
 
 **Disk.** Every log file is written twice: once in the data directory,
 as ever, and once in the archive at the checkpoint that passes it. The
 copy in the data directory then goes, so the data directory is no
-larger for it while the archive works; the archive grows by the size of
-the log, for as long as nothing is removed from it, and by a data file
-for each base. On one small disk that holds both, that is the log of
-all time beside the data: put the archive elsewhere, or remove what is
-older than a base on a schedule. The log itself is nine bytes longer
+larger for it while the archive works. The archive holds at most two
+of its periods of log (two weeks, by default) and three copies of each
+data file. On one small disk that holds both, that is still several
+times the data: put the archive elsewhere, or keep fewer days. The log itself is nine bytes longer
 for each commit (its time). A commit costs the server the reading of a clock
 and nine bytes of log; the copying is done at checkpoints, beside the
 writers, and is two syncs on the archive for each log file, not for
