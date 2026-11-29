@@ -365,6 +365,10 @@ async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primar
     caught_up(&primary, &standby, "begun from a base").await;
     let (stop, tasks) = load(&primary, Some(&standby), &next, &acknowledged, 40).await;
     ended(stop, tasks).await;
+    // A role made on the primary reaches the copy as any commit does.
+    let roles = primary.connect("test").await?;
+    roles.roles().create("reader", "the reader's").await?;
+    roles.roles().grant_everywhere("reader", Rights::READ).await?;
     let held = caught_up(&primary, &standby, "before the primary is lost").await;
 
     // Started without its primary, as any server is started, it is a
@@ -374,6 +378,13 @@ async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primar
     let copy = standby.connect("test").await?;
     assert_eq!(batches(&copy).await?, held);
     assert_eq!(copy.insert(Insert::into("batches").set("batch", -1).set("rows", 0)).await.unwrap_err().code, ErrorCode::ReadOnly);
+    // Its roles are the primary's: one reads there by its own password,
+    // and none is made or changed there.
+    let mut config = Config::new("127.0.0.1", standby.port, "test", "the reader's");
+    config.role = Some("reader".into());
+    config.connect_timeout = Duration::from_secs(2);
+    assert_eq!(batches(&Client::connect(config).await?).await?, held);
+    assert_eq!(copy.roles().create("writer", "w").await.unwrap_err().code, ErrorCode::ReadOnly);
     drop(copy);
 
     // The primary is lost, and the standby promoted.
