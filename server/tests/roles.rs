@@ -318,8 +318,9 @@ async fn without_the_right_to_read_a_table_no_statement_is_told_what_it_holds() 
     owner.roles().create("filer", ROLE_PASSWORD).await?;
     owner.roles().grant("filer", Rights::ALL, "audit").await?;
     let unread = |key: i64| Request::Delete(Delete::rows(Query::table("audit").key([key])).returning_expr("n", scalar(Query::table("customers").select("n", count()))));
+    owner.insert(Insert::into("audit").set("id", 5_000)).await?;
     send(&server, "filer", Way::Alone, unread(-1)).await?;
-    assert_eq!(send(&server, "filer", Way::Alone, unread(9)).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    assert_eq!(send(&server, "filer", Way::Alone, unread(5_000)).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
     Ok(())
 }
 
@@ -491,6 +492,31 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
     for hidden in ["orders", "invoices", "lines", "notes"] {
         assert!(!kept.message.contains(hidden) && kept.constraint.as_ref().is_none_or(|c| !format!("{c:?}").contains(hidden)), "{kept:?}");
     }
+    // The same of a delete and of a change of a key, each refused for a
+    // table that points at the statement's own: at every step of what a
+    // delete sets off, and by every way the statement is sent.
+    owner.create_table(TableDef::new("coupons").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("code", Type::Int).nullable()).primary_key(["id"]).foreign_key_to(["code"], "customers", ["code"], OnDelete::Restrict)).await?;
+    owner.insert(Insert::into("coupons").set("id", 1).set("code", 8)).await?;
+    owner.roles().create("trimmer", ROLE_PASSWORD).await?;
+    owner.roles().grant("trimmer", Rights::ALL, "customers").await?;
+    let hidden = ["orders", "invoices", "lines", "notes", "coupons"];
+    // What it is granted, step by step, so that each table that points
+    // is in turn the one it is refused for.
+    for granted in [None, Some("invoices"), Some("coupons"), Some("orders"), Some("notes")] {
+        if let Some(table) = granted {
+            owner.roles().grant("trimmer", Rights::ALL, table).await?;
+        }
+        let known: Vec<&str> = hidden.iter().copied().filter(|t| owner_granted(&owner, "trimmer", t)).collect();
+        for statement in [Request::Delete(Delete::from("customers").key([8])), Request::Update(Update::table("customers").key([8]).set("code", 80))] {
+            for way in ways(&statement) {
+                let Err(e) = send(&server, "trimmer", way, statement.clone()).await else { continue };
+                for name in hidden.iter().filter(|name| !known.contains(name)) {
+                    assert!(!e.message.contains(name), "{way:?}, granted {known:?}: {}", e.message);
+                }
+            }
+        }
+    }
+    assert!(owner.get("customers", [8]).await?.is_some(), "the last refusal was for lines, which was never granted");
     // One that holds a right on the table that points is told which.
     owner.roles().grant("keeper", Rights::READ, "invoices").await?;
     owner.roles().grant("keeper", Rights::READ, "orders").await?;
@@ -505,6 +531,12 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
     let Response::Tables(shown) = wire.call(Request::Describe).await else { panic!("describe is answered with tables") };
     assert_eq!(shown.len(), 1);
     Ok(())
+}
+
+/// Whether the owner's list of roles shows `role` with a right on `table`.
+fn owner_granted(owner: &Client, role: &str, table: &str) -> bool {
+    let listed = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(owner.roles().list())).expect("the roles are listed");
+    listed.iter().any(|held| held.role == role && held.table.as_deref() == Some(table))
 }
 
 // R-A2: a role with one right does with it what the right is for, and a

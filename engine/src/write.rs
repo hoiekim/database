@@ -241,6 +241,20 @@ impl Tx {
         }
     }
 
+    /// `need`, of a table that the statement did not name and its role
+    /// may not know of: one that points at the statement's own. A role
+    /// that holds no right on such a table is refused without its name,
+    /// since a table's definition does not say which tables point at it.
+    fn need_of_another(&self, table: &str, rights: Rights) -> Result<()> {
+        match &self.role {
+            Some(role) if role.rights_on(table).is_empty() => Err(Error::db(
+                ErrorCode::AccessDenied,
+                format!("role {:?} may not do this: it reaches another table, which the role has no right on", role.name),
+            )),
+            _ => self.need(table, rights),
+        }
+    }
+
     /// Fails unless the role may do what deleting rows of `table` can
     /// come to: delete the rows of tables that go with them, clear the
     /// pointers of those that stay, or be told that rows of a table
@@ -251,15 +265,20 @@ impl Tx {
         if self.role.is_none() || seen.iter().any(|t| t == table) {
             return Ok(());
         }
-        self.need(table, Rights::DELETE)?;
+        // The first is the statement's own table; the rest are reached.
+        if seen.is_empty() {
+            self.need(table, Rights::DELETE)?;
+        } else {
+            self.need_of_another(table, Rights::DELETE)?;
+        }
         seen.push(table.to_string());
         for (child, fks) in self.catalog.children_of(table) {
             for fk in &fks {
                 match fk.on_delete {
                     OnDelete::Cascade => self.need_to_delete(&child.name, seen)?,
-                    OnDelete::SetNull => self.need(&child.name, Rights::UPDATE)?,
+                    OnDelete::SetNull => self.need_of_another(&child.name, Rights::UPDATE)?,
                     // A refusal says the child holds rows that point here.
-                    OnDelete::Restrict if child.name != table => self.need(&child.name, Rights::READ)?,
+                    OnDelete::Restrict if child.name != table => self.need_of_another(&child.name, Rights::READ)?,
                     OnDelete::Restrict => {}
                 }
             }
@@ -624,7 +643,7 @@ impl Tx {
                 }
                 // A refusal says the child holds rows that point here.
                 if child.name != table.name {
-                    self.need(&child.name, Rights::READ)?;
+                    self.need_of_another(&child.name, Rights::READ)?;
                 }
                 if !self.children_pointing_at(&child, fk, &[was])?.is_empty() {
                     return Err(violation(
@@ -1273,9 +1292,14 @@ impl Tx {
         let Some(table) = self.catalog.tables.get(name).cloned() else {
             return if if_exists { Ok(()) } else { Err(Error::Db(DbError::not_found(format!("no table {name:?}")))) };
         };
-        if let Some((child, _)) = self.catalog.children_of(name).into_iter().find(|(child, _)| child.name != name) {
-            // A role is not told the name of a table it holds no right
-            // on, here or anywhere.
+        let mut children: Vec<_> = self.catalog.children_of(name).into_iter().filter(|(child, _)| child.name != name).collect();
+        // A role is not told the name of a table it holds no right on,
+        // here or anywhere: it is told of one it does hold a right on,
+        // if there is one.
+        if let Some(role) = &self.role {
+            children.sort_by_key(|(child, _)| role.rights_on(&child.name).is_empty());
+        }
+        if let Some((child, _)) = children.first() {
             if self.role.as_ref().is_some_and(|role| role.rights_on(&child.name).is_empty()) {
                 return Err(Error::db(ErrorCode::ForeignKeyViolation, format!("table {name:?} is pointed at by another table: that one is dropped first")));
             }

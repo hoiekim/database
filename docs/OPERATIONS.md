@@ -171,6 +171,52 @@ database://shop:<password>@database:5454?role=reporting
   dropping the database drops them.
 - **A database with no roles is unchanged**, on disk and on the wire.
 
+### A role that only reads, for an agent
+
+What a debugging agent or a reporting job should be given: the right to
+read, on one table or on a whole database, and nothing else.
+
+```sh
+# A password nobody chose: 32 random bytes.
+export DATABASE_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -d '/+=')
+
+database role create shop agent
+database role grant shop agent read orders       # one table
+# or, in place of the line above:
+database role grant shop agent read              # every table of shop, those made later too
+database role list shop
+```
+
+The agent connects as the role, with that password:
+
+```text
+Rust        Client::connect_url("database://shop:<password>@database:5454?role=agent")
+TypeScript  Client.connect("database://shop:<password>@database:5454?role=agent")
+Python      Client.connect("database://shop:<password>@database:5454?role=agent")
+```
+
+With that role the agent reads the tables it was granted, sees only those in
+`describe`, and is refused everything else with `AccessDenied`: every
+write, every other table, `dump`, `check`, `stats`, `checkpoint`, named
+locks, and any change of roles.
+
+When it is done:
+
+```sh
+database role revoke shop agent read orders      # or, for every table: database role revoke shop agent read
+database role drop shop agent
+```
+
+The revoke is in force when the command returns, for the connections the
+agent has open too; the drop then refuses the role at its next statement
+and at every new connection.
+
+**A role's password must be a long random secret**, as above, which is
+what a program is given. It is stored as a salted SHA-256, as a
+database's password is: enough for a secret nobody can guess, and not
+for one a person chose, which a copy of the data directory or of a dump
+would let someone try at a billion guesses a second.
+
 A database that has roles is stored in a form that a build from before
 roles does not read: such a build refuses to start on the directory
 (`the stored catalog is of an unknown version`, or `a log record holds

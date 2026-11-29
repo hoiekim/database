@@ -598,7 +598,11 @@ nothing and is not refused. A delete is not left to that, because what
 it removes by cascade should not depend on which rows it finds. The
 log's replay and the loading of a dump run as no role, and are asked
 nothing. The question is asked before the table is looked for, so the
-answer is the same for a table that does not exist.
+answer is the same for a table that does not exist. And a refusal names
+only tables the role could know of: the one its statement named, and
+the ones that table's definition names. A table that points at the
+statement's own (which a definition does not say) is named in a refusal
+only to a role that holds some right on it.
 
 **The session cannot begin a transaction any other way.** Every
 transaction a connection's statements run in is begun through `As`,
@@ -613,9 +617,11 @@ exclusive transaction that is the newest, so a revoke that was answered
 binds them. A reading or an optimistic transaction stays on the version
 it began at, and would go on by the rights of that version; so the
 session compares the role as it was then with the role as it is, before
-each statement, and ends the transaction if they differ. (A role is the
-same allocation in every version from one change of it to the next, so
-the comparison is of two pointers.) An optimistic transaction that
+each statement, and ends the transaction if what the role holds has
+changed. (A role is the same allocation in every version from one
+change of it to the next, so the comparison is mostly of two pointers;
+where they differ the rights themselves are compared, so that a change
+of the role's password alone ends nothing.) An optimistic transaction that
 wrote cannot commit past a change of rights in any case: the change is
 a commit, so the fork is run again on the newest version, as its role
 now is.

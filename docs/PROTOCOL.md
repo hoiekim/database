@@ -946,7 +946,8 @@ inside one) and is answered when it is durable.
 `AccessDenied` unless the role holds, on every table the statement comes
 to, the right for what it does there. The message names the role, the
 table and what was missing; it is the same whether or not the table
-exists.
+exists. Where the table is one that points at the statement's own and
+the role holds no right on it, the message does not name it.
 
 | What a statement does | Needs |
 |---|---|
