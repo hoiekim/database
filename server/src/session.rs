@@ -68,11 +68,11 @@ fn digest(responses: &[Response]) -> Digest {
 }
 
 /// A statement as the connection holds it: sent for this run alone, or
-/// one of those it keeps. One sent for a run is held as it arrived: a box
-/// for it would be an allocation per request, to save moving it once.
-#[allow(clippy::large_enum_variant)]
+/// one of those it keeps. Either is behind a pointer: a request is
+/// several hundred bytes, and a statement is moved from task to job and
+/// back on its way to an answer.
 enum Held {
-    Own(Request),
+    Own(Box<Request>),
     Kept(Arc<Request>),
 }
 
@@ -393,11 +393,13 @@ where
         state.requests.fetch_add(1, Ordering::Relaxed);
         let outcome = match decode_request(&frame) {
             Ok((request, timeout_ms)) => {
+                // Boxed once here, and moved as a pointer from here on.
+                let request = Box::new(request);
                 session.request_bytes = frame.len();
                 drop(frame);
                 // A dump writes to the client as it goes, and may wait on
                 // it: nothing shared is held meanwhile.
-                if matches!(request, Request::Admin(Admin::Dump { .. })) {
+                if matches!(*request, Request::Admin(Admin::Dump { .. })) {
                     if let Some(share) = share.take() {
                         share.give_back();
                     }
@@ -950,16 +952,16 @@ impl Session {
     }
 
     /// Answers a request. `Err` means the connection must close.
-    async fn handle<W: AsyncWrite + Unpin>(&mut self, request: Request, deadline: Option<Instant>, writer: &mut W) -> Result<Vec<Response>, ()> {
-        let answer = match request {
+    async fn handle<W: AsyncWrite + Unpin>(&mut self, request: Box<Request>, deadline: Option<Instant>, writer: &mut W) -> Result<Vec<Response>, ()> {
+        let answer = match *request {
             Request::Admin(Admin::Dump { databases }) => return self.dump(databases, writer).await,
-            other => self.answer(other, deadline).await,
+            _ => self.answer(request, deadline).await,
         };
         Ok(answer.unwrap_or_else(|e| vec![Response::Error(e)]))
     }
 
-    async fn answer(&mut self, request: Request, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
-        match request {
+    async fn answer(&mut self, request: Box<Request>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        match *request {
             Request::Hello { .. } => Err(DbError::invalid("already greeted")),
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Begin { kind, lock_wait_ms } => {
@@ -984,8 +986,8 @@ impl Session {
                 let started = Instant::now();
                 // The first statement may be one to explain.
                 let (statement, explain) = match *statement {
-                    Request::Explain(statement) => (*statement, true),
-                    statement => (statement, false),
+                    Request::Explain(statement) => (statement, true),
+                    _ => (statement, false),
                 };
                 // The client takes it that a transaction is open from
                 // here on, whatever this answers, and sends the rest of
@@ -1025,7 +1027,7 @@ impl Session {
                 answer
             }
             Request::Explain(statement) => {
-                let statement = self.resolve(*statement)?;
+                let statement = self.resolve(statement)?;
                 explainable(&statement)?;
                 self.explain(Instant::now(), statement, deadline).await
             }
@@ -1053,8 +1055,8 @@ impl Session {
                 Ok(vec![Response::Ok])
             }
             Request::Admin(admin) => self.admin(admin).await,
-            statement => {
-                let statement = self.resolve(statement)?;
+            _ => {
+                let statement = self.resolve(request)?;
                 self.timed(Instant::now(), statement, deadline).await
             }
         }
@@ -1152,11 +1154,26 @@ impl Session {
 
     /// What a request asks to be run: itself, or the kept statement it
     /// names, which is kept first if it came with the request.
-    fn resolve(&mut self, request: Request) -> DbResult<Stmt> {
+    fn resolve(&mut self, request: Box<Request>) -> DbResult<Stmt> {
+        match *request {
+            Request::Prepared { id, statement, params } => self.prepared(id, statement, params),
+            _ => Ok(Stmt { request: Held::Own(request), params: Vec::new(), bytes: self.request_bytes }),
+        }
+    }
+
+    /// `resolve` for a statement that is not in a box of its own: one of
+    /// a batch.
+    fn resolve_unboxed(&mut self, request: Request) -> DbResult<Stmt> {
+        match request {
+            Request::Prepared { id, statement, params } => self.prepared(id, statement, params),
+            request => self.resolve(Box::new(request)),
+        }
+    }
+
+    /// The statement a `Request::Prepared` names, kept from now on if it
+    /// brings it.
+    fn prepared(&mut self, id: u64, statement: Option<Arc<Request>>, params: Vec<Value>) -> DbResult<Stmt> {
         let bytes = self.request_bytes;
-        let Request::Prepared { id, statement, params } = request else {
-            return Ok(Stmt { request: Held::Own(request), params: Vec::new(), bytes });
-        };
         self.uses += 1;
         let (statement, bytes) = match statement {
             Some(statement) => {
@@ -1207,7 +1224,7 @@ impl Session {
         // kept is said so with nothing done.
         let mut parts = Vec::with_capacity(items.len());
         for item in items {
-            let stmt = self.resolve(item.statement)?;
+            let stmt = self.resolve_unboxed(item.statement)?;
             if !matches!(*stmt.request, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_)) {
                 return Err(DbError::invalid("a batch holds queries, inserts, updates and deletes"));
             }
