@@ -502,7 +502,7 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
     let hidden = ["orders", "invoices", "lines", "notes", "coupons"];
     // What it is granted, step by step, so that each table that points
     // is in turn the one it is refused for.
-    for granted in [None, Some("invoices"), Some("coupons"), Some("orders"), Some("notes")] {
+    for granted in [None, Some("invoices"), Some("coupons"), Some("orders"), Some("lines")] {
         if let Some(table) = granted {
             owner.roles().grant("trimmer", Rights::ALL, table).await?;
         }
@@ -516,7 +516,7 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
             }
         }
     }
-    assert!(owner.get("customers", [8]).await?.is_some(), "the last refusal was for lines, which was never granted");
+    assert!(owner.get("customers", [8]).await?.is_some(), "the last refusal was for notes, which was never granted");
     // One that holds a right on the table that points is told which.
     owner.roles().grant("keeper", Rights::READ, "invoices").await?;
     owner.roles().grant("keeper", Rights::READ, "orders").await?;
