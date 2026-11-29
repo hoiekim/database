@@ -1610,7 +1610,7 @@ mod tests {
             col("body").lower(),
         ];
         let (catalog, cost) = (Catalog::default(), Cost::default());
-        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, role: None, plan: false };
+        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None };
         let names = ["outside".to_string()];
         let values = [Value::Int(1)];
         let outer = Scope { named: Some((&names, &values)), ..Scope::default() };

@@ -492,7 +492,7 @@ impl Database {
         let published = self.published.lock().unwrap();
         let pinned = self.store.pin();
         debug_assert_eq!(pinned, published.version);
-        ReadTxn { db: self.clone(), snapshot: published.clone(), pinned, now: now_micros(), cost: Cost::default(), role: None, plan: self.options.plan }
+        ReadTxn { db: self.clone(), snapshot: published.clone(), pinned, now: now_micros(), cost: Cost::default(), plan: self.options.plan, role: None }
     }
 
     /// Starts a transaction that may write, waiting up to `wait` for the
@@ -697,7 +697,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, role: None, plan: false };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -885,7 +885,7 @@ impl Pages for Recent<'_> {
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, role: self.role.as_deref(), plan: self.plan }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -902,7 +902,7 @@ impl ReadTxn {
         // A version's pages never change, so what the query has read
         // once it may read again from its own copy.
         let recent = Recent::new(&self.db.store);
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, role: self.role.as_deref(), plan: self.plan };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() };
         exec::query(&ctx, q, &Scope::default())
     }
 

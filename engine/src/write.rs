@@ -214,7 +214,7 @@ impl Tx {
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
-        Ctx { pages: &self.writer, catalog: &self.catalog, now: self.now, deadline: self.deadline, tape: Some(&self.tape), params: &self.params, cost: &self.cost, role: self.role.as_deref(), plan: self.plan }
+        Ctx { pages: &self.writer, catalog: &self.catalog, now: self.now, deadline: self.deadline, tape: Some(&self.tape), params: &self.params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
     }
 
     fn table(&self, name: &str) -> Result<Arc<Table>> {

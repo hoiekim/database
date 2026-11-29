@@ -128,7 +128,7 @@ Hello: version u32, server str        the server's own version, 7, whatever the 
 ```
 
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 7
+`ProtocolMismatch` if the client's version is below 2 or above 6
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), `InvalidRequest` if the
 first frame was not a `Hello`.
@@ -1115,7 +1115,7 @@ those after it:
   sends 2, whatever versions exist by then; one that sends `Prepared`
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
-  roles at least 6, and one that sends `Whole` or reads `way` 7.
+  roles 6, and one that sends `Whole` or reads `way` 7.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1190,9 +1190,9 @@ of its bits, most significant first, so that NaN and the infinities can
 be written. The vectors cover every request and response, every kind of
 value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, and every error code, all of
-version 2. What versions 3 to 7 added has no vectors; "Requests of
+version 2. What versions 3 to 6 added has no vectors; "Requests of
 versions 3 and 4, byte by byte" below gives an example of each request,
-and the sections after it one of what versions 6 and 7 added.
+and of what version 7 added.
 
 A client's tests should at least:
 
@@ -1360,25 +1360,8 @@ e8 07                 timeout_ms: 1000
 03 e0 03                int, zigzag 480 = 240
 ```
 
-## A request of version 6, byte by byte
-
-The right to read and to insert into `orders`, given to the role
-`reader`:
-
-```text
-e8 07                 timeout_ms: 1000
-12                    Admin
-0f                    Grant
-06 72 65 61 64 65 72  role: "reader"
-01                    table: present
-06 6f 72 64 65 72 73    "orders"
-03                    rights: read (1) and insert (2)
-```
-
-## What version 7 added, byte by byte
-
-The answer to an `Explain` above is what a client of versions 4 to 6
-reads. From version 7 there is a fifth column. A query of every row of `t`, asked for as the
+That answer is what a client of version 4 or 5 reads. From version 7
+there is a fifth column. A query of every row of `t`, asked for as the
 whole table (the access `Whole`), explained, and its answer to a client
 of version 7: no index entries, 50 rows read and returned, in 240
 microseconds, by the way the query named:
@@ -1411,4 +1394,19 @@ e8 07                 timeout_ms: 1000
 03 e0 03                int, zigzag 480 = 240
 06 16 22 74 22 20 62 79 20 74 68 65 20 77 68 6f 6c 65 20 74 61 62 6c 65
                         text, 22 bytes: "t" by the whole table
+```
+
+## A request of version 6, byte by byte
+
+The right to read and to insert into `orders`, given to the role
+`reader`:
+
+```text
+e8 07                 timeout_ms: 1000
+12                    Admin
+0f                    Grant
+06 72 65 61 64 65 72  role: "reader"
+01                    table: present
+06 6f 72 64 65 72 73    "orders"
+03                    rights: read (1) and insert (2)
 ```
