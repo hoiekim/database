@@ -172,9 +172,10 @@ docker rm -f drill
   every page is either in use once or free. It holds writers off while
   it runs. Prints a line per table, or the first inconsistency.
 - `database stats`: per database, its version, pages, free pages, log
-  size, and counts of commits and disk reads and writes; then how many
-  pages the cache holds, and the memory held for pages and how much of
-  it is free (see "Memory"); then how the commits of optimistic
+  size, and counts of commits, syncs of the log (commits over syncs is
+  how many commits each sync covered), and disk reads and writes; then
+  how many pages the cache holds, and the memory held for pages and how
+  much of it is free (see "Memory"); then how the commits of optimistic
   transactions went: as they stood, run again beside another's commit,
   or in conflict (and so run again by their client); then the requests
   received since the server started. Many conflicts mean transactions
