@@ -376,7 +376,13 @@ fn a_standby_is_begun_from_the_archive_and_reads_there_what_its_primary_no_longe
     // that drops its copy leaves it there, to be begun from again.
     drop(following);
     assert!(standby.drop_copy("test").unwrap());
-    assert_eq!(standby.forget_ended_histories().unwrap(), 0);
+    let archive = database_engine::archive::Archive::new(Arc::new(shared.clone()), std::path::Path::new("/archive"));
+    let history = database_engine::archive::history_name("test", &db.uuid());
+    assert_eq!(archive.ended(&history).unwrap(), None);
+    // Nor does a copy dropped as any database is dropped.
+    assert!(standby.seed_from_archive("test", &db.uuid()).unwrap());
+    standby.drop_database("test").unwrap();
+    assert_eq!(archive.ended(&history).unwrap(), None);
     assert!(standby.seed_from_archive("test", &db.uuid()).unwrap());
     let again = standby.database("test").unwrap();
     standby.catch_up_from_archive("test").unwrap();

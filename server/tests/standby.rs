@@ -369,6 +369,8 @@ async fn a_promoted_standby_takes_writes_and_is_never_again_a_copy_of_the_primar
     let roles = primary.connect("test").await?;
     roles.roles().create("reader", "the reader's").await?;
     roles.roles().grant_everywhere("reader", Rights::READ).await?;
+    // A batch after them in the log: a copy that has it has the role.
+    one_batch(&roles, 900_000_001).await?;
     let held = caught_up(&primary, &standby, "before the primary is lost").await;
 
     // Started without its primary, as any server is started, it is a
