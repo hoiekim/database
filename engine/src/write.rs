@@ -476,16 +476,36 @@ impl Tx {
     /// Checks NOT NULL and the table's checks against a row about to be
     /// stored. `changed` limits the checks to those reading these columns.
     fn check_row(&self, table: &Table, values: &Row, changed: Option<&[usize]>) -> Result<()> {
-        let ctx = self.ctx();
-        let frame = [Frame { alias: &table.name, table, row: Some(values) }];
+        // The columns checked are those just made of values (all of a new
+        // row, the changed ones of an update), so their bytes are whole
+        // values and NULL is told from them alone.
+        Self::check_not_null(table, changed, |i| match values.is_null(i) {
+            Some(null) => null,
+            None => table.cols[i].fill.is_null(),
+        })?;
+        self.check_checks(table, values, changed)
+    }
+
+    /// Checks NOT NULL, told by `is_null` whether a column of the row is.
+    fn check_not_null(table: &Table, changed: Option<&[usize]>, is_null: impl Fn(usize) -> bool) -> Result<()> {
         for (i, col) in table.cols.iter().enumerate() {
             if col.dropped || col.def.nullable || changed.is_some_and(|c| !c.contains(&i)) {
                 continue;
             }
-            if frame_value(&ctx, &frame[0], i)?.is_null() {
+            if is_null(i) {
                 return Err(violation(ErrorCode::NotNullViolation, &table.name, &col.def.name, format!("column {:?} of {:?} cannot be null", col.def.name, table.name)));
             }
         }
+        Ok(())
+    }
+
+    /// Checks the table's checks: `check_row` after NOT NULL.
+    fn check_checks(&self, table: &Table, values: &Row, changed: Option<&[usize]>) -> Result<()> {
+        if table.checks.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.ctx();
+        let frame = [Frame { alias: &table.name, table, row: Some(values) }];
         let scope = row_scope(&frame);
         for check in &table.checks {
             if let Some(changed) = changed {
@@ -576,7 +596,7 @@ impl Tx {
 
     /// The unique index a row would break, and the row that holds the
     /// key. `only` limits the search to some indexes.
-    fn find_conflict(&self, table: &Table, values: &Row, pk: &[u8], only: Option<&[usize]>) -> Result<Option<(String, Vec<u8>)>> {
+    fn find_conflict<'t>(&self, table: &'t Table, values: &Row, pk: &[u8], only: Option<&[usize]>) -> Result<Option<(&'t str, Vec<u8>)>> {
         let ctx = self.ctx();
         for i in 0..table.indexes.len() {
             if !table.indexes[i].def.unique || only.is_some_and(|o| !o.contains(&i)) {
@@ -584,7 +604,7 @@ impl Tx {
             }
             for entry in index_entries(&ctx, table, i, values, pk)? {
                 if let Some(holder) = unique_holder(&ctx, table, i, &entry, pk)? {
-                    return Ok(Some((table.indexes[i].def.name.clone(), holder)));
+                    return Ok(Some((&table.indexes[i].def.name, holder)));
                 }
             }
         }
@@ -629,7 +649,7 @@ impl Tx {
         self.check_row(&table, &new, Some(&changed))?;
         let touched: Vec<usize> = (0..table.indexes.len()).filter(|i| table.indexes[*i].reads.iter().any(|c| changed.contains(c))).collect();
         if let Some((index, _)) = self.find_conflict(&table, &new, pk, Some(&touched))? {
-            return Err(Self::unique_error(&table, &index));
+            return Err(Self::unique_error(&table, index));
         }
         self.check_parents(&table, &new, Some(&changed))?;
         self.check_children_keep_their_parent(&table, old, &new, &changed)?;
@@ -830,28 +850,44 @@ impl Tx {
                     Value::Null
                 };
             }
-            let proposed = Row::from_values(&values);
-            self.check_row(&table, &proposed, None)?;
+            // The row as it would be stored, made when something needs
+            // it: an upsert that finds its row checks the values alone
+            // where the table has no checks, and stores something else.
+            let mut proposed = None;
+            let made = |proposed: &mut Option<Row>| -> Row { proposed.take().unwrap_or_else(|| Row::from_values(&values)) };
+            // NOT NULL as `check_row` checks it: a value is NULL exactly
+            // where its stored bytes are.
+            Self::check_not_null(&table, None, |i| values[i].is_null())?;
+            if !table.checks.is_empty() {
+                let row = made(&mut proposed);
+                self.check_checks(&table, &row, None)?;
+                proposed = Some(row);
+            }
             let pk = pk_of(&table, &values)?;
 
             // Which unique key, if any, the row would break. The row
             // that holds its primary key is kept: an upsert reads it.
             let mut held = fetch(&self.ctx(), &table, &pk)?;
             let conflict = if held.is_some() {
-                Some((PRIMARY.to_string(), pk.clone()))
+                Some((PRIMARY, pk.clone()))
             } else {
-                self.find_conflict(&table, &proposed, &pk, None)?
+                let row = made(&mut proposed);
+                let conflict = self.find_conflict(&table, &row, &pk, None)?;
+                proposed = Some(row);
+                conflict
             };
             let existing = match (&ins.on_conflict, conflict) {
                 (_, None) => None,
-                (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, &index)),
+                (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, index)),
                 (OnConflict::DoNothing { target: None }, Some(_)) => continue,
                 (OnConflict::DoNothing { target: Some(target) }, Some((index, _))) | (OnConflict::DoUpdate { target, .. }, Some((index, _))) if *target != index => {
                     // It breaks another key. Does it break the named one
                     // too? That one decides.
-                    let named = self.conflict_on(&table, &proposed, &pk, target)?;
+                    let row = made(&mut proposed);
+                    let named = self.conflict_on(&table, &row, &pk, target)?;
+                    proposed = Some(row);
                     match (named, &ins.on_conflict) {
-                        (None, _) => return Err(Self::unique_error(&table, &index)),
+                        (None, _) => return Err(Self::unique_error(&table, index)),
                         (Some(_), OnConflict::DoNothing { .. }) => continue,
                         (Some(holder), _) => Some(holder),
                     }
@@ -863,6 +899,7 @@ impl Tx {
             // The row as written, and as it was before if it was there.
             let (stored, old) = match existing {
                 None => {
+                    let proposed = made(&mut proposed);
                     self.check_parents(&table, &proposed, None)?;
                     self.apply_insert_row(&ins.table, &values, &proposed, ahead.and_then(|ahead| ahead.row(ins, n)))?;
                     (proposed, None)
