@@ -8,6 +8,7 @@
 //! records are fed to the same functions again: the result is the same
 //! rows and the same indexes, wherever the pages land.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use database_protocol::expr::{Expr, Func};
 use database_protocol::message::RowSet;
 use database_protocol::query::*;
 use database_protocol::schema::*;
-use database_protocol::value::Value;
+use database_protocol::value::{Type, Value};
 
 use crate::blob;
 use crate::btree::{self, Cursor};
@@ -88,16 +89,20 @@ fn row_scope<'a>(frame: &'a [Frame<'a>]) -> Scope<'a> {
 
 /// What a statement returns, with `ALL` spelled out as the table's
 /// columns.
-fn returned(table: &Table, items: &[Select]) -> Vec<Select> {
+fn returned<'s>(table: &Table, items: &'s [Select]) -> Cow<'s, [Select]> {
+    let is_all = |item: &Select| item.name == ALL && matches!(&item.expr, Expr::Column(None, name) if name == ALL);
+    if !items.iter().any(is_all) {
+        return Cow::Borrowed(items);
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if item.name == ALL && item.expr == Expr::Column(None, ALL.to_string()) {
+        if is_all(item) {
             out.extend(table.cols.iter().filter(|c| !c.dropped).map(|c| Select { name: c.def.name.clone(), expr: Expr::Column(None, c.def.name.clone()) }));
         } else {
             out.push(item.clone());
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn is_full_text(table: &Table, i: usize) -> bool {
@@ -173,8 +178,33 @@ pub fn entry_keys(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> R
     Ok(index_entries(ctx, table, i, row, pk)?.into_iter().map(|e| e.key).collect())
 }
 
+/// The primary key of a row of `values`, each of its column's type: as
+/// `encode_prefix` makes it, without copying a value that the key's type
+/// takes as it is.
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
-    encode_prefix(table.pk.iter().map(|i| values[*i].clone()).collect(), pk_parts(table))
+    let mut out = Vec::with_capacity(48);
+    for (i, (ty, desc)) in table.pk.iter().zip(pk_parts(table)) {
+        let value = &values[*i];
+        let same = matches!(
+            (value, ty),
+            (_, None)
+                | (Value::Null, _)
+                | (Value::Bool(_), Some(Type::Bool))
+                | (Value::Int(_), Some(Type::Int))
+                | (Value::Text(_), Some(Type::Text))
+                | (Value::Bytes(_), Some(Type::Bytes))
+                | (Value::Uuid(_), Some(Type::Uuid))
+                | (Value::Timestamp(_), Some(Type::Timestamp))
+                | (Value::Date(_), Some(Type::Date))
+        );
+        if same {
+            keys::encode(&mut out, value, *desc);
+        } else {
+            let ty = ty.as_ref().expect("a key part without a type takes any value");
+            keys::encode(&mut out, &value.clone().coerce(ty)?, *desc);
+        }
+    }
+    Ok(out)
 }
 
 /// The primary key of another row that already holds this unique entry.
@@ -566,8 +596,10 @@ impl Tx {
         if changed.is_empty() {
             return Ok(());
         }
-        for (child, fks) in self.catalog.children_of(&table.name) {
-            for fk in &fks {
+        // The tables are looked through where they are, not gathered
+        // first: nearly always none points here.
+        for child in self.catalog.tables.values() {
+            for fk in child.foreign_keys.iter().filter(|fk| fk.ref_table == table.name) {
                 let refs: Vec<usize> = fk.ref_columns.iter().map(|c| table.col(c)).collect::<Result<_>>()?;
                 if !refs.iter().any(|i| changed.contains(i)) {
                     continue;
@@ -581,7 +613,7 @@ impl Tx {
                 if was.iter().any(Value::is_null) || was.iter().zip(&now).all(|(a, b)| a.same(b)) {
                     continue;
                 }
-                if !self.children_pointing_at(&child, fk, &[was])?.is_empty() {
+                if !self.children_pointing_at(child, fk, &[was])?.is_empty() {
                     return Err(violation(
                         ErrorCode::ForeignKeyViolation,
                         &table.name,
