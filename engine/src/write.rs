@@ -33,6 +33,7 @@ use crate::keys;
 use crate::page::{put_varint, PageId, NO_PAGE};
 use crate::row::{self, Row};
 use crate::store::Writer;
+use crate::touched::{self, Reads, Writes};
 
 const OP_INSERT: u8 = 1;
 const OP_UPDATE: u8 = 2;
@@ -69,6 +70,19 @@ pub struct Tx {
     pub plan: bool,
     /// The tables it has made, which nobody else can see until it commits.
     created: Vec<u32>,
+    /// For a fork: the keys its statements read (see `touched`).
+    pub reads: Option<Reads>,
+    /// For a fork: every change it made to a row, as the log would hold
+    /// it, changes to tables that are not logged among them. They are
+    /// what is made again on a newer version when the fork is carried
+    /// there: see `Database` in `db.rs`.
+    pub changes: Option<Encoder>,
+    /// The keys it put or removed, if anyone may ask: a fork that began
+    /// before this transaction commits.
+    pub writes: Option<Writes>,
+    /// Set once it has changed what keys do not describe: the schema, or
+    /// rows written past the three functions that note their keys.
+    pub beyond_keys: bool,
     /// The role its statements run as, which holds each of them to its
     /// rights. `None` for the database's own password, for replaying the
     /// log and for loading a dump: nothing is refused then.
@@ -183,6 +197,17 @@ pub fn entry_keys(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> R
     Ok(index_entries(ctx, table, i, row, pk)?.into_iter().map(|e| e.key).collect())
 }
 
+/// The key a row is noted under when it is put into a full-text index,
+/// or given other words there: its leading keys, which a search names,
+/// and then its primary key. The index has no entry of its own for a
+/// row, and a search has read the keys that start with its leading keys
+/// (see `exec::search`). A row taken out of the index, or losing the
+/// words it had, is not noted here: a search it answered read the row
+/// itself, and one it did not answer has lost nothing.
+fn text_key(lead: &[u8], pk: &[u8]) -> Vec<u8> {
+    [lead, pk].concat()
+}
+
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     encode_prefix(table.pk.iter().map(|i| values[*i].clone()).collect(), pk_parts(table))
 }
@@ -191,6 +216,11 @@ fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
 fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8]) -> Result<Option<Vec<u8>>> {
     let Some(offset) = entry.unique else { return Ok(None) };
     let prefix = &entry.key[..offset];
+    // Whether or not the key is held, every entry that could hold it
+    // has been asked for: one that appears later is a conflict.
+    if let Some(reads) = ctx.reads {
+        reads.range((table.id, touched::index(i)), Some(prefix), keys::successor(prefix).as_deref());
+    }
     let mut cursor = Cursor::new(ctx.pages, table.index_roots[i]);
     cursor.seek(prefix)?;
     while let (Some(key), Some(value)) = (cursor.key(), cursor.value()) {
@@ -210,11 +240,11 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), reads: None, changes: None, writes: None, beyond_keys: false, role: None }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
-        Ctx { pages: &self.writer, catalog: &self.catalog, now: self.now, deadline: self.deadline, tape: Some(&self.tape), params: &self.params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
+        Ctx { pages: &self.writer, catalog: &self.catalog, now: self.now, deadline: self.deadline, tape: Some(&self.tape), params: &self.params, cost: &self.cost, plan: self.plan, reads: self.reads.as_ref(), role: self.role.as_deref() }
     }
 
     fn table(&self, name: &str) -> Result<Arc<Table>> {
@@ -294,6 +324,35 @@ impl Tx {
         Arc::make_mut(self.catalog.tables.get_mut(name).expect("the table was just read"))
     }
 
+    /// Notes a key of a table's tree as put or removed, if anyone may ask.
+    #[inline]
+    fn wrote(&mut self, table: u32, tree: u32, key: &[u8]) {
+        if let Some(writes) = &mut self.writes {
+            writes.key((table, tree), key);
+        }
+    }
+
+    /// Writes one change to a row where it is kept: in the log, unless
+    /// the table is not logged, and for a fork among its changes.
+    #[inline]
+    fn note_change(&mut self, volatile: bool, write: impl FnOnce(&mut Encoder)) {
+        if !self.logging {
+            return;
+        }
+        // A fork is the rare case, and kept out of the way of the rest.
+        let Some(changes) = &mut self.changes else {
+            if !volatile {
+                write(&mut self.log);
+            }
+            return;
+        };
+        let from = changes.buf.len();
+        write(changes);
+        if !volatile {
+            self.log.buf.extend_from_slice(&changes.buf[from..]);
+        }
+    }
+
     /// Gives an index of a table another root: for whoever rebuilt the
     /// index's tree beside the writers and now takes its place.
     pub(crate) fn set_index_root(&mut self, name: &str, index: usize, root: PageId) -> Result<()> {
@@ -343,28 +402,33 @@ impl Tx {
         if existed {
             return Err(Error::corrupt(format!("a row of table {name:?} was inserted over another")));
         }
+        self.wrote(table.id, touched::ROWS, &pk);
         let mut index_roots = table.index_roots.clone();
         for (i, entries) in entries.iter().enumerate() {
             for entry in entries {
                 index_roots[i] = btree::put(&mut self.writer, index_roots[i], &entry.key, &entry.value)?.0;
+                self.wrote(table.id, touched::index(i), &entry.key);
             }
         }
         let merging = self.merging();
         for (i, words) in &words {
             let (root, left) = fts::add_merging(&mut self.writer, index_roots[*i], &pk, words, merging)?;
             index_roots[*i] = root;
+            if self.writes.is_some() {
+                self.wrote(table.id, touched::index(*i), &text_key(words.lead(), &pk));
+            }
             if left {
                 self.writer.note_due();
             }
         }
-        if self.logging && !table.volatile {
-            self.log.u8(OP_INSERT);
-            self.log.u32(table.id);
-            self.log.varint(values.len() as u64);
+        self.note_change(table.volatile, |log| {
+            log.u8(OP_INSERT);
+            log.u32(table.id);
+            log.varint(values.len() as u64);
             for value in values {
-                codec::put_value(&mut self.log, value);
+                codec::put_value(log, value);
             }
-        }
+        });
         let serial_cols: Vec<usize> = (0..table.cols.len()).filter(|i| table.cols[*i].def.auto_increment).collect();
         drop(table);
         let t = self.table_mut(name);
@@ -420,11 +484,13 @@ impl Tx {
         let table = self.table(name)?;
         // Only the indexes that read a changed column can change.
         let touched: Vec<usize> = (0..table.indexes.len()).filter(|i| table.indexes[*i].reads.iter().any(|c| changes.iter().any(|(ch, _)| ch == c))).collect();
-        let (before, after, reworded) = {
+        let noting = self.writes.is_some();
+        let (before, after, reworded, text_keys) = {
             let ctx = self.ctx();
             let mut before = Vec::new();
             let mut after = Vec::new();
             let mut reworded = Vec::new();
+            let mut text_keys = Vec::new();
             for i in &touched {
                 before.push(index_entries(&ctx, &table, *i, old, pk)?);
                 after.push(index_entries(&ctx, &table, *i, new, pk)?);
@@ -434,11 +500,14 @@ impl Tx {
                     let was = fts::words_of(&ctx, &table, *i, old)?;
                     let now = fts::words_of(&ctx, &table, *i, new)?;
                     if was != now {
+                        if let Some(words) = now.as_ref().filter(|_| noting) {
+                            text_keys.push((*i, text_key(words.lead(), pk)));
+                        }
                         reworded.push((*i, now));
                     }
                 }
             }
-            (before, after, reworded)
+            (before, after, reworded, text_keys)
         };
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
         for (i, _) in changes {
@@ -448,16 +517,19 @@ impl Tx {
         }
         let moved = row::fitted(&mut self.writer, new, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i))?;
         let root = btree::put(&mut self.writer, table.root, pk, moved.as_deref().unwrap_or(new.raw()))?.0;
+        self.wrote(table.id, touched::ROWS, pk);
         let mut index_roots = table.index_roots.clone();
         for ((i, before), after) in touched.iter().zip(&before).zip(&after) {
             for entry in before {
                 if !after.iter().any(|a| a.key == entry.key && a.value == entry.value) {
                     index_roots[*i] = btree::delete(&mut self.writer, index_roots[*i], &entry.key)?.0;
+                    self.wrote(table.id, touched::index(*i), &entry.key);
                 }
             }
             for entry in after {
                 if !before.iter().any(|b| b.key == entry.key && b.value == entry.value) {
                     index_roots[*i] = btree::put(&mut self.writer, index_roots[*i], &entry.key, &entry.value)?.0;
+                    self.wrote(table.id, touched::index(*i), &entry.key);
                 }
             }
         }
@@ -474,16 +546,19 @@ impl Tx {
                 self.writer.note_due();
             }
         }
-        if self.logging && !table.volatile {
-            self.log.u8(OP_UPDATE);
-            self.log.u32(table.id);
-            self.log.bytes(pk);
-            self.log.varint(changes.len() as u64);
-            for (i, value) in changes {
-                self.log.varint(*i as u64);
-                codec::put_value(&mut self.log, value);
-            }
+        for (i, key) in &text_keys {
+            self.wrote(table.id, touched::index(*i), key);
         }
+        self.note_change(table.volatile, |log| {
+            log.u8(OP_UPDATE);
+            log.u32(table.id);
+            log.bytes(pk);
+            log.varint(changes.len() as u64);
+            for (i, value) in changes {
+                log.varint(*i as u64);
+                codec::put_value(log, value);
+            }
+        });
         let serials: Vec<(usize, i64)> = changes.iter().filter_map(|(i, v)| match v {
             Value::Int(n) if table.cols[*i].def.auto_increment => Some((*i, *n)),
             _ => None,
@@ -513,6 +588,7 @@ impl Tx {
         for (i, entries) in entries.iter().enumerate() {
             for entry in entries {
                 index_roots[i] = btree::delete(&mut self.writer, index_roots[i], &entry.key)?.0;
+                self.wrote(table.id, touched::index(i), &entry.key);
             }
             if is_full_text(&table, i) {
                 let merging = self.merging();
@@ -528,11 +604,12 @@ impl Tx {
             blobs = blob::free(&mut self.writer, blobs, b.id, b.len)?;
         }
         let root = btree::delete(&mut self.writer, table.root, pk)?.0;
-        if self.logging && !table.volatile {
-            self.log.u8(OP_DELETE);
-            self.log.u32(table.id);
-            self.log.bytes(pk);
-        }
+        self.wrote(table.id, touched::ROWS, pk);
+        self.note_change(table.volatile, |log| {
+            log.u8(OP_DELETE);
+            log.u32(table.id);
+            log.bytes(pk);
+        });
         drop(table);
         let t = self.table_mut(name);
         t.root = root;
@@ -603,6 +680,9 @@ impl Tx {
                 Some(None) => fetch(&ctx, &parent, &encode_prefix(key.clone(), pk_parts(&parent))?)?.is_some(),
                 Some(Some(i)) => {
                     let prefix = encode_prefix(key.clone(), &index_parts(&parent, i))?;
+                    if let Some(reads) = ctx.reads {
+                        reads.range((parent.id, touched::index(i)), Some(&prefix), keys::successor(&prefix).as_deref());
+                    }
                     let mut cursor = Cursor::new(ctx.pages, parent.index_roots[i]);
                     cursor.seek(&prefix)?;
                     cursor.key().is_some_and(|k| k.starts_with(&prefix))
@@ -801,6 +881,9 @@ impl Tx {
         if pk_prefix {
             for key in keys {
                 let prefix = encode_prefix(key.clone(), pk_parts(child))?;
+                if let Some(reads) = ctx.reads {
+                    reads.range((child.id, touched::ROWS), Some(&prefix), keys::successor(&prefix).as_deref());
+                }
                 let mut cursor = Cursor::new(ctx.pages, child.root);
                 cursor.seek(&prefix)?;
                 while let Some(k) = cursor.key() {
@@ -814,6 +897,9 @@ impl Tx {
         } else if let Some(i) = index {
             for key in keys {
                 let prefix = encode_prefix(key.clone(), &index_parts(child, i))?;
+                if let Some(reads) = ctx.reads {
+                    reads.range((child.id, touched::index(i)), Some(&prefix), keys::successor(&prefix).as_deref());
+                }
                 let mut cursor = Cursor::new(ctx.pages, child.index_roots[i]);
                 cursor.seek(&prefix)?;
                 while let (Some(k), Some(v)) = (cursor.key(), cursor.value()) {
@@ -826,6 +912,9 @@ impl Tx {
             }
         } else {
             let cols: Vec<usize> = fk.columns.iter().map(|c| child.col(c)).collect::<Result<_>>()?;
+            if let Some(reads) = ctx.reads {
+                reads.all((child.id, touched::ROWS));
+            }
             let mut cursor = Cursor::new(ctx.pages, child.root);
             cursor.first()?;
             let mut n = 0u32;
@@ -1115,6 +1204,7 @@ impl Tx {
     // ----------------------------------------------------------- schema
 
     fn log_op(&mut self, op: u8, write: impl FnOnce(&mut Encoder)) {
+        self.beyond_keys = true;
         if self.logging {
             self.log.u8(op);
             write(&mut self.log);
@@ -1328,6 +1418,7 @@ impl Tx {
 
     /// Empties a table that need not survive a restart.
     pub fn truncate(&mut self, name: &str) -> Result<()> {
+        self.beyond_keys = true;
         let table = self.table(name)?;
         self.destroy_tree(table.root)?;
         self.destroy_tree(table.blobs)?;
@@ -1351,6 +1442,9 @@ impl Tx {
     /// Every row's primary key.
     fn all_keys(&self, table: &Table) -> Result<Vec<Vec<u8>>> {
         let mut keys = Vec::with_capacity(table.rows as usize);
+        if let Some(reads) = &self.reads {
+            reads.all((table.id, touched::ROWS));
+        }
         let mut cursor = Cursor::new(&self.writer, table.root);
         cursor.first()?;
         while let Some(key) = cursor.key() {
@@ -1504,6 +1598,7 @@ impl Tx {
 
     /// Sets where a numbering column goes on from, never backwards.
     pub fn set_serial(&mut self, name: &str, column: &str, next: i64) -> Result<()> {
+        self.beyond_keys = true;
         let i = self.table(name)?.col(column)?;
         let t = self.table_mut(name);
         t.serials[i] = t.serials[i].max(next);
@@ -1512,6 +1607,7 @@ impl Tx {
 
     /// Attaches foreign keys to a table created without them.
     pub fn set_foreign_keys(&mut self, name: &str, fks: &[ForeignKey]) -> Result<()> {
+        self.beyond_keys = true;
         self.change_meta(name, |meta, catalog| {
             for fk in fks {
                 let fk = meta.resolve_foreign_key(fk, catalog)?;

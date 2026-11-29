@@ -17,6 +17,7 @@ pub mod plan;
 pub mod row;
 pub mod store;
 pub mod text;
+pub mod touched;
 pub mod vfs;
 pub mod wal;
 pub mod write;

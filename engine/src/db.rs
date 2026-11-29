@@ -30,6 +30,22 @@
 //! draw rather than derive (random ids, counters) are kept for that
 //! second run: see `eval::Tape`.
 //!
+//! **Carrying a fork over.** Running a fork again costs what running it
+//! did, with every other writer held off meanwhile, and most forks that
+//! find commits made beside them were not touched by any: they read and
+//! wrote other rows. So a fork notes the keys it reads, and every
+//! commit made while a fork is open leaves the keys it wrote
+//! (`touched.rs`). At its commit a fork asks whether any key written
+//! since it began is one it read, or one it wrote itself. If none is,
+//! every statement of it would read the same on the newest version, and
+//! so answer and write the same: its changes to rows, which it kept as
+//! the log would hold them, are made again on the newest version, by
+//! the functions that replay the log, and that is committed (`join`).
+//! Nothing is run again and nothing is compared. If a key is, or the
+//! commits beside it are not described by keys (a change of schema), the
+//! fork is not carried, and its owner runs it again, which decides: what
+//! the keys say is only ever "untouched", never "in conflict".
+//!
 //! **Recovery.** Open the data file as of its last checkpoint, apply the
 //! log's records in order, checkpoint. A torn record at the log's end was
 //! never acknowledged and is ignored.
@@ -46,7 +62,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +82,7 @@ use crate::exec;
 use crate::page::{PageId, FIRST_DATA_PAGE};
 use crate::row::Row;
 use crate::store::{Limits, Mark, Store, Writer};
+use crate::touched::{InOrder, Reads, Writes};
 use crate::vfs::Vfs;
 use crate::wal::{self, Wal};
 use crate::write::Tx;
@@ -134,6 +151,47 @@ pub struct Database {
     /// dropped, because the segments they read had changed meanwhile.
     pub merges_beside: AtomicU64,
     pub merges_dropped: AtomicU64,
+    /// How many forks are open. While none is, no commit keeps the keys
+    /// it wrote: nobody could ask for them.
+    forks: AtomicUsize,
+    /// The keys written by the newest commits, oldest first, each with
+    /// its version. A commit is missing if it was made with no fork
+    /// open, or changed what keys do not describe, or its keys have been
+    /// let go: a fork that ran beside a commit that is missing is not
+    /// carried over.
+    recent: Mutex<Written>,
+    /// Forks carried over at their commit: see `WriteTxn::join`.
+    pub carried: AtomicU64,
+    /// Forks whose changes could not be made again on a version that no
+    /// key written since had touched. There should be none: one means a
+    /// read that decided a write was not noted.
+    pub carries_failed: AtomicU64,
+}
+
+/// What the newest commits wrote: see `Database::recent`.
+#[derive(Default)]
+struct Written {
+    commits: VecDeque<(u64, Writes)>,
+    bytes: usize,
+}
+
+/// The most commits whose keys are kept, and the most bytes of keys. A
+/// fork that has run beside more is not carried: its owner runs it
+/// again at its commit.
+const RECENT_COMMITS: usize = 1024;
+const RECENT_BYTES: usize = 1024 * 1024;
+
+/// How a fork became the database's writer: see `WriteTxn::join`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joined {
+    /// Nothing was committed since it began: its copy is the next
+    /// version as it stands.
+    AsItStood,
+    /// Commits were made, and none wrote a key it had read: its changes
+    /// were made again on the newest version.
+    Carried,
+    /// It is a fork still, and can only be rolled back.
+    No,
 }
 
 fn data_path(dir: &Path, name: &str) -> PathBuf {
@@ -343,6 +401,10 @@ impl Database {
             merging: Mutex::new(()),
             merges_beside: AtomicU64::new(0),
             merges_dropped: AtomicU64::new(0),
+            forks: AtomicUsize::new(0),
+            recent: Mutex::new(Written::default()),
+            carried: AtomicU64::new(0),
+            carries_failed: AtomicU64::new(0),
         })
     }
 
@@ -509,7 +571,50 @@ impl Database {
         }
         let mut tx = Tx::new(self.writer(false), (*base.catalog).clone(), now_micros());
         tx.plan = self.options.plan;
-        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None })
+        tx.writes = self.keys_wanted();
+        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, fork: false })
+    }
+
+    /// Somewhere to note the keys a transaction writes, if a fork is
+    /// open that may ask for them at its commit. A fork that begins
+    /// after this is asked, and before the transaction commits, finds a
+    /// commit without keys beside it and is run again: that costs a
+    /// second run now and then, and a writer with no fork about nothing.
+    fn keys_wanted(&self) -> Option<Writes> {
+        (self.forks.load(Ordering::Acquire) > 0).then(Writes::new)
+    }
+
+    /// Keeps the keys a commit wrote, for the forks open beside it.
+    /// Called with the write lock held, in the order of the versions.
+    fn keep_keys(&self, version: u64, writes: Writes) {
+        let mut recent = self.recent.lock().unwrap();
+        recent.bytes += writes.len();
+        recent.commits.push_back((version, writes));
+        // The oldest go when there are too many.
+        while recent.commits.len() > RECENT_COMMITS || recent.bytes > RECENT_BYTES {
+            let Some((_, gone)) = recent.commits.pop_front() else { break };
+            recent.bytes -= gone.len();
+        }
+    }
+
+    /// Whether no commit after version `base`, up to `latest`, wrote a
+    /// key among `read`. False as well when that cannot be said: when
+    /// one of those commits did not leave its keys.
+    fn clear_since(&self, base: u64, latest: u64, read: &InOrder) -> bool {
+        let recent = self.recent.lock().unwrap();
+        let mut asked = 0;
+        for (version, writes) in recent.commits.iter().rev() {
+            if *version <= base {
+                break;
+            }
+            if read.meets(writes) {
+                return false;
+            }
+            asked += 1;
+        }
+        // Every one of them was asked: a version that left no keys, or
+        // whose keys were let go, is one too few.
+        asked == latest - base
     }
 
     /// A transaction's view of the pages, told who merges the full-text
@@ -597,7 +702,10 @@ impl Database {
                     self.merges_dropped.fetch_add(1, Ordering::Relaxed);
                     return Ok(true);
                 }
-                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None };
+                // It changes no row: a fork beside it has read nothing
+                // that this commit writes.
+                tx.writes = Some(Writes::default());
+                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, fork: false };
                 let _ = txn.commit_start()?;
                 self.merges_beside.fetch_add(1, Ordering::Relaxed);
                 return Ok(true);
@@ -611,6 +719,10 @@ impl Database {
     /// reader does. It cannot commit as it is: see `WriteTxn::attach`.
     pub fn begin_fork(self: &Arc<Self>) -> Result<WriteTxn> {
         self.check_failed()?;
+        // Counted before the version is read: every transaction that
+        // commits after that version began after the count, or leaves
+        // no keys and says so (see `keys_wanted`).
+        self.forks.fetch_add(1, Ordering::AcqRel);
         let (base, pinned) = {
             let published = self.published.lock().unwrap();
             (published.clone(), self.store.pin())
@@ -620,6 +732,11 @@ impl Database {
         // Its owner will ask what each statement drew, to draw it again
         // if the fork has to be run a second time.
         tx.tape.record(true);
+        // What it reads and changes is kept, to carry it over at its
+        // commit if nothing it read has changed: see `WriteTxn::join`.
+        tx.reads = Some(Reads::default());
+        tx.changes = Some(Default::default());
+        tx.writes = Some(Writes::new());
         Ok(WriteTxn {
             db: self.clone(),
             tx: Some(tx),
@@ -628,6 +745,7 @@ impl Database {
             savepoints: Vec::new(),
             guard: None,
             pinned: Some(pinned),
+            fork: true,
         })
     }
 
@@ -697,7 +815,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, reads: None, role: None };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -790,7 +908,7 @@ impl Database {
     pub fn stats(&self) -> String {
         let latest = self.latest.lock().unwrap().clone();
         format!(
-            "database {}: version {}, {} tables, {} pages, {} free, {} dirty, log {} bytes, {} commits, {} syncs of the log, {} disk reads, {} disk writes, {} merges of full-text segments beside the writers and {} dropped\n",
+            "database {}: version {}, {} tables, {} pages, {} free, {} dirty, log {} bytes, {} commits, {} syncs of the log, {} disk reads, {} disk writes, {} merges of full-text segments beside the writers and {} dropped, {} forks carried over\n",
             self.name,
             latest.version,
             latest.catalog.tables.len(),
@@ -804,6 +922,7 @@ impl Database {
             self.store.disk_writes.load(Ordering::Relaxed),
             self.merges_beside.load(Ordering::Relaxed),
             self.merges_dropped.load(Ordering::Relaxed),
+            self.carried.load(Ordering::Relaxed),
         )
     }
 
@@ -885,7 +1004,7 @@ impl Pages for Recent<'_> {
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, reads: None, role: self.role.as_deref() }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -902,7 +1021,7 @@ impl ReadTxn {
         // A version's pages never change, so what the query has read
         // once it may read again from its own copy.
         let recent = Recent::new(&self.db.store);
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, reads: None, role: self.role.as_deref() };
         exec::query(&ctx, q, &Scope::default())
     }
 
@@ -969,6 +1088,9 @@ struct Savepoint {
     mark: Mark,
     catalog: Catalog,
     log_len: usize,
+    /// Where a fork's changes and the keys written stood.
+    changes_len: usize,
+    writes_len: usize,
 }
 
 /// A transaction that may write. It holds the database's write lock,
@@ -984,6 +1106,8 @@ pub struct WriteTxn {
     guard: Option<WriteGuard>,
     /// For a fork: the version it holds as a reader would.
     pinned: Option<u64>,
+    /// Whether it began as a fork, and is counted among the open ones.
+    fork: bool,
 }
 
 fn aborted() -> Error {
@@ -1153,37 +1277,124 @@ impl WriteTxn {
     /// Returns false, leaving the fork as it was, if something has: what
     /// it read may no longer hold, and it can only be rolled back.
     pub fn attach(&mut self, wait: Duration) -> Result<bool> {
+        Ok(self.join_or_not(wait, None)? == Joined::AsItStood)
+    }
+
+    /// Makes a fork the database's writer, waiting up to `wait` for the
+    /// write lock: as it stands if nothing has been committed since it
+    /// began, and otherwise carried over to the newest version, if no
+    /// commit made since wrote a key the fork read or wrote. From then
+    /// on it is a transaction like any other, on the newest version,
+    /// and may commit.
+    ///
+    /// `Joined::No` leaves the fork as it was. That says only that it
+    /// could not be shown untouched: its owner may run its statements
+    /// again on the newest version and find that they answer the same.
+    ///
+    /// `committing` says the transaction ends here. One that goes on
+    /// instead will show its owner the newest version, which is made
+    /// durable first; and it keeps its savepoints, which a carried
+    /// transaction cannot return to, so a fork that has any is not
+    /// carried.
+    pub fn join(&mut self, wait: Duration, committing: bool) -> Result<Joined> {
+        self.join_or_not(wait, Some(committing))
+    }
+
+    /// `join`, where `carry` says whether the transaction is committing;
+    /// with `None`, only as it stands.
+    fn join_or_not(&mut self, wait: Duration, carry: Option<bool>) -> Result<Joined> {
         if self.guard.is_some() {
-            return Ok(true);
+            return Ok(Joined::AsItStood);
         }
         self.db.check_failed()?;
         let guard = self.db.lock_writes(wait)?;
-        if self.db.latest.lock().unwrap().version != self.base {
-            return Ok(false);
+        let latest = self.db.latest.lock().unwrap().clone();
+        if latest.version == self.base {
+            self.guard = Some(guard);
+            if let Some(tx) = self.tx.as_mut() {
+                tx.writer.attach();
+                // It will not be run again: what it draws is asked for
+                // no more, nor what it reads.
+                tx.tape.record(false);
+                tx.reads = None;
+                tx.changes = None;
+            }
+            // It builds on the newest version with no other writer about:
+            // nothing it can reach will be freed under it.
+            if let Some(pinned) = self.pinned.take() {
+                self.db.store.unpin(pinned);
+            }
+            return Ok(Joined::AsItStood);
         }
+        let Some(committing) = carry else { return Ok(Joined::No) };
+        if self.failed || !(committing || self.savepoints.is_empty()) {
+            return Ok(Joined::No);
+        }
+        let Some(fork) = self.tx.as_ref() else { return Ok(Joined::No) };
+        let (Some(reads), Some(changes), Some(writes)) = (&fork.reads, &fork.changes, &fork.writes) else { return Ok(Joined::No) };
+        if fork.beyond_keys {
+            return Ok(Joined::No);
+        }
+        if !reads.in_order(writes).is_some_and(|read| self.db.clear_since(self.base, latest.version, &read)) {
+            return Ok(Joined::No);
+        }
+        if !committing {
+            let synced = self.db.fatal(self.db.wal.sync_to(latest.version))?;
+            self.db.publish_up_to(synced);
+        }
+        // The same changes, on the newest version: made by what replays
+        // the log, which checks nothing, since every check the fork made
+        // read keys that are as they were.
+        let mut tx = Tx::new(self.db.writer(false), (*latest.catalog).clone(), fork.now);
+        tx.plan = fork.plan;
+        tx.writes = Some(Writes::new());
+        match tx.replay(&changes.buf) {
+            Ok(()) => {}
+            Err(e @ Error::Io(_)) => return Err(e),
+            // A change that does not apply where no key was touched: the
+            // keys did not tell all the fork read. Its owner runs it
+            // again, which reads everything anew.
+            Err(_) => {
+                self.db.carries_failed.fetch_add(1, Ordering::Relaxed);
+                return Ok(Joined::No);
+            }
+        }
+        // Made as the owner makes them, as a replay of the log is: the
+        // fork's statements were held to its role when they ran. What
+        // it runs from here on is held to the role again, which is as
+        // it was, a change of roles being a commit no fork is carried
+        // past.
+        tx.set_role(fork.role().map(|role| role.name.as_str()));
+        // The fork's own pages go, with the copy it worked on.
+        self.tx = Some(tx);
+        self.savepoints.clear();
+        self.base = latest.version;
         self.guard = Some(guard);
-        if let Some(tx) = self.tx.as_mut() {
-            tx.writer.attach();
-            // It will not be run again: what it draws is asked for no more.
-            tx.tape.record(false);
-        }
-        // It builds on the newest version with no other writer about:
-        // nothing it can reach will be freed under it.
         if let Some(pinned) = self.pinned.take() {
             self.db.store.unpin(pinned);
         }
-        Ok(true)
+        self.db.carried.fetch_add(1, Ordering::Relaxed);
+        Ok(Joined::Carried)
     }
 
     /// Direct access for loading a dump: writes that are already known to
     /// be valid, without a log record.
     pub fn raw(&mut self) -> Result<&mut Tx> {
-        self.tx()
+        let tx = self.tx()?;
+        tx.beyond_keys = true;
+        Ok(tx)
     }
 
     pub fn savepoint(&mut self, name: &str) -> Result<()> {
         let tx = self.tx()?;
-        let savepoint = Savepoint { name: name.to_string(), mark: tx.writer.savepoint(), catalog: tx.catalog.clone(), log_len: tx.log.buf.len() };
+        let savepoint = Savepoint {
+            name: name.to_string(),
+            mark: tx.writer.savepoint(),
+            catalog: tx.catalog.clone(),
+            log_len: tx.log.buf.len(),
+            changes_len: tx.changes.as_ref().map_or(0, |changes| changes.buf.len()),
+            writes_len: tx.writes.as_ref().map_or(0, Writes::len),
+        };
         self.savepoints.push(savepoint);
         Ok(())
     }
@@ -1202,6 +1413,14 @@ impl WriteTxn {
         tx.writer.rollback_to(savepoint.mark);
         tx.catalog = savepoint.catalog.clone();
         tx.log.buf.truncate(savepoint.log_len);
+        // What was read since stays read: a statement that was undone
+        // was still answered.
+        if let Some(changes) = &mut tx.changes {
+            changes.buf.truncate(savepoint.changes_len);
+        }
+        if let Some(writes) = &mut tx.writes {
+            writes.cut(savepoint.writes_len);
+        }
         self.failed = false;
         Ok(())
     }
@@ -1259,7 +1478,7 @@ impl WriteTxn {
             return Ok(None);
         }
         let version = self.base + 1;
-        let Tx { writer, catalog, log, .. } = tx;
+        let Tx { writer, catalog, log, writes, beyond_keys, .. } = tx;
         let left_due = writer.left_due();
         if log.buf.is_empty() {
             db.wal.skip(version);
@@ -1267,6 +1486,9 @@ impl WriteTxn {
             db.fatal(db.wal.append(version, &log.buf))?;
         }
         db.fatal(writer.commit(version))?;
+        if let Some(writes) = writes.filter(|_| !beyond_keys) {
+            db.keep_keys(version, writes);
+        }
         let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
         db.pending.lock().unwrap().push_back(snapshot.clone());
         *db.latest.lock().unwrap() = snapshot;
@@ -1300,6 +1522,9 @@ impl Drop for WriteTxn {
         }
         if let Some(pinned) = self.pinned.take() {
             self.db.store.unpin(pinned);
+        }
+        if self.fork {
+            self.db.forks.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }

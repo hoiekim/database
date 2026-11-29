@@ -11,7 +11,10 @@
 //! its owner between them, hold nobody up. The connection keeps what was
 //! asked of it and a digest of each answer. At commit it takes the turn.
 //! If nothing was committed since the fork began, the copy becomes the
-//! next version as it stands. Otherwise the fork is dropped and the
+//! next version as it stands. If something was, but no key written since
+//! is one the fork read, the fork's changes are made again on the newest
+//! version and that is committed: the fork is carried over (the engine's
+//! `db.rs` says why that is sound). Otherwise the fork is dropped and the
 //! requests are run again, alone, on the newest version: if each answers
 //! as it did, the owner was told nothing that is no longer so, and the
 //! second run is committed; if one does not, the transaction fails with
@@ -33,7 +36,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use database_engine::db::{Database, ReadTxn, WriteTxn};
+use database_engine::db::{Database, Joined, ReadTxn, WriteTxn};
 use database_engine::dump::{self, Restore};
 use database_engine::eval::{Chosen, Drawn, Read};
 use database_protocol::error::{DbError, DbResult, ErrorCode};
@@ -605,12 +608,14 @@ fn begin_write(db: &As, wait: Duration, interactive: bool) -> DbResult<WriteTxn>
     }
 }
 
-/// Makes a fork the database's writer if it still can be: see
-/// `WriteTxn::attach`. The caller has the turn.
-fn attach(txn: &mut WriteTxn, wait: Duration) -> DbResult<bool> {
-    match txn.attach(Duration::ZERO) {
+/// Makes a fork the database's writer if it can be without running it
+/// again: as it stands, or carried over to the newest version (see
+/// `WriteTxn::join`). The caller has the turn; `committing` says the
+/// transaction ends here.
+fn join(txn: &mut WriteTxn, wait: Duration, committing: bool) -> DbResult<Joined> {
+    match txn.join(Duration::ZERO, committing) {
         Err(e) if is_lock_timeout(&e) => {
-            tokio::task::block_in_place(|| txn.attach(wait)).map_err(|e| e.into_db())
+            tokio::task::block_in_place(|| txn.join(wait, committing)).map_err(|e| e.into_db())
         }
         other => other.map_err(|e| e.into_db()),
     }
@@ -800,8 +805,10 @@ fn shape(request: &Request, plan: bool) -> String {
 }
 
 /// Commits a fork, with the turn held: as it stands if nothing has been
-/// committed since it began, and otherwise by running it again. Returns
-/// the outcome and the version that must be on disk before it is told.
+/// committed since it began; carried over to the newest version if what
+/// was committed touched nothing it read; and otherwise by running it
+/// again. Returns the outcome and the version that must be on disk
+/// before it is told.
 fn commit_fork(
     state: &State,
     db: &As,
@@ -815,10 +822,12 @@ fn commit_fork(
     outcome
 }
 
-/// As it stood, run again, or in conflict: see `State::forks`.
+/// As it stood, run again, in conflict, or carried over: see
+/// `State::forks`.
 const AS_IT_STOOD: usize = 0;
 const RUN_AGAIN: usize = 1;
 const IN_CONFLICT: usize = 2;
+const CARRIED: usize = 3;
 
 fn commit_fork_as(
     db: &As,
@@ -847,17 +856,20 @@ fn commit_fork_how(
     } = fork;
     // Committed as it stands, the commit itself reads nothing.
     let nothing = Read::default();
-    match attach(&mut txn, wait) {
+    match join(&mut txn, wait, true) {
         Err(e) => return ((Err(e), 0, nothing), AS_IT_STOOD),
-        Ok(true) => {
+        Ok(Joined::No) => {}
+        Ok(joined) => {
+            let how = if joined == Joined::Carried { CARRIED } else { AS_IT_STOOD };
+            // Carried over, the commit read the rows it changed again.
+            let read = txn.take_read();
             let base = txn.base();
             let outcome = match txn.commit_start() {
-                Ok(committed) => (Ok(()), committed.map_or(base, |c| c.version()), nothing),
-                Err(e) => (Err(e.into_db()), base, nothing),
+                Ok(committed) => (Ok(()), committed.map_or(base, |c| c.version()), read),
+                Err(e) => (Err(e.into_db()), base, read),
             };
-            return (outcome, AS_IT_STOOD);
+            return (outcome, how);
         }
-        Ok(false) => {}
     }
     let now = txn.now();
     drop(txn);
@@ -1564,7 +1576,10 @@ impl Session {
         durable(&db, db.latest_version()).await?;
         let txn = blocking(move || {
             let Fork { mut txn, mut steps, .. } = fork;
-            if attach(&mut txn, wait)? {
+            if join(&mut txn, wait, false)? != Joined::No {
+                // What carrying it over read was counted when each
+                // statement first ran, as below.
+                txn.take_read();
                 return Ok(txn);
             }
             let now = txn.now();
@@ -1794,7 +1809,13 @@ impl Session {
                     report.push_str(&format!("memory for pages: {:.1} MB, of it free {:.1} MB\n", mapped as f64 / 1_048_576.0, free as f64 / 1_048_576.0));
                 }
                 let forks = |how: usize| state.forks[how].load(Ordering::Relaxed);
-                report.push_str(&format!("optimistic transactions: {} committed as they stood, {} run again, {} in conflict\n", forks(AS_IT_STOOD), forks(RUN_AGAIN), forks(IN_CONFLICT)));
+                report.push_str(&format!(
+                    "optimistic transactions: {} committed as they stood, {} run again, {} in conflict, {} carried over\n",
+                    forks(AS_IT_STOOD),
+                    forks(RUN_AGAIN),
+                    forks(IN_CONFLICT),
+                    forks(CARRIED)
+                ));
                 report.push_str(&format!("requests: {}\n", state.requests.load(Ordering::Relaxed)));
                 Ok(vec![Response::Text(report)])
             }

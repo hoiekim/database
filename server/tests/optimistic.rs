@@ -3,8 +3,8 @@
 //!
 //! `acid.rs` runs transfers and counters through `Client::transaction`,
 //! which uses these; here each path a commit can take is driven on its
-//! own: the copy committed as it stands, the requests run again, and the
-//! conflict.
+//! own: the copy committed as it stands, its changes carried over to a
+//! newer version, the requests run again, and the conflict.
 
 mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,8 +39,8 @@ async fn n(db: &impl Db, name: &str) -> DbResult<i64> {
 }
 
 /// How the commits of optimistic transactions went so far: as they
-/// stood, run again, in conflict.
-async fn commits(db: &Client) -> (u64, u64, u64) {
+/// stood, run again, in conflict, carried over.
+async fn commits(db: &Client) -> (u64, u64, u64, u64) {
     let stats = db.admin().stats().await.unwrap();
     let line = stats
         .lines()
@@ -51,7 +51,7 @@ async fn commits(db: &Client) -> (u64, u64, u64) {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().unwrap())
         .collect();
-    (numbers[0], numbers[1], numbers[2])
+    (numbers[0], numbers[1], numbers[2], numbers[3])
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -68,7 +68,7 @@ async fn alone_it_commits_as_it_stands() -> DbResult<()> {
     assert!(db.get("counters", ["c"]).await?.is_none());
     tx.commit().await?;
     assert_eq!((n(&db, "a").await?, n(&db, "c").await?), (5, 1));
-    assert_eq!(commits(&db).await, (1, 0, 0));
+    assert_eq!(commits(&db).await, (1, 0, 0, 0));
 
     // Rolled back, by the caller or by being dropped, it leaves nothing.
     let tx = db.begin_optimistic().await?;
@@ -85,7 +85,8 @@ async fn alone_it_commits_as_it_stands() -> DbResult<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn beside_a_commit_that_leaves_its_reads_alone_it_is_run_again() -> DbResult<()> {
+async fn beside_a_commit_to_other_rows_it_is_carried_over_and_not_run_again() -> DbResult<()> {
+    // R-X2
     let (_server, db) = fresh().await;
     counters(&db).await?;
     let tx = db.begin_optimistic().await?;
@@ -102,7 +103,42 @@ async fn beside_a_commit_that_leaves_its_reads_alone_it_is_run_again() -> DbResu
     );
     tx.commit().await?;
     assert_eq!((n(&db, "a").await?, n(&db, "b").await?), (1, 40));
-    assert_eq!(commits(&db).await, (0, 1, 0));
+    assert_eq!(commits(&db).await, (0, 0, 0, 1));
+    db.admin().check().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn beside_a_commit_to_a_row_it_changed_it_is_run_again() -> DbResult<()> {
+    // R-X2
+    let (_server, db) = fresh().await;
+    counters(&db).await?;
+    // It was told nothing of the row but that there is one. Another
+    // commit changed the row: its change is made to the row as it now
+    // is, by running the statement again, which answers as it did.
+    let tx = db.begin_optimistic().await?;
+    assert_eq!(
+        tx.update(Update::table("counters").key(["a"]).set("n", col("n") + 1))
+            .await?
+            .affected(),
+        1
+    );
+    db.update(Update::table("counters").key(["a"]).set("n", 30))
+        .await?;
+    tx.commit().await?;
+    assert_eq!(n(&db, "a").await?, 31);
+    assert_eq!(commits(&db).await, (0, 1, 0, 0));
+
+    // A change of schema beside it is not a change to a key: it is run
+    // again then too, whatever it read.
+    let tx = db.begin_optimistic().await?;
+    tx.update(Update::table("counters").key(["b"]).set("n", 7))
+        .await?;
+    db.create_table(TableDef::new("other").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]))
+        .await?;
+    tx.commit().await?;
+    assert_eq!(n(&db, "b").await?, 7);
+    assert_eq!(commits(&db).await, (0, 2, 0, 0));
     Ok(())
 }
 
@@ -126,7 +162,7 @@ async fn a_commit_that_changes_what_it_read_makes_it_conflict() -> DbResult<()> 
         (10, 0),
         "nothing of it took effect"
     );
-    assert_eq!(commits(&db).await, (0, 0, 1));
+    assert_eq!(commits(&db).await, (0, 0, 1, 0));
 
     // A statement's answer counts as a read: here the new value.
     let tx = db.begin_optimistic().await?;
@@ -208,12 +244,31 @@ async fn what_it_was_told_is_what_is_stored() -> DbResult<()> {
         "now() is the moment the transaction began"
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    // Both are run again when they commit (the lone insert came between)
-    // and must then store exactly what they answered.
+    // Both are carried over when they commit (the lone insert came
+    // between, and touched neither) and must then store exactly what
+    // they answered.
     second.commit().await?;
     first.commit().await?;
-    assert_eq!(commits(&db).await, (0, 2, 0));
-    for told in [&one, &two, &lone] {
+    assert_eq!(commits(&db).await, (0, 0, 0, 2));
+    // And two that are run again: each also renames the lone row, which
+    // another commit renames meanwhile.
+    let third = db.begin_optimistic().await?;
+    let fourth = db.begin_optimistic().await?;
+    let three = third.insert(insert("three")).await?.one()?;
+    let four = fourth.insert(insert("four")).await?.one()?;
+    let lone_id: i64 = lone.get("id")?;
+    let rename = |name: &str| Update::table("things").key([lone_id]).set("name", name);
+    third.update(rename("by the third")).await?;
+    fourth.update(rename("by the fourth")).await?;
+    db.update(rename("by nobody")).await?;
+    fourth.commit().await?;
+    third.commit().await?;
+    assert_eq!(commits(&db).await, (0, 2, 0, 2));
+    ids.extend([three.get::<i64>("id")?, four.get::<i64>("id")?]);
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 5, "five rows, five numbers");
+    for told in [&one, &two, &lone, &three, &four] {
         let stored = db
             .get("things", [told.get::<i64>("id")?])
             .await?
@@ -221,7 +276,7 @@ async fn what_it_was_told_is_what_is_stored() -> DbResult<()> {
         assert_eq!(stored.get::<Uuid>("token")?, told.get::<Uuid>("token")?);
         assert_eq!(stored.get::<Timestamp>("at")?, told.get::<Timestamp>("at")?);
     }
-    assert_eq!(db.query(Query::table("things")).await?.len(), 3);
+    assert_eq!(db.query(Query::table("things")).await?.len(), 5);
     // The counter goes on above every number given.
     let next: i64 = db.insert(insert("next")).await?.one()?.get("id")?;
     assert!(next > *ids.last().unwrap());
@@ -236,8 +291,11 @@ async fn failures_and_savepoints_are_run_again_too() -> DbResult<()> {
     let insert = |name: &str| Insert::into("counters").set("name", name).set("n", 1);
 
     // A statement failed, the transaction went back to a savepoint and
-    // on: run again, it fails and goes back the same way.
+    // on: run again, it fails and goes back the same way. (It is run
+    // again because it changed a row that another commit then changed.)
     let tx = db.begin_optimistic().await?;
+    tx.update(Update::table("counters").key(["b"]).set("n", col("n") + 1))
+        .await?;
     tx.insert(insert("c")).await?;
     tx.savepoint("try").await?;
     assert_eq!(
@@ -251,13 +309,29 @@ async fn failures_and_savepoints_are_run_again_too() -> DbResult<()> {
     tx.rollback_to("try").await?;
     tx.insert(insert("d")).await?;
     db.insert(insert("z")).await?;
+    db.update(Update::table("counters").key(["b"]).set("n", 10))
+        .await?;
     tx.commit().await?;
     let names: Vec<String> = db
         .query(Query::table("counters").columns(["name"]))
         .await?
         .column()?;
     assert_eq!(names, ["a", "b", "c", "d", "z"]);
-    assert_eq!(commits(&db).await, (0, 1, 0));
+    assert_eq!(n(&db, "b").await?, 11);
+    assert_eq!(commits(&db).await, (0, 1, 0, 0));
+
+    // Carried over, what it undid stays undone: only what it kept is
+    // made again.
+    let tx = db.begin_optimistic().await?;
+    tx.savepoint("try").await?;
+    tx.insert(insert("f")).await?;
+    tx.rollback_to("try").await?;
+    tx.insert(insert("g")).await?;
+    db.insert(insert("y")).await?;
+    tx.commit().await?;
+    assert!(db.get("counters", ["f"]).await?.is_none());
+    assert!(db.get("counters", ["g"]).await?.is_some());
+    assert_eq!(commits(&db).await, (0, 1, 0, 1));
 
     // A failure that would not happen now is a conflict like any other
     // answer that changed.
@@ -307,7 +381,7 @@ async fn asked_for_much_it_becomes_the_only_writer() -> DbResult<()> {
     assert_eq!(
         n(&tx, "b").await?,
         3,
-        "run again on the newest version, it reads from there"
+        "carried over to the newest version, it reads from there"
     );
     assert_eq!(
         impatient
@@ -562,13 +636,77 @@ async fn under_contention_every_transaction_counts_once() -> DbResult<()> {
     // What each transaction read, it read alone: no two saw the same
     // count of the same counter, which they could only have by one
     // overwriting the other.
-    let (as_stood, again, conflicts) = commits(&db).await;
+    let (as_stood, again, conflicts, carried) = commits(&db).await;
     assert!(
-        as_stood + again >= 1,
-        "some transaction committed beside the others ({as_stood}, {again}, {conflicts})"
+        as_stood + again + carried >= 1,
+        "some transaction committed beside the others ({as_stood}, {again}, {conflicts}, {carried})"
     );
     db.admin().check().await?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_on_rows_of_their_own_are_all_committed_and_none_is_run_again() -> DbResult<()> {
+    // R-X2: eight connections, each moving an amount between two
+    // accounts no other touches, and noting it in a table they share.
+    let (server, db) = fresh().await;
+    db.create_table(
+        TableDef::new("accounts")
+            .column(ColumnDef::new("id", Type::Int))
+            .column(ColumnDef::new("balance", Type::Int))
+            .primary_key(["id"]),
+    )
+    .await?;
+    db.create_table(
+        TableDef::new("ledger")
+            .column(ColumnDef::new("id", Type::Int).auto_increment())
+            .column(ColumnDef::new("from_id", Type::Int))
+            .column(ColumnDef::new("amount", Type::Int))
+            .primary_key(["id"]),
+    )
+    .await?;
+    for id in 0..16i64 {
+        db.insert(Insert::into("accounts").set("id", id).set("balance", 1_000)).await?;
+    }
+    const ROUNDS: i64 = 50;
+    let mut tasks = Vec::new();
+    for who in 0..8i64 {
+        let db = server.client("test").await;
+        tasks.push(tokio::spawn(async move {
+            let (from, to) = (2 * who, 2 * who + 1);
+            for round in 0..ROUNDS {
+                let tx = db.begin_optimistic().await.unwrap();
+                let balance = |id: i64| Query::table("accounts").key([id]).columns(["balance"]);
+                let had: i64 = tx.query_one(balance(from)).await.unwrap().get("balance").unwrap();
+                let held: i64 = tx.query_one(balance(to)).await.unwrap().get("balance").unwrap();
+                assert_eq!((had, held), (1_000 - round, 1_000 + round), "each sees every transfer of its own before");
+                tx.update(Update::table("accounts").key([from]).set("balance", had - 1)).await.unwrap();
+                tx.update(Update::table("accounts").key([to]).set("balance", held + 1)).await.unwrap();
+                tx.insert(Insert::into("ledger").set("from_id", from).set("amount", 1)).await.unwrap();
+                tx.commit().await.expect("nothing it read was changed by another");
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    for who in 0..8i64 {
+        assert_eq!((db_balance(&db, 2 * who).await?, db_balance(&db, 2 * who + 1).await?), (1_000 - ROUNDS, 1_000 + ROUNDS));
+    }
+    let ledger = db.query(Query::table("ledger").columns(["id"])).await?;
+    assert_eq!(ledger.len() as i64, 8 * ROUNDS);
+    // None conflicted and none was run again: every commit that found
+    // others made beside it was carried over.
+    let (as_stood, again, conflicts, carried) = commits(&db).await;
+    assert_eq!((again, conflicts), (0, 0));
+    assert_eq!((as_stood + carried) as i64, 8 * ROUNDS);
+    assert!(carried > 0, "some commit found another made beside it");
+    db.admin().check().await?;
+    Ok(())
+}
+
+async fn db_balance(db: &Client, id: i64) -> DbResult<i64> {
+    db.get("accounts", [id]).await?.expect("the account is there").get("balance")
 }
 
 // A counter gives each of its numbers once, whoever asks and in whatever

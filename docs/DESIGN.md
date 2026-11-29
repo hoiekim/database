@@ -318,12 +318,15 @@ that goes deeper than 64 levels, which no tree grows to.
 system that can cut power at any write, keep or drop or tear each
 unsynced write independently, and checks after every reopening that the
 database holds exactly the acknowledged commits, with every index, the
-free list and every page accounted for.
+free list and every page accounted for. Half of its forks have another
+transaction commit beside them and are carried over (see "Carrying a
+fork over"), so that the cut falls into those commits too.
 
 `engine/tests/faults.rs` is exhaustive where that one is random. A
 scripted workload makes every kind of commit (alone, in a group that
-shares a sync, as a fork, beside a checkpoint at three moments of it,
-with large values, to tables that are not logged), changes its schema,
+shares a sync, as a fork, as forks that commit together and are carried
+over or run again, beside a checkpoint at three moments of it, with
+large values, to tables that are not logged), changes its schema,
 restarts cleanly and not, and ends with a drop, a creation and a restore
 over a database. Every operation it made on the disk is kept, so the
 disk can be rebuilt as it stood before each one, which is where a
@@ -382,18 +385,162 @@ forks. It reads as a reader does and writes pages nobody else can reach
 meanwhile, since a crash ends the fork). To commit it takes the lock. If
 no commit was made since it began, its copy is the next version as it
 stands. Otherwise it cannot be: its pages build on trees that have moved
-on. The fork is dropped and its owner (the server, which kept the
-requests) runs them again in an ordinary writer, checking that each
-answers as it did the first time. If all do, the transaction's owner was
-told nothing that is no longer true, and committing the second run is
-the same as having run alone at that moment; if one does not, the
-transaction fails with `Conflict`, having changed nothing. So that the
+on. Then one of two things happens:
+
+- If no commit made since wrote anything the fork read, the fork is
+  **carried over**: its changes to rows are made again on the newest
+  version, and that is committed. Nothing is run again. See "Carrying a
+  fork over" below.
+- Otherwise the fork is dropped and its owner (the server, which kept
+  the requests) runs them again in an ordinary writer, checking that
+  each answers as it did the first time. If all do, the transaction's
+  owner was told nothing that is no longer true, and committing the
+  second run is the same as having run alone at that moment; if one does
+  not, the transaction fails with `Conflict`, having changed nothing.
+
+So that the
 second run can answer the same, what a statement draws rather than
 derives is kept from the first run and given to the second: random ids,
 and the numbers of `auto_increment` counters. Every transaction, a fork
 or not, takes those numbers from one count kept beside the tables, which
 moves on whether or not the transaction commits, so that no two are
 given the same. The clock is the fork's own.
+
+### Carrying a fork over (`touched.rs`, `db.rs`)
+
+Eight connections that move money between different accounts are in
+nobody's way, and yet nearly every one of their commits finds another
+made beside it. Run again, each would hold every other writer off
+while its five statements ran a second time. What decides whether a
+second run could answer differently is whether anything the first run
+read has changed. So that is what is asked, key by key, and the second
+run is made only when the answer is yes or cannot be given.
+
+**What a fork read, and what a commit wrote.** Everything stored is an
+entry of a tree, and every statement reads through three functions
+(`fetch`, `walk_range`, a search) and a handful of constraint checks.
+A fork notes each read as a key or a range of keys of one tree; every
+transaction that commits while a fork is open notes each key it puts
+or removes. A tree is named by its table's number and its place in the
+table (the rows, or the nth index). Two transactions **touch** when a
+key one wrote lies in what the other read, or is a key the other wrote.
+
+| What a statement read, to answer or to decide what it wrote | What the fork notes | What changes it, and is noted by the commit that does |
+|---|---|---|
+| A row by its primary key, there or not | that key, in the table's rows | the key of every row inserted, updated or deleted |
+| A range of rows | the range as far as it was read: to its end, or through the last row a limit let it give | the key of a row inserted into the range (a phantom), changed or deleted in it |
+| A range of an index | the range of entries, likewise, and the key of each row an entry led to | an entry put or removed: a row inserted or deleted, or updated in a column the index reads |
+| Whether a unique key is taken (an insert, an upsert, an update of a keyed column) | every entry that starts with the key's values, whether one was found or not | the entry of a row that takes the key or gives it up |
+| Whether the parent of a foreign key exists | the parent's key in its rows, or the entries of its unique index that start with the key | the parent inserted, deleted, or given another key |
+| Which rows point at a parent being deleted or given another key | the children whose key starts with the parent's, or the entries of the index on the foreign key, or with neither the whole child table | a child inserted, deleted or pointed elsewhere |
+| A full-text search | under the index, every key that starts with the search's leading keys, and the key of each row found | a row put into the index or given other words there, noted under its leading keys and then its primary key (a full-text index has no entry per row to note). A row taken out was read, as a row, by every search it answered |
+| The next number of a counter | nothing | nothing: the number is the fork's own, kept from every other transaction whether or not the fork commits, so no two can be given the same. The row it numbers is noted like any other |
+| The clock, a random id | nothing: they are the fork's own | |
+| A way in chosen for a query that names none ("Choosing a way in") | what that way read, as above: a range of the primary key or of an index, or the whole table | as above. The choice itself rests on the filter, the schema and the table's count of rows, and is not noted: another choice on the newest version reads other keys and answers the same (R-Q23) |
+| The schema, and a role's rights | nothing | a commit that changes the schema or a role leaves no keys at all, and no fork open beside it is carried: each is run again. A fork that changed either is not carried itself |
+
+A range that was read to its end and held nothing is noted whole,
+which is what makes a row that appears in it later a conflict. A range
+that a limit cut short is noted only through the last row given, so
+that "the newest 50" is not touched by a row older than those.
+
+Run again, a fork gets all of this for nothing: the second run makes
+every check anew on the newest version. Asked by key, each has to be
+noted where it is made, and one left out would let a commit through
+that had read what another changed. That is what `engine/tests/serial.rs`
+is for (see "The tests of it" below). Two things lean the other way. A fork also counts
+the keys it wrote as read, so that two writes of one key never pass
+each other even if the read that preceded one of them were missed. And
+"touched" is never taken for "in conflict": a fork that is not carried
+is run again as before, which commits it if its answers are unchanged
+(a count that still comes to the same, a column it did not select). So
+no transaction conflicts that did not before.
+
+**How the changes are combined.** Two forks each hold their own copies
+of the pages they changed, from the leaves up to the root of each
+tree, and of the catalog. There were three ways to make one version of
+two:
+
+- *Merge the pages.* Walk the two trees and the one they both began
+  on, and take from each the subtrees only it changed. Where both
+  changed one leaf the cells must be merged, and where either split or
+  joined pages the two no longer have the same shape. Even where it
+  goes through it writes a new path from the root to each changed leaf,
+  as a write does, and the counts and counters the catalog keeps per
+  table must be merged apart from the pages. It would save the search
+  for the row and the making of its index entries, and it would be a
+  second way of writing trees, to be kept true to the first.
+- *Make the fork's changes again* on the newest version: the fork
+  keeps each change to a row as the log would hold it (insert these
+  values, update these columns of that key, delete that key), with the
+  changes to tables that are not logged among them, and they are
+  applied by `Tx::replay`, the function that replays the log after a
+  crash. Each costs one descent and one new path, with no statement
+  decoded or evaluated, no row searched for, no constraint checked and
+  no answer made and compared. Large values, full-text entries, row
+  counts and counters come out right because they are made anew on the
+  version they join, not carried as pages.
+- *Run the statements again*, as before.
+
+The second is what is done. It costs about what the page merge would
+where the merge is at its best, and it adds no code that writes: a
+change made at a carry is made by the same function as the same change
+replayed from the log. Nothing is checked as the changes are made,
+because every check the fork made read keys that are as they were; a
+change that does not apply all the same (a row to update that is not
+there) means a read was not noted, and the fork is then run again,
+which reads everything anew, and `database stats` counts it.
+
+**What order the log gives them.** The order it always gave: one record
+for each commit, appended under the write lock in the order of the
+versions. A carried fork's record is written by the functions that
+make its changes again, on the version it joins, so it is the record
+of a transaction that ran alone at that moment, and recovery neither
+knows nor needs to know which commits were carried. Commits still
+share syncs of the log, and each is still answered only when it is on
+disk. The log's format is unchanged.
+
+**Whose keys are kept.** A commit keeps the keys it wrote only if a
+fork was open when its transaction began; with none open it keeps
+nothing and costs what it did. A fork that begins while such a
+transaction is under way finds a commit without keys beside it and is
+run again. The keys of the newest 1,024 commits are kept, or a megabyte
+of them, and a fork that read more than 4,096 keys and ranges is not
+asked about by key: beyond either, a fork is run again.
+
+**What this does not do.** Commits still take the write lock one after
+another. What has changed is how long each holds it and how often a
+transaction is run twice: a fork that touched no other holds the lock
+for its changes alone. Making the changes of two forks at once would
+take the page merge above, or trees that more than one writer can
+change, which copy-on-write from one root is not.
+
+**The tests of it.** A read left out of what a fork notes would show
+as a lost update, or as a state no order of the transactions gives,
+rarely and never twice. `engine/tests/serial.rs` looks for it three
+ways:
+
+- Random transactions are stepped beside each other on one database, a
+  statement at a time in a random order, with statements on their own,
+  changes of schema, merges and checkpoints between them; each commits
+  as the server commits it (as it stands, carried over, or run again
+  and compared). Then those that committed are run one after another,
+  in the order of their commits, on a second database: every statement
+  must answer there as its transaction was answered, and the two
+  databases must end the same, by key and through every index, and the
+  same again after a power cut. The transactions are drawn to meet in
+  every way of the table above, over few keys or many, and in a
+  quarter of the cases to keep to keys of their own, where every one
+  of them must be carried. `SERIAL_SEEDS` says how many cases.
+- The same with the transactions on four threads, in the order their
+  commits took.
+- One test for each row of the table, in which two transactions are
+  stepped by hand to the interleaving that matters: the one that read
+  what the other wrote is not carried, and one beside it that read a
+  neighbouring key is.
+
+Each kind of noting was taken out in turn (thirty-four changes to the
+code, one at a time), and each made one of these fail.
 
 A statement on its own reads the newest commit, which may still be on
 its way to the disk. Whatever it then answers, rows or none or an error
@@ -716,7 +863,8 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
   statements run without the turn, and the connection keeps each
   request with a digest of its answer and what it drew. Its commit is a
   job like a brief write: attach the fork if nothing was committed
-  beside it, or else run the requests again and compare the digests. A
+  beside it; carry it over if what was committed touched nothing it
+  read; or else run the requests again and compare the digests. A
   transaction asked for something not worth doing twice (a large
   statement, a change of schema) is settled the same way early and
   carries on holding the turn.

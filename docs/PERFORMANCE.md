@@ -106,7 +106,9 @@ run again by the client.
 
 *What is left.* A transfer here is seven round trips (begin, two reads,
 three writes, commit) to Postgres' six, and its five statements run
-twice on the server.
+twice on the server. (The round trips are six since "What a request
+costs" below, and the second run is gone where a transaction touched no
+other: see "Carried over, not run again".)
 
 ### Transactions that contend for one row: 0.98×
 
@@ -120,6 +122,117 @@ The two servers end level, each limited by one transaction at a time
 holding that row: here through its round trips as the only writer, in
 Postgres through its commit's sync. What this server wastes is the CPU
 and the round trips of the runs that conflict.
+
+### Carried over, not run again
+
+*What was wrong.* Nearly every commit of a transfer found another made
+beside it and ran its five statements a second time under the write
+turn, though two transfers seldom share an account: of 6,000 transfers
+on eight connections some 5,960 were run again, and about 140 really
+did read what another had changed.
+
+*What changed.* A transaction that runs beside the writers notes the
+keys it reads, every commit made meanwhile leaves the keys it wrote,
+and a transaction none of whose keys were written is **carried over**:
+its changes to rows are made again on the newest version, and nothing
+is run again or compared (`DESIGN.md`, "Carrying a fork over"). One that
+may have been touched is run again as before.
+
+What was measured, on the benchmark's two transfer workloads with eight
+connections, 6,000 transfers each, on four cores shared with the
+benchmark's client and with other work. "Before" is `main` as this
+change found it; the two were run in turn, one after the other.
+
+| Transfers between two accounts picked at random | before | after |
+|---|---:|---:|
+| Commits run again by the server, of 6,000 (five runs each) | 5,958 to 5,975 | 0 or 1 |
+| Commits carried over | | 5,951 to 5,972 |
+| Commits in conflict, run again by the client | 132 to 149 | 135 to 140 |
+| Instructions under the turn for one transaction's commit | 96,600 | 58,000 |
+| Time under the turn for one transaction's commit (five runs each) | 45.9 to 57.8 µs, median 48.2 | 36.3 to 38.8 µs, median 38.0 |
+| of which the commit itself: the log's record, the pages, the version | 7.6 to 9.6 µs | 8.3 to 9.3 µs |
+| Instructions for one statement of the transaction, beside the writers | 44,700 | 45,600 |
+| Instructions of the whole server over the run, the load included | 2,417 million | 2,211 million |
+| Transfers a second (nine runs each) | 5,654 to 6,862, median 6,666 | 6,325 to 7,181, median 6,696 |
+
+| Transfers that all credit one account | before | after |
+|---|---:|---:|
+| Commits in conflict, of 6,000: every transaction's first run | 6,002 | 6,002 |
+| Instructions under the turn for one commit that conflicts | 29,700 | 34,100 |
+| Instructions of the whole server over the run | 3,548 million | 3,606 million |
+| Transfers a second (four runs each) | 1,410 to 1,437 | 1,329 to 1,409 |
+
+| A durable insert on its own, one connection, no transaction open beside it | before | after |
+|---|---:|---:|
+| Instructions under the turn for one insert | 39,400 | 39,600 |
+| Instructions of the whole server for one insert | 60,600 | 60,900 |
+
+How each was counted:
+
+- **Instructions** are callgrind's, of a server built with one code
+  generation unit and whole-program optimisation, which the shipped
+  profile does not use (see the last point). "Under the turn for one
+  commit" is everything the commit's job does once it has the turn
+  (`session::commit_fork`, with all it calls), over the run, divided by
+  the commits; for the insert, the same of the job that runs it. "The
+  whole server for one insert" is the difference between a run of
+  10,000 inserts and one of 2,000, divided by 8,000.
+- **Time under the turn** is from a build that timed that same function
+  with the clock, which was not kept. It is wall time on a machine with
+  other work, and it fell by a fifth where the instructions fell by two
+  fifths: what is left is mostly the writing of tree pages, which waits
+  for memory rather than for instructions. A copy of each page changed,
+  from the leaf to the root of its tree, is the price of a write here
+  whoever makes it.
+- **How the commits went** is the server's own count (`database stats`).
+- **The rates** are the benchmark's, from the builds that timed the
+  turn, and say what rates on this machine say: nothing moved by more
+  than runs differ, but for the transfers into one account, which lost
+  about three in a hundred.
+
+What it comes to:
+
+- **Where transactions touch no other**, a commit holds the turn for
+  two fifths fewer instructions and a fifth less time, and no
+  transaction is run twice. On four cores, with eight connections that
+  each wait on six round trips, the turn is not what holds the rate
+  back, and the rate did not move.
+- **Where every transaction touches the same row**, nothing is gained
+  and a little is lost: each commit asks about its keys (4,400
+  instructions) before it is run again as it always was, and each
+  statement beside the writers notes what it reads (1,000
+  instructions, two in a hundred). That workload is bound by one transaction at a
+  time holding the turn through its round trips, and anything added to
+  a round trip shows.
+- **A statement on its own, and a transaction that holds the turn**,
+  keep no keys while no transaction is open beside them, and take the
+  same path through the engine as each other. What they pay is a test
+  per key written of whether anyone is to be told: 200 instructions in
+  39,400, less than two builds of the same source differ by.
+- **The shipped profile compiles one function differently.** Built as
+  released (four code generation units, thin link-time optimisation),
+  the lone insert counts 62,200 instructions before and 62,600 after,
+  and the load before it 3% more. Nearly all of that is inside
+  `btree::apply`, which this change does not touch and which is called
+  as often, with the same pages, in both: its loops over a page's
+  offsets come out longer in one build than in the other. Any change to
+  the engine crate can move that either way.
+
+What could not be measured here is what the change is for. One writer
+per database is expected to cost most on sixteen cores and more, where
+enough connections commit at once for the turn to be what they wait
+for; there the time a commit holds it is the rate. On four cores shared
+with the client that never happens, and all that can be said is how
+long each commit holds the turn, not what a queue of them would do.
+
+*What is left.* Commits still take the turn one after another, and
+each still writes its own new path from every leaf it changes to the
+root. Two things would shorten that further, and neither is done:
+
+| Option | What it changes | Expected effect | Cost |
+|---|---|---|---|
+| **One version for the commits that wait together**: whoever has the turn makes the changes of every transaction waiting behind it in one transaction of the engine's, and commits them as one version with one record | The upper pages of each tree are copied once for all of them, not once each; one write to the log, one new catalog | By what a statement on its own gained from the same (the unmerged branch that tried it found a fifth fewer instructions at eight to a version, and no change in the rate on four cores) | Moderate: a commit that fails must undo only itself, and a group is one record in the log, to be cut by a crash as one |
+| **Merge pages, not changes** | Two transactions' new pages are joined without either being written again | The search for each row and the making of its index entries; the copy of each changed leaf remains | Large: a second way of writing trees (`DESIGN.md`, "Carrying a fork over") |
 
 ### Unlogged upserts from eight connections: 0.57× to 0.80×
 
@@ -790,7 +903,8 @@ BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each s
 ```
 
 `database stats` (and `BENCH_DETAILS=1`) says how the commits of
-optimistic transactions went: as they stood, run again, or in conflict.
+optimistic transactions went: as they stood, run again, in conflict, or
+carried over.
 
 The SQLite family, on the workloads it runs:
 

@@ -148,6 +148,7 @@ cargo test                     # everything: minutes to build, seconds to run
 CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
 FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
+SERIAL_SEEDS=20000 cargo test -p database-engine --test serial   # and a third
 ```
 
 The tests, by what they prove:
@@ -156,7 +157,7 @@ The tests, by what they prove:
 |---|---|
 | `server/tests/scenario_*.rs` | the requirements as four kinds of application use them (an identity service, a mail store, a document workspace, a personal-finance ledger), against a real server over TCP (236 tests) |
 | `server/tests/acid.rs` | atomicity, isolation, once-only races, savepoints, lock and statement timeouts |
-| `server/tests/optimistic.rs` | transactions that run beside other writers: committed as they stand, run again, or in conflict; what they were told is what is stored |
+| `server/tests/optimistic.rs` | transactions that run beside other writers: committed as they stand, carried over, run again, or in conflict; what they were told is what is stored |
 | `server/tests/requests.rs` | statements the server keeps and runs with new values; a transaction sent whole as a batch, with conditions; a transaction that begins with its first statement; the Unix socket |
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
@@ -165,6 +166,7 @@ The tests, by what they prove:
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
 | `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see |
+| `engine/tests/serial.rs` | transactions that run beside each other give what running them one after another gives: random transactions stepped in a random order, and on threads, against a second database that runs the committed ones in the order of their commits; and one test for each way two transactions can touch (a row, a range and a row that appears in it, an index entry, a unique key, a foreign key from either side, a counter, a search, the schema), stepped by hand |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |

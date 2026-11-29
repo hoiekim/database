@@ -19,6 +19,7 @@ use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
 use crate::row::{BlobRef, Row};
 use crate::text;
+use crate::touched::Reads;
 
 /// What an evaluation can reach beyond the rows in front of it.
 pub struct Ctx<'a> {
@@ -39,6 +40,11 @@ pub struct Ctx<'a> {
     /// Whether a query that names no way in has one chosen for it
     /// (`plan.rs`). Where not, such a query reads its whole table.
     pub plan: bool,
+    /// Where a fork's statements note which keys they read, to be asked
+    /// at its commit whether another commit has changed any. `None` for
+    /// every other transaction, which reads with nobody beside it or
+    /// commits nothing.
+    pub reads: Option<&'a Reads>,
     /// The role the statement runs as: every table it reads, by whatever
     /// way it comes to it, must be one the role may read. `None` for the
     /// database's owner and for the engine's own reading.
@@ -1610,7 +1616,7 @@ mod tests {
             col("body").lower(),
         ];
         let (catalog, cost) = (Catalog::default(), Cost::default());
-        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None };
+        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, reads: None, role: None };
         let names = ["outside".to_string()];
         let values = [Value::Int(1)];
         let outer = Scope { named: Some((&names, &values)), ..Scope::default() };

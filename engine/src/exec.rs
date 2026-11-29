@@ -26,6 +26,7 @@ use crate::eval::{self, eval, holds, AggValues, Ctx, Frame, Pick, Scope, Way};
 use crate::keys;
 use crate::plan::{self, Choice, Tree};
 use crate::row::Row;
+use crate::touched;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Db(DbError::invalid(message))
@@ -162,8 +163,14 @@ fn range_bytes(ctx: &Ctx, scope: &Scope, range: &KeyRange, parts: &KeyParts) -> 
 
 /// Walks a tree's entries between two keys, either way, until `f` says
 /// stop. Returns whether it ran to the end.
+///
+/// For a fork the keys it went over are noted as read: all of the range
+/// if it ran to the end, and otherwise only as far as the entry it
+/// stopped at, so that a query with a limit has read no more than the
+/// rows it was given.
 fn walk_range(
     ctx: &Ctx,
+    tree: touched::Tree,
     root: u32,
     start: Option<&[u8]>,
     end: Option<&[u8]>,
@@ -171,37 +178,53 @@ fn walk_range(
     f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
 ) -> Result<bool> {
     let mut cursor = Cursor::new(ctx.pages, root);
-    if reverse {
-        match end {
-            Some(e) => cursor.seek_back(e, false)?,
-            None => cursor.last()?,
-        }
-    } else {
-        match start {
-            Some(s) => cursor.seek(s)?,
-            None => cursor.first()?,
-        }
-    }
-    let mut n = 0u32;
-    while let (Some(key), Some(value)) = (cursor.key(), cursor.value()) {
-        let inside = if reverse { start.is_none_or(|s| key >= s) } else { end.is_none_or(|e| key < e) };
-        if !inside {
-            break;
-        }
-        if !f(key, value)? {
-            return Ok(false);
-        }
-        n += 1;
-        if n % 256 == 0 {
-            ctx.check_deadline()?;
-        }
+    // Whether the walk ended at an entry, short of the range's end.
+    let mut short = false;
+    let walked = (|| {
         if reverse {
-            cursor.prev()?;
+            match end {
+                Some(e) => cursor.seek_back(e, false)?,
+                None => cursor.last()?,
+            }
         } else {
-            cursor.next()?;
+            match start {
+                Some(s) => cursor.seek(s)?,
+                None => cursor.first()?,
+            }
+        }
+        let mut n = 0u32;
+        while let (Some(key), Some(value)) = (cursor.key(), cursor.value()) {
+            let inside = if reverse { start.is_none_or(|s| key >= s) } else { end.is_none_or(|e| key < e) };
+            if !inside {
+                break;
+            }
+            short = true;
+            if !f(key, value)? {
+                return Ok(false);
+            }
+            n += 1;
+            if n % 256 == 0 {
+                ctx.check_deadline()?;
+            }
+            short = false;
+            if reverse {
+                cursor.prev()?;
+            } else {
+                cursor.next()?;
+            }
+        }
+        Ok(true)
+    })();
+    if let Some(reads) = ctx.reads {
+        match cursor.key().filter(|_| short) {
+            Some(key) if reverse => reads.range(tree, Some(key), end),
+            Some(key) => reads.through(tree, start, key),
+            // To the end, or stopped by a failure that left no place:
+            // the whole range is taken as read.
+            None => reads.range(tree, start, end),
         }
     }
-    Ok(true)
+    walked
 }
 
 /// Where the primary key starts in an index entry's key.
@@ -212,6 +235,9 @@ pub fn entry_pk<'k>(key: &'k [u8], value: &[u8]) -> Result<&'k [u8]> {
 }
 
 pub fn fetch(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Option<Row>> {
+    if let Some(reads) = ctx.reads {
+        reads.key((table.id, touched::ROWS), pk);
+    }
     let found = btree::get(ctx.pages, table.root, pk)?;
     if found.is_some() {
         ctx.cost.row();
@@ -226,6 +252,9 @@ fn fetch_indexed(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Row> {
 /// `fetch_indexed`, with the row's bytes copied into `buf`.
 fn fetch_indexed_into(ctx: &Ctx, table: &Table, pk: &[u8], mut buf: Vec<u8>) -> Result<Row> {
     buf.clear();
+    if let Some(reads) = ctx.reads {
+        reads.key((table.id, touched::ROWS), pk);
+    }
     if !btree::get_with(ctx.pages, table.root, pk, &mut |value| buf.extend_from_slice(value))? {
         return Err(Error::corrupt(format!("an index of table {:?} points at a row that is not there", table.name)));
     }
@@ -259,7 +288,7 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             let mut spare = Spare::default();
             for range in ranges {
                 let Some((start, end)) = range_bytes(ctx, outer, range, parts)? else { continue };
-                let done = walk_range(ctx, table.root, start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
+                let done = walk_range(ctx, (table.id, touched::ROWS), table.root, start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.row();
                     let mut buf = spare.take();
                     buf.clear();
@@ -284,7 +313,7 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             let mut spare = Spare::default();
             for range in ranges {
                 let Some((start, end)) = range_bytes(ctx, outer, range, &parts)? else { continue };
-                let done = walk_range(ctx, table.index_roots[i], start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
+                let done = walk_range(ctx, (table.id, touched::index(i)), table.index_roots[i], start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.entry();
                     let pk = entry_pk(key, value)?;
                     if let Some(seen) = &mut seen {
@@ -311,7 +340,7 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
 
 /// Reads the rows of a run of primary keys, in key order or backwards.
 fn scan_rows(ctx: &Ctx, table: &Table, start: Option<&[u8]>, end: Option<&[u8]>, reverse: bool, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
-    walk_range(ctx, table.root, start, end, reverse, &mut |key, value| {
+    walk_range(ctx, (table.id, touched::ROWS), table.root, start, end, reverse, &mut |key, value| {
         ctx.cost.row();
         on_hit(&Hit { pk: key, row: Row::parse(value.to_vec())?, depth: None, rank: None })
     })
@@ -331,7 +360,7 @@ fn gather(ctx: &Ctx, table: &Table, index: usize, spans: &[plan::Span], most: u6
     let mut bytes: Vec<u8> = Vec::new();
     let mut keys: Vec<(u32, u32)> = Vec::new();
     for (start, end) in spans {
-        let done = walk_range(ctx, table.index_roots[index], Some(start), end.as_deref(), false, &mut |key, value| {
+        let done = walk_range(ctx, (table.id, touched::index(index)), table.index_roots[index], Some(start), end.as_deref(), false, &mut |key, value| {
             ctx.cost.entry();
             let pk = entry_pk(key, value)?;
             keys.push((bytes.len() as u32, pk.len() as u32));
@@ -399,7 +428,7 @@ fn scan_chosen(ctx: &Ctx, table: &Table, choice: Option<Choice>, on_hit: &mut dy
             ctx.cost.chose(&table.name, Way::InOrder(index_name(tree)));
             match tree {
                 Tree::Primary => scan_rows(ctx, table, Some(&start), end.as_deref(), reverse, on_hit),
-                Tree::Index(i) => walk_range(ctx, table.index_roots[i], Some(&start), end.as_deref(), reverse, &mut |key, value| {
+                Tree::Index(i) => walk_range(ctx, (table.id, touched::index(i)), table.index_roots[i], Some(&start), end.as_deref(), reverse, &mut |key, value| {
                     ctx.cost.entry();
                     let pk = entry_pk(key, value)?;
                     on_hit(&Hit { pk, row: fetch_indexed(ctx, table, pk)?, depth: None, rank: None })
@@ -500,7 +529,7 @@ fn walk_tree(
                 Some(i) => {
                     let prefix = encode_prefix(vec![value], &index_parts(table, i))?;
                     let end = keys::successor(&prefix);
-                    let done = walk_range(ctx, table.index_roots[i], Some(&prefix), end.as_deref(), false, &mut |key, entry| {
+                    let done = walk_range(ctx, (table.id, touched::index(i)), table.index_roots[i], Some(&prefix), end.as_deref(), false, &mut |key, entry| {
                         ctx.cost.entry();
                         let pk = entry_pk(key, entry)?;
                         reach(pk.to_vec(), fetch_indexed(ctx, table, pk)?, &mut next_level)
@@ -545,6 +574,12 @@ fn search(ctx: &Ctx, table: &Table, outer: &Scope, index: &str, prefix: &[Expr],
         return Ok(true);
     }
     let lead = encode_prefix(lead, &index_parts(table, i))?;
+    // A full-text index has no entry for a row. A row is noted there
+    // under its leading keys and its primary key (`write::text_key`),
+    // and a search reads the rows that have its leading keys.
+    if let Some(reads) = ctx.reads {
+        reads.range((table.id, touched::index(i)), Some(&lead), keys::successor(&lead).as_deref());
+    }
     let hits = crate::fts::search(ctx, table, i, &lead, &query, match_prefix)?;
     ctx.cost.entries(hits.len() as u64);
     for (n, (pk, rank)) in hits.into_iter().enumerate() {

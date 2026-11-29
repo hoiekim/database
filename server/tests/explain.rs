@@ -336,19 +336,30 @@ async fn a_transaction_run_again_does_not_count_twice() -> DbResult<()> {
     notes(&db).await?;
     let other = server.client("test").await;
     // An optimistic transaction reads 250 rows in five queries. Another
-    // writer commits beside it. Its next statement is too large to run
+    // writer commits beside it: a change of schema, past which no
+    // transaction is carried. Its next statement is too large to run
     // beside the others, so the transaction becomes the writer first:
     // its five queries are run again on the newest version, to see that
     // they answer as they did.
+    let large = || Query::table("notes").key([7]).filter(col("body").ne("x".repeat(70_000)));
     let tx = db.begin_optimistic().await?;
     for _ in 0..5 {
         assert_eq!(tx.query(Query::table("notes").index("notes_owner_day", KeyRange::eq([3]))).await?.len(), 50);
     }
-    other.insert(Insert::into("owners").set("id", 50).set("name", "a newcomer")).await?;
-    let large = Query::table("notes").key([7]).filter(col("body").ne("x".repeat(70_000)));
+    other.create_table(TableDef::new("others").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
     // What that second run read is not this statement's to report.
-    assert_eq!(read(tx.explain(large).await?), (0, 1, 1));
+    assert_eq!(read(tx.explain(large()).await?), (0, 1, 1));
     assert_eq!(read(tx.explain(Query::table("notes").key([8])).await?), (0, 1, 1));
+    tx.commit().await?;
+
+    // Nor is what carrying a transaction over read: here the other
+    // writer changes a row the transaction did not read, the
+    // transaction's own change is made again on the newest version,
+    // and the row that takes is read for it.
+    let tx = db.begin_optimistic().await?;
+    tx.update(Update::table("notes").key([9]).set("day", 0)).await?;
+    other.insert(Insert::into("owners").set("id", 50).set("name", "a newcomer")).await?;
+    assert_eq!(read(tx.explain(large()).await?), (0, 1, 1));
     tx.commit().await?;
     Ok(())
 }

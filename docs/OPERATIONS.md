@@ -285,7 +285,10 @@ docker rm -f drill
   how many pages the cache holds, and the memory held for pages and how
   much of it is free (see "Memory"); then how the commits of optimistic
   transactions went: as they stood, run again beside another's commit,
-  or in conflict (and so run again by their client); then the requests
+  in conflict (and so run again by their client), or carried over (other
+  commits were made beside them and wrote nothing they had read, so
+  their changes were made again on the newest version and nothing was
+  run again); then the requests
   received since the server started. Many conflicts mean transactions
   that read and write the same rows: see `PERFORMANCE.md`.
 - `database checkpoint`: writes everything committed into the data
@@ -310,7 +313,8 @@ docker rm -f drill
   are timed and logged as statements are: a `begin` line is a wait for
   the write lock, and a `commit` line a wait for the disk, or for an
   optimistic transaction's turn and its statements run again (it then
-  counts what that second run read). A transaction's first statement,
+  counts what that second run read) or its changes carried over (it
+  then counts the rows those changes read). A transaction's first statement,
   when it brings the begin with it, includes the begin's wait. A
   statement is slow because of what its way in made the server read,
   and the two counts say how much that was. A way in the statement

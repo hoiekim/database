@@ -105,9 +105,11 @@ pub(crate) struct State {
     pub gates: Mutex<HashMap<String, Arc<gate::Gate>>>,
     /// Optimistic transactions that wrote, by how their commit went: the
     /// copy they ran on became the next version as it stood; they were
-    /// run again on a newer version and answered the same; or they were
-    /// run again and did not, and so failed with a conflict.
-    pub forks: [AtomicU64; 3],
+    /// run again on a newer version and answered the same; they were run
+    /// again and did not, and so failed with a conflict; or their
+    /// changes were carried over to a newer version, no commit made
+    /// beside them having written a key they had read.
+    pub forks: [AtomicU64; 4],
 }
 
 /// How many connections are being served, and a way to be told when one

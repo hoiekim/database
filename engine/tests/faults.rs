@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use database_engine::db::{Database, WriteTxn};
+use database_engine::db::{Database, Joined, WriteTxn};
 use database_engine::dump::Restore;
 use database_engine::engine::{Engine, EngineOptions};
 use database_engine::error::{Error, Result};
@@ -446,6 +446,12 @@ enum Step {
     /// waits for the disk, and so share a sync. `told`: each is told of
     /// it as a server's connection is, not by waiting on a thread.
     Group { txns: Vec<Vec<Stmt>>, told: bool },
+    /// Forks that begin on one version, run beside each other, and
+    /// commit one after another before any of them waits for the disk:
+    /// the first as it stands, and each of the rest carried over to the
+    /// version the one before it made, or, if it read what one before
+    /// it wrote, run again there. They share a sync as a group does.
+    Together { txns: Vec<Vec<Stmt>>, told: bool },
     /// A checkpoint, with these transactions committed beside it, at
     /// that moment of it, as writers do while a server checkpoints.
     Checkpoint { beside: Vec<Vec<Stmt>>, when: When },
@@ -518,6 +524,17 @@ fn script() -> Vec<Step> {
         txn([Hit(1), Hit(2)]),
         txn([Put(4, item(2, "four", &large, &["t3"]))]),
         fork([Put(5, item(3, "five", "delta gamma", &["t1"])), Change { id: 2, owner: 3, tags: vec!["t4".into()], body: None }]),
+        // Three forks on rows of their own: the second and the third are
+        // carried over, with a large value, a counter that is not
+        // logged, and a row taken out of every index.
+        Step::Together {
+            txns: vec![
+                vec![Put(20, item(2, "twenty", "beta delta", &["t2"]))],
+                vec![Change { id: 3, owner: 0, tags: vec!["t1".into()], body: Some(large.clone()) }, Hit(6)],
+                vec![Put(21, item(1, "twenty-one", &large, &[])), Remove(5)],
+            ],
+            told: false,
+        },
         Step::Beside(Beside::Begin),
         Step::Beside(Beside::Write(900, item(0, "beside", &large, &["t1"]))),
         // Something for the log and something not.
@@ -539,6 +556,13 @@ fn script() -> Vec<Step> {
         Step::Start,
         txn([Move(1)]),
         fork([Remove(4), Remove(9), Grant("clerk", None, Rights::DELETE)]),
+        // Three more, each told of its commit as a connection is: one
+        // carried over, and one that read what the first wrote (the
+        // rows of an owner) and is run again.
+        Step::Together {
+            txns: vec![vec![Change { id: 20, owner: 3, tags: vec![], body: None }], vec![Change { id: 21, owner: 2, tags: vec!["t1".into()], body: Some("gamma".into()) }], vec![Move(3)]],
+            told: true,
+        },
         // And while it switches the header, and while it removes the log.
         Step::Checkpoint { beside: vec![vec![Put(14, item(3, "fourteen", &large, &[]))]], when: When::Header },
         txn([Put(10, item(0, "ten", "gamma alpha", &["t1", "t3"]))]),
@@ -615,6 +639,10 @@ fn generated(seed: u64, len: usize) -> Vec<Step> {
             2 => {
                 let txns = (0..2 + rng.below(2)).map(|_| writes(&mut rng, &mut live, &mut next, true)).collect();
                 steps.push(Step::Group { txns, told: rng.chance(2) });
+            }
+            7 => {
+                let txns = (0..2 + rng.below(2)).map(|_| writes(&mut rng, &mut live, &mut next, true)).collect();
+                steps.push(Step::Together { txns, told: rng.chance(2) });
             }
             3 if !beside => {
                 steps.push(Step::Beside(Beside::Begin));
@@ -790,6 +818,9 @@ struct Run {
     engine: Option<Engine>,
     db: Option<Arc<Database>>,
     beside: Option<(WriteTxn, u64)>,
+    /// Forks carried over at their commit, and forks run again.
+    carried: usize,
+    run_again: usize,
     book: Arc<Mutex<Book>>,
     hooks: Arc<Mutex<Hooks>>,
     /// A creation, a drop or a restore failed half way: what the data
@@ -817,7 +848,7 @@ impl Run {
         })));
         let mut book = Book { states: vec![State::default()], maybe: Vec::new(), failed: false, marks: Vec::new() };
         book.mark(vfs);
-        Run { vfs: vfs.clone(), engine: None, db: None, beside: None, book: Arc::new(Mutex::new(book)), hooks, unsettled: false }
+        Run { vfs: vfs.clone(), engine: None, db: None, beside: None, carried: 0, run_again: 0, book: Arc::new(Mutex::new(book)), hooks, unsettled: false }
     }
 
     /// The states a crash may leave after `n` operations, as the first
@@ -858,7 +889,8 @@ impl Run {
             Step::Drop => self.drop_database(),
             Step::Restore(dump) => self.restore(&dump.0, &dump.1),
             Step::Txn { fork, stmts, commit } => transact(&self.vfs, &self.db()?, &self.book, *fork, stmts, *commit),
-            Step::Group { txns, told } => self.group(txns, *told),
+            Step::Group { txns, told } => self.group(txns, *told, false),
+            Step::Together { txns, told } => self.group(txns, *told, true),
             Step::Checkpoint { beside, when } => self.checkpoint(beside, *when),
             Step::Beside(what) => self.beside(what),
         }
@@ -954,15 +986,43 @@ impl Run {
         restored
     }
 
-    fn group(&mut self, txns: &[Vec<Stmt>], told: bool) -> Result<()> {
+    /// Commits `txns` one after another, and only then waits for the
+    /// disk. With `forks` each runs as a fork, all begun on one version
+    /// and run before the first commits: see `Step::Together`.
+    fn group(&mut self, txns: &[Vec<Stmt>], told: bool, forks: bool) -> Result<()> {
         let db = self.db()?;
         let mut started = Vec::new();
         let mut after = self.book.lock().unwrap().now().clone();
         let mut failure = None;
+        // The forks, each with its statements run.
+        let mut beside = Vec::new();
+        if forks {
+            for stmts in txns {
+                let mut fork = db.begin_fork()?;
+                for stmt in stmts {
+                    run(&mut fork, stmt)?;
+                }
+                beside.push(fork);
+            }
+        }
+        let mut beside = beside.into_iter();
         for stmts in txns {
             let ready = (|| {
-                let mut txn = db.begin_write(WAIT, false)?;
                 let mut next = after.clone();
+                // A fork becomes the writer as it stands or carried
+                // over, and holds what it wrote beside the others.
+                if let Some(mut fork) = beside.next() {
+                    let joined = fork.join(WAIT, true)?;
+                    if joined != Joined::No {
+                        self.carried += usize::from(joined == Joined::Carried);
+                        stmts.iter().for_each(|stmt| apply(&mut next, stmt));
+                        return Ok((fork, next));
+                    }
+                    // It read what a commit before it wrote: its
+                    // statements are run again, as a writer's.
+                    self.run_again += 1;
+                }
+                let mut txn = db.begin_write(WAIT, false)?;
                 for stmt in stmts {
                     run(&mut txn, stmt)?;
                     apply(&mut next, stmt);
@@ -1240,6 +1300,11 @@ fn a_kill_at_every_step_loses_no_commit_and_keeps_no_other() {
     let started = std::time::Instant::now();
     for (name, steps) in scripts() {
         let (run, journal) = journaled(&steps);
+        // Forks were carried over, and one was run again: the commits
+        // made that way are among those cut below. (R-X10, R-X2)
+        if name == "the fixed workload" {
+            assert_eq!((run.carried, run.run_again), (3, 1), "forks carried over at their commit, and forks run again");
+        }
         // The workload made the engine do all it does to its files.
         let made = |wanted: fn(&Entry) -> bool| journal.iter().any(wanted);
         assert!(made(|entry| entry.op.kind == OpKind::Create) && made(|entry| matches!(entry.op.kind, OpKind::SetLen { .. })) && made(|entry| entry.op.kind == OpKind::Remove));

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use database_engine::db::Database;
+use database_engine::db::{Database, Joined};
 use database_engine::engine::{Engine, EngineOptions};
 use database_engine::vfs::{MemVfs, Rng};
 use database_protocol::query::*;
@@ -50,12 +50,23 @@ impl Merger {
     }
 }
 
+/// Forks carried over at their commit, by every test here together.
+static CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The owner of the rows committed beside a fork: one whose rows no
+/// statement of the workload reads through an index.
+const BESIDE: i64 = 7;
+
 /// One random transaction of a few statements. Returns the model as it
-/// is if the transaction commits.
-fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id: &mut i64) -> Result<Option<Model>, database_engine::error::Error> {
+/// is if the transaction commits. A fork may have another transaction
+/// commit beside it first: once that one is acknowledged its row is put
+/// in `beside`, whatever then becomes of the fork.
+fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id: &mut i64, beside: &mut Option<(i64, Item)>) -> Result<Option<Model>, database_engine::error::Error> {
     let mut after = model.clone();
     // One in three runs as a fork: without the write lock until it is
-    // done, then attached, which nothing here ever prevents.
+    // done. Then it is attached as it stands, or, when another
+    // transaction has committed beside it, carried over to the version
+    // that one made: the other wrote a row the fork has not read.
     let forked = rng.chance(3);
     let mut txn = if forked {
         db.begin_fork()?
@@ -105,7 +116,18 @@ fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id:
         txn.rollback();
         return Ok(None);
     }
-    if forked {
+    if forked && rng.chance(2) {
+        let id = *next_id;
+        *next_id += 1;
+        let item = Item { owner: BESIDE, ..random_item(rng, id) };
+        let mut other = db.begin_write(WAIT, false)?;
+        other.insert(&insert_of(id, &item), None)?;
+        other.commit()?;
+        *beside = Some((id, item.clone()));
+        after.insert(id, item);
+        assert_eq!(txn.join(WAIT, true)?, Joined::Carried, "the commit beside the fork wrote nothing the fork had read");
+        CARRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else if forked {
         assert!(txn.attach(WAIT)?, "nothing was committed beside the fork");
     }
     txn.commit()?;
@@ -169,7 +191,7 @@ fn a_workload_matches_its_model_and_survives_clean_restarts() {
     for step in 0..600 {
         bystander.step(&db);
         merger.step(&db);
-        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id).unwrap() {
+        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id, &mut None).unwrap() {
             model = after;
         }
         if step % 50 == 49 {
@@ -196,6 +218,8 @@ fn a_workload_matches_its_model_and_survives_clean_restarts() {
     assert!(model.len() > 20, "the workload left data behind");
     assert!(merger.made > 20, "segments were merged beside the workload ({} times)", merger.made);
     assert!(db.merges_dropped.load(std::sync::atomic::Ordering::Relaxed) == 0, "between two transactions nothing changes under a merge");
+    let carried = CARRIED.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(carried > 40, "forks were carried over at their commits ({carried} times)");
 }
 
 #[test]
@@ -216,7 +240,7 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
         for _ in 0..rng.below(40) {
             bystander.step(&db);
             merger.step(&db);
-            if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id).unwrap() {
+            if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id, &mut None).unwrap() {
                 model = after;
             }
         }
@@ -226,7 +250,9 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
         vfs.crash_after(rng.below(120), seed);
         // The transaction under way when the disk goes: it may or may
         // not have been made durable before its client could be told.
-        let mut in_flight: Option<Model> = None;
+        // With a commit made beside a fork there are two under way, one
+        // after the other.
+        let mut in_flight: Vec<Model> = Vec::new();
         loop {
             bystander.step(&db);
             // A merge the cut falls into changes no row: whatever of it
@@ -234,7 +260,8 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
             merger.step(&db);
             let mut attempt_rng = rng.clone();
             let mut attempt_id = next_id;
-            match random_transaction(&mut attempt_rng, &db, &model, &mut attempt_id) {
+            let mut beside = None;
+            match random_transaction(&mut attempt_rng, &db, &model, &mut attempt_id, &mut beside) {
                 Ok(result) => {
                     rng = attempt_rng;
                     next_id = attempt_id;
@@ -250,6 +277,13 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
                     let mut replay_rng = rng.clone();
                     let mut replay_id = next_id;
                     in_flight = model_of_transaction(&mut replay_rng, &model, &mut replay_id);
+                    // The commit beside the fork was acknowledged: the
+                    // cut came after it, and only the fork's own
+                    // commit is still under way.
+                    if let Some((id, item)) = beside {
+                        model.insert(id, item);
+                        in_flight.remove(0);
+                    }
                     break;
                 }
             }
@@ -269,9 +303,8 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
         if got == model {
             verify(&db, &model);
         } else {
-            let after = in_flight.unwrap_or_else(|| panic!("seed {seed}: recovery gave a state that was never committed"));
-            assert!(got == after, "seed {seed}: recovery gave neither the last commit nor the one under way");
-            verify(&db, &after);
+            let after = in_flight.iter().find(|after| got == **after).unwrap_or_else(|| panic!("seed {seed}: recovery gave neither the last commit nor one that was under way"));
+            verify(&db, after);
         }
         // And it works on: a write after recovery, and another restart.
         let mut txn = db.begin_write(WAIT, false).unwrap();
@@ -287,11 +320,13 @@ fn a_power_cut_at_any_moment_loses_no_commit_and_keeps_no_other() {
     assert!(cuts > seeds * 2 / 3, "most runs were cut ({cuts} of {seeds})");
 }
 
-/// The model a transaction would produce, by running the same random
-/// choices against the model alone.
-fn model_of_transaction(rng: &mut Rng, model: &Model, next_id: &mut i64) -> Option<Model> {
+/// The models a transaction would produce, by running the same random
+/// choices against the model alone: none if it rolls back, one if it
+/// commits, and for a fork with a commit made beside it two, that
+/// commit's and then the fork's on top of it.
+fn model_of_transaction(rng: &mut Rng, model: &Model, next_id: &mut i64) -> Vec<Model> {
     let mut after = model.clone();
-    let _forked = rng.chance(3);
+    let forked = rng.chance(3);
     for _ in 0..1 + rng.below(4) {
         match rng.below(10) {
             0..=3 => {
@@ -322,9 +357,18 @@ fn model_of_transaction(rng: &mut Rng, model: &Model, next_id: &mut i64) -> Opti
         }
     }
     if rng.chance(6) {
-        return None;
+        return Vec::new();
     }
-    Some(after)
+    if forked && rng.chance(2) {
+        let id = *next_id;
+        *next_id += 1;
+        let item = Item { owner: BESIDE, ..random_item(rng, id) };
+        let mut first = model.clone();
+        first.insert(id, item.clone());
+        after.insert(id, item);
+        return vec![first, after];
+    }
+    vec![after]
 }
 
 #[test]
@@ -600,7 +644,7 @@ fn readers_keep_their_version_while_writers_go_on() {
     let mut next_id = 1;
     let mut held: Vec<(database_engine::db::ReadTxn, Model)> = Vec::new();
     for step in 0..300 {
-        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id).unwrap() {
+        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id, &mut None).unwrap() {
             model = after;
         }
         if step % 30 == 0 {
@@ -635,7 +679,7 @@ fn a_dump_restores_to_the_same_rows() {
     let mut model = Model::new();
     let mut next_id = 1;
     for _ in 0..200 {
-        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id).unwrap() {
+        if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id, &mut None).unwrap() {
             model = after;
         }
     }
