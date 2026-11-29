@@ -3,7 +3,9 @@
 //! A query is carried out as written: read the rows its access path names,
 //! in key order; for each, run the joins; repeat it per item of `each`;
 //! test the filter; then group, sort, cut and select. Nothing is
-//! reordered or chosen: there is no planner.
+//! reordered. A query that names no access path is the one thing chosen
+//! for: `plan.rs` gives it a range that answers the same, where there is
+//! one, and the steps after the read are the same either way.
 
 use std::cell::Cell;
 use std::cmp::Ordering;
@@ -20,8 +22,9 @@ use database_protocol::value::{Type, Value};
 use crate::btree::{self, Cursor};
 use crate::catalog::{Table, TableMeta};
 use crate::error::{Error, Result};
-use crate::eval::{self, eval, holds, AggValues, Ctx, Frame, Scope};
+use crate::eval::{self, eval, holds, AggValues, Ctx, Frame, Pick, Scope, Way};
 use crate::keys;
+use crate::plan::{self, Choice, Tree};
 use crate::row::Row;
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -217,7 +220,35 @@ pub fn fetch(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Option<Row>> {
 }
 
 fn fetch_indexed(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Row> {
-    fetch(ctx, table, pk)?.ok_or_else(|| Error::corrupt(format!("an index of table {:?} points at a row that is not there", table.name)))
+    fetch_indexed_into(ctx, table, pk, Vec::new())
+}
+
+/// `fetch_indexed`, with the row's bytes copied into `buf`.
+fn fetch_indexed_into(ctx: &Ctx, table: &Table, pk: &[u8], mut buf: Vec<u8>) -> Result<Row> {
+    buf.clear();
+    if !btree::get_with(ctx.pages, table.root, pk, &mut |value| buf.extend_from_slice(value))? {
+        return Err(Error::corrupt(format!("an index of table {:?} points at a row that is not there", table.name)));
+    }
+    ctx.cost.row();
+    Row::parse(buf)
+}
+
+/// Hands each row of a scan to `on_hit` in one buffer, used again for
+/// the next row once `on_hit` is done with it: `on_hit` sees a row only
+/// by reference and keeps nothing of it but values made from it.
+#[derive(Default)]
+struct Spare(Vec<u8>);
+
+impl Spare {
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+
+    fn hand(&mut self, hit: Hit, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+        let go = on_hit(&hit)?;
+        self.0 = hit.row.into_raw();
+        Ok(go)
+    }
 }
 
 /// Reads the rows an access path names, in its order.
@@ -225,11 +256,15 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
     match access {
         Access::Primary { ranges, reverse } => {
             let parts = pk_parts(table);
+            let mut spare = Spare::default();
             for range in ranges {
                 let Some((start, end)) = range_bytes(ctx, outer, range, parts)? else { continue };
                 let done = walk_range(ctx, table.root, start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.row();
-                    on_hit(&Hit { pk: key, row: Row::parse(value.to_vec())?, depth: None, rank: None })
+                    let mut buf = spare.take();
+                    buf.clear();
+                    buf.extend_from_slice(value);
+                    spare.hand(Hit { pk: key, row: Row::parse(buf)?, depth: None, rank: None }, on_hit)
                 })?;
                 if !done {
                     return Ok(false);
@@ -246,6 +281,7 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             // An index over the items of a list holds a row once per
             // item: give each row once.
             let mut seen = table.indexes[i].def.keys.iter().any(|k| k.each).then(HashSet::new);
+            let mut spare = Spare::default();
             for range in ranges {
                 let Some((start, end)) = range_bytes(ctx, outer, range, &parts)? else { continue };
                 let done = walk_range(ctx, table.index_roots[i], start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
@@ -256,7 +292,8 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
                             return Ok(true);
                         }
                     }
-                    on_hit(&Hit { pk, row: fetch_indexed(ctx, table, pk)?, depth: None, rank: None })
+                    let row = fetch_indexed_into(ctx, table, pk, spare.take())?;
+                    spare.hand(Hit { pk, row, depth: None, rank: None }, on_hit)
                 })?;
                 if !done {
                     return Ok(false);
@@ -268,6 +305,111 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             walk_tree(ctx, table, alias, outer, start, parent, *direction, index.as_deref(), prune.as_ref(), stop.as_ref(), *max_depth, on_hit)
         }
         Access::Search { index, prefix, query, match_prefix } => search(ctx, table, outer, index, prefix, query, *match_prefix, on_hit),
+        Access::Whole => scan_rows(ctx, table, None, None, false, on_hit),
+    }
+}
+
+/// Reads the rows of a run of primary keys, in key order or backwards.
+fn scan_rows(ctx: &Ctx, table: &Table, start: Option<&[u8]>, end: Option<&[u8]>, reverse: bool, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    walk_range(ctx, table.root, start, end, reverse, &mut |key, value| {
+        ctx.cost.row();
+        on_hit(&Hit { pk: key, row: Row::parse(value.to_vec())?, depth: None, rank: None })
+    })
+}
+
+/// Primary keys packed end to end, with where each starts and how long
+/// it is.
+struct Keys {
+    bytes: Vec<u8>,
+    at: Vec<(u32, u32)>,
+}
+
+/// The primary keys of the entries in runs of an index's keys, sorted,
+/// each once; or `None` if there are more than `most`. Only entries are
+/// read.
+fn gather(ctx: &Ctx, table: &Table, index: usize, spans: &[plan::Span], most: u64) -> Result<Option<Keys>> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut keys: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in spans {
+        let done = walk_range(ctx, table.index_roots[index], Some(start), end.as_deref(), false, &mut |key, value| {
+            ctx.cost.entry();
+            let pk = entry_pk(key, value)?;
+            keys.push((bytes.len() as u32, pk.len() as u32));
+            bytes.extend_from_slice(pk);
+            Ok(keys.len() as u64 <= most && bytes.len() < u32::MAX as usize / 2)
+        })?;
+        if !done {
+            return Ok(None);
+        }
+    }
+    let key = |at: &(u32, u32)| &bytes[at.0 as usize..(at.0 + at.1) as usize];
+    keys.sort_unstable_by(|a, b| key(a).cmp(key(b)));
+    keys.dedup_by(|a, b| key(a) == key(b));
+    Ok(Some(Keys { bytes, at: keys }))
+}
+
+/// The most entries an index's range may hold and still be read through
+/// the index: a quarter of the table's rows, where that is more than a
+/// few, and never more than about a million. A larger range is given up
+/// for the whole table, which reads in key order as cheaply and holds
+/// no keys to be sorted.
+fn most_gathered(table: &Table) -> u64 {
+    (table.rows / 4).clamp(1024, 1 << 20)
+}
+
+/// Reads the rows of a way in that was chosen for a query that named
+/// none (`plan::choose`), or the whole table if none was, and notes
+/// which it was. The rows come in primary key order, as the whole table
+/// gives them, except from a tree read in the query's own order.
+fn scan_chosen(ctx: &Ctx, table: &Table, choice: Option<Choice>, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    let index_name = |tree: Tree| match tree {
+        Tree::Primary => None,
+        Tree::Index(i) => Some(table.indexes[i].def.name.clone()),
+    };
+    match choice {
+        Some(Choice::Range { tree: Tree::Primary, spans }) => {
+            ctx.cost.chose(&table.name, Way::Primary);
+            for (start, end) in &spans {
+                if !scan_rows(ctx, table, Some(start), end.as_deref(), false, on_hit)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Some(Choice::Range { tree: Tree::Index(i), spans }) => {
+            // Entries first, all of them: the rows are then read in
+            // primary key order, the order the whole table has.
+            let Some(keys) = gather(ctx, table, i, &spans, most_gathered(table))? else {
+                ctx.cost.chose(&table.name, Way::Whole);
+                return scan_rows(ctx, table, None, None, false, on_hit);
+            };
+            ctx.cost.chose(&table.name, Way::Index(table.indexes[i].def.name.clone()));
+            for (n, (at, len)) in keys.at.iter().enumerate() {
+                if n % 256 == 255 {
+                    ctx.check_deadline()?;
+                }
+                let pk = &keys.bytes[*at as usize..(*at + *len) as usize];
+                if !on_hit(&Hit { pk, row: fetch_indexed(ctx, table, pk)?, depth: None, rank: None })? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Some(Choice::Ordered { tree, span: (start, end), reverse }) => {
+            ctx.cost.chose(&table.name, Way::InOrder(index_name(tree)));
+            match tree {
+                Tree::Primary => scan_rows(ctx, table, Some(&start), end.as_deref(), reverse, on_hit),
+                Tree::Index(i) => walk_range(ctx, table.index_roots[i], Some(&start), end.as_deref(), reverse, &mut |key, value| {
+                    ctx.cost.entry();
+                    let pk = entry_pk(key, value)?;
+                    on_hit(&Hit { pk, row: fetch_indexed(ctx, table, pk)?, depth: None, rank: None })
+                }),
+            }
+        }
+        None => {
+            ctx.cost.chose(&table.name, Way::Whole);
+            scan_rows(ctx, table, None, None, false, on_hit)
+        }
     }
 }
 
@@ -422,6 +564,13 @@ fn search(ctx: &Ctx, table: &Table, outer: &Scope, index: &str, prefix: &[Expr],
 fn table_of(ctx: &Ctx, name: &str) -> Result<Arc<Table>> {
     static NONE: OnceLock<Arc<Table>> = OnceLock::new();
     if !name.is_empty() {
+        // Every read of a table by a statement begins here: the table a
+        // query names, each it joins, and those of the queries inside its
+        // expressions. Asked before the table is looked for, so that the
+        // answer does not say whether there is one.
+        if let Some(role) = ctx.role {
+            role.need(name, database_protocol::rights::Rights::READ)?;
+        }
         return Ok(ctx.catalog.table(name)?.clone());
     }
     Ok(NONE
@@ -439,18 +588,36 @@ fn table_of(ctx: &Ctx, name: &str) -> Result<Arc<Table>> {
 pub fn for_each_match(ctx: &Ctx, q: &Query, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     let table = table_of(ctx, &q.table)?;
     let alias = q.alias.as_deref().unwrap_or(&table.name);
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, &table, alias, outer, false));
+    matches_through(ctx, q, &table, alias, chosen, outer, stopped, f)
+}
+
+/// Whether a query's way in is the server's to choose: it names none,
+/// it reads a table, and choosing is not turned off.
+fn chooses(ctx: &Ctx, q: &Query) -> bool {
+    ctx.plan && q.access.is_unnamed() && !q.table.is_empty()
+}
+
+/// `for_each_match`, reading the query's table by the access path it
+/// names (`chosen` is `None`) or by what was chosen for it.
+#[allow(clippy::too_many_arguments)]
+fn matches_through(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: Option<Option<Choice>>, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     if q.table.is_empty() {
         let hit = Hit { pk: &[], row: Row::from_values(&[]), depth: None, rank: None };
-        let frame = [Frame { alias, table: &table, row: Some(&hit.row) }];
+        let frame = [Frame { alias, table, row: Some(&hit.row) }];
         let scope = Scope { frames: &frame, outer: Some(outer), ..Scope::default() };
         return join_level(ctx, q, 0, &scope, &hit, stopped, f);
     }
-    scan(ctx, &table, alias, &q.access, outer, &mut |hit| {
-        let frame = [Frame { alias, table: &table, row: Some(&hit.row) }];
+    let mut on_hit = |hit: &Hit| {
+        let frame = [Frame { alias, table, row: Some(&hit.row) }];
         let scope = Scope { frames: &frame, depth: hit.depth, rank: hit.rank, outer: Some(outer), ..Scope::default() };
         join_level(ctx, q, 0, &scope, hit, stopped, f)?;
         Ok(!stopped.get())
-    })?;
+    };
+    match chosen {
+        None => scan(ctx, table, alias, &q.access, outer, &mut on_hit)?,
+        Some(choice) => scan_chosen(ctx, table, choice, &mut on_hit)?,
+    };
     Ok(())
 }
 
@@ -473,7 +640,7 @@ fn join_level(ctx: &Ctx, q: &Query, level: usize, scope: &Scope, base: &Hit, sto
         })?;
     }
     if matches == 0 && join.kind == JoinKind::Left && !stopped.get() {
-        let table = ctx.catalog.table(&inner.table)?.clone();
+        let table = table_of(ctx, &inner.table)?;
         let frame = [Frame { alias: inner.alias.as_deref().unwrap_or(&table.name), table: &table, row: None }];
         let padded = Scope { frames: &frame, outer: Some(scope), ..Scope::default() };
         join_level(ctx, q, level + 1, &padded, base, stopped, f)?;
@@ -577,7 +744,25 @@ fn outputs(q: &Query, table: &Table) -> (Vec<String>, Option<Vec<usize>>) {
     }
 }
 
-fn project(ctx: &Ctx, q: &Query, scope: &Scope, table: &Table, all: &Option<Vec<usize>>, hit: &Hit) -> Result<Vec<Value>> {
+/// How each selected item is evaluated, where the query reads one table
+/// and nothing but its row can be named by the items: its columns are
+/// then found once, not for every row. `None` where they cannot be.
+fn picks<'q>(q: &'q Query, table: &Table) -> Option<Vec<Pick<'q>>> {
+    if q.table.is_empty() || !q.joins.is_empty() || q.unnest.is_some() || q.select.is_empty() {
+        return None;
+    }
+    let alias = q.alias.as_deref().unwrap_or(&table.name);
+    Some(q.select.iter().map(|item| Pick::new(table, alias, &item.expr)).collect())
+}
+
+fn project(ctx: &Ctx, q: &Query, scope: &Scope, table: &Table, all: &Option<Vec<usize>>, picks: Option<&[Pick]>, hit: &Hit) -> Result<Vec<Value>> {
+    if let Some(picks) = picks {
+        let mut row = Vec::with_capacity(picks.len());
+        for pick in picks {
+            row.push(pick.eval(ctx, scope)?);
+        }
+        return Ok(row);
+    }
     match all {
         Some(cols) => {
             let frame = Frame { alias: "", table, row: Some(&hit.row) };
@@ -606,15 +791,24 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
         return aggregate(ctx, q, outer);
     }
     let (columns, all) = outputs(q, &table);
+    let picks = picks(q, &table);
     let stopped = Cell::new(false);
     let wanted = q.limit.map(|limit| q.offset.saturating_add(limit));
     let mut total = 0u64;
     let mut distinct: Option<HashSet<Vec<u8>>> = q.distinct.then(HashSet::new);
+    let alias = q.alias.as_deref().unwrap_or(&table.name);
+    // A sorted page of a table's own rows may be read from a tree that
+    // is in that order, and then needs no sort: it stops when it is
+    // full (R-Q24).
+    let page = !q.order_by.is_empty() && wanted.is_some() && !q.with_total && !q.distinct && q.joins.is_empty();
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, &table, alias, outer, page));
+    let in_order = matches!(chosen, Some(Some(Choice::Ordered { .. })));
 
-    if q.order_by.is_empty() {
-        let mut rows = Vec::new();
-        for_each_match(ctx, q, outer, &stopped, &mut |scope, hit| {
-            let row = project(ctx, q, scope, &table, &all, hit)?;
+    if q.order_by.is_empty() || in_order {
+        // Room for the rows a limit asks for, within reason, at once.
+        let mut rows = Vec::with_capacity(q.limit.map_or(0, |limit| limit.min(1024) as usize));
+        matches_through(ctx, q, &table, alias, chosen, outer, &stopped, &mut |scope, hit| {
+            let row = project(ctx, q, scope, &table, &all, picks.as_deref(), hit)?;
             if let Some(seen) = &mut distinct {
                 if !seen.insert(row_key(&row)) {
                     return Ok(true);
@@ -636,8 +830,8 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // best rows so far are kept.
     let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     let sort = |rows: &mut Vec<(Vec<Value>, Vec<Value>)>| rows.sort_by(|a, b| order_cmp(&a.0, &b.0, &q.order_by));
-    for_each_match(ctx, q, outer, &stopped, &mut |scope, hit| {
-        let row = project(ctx, q, scope, &table, &all, hit)?;
+    matches_through(ctx, q, &table, alias, chosen, outer, &stopped, &mut |scope, hit| {
+        let row = project(ctx, q, scope, &table, &all, picks.as_deref(), hit)?;
         if let Some(seen) = &mut distinct {
             if !seen.insert(row_key(&row)) {
                 return Ok(true);

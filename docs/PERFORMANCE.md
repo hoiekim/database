@@ -238,6 +238,57 @@ lookup's 37,800 instructions about 26,000 are the query itself; a sixth
 of all of them is the allocator, which is what "fewer allocations per
 row" under 1 is about. Encoding the rows is untouched.
 
+### Statements nobody tuned: a way in chosen by the server
+
+Every statement of the benchmark names its way in, and the table at the
+top measures those. A statement that names none used to read its whole
+table. The server now reads a range of a key for it where its filter
+gives one (`DESIGN.md`, "Choosing a way in"), and what it answers is
+what it answered. Below are the benchmark's own statements with their
+way in taken out: the session lookup as two filters and a join on an
+equality, the mailbox page as a filter, an `order_by` and a `limit`,
+the count as a filter. Each was run on a server that chooses nothing
+(`DATABASE_PLAN=off`, which is every server before this), on one that
+chooses, and as the benchmark tunes it. What was read is from `explain`
+and does not depend on the machine; the times are `explain`'s too, of a
+second run, on the benchmark's 20,000 sessions and 100,000 mails with
+bodies of 250 bytes (`server/tests/untuned.rs`, with
+`UNTUNED_MAILS=5000`).
+
+| Statement, no way in named | Read with nothing chosen | | Read now | | As tuned | |
+|---|---:|---:|---:|---:|---:|---:|
+| Session lookup with user | 42,000 rows | 11.5 ms | 1 entry, 2 rows | 8 µs | 1 entry, 2 rows | 4 µs |
+| Mailbox page: newest 50 | 100,000 rows | 67 ms | 50 entries, 50 rows | 84 µs | 50 entries, 50 rows | 77 µs |
+| Mailbox page: the 50 after a cursor | 100,000 rows | 56 ms | 50 entries, 50 rows | 120 µs | 50 entries, 50 rows | 77 µs |
+| Count unread of a user's 5,000 mails | 100,000 rows | 47 ms | 5,000 entries, 5,000 rows | 4.6 ms | 5,000 entries, 5,000 rows | 4.6 ms |
+| One mail by a filter on its id | 100,000 rows | 47 ms | 1 row | 3 µs | 1 row | 3 µs |
+
+The untuned statements read what the tuned ones read. The session
+lookup had read every session and, for each, every user; it is now a
+unique index's one entry and a lookup of the user by primary key. The
+page is the index `(user_id, date desc, mail_id)` read in its own order
+until fifty rows are found. What is left between "now" and "as tuned"
+is the look at the filter each time the statement runs, a few
+microseconds: nothing is kept between statements, so there is no plan
+to go stale.
+
+**It costs the tuned statements nothing.** A query that names its way
+in passes one test of its access path and is run as before. The
+instructions the server executes for the benchmark's session lookup,
+which names an index and a key, counted as in "What a request costs"
+(callgrind, one connection, the difference between 60,000 requests and
+20,000):
+
+| | instructions per request |
+|---|---:|
+| Before, measured twice | 33,554 and 33,544 |
+| With the choice in the server, three builds | 33,283, 33,401 and 33,623 |
+
+One build counts the same from run to run; the spread between builds
+is what moving code does to the compiler's inlining, and the figures
+from before lie inside it. The read path's own code is a few
+comparisons longer.
+
 ## Where it is ahead, and why
 
 - **Counting 5,000 rows of a user** (3.1×) and **updating a flag**
@@ -323,12 +374,59 @@ a process starts, not by `mallopt`, so the server cannot enlarge them
 for itself. What was done takes away most of what threads contended
 for: a count makes a quarter of the allocations it made.
 
+*Done: columns found once, rows read into one buffer.* Profiled again
+(callgrind, as above, but through the benchmark itself: one
+connection, prepared statements, `BENCH_KEEP=1` data loaded natively,
+`BENCH_REPEAT` of 1 and 3, the difference over 16,000 pages), the page
+spent its instructions on things that do not depend on the data: each
+selected column was looked up by name twice for every row, the preview
+read the body's reference three times through the codec's reader and
+checked its 256 bytes as UTF-8 and as ASCII twice, each row was copied
+into an allocation of its own, the rows were gathered in a vector grown
+a step at a time, and moved into another one to be cut into responses
+that were one response. Now a query of one table works out once how
+each selected item is evaluated (`DESIGN.md`, "Executing requests"), a
+reference is read where it lies, a scan reads every row into one buffer,
+and a result smaller than one response is sent as it is.
+
+| Request | Before | After | | Allocations per request, before and after |
+|---|---:|---:|---:|---:|
+| Mailbox page | 730,200 | 539,500 | −26% | 334 to 224 |
+| Count over a user's 5,000 mails | 35.9 million | 35.0 million | −2% | 5,842 to 582 |
+| Full-text search | 1,415,800 | 1,389,700 | −2% | 358 to 352 |
+| Session lookup | 133,600 | 130,700 | −2% | 108 to 100 |
+| Flag update by key | 75,200 | 75,500 | | 58 to 58 |
+
+(These are counted through the benchmark's prepared statements, on the
+data the load leaves, and are not comparable with the tables above,
+which a probe of its own counted.)
+
+The allocator's contention after writes went with the allocations.
+With `strace -c -f` attached to the server only while the page ran on
+four connections (24,000 pages), after the two upsert workloads of
+eight connections: 1.1 to 1.6 `futex` calls per page before (three
+runs), 0.53 to 0.73 after (two runs), as on a server that has only read
+(0.46 to 0.50 before, 0.69 after, one or two runs each). With the
+stack of each call (`strace -k`, 8,000 pages after the upserts), 1,900
+of the 5,300 calls before were the allocator's locks, taken in growing
+the rows' vectors, in making values and in dropping them; after, 7 of
+3,200 were. The rest are the runtime's threads parking and waking.
+Raising the allocator's per-thread caches (`GLIBC_TUNABLES=
+glibc.malloc.tcache_count=32` to `128`) gave 0.54 to 0.70 calls per
+page after: within the noise of the default, so nothing was changed in
+how the allocator is set up. The server's CPU time per page on four
+connections after the upserts (`/proc/<pid>/stat`, a machine shared
+with other work, three runs each) was 121 to 168 µs before and 78 to
+111 µs after; on one connection 95 to 124 µs before and 75 to 80 µs
+after. Memory after a run of the reading workloads was 41.8 to 43.5 MB
+before and 41.8 to 42.4 MB after.
+
 What is left of the options:
 
 | Option | What it changes | Expected effect | Cost |
 |---|---|---|---|
-| **Read a row's bytes where they lie** in their page, instead of copying them out: the one allocation a row still costs | A count makes about one allocation per row; this would make it none | A few percent of a count; little for a page of fifty | Moderate: the row's lifetime runs through the executor, and the page must stay pinned while the row is read |
-| **An allocator with larger per-thread caches** | Threads contend for its locks less | Whatever is still lost after writes, which has to be timed again first | A dependency, where there are three; or `GLIBC_TUNABLES=glibc.malloc.tcache_count=...`, which only the container image can set |
+| **Read a row's bytes where they lie** in their page, instead of copying them into the scan's buffer | The copy of each row; no allocation is left to save | A few percent of a page | Moderate: the row's lifetime runs through the executor, and the page must stay pinned while the row is read |
+| **Encode the rows as they are read**, instead of making a value of each column, keeping them, encoding them and dropping them | Three of a page's four allocations per row, and the 46,000 instructions of dropping a page's values | Perhaps a sixth of a page | Large: the executor answers in values, which joins, sorting and the server's own callers all take |
 | **A preview column** kept by the application | No large value is read | A fifth, with nothing to build | None in the server; a column to maintain |
 
 ### 2. Unlogged upserts from many connections (0.80×)
@@ -414,6 +512,48 @@ little. The server's CPU time for the load was 47 to 56 s before and 43
 to 55 s after; the trims take part of what was saved (40 to 46 s
 without the budget).
 
+What the peak was made of was then measured, with a counter of the
+bytes in use in the server's allocator, the C library's own account of
+its pools (`mallinfo2`, `malloc_info`) and the process's resident
+memory, sampled every 20 ms during the load (five runs). At its
+highest the process held 113 to 125 MB, of which 43 to 53 MB was in
+use: about 35 MB of pages (private, committed and cached; the cache was
+not full), 3 to 4 MB of words cut ahead, and a few megabytes of decoded
+statements and log records. The C library's pools spanned 134 to 153
+MB, with 80 to 97 MB of it free, in chunks of up to 5 MB in the pools
+of the threads that had run statements. Between trims the
+resident memory climbed by 30 MB in a fifth of a second as writes took
+that free memory again, and fell back at the next trim. Free chunks
+that large are a statement's memory, freed and joined together, which
+the pool cannot give back because pages still in use lie beyond them:
+a page is allocated by the thread that reads or writes it, among the
+statement's short-lived memory, and then stays in the cache. With the
+pools limited to one, the peak was 73 MB, but the load ran slower and
+reads on several connections run at half speed (above); with two, 97
+to 102 MB.
+
+So pages are now taken from memory the server maps for them alone
+(`server/src/memory/pages.rs`): slots of a page's size, and a stack of
+the free ones, with a slot freed taken again before more is mapped, and
+the free ones beyond 4 MB given back to the system when the server
+trims. Over ten runs of the load each, alternating the two builds on
+this machine while it was shared:
+
+| | Most memory held (`VmHWM`) | Server CPU for the load |
+|---|---|---|
+| Before | 111.6, 113.9, 116.1, 118.5, 121.3, 124.4, 124.7, 125.1, 126.7, 131.4 MB | 37.1 to 39.0 s |
+| Pages kept apart | 81.2, 81.3, 82.1, 82.3, 83.1, 83.7, 83.9, 84.8, 85.1, 87.3 MB | 34.6 to 36.6 s |
+
+At the peak (measured as before, in other runs), the pages' memory was
+47 to 49 MB, about 35 MB of it in use, and the C library's pools spanned
+36 to 42 MB, 13 to 15 MB of it in use. On four cores the library makes
+eight pools rather than the six it makes on the three cores these runs
+had; with eight, five runs held 82.1 to 87.3 MB. The peak no longer
+rests on the trims made as large requests are answered: without them it
+was 94 to 96 MB with six pools and 102 MB with eight (two runs each).
+The load's statements a second moved between 6.8 and 14.8 in both builds
+with the machine's other work, and say nothing either way.
+
 Merging beside the writer leaves the data file larger. Stopped as soon
 as the load was over, the server's file held 803 MB: 83,729 pages in
 use and 14,316 free, where it held 665 MB, 73,968 in use and 7,221
@@ -441,6 +581,7 @@ grew by 598 MB and then by 612 MB: 1,800 MB and 1,210 MB in all, with
 | **Hold only what a merge reads**: keep the pages of the segments being merged from being given out again, not every page freed meanwhile | Writers reuse freed pages while a merge runs | Fewer free pages after a load (how many is not measured) | Moderate: the store keeps whole versions, not sets of pages |
 | **Fewer merges dropped**: a writer that merges past 40 segments changes the segments a merge beside it is reading | In the engine-only loads above, 4 of 14 and 10 of 30 merges were dropped and their trees freed | Less work, fewer free pages | Small to moderate: the writer could merge only segments newer than those being merged |
 | **Trim less, at less cost**: return only the pools the large requests used | The CPU time the trims take | A few seconds of the load's CPU | Small; the C library trims all pools at once |
+| **Fewer pools for the threads that run statements**: run large statements on a few threads of their own | The 20 to 30 MB of free memory the C library's pools keep after statements | Most of that | Moderate: a statement would change threads, which a small one should not |
 
 ### 4. Transactions of several requests (0.91×)
 
@@ -576,6 +717,60 @@ more. `BENCH_SERVER_CPUS=16` there keeps the client off the server's
 cores. One writer per database is expected to cost more there on the
 workloads that write.
 
+### One CPU: commits that share syncs
+
+On one CPU the server's pool has one thread. A commit that syncs the log
+on that thread holds up every other connection while it does: none of
+their requests is read and none of their records is written. Synced
+there, 16 connections making durable inserts took one sync per commit
+(16,056 `fdatasync` calls for 16,000 commits, counted with
+`strace -c -f`) and reached about 4,200 a second against Postgres'
+12,500, though the server used a fraction of its CPU. So the commit that
+syncs first hands the thread's other connections to another thread
+before it syncs (see "The server" in `DESIGN.md`). Without that and with
+it, measured on a shared machine with the server on CPU 0 and the client
+on the other three, each figure from `BENCH_DETAILS=1` (syncs) and
+`/proc` (CPU time and context switches of all the server's threads), on
+a fresh database:
+
+| `BENCH_SERVER_CPUS=1` | synced on the thread | handed over |
+|---|---:|---:|
+| durable insert, 16 connections | 3,500-5,900/s | 22,800-30,600/s |
+| syncs of the log, 16,000 inserts on 16 connections | 16,056 (`strace`) | 3,440-3,550, with 2,000 lone inserts, a sync each |
+| server CPU per insert, 16 connections | 57-63 µs | 27-32 µs |
+| context switches per insert, 16 connections | 2.0-2.1 | 0.7-1.0 |
+| durable insert, 1 connection: p50 (four runs of 20,000) | 184-245 µs | 192-235 µs |
+| CPU per insert, 1 connection (the same runs) | 69-87 µs | 69-84 µs |
+| context switches per insert, 1 connection | 3.1 | 4.1 |
+
+A lone commit pays one more context switch, made while the disk works,
+and no measurable time. Against Postgres in the same runs (two runs, on
+a database without the bulk load before it), the one-CPU workloads that
+were behind are ahead: durable inserts on 16 connections 2.0-2.3×,
+durable upserts 1.5-2.1×, the transfer transaction 1.9-2.0×, the
+transfer sent whole 2.4-2.6×, a durable insert on one connection
+1.1-1.3×, a session lookup on one connection 0.95-1.01×. On four cores
+nothing is handed over: context switches per request are the same with
+the change and without, and a lone durable insert takes the same 62,000 instructions
+in the server (callgrind, the difference between runs of 2,000 and
+10,000 inserts).
+
+What remains is the quarter of a minute after the bulk load. The
+engine's thread that merges full-text segments goes on with the segments
+the load left due, and on one CPU it takes a third to a half of it from
+the requests: during the session lookups that follow the load, the
+request threads spent 300-370 ms of each second waiting for the CPU
+while it ran, and under 15 ms once it was done
+(`/proc/<pid>/task/*/schedstat`). The workloads that run in that window
+in the benchmark's order came out, in one run against Postgres, at 0.71×
+(session lookup, one connection), 0.85× (durable insert, one connection)
+and 0.66× (durable insert, 16 connections); the same workloads on a
+fresh database are at par or ahead. Running the merging thread at the
+lowest priority (`nice` 19) cut the requests' wait to 70-85 ms a second,
+but starved the merges during the bulk load itself: 1-2 merges beside
+the writers instead of 67-70, the writers merging for themselves
+instead, and the load slower (6.8-7.0 statements a second against
+7.6-7.7, p99 1.4-2.6 s against 0.8-1.2 s). It was not kept.
 ## What keeping the log costs
 
 A server started with `DATABASE_ARCHIVE` copies each log file to the

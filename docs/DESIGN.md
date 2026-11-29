@@ -24,11 +24,17 @@ rows.
 
 ## What was left out, and what that bought
 
-There is no SQL, no planner and no optimizer. A `Query` names the index
-it reads and the range of keys; joins are lookups the client spells out;
-a filter is applied to whatever the range gives. The server never has to
-guess, so the same request always costs the same, and the executor is a
-few hundred lines.
+There is no SQL and no optimizer. A `Query` names the index it reads
+and the range of keys; joins are lookups the client spells out; a filter
+is applied to whatever the range gives. What a query names is exactly
+what runs, so the same request always costs the same, and the executor
+is a few hundred lines.
+
+A query that names no way in is the one case where the server chooses:
+a range of the primary key or of an index, read off the query's own
+filter by a handful of rules, and only where that answers exactly what
+reading the whole table would. There are no statistics and no cost
+model, and nothing is reordered (see "Choosing a way in").
 
 There is one writer per database at a time. That removes row locks, lock
 ordering and deadlocks: whatever is written is written by one
@@ -49,7 +55,7 @@ A database named `shop` is three kinds of file in the data directory:
 ```text
 shop.db             pages of 8 KiB
 shop.wal-0000000007 the log of commits since the last checkpoint
-ACCESS              every database's password hash (one file for the server)
+ACCESS              every database's password hash (one file for the server); roles are in each database
 LOCK                held while a server has the directory open
 ```
 
@@ -92,13 +98,31 @@ Pages are held in three places:
   (to pages nothing refers to yet), so a huge transaction does not need
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
-  durable; the next checkpoint writes them.
+  durable; the next checkpoint writes them. When too many wait, the
+  committing writer writes them to the file early, so that they can
+  leave memory. A dirty page may be freed while that writing is under
+  way, and nothing can read it any more; its number is still not given
+  out until the writing is over. A fork, or the merging of full-text
+  segments, writes its own pages to the file without the write lock: one
+  given that number could write it first, and the late write of the old
+  page would then stand in the file where the new one should be.
 - **The cache**: clean pages read from the file, shared by all databases,
   with a byte budget (`DATABASE_CACHE_MB`, 32 by default) and CLOCK
   eviction. Every query passes through the same few pages at the top of
   each tree, so finding a page there takes no lock that another reader
   could hold: a lookup only reads its part of the cache, and a query
   keeps the upper pages it has met at hand for its next row.
+
+In the server, the memory of a page in any of the three comes from a
+pool of page-sized slots (`server/src/memory/pages.rs`), not from the C
+library's per-thread pools. A page lives as long as the cache keeps it,
+and in those pools it was allocated among the short-lived memory of the
+request that read or wrote it; once that was freed, the page still in
+use kept the pool around it from shrinking, and under a bulk load the
+library's pools held two to three times what was in use. A slot freed
+is taken again before more memory is mapped, so the pool holds at most
+the most pages that were in use at once, and a trim gives the memory of
+free slots beyond 4 MB back to the system.
 
 ### Trees (`btree.rs`)
 
@@ -490,14 +514,24 @@ list); the filter; grouping; ordering; offset and limit; the selected
 values. With no `order_by` the pipeline stops as soon as the limit is
 reached, which is what makes "the newest 50" cost 50 rows.
 
+A row read by a scan is lent to the rest of the pipeline, never given:
+what is kept of it is the values made from it. So a scan copies each
+row out of its page into one buffer, which it takes back for the next
+row. And where a query reads one table, with no join and no `each`, a
+name among the selected items can mean nothing but that table's
+column: each item is worked out once for the whole query (`Pick`), a
+column by its place, a function that can answer from part of a large
+value by the column it reads, and the rest evaluated as written, row
+by row.
+
 **What a statement read is counted as it reads**: an entry for each
 index entry a range or a tree walk gives and each hit of a search, a
-row for each row read from a table, by any path. The two counts are
-all the explaining there is to do where nothing is planned: a
-statement's cost is what its own access path made the server read.
-They are what `Request::Explain` answers with in place of a query's
-rows, and what the server writes to its log beside a statement that
-took longer than `DATABASE_SLOW_MS`.
+row for each row read from a table, by any path. A statement's cost is
+what its way in made the server read, whether the query named that way
+or the server chose it. The two counts, and the ways the server chose,
+are what `Request::Explain` answers with in place of a query's rows, and
+what the server writes to its log beside a statement that took longer
+than `DATABASE_SLOW_MS`.
 
 Expressions are a tree (`Expr`) evaluated against a chain of scopes:
 the current row, the rows of enclosing joins and queries, the proposed
@@ -512,6 +546,182 @@ by one through three functions (`apply_insert`, `apply_update`,
 in step and add to the log record. Constraints are checked before a row
 is written: types and NOT NULL, checks, unique indexes, then foreign
 keys; a delete then visits the tables that point at the deleted rows.
+
+## Choosing a way in (`plan.rs`)
+
+A query that names its way in (`key`, `range`, `index`, a walk, a
+search, `whole`) is run as written and never second-guessed. A query
+that names none, which is what `Query::table` gives until it is
+narrowed, has its way in chosen when it runs. The same holds for the
+query inside a join, a subquery, an `Insert::from_query`, an `Update`
+and a `Delete`: each is a query, and each is looked at on its own.
+
+**A choice never changes what is answered** (R-Q23): the same rows, in
+the same order, or the same error, as reading the whole table and
+filtering. Three things hold for every choice, and each is what makes
+one of those true:
+
+- **The filter is still applied, whole, to every row read.** A chosen
+  range decides which rows are read, never which are kept. So a range
+  that takes in too much costs time and nothing else, and the rules
+  below have only to show that a range leaves out no row the filter
+  keeps.
+- **Rows are given in primary key order**, the order the whole table is
+  read in. A range of the primary key is in that order already. A range
+  of an index is read whole first, entries only; the primary keys it
+  gives are sorted, and the rows are then read in that order. What
+  follows the read (joins, grouping, a sort, which is stable, a limit)
+  therefore sees the rows it would have seen. An index read in a
+  query's own order is the one exception, below.
+- **Nothing that could fail is left unevaluated.** The whole table read
+  evaluates the joins and the filter on rows a range never reads, and
+  an error there (a text compared with a number, a division by zero) is
+  that query's answer. So a way in is chosen only for a query whose
+  filter and joins cannot fail on any row, which is decided from the
+  types of the columns and the values at hand, by a list of what is
+  known not to fail: columns, values, parameters, `now()`; comparisons
+  between kinds that compare; `and`, `or`, `not`; `is null`; `in` over a
+  list of values; `like` on text; `lower`, `upper`, `trim`, `left`,
+  `length` and `octet_length` of text; `try_cast`. Whatever does not read the query's
+  own rows (arithmetic on `now()`, a column of an enclosing query) is
+  computed once, and if that fails the whole table is read and fails as
+  it would have. A query with anything else in its filter (arithmetic
+  on a column, a subquery, a JSON function) reads the whole table, as
+  it did before there was a choice.
+
+**What "light" means.** The choice is made by rules over the filter as
+written and the table's definition. There are no statistics, nothing is
+sampled, and nothing is kept between statements: a statement is looked
+at each time it runs, with its parameters' values in hand, against the
+tables as they are in the version it reads. So a prepared statement
+needs no plan kept for it, and an index created or dropped since it was
+prepared is simply there or not when it next runs. The one count used
+is the table's row count, which the engine keeps anyway (below).
+
+**Which filters a rule can use.** The filter is taken apart at its top
+level `and`s into conditions that must all hold. A tree (the primary
+key, or an ordered index) fits by its leading key parts:
+
+- **Equality** on a key part: `part = value`, `part is not distinct
+  from value`, `part is null`, and `part in (values)`, which gives a
+  range per value. Parts are bound from the first on, without a gap.
+  Lists on several parts multiply; a part whose list would make more
+  than 256 ranges is left to the filter, with the parts after it.
+- **A range** on the part after those: `<`, `<=`, `>`, `>=`, from one
+  side or both. A range never takes in the entries whose part is NULL,
+  on a rising key or a descending one, since no comparison holds for
+  them.
+- A **value** is whatever is the same for every row of the query: a
+  literal, a parameter, `now()`, an enclosing query's column, and
+  expressions of those. It is used as a bound only if it is of the
+  part's own kind, or a text that reads as it (a uuid, a timestamp, a
+  date or a decimal written as text, as a comparison reads it). An
+  integer compared with a decimal column compares, but is not used: the
+  rule is that the bytes of the bound are the bytes a stored key would
+  have. A value that is NULL makes a condition that holds for no row,
+  and nothing is read.
+- A **key part** is a plain column, or an index's key expression
+  written the same way in the filter (`lower(email)`), when its kind is
+  one whose keys sort as its values compare: bool, int, decimal, text,
+  bytes, uuid, timestamp, date. Floats are left out, because a NaN
+  sorts in one place as a key and in another as a value; so are JSON
+  and lists.
+- A **partial index** is used only if its condition stands in the
+  filter, as one of the conditions that must all hold, written as the
+  index has it. Nothing is deduced: `n > 5` does not imply `n > 3` here.
+- A **unique index** is read like any other; one whose whole key is
+  bound is preferred, since it gives one row.
+
+**What is left alone.** `or` at the top of a filter (it is evaluated,
+not split into ranges); a multi-valued index (`on_each`); a full-text
+index, which has its own way in; a query with `each`; a join that is
+not a plain lookup (see below). Each of these reads the whole table as
+before.
+
+**When two fit**, the order is fixed, so the same statement on the same
+schema with values of the same kinds always takes the same way: a tree
+whose whole unique key is bound; then more parts bound by equality;
+then a range on the next part, from both sides before one; then the
+primary key before an index; then the index defined first.
+
+**An index range given up.** A range of an index is gathered before
+any row is read. If it turns out to hold more than a quarter of the
+table's rows (and more than 1,024 entries), or more than about a
+million entries, it is dropped and the whole table is read: by then
+reading in key order is as cheap, and the keys held to be sorted are
+bounded. Nothing has been given out at that point, so the answer is
+the whole table's by construction.
+
+**Order and limit** (R-Q24). A query with an `order_by`, a `limit` and
+no `with_total` reads its whole range and sorts, when its way in is
+named. Where none is named, a tree whose key parts, after those bound
+by equality, are the `order_by` columns in order is read in its own
+order, and the read stops when the page is full: the untuned "newest
+50 of a mailbox". It is taken only if all of this holds:
+
+- Every sort key is a plain column of a kind listed above, each with
+  the direction and the place for NULLs that the key has, read forwards
+  or all backwards.
+- Rows that tie on the sort keys come in primary key order, which is
+  where a stable sort of the whole table leaves them: the key parts
+  after the sort keys must lead with the primary key. Read backwards,
+  ties would come reversed, so then there may be none: the sort keys
+  and the bound parts must take in the primary key.
+- The query has no joins, no `distinct` and no grouping, and what it
+  selects cannot fail either: rows past the page are never selected
+  now, and the whole table read selects every row before it sorts.
+- **No other tree binds more parts by equality.** A narrower range is
+  never given up for an order: reading in order stops early only if
+  the filter keeps most of what it meets, which rules cannot know, and
+  a range that is narrow by equality is bounded whatever the data.
+
+**Joins and subqueries are in scope, each as a query of its own.** The
+inner side of a join runs once per row so far, with that row as its
+enclosing scope, and a column of the outer row is a value for it: so
+`join(Query::table("users").filter(col("users.id").eq(col("s.user_id"))))`
+is a lookup by primary key per row, chosen each time it runs. Nothing
+is reordered, no join is turned into another kind, and the outer side
+is not chosen by what the inner side could do. Choosing per row costs a
+look at the filter per row, which is small beside the table read it
+replaces. What the *outer* query needs of its joins is only that they
+cannot fail on the rows it will no longer read: a join qualifies if
+its query is a plain lookup (no joins of its own, a filter that cannot
+fail, a named range whose bounds are of the key's kinds, or no way in
+named) of a table the statement's role may read; otherwise the outer
+query reads its whole table. A role is asked for its right at every
+table a statement comes to, before anything is chosen for that table,
+so a choice reads nothing its role may not (R-A2).
+
+**Writes are chosen for, by range.** An `Update` or a `Delete` finds
+its rows with a query, collects them all, and only then writes
+(`Tx::targets`). The query goes through the same function as a read's,
+so its rows are the same rows in the same order by the argument above,
+and since no row is written until all are found, what is written is
+the same (R-W14). The read in an index's own order is not used for
+writes: their sort is made in `targets`, not by the query.
+
+**Seeing the choice.** Each choice is noted beside the counts of what
+was read: the table and the tree, or the whole table when nothing fit
+or a range was given up. `Explain` answers with them in a fifth column,
+`way`, and the slow-statement log ends its line with them. A statement
+whose way in was named shows that, and is not marked as chosen. A
+query that ran its inner side many times shows each distinct choice
+once, up to eight.
+
+**It is the default.** A query that names no way in is chosen for
+unless it asks otherwise. The case for: the queries it changes are
+exactly the ones that read a whole table to keep a few rows, it changes
+their cost and never their answer (`engine/tests/planner.rs` runs each
+generated statement both ways and compares), and an application gets it
+without a new client. The case against: a statement's cost is no longer
+read off the statement alone, since it depends on which indexes exist;
+and an application that relied on a whole-table read's timing, or on
+its failing by deadline, sees that change. Two things answer that. A
+query can say it wants the whole table, `Query::whole()` (a way in of
+its own on the wire, from protocol version 7), and is then never chosen
+for. And a server started with `DATABASE_PLAN=off` chooses for nobody,
+which is also how a client of an older protocol version gets the old
+behaviour.
 
 ## Full-text indexes (`fts.rs`, `text.rs`)
 
@@ -615,7 +825,14 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
   log it syncs it itself, once, and otherwise it is told by whoever is.
   Only when its version is on disk and published does the client hear.
   A commit that put nothing in the log (it changed only tables that
-  need not survive a crash) is published at once.
+  need not survive a crash) is published at once. Where the pool has
+  one thread (one CPU), the commit that syncs first hands the thread's
+  other connections to another thread, and syncs where it is: otherwise
+  none of them could read a request or write a record while the sync
+  runs, and each commit would take a sync of its own. The hand-over
+  happens while the disk works and the CPU would be idle; with more
+  threads than one, the others serve meanwhile and nothing is handed
+  over.
 
 **What a small request costs is mostly not the engine**: the trip
 through the network stack, decoding the request into a tree of
@@ -659,6 +876,85 @@ from the environment and may do anything). The protocol is not
 encrypted: the server is meant for a private network, such as the one
 between an application's containers.
 
+### Roles (`catalog.rs`, `write.rs`, `exec.rs`, `session/role.rs`)
+
+A database's own password may do anything in it. Beside it a database
+may have **roles**: each a name, a password of its own, and rights on
+tables (`PROTOCOL.md`, "Roles", has the list of what each statement
+needs). Three decisions shape the code.
+
+**Roles are part of the catalog.** A version of the database is its
+tables and, with them, who may do what to them. So a change of rights
+is a commit like any other: one writer at a time makes it, the log
+holds it (one record per role changed, the role whole), it is answered
+when it is durable, a reader sees it whole or not at all, a rollback or
+a savepoint undoes it with the rest, a checkpoint stores it with the
+tables, and a dump carries it. Nothing about rights is kept anywhere
+else, so nothing about them can disagree with the tables after a crash:
+`engine/tests/faults.rs` changes roles through its workload and
+compares them, with the rows, after every cut. The rights held on a
+table are removed in the transaction that drops the table, and by
+replaying the same record, so a table made later under the same name
+is one nobody was granted. A catalog without roles is stored as the
+bytes it always was.
+
+**The engine asks, at the table.** A transaction is given the role its
+statements run as, and every place where a statement comes to a table
+asks whether the role may: `exec::table_of`, through which a query
+reads its own table, each table it joins and the table of every
+subquery in any of its expressions; the statements `insert`, `update`,
+`delete` and `ddl` of a writing transaction; the check of a foreign
+key's parent; and, before a delete looks at a row, the tables its rows
+can take with them. There is no walk over a statement beforehand that
+lists the tables it will touch: such a list would have to be kept true
+to every expression that can hold a query, and one that was missed
+would be a hole. Asked where the table is opened, a way to a table
+that is added later is asked too. The price is that a read is refused
+when the statement comes to it: a subquery that no row calls for reads
+nothing and is not refused. A delete is not left to that, because what
+it removes by cascade should not depend on which rows it finds. The
+log's replay and the loading of a dump run as no role, and are asked
+nothing. The question is asked before the table is looked for, so the
+answer is the same for a table that does not exist. And a refusal names
+only tables the role could know of: the one its statement named, and
+the ones that table's definition names. A table that points at the
+statement's own (which a definition does not say) is named in a refusal
+only to a role that holds some right on it.
+
+**The session cannot begin a transaction any other way.** Every
+transaction a connection's statements run in is begun through `As`,
+the database as that connection may use it, whose `begin_read`,
+`begin_write` and `begin_fork` stand in front of the database's own and
+give the transaction the connection's role. A statement on its own, a
+batch, a bulk load, a prepared statement, an `explain`, a fork run
+again at its commit: each begins its transaction there, so none has a
+check of its own to forget. A role's rights are those of the version
+its transaction is on. For a statement on its own, a batch and an
+exclusive transaction that is the newest, so a revoke that was answered
+binds them. A reading or an optimistic transaction stays on the version
+it began at, and would go on by the rights of that version; so the
+session compares the role as it was then with the role as it is, before
+each statement, and ends the transaction if what the role holds has
+changed. (A role is the same allocation in every version from one
+change of it to the next, so the comparison is mostly of two pointers;
+where they differ the rights themselves are compared, so that a change
+of the role's password alone ends nothing.) An optimistic transaction that
+wrote cannot commit past a change of rights in any case: the change is
+a commit, so the fork is run again on the newest version, as its role
+now is.
+
+A role is named in the greeting's `database`, after a `/` that no
+database's name can hold: every client of every protocol version has
+that field, so every one can connect as a role, and a server from
+before roles answers such a greeting as it answers any database it does
+not have. The password sent with a role's name is compared with the
+role's alone, the administrator's not at all. A role's password is
+stored in the catalog as the database's is stored in `ACCESS`: a salt
+and a SHA-256.
+
+A connection that is not a role's pays for none of this but a branch
+where a table is opened.
+
 Given a path, the server also listens on a **Unix domain socket**
 there. A connection is served the same whichever way it came (the
 session is written over any pair of byte streams), and is asked for the
@@ -688,17 +984,16 @@ requests (an exclusive transaction) never waits for the budget, since
 whoever holds the budget may be waiting for that turn: it takes what is
 free of its share, which may be less than the share or nothing, and
 runs. As a large request is answered, the memory it held is
-handed back to the system, at most five times a second; left in the
-allocator's pool of the thread that decoded it, it was most of what the
-server held during a bulk load. Only the GNU C library keeps such pools
-and is asked to (`memory.rs`); built for any other, the server has the
-budget alone.
+handed back to the system, at most five times a second, rather than
+left in the allocator's pool of the thread that decoded it. Only the GNU
+C library keeps such pools and is asked to (`memory.rs`); built for any
+other, the server has the budget alone.
 
 ## Dump and restore (`dump.rs`)
 
 A dump is a stream: a header, then for each database its name and
-password hash, each table's definition and rows in batches, and a
-closing record with counts; every record carries a CRC, and the stream
+password hash, each table's definition and rows in batches, its roles
+if it has any, and a closing record with counts; every record carries a CRC, and the stream
 ends with a count of databases. It is taken from one snapshot per
 database, so it is consistent however long it takes and writers are not
 held up.

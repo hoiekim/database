@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::codec::*;
 use crate::error::{DbError, DbResult, ErrorCode};
 use crate::query::{Delete, Insert, Query, Update};
+use crate::rights::Rights;
 use crate::schema::{ColumnDef, IndexDef, TableDef};
 use crate::value::Value;
 
@@ -19,9 +20,20 @@ use crate::value::Value;
 /// meaning changes, or when the client comes to send something an older
 /// server would not know (version 3: `Prepared`, `BeginWith`, `Batch`,
 /// `Expr::Param`; version 4: `Explain`; version 5: see
-/// `COLUMN_FLAGS_VERSION`; version 6: `Admin::Base`, `Admin::Archive`,
-/// `Admin::Recover`).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
+/// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
+/// `Admin::Archive`, `Admin::Recover`).
+pub const PROTOCOL_VERSION: u32 = 8;
+
+/// From this version a client may send the requests that make, change
+/// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting
+/// as a role needs no version: the role is named in the greeting's
+/// `database`, which every version has.
+pub const ROLES_VERSION: u32 = 6;
+
+/// What stands between a database's name and a role's in a greeting's
+/// `database`: `shop/reader`. No database's name can hold it.
+pub const ROLE_SEPARATOR: char = '/';
 
 /// From this version a column's last byte is a byte of flags, and a
 /// column may carry `keep_start` after it (`codec::put_column`). A
@@ -30,6 +42,12 @@ pub const PROTOCOL_VERSION: u32 = 6;
 /// read: the setting changes where values are stored, never what a
 /// query answers.
 pub const COLUMN_FLAGS_VERSION: u32 = 5;
+
+/// From this version a query can ask for the whole table
+/// (`Access::Whole`), and an `Explain`'s answer has a fifth column,
+/// `EXPLAIN_WAY`. A server answers an older client's `Explain` with the
+/// four columns that client has always read.
+pub const CHOSEN_WAY_VERSION: u32 = 7;
 
 /// The oldest version a server still answers. Everything a client of
 /// that version sends means what it meant, so a server is upgraded
@@ -63,6 +81,8 @@ pub enum TxnKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// `database` may be empty for a connection that only administers.
+    /// It may name a role of the database after a `ROLE_SEPARATOR`; the
+    /// password is then the role's.
     Hello { version: u32, database: String, password: String, client: String },
     Ping,
     /// Starts a transaction. An exclusive one waits for the database's
@@ -123,9 +143,10 @@ pub enum Request {
     /// error if one failed: nothing of the batch then remains.
     Batch(Vec<BatchItem>),
     /// Runs a query, as it is or prepared, and answers with what it read
-    /// instead of what it found: one row of `EXPLAIN_COLUMNS`. There is
-    /// no plan to show, since a query names its own access path; what
-    /// there is to know is how much that path made the server read.
+    /// instead of what it found: one row of `EXPLAIN_COLUMNS`, and of
+    /// `EXPLAIN_WAY` after them. How much the query's way in made the
+    /// server read, and which way that was where the query named none
+    /// and the server chose.
     Explain(Box<Request>),
 }
 
@@ -133,6 +154,11 @@ pub enum Request {
 /// indexes, rows read from tables, rows the query returned, and the
 /// microseconds it took.
 pub const EXPLAIN_COLUMNS: [&str; 4] = ["index_entries", "rows_read", "rows_returned", "micros"];
+
+/// The column of an `Explain`'s answer after `EXPLAIN_COLUMNS`, a text:
+/// the way into each table the query read, and whether the query named
+/// it or the server chose it. From `CHOSEN_WAY_VERSION`.
+pub const EXPLAIN_WAY: &str = "way";
 
 /// One statement of a `Request::Batch`.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +216,27 @@ pub enum Admin {
     RestoreBegin { replace: bool },
     RestoreChunk(Vec<u8>),
     RestoreEnd,
+    /// Makes a role of the connection's database: a name with a password
+    /// of its own, which may do nothing until it is granted rights. This
+    /// and the five requests after it are for a connection that greeted
+    /// with the database's own password or the administrator's, never
+    /// for a role.
+    CreateRole { name: String, password: String, if_not_exists: bool },
+    /// Removes a role and every right it held. Its open connections are
+    /// refused from their next statement on.
+    DropRole { name: String, if_exists: bool },
+    SetRolePassword { name: String, password: String },
+    /// Gives a role rights on a table, or with no table on every table
+    /// of the database, those made later included. `Rights::SCHEMA` on
+    /// every table is also the right to create tables.
+    Grant { role: String, table: Option<String>, rights: Rights },
+    /// Takes rights from a role: on one table, or with no table on every
+    /// table, whichever way they were granted. Rights held on every table
+    /// cannot be taken from one table alone: that is refused, not ignored.
+    Revoke { role: String, table: Option<String>, rights: Rights },
+    /// The database's roles and what each may do: answered as rows of
+    /// `ROLES_COLUMNS`.
+    ListRoles,
     /// Writes a base of the named databases, or of all when none is
     /// named, to the server's archive of its log: the data file as of a
     /// checkpoint, from which the log after it restores any later
@@ -220,6 +267,13 @@ pub enum Moment {
     /// of log file `generation`. `Admin::Archive` lists these.
     Position { generation: u64, offset: u64 },
 }
+
+/// The columns of a `ListRoles` answer: a role's name; a table's name, or
+/// NULL for what the role holds on every table; and the rights it holds
+/// there, as a list of their names. A role is listed once with a NULL
+/// table, whatever it holds on every table, so that a role with nothing
+/// is listed too, and once for each table it has rights on.
+pub const ROLES_COLUMNS: [&str; 3] = ["role", "table", "rights"];
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct RowSet {
@@ -534,17 +588,46 @@ fn put_admin(w: &mut Writer, admin: &Admin) {
             w.bytes(bytes);
         }
         Admin::RestoreEnd => w.u8(11),
-        Admin::Base { databases } => {
+        Admin::CreateRole { name, password, if_not_exists } => {
             w.u8(12);
+            w.str(name);
+            w.str(password);
+            w.bool(*if_not_exists);
+        }
+        Admin::DropRole { name, if_exists } => {
+            w.u8(13);
+            w.str(name);
+            w.bool(*if_exists);
+        }
+        Admin::SetRolePassword { name, password } => {
+            w.u8(14);
+            w.str(name);
+            w.str(password);
+        }
+        Admin::Grant { role, table, rights } | Admin::Revoke { role, table, rights } => {
+            w.u8(if matches!(admin, Admin::Grant { .. }) { 15 } else { 16 });
+            w.str(role);
+            match table {
+                Some(table) => {
+                    w.u8(1);
+                    w.str(table);
+                }
+                None => w.u8(0),
+            }
+            w.u8(rights.bits());
+        }
+        Admin::ListRoles => w.u8(17),
+        Admin::Base { databases } => {
+            w.u8(18);
             w.strs(databases);
         }
         Admin::Archive { history, commits } => {
-            w.u8(13);
+            w.u8(19);
             w.str(history);
             w.bool(*commits);
         }
         Admin::Recover { from, to, target, replace, password } => {
-            w.u8(14);
+            w.u8(20);
             w.str(from);
             match to {
                 Moment::End => w.u8(0),
@@ -578,9 +661,23 @@ fn get_admin(r: &mut Reader) -> DbResult<Admin> {
         9 => Admin::RestoreBegin { replace: r.bool()? },
         10 => Admin::RestoreChunk(r.bytes()?.to_vec()),
         11 => Admin::RestoreEnd,
-        12 => Admin::Base { databases: r.strs()? },
-        13 => Admin::Archive { history: r.str()?, commits: r.bool()? },
-        14 => {
+        12 => Admin::CreateRole { name: r.str()?, password: r.str()?, if_not_exists: r.bool()? },
+        13 => Admin::DropRole { name: r.str()?, if_exists: r.bool()? },
+        14 => Admin::SetRolePassword { name: r.str()?, password: r.str()? },
+        tag @ (15 | 16) => {
+            let role = r.str()?;
+            let table = if r.bool()? { Some(r.str()?) } else { None };
+            let rights = Rights::from_bits(r.u8()?)?;
+            if tag == 15 {
+                Admin::Grant { role, table, rights }
+            } else {
+                Admin::Revoke { role, table, rights }
+            }
+        }
+        17 => Admin::ListRoles,
+        18 => Admin::Base { databases: r.strs()? },
+        19 => Admin::Archive { history: r.str()?, commits: r.bool()? },
+        20 => {
             let from = r.str()?;
             let to = match r.u8()? {
                 0 => Moment::End,
@@ -707,6 +804,15 @@ pub fn decode_response(frame: &[u8]) -> DbResult<Response> {
 
 /// Cuts a result into responses of about `ROWS_FRAME_TARGET` bytes.
 pub fn rows_responses(set: RowSet) -> Vec<Response> {
+    // A result smaller than one response, which most are, is sent as it
+    // is, without moving its rows.
+    let mut size = 0usize;
+    if set.rows.iter().all(|row| {
+        size += row.iter().map(approx_size).sum::<usize>();
+        size < ROWS_FRAME_TARGET
+    }) {
+        return vec![Response::Rows { set, more: false }];
+    }
     let RowSet { columns, rows, affected, total } = set;
     let mut out = Vec::new();
     let mut batch = Vec::new();
@@ -864,6 +970,14 @@ mod tests {
             Request::Admin(Admin::RestoreBegin { replace: true }),
             Request::Admin(Admin::RestoreChunk(vec![1, 2, 3])),
             Request::Admin(Admin::RestoreEnd),
+            Request::Admin(Admin::CreateRole { name: "reader".into(), password: "p".into(), if_not_exists: true }),
+            Request::Admin(Admin::DropRole { name: "reader".into(), if_exists: false }),
+            Request::Admin(Admin::SetRolePassword { name: "reader".into(), password: "q".into() }),
+            Request::Admin(Admin::Grant { role: "reader".into(), table: Some("orders".into()), rights: Rights::READ | Rights::INSERT }),
+            Request::Admin(Admin::Grant { role: "owner".into(), table: None, rights: Rights::ALL }),
+            Request::Admin(Admin::Revoke { role: "reader".into(), table: None, rights: Rights::WRITE }),
+            Request::Admin(Admin::Revoke { role: "reader".into(), table: Some("orders".into()), rights: Rights::NONE }),
+            Request::Admin(Admin::ListRoles),
             Request::Admin(Admin::Base { databases: vec!["shop".into()] }),
             Request::Admin(Admin::Archive { history: "shop".into(), commits: true }),
             Request::Admin(Admin::Recover { from: "shop".into(), to: Moment::End, target: "shop".into(), replace: true, password: String::new() }),
@@ -886,6 +1000,18 @@ mod tests {
             let frame = encode_request(&request, 1500);
             assert_eq!(decode_request(&frame).unwrap(), (request, 1500));
         }
+    }
+
+    #[test]
+    fn a_grant_is_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "A request of version 6, byte by byte".
+        let grant = Request::Admin(Admin::Grant { role: "reader".into(), table: Some("orders".into()), rights: Rights::READ | Rights::INSERT });
+        let bytes = [0xe8, 0x07, 0x12, 0x0f, 0x06, b'r', b'e', b'a', b'd', b'e', b'r', 0x01, 0x06, b'o', b'r', b'd', b'e', b'r', b's', 0x03];
+        assert_eq!(encode_request(&grant, 1000), bytes);
+        // A bit that is no right is refused, not dropped.
+        let mut bad = bytes;
+        *bad.last_mut().unwrap() = 0x23;
+        assert!(decode_request(&bad).is_err());
     }
 
     #[test]
