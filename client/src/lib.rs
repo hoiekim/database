@@ -28,6 +28,8 @@
 mod client;
 mod config;
 mod conn;
+#[cfg(feature = "tls")]
+mod connector;
 mod row;
 mod tls;
 

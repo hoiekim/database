@@ -43,7 +43,10 @@ database://shop:<password>@db?tls_cert=/etc/shop/server.pem        exactly this 
 ```
 
 In code it is `Config::tls`: `Tls::system()`, `Tls::authority(path)`,
-`Tls::certificate(path)`, each with `.name(..)`. Three things hold for
+`Tls::certificate(path)`, each with `.name(..)`. The Rust client is
+built with TLS by its `tls` feature (`database-client = { features =
+["tls"] }`); built without, it refuses these settings when it connects,
+and does not connect in the clear in their place. Three things hold for
 every one of them:
 
 - **The server is verified before the greeting is sent**, so the

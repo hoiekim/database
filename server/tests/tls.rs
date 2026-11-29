@@ -1,6 +1,10 @@
 //! TLS on the TCP port: a client knows the server before it sends its
 //! password, a server that requires TLS serves nothing in the clear, and
 //! a certificate is renewed without a restart. R-O8 to R-O10.
+//!
+//! For a server built with the `tls` feature; `no_tls.rs` is for one
+//! built without.
+#![cfg(feature = "tls")]
 
 mod common;
 use std::path::{Path, PathBuf};

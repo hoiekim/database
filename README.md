@@ -62,8 +62,9 @@ db.transaction(|tx| async move {
   whole stream is good.
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
-  changes. Dependencies: an async runtime, a CRC, a JSON library, and a TLS
-  library with its ciphers.
+  changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
+  a build that asks for TLS (`--features tls`), a TLS library with its
+  ciphers.
 
 ## What it does not
 
@@ -141,7 +142,9 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
+cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
 cargo test                     # everything: minutes to build, seconds to run
+cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
 CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
 FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
 ```

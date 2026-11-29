@@ -597,6 +597,13 @@ The choices, and why:
   use. What that costs is in `PERFORMANCE.md`, "What TLS costs". The
   plain listener and the Unix socket take none of the cost: their
   connections never enter this code.
+- **A cargo feature, off unless asked for.** rustls and its ciphers
+  are 2 MB of a binary that was 3.4, so they are compiled in only by
+  `--features tls`, in the server and in the Rust client alike, and an
+  ordinary build is the size it was. The settings are read by every
+  build, so that asking for TLS of one that lacks it is an error and
+  never a connection in the clear: such a server does not start when
+  given a certificate, and such a client connects to nothing.
 
 The session's two halves of a TLS stream share it through a lock, which
 nothing contends for: a connection reads a request and then writes its

@@ -183,7 +183,7 @@ dump of the connection's own database need the administrator's password
 ## Tests
 
 ```sh
-cargo build -p database-server         # the integration tests start target/debug/database
+cargo build -p database-server --features tls   # the integration tests start target/debug/database, and ask TLS of it
 cd clients/typescript
 npm ci
 npm test

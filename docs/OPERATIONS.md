@@ -77,7 +77,22 @@ socket's directory in both.
 
 Between hosts, or on any network that others can listen on, give the
 server a certificate. It then serves TLS 1.3 on its TCP port and refuses
-connections in the clear:
+connections in the clear.
+
+**TLS is built in only when asked for.** It makes the binary more than
+half as large again, so an ordinary build is without it:
+
+```sh
+cargo build --release -p database-server --features tls
+docker build --build-arg FEATURES=tls -t database .
+```
+
+A server built without it, and given a certificate, does not start: it
+says `this server was built without TLS` and how it is built with, and
+does not serve in the clear what it was asked to encrypt. The same
+feature is the Rust client's (`database-client = { features = ["tls"]
+}`), which without it refuses a URL that asks for TLS; the TypeScript
+and Python clients use their platform's TLS and are always able.
 
 ```sh
 DATABASE_TLS_CERT=/etc/database/tls.pem DATABASE_TLS_KEY=/etc/database/tls.key database serve
@@ -385,8 +400,8 @@ The server's memory is the page cache plus a part in proportion to it:
 | Pages of a transaction in progress, per writer | up to 8 MB |
 | Requests and results in flight | requests over 64 KiB: 4 MB of them decoded at once, and each connection's next request as sent while it waits; results: their size |
 
-An idle server with nothing cached holds about 4 MB, and about 6 MB
-once it serves TLS; each open connection adds 22 kB, or 30 kB under TLS
+An idle server with nothing cached holds about 4 MB; one built with
+TLS about 5 MB, and about 6 MB once it serves it; each open connection adds 22 kB, or 30 kB under TLS
 (`PERFORMANCE.md`, "What TLS costs"). Under the
 benchmark's load (`bench/`) it holds 45 to 50 MB once the load has
 passed, and at most 117 to 130 MB while four connections load megabyte

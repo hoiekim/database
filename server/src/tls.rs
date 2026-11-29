@@ -13,7 +13,7 @@
 //! together (one of the two replaced, the other not yet), change nothing:
 //! the server goes on with the certificate it has and says so in its log.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -25,27 +25,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
-/// The certificate a server shows, and whether it insists on TLS.
-#[derive(Clone, Debug)]
-pub struct TlsConfig {
-    /// A PEM file: the server's certificate, followed by those of the
-    /// authorities between it and the one clients trust, if any.
-    pub certificate: PathBuf,
-    /// A PEM file: the certificate's private key.
-    pub key: PathBuf,
-    /// Whether a connection over TCP in the clear is still served. Off,
-    /// it is refused in its greeting: every password and row on the
-    /// network is then encrypted. On is for the days in which clients
-    /// are moved to TLS one by one.
-    pub plain: bool,
-}
-
-impl TlsConfig {
-    /// TLS required of every connection over TCP.
-    pub fn new(certificate: impl Into<PathBuf>, key: impl Into<PathBuf>) -> TlsConfig {
-        TlsConfig { certificate: certificate.into(), key: key.into(), plain: false }
-    }
-}
+use crate::TlsConfig;
 
 /// How often the files are looked at for a change, at most.
 const LOOK_EVERY: Duration = Duration::from_secs(1);

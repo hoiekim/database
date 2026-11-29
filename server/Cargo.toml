@@ -14,13 +14,21 @@ path = "src/main.rs"
 name = "database_server"
 path = "src/lib.rs"
 
+# TLS on the TCP port, and in the commands that reach the server. Off
+# unless asked for: it makes the binary more than half as large again,
+# and a server on a private network has no use for it.
+#
+#   cargo build --release -p database-server --features tls
+[features]
+tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
+
 [dependencies]
 database-protocol = { path = "../protocol" }
 database-engine = { path = "../engine" }
 database-client = { path = "../client" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
-rustls.workspace = true
-tokio-rustls.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true

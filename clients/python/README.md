@@ -168,7 +168,7 @@ password (`Client.connect("database://<admin password>@host")`).
 ## Tests
 
 ```sh
-cargo build -p database-server         # the integration tests start target/debug/database
+cargo build -p database-server --features tls   # the integration tests start target/debug/database, and ask TLS of it
 cd clients/python
 python -m unittest discover -s tests -t .
 ```

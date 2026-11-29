@@ -15,6 +15,9 @@ path = "src/main.rs"
 # needs neither a C compiler for it nor the minute it takes.
 [features]
 sqlite = ["dep:rusqlite"]
+# The benchmark's client under TLS (`BENCH_TLS=1`), against a server
+# built with the same feature.
+tls = ["database-client/tls"]
 
 [dependencies]
 database-client = { path = "../client" }

@@ -10,10 +10,11 @@ publish = false
 
 # Every dependency runs inside the process that holds everyone's data, so
 # the list is kept to what the standard library lacks: an async runtime for
-# the network side, a CRC for page and log checksums, JSON for the
-# columns that hold it, and TLS for clients on other hosts. TLS is rustls
-# with nothing it can do without: TLS 1.3 alone, no logging, and `ring`
-# for the ciphers, the smaller of the two libraries rustls is built on.
+# the network side, a CRC for page and log checksums, and JSON for the
+# columns that hold it. TLS, for clients on other hosts, is in a build
+# only by the `tls` feature of the server and of the client: rustls with
+# nothing it can do without (TLS 1.3 alone, no logging, and `ring` for
+# the ciphers, the smaller of the two libraries rustls is built on).
 [workspace.dependencies]
 tokio = { version = "1", default-features = false }
 crc32fast = "1"

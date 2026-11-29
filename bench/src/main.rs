@@ -29,7 +29,8 @@
 //! values after that. `BENCH_SOCKET=1` has both servers listen on a Unix
 //! domain socket and both clients connect through it, as an application
 //! on the server's own host could. `BENCH_TLS=1` has this server serve
-//! TLS and its client connect under it, with the certificate of
+//! TLS and its client connect under it (both built with their `tls`
+//! feature: `--features database-server/tls,database-bench/tls`), with the certificate of
 //! `BENCH_TLS_CERT` and `BENCH_TLS_KEY` (default: the tests' own, in
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with

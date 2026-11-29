@@ -579,46 +579,52 @@ workloads that write.
 ## What TLS costs
 
 TLS (`OPERATIONS.md`, "TLS") is rustls, built for TLS 1.3 alone with
-`ring` for its ciphers. Measured on 4 cores under Linux, with the
-client on the server's cores, on the
-build before TLS was added and the build with it, three runs of the
-session lookup each and one of `bench --connections`:
+`ring` for its ciphers, and it is a cargo feature, `tls`, that an
+ordinary build leaves off: what it costs in size is paid only by a
+server built to serve it. Measured on 4 cores under Linux, with the
+client on the server's cores: the build before TLS was added, the
+ordinary build after, and the build with the feature, in the clear and
+under TLS. Three runs of the session lookup each, one of
+`bench --connections`:
 
-| | Before | With TLS built in, in the clear | Under TLS |
-|---|---:|---:|---:|
-| The `database` binary | 3,436,456 bytes | 5,515,352 bytes | |
-| Memory when idle | 3.8 to 3.9 MB | 4.6 to 5.0 MB | 5.8 to 6.0 MB |
-| Memory for each open connection | 22.0 kB | 22.1 kB | 29.9 kB |
-| A new connection, to its first answer, median | 144 µs | 138 µs | 544 µs |
-| the same, 99th percentile | 700 µs | 274 µs | 1,539 µs |
-| Session lookup, 1 connection, per second | 21,501 to 22,068 | 21,254 to 21,802 | 19,476 to 20,081 |
-| the same, median | 41 µs | 41 to 42 µs | 45 to 46 µs |
-| Session lookup, 16 connections, per second | 94,680 to 101,462 | 96,701 to 100,944 | 85,121 to 89,199 |
-| the same, median | 117 to 126 µs | 122 to 123 µs | 137 to 143 µs |
+| | Before | Ordinary build | Built with `tls`, in the clear | Under TLS |
+|---|---:|---:|---:|---:|
+| The `database` binary, bytes | 3,427,304 | 3,444,760 | 5,590,696 | |
+| Memory when idle | 3.7 to 4.0 MB | 3.8 to 3.9 MB | 4.7 to 4.8 MB | 5.7 to 5.8 MB |
+| Memory for each open connection | 22.0 kB | 22.1 kB | 22.1 kB | 30.1 kB |
+| A new connection, to its first answer, median | 157 µs | 164 µs | 151 µs | 516 µs |
+| the same, 99th percentile | 326 µs | 532 µs | 372 µs | 1,270 µs |
+| Session lookup, 1 connection, per second | 20,595 to 22,853 | 20,277 to 22,501 | 21,295 to 22,759 | 19,201 to 21,099 |
+| the same, median | 41 to 45 µs | 42 to 46 µs | 41 to 44 µs | 44 to 49 µs |
+| Session lookup, 16 connections, per second | 88,851 to 95,158 | 84,194 to 95,731 | 85,932 to 91,732 | 81,667 to 91,567 |
 
 What these say:
 
-- **A server that is given no certificate pays in size alone.** Its
-  requests cost what they did: a connection in the clear never enters
-  the TLS code. The binary is 2.1 MB larger, and about a megabyte of
-  that is in memory when the server is idle. That megabyte is the
-  binary's own pages, read from its file and given back under memory
-  pressure, not memory the server allocates: what it allocates when
-  idle went from 356 kB to 404 kB.
+- **The ordinary build is what it was.** It is 17 kB larger, for the
+  settings it reads and the refusals it gives, and its idle memory and
+  its requests are within what one run differs from the next.
+- **Built with `tls`, the binary is 2.1 MB larger**, and about 0.9 MB
+  of that is in memory when the server is idle, whether or not it has a
+  certificate. That is the binary's own pages, read from its file and
+  given back under memory pressure, not memory the server allocates. A
+  connection in the clear never enters the TLS code, and costs what it
+  did.
 - **A certificate in use is another megabyte when idle**: the code
   that serves it, now read in.
-- **A request under TLS costs 4 to 5 µs more**, a tenth of a session
-  lookup on one connection: its request and its answer are each
+- **A request under TLS costs 3 to 5 µs more** on one connection, a
+  tenth of a session lookup: its request and its answer are each
   encrypted on one side and decrypted on the other, and both sides ran
-  on this machine. From sixteen connections the server answers 10 to
-  12% fewer.
-- **A handshake costs 0.4 ms**, both sides counted, with a P-256
+  on this machine. From sixteen connections the difference was inside
+  the spread of these runs; an earlier set of runs, on a quieter
+  machine, put it at 10 to 12%.
+- **A handshake costs under 0.4 ms**, both sides counted, with a P-256
   certificate. A pool that keeps its connections pays it once for each.
 - **A connection under TLS holds 8 kB more** on the server: the
   session's keys and its buffers.
 
-The ranges are across the runs.
-`bench --connections` and `BENCH_TLS=1` (below) make them again.
+The ranges are across the runs. `bench --connections` and `BENCH_TLS=1`
+(below) make them again, with `--binary` to name the server and the
+benchmark built with `--features database-bench/tls`.
 
 ## Running it
 

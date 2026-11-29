@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "tls")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,13 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
-use crate::tls::Connector;
+
+/// Without the `tls` feature there is nothing to connect through, and no
+/// value of this type.
+#[cfg(not(feature = "tls"))]
+enum Connector {}
+#[cfg(feature = "tls")]
+use crate::connector::Connector;
 
 fn lost(what: impl std::fmt::Display) -> DbError {
     DbError::new(ErrorCode::Connection, format!("connection to the database lost: {what}"))
@@ -26,6 +34,7 @@ enum Stream {
     Tcp(TcpStream),
     /// In a box: the TLS state is some kilobytes, which the other kinds
     /// of connection should not be sized for.
+    #[cfg(feature = "tls")]
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     #[cfg(unix)]
     Unix(tokio::net::UnixStream),
@@ -35,6 +44,7 @@ impl AsyncRead for Stream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Tcp(stream) => Pin::new(stream).poll_read(cx, buf),
+            #[cfg(feature = "tls")]
             Stream::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
             #[cfg(unix)]
             Stream::Unix(stream) => Pin::new(stream).poll_read(cx, buf),
@@ -46,6 +56,7 @@ impl AsyncWrite for Stream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
             Stream::Tcp(stream) => Pin::new(stream).poll_write(cx, buf),
+            #[cfg(feature = "tls")]
             Stream::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
             #[cfg(unix)]
             Stream::Unix(stream) => Pin::new(stream).poll_write(cx, buf),
@@ -55,6 +66,7 @@ impl AsyncWrite for Stream {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Tcp(stream) => Pin::new(stream).poll_flush(cx),
+            #[cfg(feature = "tls")]
             Stream::Tls(stream) => Pin::new(stream).poll_flush(cx),
             #[cfg(unix)]
             Stream::Unix(stream) => Pin::new(stream).poll_flush(cx),
@@ -64,6 +76,7 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
             Stream::Tcp(stream) => Pin::new(stream).poll_shutdown(cx),
+            #[cfg(feature = "tls")]
             Stream::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
             #[cfg(unix)]
             Stream::Unix(stream) => Pin::new(stream).poll_shutdown(cx),
@@ -88,11 +101,16 @@ async fn connect(config: &Config, tls: Option<&Connector>) -> DbResult<Stream> {
                 // Requests are small and each waits for its answer: never
                 // delay one to batch it with the next.
                 stream.set_nodelay(true).map_err(lost)?;
-                let Some(tls) = tls else { return Ok(Stream::Tcp(stream)) };
-                match tokio::time::timeout(config.connect_timeout, tls.connect(stream, &config.address())).await {
-                    Ok(stream) => Ok(Stream::Tls(Box::new(stream?))),
-                    Err(_) => Err(timed_out()),
+                #[cfg(feature = "tls")]
+                if let Some(tls) = tls {
+                    return match tokio::time::timeout(config.connect_timeout, tls.connect(stream, &config.address())).await {
+                        Ok(stream) => Ok(Stream::Tls(Box::new(stream?))),
+                        Err(_) => Err(timed_out()),
+                    };
                 }
+                #[cfg(not(feature = "tls"))]
+                let _ = tls;
+                Ok(Stream::Tcp(stream))
             }
             Err(_) => Err(timed_out()),
         },
@@ -390,6 +408,7 @@ pub(crate) struct Pool {
     pub(crate) config: Config,
     /// What connections are opened through when the client asks for TLS:
     /// made when the first one is.
+    #[cfg(feature = "tls")]
     tls: OnceLock<Connector>,
     idle: Mutex<Vec<Conn>>,
     permits: Arc<Semaphore>,
@@ -406,7 +425,13 @@ const CONFLICTS_MANY: u32 = 8;
 impl Pool {
     pub(crate) fn new(config: Config) -> Pool {
         let permits = Arc::new(Semaphore::new(config.pool_size.max(1)));
-        Pool { config, tls: OnceLock::new(), idle: Mutex::new(Vec::new()), permits, conflicts: AtomicU32::new(0) }
+        Pool {
+            config,
+            #[cfg(feature = "tls")]
+            tls: OnceLock::new(),
+            idle: Mutex::new(Vec::new()), permits,
+            conflicts: AtomicU32::new(0),
+        }
     }
 
     /// Notes how a transaction's first run beside other writers ended.
@@ -439,16 +464,28 @@ impl Pool {
         Ok(PooledConn { conn: Some(conn), pool: self.clone(), _permit: permit, held: false })
     }
 
+    /// What the next connection is opened through: nothing, or TLS. A
+    /// configuration that asks for TLS of a client built without it is
+    /// an error here, before anything is connected to: the password is
+    /// not sent in the clear to a server the user wanted verified.
     fn connector(&self) -> DbResult<Option<&Connector>> {
         let Some(tls) = &self.config.tls else { return Ok(None) };
         if self.config.socket.is_some() {
             return Err(DbError::invalid("a Unix domain socket is not encrypted: configure a socket or TLS, not both"));
         }
-        if let Some(connector) = self.tls.get() {
-            return Ok(Some(connector));
+        #[cfg(feature = "tls")]
+        {
+            if let Some(connector) = self.tls.get() {
+                return Ok(Some(connector));
+            }
+            let connector = Connector::new(&self.config, tls)?;
+            Ok(Some(self.tls.get_or_init(|| connector)))
         }
-        let connector = Connector::new(&self.config, tls)?;
-        Ok(Some(self.tls.get_or_init(|| connector)))
+        #[cfg(not(feature = "tls"))]
+        {
+            let _ = tls;
+            Err(DbError::new(ErrorCode::Connection, "this client was built without TLS and will not connect in the clear in its place: build it with the `tls` feature (database-client = { features = [\"tls\"] })"))
+        }
     }
 
     /// Closes the idle connections. Ones in use close when released.
