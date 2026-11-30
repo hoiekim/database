@@ -346,10 +346,10 @@ impl Wal {
         /// Whoever syncs for the others, should it panic under the sync:
         /// the log has then failed, and those who wait on it are told,
         /// who would otherwise wait for a sync nobody is making.
-        struct Syncing<'a>(&'a Wal);
+        struct Syncing<'a>(&'a Wal, bool);
         impl Drop for Syncing<'_> {
             fn drop(&mut self) {
-                if std::thread::panicking() {
+                if std::thread::panicking() && !self.1 {
                     let mut synced = self.0.synced();
                     synced.syncing = false;
                     synced.failed = true;
@@ -371,7 +371,7 @@ impl Wal {
             }
             synced.syncing = true;
             drop(synced);
-            let syncing = Syncing(self);
+            let syncing = Syncing(self, std::thread::panicking());
             let (file, appended) = {
                 let tail = self.tail();
                 (tail.file.clone(), tail.appended)
@@ -382,7 +382,9 @@ impl Wal {
             synced = self.synced();
             synced.syncing = false;
             match result {
-                Ok(()) => synced.version = synced.version.max(appended),
+                // Unless the log failed meanwhile, under a rotation.
+                Ok(()) if !synced.failed => synced.version = synced.version.max(appended),
+                Ok(()) => {}
                 Err(_) => synced.failed = true,
             }
             self.wake.notify_all();
@@ -398,7 +400,11 @@ impl Wal {
     /// so a checkpoint that later deletes the old file loses nothing.
     /// Called with the write lock held. Returns the new generation.
     pub fn rotate(&self) -> Result<u64> {
-        if self.stopped() {
+        // A sync of this file that failed is never tried again: the
+        // system may have dropped what it was to write, and this one
+        // would then report success without it, and call every commit
+        // in the file durable.
+        if self.stopped() || self.synced().failed {
             return Err(failed());
         }
         let mut tail = self.tail();
@@ -409,6 +415,11 @@ impl Wal {
             Ok::<_, Error>((generation, file))
         })();
         let mut synced = self.synced();
+        // A commit's sync of the same file may have failed while this
+        // one ran, and taken the error this one would have been given.
+        if synced.failed {
+            return Err(failed());
+        }
         match result {
             Ok((generation, file)) => {
                 synced.version = synced.version.max(tail.appended);
@@ -542,7 +553,18 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         }
         let mut prefix = [0u8; 8];
         if offset + 8 > len {
-            return Ok(ended(End::Torn));
+            // Too few bytes for a record to begin. A record may end that
+            // close to the end of the room its file was grown by, and
+            // those bytes are then that room's zeros: the end of what
+            // was written. Anything else there is a record cut short.
+            // (A file cut inside a record whose first bytes are zero
+            // reads the same, and is told apart where it matters: an
+            // older file by where the next says it ended, and the
+            // newest by nothing, since either way the record is not
+            // there.)
+            let left = (len - offset) as usize;
+            read_exact_at(file, &mut prefix[..left], offset)?;
+            return Ok(ended(if prefix[..left].iter().all(|byte| *byte == 0) { End::Clean } else { End::Torn }));
         }
         read_exact_at(file, &mut prefix, offset)?;
         let size = u32::from_le_bytes(prefix[..4].try_into().unwrap());
@@ -781,6 +803,61 @@ mod tests {
         // name before.
         let vfs = written();
         assert_eq!(replay(&vfs, Path::new("/d"), "t", &[9; 16], 1, &mut |_| panic!("not its records")).unwrap().end, End::Clean);
+    }
+
+    #[test]
+    fn a_file_whose_last_record_ends_a_few_bytes_short_of_its_room_ends_clean() {
+        // A file is grown ahead of its records, and a record may end
+        // within the eight bytes before the room does: too few for the
+        // next record's length and checksum, and all of them the zeros
+        // the file was grown by. That is the end of what was written,
+        // not a record cut short: taken for one, it would be damage in
+        // any file but the newest, and a start would refuse a log that
+        // has nothing wrong with it.
+        for short in 1..=7usize {
+            let vfs = MemVfs::new();
+            let wal = Wal::create(Arc::new(vfs.clone()), Path::new("/d"), "t", UUID, 1, 0, true).unwrap();
+            wal.append(1, &[1; 100]).unwrap();
+            // The second record grows the file by the least it is grown by.
+            wal.append(2, &[2; 100]).unwrap();
+            let room = vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - wal.size();
+            assert_eq!(room, GROW_LEAST);
+            wal.append(3, &vec![3; room as usize - 8 - short]).unwrap();
+            wal.sync_to(3).unwrap();
+            assert_eq!(vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - wal.size(), short as u64);
+            let mut records = 0;
+            let read = replay(&vfs, Path::new("/d"), "t", &UUID, 1, &mut |_| {
+                records += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((records, read.end, read.at), (3, End::Clean, wal.size()), "{short} bytes of room left");
+            // The same bytes, with one of them written to, are a record
+            // that was cut short.
+            vfs.open(&wal_path(Path::new("/d"), "t", 1), false).unwrap().write_at(&[1], wal.size()).unwrap();
+            assert_eq!(replay(&vfs, Path::new("/d"), "t", &UUID, 1, &mut |_| Ok(())).unwrap().end, End::Torn, "{short} bytes, one written to");
+        }
+    }
+
+    #[test]
+    fn a_log_whose_sync_failed_is_not_synced_again_to_begin_the_next_file() {
+        use crate::vfs::{Fault, OpKind};
+        let vfs = MemVfs::new();
+        let wal = Wal::create(Arc::new(vfs.clone()), Path::new("/d"), "t", UUID, 1, 0, true).unwrap();
+        wal.append(1, &[1; 100]).unwrap();
+        // The sync for that record fails, and what it covered is lost.
+        vfs.set_plan(Some(Box::new(|op| if op.kind == OpKind::Sync { Fault::SyncLoses(1) } else { Fault::None })));
+        assert!(wal.sync_to(1).is_err());
+        vfs.set_plan(None);
+        // A second sync of the file would report success without it: so
+        // none is made, by a commit or by a checkpoint that begins the
+        // next file, and nothing is called on disk that is not.
+        let syncs = vfs.ops();
+        assert!(wal.sync_to(1).is_err());
+        assert!(wal.rotate().is_err(), "the log was synced again to begin its next file");
+        assert_eq!(vfs.ops(), syncs, "the disk was written to");
+        assert_eq!(wal.synced_version(), 0);
+        assert_eq!(wal.generation(), 1);
     }
 
     #[test]

@@ -341,12 +341,15 @@ impl Database {
         let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
         if let Some(copy) = unchecked {
-            // Not an error: the other copy is the same checkpoint, or
-            // the one before with its log. But a disk that damaged this
-            // page may have damaged others, and nothing else says so
-            // until they are read.
+            // Not an error for a file this build checkpointed last: the
+            // other copy is the same checkpoint, or the one before with
+            // its log. For a file an earlier build did, the other copy
+            // may be a checkpoint whose log is gone (`Store::open`), and
+            // this line is then all that marks it. Either way a disk
+            // that damaged this page may have damaged others, and
+            // nothing else says so until they are read.
             eprintln!(
-                "database: {name:?}: the {} copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page)",
+                "database: {name:?}: the {} copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page). If a build from before both copies were written alike last checkpointed this file, the other copy may be an older checkpoint than the one that was damaged: compare the database with its archive or a dump",
                 ["first", "second"][copy]
             );
         }
@@ -603,6 +606,25 @@ impl Database {
     /// caller must call this again (from a thread that may block for
     /// long), for nobody else will.
     pub fn sync_waiters(&self, rounds: usize) -> bool {
+        /// Whoever syncs for the waiters, should it panic under the
+        /// sync. Nobody else will sync for them or tell them: they are
+        /// let go of, which each takes for an outcome that was lost, and
+        /// the database stops, since what that sync covered is on disk
+        /// or is not and no later sync says which.
+        struct Lead<'a>(&'a Database, bool);
+        impl Drop for Lead<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() && !self.1 {
+                    self.0.failed.store(true, Ordering::Relaxed);
+                    let mut waiters = self.0.waiters.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    waiters.syncing = false;
+                    let let_go = std::mem::take(&mut waiters.list);
+                    drop(waiters);
+                    drop(let_go);
+                }
+            }
+        }
+        let _lead = Lead(self, std::thread::panicking());
         for _ in 0..rounds {
             let target = {
                 let mut waiters = self.waiters.lock().unwrap();
@@ -887,7 +909,7 @@ impl Database {
         if now_failing != progress.error.is_some() || (now_failing && progress.error != refused) {
             match &refused {
                 // The archive is not what refused here, and has the log.
-                Some(why) if progress.damaged.is_some() => eprintln!("database: archive: {why}. Nothing the archive holds of {} is removed while that is so: a base from before the damage, with the log since, restores the database (`database recover`)", archiving.history),
+                Some(why) if progress.damaged.as_ref().is_some_and(|(_, damage)| damage == why) => eprintln!("database: archive: {why}. Nothing the archive holds of {} is removed while that is so: a base from before the damage, with the log since, restores the database (`database recover`)", archiving.history),
                 Some(why) => eprintln!("database: archive: {} of database {:?} is not in the archive, and its log files are kept until it is: {why}", archiving.history, self.name),
                 None => eprintln!("database: archive: {} of database {:?} is in the archive again", archiving.history, self.name),
             }
@@ -1029,7 +1051,14 @@ impl Database {
         let keep = self.options.archive_keep;
         let horizon = archive::horizon(keep);
         let aged = !keep.is_zero() && progress.base_time < horizon;
-        if continues && (base || aged) && refused.is_none() {
+        // A base is also due for as long as the last one was refused
+        // because the data file is damaged. It is then refused here
+        // again, without the file being read through each time
+        // (`put_base` above): so the damage is said for as long as it
+        // lasts, nothing below is let go of for its age meanwhile, and
+        // once the file is whole again it gets its base.
+        let damaged = progress.damaged.is_some();
+        if continues && (base || aged || damaged) && refused.is_none() {
             // A base that was asked for, or is due. It is written after
             // the log files before it: the archive's newest base is
             // then always one that every log file it holds leads to or
@@ -1109,7 +1138,8 @@ impl Database {
                 if progress.damaged.is_some() && progress.chain == Chain::Next(self.wal.generation()) {
                     return Ok(());
                 }
-                Err(Error::db(ErrorCode::Io, format!("the archive has not taken the log of {} ({why}), and removing database {:?} would remove the only copy of its last commits: make the archive writable, or start the server without it", archiving.history, self.name)))
+                let remedy = if progress.damaged.is_some() { "restore it from a dump, or start the server without the archive" } else { "make the archive writable, or start the server without it" };
+                Err(Error::db(ErrorCode::Io, format!("the archive has not taken the log of {} ({why}), and removing database {:?} would remove the only copy of its last commits: {remedy}", archiving.history, self.name)))
             }
             _ => Ok(()),
         }

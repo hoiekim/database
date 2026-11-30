@@ -744,15 +744,16 @@ costs availability and not commits.
   so:
 
   ```text
-  database: "shop": the first copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page)
+  database: "shop": the first copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page). If a build from before both copies were written alike last checkpointed this file, the other copy may be an older checkpoint than the one that was damaged: compare the database with its archive or a dump
   ```
 
-  Nothing is lost by it. It is a reason to run `database check`: a disk
-  that damaged that page may have damaged others. One limit: a data
-  file last checkpointed by a build from before both copies were written
-  alike still has the checkpoint before in its second copy, and for
-  such a file this line is all that marks a start from it. The first
-  start with this build, or its first checkpoint, makes the two alike.
+  Nothing is lost by it in a file this build has checkpointed or
+  started on before. It is a reason to run `database check`: a disk
+  that damaged that page may have damaged others. The line's second
+  sentence is for the one start it cannot vouch for: the first with
+  this build, of a file whose other copy an earlier build left at the
+  checkpoint before. If that is this start, look at the database before
+  it is written to. After it, the two copies are alike.
 - **A log that ends in something that is not a record.** After a power
   cut the log's last write may be torn, and a start drops the torn
   tail: nobody was told of those commits. It says what it dropped:

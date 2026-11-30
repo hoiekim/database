@@ -303,8 +303,13 @@ and the same line.
 - **One limit.** A data file last checkpointed by an earlier build has
   the checkpoint before in its other copy until this build first starts
   on it or checkpoints it. A newer copy damaged in that window is not
-  told from a torn one, as before; the line in the log is then all that
-  marks it.
+  told from a torn one, as before, and the start is from the older
+  checkpoint. Nothing in the file says which build wrote it last, so
+  the line in the log says this too and says to compare the database
+  with its archive or a dump; it is then all that marks it. A flag in
+  the header for "written to both" would let such a start be refused
+  instead. It is not added here: it is a change to the file's format
+  for a case that ends with the first start.
 
 ### 8. A base was taken of a damaged data file
 
@@ -359,7 +364,9 @@ base. Pages the checkpoint does not use are left alone: a transaction
 may be writing one while the file is copied. The same check is made
 when a base is read, by `database archive` and by `recover`, so a
 damaged base from before the change is named, with the page. While no
-base can be taken, the archive removes nothing for its age.
+base can be taken, the archive removes nothing for its age, and
+`database stats` goes on saying why at every checkpoint, not only at
+the one that found it.
 
 ```text
 this server, now
@@ -441,14 +448,27 @@ commit, between the log and the new version, or through a checkpoint,
 marks the database failed, as a disk error there does. It answers
 `Unavailable` to writes, readers go on, the other databases are not
 touched, and a restart reads the files. The log stops too, where it was
-the log that panicked (`wal.rs`), and whoever waited on a sync it was
-making is told instead of left waiting. The thread that makes every
-database's checkpoints survives a panic in one of them.
+the log that panicked (`wal.rs`): a panic under its sync is a sync that
+failed, the commits that waited on it are let go of instead of left
+waiting for a sync nobody is making, and the file is not synced again.
+The thread that makes every database's checkpoints survives a panic in
+one of them, and the names of the databases survive a panic while one
+is being made.
 
-- Tests: the one above, and
+That last rule, never to sync again a log whose sync failed, had one
+way round it that a review of this change found: the checkpoint that
+begins the next log file syncs the old one first (`Wal::rotate`), and
+did so without asking whether a commit's sync of it had failed. With
+an error from the disk the two were a moment apart. With a panic they
+would have been as far apart as the next checkpoint. Now it asks.
+
+- Tests: the one above;
   `a_panic_inside_a_checkpoint_stops_the_database_and_a_restart_holds_every_commit`,
   which panics at each operation a checkpoint makes on the disk in
-  turn.
+  turn;
+  `a_panic_under_the_logs_sync_stops_the_database_and_leaves_no_commit_waiting`;
+  and `a_log_whose_sync_failed_is_not_synced_again_to_begin_the_next_file`
+  (`wal.rs`).
 - Not the same as Postgres in one respect: Postgres restarts by itself.
   Here the database waits for the server to be restarted, as it does
   after a disk error.
@@ -499,6 +519,18 @@ here, are commits. With an archive, every log file already handed over
 is safe from this (a file is copied whole and checked record by record,
 `database archive`), and only the file being written is exposed, for
 the minute before it is handed over.
+
+Saying it found a fault in what was taken for torn. A log file is
+grown ahead of its records, and a record that ended within seven bytes
+of the end of that room left too few bytes for the next record's
+length: zeros, which the reader took for a record cut short. In the
+newest file that was harmless and would now have been said, wrongly.
+In an older file followed by one with commits (a server killed between
+beginning a log file and finishing the checkpoint that began it) it
+was taken for damage, and the server refused to start on a log with
+nothing wrong with it: seven chances in the size of that room, 16 KiB
+to 1 MiB, at each such kill. Such an end is now the end
+(`wal.rs`, `a_file_whose_last_record_ends_a_few_bytes_short_of_its_room_ends_clean`).
 
 In an older log file the same damage is not taken for a tail by either
 server's standards: here a file is synced whole before the next is

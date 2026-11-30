@@ -257,16 +257,30 @@ pub type ReadAt<'a> = &'a dyn Fn(&mut [u8], u64) -> std::io::Result<()>;
 /// `None`. A copy that cannot be read may be the newer one, so a read
 /// that fails is returned as the error it is.
 fn read_headers(read: ReadAt) -> Result<[Option<Meta>; 2]> {
+    Ok(read_copies(read)?.0)
+}
+
+/// `read_headers`, and which copy holds bytes that do not check, if one
+/// does: something was written there and is not a header now. A copy
+/// that is not there at all, or is the blank page some builds left
+/// second in a file that has had no checkpoint, is neither.
+fn read_copies(read: ReadAt) -> Result<([Option<Meta>; 2], Option<usize>)> {
     let mut copies = [None, None];
+    let mut unchecked = None;
     for (slot, copy) in copies.iter_mut().enumerate() {
         let mut page = vec![0u8; PAGE_SIZE];
         match read(&mut page, (slot * PAGE_SIZE) as u64) {
-            Ok(()) => *copy = Meta::decode(&page),
+            Ok(()) => {
+                *copy = Meta::decode(&page);
+                if copy.is_none() && page.iter().any(|byte| *byte != 0) {
+                    unchecked = Some(slot);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(e) => return Err(Error::Io(e)),
         }
     }
-    Ok(copies)
+    Ok((copies, unchecked))
 }
 
 /// Of the header's copies, the one to start from: the newer, or the one
@@ -432,18 +446,21 @@ impl Store {
     /// log is gone, and the file would be cut back to its length below:
     /// so a read that fails is returned as the error it is.
     ///
-    /// A copy that was read and does not check is passed over safely
-    /// because a checkpoint is written to both (`write_headers`): the
-    /// other is then never an older checkpoint whose log has gone.
+    /// A copy that was read and does not check is passed over, and that
+    /// is safe in a file whose last checkpoint was written to both
+    /// (`write_headers`): the other is then that checkpoint, or the one
+    /// before with its log. It is not known to be safe in a file last
+    /// checkpointed by a build that wrote the copies in turn. There the
+    /// other copy may be the checkpoint before a copy that was whole and
+    /// has been damaged since, its log long removed; nothing in the
+    /// file says which build wrote it, and what cannot be told apart is
+    /// not refused here but said, by whoever opens the database, with
+    /// the copy this returns. From this open on the file is of the
+    /// first kind.
     pub fn open(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, limits: Limits) -> Result<(Store, Meta, Vec<u8>, Option<usize>)> {
         let read: ReadAt = &|buf, at| read_exact_at(&*file, buf, at);
-        let copies = read_headers(read)?;
+        let (copies, unchecked) = read_copies(read)?;
         let meta = newest(&copies)?.clone();
-        // Which copy did not check, for whoever opens the database to
-        // say. A file that has had no checkpoint yet may have been made
-        // by a build that wrote one copy of its first header and left
-        // the other blank: that is not damage.
-        let unchecked = copies.iter().position(Option::is_none).filter(|_| meta.counter > 0);
         let (catalog, mut chain_pages) = read_chain(read, meta.catalog, meta.catalog_len, meta.next_page)?;
         let (free_bytes, free_chain) = read_chain(read, meta.freelist, meta.freelist_len, meta.next_page)?;
         chain_pages.extend(free_chain);
@@ -458,11 +475,13 @@ impl Store {
         // that changes anything; if it was not, this is the checkpoint's
         // own last step, made at last or torn like any other.
         //
-        // The copy it was read from is written first, and then the
-        // other: that one may hold the checkpoint before this (the stop
-        // came between the two), may not check, or was written by a
-        // build that kept the checkpoint before in it. From here on both
-        // are this checkpoint.
+        // Both copies are written, in the order a checkpoint writes
+        // them. The other copy may hold the checkpoint before this (the
+        // stop came between the two writes), may not check, or was
+        // written by a build that kept the checkpoint before in it.
+        // Whichever is written first, the copy this was read from is
+        // whole on disk or is whole again before the second is touched.
+        // From here on both are this checkpoint.
         write_headers(&*file, &meta)?;
         // Whatever lies beyond the checkpoint's last page was written by
         // transactions the log will replay; drop it.
@@ -1437,6 +1456,22 @@ mod tests {
             // And is on disk, not only in the system's memory.
             assert_eq!(headers(&disk.crash_image_with(&mut |_| crate::vfs::Fate::Lost)), [Some(meta.clone()), Some(meta.clone())]);
         }
+        // A file that has had no checkpoint, as a build from before
+        // both copies were written made it: its header once, and a blank
+        // page after it. The blank page is not damage, and is filled in.
+        let disk = MemVfs::new();
+        let old = Arc::new(Store::create(disk.open(path, true).unwrap(), cache(), 1, [7; 16], Limits::default()).unwrap());
+        let made = old.meta();
+        drop(old);
+        disk.open(path, false).unwrap().write_at(&vec![0u8; PAGE_SIZE], PAGE_SIZE as u64).unwrap();
+        assert_eq!(headers(&disk), [Some(made.clone()), None]);
+        let (_, opened, _, unchecked) = Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap();
+        assert_eq!((opened, unchecked), (made.clone(), None));
+        assert_eq!(headers(&disk), [Some(made.clone()), Some(made.clone())]);
+        // The same page with something in it that is not a header is.
+        disk.corrupt(path, PAGE_SIZE as u64 + 40);
+        let (_, _, _, unchecked) = Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap();
+        assert_eq!(unchecked, Some(1));
         // Both damaged: there is nothing to start from, and the file is
         // left as it is.
         let disk = vfs.snapshot();

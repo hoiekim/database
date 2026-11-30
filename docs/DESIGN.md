@@ -306,7 +306,14 @@ writes what is there. The other page is then written too: it may hold
 the checkpoint before (the stop came between the two writes, or the
 file was last written by a build that left it so), or not check. A
 start that finds a page that does not check says which in the server's
-log, since a disk that damaged that page may have damaged others.
+log, since a disk that damaged that page may have damaged others. It
+says one thing more, for the one case this does not cover: a file last
+checkpointed by a build that wrote the two pages in turn has the
+checkpoint before in its other page, and if the newer page was the one
+damaged, this start is from the older, as any start of such a file
+was. Nothing in the file says which build wrote it last, so the line
+says to compare the database with its archive or a dump. After this
+start the file's pages are alike and the case is closed.
 
 ### When the disk fails (`vfs.rs`)
 
@@ -339,7 +346,11 @@ failure the engine does not guess**:
   that tried its insert again), no start could replay the log. Postgres
   draws the same line: a server process that dies takes every other
   down with it, and the cluster starts again from its log. The thread
-  that makes every database's checkpoints goes on to the others.
+  that makes every database's checkpoints goes on to the others. A
+  panic under the log's own sync stops the log as a sync that failed
+  does (it is not synced again, by a commit or by the checkpoint that
+  would begin its next file), and the commits that waited on that sync
+  are let go of, not left waiting for one that nobody is making.
 - A read that fails is not a read that found nothing. Recovery ends by
   deleting: the log it has replayed, and whatever the data file holds
   beyond the checkpoint it started from. So it takes something for
@@ -502,7 +513,7 @@ Opening replays the log over the checkpoint with the code that replays
 after a crash, checks each file against the next one's link in the same
 way, and ends with a checkpoint. The file is then given a new uuid
 (`Store::rebrand`: the same checkpoint written once more, under the
-new identity, to the other copy of the header) and renamed into place as
+new identity, to one copy of the header and then the other) and renamed into place as
 a loaded dump is. So a restore has no way of applying a log that
 recovery does not have, and what is left by a restore that is killed is
 swept by the next start like any database that was being built.

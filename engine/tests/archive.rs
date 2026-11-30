@@ -1107,6 +1107,12 @@ fn a_base_is_not_taken_of_a_data_file_with_a_damaged_page() {
     let after = archive.list(&history).unwrap();
     assert_eq!(after.bases, before.bases);
     assert_eq!(after.logs.last(), Some(&(current - 1)), "the log is in the archive up to the file being written: {after:?}");
+    // The file is damaged for as long as it is, not for as long as it
+    // takes the next checkpoint to find the archive willing: it is
+    // still said, checkpoint after checkpoint, until a base is taken.
+    db.checkpoint().unwrap();
+    let stats = db.stats();
+    assert!(stats.contains("is damaged, and no base is taken of it"), "{stats}");
 
     // So the archive is whole, holds no damage, and gives the database
     // back with every commit, from the bases taken before and the log

@@ -169,6 +169,16 @@ struct Inner {
 }
 
 impl Inner {
+    /// The databases by name. The map is whole whenever it is let go
+    /// of, also by a panic: one is made while it is held
+    /// (`create_database_unchecked`) and put in only once it is made.
+    /// So a panic there is that request's alone, and does not take the
+    /// names of the others, nor the thread that checkpoints them, with
+    /// it.
+    fn databases(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Database>>> {
+        self.dbs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Removes from the archive every history that ended longer ago
     /// than the archive keeps.
     fn forget_ended_histories(&self) -> Result<usize> {
@@ -339,7 +349,7 @@ impl Engine {
                 if check_database_name(name).is_ok() {
                     let id = inner.next_store.fetch_add(1, Ordering::Relaxed);
                     let db = inner.adopt(Database::open(vfs.clone(), dir, name, inner.cache.clone(), id, inner.options_for(name))?);
-                    inner.dbs.lock().unwrap().insert(name.to_string(), db);
+                    inner.databases().insert(name.to_string(), db);
                 }
             }
         }
@@ -366,7 +376,7 @@ impl Engine {
                     return;
                 }
             }
-            let dbs: Vec<Arc<Database>> = background.dbs.lock().unwrap().values().cloned().collect();
+            let dbs: Vec<Arc<Database>> = background.databases().values().cloned().collect();
             for db in dbs {
                 if db.checkpoint_due() {
                     // A failure marks the database failed; the next
@@ -405,7 +415,7 @@ impl Engine {
                 }
                 *said = false;
             }
-            let dbs: Vec<Arc<Database>> = merging.dbs.lock().unwrap().values().cloned().collect();
+            let dbs: Vec<Arc<Database>> = merging.databases().values().cloned().collect();
             for db in dbs {
                 // A failure marks the database failed, or it was dropped
                 // meanwhile: either way there is nothing more to do here.
@@ -447,7 +457,7 @@ impl Engine {
 
     /// Creates a database under a name clients cannot use.
     pub(crate) fn create_database_unchecked(&self, name: &str) -> Result<Arc<Database>> {
-        let mut dbs = self.inner.dbs.lock().unwrap();
+        let mut dbs = self.inner.databases();
         if dbs.contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
@@ -495,7 +505,7 @@ impl Engine {
     /// the old database or the new one.
     pub(crate) fn replace_database(&self, temp: &str, name: &str) -> Result<()> {
         check_database_name(name)?;
-        let built = self.inner.dbs.lock().unwrap().remove(temp).ok_or_else(|| Error::Db(DbError::not_found(format!("no database {temp:?}"))))?;
+        let built = self.inner.databases().remove(temp).ok_or_else(|| Error::Db(DbError::not_found(format!("no database {temp:?}"))))?;
         built.checkpoint()?;
         built.retire();
         drop(built);
@@ -506,7 +516,7 @@ impl Engine {
     /// its log, the name `name`, and opens it.
     fn install(&self, temp: &str, name: &str) -> Result<()> {
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
-        let old = self.inner.dbs.lock().unwrap().get(name).cloned();
+        let old = self.inner.databases().get(name).cloned();
         if let Some(old) = old {
             // Its log emptied into its file, the old database is whole
             // on disk until the rename replaces it; and with an archive,
@@ -522,7 +532,7 @@ impl Engine {
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
         let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
-        self.inner.dbs.lock().unwrap().insert(name.to_string(), db);
+        self.inner.databases().insert(name.to_string(), db);
         Ok(())
     }
 
@@ -532,7 +542,7 @@ impl Engine {
     /// the name was meanwhile dropped by another, and perhaps given to
     /// a new database, which is not theirs to remove.
     fn take(&self, name: &str, db: &Arc<Database>) -> Result<()> {
-        let mut dbs = self.inner.dbs.lock().unwrap();
+        let mut dbs = self.inner.databases();
         if !dbs.get(name).is_some_and(|now| Arc::ptr_eq(now, db)) {
             return Err(Error::Db(DbError::not_found(format!("database {name:?} was dropped or replaced meanwhile"))));
         }
@@ -617,7 +627,7 @@ impl Engine {
         let Some(history) = histories.pop() else {
             return Err(Error::Db(DbError::not_found(format!("the archive holds no history of {from:?}"))));
         };
-        if !replace && self.inner.dbs.lock().unwrap().contains_key(target) {
+        if !replace && self.inner.databases().contains_key(target) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {target:?} already exists")));
         }
         let temp = format!("{target}{RECOVERING}");
@@ -772,17 +782,17 @@ impl Engine {
     }
 
     pub fn database(&self, name: &str) -> Result<Arc<Database>> {
-        self.inner.dbs.lock().unwrap().get(name).cloned().ok_or_else(|| Error::Db(DbError::not_found(format!("no database {name:?}"))))
+        self.inner.databases().get(name).cloned().ok_or_else(|| Error::Db(DbError::not_found(format!("no database {name:?}"))))
     }
 
     pub fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.inner.dbs.lock().unwrap().keys().filter(|n| !n.contains(RESTORING)).cloned().collect();
+        let mut names: Vec<String> = self.inner.databases().keys().filter(|n| !n.contains(RESTORING)).cloned().collect();
         names.sort();
         names
     }
 
     pub fn checkpoint_all(&self) -> Result<()> {
-        let dbs: Vec<Arc<Database>> = self.inner.dbs.lock().unwrap().values().cloned().collect();
+        let dbs: Vec<Arc<Database>> = self.inner.databases().values().cloned().collect();
         for db in dbs {
             db.checkpoint()?;
         }

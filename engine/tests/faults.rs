@@ -1703,6 +1703,74 @@ fn a_panic_inside_a_checkpoint_stops_the_database_and_a_restart_holds_every_comm
     assert!(panics >= 8, "a checkpoint made {panics} operations");
 }
 
+/// A commit waits for the log's sync without holding a thread: whoever
+/// syncs tells the others (`when_durable`, `sync_waiters`). A panic under
+/// that sync must leave none of them waiting for a sync nobody is making
+/// any more, and must stop the database: what the sync covered is on
+/// disk or is not, and no later sync says which.
+#[test]
+fn a_panic_under_the_logs_sync_stops_the_database_and_leaves_no_commit_waiting() {
+    let vfs = MemVfs::new();
+    let engine = try_start(&vfs).unwrap();
+    let db = create(&engine);
+    let row = |n: i64| item(n % 4, &format!("n{n}"), "", &[]);
+    let mut model = Model::new();
+    for n in 1..=3 {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        txn.insert(&insert_of(n, &row(n)), None).unwrap();
+        txn.commit().unwrap();
+        model.insert(n, row(n));
+    }
+    // Two commits in the log, each waiting to be told, as a server's
+    // connections wait. What each is told, or that it was let go of.
+    type Told = Vec<(i64, std::result::Result<(), ErrorCode>)>;
+    let told: Arc<Mutex<Told>> = Arc::default();
+    let held = Arc::new(());
+    let mut leads = Vec::new();
+    for n in 4..=5 {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        txn.insert(&insert_of(n, &row(n)), None).unwrap();
+        let version = txn.commit_start().unwrap().expect("it wrote").version();
+        let (told, held) = (told.clone(), held.clone());
+        leads.push(db.when_durable(version, Box::new(move |outcome| {
+            let _held = held;
+            told.lock().unwrap().push((n, outcome.map_err(|e| e.code)));
+        })));
+    }
+    assert_eq!(leads, [true, false], "the first to wait syncs for both");
+    vfs.set_plan(Some(Box::new(|op: &Op| {
+        if op.kind == OpKind::Sync {
+            panic!("a panic under the log's sync, at operation {}", op.index);
+        }
+        Fault::None
+    })));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.sync_waiters(1))).is_err());
+    vfs.set_plan(None);
+    // Neither was told its commit is on disk, and neither is still
+    // waiting: each was told of the failure or let go of, which its
+    // connection takes for an outcome that was lost.
+    assert!(told.lock().unwrap().iter().all(|(_, outcome)| outcome.is_err()), "{:?}", told.lock().unwrap());
+    assert_eq!(Arc::strong_count(&held), 1, "a commit is still waiting to be told");
+    assert!(db.has_failed());
+    // Whoever comes to wait now is told at once that it failed.
+    let lead = db.when_durable(db.latest_version(), Box::new({
+        let told = told.clone();
+        move |outcome| told.lock().unwrap().push((0, outcome.map_err(|e| e.code)))
+    }));
+    assert!(!lead || !db.sync_waiters(1));
+    assert!(matches!(told.lock().unwrap().last(), Some((0, Err(_)))), "{:?}", told.lock().unwrap());
+    // And no checkpoint syncs that log again to begin the next file.
+    assert!(db.checkpoint().is_err());
+    assert_eq!(read_model(&db), model);
+
+    let image = vfs.crash_image_with(&mut |_| Fate::Kept);
+    drop(db);
+    drop(engine);
+    let engine = try_start(&image).expect("the engine starts");
+    let got = read_model(&engine.database("test").unwrap());
+    assert!(model.iter().all(|(id, item)| got.get(id) == Some(item)), "an acknowledged commit is missing");
+}
+
 // --------------------------------------------------------- the lying disk
 
 /// Which files' syncs a disk lies about.
