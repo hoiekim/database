@@ -10,8 +10,8 @@ survives.
 
 ```text
 protocol/   values, expressions, queries, the wire format     (no I/O)
-client/     the typed async client applications use
-clients/    the same client for TypeScript and for Python     (from PROTOCOL.md, not from the Rust)
+clients/    rust/: the typed async client applications use;
+            typescript/, python/: the same client in those languages   (from PROTOCOL.md, not from the Rust)
 engine/     storage, transactions, query execution            (no network, no async)
 server/     the network server and the `database` command; and the server
             without a network, for an application to hold (`Embedded`)
@@ -1033,7 +1033,7 @@ A connection says which database it wants and proves it with that
 database's password (stored as a salted hash; the admin password comes
 from the environment and may do anything).
 
-**TLS is below the protocol** (`server/src/tls.rs`, `client/src/tls.rs`).
+**TLS is below the protocol** (`server/src/tls.rs`, `clients/rust/src/tls.rs`).
 Given a certificate and its key, the server serves TLS 1.3 on its TCP
 port; the frames inside are the same frames, and the session is written
 over any pair of byte streams, so nothing above the listener knows.

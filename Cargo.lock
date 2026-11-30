@@ -144,8 +144,7 @@ dependencies = [
 name = "database-bench"
 version = "0.1.0"
 dependencies = [
- "database-client",
- "database-server",
+ "nibdb",
  "rusqlite",
  "serde_json",
  "tokio",
@@ -153,29 +152,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "database-client"
-version = "0.1.0"
-dependencies = [
- "database-protocol",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
 name = "database-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
- "database-protocol",
- "serde_json",
-]
-
-[[package]]
-name = "database-protocol"
-version = "0.1.0"
-dependencies = [
+ "nibdb-protocol",
  "serde_json",
 ]
 
@@ -183,9 +164,9 @@ dependencies = [
 name = "database-server"
 version = "0.1.0"
 dependencies = [
- "database-client",
  "database-engine",
- "database-protocol",
+ "nibdb",
+ "nibdb-protocol",
  "rustls",
  "serde_json",
  "tokio",
@@ -451,6 +432,24 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nibdb"
+version = "0.1.0"
+dependencies = [
+ "nibdb-protocol",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "nibdb-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

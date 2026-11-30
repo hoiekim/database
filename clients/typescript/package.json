@@ -1,8 +1,19 @@
 {
-  "name": "database-client",
+  "name": "nibdb",
   "version": "0.1.0",
   "description": "The TypeScript client for the database server",
-  "private": true,
+  "keywords": [
+    "database",
+    "client"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hoiekim/database.git",
+    "directory": "clients/typescript"
+  },
+  "homepage": "https://github.com/hoiekim/database/tree/main/clients/typescript#readme",
+  "bugs": "https://github.com/hoiekim/database/issues",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
@@ -13,14 +24,16 @@
     }
   },
   "files": [
-    "dist/src"
+    "dist/src",
+    "src"
   ],
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p .",
-    "test": "tsc -p . && node --test dist/test/*.test.js"
+    "test": "tsc -p . && node --test dist/test/*.test.js",
+    "prepublishOnly": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

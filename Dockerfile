@@ -12,7 +12,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY protocol protocol
 COPY engine engine
-COPY client client
+COPY clients/rust clients/rust
 COPY server server
 COPY bench bench
 

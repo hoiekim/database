@@ -12,8 +12,8 @@ import unittest
 import uuid
 from typing import Any, Dict
 
-from database_client import *
-from database_client import ast, codec
+from nibdb import *
+from nibdb import ast, codec
 
 from . import describe
 

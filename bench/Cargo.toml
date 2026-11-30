@@ -20,7 +20,7 @@ sqlite = ["dep:rusqlite"]
 tls = ["database-client/tls"]
 
 [dependencies]
-database-client = { path = "../client" }
+database-client = { package = "nibdb", path = "../clients/rust" }
 # The server as a library: the `embedded` target holds the database in
 # the benchmark's own process, as an application can (`Embedded`).
 database-server = { path = "../server" }

@@ -23,9 +23,9 @@ path = "src/lib.rs"
 tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
 
 [dependencies]
-database-protocol = { path = "../protocol" }
+database-protocol = { package = "nibdb-protocol", path = "../protocol" }
 database-engine = { path = "../engine" }
-database-client = { path = "../client" }
+database-client = { package = "nibdb", path = "../clients/rust" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

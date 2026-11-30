@@ -1,7 +1,7 @@
 //! The client for the database server.
 //!
 //! ```ignore
-//! use database_client::*;
+//! use nibdb::*;
 //!
 //! let db = Client::connect_url("database://shop:secret@database:5454").await?;
 //! db.create_table_if_not_exists(

@@ -1,10 +1,10 @@
 # Using the client
 
-`database-client` is how an application talks to the server. There is no
-SQL: a table, a query and a write are Rust values the application builds,
-and the server carries them out as written. This file is the contract:
-what each piece means, and how the things usually said in SQL are said
-here.
+`nibdb`, the Rust client, is how an application talks to the server.
+There is no SQL: a table, a query and a write are Rust values the
+application builds, and the server carries them out as written. This
+file is the contract: what each piece means, and how the things usually
+said in SQL are said here.
 
 The examples are Rust. The clients for TypeScript (`clients/typescript`)
 and Python (`clients/python`) have the same vocabulary under the same
@@ -15,7 +15,7 @@ request its meaning. Each client's README lists where it differs (how a
 taken). The bytes all three send are `PROTOCOL.md`.
 
 ```rust
-use database_client::*;
+use nibdb::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 ```
@@ -74,7 +74,7 @@ database://shop:<password>@db?tls_cert=/etc/shop/server.pem        exactly this 
 
 In code it is `Config::tls`: `Tls::system()`, `Tls::authority(path)`,
 `Tls::certificate(path)`, each with `.name(..)`. The Rust client is
-built with TLS by its `tls` feature (`database-client = { features =
+built with TLS by its `tls` feature (`nibdb = { version = "0.1", features =
 ["tls"] }`); built without, it refuses these settings when it connects,
 and does not connect in the clear in their place. Three things hold for
 every one of them:
@@ -358,7 +358,7 @@ expected), then methods: `eq ne lt le gt ge`, `is_null`, `is_not_null`,
 `json`, `json_text`, `json_contains`, `cast`, `try_cast`, and so on; free
 functions `all`, `any`, `coalesce`, `least`, `greatest`, `concat`, `when`,
 `case`, `now`, `seconds`/`minutes`/`hours`/`days`, `list`, `call(Func::X, ..)`.
-`database_protocol::expr` documents each.
+`nibdb::expr` documents each.
 
 - NULL is SQL's: a comparison with NULL is NULL, and a filter keeps a row
   only when its condition is true. `is_distinct_from` treats NULL as a

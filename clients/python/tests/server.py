@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 from typing import Dict, Optional
 
-from database_client import Client, Config, DbError, Tls
+from nibdb import Client, Config, DbError, Tls
 
 ADMIN_PASSWORD = "admin-password"
 PASSWORD = "test-password"

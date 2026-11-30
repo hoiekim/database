@@ -15,9 +15,9 @@ from decimal import Decimal
 from typing import Any, List, Optional
 from urllib.parse import quote
 
-from database_client import *
-from database_client import codec
-from database_client.conn import Conn
+from nibdb import *
+from nibdb import codec
+from nibdb.conn import Conn
 
 from .server import PASSWORD, Server, fixture
 

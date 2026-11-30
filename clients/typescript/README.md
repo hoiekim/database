@@ -3,8 +3,12 @@
 A client for the database server on Node's standard library alone
 (`node:net`, `node:tls`): no runtime dependency. Node 20 or later; an ES module.
 
+```sh
+npm install nibdb
+```
+
 ```ts
-import { Client, ColumnDef, IndexDef, KeyRange, Query, TableDef, Type, Update, col, count } from "database-client";
+import { Client, ColumnDef, IndexDef, KeyRange, Query, TableDef, Type, Update, col, count } from "nibdb";
 
 const db = await Client.connect("database://shop:secret@database:5454");
 

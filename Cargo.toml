@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "engine", "client", "server", "bench"]
+members = ["protocol", "engine", "clients/rust", "server", "bench"]
 
 [workspace.package]
 version = "0.1.0"

@@ -11,12 +11,15 @@ query names the index it reads. That is what keeps it small: there is no
 parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
-is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` has the same
-vocabulary for TypeScript and for Python, and `docs/PROTOCOL.md` is the
-wire protocol, for writing one in any other language.
+is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
+vocabulary for TypeScript and for Python. All three are published as
+`nibdb`: on [crates.io](https://crates.io/crates/nibdb),
+[npm](https://www.npmjs.com/package/nibdb) and
+[PyPI](https://pypi.org/project/nibdb/). `docs/PROTOCOL.md` is the wire
+protocol, for writing one in any other language.
 
 ```rust
-use database_client::*;
+use nibdb::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 
@@ -179,8 +182,8 @@ SQLite family", has what was measured and why.
 ```text
 protocol/   values, expressions, queries, the wire format
             fixtures/vectors.json   golden vectors: messages and their bytes
-client/     the client Rust applications depend on (`database-client`)
-clients/    typescript/       the same client for Node, on node:net alone
+clients/    rust/             the client Rust applications depend on (`nibdb`)
+            typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
 server/     the server and the `database` command; `Embedded`, the same

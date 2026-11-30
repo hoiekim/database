@@ -3,8 +3,12 @@
 A synchronous client for the database server, on the standard library
 alone: no dependency to install, nothing compiled. Python 3.9 or later.
 
+```sh
+pip install nibdb
+```
+
 ```python
-from database_client import *
+from nibdb import *
 
 db = Client.connect("database://shop:secret@database:5454")
 
