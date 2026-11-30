@@ -436,8 +436,9 @@ oldest commit not yet copied is `DATABASE_ARCHIVE_SECONDS` old (60 by
 default). So the archive is at most about that far behind, and what it
 lacks is in the data directory. `database checkpoint` brings it up to
 the moment the command is given. A server that loses its data disk
-loses the commits of that last interval from the archive too: closing
-that gap is what a standby is for.
+loses the commits of that last interval from the archive too. Closing
+that gap would take a standby, which this server does not have
+(`REQUIREMENTS.md`, "What is left out").
 
 ### Taking a database back
 
