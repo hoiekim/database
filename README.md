@@ -65,7 +65,9 @@ db.transaction(|tx| async move {
 - **Any moment back.** Given a directory to keep its log in, the server
   copies each log file there before a checkpoint removes it, and
   `database recover` rebuilds a database as it stood at a time or at a
-  commit (`docs/OPERATIONS.md`, "Restoring to a moment").
+  commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
+  every file is checksummed, and a copy of a data file is taken for the
+  archive only if all of its pages check.
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
   changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
@@ -127,6 +129,16 @@ places:
 to explain each gap, what has been done about them so far, and the
 options for what is left with what each would cost.
 
+`docs/DURABILITY.md` is the same comparison for what a commit survives:
+seventeen faults and promises, each with what it rests on, and six of
+them made on both servers on one machine (an insert with its system
+calls traced, a kill under load, one bit flipped in the header, in a
+page and in the log, a backup of a damaged file). The two are level on
+most, this server is ahead where Postgres
+16 ships without page checksums, and it is behind in one place:
+Postgres with a synchronous standby loses nothing when its disk is
+lost, and this server's archive is up to a minute behind.
+
 ## Layout
 
 ```text
@@ -144,6 +156,8 @@ docs/       REQUIREMENTS.md   what the database has to do
             DESIGN.md         how it works and why
             OPERATIONS.md     running it: settings, backup, restore
             PERFORMANCE.md    measurements, their causes, and options
+            DURABILITY.md     what a commit survives, beside Postgres, fault by fault
+            durability/       the script that makes those faults on both servers
 ```
 
 ## Building and testing
@@ -173,8 +187,8 @@ The tests, by what they prove:
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
-| `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see |
-| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that |
+| `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see. A copy of the data file's header damaged at rest loses nothing; a panic inside a commit, or at any operation of a checkpoint, stops the database and a restart holds every commit |
+| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age |
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |

@@ -1494,6 +1494,215 @@ fn a_read_that_fails_at_a_start_stops_it_and_loses_no_commit() {
     verify(&engine.database("test").unwrap(), &model);
 }
 
+// ------------------------------------------ the header that does not check
+
+/// A copy of the data file's header that reads and does not check is a
+/// checkpoint a stop cut short, or a copy that was whole and has been
+/// damaged since. The first leaves the checkpoint before it in the other
+/// copy, with its log still there. The second must not be taken for the
+/// first: the other copy would then be a checkpoint whose log was removed
+/// when this one was made, and the database would start as it stood at
+/// that one, without the commits made since and without a word.
+#[test]
+fn a_header_copy_damaged_at_rest_loses_no_commit() {
+    let vfs = MemVfs::new();
+    let engine = try_start(&vfs).unwrap();
+    let db = create(&engine);
+    let row = |n: i64| item(n % 4, &format!("n{n}"), &"gamma ".repeat(n as usize % 5), &[format!("t{}", n % 5).as_str()]);
+    let mut model = Model::new();
+    let commit = |model: &mut Model, ids: std::ops::RangeInclusive<i64>| {
+        for n in ids {
+            let mut txn = db.begin_write(WAIT, false).unwrap();
+            txn.insert(&insert_of(n, &row(n)), None).unwrap();
+            txn.commit().unwrap();
+            model.insert(n, row(n));
+        }
+    };
+    // Two checkpoints with commits between them, and a stop in good
+    // order: the log holds nothing, and the header is all that says
+    // which checkpoint the file is at.
+    commit(&mut model, 1..=20);
+    db.checkpoint().unwrap();
+    commit(&mut model, 21..=40);
+    drop(db);
+    engine.close().unwrap();
+
+    let data = std::path::Path::new(DIR).join("test.db");
+    let page = PAGE_SIZE as u64;
+    let whole = |disk: &MemVfs, scene: &str| {
+        let engine = try_start(disk).unwrap_or_else(|e| panic!("{scene}: the engine does not start: {e}"));
+        let db = engine.database("test").unwrap();
+        assert_eq!(read_model(&db).len(), model.len(), "{scene}: commits are missing");
+        verify(&db, &model);
+        drop(db);
+        engine.close().unwrap();
+    };
+    for copy in 0..2u64 {
+        // Its checksum, its counter, a byte of its fields, its last byte.
+        for byte in [0, 16, 100, page - 1] {
+            let disk = vfs.snapshot();
+            disk.corrupt(&data, copy * page + byte);
+            let scene = format!("byte {byte} of copy {copy} of the header damaged");
+            whole(&disk, &scene);
+            // The start wrote the damaged copy again from the other: the
+            // other can now be the one that is damaged.
+            disk.corrupt(&data, (1 - copy) * page + byte);
+            whole(&disk, &format!("{scene}, and then the same byte of the other copy"));
+        }
+    }
+}
+
+// ------------------------------------------------ the commit that panics
+
+/// Between a commit's record reaching the log and the commit becoming
+/// the version the next writer builds on, the two say different things.
+/// A commit that fails there with an error stops the database, which a
+/// restart then reads from its files (`db.rs`, `fatal`). A commit that
+/// panics there must stop it too. Left running, the database would take
+/// the next commit on the version before, and log it after a record that
+/// version does not hold: a log that says something no client was told,
+/// or, where the two records cannot both apply, one that no start can
+/// replay.
+#[test]
+fn a_panic_inside_a_commit_stops_the_database_and_a_restart_holds_every_commit() {
+    let vfs = MemVfs::new();
+    let engine = try_start(&vfs).unwrap();
+    let db = create(&engine);
+    let row = |n: i64| item(n % 4, &format!("n{n}"), &"gamma ".repeat(n as usize % 5), &[format!("t{}", n % 5).as_str()]);
+    let insert = |n: i64| -> Result<()> {
+        let mut txn = db.begin_write(WAIT, false)?;
+        txn.insert(&insert_of(n, &row(n)), None)?;
+        txn.commit()
+    };
+    let mut model = Model::new();
+    for n in 1..=3 {
+        insert(n).unwrap();
+        model.insert(n, row(n));
+    }
+    // Something under the engine panics at a write to the data file made
+    // while a commit is between the two: after its record is written to
+    // the log, and before the log is synced for it. The only such write
+    // is of committed pages, to make room in memory (`flush_dirty_if_many`).
+    let armed = Arc::new(Mutex::new(false));
+    let plan_armed = armed.clone();
+    vfs.set_plan(Some(Box::new(move |op: &Op| {
+        let mut armed = plan_armed.lock().unwrap();
+        let log = op.path.extension().is_none_or(|e| e != "db");
+        match &op.kind {
+            OpKind::Write { .. } if log => *armed = true,
+            OpKind::Sync if log => *armed = false,
+            OpKind::Write { .. } if *armed => {
+                *armed = false;
+                drop(armed);
+                panic!("a panic under a commit, at operation {}", op.index);
+            }
+            _ => {}
+        }
+        Fault::None
+    })));
+    let mut next = 4;
+    let panicked = loop {
+        assert!(next < 200, "no commit wrote committed pages to the data file");
+        let n = next;
+        next += 1;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| insert(n))) {
+            Ok(Ok(())) => {
+                model.insert(n, row(n));
+            }
+            Ok(Err(e)) => panic!("commit {n} failed without a panic: {e}"),
+            Err(_) => break n,
+        }
+    };
+    vfs.set_plan(None);
+    // Its client was told nothing: the row may be there after a restart
+    // or not. Every other commit was acknowledged.
+    let mut with = model.clone();
+    with.insert(panicked, row(panicked));
+
+    // The client tries again, as one does after an error: the same row.
+    // The database has stopped, and says so before it logs anything.
+    for attempt in 0..2 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| insert(panicked))) {
+            Ok(Err(Error::Db(e))) if e.code == ErrorCode::Unavailable => {}
+            Ok(other) => panic!("attempt {attempt} after the panic: the database answered {other:?}"),
+            Err(_) => panic!("attempt {attempt} after the panic: the database panicked again"),
+        }
+    }
+    assert!(db.has_failed());
+    assert!(matches!(db.checkpoint(), Err(Error::Db(e)) if e.code == ErrorCode::Unavailable));
+    // Readers go on reading what was acknowledged.
+    assert_eq!(read_model(&db), model);
+
+    // A restart reads the files, as after any stop that was not in good
+    // order, and every acknowledged commit is there.
+    let image = vfs.crash_image_with(&mut |_| Fate::Kept);
+    drop(db);
+    drop(engine);
+    let engine = try_start(&image).unwrap_or_else(|e| panic!("the engine does not start after a commit that panicked: {e}"));
+    let db = engine.database("test").unwrap();
+    let got = read_model(&db);
+    assert!(got == model || got == with, "{} rows after the restart, {} acknowledged", got.len(), model.len());
+    verify(&db, &got);
+}
+
+/// The same for a checkpoint, at every operation it makes on the disk:
+/// between the first and the last, what the database holds in memory is
+/// a checkpoint half made.
+#[test]
+fn a_panic_inside_a_checkpoint_stops_the_database_and_a_restart_holds_every_commit() {
+    let row = |n: i64| item(n % 4, &format!("n{n}"), &"gamma ".repeat(n as usize % 5), &[format!("t{}", n % 5).as_str()]);
+    let mut panics = 0;
+    for step in 0.. {
+        let vfs = MemVfs::new();
+        let engine = try_start(&vfs).unwrap();
+        let db = create(&engine);
+        let insert = |n: i64| -> Result<()> {
+            let mut txn = db.begin_write(WAIT, false)?;
+            txn.insert(&insert_of(n, &row(n)), None)?;
+            txn.commit()
+        };
+        let mut model = Model::new();
+        for n in 1..=10 {
+            insert(n).unwrap();
+            model.insert(n, row(n));
+        }
+        // The checkpoint's operation number `step` panics.
+        let at = vfs.ops() + step;
+        vfs.set_plan(Some(Box::new(move |op: &Op| {
+            if op.index == at {
+                panic!("a panic under a checkpoint, at its operation {step}");
+            }
+            Fault::None
+        })));
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.checkpoint()));
+        vfs.set_plan(None);
+        let scene = format!("a panic at operation {step} of a checkpoint");
+        match made {
+            // It made fewer operations than that: every one has had its turn.
+            Ok(made) => {
+                made.unwrap_or_else(|e| panic!("{scene}: the checkpoint failed without a panic: {e}"));
+                break;
+            }
+            Err(_) => panics += 1,
+        }
+        // The database has stopped. It refuses what would write, and
+        // answers what only asks, without panicking in its turn.
+        assert!(db.has_failed(), "{scene}: the database goes on");
+        for refused in [insert(11), db.checkpoint()] {
+            assert!(matches!(refused, Err(Error::Db(ref e)) if e.code == ErrorCode::Unavailable), "{scene}: {refused:?}");
+        }
+        assert!(db.stats().contains("database test"), "{scene}");
+        assert_eq!(read_model(&db), model, "{scene}");
+        // A restart reads the files, and every commit is there.
+        let image = vfs.crash_image_with(&mut |_| Fate::Kept);
+        drop(db);
+        drop(engine);
+        let engine = try_start(&image).unwrap_or_else(|e| panic!("{scene}: the engine does not start: {e}"));
+        verify(&engine.database("test").unwrap(), &model);
+    }
+    assert!(panics >= 8, "a checkpoint made {panics} operations");
+}
+
 // --------------------------------------------------------- the lying disk
 
 /// Which files' syncs a disk lies about.

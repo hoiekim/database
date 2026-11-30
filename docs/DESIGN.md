@@ -5,7 +5,8 @@ rule it keeps, and why it is built that way and not another. The
 requirements are in `REQUIREMENTS.md`; the client's contract is in
 `CLIENT.md`; the wire protocol is in `PROTOCOL.md`; running it is in
 `OPERATIONS.md`; how it compares with Postgres, and why, is in
-`PERFORMANCE.md`.
+`PERFORMANCE.md` for speed and in `DURABILITY.md` for what a commit
+survives.
 
 ```text
 protocol/   values, expressions, queries, the wire format     (no I/O)
@@ -67,8 +68,10 @@ corruption, never returned.
 
 Pages 0 and 1 are two copies of the **meta page**: where the catalog and
 the free list are, how many pages the file has, which log file continues
-from here. A checkpoint writes them alternately, so there is always one
-whole meta page that describes a whole, synced state.
+from here. A checkpoint writes one, syncs, and then writes the other, so
+there is always one whole meta page that describes a whole, synced
+state, and between checkpoints both describe the same one (see
+"Checkpoints and recovery" for why both).
 
 **Nothing is overwritten in place.** A change to a page writes a new page
 and frees the old one; the parent then changes too, up to the root. A
@@ -246,13 +249,34 @@ written as it was before there were any.
 
 A checkpoint makes the data file current: under the write lock it takes
 the set of dirty pages and starts a new log file (a moment's work); then,
-with writers running again, it writes those pages, syncs, writes the
-other meta page, syncs, and deletes the old log, or, where the log is
-kept, copies it to the archive first (see "The archive"). One runs when the log
-passes 8 MiB or dirty pages pass their limit, and at a clean stop.
+with writers running again, it writes those pages, syncs, writes one
+meta page, syncs, writes the other, syncs, and deletes the old log, or,
+where the log is kept, copies it to the archive first (see "The
+archive"). One runs when the log passes 8 MiB or dirty pages pass their
+limit, and at a clean stop.
+
+**Both meta pages hold the newest checkpoint.** The first to be written
+is the one whose turn it is, so that a write of it cut short leaves the
+checkpoint before in the other, whole, with the log that leads on from
+it still there. Only when that page is on disk is the other written, and
+nothing of the checkpoint before is let go of until both are: not its
+pages, and not its log. The second write is what a damaged page asks
+for. A meta page's fields lie in its first sector, so a write torn at
+its sectors leaves the old page or the new one, whole; a page that reads
+and does not check is a sector the power failed in the middle of, or a
+page damaged where it lay, perhaps long after. With the checkpoint
+before left in the other page, a start could not tell the two apart, and
+for the second it would take a checkpoint whose log was removed when the
+newer one was made: the database as it stood then, cut back to that
+length, with every commit since missing and nothing said. (A server
+stopped in good order is exactly that case: its log holds nothing, and
+one flipped bit in one page was then enough. `engine/tests/faults.rs`,
+`a_header_copy_damaged_at_rest_loses_no_commit`.) With both pages the
+same checkpoint, either may be damaged and the other is the truth.
 
 Opening a database: read both meta pages and take the newer valid one;
-write it again and sync it; empty the volatile tables; replay every log
+write it again to both, the one it was read from first, each synced;
+empty the volatile tables; replay every log
 record after it, stopping at the first record that is incomplete or
 fails its CRC; checkpoint. In the newest log file such a record is the
 tail a crash tore, and it was never acknowledged. In an older file it is
@@ -263,12 +287,26 @@ refuses to open rather than apply them over the gap. Replay runs the
 same functions that executed the statements the first time, so there is
 one code path to trust.
 
+A record of the newest file that the disk damaged after it was synced
+reads as a torn tail does, and the acknowledged commits after it are
+then let go of with it. Nothing in the file tells the two apart (a
+group of commits that share a sync can be torn in its middle and whole
+at its end), and Postgres ends its recovery at such a record in the
+same way. What the start does is say so, with how many bytes lie beyond
+the record and how many of them were written to: a torn tail is a
+record or a few, and more than that is a reason to restore from the
+archive.
+
 The meta page is written again because it may have been read from the
 operating system's cache without ever having reached the disk: a
 checkpoint whose last sync failed leaves it so. Opening then removes the
 log that this checkpoint replaced, which would be the only durable copy
 of what the page stands for. If the page was on disk, writing it again
-writes what is there, and no tear of that changes anything.
+writes what is there. The other page is then written too: it may hold
+the checkpoint before (the stop came between the two writes, or the
+file was last written by a build that left it so), or not check. A
+start that finds a page that does not check says which in the server's
+log, since a disk that damaged that page may have damaged others.
 
 ### When the disk fails (`vfs.rs`)
 
@@ -290,6 +328,18 @@ failure the engine does not guess**:
   opened, which would be a server that cannot start. A drop removes the
   data file before the log, so a crash never leaves a database without
   its last commits.
+- A panic is a failure like any other. Between a commit's record
+  reaching the log and the commit becoming the version the next writer
+  builds on, and all through a checkpoint, the files and what the
+  database holds in memory say different things. An error there marks
+  the database failed; so does a panic that passes through (`db.rs`,
+  `Critical`), whatever raised it. Left running, the database would take
+  the next commit on the version before and log it after a record that
+  version does not hold; and where the two cannot both apply (a client
+  that tried its insert again), no start could replay the log. Postgres
+  draws the same line: a server process that dies takes every other
+  down with it, and the cluster starts again from its log. The thread
+  that makes every database's checkpoints goes on to the others.
 - A read that fails is not a read that found nothing. Recovery ends by
   deleting: the log it has replayed, and whatever the data file holds
   beyond the checkpoint it started from. So it takes something for
@@ -388,7 +438,14 @@ name and its data file's uuid):
   that database's checkpoints held off and nothing else: a checkpoint's
   pages are never written again before the next checkpoint, so the
   bytes read are that checkpoint whatever transactions write meanwhile
-  to pages it does not name.
+  to pages it does not name. **Every page the checkpoint names is
+  checked as it is copied**, and a page that is not the one that was
+  written stops the base: a copy of a damaged file would be a damaged
+  base under a good checksum of its own, to be restored from, and in
+  time the reason the bases before it are removed. While no base can be
+  taken, nothing is removed from the archive for its age: what it holds
+  is then the only whole copy, and the log is logical, so a base from
+  before the damage and the log since make every page again.
 - Nothing else. There is no index of the archive and no state beside
   it: what a history holds is what its directory lists.
 
@@ -458,7 +515,9 @@ changes history half way. Under two, each history is whole by itself,
 and the old one can be restored from again.
 
 What a restore refuses is what it could not make exact: a base it
-cannot check, a file that is missing or damaged or does not end where
+cannot check, a base that holds a damaged page (one written before
+bases were checked as they were taken: its own checksum is of the bytes
+it was given), a file that is missing or damaged or does not end where
 the next says it did, and a time after the last seal, where the archive
 cannot know what the database went on to commit.
 

@@ -34,6 +34,14 @@
 //! log's records in order, checkpoint. A torn record at the log's end was
 //! never acknowledged and is ignored.
 //!
+//! **Failures.** From a commit's record reaching the log to the commit
+//! being the version the next writer builds on, and all through a
+//! checkpoint, the files and this struct say different things. Whatever
+//! fails there, an error from the disk (`fatal`) or a panic that passes
+//! through (`Critical`), marks the database failed: it takes no more
+//! writes, readers go on, and a restart decides from the files what was
+//! committed.
+//!
 //! **The archive.** With one configured (`archive.rs`), a checkpoint does
 //! not remove the log files it has passed: it copies each to the archive
 //! first, and removes it once the copy is whole there. A copy that fails
@@ -180,6 +188,9 @@ pub(crate) fn data_path(dir: &Path, name: &str) -> PathBuf {
 
 /// How long after the archive refused a file it is offered again.
 const ARCHIVE_RETRY: Duration = Duration::from_secs(5);
+/// How long after a base was refused for the data file's damage the file
+/// is read through again, unless a base is asked for.
+const DAMAGED_RETRY: Duration = Duration::from_secs(3600);
 
 /// Ends the name a data file is made under, before it is whole.
 pub const CREATING: &str = "--creating";
@@ -226,6 +237,52 @@ impl Committed {
         // Synced into a file that was deleted meanwhile is not durable.
         self.db.check_failed()
     }
+}
+
+/// Held across the steps of a commit or a checkpoint between which the
+/// files and what the database holds in memory say different things. A
+/// panic that passes through stops the database, as an error from the
+/// disk there does (`Database::fatal`): the files are what was written,
+/// and a restart decides from them what was committed.
+///
+/// Without this, a panic under a commit whose record has reached the log
+/// would leave a database that goes on from the version before: the next
+/// commit is then logged after a record its version does not hold, and
+/// the log no longer says what any client was told. Where the two
+/// records cannot both apply (the same row inserted twice, by a client
+/// that tried again), no start can replay it.
+struct Critical<'a> {
+    db: &'a Database,
+    what: &'static str,
+    /// Whether the thread was panicking already when this began: then
+    /// what ends it is no panic of these steps.
+    unwinding: bool,
+}
+
+impl<'a> Critical<'a> {
+    fn new(db: &'a Database, what: &'static str) -> Critical<'a> {
+        Critical { db, what, unwinding: std::thread::panicking() }
+    }
+}
+
+impl Drop for Critical<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.unwinding && !self.db.failed.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "database: {:?}: a panic inside {}: the database takes no more writes until the server is restarted, and then holds every commit that was acknowledged",
+                self.db.name, self.what
+            );
+        }
+    }
+}
+
+/// Takes a lock whatever a panic has made of it. The locks taken so are
+/// held across a checkpoint, and a panic there has stopped the database
+/// (`Critical`): what is asked of it afterwards (its statistics, another
+/// checkpoint, its removal) is then answered or refused as of a database
+/// that has stopped, and does not panic in its turn.
+fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct WriteGuard(Arc<Database>);
@@ -281,8 +338,18 @@ impl Database {
     /// last checkpoint.
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options) -> Result<Arc<Database>> {
         let file = vfs.open(&data_path(dir, name), false)?;
-        let (store, meta, catalog_bytes) = Store::open(file, cache, store_id, options.limits)?;
+        let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
+        if let Some(copy) = unchecked {
+            // Not an error: the other copy is the same checkpoint, or
+            // the one before with its log. But a disk that damaged this
+            // page may have damaged others, and nothing else says so
+            // until they are read.
+            eprintln!(
+                "database: {name:?}: the {} copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page)",
+                ["first", "second"][copy]
+            );
+        }
         let catalog = Catalog::decode(&catalog_bytes)?;
         // Log files from before the checkpoint were only not yet deleted,
         // or, with an archive, not yet copied there: those are kept, and
@@ -314,6 +381,9 @@ impl Database {
         let mut before: Option<(u64, u64)> = None;
         // The newest time a record says its commit was made.
         let mut stamped = 0i64;
+        // Where the newest file's records end, if it ends in something
+        // that is not one.
+        let mut tail: Option<(u64, u64)> = None;
         for generation in &generations {
             let mut records = 0u64;
             let read = wal::replay(&*vfs, dir, name, &meta.uuid, *generation, &mut |record| {
@@ -346,8 +416,27 @@ impl Database {
             }
             if read.end == wal::End::Torn {
                 torn.get_or_insert(*generation);
+                tail = Some((*generation, read.at));
             }
             before = Some((*generation, if records > 0 { read.at } else { 0 }));
+        }
+        if let Some((generation, at)) = tail {
+            // The log ends in something that is not a record, and what
+            // follows it is let go of: the tail of a stop, which nobody
+            // was told of. A record the disk damaged after it was synced
+            // reads the same, and the commits after it are then let go
+            // of with it. Nothing in the file tells the two apart, so
+            // the start is not refused; but it is said, with how much
+            // lies beyond, which for a torn write is little.
+            // What lies beyond was not read by the replay and is about
+            // to go: if it cannot be read now, it is only not counted.
+            let beyond = match wal::beyond(&*vfs, dir, name, generation, at) {
+                Ok((left, written)) => format!("the {left} bytes after that, {written} of them written to,"),
+                Err(_) => "what follows it".to_string(),
+            };
+            eprintln!(
+                "database: {name:?}: log file {generation} ends at byte {at} with something that is not a whole record, and {beyond} are taken for the tail a stop tore: no commit in them was acknowledged, unless the disk has damaged a record since it was synced"
+            );
         }
         let mut version = meta.version;
         let Tx { writer, catalog, .. } = tx;
@@ -440,11 +529,11 @@ impl Database {
         // A checkpoint already under way ends by deleting log files by
         // name: it must be done before the name can be given to another
         // database. None starts after this, the database having failed.
-        drop(self.checkpointing.lock().unwrap());
+        drop(held(&self.checkpointing));
         // Likewise a merge beside the writers, which writes pages to the
         // data file: it gives up when it sees the database retired, and
         // must have, before the file can be another database's.
-        drop(self.merging.lock().unwrap());
+        drop(held(&self.merging));
     }
 
     pub fn has_failed(&self) -> bool {
@@ -606,7 +695,7 @@ impl Database {
     /// is committed, with nothing in the log; if not, the tree is
     /// dropped. `give_up` is asked now and then whether to stop.
     pub fn merge_text_segments(self: &Arc<Self>, give_up: &dyn Fn() -> bool) -> Result<bool> {
-        let _one = self.merging.lock().unwrap();
+        let _one = held(&self.merging);
         self.check_failed()?;
         // A version is held as a reader holds one, and held before the
         // newest is looked up: no page of that version, nor of any made
@@ -704,7 +793,7 @@ impl Database {
         }
         // Log files the archive refused are offered again now and then,
         // whether or not anything was committed since.
-        if self.archive_failed.lock().unwrap().is_some_and(|at| at.elapsed() > ARCHIVE_RETRY) {
+        if held(&self.archive_failed).is_some_and(|at| at.elapsed() > ARCHIVE_RETRY) {
             return true;
         }
         if self.commits_since_checkpoint.load(Ordering::Relaxed) == 0 {
@@ -724,14 +813,14 @@ impl Database {
     /// file even if it holds nothing, so that the archive is then known
     /// to be whole up to this moment.
     pub fn checkpoint(self: &Arc<Self>) -> Result<()> {
-        let _one = self.checkpointing.lock().unwrap();
+        let _one = held(&self.checkpointing);
         self.checkpoint_held(false, true).map(|_| ())
     }
 
     /// `checkpoint`, as the engine makes one when it is due: with
     /// nothing committed since the last, the log file is left open.
     pub fn checkpoint_when_due(self: &Arc<Self>) -> Result<()> {
-        let _one = self.checkpointing.lock().unwrap();
+        let _one = held(&self.checkpointing);
         self.checkpoint_held(false, false).map(|_| ())
     }
 
@@ -749,6 +838,10 @@ impl Database {
     fn checkpoint_within(self: &Arc<Self>, base: bool, close: bool, wait: Duration) -> Result<Option<String>> {
         self.check_failed()?;
         let guard = self.lock_writes(wait)?;
+        // A checkpoint half made is pages taken out of the set that
+        // waits to be written, a header not yet switched, a log not yet
+        // let go of: no state to make the next checkpoint from.
+        let _critical = Critical::new(self, "a checkpoint");
         let latest = self.latest.lock().unwrap().clone();
         if latest.version == self.store.meta().version {
             // Nothing to write. With an archive there may still be log
@@ -788,17 +881,19 @@ impl Database {
             wal::remove_logs(&*self.vfs, &self.dir, &self.name, |g| g < generation)?;
             return Ok(None);
         };
-        let mut progress = archiving.progress.lock().unwrap();
+        let mut progress = held(&archiving.progress);
         let refused = self.archive_logs(archiving, &mut progress, generation, base)?;
         let now_failing = refused.is_some();
         if now_failing != progress.error.is_some() || (now_failing && progress.error != refused) {
             match &refused {
+                // The archive is not what refused here, and has the log.
+                Some(why) if progress.damaged.is_some() => eprintln!("database: archive: {why}. Nothing the archive holds of {} is removed while that is so: a base from before the damage, with the log since, restores the database (`database recover`)", archiving.history),
                 Some(why) => eprintln!("database: archive: {} of database {:?} is not in the archive, and its log files are kept until it is: {why}", archiving.history, self.name),
                 None => eprintln!("database: archive: {} of database {:?} is in the archive again", archiving.history, self.name),
             }
         }
         progress.error = refused.clone();
-        *self.archive_failed.lock().unwrap() = refused.as_ref().map(|_| Instant::now());
+        *held(&self.archive_failed) = refused.as_ref().map(|_| Instant::now());
         Ok(refused)
     }
 
@@ -843,16 +938,37 @@ impl Database {
         // the one that continues from it: the checkpoint was made as
         // that file began, or it is older and no file since holds a
         // record, the last start having found none to replay.
+        //
+        // Every page the checkpoint names is checked as it is copied: a
+        // base of a damaged data file would carry the damage into the
+        // archive under a checksum of its own, to be restored from, and
+        // in time to be the reason the bases before it are removed. A
+        // file found damaged is not read through again at every
+        // checkpoint that follows: it is looked at again after a while,
+        // or when a base is asked for.
         let meta = self.store.meta();
         let put_base = |progress: &mut Progress| {
-            let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
-            let put = archive.put_base(history, generation, self.moment.load(Ordering::Relaxed), len, &|buf, at| self.store.read_file(buf, at));
-            if put.is_ok() {
-                progress.bases_written += 1;
-                progress.base = Some(generation);
-                progress.base_time = self.moment.load(Ordering::Relaxed);
+            if let Some((_, why)) = progress.damaged.as_ref().filter(|(found, _)| !base && found.elapsed() < DAMAGED_RETRY) {
+                return Err(why.clone());
             }
-            put.map_err(said)
+            let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
+            let put = self.store.named().and_then(|named| archive.put_base(history, generation, self.moment.load(Ordering::Relaxed), len, &|buf, at| self.store.read_file(buf, at), &named));
+            progress.damaged = None;
+            match put {
+                Ok(()) => {
+                    progress.bases_written += 1;
+                    progress.base = Some(generation);
+                    progress.base_time = self.moment.load(Ordering::Relaxed);
+                    Ok(())
+                }
+                // The data file's damage, not the archive's.
+                Err(Error::Corrupt(what)) => {
+                    let why = format!("the data file of database {:?} is damaged, and no base is taken of it: {what}", self.name);
+                    progress.damaged = Some((Instant::now(), why.clone()));
+                    Err(why)
+                }
+                Err(e) => Err(said(e)),
+            }
         };
         if !continues {
             // Nothing in the archive leads here: it begins again, with
@@ -958,11 +1074,11 @@ impl Database {
         let Some(archiving) = &self.archiving else {
             return Err(Error::db(ErrorCode::InvalidRequest, "the server has no archive to write a base to: it was started without DATABASE_ARCHIVE"));
         };
-        let _one = self.checkpointing.lock().unwrap();
+        let _one = held(&self.checkpointing);
         // What the archive holds is read again: a base is asked for by
         // someone who may have changed it by hand.
         {
-            let mut progress = archiving.progress.lock().unwrap();
+            let mut progress = held(&archiving.progress);
             if let Chain::Next(next) = progress.chain {
                 progress.known = Some(next);
             }
@@ -980,9 +1096,21 @@ impl Database {
     /// It waits up to `wait` for a transaction that holds the database
     /// to end.
     pub fn checkpoint_archived(self: &Arc<Self>, wait: Duration) -> Result<()> {
-        let _one = self.checkpointing.lock().unwrap();
+        let _one = held(&self.checkpointing);
         match (self.checkpoint_within(false, true, wait)?, &self.archiving) {
-            (Some(why), Some(archiving)) => Err(Error::db(ErrorCode::Io, format!("the archive has not taken the log of {} ({why}), and removing database {:?} would remove the only copy of its last commits: make the archive writable, or start the server without it", archiving.history, self.name))),
+            (Some(why), Some(archiving)) => {
+                // A base that was refused because the data file is
+                // damaged is not the log refused. Where every log file
+                // before the one being written is in the archive, the
+                // database's last commits have their other copy, and
+                // the database can go: to be restored over, which is
+                // what that archive is then for.
+                let progress = held(&archiving.progress);
+                if progress.damaged.is_some() && progress.chain == Chain::Next(self.wal.generation()) {
+                    return Ok(());
+                }
+                Err(Error::db(ErrorCode::Io, format!("the archive has not taken the log of {} ({why}), and removing database {:?} would remove the only copy of its last commits: make the archive writable, or start the server without it", archiving.history, self.name)))
+            }
             _ => Ok(()),
         }
     }
@@ -990,7 +1118,7 @@ impl Database {
     /// The database's history in the archive, and how its archiving
     /// stands.
     pub fn archive_progress(&self) -> Option<(String, Progress)> {
-        self.archiving.as_ref().map(|archiving| (archiving.history.clone(), archiving.progress.lock().unwrap().clone()))
+        self.archiving.as_ref().map(|archiving| (archiving.history.clone(), held(&archiving.progress).clone()))
     }
 
     /// Where the newest commit's record ends in the log: the file and
@@ -1016,7 +1144,7 @@ impl Database {
     /// Reads every page and checks that the trees, the indexes and the
     /// free list agree. Holds writers off while it runs.
     pub fn check(self: &Arc<Self>) -> Result<String> {
-        let _one = self.checkpointing.lock().unwrap();
+        let _one = held(&self.checkpointing);
         let _guard = self.lock_writes(Duration::from_secs(3600))?;
         // After a disk error the files are as the last sync left them,
         // but what is held in memory may be a commit or a checkpoint
@@ -1613,19 +1741,25 @@ impl WriteTxn {
         let version = self.base + 1;
         let Tx { writer, catalog, log, .. } = tx;
         let left_due = writer.left_due();
-        if log.buf.is_empty() {
-            db.wal.skip(version);
-        } else {
-            db.fatal(db.wal.append(version, &log.buf))?;
-        }
-        db.fatal(writer.commit(version))?;
-        let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
-        db.pending.lock().unwrap().push_back(snapshot.clone());
-        *db.latest.lock().unwrap() = snapshot;
-        *db.last_commit.lock().unwrap() = Instant::now();
-        db.commits.fetch_add(1, Ordering::Relaxed);
-        if db.commits_since_checkpoint.fetch_add(1, Ordering::Relaxed) == 0 {
-            *db.first_commit.lock().unwrap() = Instant::now();
+        {
+            // From the record in the log to the version the next writer
+            // builds on: an error between them stops the database
+            // (`fatal`), and so does a panic.
+            let _critical = Critical::new(&db, "a commit");
+            if log.buf.is_empty() {
+                db.wal.skip(version);
+            } else {
+                db.fatal(db.wal.append(version, &log.buf))?;
+            }
+            db.fatal(writer.commit(version))?;
+            let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
+            db.pending.lock().unwrap().push_back(snapshot.clone());
+            *db.latest.lock().unwrap() = snapshot;
+            *db.last_commit.lock().unwrap() = Instant::now();
+            db.commits.fetch_add(1, Ordering::Relaxed);
+            if db.commits_since_checkpoint.fetch_add(1, Ordering::Relaxed) == 0 {
+                *db.first_commit.lock().unwrap() = Instant::now();
+            }
         }
         // A commit that put nothing in the log, with nothing before it
         // still on its way to the disk, has nothing to wait for: readers

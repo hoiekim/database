@@ -370,8 +370,10 @@ impl Engine {
             for db in dbs {
                 if db.checkpoint_due() {
                     // A failure marks the database failed; the next
-                    // request reports it.
-                    let _ = db.checkpoint_when_due();
+                    // request reports it. So does a panic, which is
+                    // that database's alone: this thread makes every
+                    // database's checkpoints, and goes on to the others.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.checkpoint_when_due()));
                 }
             }
         })?;

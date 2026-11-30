@@ -45,7 +45,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::vfs::{read_exact_at, File, Vfs};
@@ -169,6 +169,27 @@ fn failed() -> Error {
 }
 
 impl Wal {
+    /// The file being written, and how far its records are on disk.
+    ///
+    /// A panic while one of these was held (under a write or a sync of
+    /// the log, in whatever the file system is made of) leaves a log
+    /// whose state in memory is half changed. It has stopped: `stopped`
+    /// says so to whoever would write to it or wait on it, as after a
+    /// write that failed. Whoever only asks where it stands (its size
+    /// for `stats`) is answered from what is there, and does not panic
+    /// in its turn.
+    fn tail(&self) -> MutexGuard<'_, Tail> {
+        self.tail.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn synced(&self) -> MutexGuard<'_, Synced> {
+        self.synced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.tail.is_poisoned() || self.synced.is_poisoned()
+    }
+
     /// Starts a new log file of the given generation, replacing any file
     /// of that name. `version` is the newest committed version so far.
     pub fn create(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, uuid: [u8; 16], generation: u64, version: u64, sync: bool) -> Result<Wal> {
@@ -212,7 +233,7 @@ impl Wal {
         if !self.stamp {
             return 0;
         }
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         let moment = tail.stamped.max(database_protocol::time::now_micros());
         tail.stamped = moment + 1;
         moment
@@ -220,7 +241,7 @@ impl Wal {
 
     /// Where the newest record ends: the file and the byte.
     pub fn position(&self) -> (u64, u64) {
-        let tail = self.tail.lock().unwrap();
+        let tail = self.tail();
         (tail.generation, tail.offset)
     }
 
@@ -237,12 +258,12 @@ impl Wal {
     }
 
     pub fn generation(&self) -> u64 {
-        self.tail.lock().unwrap().generation
+        self.tail().generation
     }
 
     /// Bytes in the current file.
     pub fn size(&self) -> u64 {
-        self.tail.lock().unwrap().offset
+        self.tail().offset
     }
 
     /// Appends the record that commits `version`. The caller holds the
@@ -258,10 +279,10 @@ impl Wal {
                 format!("the transaction's changes take {} bytes of log, and one transaction may take {MAX_RECORD}: commit it in parts", bytes.len() + stamp_len),
             ));
         }
-        if self.synced.lock().unwrap().failed {
+        if self.synced().failed || self.stopped() {
             return Err(failed());
         }
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         let mut frame = Vec::with_capacity(bytes.len() + 16 + LINK_LEN + stamp_len);
         if tail.link > 0 {
             // The file's first record: the link goes before it, in the
@@ -296,7 +317,7 @@ impl Wal {
             tail.grow = (tail.grow * 2).clamp(GROW_LEAST, GROW_MOST);
         }
         if let Err(e) = written {
-            self.synced.lock().unwrap().failed = true;
+            self.synced().failed = true;
             return Err(e.into());
         }
         tail.offset = end;
@@ -310,9 +331,9 @@ impl Wal {
     /// changed only what need not survive a crash. If every record before
     /// it is on disk already, so is it, without a sync.
     pub fn skip(&self, version: u64) {
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         tail.appended = version;
-        let mut synced = self.synced.lock().unwrap();
+        let mut synced = self.synced();
         if synced.version >= tail.last_record {
             synced.version = version;
         }
@@ -322,27 +343,43 @@ impl Wal {
     /// one sync: the first does it for everything appended so far, the
     /// rest wait for it. Returns the newest version now durable.
     pub fn sync_to(&self, version: u64) -> Result<u64> {
-        let mut synced = self.synced.lock().unwrap();
+        /// Whoever syncs for the others, should it panic under the sync:
+        /// the log has then failed, and those who wait on it are told,
+        /// who would otherwise wait for a sync nobody is making.
+        struct Syncing<'a>(&'a Wal);
+        impl Drop for Syncing<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut synced = self.0.synced();
+                    synced.syncing = false;
+                    synced.failed = true;
+                    self.0.wake.notify_all();
+                }
+            }
+        }
+        let mut synced = self.synced();
         loop {
-            if synced.failed {
+            if synced.failed || self.stopped() {
                 return Err(failed());
             }
             if synced.version >= version {
                 return Ok(synced.version);
             }
             if synced.syncing {
-                synced = self.wake.wait(synced).unwrap();
+                synced = self.wake.wait(synced).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             synced.syncing = true;
             drop(synced);
+            let syncing = Syncing(self);
             let (file, appended) = {
-                let tail = self.tail.lock().unwrap();
+                let tail = self.tail();
                 (tail.file.clone(), tail.appended)
             };
             let result = if self.sync { file.sync() } else { Ok(()) };
+            drop(syncing);
             self.syncs.fetch_add(1, Ordering::Relaxed);
-            synced = self.synced.lock().unwrap();
+            synced = self.synced();
             synced.syncing = false;
             match result {
                 Ok(()) => synced.version = synced.version.max(appended),
@@ -354,21 +391,24 @@ impl Wal {
 
     /// The newest version known to be on disk.
     pub fn synced_version(&self) -> u64 {
-        self.synced.lock().unwrap().version
+        self.synced().version
     }
 
     /// Starts the next file. Everything appended so far is synced first,
     /// so a checkpoint that later deletes the old file loses nothing.
     /// Called with the write lock held. Returns the new generation.
     pub fn rotate(&self) -> Result<u64> {
-        let mut tail = self.tail.lock().unwrap();
+        if self.stopped() {
+            return Err(failed());
+        }
+        let mut tail = self.tail();
         let result = (|| {
             tail.file.sync()?;
             let generation = tail.generation + 1;
             let file = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
             Ok::<_, Error>((generation, file))
         })();
-        let mut synced = self.synced.lock().unwrap();
+        let mut synced = self.synced();
         match result {
             Ok((generation, file)) => {
                 synced.version = synced.version.max(tail.appended);
@@ -537,6 +577,25 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         offset = end;
         at = end;
     }
+}
+
+/// What a log file holds beyond the byte `at`, where its records end:
+/// how many bytes, and how many of them are not the zeros a file is
+/// grown by. For saying how much is let go of with a tail that does not
+/// check.
+pub fn beyond(vfs: &dyn Vfs, dir: &Path, name: &str, generation: u64, at: u64) -> Result<(u64, u64)> {
+    let file = vfs.open(&wal_path(dir, name, generation), false)?;
+    let len = file.len()?;
+    let mut written = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = at.min(len);
+    while offset < len {
+        let n = (len - offset).min(buf.len() as u64) as usize;
+        read_exact_at(&*file, &mut buf[..n], offset)?;
+        written += buf[..n].iter().filter(|byte| **byte != 0).count() as u64;
+        offset += n as u64;
+    }
+    Ok((len - at.min(len), written))
 }
 
 /// A seal to follow the records of a copy of log file `generation` that
@@ -748,6 +807,13 @@ mod tests {
         wal.sync_to(5).unwrap();
         vfs.corrupt(&wal_path(Path::new("/d"), "t", 1), HEADER_LEN + 2 * 108 + 50);
         assert_eq!(records(&vfs, 1).len(), 2);
+        // What lies beyond is three records, and the room the file was
+        // grown by: bytes written to, and zeros.
+        let (left, written) = beyond(&vfs, Path::new("/d"), "t", 1, HEADER_LEN + 2 * 108).unwrap();
+        assert_eq!(left, vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - (HEADER_LEN + 2 * 108));
+        assert!(left > 3 * 108 && (3 * 100..=3 * 108).contains(&written), "{left} bytes, {written} written to");
+        // And beyond a log that ends where its records do, nothing is.
+        assert_eq!(beyond(&vfs, Path::new("/d"), "t", 1, HEADER_LEN + 5 * 108).unwrap().1, 0);
     }
 
     #[test]
