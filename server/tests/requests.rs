@@ -847,12 +847,28 @@ async fn a_frame_is_read_whole_at_any_size_and_one_cut_short_ends_its_connection
     let (server, db) = fresh().await;
     accounts(&db, 1, 100).await?;
     let hello = encode_request(&Request::Hello { version: PROTOCOL_VERSION, database: "test".into(), password: PASSWORD.into(), client: "raw".into() }, 0);
-    // Below, at and above the size a frame is given room for at once.
-    for len in [10, 65_000, 66_000, 300_000] {
-        let long = "x".repeat(len);
-        let query = Query::table("accounts").key([0]).filter(val(long.as_str()).eq(val(long.as_str())));
-        let answers = raw(server.port, &[hello.clone(), encode_request(&Request::Query(query), 0)]).await;
-        assert!(matches!(answers.get(1), Some(Response::Rows { set, .. }) if set.rows.len() == 1), "{len}: {:?}", answers.get(1));
+    // A query whose frame is of exactly `size` bytes: it asks the length
+    // of a text, which is as long as it takes.
+    let frame_of = |size: usize| -> Vec<u8> {
+        let mut text = size;
+        for _ in 0..4 {
+            let long = "x".repeat(text);
+            let query = Query::table("accounts").key([0]).filter(val(long.as_str()).length().eq(text as i64));
+            let frame = encode_request(&Request::Query(query), 0);
+            if frame.len() == size {
+                return frame;
+            }
+            text = text + size - frame.len();
+        }
+        panic!("no query makes a frame of {size} bytes");
+    };
+    // Far below the size a frame is given room for at once, the largest
+    // that is, the smallest that is not, and far above.
+    for size in [100, 32 * 1024, 64 * 1024, 64 * 1024 + 1, 300_000] {
+        let frame = frame_of(size);
+        assert_eq!(frame.len(), size);
+        let answers = raw(server.port, &[hello.clone(), frame]).await;
+        assert!(matches!(answers.get(1), Some(Response::Rows { set, .. }) if set.rows.len() == 1), "{size}: {:?}", answers.get(1));
     }
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
     stream.write_all(&(hello.len() as u32).to_le_bytes()).await.unwrap();

@@ -1053,15 +1053,18 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
                              (SELECT avg(octet_length(text))::float8 FROM mails), (SELECT avg(pg_column_size(text))::float8 FROM mails), (SELECT avg(pg_column_size(search_vector))::float8 FROM mails)";
                 let row = target.pg(0).query_one(sizes, &[]).await.unwrap();
                 let mb = |i: usize| row.get::<_, f64>(i) / 1_048_576.0;
+                // An average over no mails is NULL: none are loaded
+                // where the workloads chosen do not read them.
+                let average = |i: usize| row.get::<_, Option<f64>>(i).unwrap_or(0.0);
                 eprintln!(
                     "{name}: mails heap {:.0} MB, out-of-row (TOAST) {:.0} MB, search index {:.0} MB, date index {:.0} MB; a body is {:.0} bytes and takes {:.0} stored; a search vector takes {:.0}",
                     mb(0),
                     mb(1),
                     mb(2),
                     mb(3),
-                    row.get::<_, f64>(4),
-                    row.get::<_, f64>(5),
-                    row.get::<_, f64>(6)
+                    average(4),
+                    average(5),
+                    average(6)
                 );
             }
         }

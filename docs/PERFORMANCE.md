@@ -63,6 +63,94 @@ Three things to hold against these figures:
   1,024 MB in this run. This server deletes its log at a checkpoint. The
   table counts data and log apart.
 
+## Where it stands
+
+The table above is the benchmark as it was first measured. With every
+change this document describes made, it was run again on the same
+machine with nothing else running, on four cores and then with each
+server on one CPU under 256 MB (`BENCH_SERVER_CPUS=1
+BENCH_SERVER_MEMORY_MB=256`, see "At the small end, and the large").
+The ranges are over the runs counted in brackets, and the last column
+is the ratio of the medians.
+
+Four cores:
+
+| Workload | this, per second | median | Postgres 16, per second | median | this ÷ Postgres, of medians |
+|---|---:|---:|---:|---:|---:|
+| bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections), statements | 17.5-18.7 (6) | 17.9 | 11.2-12.6 (6) | 12.1 | 1.48× |
+| session lookup with user (1 connection) | 17,341-18,832 (6) | 17,854 | 12,357-17,299 (6) | 16,072 | 1.11× |
+| session lookup with user (16 connections) | 76,312-80,506 (6) | 78,084 | 64,541-74,885 (6) | 71,494 | 1.09× |
+| durable insert (1 connection) | 2,173-4,004 (6) | 3,308 | 2,163-3,592 (6) | 3,072 | 1.08× |
+| durable insert (16 connections) | 9,589-22,116 (6) | 18,546 | 15,530-21,163 (6) | 19,184 | 0.97× |
+| rate-limit upsert, durable (8 connections) | 12,065-15,779 (6) | 14,822 | 9,140-15,564 (6) | 12,851 | 1.15× |
+| rate-limit upsert, unlogged (8 connections) | 40,436-49,953 (6) | 45,930 | 37,619-49,855 (6) | 43,630 | 1.05× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 12,543-14,787 (6) | 13,434 | 9,036-11,554 (6) | 10,109 | 1.33× |
+| flag update by key (4 connections) | 7,056-8,716 (6) | 7,888 | 2,724-4,153 (6) | 3,149 | 2.50× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 4,391-6,732 (6) | 6,029 | 4,702-6,628 (6) | 5,937 | 1.02× |
+| transfer transaction, all into one account (8 connections) | 894-1,156 (6) | 1,100 | 847-1,160 (6) | 978 | 1.13× |
+| count unread of a user's 5,000 mails (4 connections) | 359-398 (6) | 382 | 131-147 (6) | 138 | 2.76× |
+| full-text search, top 20 (4 connections) | 4,750-6,086 (6) | 5,361 | 1,449-2,032 (6) | 1,827 | 2.93× |
+| transfer sent whole, as one request (8 connections) | 5,682-13,262 (6) | 11,970 | 8,000-11,063 (6) | 9,112 | 1.31× |
+| transfer sent whole, all into one account (8 connections) | 6,796-12,889 (6) | 11,760 | 1,479-2,151 (6) | 1,720 | 6.84× |
+
+| | this | Postgres 16 |
+|---|---:|---:|
+| Memory when idle, before any request | 4.2-4.3 MB | 46.2-46.3 MB |
+| Memory after the run | 45.8-51.5 MB | 155-161 MB |
+| Most memory held during the run | 85.0-90.2 MB | 155-161 MB |
+| CPU time for the whole run | 61.1-64.6 s | 138-158 s |
+| Data files on disk after a checkpoint | 928-956 MB | 1,142-1,146 MB |
+| Log files on disk after a checkpoint | 0 MB | 1,024 MB |
+
+One CPU and 256 MB:
+
+| Workload | this, per second | median | Postgres 16, per second | median | this ÷ Postgres, of medians |
+|---|---:|---:|---:|---:|---:|
+| bulk load, statements | 8.3-8.7 (5) | 8.5 | 3.6-3.7 (2) | 3.7 | 2.33× |
+| session lookup with user (1 connection) | 15,790-18,904 (5) | 17,308 | 15,106-16,050 (2) | 15,578 | 1.11× |
+| session lookup with user (16 connections) | 40,045-53,443 (5) | 48,142 | 19,307-20,641 (2) | 19,974 | 2.41× |
+| durable insert (1 connection) | 2,626-5,121 (5) | 3,874 | 3,943-4,145 (2) | 4,044 | 0.96× |
+| durable insert (16 connections) | 18,978-26,237 (5) | 21,414 | 12,346-13,100 (2) | 12,723 | 1.68× |
+| rate-limit upsert, durable (8 connections) | 12,678-22,360 (5) | 20,643 | 10,139-11,861 (2) | 11,000 | 1.88× |
+| rate-limit upsert, unlogged (8 connections) | 39,133-44,151 (5) | 42,909 | 20,475-20,974 (2) | 20,724 | 2.07× |
+| mailbox page (4 connections) | 8,791-11,061 (5) | 10,253 | 4,426-4,472 (2) | 4,449 | 2.30× |
+| flag update by key (4 connections) | 6,004-7,620 (5) | 6,892 | 1,170-1,491 (2) | 1,330 | 5.18× |
+| transfer transaction (8 connections) | 3,670-4,954 (5) | 4,540 | 3,333-3,801 (2) | 3,567 | 1.27× |
+| transfer transaction, all into one account (8 connections) | 1,450-1,759 (5) | 1,570 | 1,472-1,518 (2) | 1,495 | 1.05× |
+| count unread (4 connections) | 134-142 (5) | 138 | 11.7-12.6 (2) | 12.1 | 11.4× |
+| full-text search (4 connections) | 453-496 (5) | 482 | 3.2 and 155 | | 3.1× and 150× |
+| transfer sent whole (8 connections) | 11,517-16,548 (5) | 13,479 | 6,319-6,841 (2) | 6,580 | 2.05× |
+| transfer sent whole, all into one account (8 connections) | 9,872-16,483 (5) | 14,095 | 2,358-2,469 (2) | 2,414 | 5.84× |
+
+There this server held 75.4 to 77.4 MB at most and used 57 to 60 s of
+CPU for a run; Postgres held 212 and 234 MB and used 193 and 773 s.
+
+Five things to read these with:
+
+- **Runs differ more than the servers do** on several rows. Durable
+  inserts wait for a sync of the log, and what a sync took on this
+  disk differed by more than a factor of two between runs, for both
+  servers. A ratio between 0.9× and 1.1× here says the two are level,
+  not which is ahead. A set taken some hours earlier, on the tree as it
+  was before the archive of the log and TLS were added (nine runs of
+  this server and six of Postgres on four cores, four and two on one
+  CPU), had the two rows that are under 1× here on the other side:
+  durable inserts on 16 connections at 1.23×, and on one connection on
+  one CPU at 1.89×.
+- **The unlogged upsert is level with Postgres, not ahead of it.**
+  What each one still costs the server is counted under "Unlogged
+  upserts from eight connections" below.
+- **Postgres's search on one CPU was 3.2 a second in one run and 155
+  in the other**, and 3.0 and 3.1 in the two runs of the earlier set.
+  Why was not looked into. This server's search there is what the
+  backlog of merges leaves it (see "One CPU: the window after the bulk
+  load").
+- **The data files are larger than in the first table.** After the load
+  alone they are 848 to 862 MB, with the free pages the load's merges
+  leave behind ("The bulk load", below), which later writes take.
+- **The machine has four cores**, with the client on them too. Nothing
+  here says how the two compare on sixteen.
+
 ## What changed since the first measurements
 
 The first version of this document found four workloads well behind
@@ -177,7 +265,10 @@ are of two or three runs.
 | Flag update by key | 73,470-73,670 | 64,960 | 0.88× | 58.7 | 53.7 |
 | Transfer transaction (per transaction) | 172,450-176,990 | 150,930 | 0.86× | 155-159 | 143 |
 
-The rate on four cores was not measured with these changes.
+On four cores with nothing else running, eight connections then made
+42,280 to 50,299 unlogged upserts a second (twelve runs, median 47,180)
+where they had made 33,381 to 44,078 (twelve runs), beside Postgres at
+42,892 to 49,488 (twelve runs, median 46,036).
 
 ### The mailbox page: 0.67× to 0.70×, or 0.8×
 
@@ -471,6 +562,12 @@ What is left of the options:
 A prepared form of the request, which was a third option here, is done:
 an upsert is 52,600 instructions in the server where it was 67,100 (see
 "What a request costs").
+
+One version for a batch of jobs was built and measured, and not kept.
+On four cores with nothing else running it made no difference to the
+unlogged upserts that three runs of each could show, and with the
+server on one CPU they ran at 26,216 a second in the one run taken,
+against 34,784 and 38,282 without it.
 
 ### 3. The bulk load (0.73×)
 
@@ -853,6 +950,19 @@ CPUs shared by the server and the client (`taskset -c 0-2`, no limits)
 nothing changed that the noise shows: the load at 14.5-15.5 statements a
 second against 14.6-14.9, the index merged down to 8 before the search
 in every run, and the search at 3,020-4,347 against 2,875-4,413 a second.
+With nothing else running, three runs of each build with the server
+alone, on one CPU under 256 MB, gave the same picture as the table
+above, with the rule and then without it: session lookups on one
+connection at 15,628-16,767 a second against 10,608-11,472, durable
+inserts on one connection at 2,559-3,783 against 1,288-1,644 and on 16
+at 19,698-26,348 against 8,126-20,810, and the search at 431-467
+against 1,071-1,326. On four cores, six runs of each, no workload was
+apart by more than its own spread.
+There the merging thread did work beside the durable inserts on one
+connection in 7 of 12 sampled runs with the rule, which use too little
+CPU to keep the server from counting as quiet, and in none of 12
+without; the inserts ran at 2,120-4,539 a second with it and at
+1,857-4,016 without.
 Running the merging thread at the lowest priority (`nice` 19) instead was
 tried before: it starved the merges during the load itself (1-2 merges
 beside the writers instead of 67-70) and slowed the load to 6.8-7.0
