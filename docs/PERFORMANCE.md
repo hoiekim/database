@@ -951,11 +951,13 @@ nothing changed that the noise shows: the load at 14.5-15.5 statements a
 second against 14.6-14.9, the index merged down to 8 before the search
 in every run, and the search at 3,020-4,347 against 2,875-4,413 a second.
 With nothing else running, three runs of each build with the server
-alone gave the same: session lookups on one connection at 15,628-16,767
-a second against 10,608-11,472, durable inserts on one connection at
-2,559-3,783 against 1,288-1,644 and on 16 at 19,698-26,348 against
-8,126-20,810, the search at 431-467 against 1,071-1,326, and on four
-cores, six runs of each, no workload apart by more than its own spread.
+alone, on one CPU under 256 MB, gave the same picture as the table
+above, with the rule and then without it: session lookups on one
+connection at 15,628-16,767 a second against 10,608-11,472, durable
+inserts on one connection at 2,559-3,783 against 1,288-1,644 and on 16
+at 19,698-26,348 against 8,126-20,810, and the search at 431-467
+against 1,071-1,326. On four cores, six runs of each, no workload was
+apart by more than its own spread.
 There the merging thread did work beside the durable inserts on one
 connection in 7 of 12 sampled runs with the rule, which use too little
 CPU to keep the server from counting as quiet, and in none of 12
