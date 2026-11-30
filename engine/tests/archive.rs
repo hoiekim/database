@@ -1042,3 +1042,236 @@ fn an_archive_told_to_keep_longer_than_there_has_been_time_keeps_everything() {
         assert_eq!(engine.forget_ended_histories().unwrap(), 0);
     }
 }
+
+// --------------------------------------------- the data file that is damaged
+
+/// A page of a tree that the data file's checkpoint names, and a page it
+/// does not name, read off a database that has just been checkpointed
+/// and committed nothing since.
+fn a_page_in_use_and_one_free(db: &Arc<Database>) -> (u32, u32) {
+    let (free, pages, chain) = db.store().free_pages();
+    let used = (2..pages).rev().find(|page| !free.contains(page) && !chain.contains(page)).expect("a page in use");
+    let free = *free.iter().max().expect("a free page");
+    (used, free)
+}
+
+/// A base is a copy of the data file, and a copy of a damaged file is a
+/// damaged base with a good checksum of its own. Were it taken, the
+/// archive would say it is whole and restore the damage; and once the
+/// bases before it are as old as the archive keeps, they and the log
+/// that could have rebuilt the page would be removed for it.
+// R-O8
+#[test]
+fn a_base_is_not_taken_of_a_data_file_with_a_damaged_page() {
+    let vfs = MemVfs::new();
+    let engine = start(&vfs);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    workload(&db, 90, 24, &mut model, &mut made, &mut || {});
+    db.checkpoint().unwrap();
+    let (history, archive) = (history(&vfs), archive_of(&vfs));
+    let data = Path::new(DIR).join("test.db");
+    let page = database_engine::page::PAGE_SIZE as u64;
+    let (used, free) = a_page_in_use_and_one_free(&db);
+
+    // A page no checkpoint names is nobody's: transactions write such
+    // pages while a base is copied, and a base holds whatever lay there.
+    vfs.corrupt(&data, u64::from(free) * page + 100);
+    db.base_copy().expect("a base of a file whose free page does not check");
+    let before = archive.list(&history).unwrap();
+
+    // A page the checkpoint uses, with one bit flipped where it lies.
+    vfs.corrupt(&data, u64::from(used) * page + 100);
+    let refused = db.base_copy().expect_err("a base was taken of a damaged data file").to_string();
+    assert!(refused.contains(&format!("page {used} fails its checksum")) && refused.contains("damaged"), "{refused}");
+    assert_eq!(archive.list(&history).unwrap().bases, before.bases, "no base was added");
+    let left: Vec<String> = vfs.list(&Path::new(ARCHIVE).join(&history)).unwrap().into_iter().filter(|file| file.contains("--")).collect();
+    assert!(left.is_empty(), "left in the archive by the base that was refused: {left:?}");
+    let stats = db.stats();
+    assert!(stats.contains(&format!("page {used} fails its checksum")), "{stats}");
+    // Asked for again, it is looked at again, and refused again.
+    assert!(db.base_copy().is_err());
+
+    // The database goes on, and so does its log's way to the archive:
+    // what is refused is the base and nothing else.
+    let mut rng = Rng::new(91);
+    for id in 10_000..10_006 {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        let item = random_item(&mut rng, id);
+        txn.insert(&insert_of(id, &item), None).unwrap();
+        txn.commit().unwrap();
+        model.insert(id, item);
+    }
+    db.checkpoint().unwrap();
+    let (current, _) = db.log_position();
+    let after = archive.list(&history).unwrap();
+    assert_eq!(after.bases, before.bases);
+    assert_eq!(after.logs.last(), Some(&(current - 1)), "the log is in the archive up to the file being written: {after:?}");
+    // The file is damaged for as long as it is, not for as long as it
+    // takes the next checkpoint to find the archive willing: it is
+    // still said, checkpoint after checkpoint, until a base is taken.
+    db.checkpoint().unwrap();
+    let stats = db.stats();
+    assert!(stats.contains("is damaged, and no base is taken of it"), "{stats}");
+
+    // So the archive is whole, holds no damage, and gives the database
+    // back with every commit, from the bases taken before and the log
+    // since: the page is made again from what was committed to it.
+    engine.archive_report("test", false).unwrap_or_else(|e| panic!("the archive is not whole: {e}"));
+    let back = restore(&engine, Moment::End, "back");
+    verify(&back, &model);
+}
+
+/// A base written before bases were checked, of a data file that was
+/// damaged then: its own checksum is of the bytes it was given.
+// R-O9
+#[test]
+fn a_base_that_holds_a_damaged_page_is_said_and_is_not_restored_from() {
+    let vfs = MemVfs::new();
+    let engine = start(&vfs);
+    let db = create(&engine);
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    workload(&db, 95, 24, &mut model, &mut made, &mut || {});
+    db.checkpoint().unwrap();
+    let newest = db.base_copy().unwrap();
+    let (used, _) = a_page_in_use_and_one_free(&db);
+    let history = history(&vfs);
+    let dir = Path::new(ARCHIVE).join(&history);
+    let name = format!("base-{newest:010}");
+
+    // The base as such a build would have written it: the page with a
+    // bit flipped, and the trailer's checksum of the bytes as they are.
+    let file = vfs.open(&dir.join(&name), false).unwrap();
+    let mut bytes = vec![0u8; file.len().unwrap() as usize];
+    database_engine::vfs::read_exact_at(&*file, &mut bytes, 0).unwrap();
+    let len = bytes.len() - 40;
+    bytes[used as usize * database_engine::page::PAGE_SIZE + 100] ^= 0x40;
+    let crc = crc32fast::hash(&bytes[..len]);
+    bytes[len + 32..len + 36].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32fast::hash(&bytes[len..len + 36]);
+    bytes[len + 36..].copy_from_slice(&crc.to_le_bytes());
+    file.write_at(&bytes, 0).unwrap();
+    file.sync().unwrap();
+
+    // Whoever checks the archive is told, by the base's name and the
+    // page's number.
+    let unwhole = engine.archive_report("test", false).unwrap_err().to_string();
+    assert!(unwhole.contains(&name) && unwhole.contains(&format!("page {used} fails its checksum")), "{unwhole}");
+    // And a restore that would begin at it is refused, with nothing
+    // changed.
+    let refused = refusal(&engine, Moment::End, "then", false);
+    assert!(refused.contains(&name) && refused.contains(&format!("page {used} fails its checksum")), "{refused}");
+    untouched(&vfs, &engine, &model);
+    // Without that base, the one before it and the log restore the same
+    // moment.
+    vfs.remove(&dir.join(&name)).unwrap();
+    engine.archive_report("test", false).unwrap_or_else(|e| panic!("the archive is not whole: {e}"));
+    verify(&restore(&engine, Moment::End, "then"), &model);
+}
+
+/// The checkpoint's own pages, its header and the list of what it leaves
+/// free, are pages it names like any other.
+// R-O8
+#[test]
+fn a_base_is_not_taken_of_a_data_file_whose_checkpoint_is_damaged() {
+    let page = database_engine::page::PAGE_SIZE as u64;
+    let data = Path::new(DIR).join("test.db");
+    for which in ["its free list", "both copies of its header", "one copy of its header"] {
+        let vfs = MemVfs::new();
+        let engine = start(&vfs);
+        let db = create(&engine);
+        let (mut model, mut made) = (Model::new(), Vec::new());
+        workload(&db, 97, 12, &mut model, &mut made, &mut || {});
+        db.checkpoint().unwrap();
+        let (history, archive) = (history(&vfs), archive_of(&vfs));
+        let before = archive.list(&history).unwrap();
+        let (_, _, chain) = db.store().free_pages();
+        match which {
+            "its free list" => vfs.corrupt(&data, u64::from(*chain.last().unwrap()) * page + 100),
+            "both copies of its header" => {
+                vfs.corrupt(&data, 100);
+                vfs.corrupt(&data, page + 100);
+            }
+            _ => vfs.corrupt(&data, page + 100),
+        }
+        let taken = db.base_copy();
+        if which == "one copy of its header" {
+            // The other copy is the same checkpoint, and the base is of
+            // it: restored, it starts from the copy that checks.
+            taken.unwrap_or_else(|e| panic!("{which} is damaged, and no base is taken: {e}"));
+            verify(&restore(&engine, Moment::End, "then"), &model);
+            continue;
+        }
+        let refused = taken.expect_err(which).to_string();
+        assert!(refused.contains("is damaged, and no base is taken of it"), "{which}: {refused}");
+        assert_eq!(archive.list(&history).unwrap().bases, before.bases, "{which}");
+        verify(&restore(&engine, Moment::End, "then"), &model);
+    }
+}
+
+/// The archive lets go of what is older than it keeps once a newer base
+/// stands in for it. A base that cannot be taken, because the data file
+/// is damaged, stands in for nothing: what the archive holds is then the
+/// only whole copy there is, and stays, however old.
+// R-O11
+#[test]
+fn what_would_restore_a_damaged_database_is_not_removed_for_its_age() {
+    use database_protocol::message::Ddl;
+    use database_protocol::schema::{ColumnDef, TableDef};
+    use database_protocol::value::{Type, Value};
+    let keep = std::time::Duration::from_millis(40);
+    let vfs = MemVfs::new();
+    let engine = keeping(&vfs, keep);
+    let db = create(&engine);
+    // A second table, for the commits made after the damage: the pages
+    // of the first are then written by nobody, and stay the pages every
+    // later checkpoint names.
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    txn.ddl(&Ddl::CreateTable { def: TableDef::new("later").column(ColumnDef::new("n", Type::Int)).primary_key(["n"]), if_not_exists: false }, None).unwrap();
+    txn.commit().unwrap();
+    let (mut model, mut made) = (Model::new(), Vec::new());
+    workload(&db, 300, 12, &mut model, &mut made, &mut || {});
+    db.checkpoint().unwrap();
+    let (history, archive) = (history(&vfs), archive_of(&vfs));
+    let held = archive.list(&history).unwrap();
+    let (used, _) = a_page_in_use_and_one_free(&db);
+    vfs.corrupt(&Path::new(DIR).join("test.db"), u64::from(used) * database_engine::page::PAGE_SIZE as u64 + 100);
+
+    let mut later = 0i64;
+    for round in 0..6 {
+        // Commits, and the newest base as old as the archive keeps: a
+        // new one is due at each of these checkpoints.
+        for _ in 0..3 {
+            let mut txn = db.begin_write(WAIT, false).unwrap();
+            txn.insert(&Insert::into("later").set("n", later), None).unwrap();
+            txn.commit().unwrap();
+            later += 1;
+        }
+        std::thread::sleep(keep * 2);
+        db.checkpoint().unwrap();
+        let listing = archive.list(&history).unwrap();
+        assert_eq!(listing.bases, held.bases, "round {round}: a base was written or removed");
+        assert_eq!(listing.logs.first(), held.logs.first(), "round {round}: log files were removed");
+        assert_eq!(listing.logs.last(), Some(&(db.log_position().0 - 1)), "round {round}: the log is in the archive");
+    }
+    let stats = db.stats();
+    assert!(stats.contains("is damaged, and no base is taken of it") && stats.contains(" 0 files removed"), "{stats}");
+    // All of it is still there to restore the database from, whole:
+    // both tables, to the last commit.
+    engine.archive_report("test", false).unwrap_or_else(|e| panic!("the archive is not whole: {e}"));
+    let back = restore(&engine, Moment::End, "back");
+    verify(&back, &model);
+    let count = back.begin_read().query(&Query::table("later").select("n", database_protocol::expr::count()), None).unwrap();
+    assert_eq!(count.rows[0][0], Value::Int(later));
+    verify(&restore(&engine, moment(&made[1]), "then"), &made[1].model);
+    // And to restore it over the damaged database itself, which is what
+    // the archive is then for. A database is not replaced while the
+    // archive refuses its log, and a base that was refused is not that:
+    // every log file is there.
+    drop(db);
+    engine.recover_database("test", Moment::End, "test", true).unwrap_or_else(|e| panic!("the damaged database is not restored over: {e}"));
+    let db = engine.database("test").unwrap();
+    verify(&db, &model);
+    // It is a new data file, whole, and gets its base.
+    db.base_copy().unwrap();
+}

@@ -353,3 +353,102 @@ async fn a_dropped_database_is_restored_from_the_archive_and_a_restore_is_refuse
     assert!(refused.message.contains("DATABASE_ARCHIVE"), "{}", refused.message);
     Ok(())
 }
+
+/// A page of a tree that the data file's checkpoint uses, read off the
+/// file of a stopped server: not one of the header's two, not one the
+/// checkpoint lists as free, and not one of the pages that hold its
+/// catalog or that list. (`engine/src/store.rs` has the layout.)
+fn a_tree_page_in_use(file: &Path) -> u64 {
+    let bytes = std::fs::read(file).unwrap();
+    let page = |id: u32| &bytes[id as usize * 8192..(id as usize + 1) * 8192];
+    let u32_at = |page: &[u8], at: usize| u32::from_le_bytes(page[at..at + 4].try_into().unwrap());
+    let u64_at = |page: &[u8], at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
+    // The newer copy of the header.
+    let header = if u64_at(page(1), 16) > u64_at(page(0), 16) { page(1) } else { page(0) };
+    let (catalog, free_list, pages) = (u32_at(header, 32), u32_at(header, 44), u32_at(header, 56));
+    // A chain of pages, each naming the next: its pages and what they hold.
+    let chain = |mut id: u32| {
+        let (mut ids, mut held) = (Vec::new(), Vec::new());
+        while id != 0 {
+            ids.push(id);
+            held.extend_from_slice(&page(id)[16..16 + u32_at(page(id), 12) as usize]);
+            id = u32_at(page(id), 8);
+        }
+        (ids, held)
+    };
+    let (mut not_trees, free) = chain(free_list);
+    not_trees.extend(chain(catalog).0);
+    not_trees.extend(free.chunks_exact(4).map(|id| u32::from_le_bytes(id.try_into().unwrap())));
+    u64::from((2..pages).find(|id| !not_trees.contains(id)).expect("a page of a tree"))
+}
+
+// R-O8, R-O9, with real files and the `database` command: a page of the
+// data file is damaged where it lies. No base is taken of the file, and
+// the command says why; the archive is whole without one and restores
+// the database with every row. (Before bases were checked as they are
+// copied, the base was taken, the archive said it was whole, and the
+// restore gave the damaged page back; `docs/DURABILITY.md`, line 8.)
+#[tokio::test(flavor = "multi_thread")]
+async fn no_base_is_taken_of_a_damaged_data_file_and_the_archive_restores_it_whole() -> DbResult<()> {
+    let (dir, archive) = (TempDir::new(), TempDir::new());
+    let server = Process::start(dir.path(), archive.path()).await;
+    let admin = server.connect("").await?;
+    admin.admin().create_database("test", PASSWORD).await?;
+    let db = server.connect("test").await?;
+    schema(&db).await?;
+    for id in 0..300 {
+        db.insert(Insert::into("batches").set("batch", id).set("rows", 0)).await?;
+    }
+    admin.admin().checkpoint().await?;
+    drop(db);
+    drop(admin);
+    server.kill();
+
+    let data = dir.path().join("test.db");
+    let damaged = a_tree_page_in_use(&data);
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&data).unwrap();
+        let mut byte = [0u8];
+        file.read_exact_at(&mut byte, damaged * 8192 + 100).unwrap();
+        byte[0] ^= 0x01;
+        file.write_all_at(&byte, damaged * 8192 + 100).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    let server = Process::start(dir.path(), archive.path()).await;
+    let (admin, db) = (server.connect("").await?, server.connect("test").await?);
+    // Whoever checks the files is told which page.
+    let checked = admin.admin().check().await.unwrap_err();
+    assert!(checked.message.contains(&format!("page {damaged} fails its checksum")), "{checked}");
+    // No base: asked for through the protocol, and by the command.
+    let refused = admin.admin().base(&["test"]).await.unwrap_err();
+    assert!(refused.message.contains("is damaged, and no base is taken of it") && refused.message.contains(&format!("page {damaged} fails its checksum")), "{refused}");
+    let (ok, said) = server.command(&["base", "test"]);
+    assert!(!ok && said.contains("no base is taken of it"), "{said}");
+    let stats = admin.admin().stats().await?;
+    assert!(stats.contains("no base is taken of it"), "{stats}");
+    // Commits that do not come to the page go on, and so does the log's
+    // way to the archive.
+    for id in 300..320 {
+        db.insert(Insert::into("entries").set("id", id).set("batch", id).set("payload", "after the damage")).await?;
+    }
+    admin.admin().checkpoint().await?;
+    // The archive holds no damage, and gives the database back whole:
+    // beside the damaged one, and then over it.
+    let report = admin.admin().archive("test", false).await?;
+    assert!(report.contains("whole"), "{report}");
+    admin.admin().recover("test", Moment::End, "then", false, PASSWORD).await?;
+    let then = server.connect("then").await?;
+    assert_eq!(then.query(Query::table("batches")).await?.len(), 300);
+    assert_eq!(then.query(Query::table("entries")).await?.len(), 20);
+    then.admin().check().await?;
+    admin.admin().recover("test", Moment::End, "test", true, "").await?;
+    let db = server.connect("test").await?;
+    assert_eq!(db.query(Query::table("batches")).await?.len(), 300);
+    assert_eq!(db.query(Query::table("entries")).await?.len(), 20);
+    db.admin().check().await?;
+    // What was restored is a data file with no damage, and gets its base.
+    admin.admin().base(&["test"]).await?;
+    Ok(())
+}

@@ -45,7 +45,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Error, Result};
 use crate::vfs::{read_exact_at, File, Vfs};
@@ -169,6 +169,27 @@ fn failed() -> Error {
 }
 
 impl Wal {
+    /// The file being written, and how far its records are on disk.
+    ///
+    /// A panic while one of these was held (under a write or a sync of
+    /// the log, in whatever the file system is made of) leaves a log
+    /// whose state in memory is half changed. It has stopped: `stopped`
+    /// says so to whoever would write to it or wait on it, as after a
+    /// write that failed. Whoever only asks where it stands (its size
+    /// for `stats`) is answered from what is there, and does not panic
+    /// in its turn.
+    fn tail(&self) -> MutexGuard<'_, Tail> {
+        self.tail.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn synced(&self) -> MutexGuard<'_, Synced> {
+        self.synced.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        self.tail.is_poisoned() || self.synced.is_poisoned()
+    }
+
     /// Starts a new log file of the given generation, replacing any file
     /// of that name. `version` is the newest committed version so far.
     pub fn create(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, uuid: [u8; 16], generation: u64, version: u64, sync: bool) -> Result<Wal> {
@@ -212,7 +233,7 @@ impl Wal {
         if !self.stamp {
             return 0;
         }
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         let moment = tail.stamped.max(database_protocol::time::now_micros());
         tail.stamped = moment + 1;
         moment
@@ -220,7 +241,7 @@ impl Wal {
 
     /// Where the newest record ends: the file and the byte.
     pub fn position(&self) -> (u64, u64) {
-        let tail = self.tail.lock().unwrap();
+        let tail = self.tail();
         (tail.generation, tail.offset)
     }
 
@@ -237,12 +258,12 @@ impl Wal {
     }
 
     pub fn generation(&self) -> u64 {
-        self.tail.lock().unwrap().generation
+        self.tail().generation
     }
 
     /// Bytes in the current file.
     pub fn size(&self) -> u64 {
-        self.tail.lock().unwrap().offset
+        self.tail().offset
     }
 
     /// Appends the record that commits `version`. The caller holds the
@@ -258,10 +279,10 @@ impl Wal {
                 format!("the transaction's changes take {} bytes of log, and one transaction may take {MAX_RECORD}: commit it in parts", bytes.len() + stamp_len),
             ));
         }
-        if self.synced.lock().unwrap().failed {
+        if self.synced().failed || self.stopped() {
             return Err(failed());
         }
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         let mut frame = Vec::with_capacity(bytes.len() + 16 + LINK_LEN + stamp_len);
         if tail.link > 0 {
             // The file's first record: the link goes before it, in the
@@ -296,7 +317,7 @@ impl Wal {
             tail.grow = (tail.grow * 2).clamp(GROW_LEAST, GROW_MOST);
         }
         if let Err(e) = written {
-            self.synced.lock().unwrap().failed = true;
+            self.synced().failed = true;
             return Err(e.into());
         }
         tail.offset = end;
@@ -310,9 +331,9 @@ impl Wal {
     /// changed only what need not survive a crash. If every record before
     /// it is on disk already, so is it, without a sync.
     pub fn skip(&self, version: u64) {
-        let mut tail = self.tail.lock().unwrap();
+        let mut tail = self.tail();
         tail.appended = version;
-        let mut synced = self.synced.lock().unwrap();
+        let mut synced = self.synced();
         if synced.version >= tail.last_record {
             synced.version = version;
         }
@@ -322,30 +343,48 @@ impl Wal {
     /// one sync: the first does it for everything appended so far, the
     /// rest wait for it. Returns the newest version now durable.
     pub fn sync_to(&self, version: u64) -> Result<u64> {
-        let mut synced = self.synced.lock().unwrap();
+        /// Whoever syncs for the others, should it panic under the sync:
+        /// the log has then failed, and those who wait on it are told,
+        /// who would otherwise wait for a sync nobody is making.
+        struct Syncing<'a>(&'a Wal, bool);
+        impl Drop for Syncing<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() && !self.1 {
+                    let mut synced = self.0.synced();
+                    synced.syncing = false;
+                    synced.failed = true;
+                    self.0.wake.notify_all();
+                }
+            }
+        }
+        let mut synced = self.synced();
         loop {
-            if synced.failed {
+            if synced.failed || self.stopped() {
                 return Err(failed());
             }
             if synced.version >= version {
                 return Ok(synced.version);
             }
             if synced.syncing {
-                synced = self.wake.wait(synced).unwrap();
+                synced = self.wake.wait(synced).unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             synced.syncing = true;
             drop(synced);
+            let syncing = Syncing(self, std::thread::panicking());
             let (file, appended) = {
-                let tail = self.tail.lock().unwrap();
+                let tail = self.tail();
                 (tail.file.clone(), tail.appended)
             };
             let result = if self.sync { file.sync() } else { Ok(()) };
+            drop(syncing);
             self.syncs.fetch_add(1, Ordering::Relaxed);
-            synced = self.synced.lock().unwrap();
+            synced = self.synced();
             synced.syncing = false;
             match result {
-                Ok(()) => synced.version = synced.version.max(appended),
+                // Unless the log failed meanwhile, under a rotation.
+                Ok(()) if !synced.failed => synced.version = synced.version.max(appended),
+                Ok(()) => {}
                 Err(_) => synced.failed = true,
             }
             self.wake.notify_all();
@@ -354,21 +393,33 @@ impl Wal {
 
     /// The newest version known to be on disk.
     pub fn synced_version(&self) -> u64 {
-        self.synced.lock().unwrap().version
+        self.synced().version
     }
 
     /// Starts the next file. Everything appended so far is synced first,
     /// so a checkpoint that later deletes the old file loses nothing.
     /// Called with the write lock held. Returns the new generation.
     pub fn rotate(&self) -> Result<u64> {
-        let mut tail = self.tail.lock().unwrap();
+        // A sync of this file that failed is never tried again: the
+        // system may have dropped what it was to write, and this one
+        // would then report success without it, and call every commit
+        // in the file durable.
+        if self.stopped() || self.synced().failed {
+            return Err(failed());
+        }
+        let mut tail = self.tail();
         let result = (|| {
             tail.file.sync()?;
             let generation = tail.generation + 1;
             let file = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
             Ok::<_, Error>((generation, file))
         })();
-        let mut synced = self.synced.lock().unwrap();
+        let mut synced = self.synced();
+        // A commit's sync of the same file may have failed while this
+        // one ran, and taken the error this one would have been given.
+        if synced.failed {
+            return Err(failed());
+        }
         match result {
             Ok((generation, file)) => {
                 synced.version = synced.version.max(tail.appended);
@@ -502,7 +553,18 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         }
         let mut prefix = [0u8; 8];
         if offset + 8 > len {
-            return Ok(ended(End::Torn));
+            // Too few bytes for a record to begin. A record may end that
+            // close to the end of the room its file was grown by, and
+            // those bytes are then that room's zeros: the end of what
+            // was written. Anything else there is a record cut short.
+            // (A file cut inside a record whose first bytes are zero
+            // reads the same, and is told apart where it matters: an
+            // older file by where the next says it ended, and the
+            // newest by nothing, since either way the record is not
+            // there.)
+            let left = (len - offset) as usize;
+            read_exact_at(file, &mut prefix[..left], offset)?;
+            return Ok(ended(if prefix[..left].iter().all(|byte| *byte == 0) { End::Clean } else { End::Torn }));
         }
         read_exact_at(file, &mut prefix, offset)?;
         let size = u32::from_le_bytes(prefix[..4].try_into().unwrap());
@@ -537,6 +599,25 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         offset = end;
         at = end;
     }
+}
+
+/// What a log file holds beyond the byte `at`, where its records end:
+/// how many bytes, and how many of them are not the zeros a file is
+/// grown by. For saying how much is let go of with a tail that does not
+/// check.
+pub fn beyond(vfs: &dyn Vfs, dir: &Path, name: &str, generation: u64, at: u64) -> Result<(u64, u64)> {
+    let file = vfs.open(&wal_path(dir, name, generation), false)?;
+    let len = file.len()?;
+    let mut written = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut offset = at.min(len);
+    while offset < len {
+        let n = (len - offset).min(buf.len() as u64) as usize;
+        read_exact_at(&*file, &mut buf[..n], offset)?;
+        written += buf[..n].iter().filter(|byte| **byte != 0).count() as u64;
+        offset += n as u64;
+    }
+    Ok((len - at.min(len), written))
 }
 
 /// A seal to follow the records of a copy of log file `generation` that
@@ -725,6 +806,61 @@ mod tests {
     }
 
     #[test]
+    fn a_file_whose_last_record_ends_a_few_bytes_short_of_its_room_ends_clean() {
+        // A file is grown ahead of its records, and a record may end
+        // within the eight bytes before the room does: too few for the
+        // next record's length and checksum, and all of them the zeros
+        // the file was grown by. That is the end of what was written,
+        // not a record cut short: taken for one, it would be damage in
+        // any file but the newest, and a start would refuse a log that
+        // has nothing wrong with it.
+        for short in 1..=7usize {
+            let vfs = MemVfs::new();
+            let wal = Wal::create(Arc::new(vfs.clone()), Path::new("/d"), "t", UUID, 1, 0, true).unwrap();
+            wal.append(1, &[1; 100]).unwrap();
+            // The second record grows the file by the least it is grown by.
+            wal.append(2, &[2; 100]).unwrap();
+            let room = vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - wal.size();
+            assert_eq!(room, GROW_LEAST);
+            wal.append(3, &vec![3; room as usize - 8 - short]).unwrap();
+            wal.sync_to(3).unwrap();
+            assert_eq!(vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - wal.size(), short as u64);
+            let mut records = 0;
+            let read = replay(&vfs, Path::new("/d"), "t", &UUID, 1, &mut |_| {
+                records += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!((records, read.end, read.at), (3, End::Clean, wal.size()), "{short} bytes of room left");
+            // The same bytes, with one of them written to, are a record
+            // that was cut short.
+            vfs.open(&wal_path(Path::new("/d"), "t", 1), false).unwrap().write_at(&[1], wal.size()).unwrap();
+            assert_eq!(replay(&vfs, Path::new("/d"), "t", &UUID, 1, &mut |_| Ok(())).unwrap().end, End::Torn, "{short} bytes, one written to");
+        }
+    }
+
+    #[test]
+    fn a_log_whose_sync_failed_is_not_synced_again_to_begin_the_next_file() {
+        use crate::vfs::{Fault, OpKind};
+        let vfs = MemVfs::new();
+        let wal = Wal::create(Arc::new(vfs.clone()), Path::new("/d"), "t", UUID, 1, 0, true).unwrap();
+        wal.append(1, &[1; 100]).unwrap();
+        // The sync for that record fails, and what it covered is lost.
+        vfs.set_plan(Some(Box::new(|op| if op.kind == OpKind::Sync { Fault::SyncLoses(1) } else { Fault::None })));
+        assert!(wal.sync_to(1).is_err());
+        vfs.set_plan(None);
+        // A second sync of the file would report success without it: so
+        // none is made, by a commit or by a checkpoint that begins the
+        // next file, and nothing is called on disk that is not.
+        let syncs = vfs.ops();
+        assert!(wal.sync_to(1).is_err());
+        assert!(wal.rotate().is_err(), "the log was synced again to begin its next file");
+        assert_eq!(vfs.ops(), syncs, "the disk was written to");
+        assert_eq!(wal.synced_version(), 0);
+        assert_eq!(wal.generation(), 1);
+    }
+
+    #[test]
     fn a_record_too_long_to_read_back_is_not_written() {
         let vfs = MemVfs::new();
         let wal = Wal::create(Arc::new(vfs.clone()), Path::new("/d"), "t", UUID, 1, 0, true).unwrap();
@@ -748,6 +884,13 @@ mod tests {
         wal.sync_to(5).unwrap();
         vfs.corrupt(&wal_path(Path::new("/d"), "t", 1), HEADER_LEN + 2 * 108 + 50);
         assert_eq!(records(&vfs, 1).len(), 2);
+        // What lies beyond is three records, and the room the file was
+        // grown by: bytes written to, and zeros.
+        let (left, written) = beyond(&vfs, Path::new("/d"), "t", 1, HEADER_LEN + 2 * 108).unwrap();
+        assert_eq!(left, vfs.file_len(&wal_path(Path::new("/d"), "t", 1)) - (HEADER_LEN + 2 * 108));
+        assert!(left > 3 * 108 && (3 * 100..=3 * 108).contains(&written), "{left} bytes, {written} written to");
+        // And beyond a log that ends where its records do, nothing is.
+        assert_eq!(beyond(&vfs, Path::new("/d"), "t", 1, HEADER_LEN + 5 * 108).unwrap().1, 0);
     }
 
     #[test]

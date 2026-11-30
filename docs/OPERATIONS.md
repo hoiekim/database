@@ -409,7 +409,9 @@ disk than the data, or a mount of storage elsewhere. With it set:
   first start with `DATABASE_ARCHIVE`, an archive that was emptied).
   `database base` writes another at any time, while the server runs: a
   restore starts from the newest base before its moment, so a newer one
-  makes restores shorter, and lets what is older be removed.
+  makes restores shorter, and lets what is older be removed. Every page
+  of a base is checked as it is copied, and a data file with a damaged
+  page gets none (see "When the data file is damaged").
 - Every commit's record carries the time it was made.
 
 A base and the log files after it, with none missing, give the database
@@ -486,7 +488,10 @@ exactly what was asked for:
   when its last log file was closed: run `database checkpoint` on the
   running server first, or ask for `end`;
 - a position the archive does not reach, or at which no commit ends;
-- a base that is damaged, or a log file on the way that is missing,
+- a base that is damaged, or that was taken of a damaged data file
+  by a build that did not yet check (it is named, with the page: remove
+  that base from the archive, and the base before it and the log since
+  restore the same moment), or a log file on the way that is missing,
   damaged, or does not end where the next one says it ended;
 - a database of the target's name that exists, without `--replace`;
 - a server started without `DATABASE_ARCHIVE`.
@@ -494,9 +499,10 @@ exactly what was asked for:
 ### Checking the archive
 
 `database archive` reads every base and every log file of every history
-(or of the one named), verifies each base's checksum, each log record's
-checksum, and that each log file ends where the next says it ended, and
-prints what each history holds:
+(or of the one named), verifies each base's checksum and the checksum
+of every page its checkpoint uses, each log record's checksum, and that
+each log file ends where the next says it ended, and prints what each
+history holds:
 
 ```text
 shop.5f0c…e1: base 1, 16384 bytes, taken 2026-11-20T09:00:00.120000Z
@@ -541,6 +547,43 @@ are removed.
 While the archive refuses a database's log, that database cannot be
 dropped or restored over: its last commits would have no other copy.
 A server started while its archive is away starts, and keeps the log.
+
+### When the data file is damaged
+
+A base is a copy of the data file, and the server checks every page the
+file's checkpoint uses as it copies. A page that is not the one that
+was written (a flipped bit, a page the disk gave back from another
+time and that no longer checks) stops the base:
+
+```text
+database: archive: the data file of database "shop" is damaged, and no base is taken of it: page 30 fails its checksum. Nothing the archive holds of shop.5f0c…e1 is removed while that is so: a base from before the damage, with the log since, restores the database (`database recover`)
+```
+
+`database base` fails with the same words, and `database stats` shows
+them for as long as it is so. Nothing else is refused: commits go on,
+and the log goes to the archive as ever. What changes is that **the
+archive stops letting go of what is old**. A base that could not be
+taken stands in for nothing, and the bases and log files the archive
+holds are then the only whole copy of the database there is. They are
+enough: the log says what was committed, row by row, so a base from
+before the damage and the log since make the damaged page again.
+
+```sh
+database check                          # which page, of which database
+database recover shop --replace         # the database, whole, to its last archived commit
+```
+
+`recover --replace` gives the database as of the archive's end, which is
+behind the running server by what "How far behind the archive is" says:
+run `database checkpoint` first, which hands the archive the log up to
+that moment and does not need the damaged page. The server looks at the
+file again when a base is next asked for, and by itself once an hour:
+a damaged page that the database has since written anew (every write
+makes its pages anew) is no longer part of it.
+
+Postgres does the same when its data checksums are on (the default from
+version 18): `pg_basebackup` stops with `checksum verification failed`.
+`DURABILITY.md` has both, run side by side.
 
 ### What to keep, and what it costs
 
@@ -681,6 +724,50 @@ costs availability and not commits.
   every acknowledged commit and no part of anything else. A database
   that was being created, dropped or restored over is there whole, as it
   was before or as it was to be.
+- **A request that panics inside a commit or a checkpoint** stops that
+  database as a disk error there does: it answers `Unavailable` to
+  every write until the server is restarted, reads go on, and the other
+  databases are not touched. The server says so once:
+
+  ```text
+  database: "shop": a panic inside a commit: the database takes no more writes until the server is restarted, and then holds every commit that was acknowledged
+  ```
+
+  A panic is a bug in the server, or in what it runs on, and should be
+  reported; what this buys is that the bug costs a restart and no
+  commit. The files are what was written to them, and the restart
+  decides from them what was committed.
+- **A damaged copy of a data file's header.** The file begins with two
+  copies of the page that says which checkpoint it is at, and between
+  checkpoints both say the same. A start that finds one that does not
+  check starts from the other, writes the damaged one again, and says
+  so:
+
+  ```text
+  database: "shop": the first copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page). If a build from before both copies were written alike last checkpointed this file, the other copy may be an older checkpoint than the one that was damaged: compare the database with its archive or a dump
+  ```
+
+  Nothing is lost by it in a file this build has checkpointed or
+  started on before. It is a reason to run `database check`: a disk
+  that damaged that page may have damaged others. The line's second
+  sentence is for the one start it cannot vouch for: the first with
+  this build, of a file whose other copy an earlier build left at the
+  checkpoint before. If that is this start, look at the database before
+  it is written to. After it, the two copies are alike.
+- **A log that ends in something that is not a record.** After a power
+  cut the log's last write may be torn, and a start drops the torn
+  tail: nobody was told of those commits. It says what it dropped:
+
+  ```text
+  database: "shop": log file 12 ends at byte 20931 with something that is not a whole record, and the 44605 bytes after that, 312 of them written to, are taken for the tail a stop tore: no commit in them was acknowledged, unless the disk has damaged a record since it was synced
+  ```
+
+  A few hundred bytes written beyond the end is a torn commit or two.
+  Many kilobytes are commits that were whole, behind a record the disk
+  has damaged since: they were acknowledged, and they are gone from the
+  database, as they would be from a Postgres that met the same record
+  (`DURABILITY.md`). With an archive, `database recover` has every
+  commit up to the last log file it was handed.
 - **A disk that reports a sync it has not done** (a write cache that
   acknowledges a flush and loses power) can lose acknowledged commits,
   and no server can prevent it. What the server does is notice. A log
@@ -725,6 +812,13 @@ of its commit. Builds from before the archive do not know that record
 either, and refuse to start on a log that holds one: the same clean
 stop empties the logs. Nothing else in the data directory differs, and
 the archive directory is not read by a server started without it.
+
+A data file's header is two pages, and since both are written at each
+checkpoint they hold the same one. Nothing in the pages differs from
+what earlier builds wrote: such a build reads the file as it reads its
+own, and goes back to writing one page a checkpoint. Bases in the
+archive are as they were too; what is new is that their pages are
+checked when they are written and read.
 
 A database with a column that keeps the start of its large values in
 its rows (`keep_start`, `CLIENT.md`) is stored in a form that a build

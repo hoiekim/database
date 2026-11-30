@@ -14,7 +14,9 @@
 //! header page names the catalog and the free list of one version. What
 //! was committed since is in the log (`wal.rs`) and replayed on open. A
 //! checkpoint writes every dirty page, then the catalog and the free list
-//! of the version it captured, syncs, and only then switches the header.
+//! of the version it captured, syncs, and only then switches the header:
+//! one copy of it, synced, and then the other, so that between
+//! checkpoints both copies are the same one (`write_headers`).
 //! Writing a page early is always safe, because a new page takes a number
 //! that the last checkpoint does not use.
 //!
@@ -246,6 +248,168 @@ fn chain_pages_needed(len: usize) -> usize {
     len.div_ceil(CHAIN_PAYLOAD)
 }
 
+/// Reads bytes of a data file at an offset: the file itself, or a copy of
+/// one being read through.
+pub type ReadAt<'a> = &'a dyn Fn(&mut [u8], u64) -> std::io::Result<()>;
+
+/// The two copies of a data file's header, each as far as it was read: a
+/// copy the file is too short to hold, or whose bytes do not check, is
+/// `None`. A copy that cannot be read may be the newer one, so a read
+/// that fails is returned as the error it is.
+fn read_headers(read: ReadAt) -> Result<[Option<Meta>; 2]> {
+    Ok(read_copies(read)?.0)
+}
+
+/// `read_headers`, and which copy holds bytes that do not check, if one
+/// does: something was written there and is not a header now. A copy
+/// that is not there at all, or is the blank page some builds left
+/// second in a file that has had no checkpoint, is neither.
+fn read_copies(read: ReadAt) -> Result<([Option<Meta>; 2], Option<usize>)> {
+    let mut copies = [None, None];
+    let mut unchecked = None;
+    for (slot, copy) in copies.iter_mut().enumerate() {
+        let mut page = vec![0u8; PAGE_SIZE];
+        match read(&mut page, (slot * PAGE_SIZE) as u64) {
+            Ok(()) => {
+                *copy = Meta::decode(&page);
+                if copy.is_none() && page.iter().any(|byte| *byte != 0) {
+                    unchecked = Some(slot);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok((copies, unchecked))
+}
+
+/// Of the header's copies, the one to start from: the newer, or the one
+/// that checks.
+fn newest(copies: &[Option<Meta>; 2]) -> Result<&Meta> {
+    let [first, second] = copies;
+    match (first, second) {
+        (Some(first), Some(second)) if second.counter > first.counter => Ok(second),
+        (Some(meta), _) | (None, Some(meta)) => Ok(meta),
+        (None, None) => Err(Error::corrupt("neither copy of the data file's header is valid")),
+    }
+}
+
+/// Reads one of a checkpoint's two chains, the catalog or the free list:
+/// its bytes, and the pages that hold them.
+fn read_chain(read: ReadAt, head: PageId, len: u64, next_page: PageId) -> Result<(Vec<u8>, Vec<PageId>)> {
+    let mut data = Vec::with_capacity(len.min(1 << 24) as usize);
+    let mut pages = Vec::new();
+    let mut id = head;
+    while id != NO_PAGE {
+        let mut page = vec![0u8; PAGE_SIZE];
+        // A header that names a page the file does not have is damage,
+        // like a page that fails its checksum, and not a failing disk.
+        read(&mut page, u64::from(id) * PAGE_SIZE as u64).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => Error::corrupt(format!("page {id} of the checkpoint lies beyond the end of the data file")),
+            _ => Error::Io(e),
+        })?;
+        if !verify(&page) || kind(&page) != KIND_CHAIN {
+            return Err(Error::corrupt(format!("page {id} of the checkpoint is damaged")));
+        }
+        let used = get_u32(&page, 12) as usize;
+        if used > CHAIN_PAYLOAD || pages.len() > next_page as usize {
+            return Err(Error::corrupt(format!("page {id} of the checkpoint is malformed")));
+        }
+        data.extend_from_slice(&page[HEADER..HEADER + used]);
+        pages.push(id);
+        id = get_u32(&page, 8);
+    }
+    if data.len() as u64 != len {
+        return Err(Error::corrupt("the checkpoint's catalog or free list has the wrong length"));
+    }
+    Ok((data, pages))
+}
+
+/// The pages a data file's checkpoint names, read off the file as it lies
+/// or off a copy of it: for whoever copies the file, or reads a copy,
+/// without opening it as a database (a base, see `archive.rs`).
+///
+/// A copy of a data file is as good as the pages it was made from. The
+/// file's own readers find a damaged page when they come to it; a copy
+/// is made of all of it at once, damaged pages too, and is then the
+/// thing a damaged database is restored from. So the pages are checked
+/// as they are copied, and again as a copy is read.
+///
+/// Only the pages the checkpoint names must check. The others are
+/// nobody's: a transaction may be writing one while the file is copied,
+/// and one freed long ago holds whatever was last written to it.
+pub struct Named {
+    /// The checkpoint's header.
+    pub meta: Meta,
+    /// A bit for each page of the file, set for a page the checkpoint
+    /// does not name.
+    free: Vec<u64>,
+}
+
+impl Named {
+    /// Reads the checkpoint of a data file whose first `len` bytes are
+    /// that checkpoint's: the newer of its header's copies that checks,
+    /// and its free list.
+    pub fn read(read: ReadAt, len: u64) -> Result<Named> {
+        let copies = read_headers(read)?;
+        let meta = newest(&copies)?.clone();
+        if u64::from(meta.next_page) * PAGE_SIZE as u64 != len {
+            return Err(Error::corrupt(format!("its header is of a checkpoint of {} pages, and it holds {len} bytes", meta.next_page)));
+        }
+        let (free_bytes, _) = read_chain(read, meta.freelist, meta.freelist_len, meta.next_page)?;
+        let mut free = vec![0u64; (meta.next_page as usize).div_ceil(64)];
+        for id in free_bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())) {
+            if id < FIRST_DATA_PAGE || id >= meta.next_page {
+                return Err(Error::corrupt(format!("the checkpoint's free list names page {id}, of {} in the file", meta.next_page)));
+            }
+            free[id as usize / 64] |= 1 << (id % 64);
+        }
+        Ok(Named { meta, free })
+    }
+
+    /// Checks the pages in `bytes`, which are whole pages that lie at
+    /// `offset` of the file: each that the checkpoint names must be the
+    /// page that was written.
+    pub fn check(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        debug_assert!(offset.is_multiple_of(PAGE_SIZE as u64) && bytes.len().is_multiple_of(PAGE_SIZE));
+        let first = (offset / PAGE_SIZE as u64) as usize;
+        for (i, page) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
+            let id = first + i;
+            // The header's copies were read above, and one may not check.
+            let named = id >= FIRST_DATA_PAGE as usize && self.free.get(id / 64).is_some_and(|bits| bits & (1 << (id % 64)) == 0);
+            if named && !verify(page) {
+                return Err(Error::corrupt(format!("page {id} fails its checksum")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Writes a checkpoint's header to both of its copies, each synced before
+/// the next is touched: first the copy whose turn it is, which leaves the
+/// checkpoint before it in the other until this one is on disk, and then
+/// the other.
+///
+/// At rest the two copies are therefore the same checkpoint. A copy that
+/// is found not to check is then one of two things, and in both the
+/// other copy is the one to start from: a checkpoint that a stop cut
+/// short while its first copy was written, which leaves the checkpoint
+/// before it, whole and with its log; or a copy damaged since it was
+/// written, which leaves the same checkpoint. Were the checkpoint before
+/// it left in the other copy for good, a start could not tell the second
+/// from the first, and would take a checkpoint whose log is long gone:
+/// the database as it stood then, with every commit since silently
+/// missing.
+fn write_headers(file: &dyn File, meta: &Meta) -> std::io::Result<()> {
+    let page = meta.encode();
+    let turn = meta.counter % 2;
+    for slot in [turn, 1 - turn] {
+        file.write_at(&page, slot * PAGE_SIZE as u64)?;
+        file.sync()?;
+    }
+    Ok(())
+}
+
 /// Lays `data` out over the given pages, each naming the next.
 fn build_chain(data: &[u8], ids: &[PageId]) -> Vec<(PageId, Vec<u8>)> {
     let mut out = Vec::with_capacity(ids.len());
@@ -264,14 +428,16 @@ impl Store {
     pub fn create(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, uuid: [u8; 16], limits: Limits) -> Result<Store> {
         let meta = Meta { counter: 0, version: 0, catalog: NO_PAGE, catalog_len: 0, freelist: NO_PAGE, freelist_len: 0, next_page: FIRST_DATA_PAGE, wal_gen: 1, uuid };
         file.set_len(0)?;
+        // Both copies of the header, as a checkpoint leaves them.
         file.write_at(&meta.encode(), 0)?;
-        file.write_at(&vec![0u8; PAGE_SIZE], PAGE_SIZE as u64)?;
+        file.write_at(&meta.encode(), PAGE_SIZE as u64)?;
         file.sync()?;
         Ok(Store::assemble(file, cache, id, meta, Vec::new(), Vec::new(), limits))
     }
 
     /// Opens a data file as of its last checkpoint. Returns the store, its
-    /// header and the catalog the checkpoint stored.
+    /// header, the catalog the checkpoint stored, and which copy of the
+    /// header did not check, if one did not.
     ///
     /// Of the two header copies the newer valid one is taken, and a copy
     /// is passed over only for what was read of it: bytes that do not
@@ -279,53 +445,24 @@ impl Store {
     /// may be the newer one. The older would then be a checkpoint whose
     /// log is gone, and the file would be cut back to its length below:
     /// so a read that fails is returned as the error it is.
-    pub fn open(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, limits: Limits) -> Result<(Store, Meta, Vec<u8>)> {
-        let mut best: Option<Meta> = None;
-        for slot in 0..2u64 {
-            let mut page = vec![0u8; PAGE_SIZE];
-            match read_exact_at(&*file, &mut page, slot * PAGE_SIZE as u64) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => continue,
-                Err(e) => return Err(Error::Io(e)),
-            }
-            if let Some(meta) = Meta::decode(&page) {
-                if best.as_ref().is_none_or(|b| meta.counter > b.counter) {
-                    best = Some(meta);
-                }
-            }
-        }
-        let meta = best.ok_or_else(|| Error::corrupt("neither copy of the data file's header is valid"))?;
-        let read_chain = |head: PageId, len: u64| -> Result<(Vec<u8>, Vec<PageId>)> {
-            let mut data = Vec::with_capacity(len as usize);
-            let mut pages = Vec::new();
-            let mut id = head;
-            while id != NO_PAGE {
-                let mut page = vec![0u8; PAGE_SIZE];
-                // A header that names a page the file does not have is
-                // damage, like a page that fails its checksum, and not
-                // a failing disk.
-                read_exact_at(&*file, &mut page, u64::from(id) * PAGE_SIZE as u64).map_err(|e| match e.kind() {
-                    std::io::ErrorKind::UnexpectedEof => Error::corrupt(format!("page {id} of the checkpoint lies beyond the end of the data file")),
-                    _ => Error::Io(e),
-                })?;
-                if !verify(&page) || kind(&page) != KIND_CHAIN {
-                    return Err(Error::corrupt(format!("page {id} of the checkpoint is damaged")));
-                }
-                let used = get_u32(&page, 12) as usize;
-                if used > CHAIN_PAYLOAD || pages.len() > meta.next_page as usize {
-                    return Err(Error::corrupt(format!("page {id} of the checkpoint is malformed")));
-                }
-                data.extend_from_slice(&page[HEADER..HEADER + used]);
-                pages.push(id);
-                id = get_u32(&page, 8);
-            }
-            if data.len() as u64 != len {
-                return Err(Error::corrupt("the checkpoint's catalog or free list has the wrong length"));
-            }
-            Ok((data, pages))
-        };
-        let (catalog, mut chain_pages) = read_chain(meta.catalog, meta.catalog_len)?;
-        let (free_bytes, free_chain) = read_chain(meta.freelist, meta.freelist_len)?;
+    ///
+    /// A copy that was read and does not check is passed over, and that
+    /// is safe in a file whose last checkpoint was written to both
+    /// (`write_headers`): the other is then that checkpoint, or the one
+    /// before with its log. It is not known to be safe in a file last
+    /// checkpointed by a build that wrote the copies in turn. There the
+    /// other copy may be the checkpoint before a copy that was whole and
+    /// has been damaged since, its log long removed; nothing in the
+    /// file says which build wrote it, and what cannot be told apart is
+    /// not refused here but said, by whoever opens the database, with
+    /// the copy this returns. From this open on the file is of the
+    /// first kind.
+    pub fn open(file: Arc<dyn File>, cache: Arc<PageCache>, id: u32, limits: Limits) -> Result<(Store, Meta, Vec<u8>, Option<usize>)> {
+        let read: ReadAt = &|buf, at| read_exact_at(&*file, buf, at);
+        let (copies, unchecked) = read_copies(read)?;
+        let meta = newest(&copies)?.clone();
+        let (catalog, mut chain_pages) = read_chain(read, meta.catalog, meta.catalog_len, meta.next_page)?;
+        let (free_bytes, free_chain) = read_chain(read, meta.freelist, meta.freelist_len, meta.next_page)?;
         chain_pages.extend(free_chain);
         let free: Vec<PageId> = free_bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         // The header may have come from the system's cache without ever
@@ -337,41 +474,34 @@ impl Store {
         // If it was on disk, this writes what is there, and no tear of
         // that changes anything; if it was not, this is the checkpoint's
         // own last step, made at last or torn like any other.
-        file.write_at(&meta.encode(), (meta.counter % 2) * PAGE_SIZE as u64)?;
-        file.sync()?;
+        //
+        // Both copies are written, in the order a checkpoint writes
+        // them. The other copy may hold the checkpoint before this (the
+        // stop came between the two writes), may not check, or was
+        // written by a build that kept the checkpoint before in it.
+        // Whichever is written first, the copy this was read from is
+        // whole on disk or is whole again before the second is touched.
+        // From here on both are this checkpoint.
+        write_headers(&*file, &meta)?;
         // Whatever lies beyond the checkpoint's last page was written by
         // transactions the log will replay; drop it.
         let end = u64::from(meta.next_page) * PAGE_SIZE as u64;
         if file.len()? > end {
             file.set_len(end)?;
         }
-        Ok((Store::assemble(file, cache, id, meta.clone(), free, chain_pages, limits), meta, catalog))
+        Ok((Store::assemble(file, cache, id, meta.clone(), free, chain_pages, limits), meta, catalog, unchecked))
     }
 
     /// Gives a data file that nothing has open another uuid: a new
     /// history, which no log file of the old one is taken for (see
     /// `archive.rs`). The checkpoint is otherwise as it was, written as
-    /// the next one is, to the other copy of the header: a crash leaves
-    /// the file with one uuid or the other.
+    /// the next one is, to one copy of the header and then the other: a
+    /// crash leaves the file with one uuid or the other.
     pub fn rebrand(file: &dyn File, uuid: [u8; 16]) -> Result<()> {
-        let mut best: Option<Meta> = None;
-        for slot in 0..2u64 {
-            let mut page = vec![0u8; PAGE_SIZE];
-            match read_exact_at(file, &mut page, slot * PAGE_SIZE as u64) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => continue,
-                Err(e) => return Err(Error::Io(e)),
-            }
-            if let Some(meta) = Meta::decode(&page) {
-                if best.as_ref().is_none_or(|b| meta.counter > b.counter) {
-                    best = Some(meta);
-                }
-            }
-        }
-        let meta = best.ok_or_else(|| Error::corrupt("neither copy of the data file's header is valid"))?;
-        let meta = Meta { counter: meta.counter + 1, uuid, ..meta };
-        file.write_at(&meta.encode(), (meta.counter % 2) * PAGE_SIZE as u64)?;
-        file.sync()?;
+        let copies = read_headers(&|buf, at| read_exact_at(file, buf, at))?;
+        let meta = newest(&copies)?;
+        let meta = Meta { counter: meta.counter + 1, uuid, ..meta.clone() };
+        write_headers(file, &meta)?;
         Ok(())
     }
 
@@ -413,6 +543,23 @@ impl Store {
     /// Reads the data file's bytes as they lie, for a copy of it.
     pub fn read_file(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         read_exact_at(&*self.file, buf, offset)
+    }
+
+    /// The pages the checkpoint on disk names, read off the file: for a
+    /// copy of the file as of that checkpoint. The caller holds the next
+    /// checkpoint off, so that nothing it reads here, or then copies of
+    /// those pages, is written meanwhile.
+    ///
+    /// What the file says must be what was written to it: a header that
+    /// checks and is of another checkpoint is a file some other hand has
+    /// been at, or a disk that gave back an older page.
+    pub fn named(&self) -> Result<Named> {
+        let meta = self.meta();
+        let named = Named::read(&|buf, at| self.read_file(buf, at), u64::from(meta.next_page) * PAGE_SIZE as u64)?;
+        if named.meta != meta {
+            return Err(Error::corrupt(format!("its header on disk is of checkpoint {}, and checkpoint {} was written to it", named.meta.counter, meta.counter)));
+        }
+        Ok(named)
     }
 
     fn check_failed(&self) -> Result<()> {
@@ -762,11 +909,14 @@ impl Store {
             self.write_page(*id, page)?;
         }
         self.sync()?;
-        // The header copies alternate, so a torn write leaves the other.
-        let slot = capture.meta.counter % 2;
+        // The header, to both of its copies. The first to be written is
+        // the one whose turn it is, so a torn write of it leaves the
+        // checkpoint before this one in the other, with the log that
+        // leads on from it still there; once it is on disk the other is
+        // written too, and nothing of the checkpoint before is let go
+        // of until then: its pages below, its log by whoever called.
         self.check_failed()?;
-        self.file.write_at(&capture.meta.encode(), slot * PAGE_SIZE as u64).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
-        self.sync()?;
+        write_headers(&*self.file, &capture.meta).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
 
         // The written pages move to the cache before the checkpoint counts
         // as durable: until then none of their numbers can be released
@@ -1203,6 +1353,132 @@ mod tests {
         let mut buf = vec![0u8; PAGE_SIZE];
         buf[HEADER..].fill(byte);
         buf
+    }
+
+    #[test]
+    fn a_checkpoint_cut_at_any_step_leaves_it_or_the_one_before_and_never_an_older() {
+        use crate::vfs::{sectors, Fate};
+        let vfs = MemVfs::new();
+        let path = std::path::Path::new("/d/test.db");
+        let cache = || Arc::new(PageCache::new(1 << 20));
+        let store = Arc::new(Store::create(vfs.open(path, true).unwrap(), cache(), 1, [7; 16], Limits::default()).unwrap());
+        vfs.sync_dir(std::path::Path::new("/d")).unwrap();
+        // A commit of one page, and a checkpoint of it.
+        let checkpoint = |version: u64| {
+            let mut writer = Writer::new(store.clone());
+            writer.alloc(page_of(version as u8)).unwrap();
+            writer.commit(version).unwrap();
+            store.publish(version);
+            let capture = store.capture(version, &[version as u8; 100], 1).unwrap();
+            store.write_checkpoint(capture).unwrap();
+            store.meta()
+        };
+        let first = checkpoint(1);
+        let second = checkpoint(2);
+        // At rest, both copies of the header are the newest checkpoint.
+        let file = vfs.open(path, false).unwrap();
+        let copies = read_headers(&|buf, at| read_exact_at(&*file, buf, at)).unwrap();
+        assert_eq!(copies, [Some(second.clone()), Some(second.clone())]);
+        // The file as a build from before that leaves it: the newest
+        // checkpoint in one copy, and the one before it in the other,
+        // whose log is long gone.
+        file.write_at(&first.encode(), (first.counter % 2) * PAGE_SIZE as u64).unwrap();
+        file.sync().unwrap();
+
+        let disk = vfs.snapshot();
+        vfs.start_journal();
+        let third = checkpoint(3);
+        let journal = vfs.take_journal();
+        let headers = journal.iter().filter(|entry| entry.written().is_some_and(|(offset, _)| offset < 2 * PAGE_SIZE as u64)).count();
+        assert_eq!(headers, 2, "a checkpoint writes both copies of the header");
+        let mut found = [0usize; 2];
+        for n in 0..=journal.len() {
+            let last = n.checked_sub(1).map(|i| &journal[i]);
+            let mut images = vec![("nothing lost".to_string(), disk.crash_image_with(&mut |_| Fate::Kept)), ("everything unsynced lost".to_string(), disk.crash_image_with(&mut |_| Fate::Lost))];
+            if let Some((entry, (offset, len))) = last.and_then(|entry| Some((entry, entry.written()?))) {
+                let touched = sectors(offset, len);
+                let fates = (1..touched).map(Fate::Torn).chain((0..touched.min(64)).flat_map(|i| [Fate::Sectors(1 << i), Fate::Sectors(!(1 << i))]));
+                for fate in fates {
+                    images.push((format!("the last write {fate:?}"), disk.crash_image_with(&mut |unsynced| if unsynced.op == entry.op.index { fate } else { Fate::Kept })));
+                }
+                // A header's fields lie in its first sector, so a write
+                // torn at its sectors is the old header or the new one,
+                // whole. The copies are two for the write that leaves
+                // neither: a sector the power failed in the middle of.
+                if offset < 2 * PAGE_SIZE as u64 {
+                    let image = disk.crash_image_with(&mut |_| Fate::Kept);
+                    image.corrupt(path, offset + 40);
+                    images.push(("the last write left as a page that does not check".to_string(), image));
+                }
+            }
+            for (how, image) in images {
+                let scene = format!("cut before operation {n} of {}, {how}", journal.len());
+                let (_, meta, catalog, _) = Store::open(image.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap_or_else(|e| panic!("{scene}: {e}"));
+                assert!(meta == second || meta == third, "{scene}: the file opens at version {}", meta.version);
+                assert_eq!(catalog, vec![meta.version as u8; 100], "{scene}");
+                found[(meta == third) as usize] += 1;
+            }
+            if let Some(entry) = journal.get(n) {
+                disk.apply(entry);
+            }
+        }
+        assert!(found[0] > 0 && found[1] > 0, "cuts on both sides of the checkpoint: {found:?}");
+    }
+
+    #[test]
+    fn a_header_copy_that_does_not_check_is_written_again_from_the_other() {
+        let vfs = MemVfs::new();
+        let path = std::path::Path::new("/d/test.db");
+        let cache = || Arc::new(PageCache::new(1 << 20));
+        let store = Arc::new(Store::create(vfs.open(path, true).unwrap(), cache(), 1, [7; 16], Limits::default()).unwrap());
+        vfs.sync_dir(std::path::Path::new("/d")).unwrap();
+        let headers = |vfs: &MemVfs| {
+            let file = vfs.open(path, false).unwrap();
+            read_headers(&|buf, at| read_exact_at(&*file, buf, at)).unwrap()
+        };
+        // A new file has its header twice, like any other.
+        let made = store.meta();
+        assert_eq!(headers(&vfs), [Some(made.clone()), Some(made)]);
+        let mut writer = Writer::new(store.clone());
+        writer.alloc(page_of(1)).unwrap();
+        writer.commit(1).unwrap();
+        store.publish(1);
+        store.write_checkpoint(store.capture(1, b"catalog", 1).unwrap()).unwrap();
+        let meta = store.meta();
+        drop(store);
+        for copy in 0..2usize {
+            let disk = vfs.snapshot();
+            disk.corrupt(path, (copy * PAGE_SIZE + 40) as u64);
+            assert_eq!(headers(&disk)[copy], None);
+            let (_, opened, catalog, unchecked) = Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap();
+            assert_eq!((opened, catalog.as_slice(), unchecked), (meta.clone(), &b"catalog"[..], Some(copy)));
+            assert_eq!(headers(&disk), [Some(meta.clone()), Some(meta.clone())], "copy {copy} is whole again");
+            // And is on disk, not only in the system's memory.
+            assert_eq!(headers(&disk.crash_image_with(&mut |_| crate::vfs::Fate::Lost)), [Some(meta.clone()), Some(meta.clone())]);
+        }
+        // A file that has had no checkpoint, as a build from before
+        // both copies were written made it: its header once, and a blank
+        // page after it. The blank page is not damage, and is filled in.
+        let disk = MemVfs::new();
+        let old = Arc::new(Store::create(disk.open(path, true).unwrap(), cache(), 1, [7; 16], Limits::default()).unwrap());
+        let made = old.meta();
+        drop(old);
+        disk.open(path, false).unwrap().write_at(&vec![0u8; PAGE_SIZE], PAGE_SIZE as u64).unwrap();
+        assert_eq!(headers(&disk), [Some(made.clone()), None]);
+        let (_, opened, _, unchecked) = Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap();
+        assert_eq!((opened, unchecked), (made.clone(), None));
+        assert_eq!(headers(&disk), [Some(made.clone()), Some(made.clone())]);
+        // The same page with something in it that is not a header is.
+        disk.corrupt(path, PAGE_SIZE as u64 + 40);
+        let (_, _, _, unchecked) = Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()).unwrap();
+        assert_eq!(unchecked, Some(1));
+        // Both damaged: there is nothing to start from, and the file is
+        // left as it is.
+        let disk = vfs.snapshot();
+        disk.corrupt(path, 40);
+        disk.corrupt(path, PAGE_SIZE as u64 + 40);
+        assert!(matches!(Store::open(disk.open(path, false).unwrap(), cache(), 2, Limits::default()), Err(Error::Corrupt(_))));
+        assert_eq!(headers(&disk), [None, None]);
     }
 
     #[test]

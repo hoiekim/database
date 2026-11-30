@@ -38,7 +38,10 @@
 //! bytes. It is copied while the server runs, with checkpoints held off:
 //! nothing a checkpoint names is written again before the next one, so
 //! the bytes copied are that checkpoint, whatever transactions write
-//! meanwhile to pages it does not name.
+//! meanwhile to pages it does not name. Each page the checkpoint names
+//! is checked as it is copied, and again whenever a base is read: the
+//! trailer's CRC says the base is the bytes that were copied, and only
+//! the pages say those were not a damaged data file's.
 //!
 //! **A log file's copy** is its header and its records: the room the file
 //! was grown by is left out, and so is a tail a crash tore, which was
@@ -74,6 +77,7 @@ use std::sync::Arc;
 use database_protocol::time::format_timestamp;
 
 use crate::error::{Error, Result};
+use crate::store::{Named, ReadAt};
 use crate::vfs::{read_exact_at, File, Vfs};
 use crate::wal::{self, Commit, End, Replayed};
 
@@ -259,7 +263,18 @@ impl Archive {
         let writing = dir.join(format!("{name}{WRITING}"));
         let file = self.vfs.open(&writing, true)?;
         file.set_len(0)?;
-        write(&*file)?;
+        if let Err(e) = write(&*file) {
+            // Not the archive's failure: what was to be copied is
+            // damaged where it lies (`put_base`). The part that was
+            // written is taken away again, as well as that can be done.
+            // The next try is made at another checkpoint and so under
+            // another name, and would leave its own beside this one.
+            if matches!(e, Error::Corrupt(_)) {
+                drop(file);
+                let _ = self.vfs.remove(&writing);
+            }
+            return Err(e);
+        }
         file.sync()?;
         drop(file);
         self.vfs.rename(&writing, &dir.join(name))?;
@@ -311,14 +326,27 @@ impl Archive {
     }
 
     /// Writes a base: `len` bytes that `read` gives, and the trailer.
-    pub fn put_base(&self, history: &str, generation: u64, time: i64, len: u64, read: &dyn Fn(&mut [u8], u64) -> std::io::Result<()>) -> Result<()> {
+    ///
+    /// `named` is the checkpoint those bytes are, and every page it
+    /// names is checked on its way: a page that is not the one that was
+    /// written stops the base, which is then not in the archive. The
+    /// trailer's checksum is of the bytes as they were read, and would
+    /// answer for a damaged page as for any other.
+    pub fn put_base(&self, history: &str, generation: u64, time: i64, len: u64, read: ReadAt, named: &Named) -> Result<()> {
         self.put(history, &base_file(generation), &mut |out| {
             let mut hasher = crc32fast::Hasher::new();
             let mut buf = vec![0u8; CHUNK];
             let mut at = 0u64;
             while at < len {
                 let n = (len - at).min(CHUNK as u64) as usize;
-                read(&mut buf[..n], at)?;
+                // A file that ends before its checkpoint does is damage
+                // of the file, like a page that does not check, and is
+                // not the disk failing to read.
+                read(&mut buf[..n], at).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof => Error::corrupt(format!("it ends within the {n} bytes at {at}, before the end of its checkpoint's {len}")),
+                    _ => Error::Io(e),
+                })?;
+                named.check(at, &buf[..n])?;
                 hasher.update(&buf[..n]);
                 out.write_at(&buf[..n], at)?;
                 at += n as u64;
@@ -421,10 +449,22 @@ impl Archive {
     }
 
     /// Reads a base whole, giving its bytes to `out` in order if there
-    /// is one, and fails if they are not the bytes that were written.
+    /// is one, and fails if they are not the bytes that were written, or
+    /// were written of a data file that was damaged.
+    ///
+    /// The first is the archive's damage, and the trailer's checksum
+    /// says it. The second is a base from before bases were checked as
+    /// they were written (`put_base`): its bytes are the ones it was
+    /// given, and among them is a page the data file's checkpoint names
+    /// that is not the page the engine wrote. Only the pages can say
+    /// that, so they are checked here too, each time a base is read.
     pub fn copy_base(&self, history: &str, base: &Base, out: Option<&dyn File>) -> Result<()> {
         let name = base_file(base.generation);
         let file = self.open(history, &name)?;
+        // What the base's pages say is kept until its own checksum has
+        // answered for its bytes: a base damaged in the archive may say
+        // anything of its pages.
+        let mut pages = Named::read(&|buf, at| read_exact_at(&*file, buf, at), base.len);
         let mut hasher = crc32fast::Hasher::new();
         let mut buf = vec![0u8; CHUNK];
         let mut at = 0u64;
@@ -432,6 +472,9 @@ impl Archive {
             let n = (base.len - at).min(CHUNK as u64) as usize;
             read_exact_at(&*file, &mut buf[..n], at)?;
             hasher.update(&buf[..n]);
+            if let Some(e) = pages.as_ref().ok().and_then(|named| named.check(at, &buf[..n]).err()) {
+                pages = Err(e);
+            }
             if let Some(out) = out {
                 out.write_at(&buf[..n], at)?;
             }
@@ -440,7 +483,18 @@ impl Archive {
         if hasher.finalize() != base.crc {
             return Err(damaged(format!("{name} of {history} in the archive is damaged: its bytes are not the ones that were written")));
         }
-        Ok(())
+        match pages {
+            Ok(_) => Ok(()),
+            // The disk, not the base.
+            Err(Error::Io(e)) => Err(Error::Io(e)),
+            Err(e) => Err(damaged(format!(
+                "{name} of {history} in the archive was taken of a damaged data file, and holds the damage: {}. A base before it and the log files since restore the same moments: remove this one from the archive to restore from those",
+                match &e {
+                    Error::Corrupt(what) => what.clone(),
+                    other => other.to_string(),
+                }
+            ))),
+        }
     }
 
     /// Reads an archived log file, calling `on_commit` with each commit.
@@ -587,6 +641,10 @@ pub struct Progress {
     /// Why the last attempt to remove what is old failed, if it did.
     /// The log is in the archive all the same: this refuses nothing.
     pub unremoved: Option<String>,
+    /// When a base was last refused because the data file it would be
+    /// a copy of is damaged, and how. Finding that out reads the file,
+    /// so it is not looked for again at every checkpoint.
+    pub damaged: Option<(std::time::Instant, String)>,
 }
 
 /// The time before which the archive lets go, for one that keeps
@@ -598,6 +656,6 @@ pub fn horizon(keep: std::time::Duration) -> i64 {
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None }
+        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None, damaged: None }
     }
 }
