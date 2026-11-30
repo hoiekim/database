@@ -9,6 +9,12 @@ database create <name>               create a database; its password from DATABA
 database drop <name>
 database password <name>             change a database's password
 database list
+database role create <database> <role>               make a role; its password from DATABASE_PASSWORD
+database role password <database> <role>             change a role's password
+database role drop <database> <role>
+database role grant <database> <role> <rights> [table]    rights: read,insert,update,delete,schema; write; all
+database role revoke <database> <role> <rights> [table]   with no table: on every table
+database role list <database>
 database dump [name...] > file       every database, or the named ones, to stdout
 database restore [--replace] < file  load a dump from stdin
 database check                       verify every database's files
@@ -28,6 +34,7 @@ database stats
 | `DATABASE_SOCKET` | (none) | a Unix domain socket to listen on as well (see "On the same host") |
 | `DATABASE_CACHE_MB` | `32` | memory for cached pages (see "Memory") |
 | `DATABASE_SLOW_MS` | (none) | log every statement that takes this many milliseconds or more (see "Checking") |
+| `DATABASE_PLAN` | `on` | `off`: a query that names no way in reads its whole table, where the server would otherwise choose a range for it (see "Checking") |
 
 It recovers every database in the data directory, then listens. On
 `SIGTERM` or `SIGINT` it stops taking connections, lets requests in
@@ -118,6 +125,107 @@ The protocol is not encrypted and a database's password crosses the
 network as it is. Keep the server on a private network and do not
 publish the port beyond loopback.
 
+## Roles
+
+A database's own password may do anything in it. Where that is more
+than a user of the database should have (a reporting job that should
+only read, a service that should only file events), give it a role: a
+name with a password of its own, and rights on tables.
+
+```sh
+DATABASE_PASSWORD=<password> database role create shop reporting
+database role grant shop reporting read                  # every table, those made later too
+DATABASE_PASSWORD=<password> database role create shop intake
+database role grant shop intake insert events            # one table
+database role list shop
+```
+
+The user then connects with `?role=`, and the role's password where the
+database's was:
+
+```text
+database://shop:<password>@database:5454?role=reporting
+```
+
+- **The rights** are `read`, `insert`, `update`, `delete` and `schema`;
+  `write` stands for the middle three and `all` for every one. A role
+  holds them on single tables, or on every table. What each statement
+  needs is listed in `PROTOCOL.md`, "Roles". The ones that surprise:
+  an update or a delete needs `read` as well, since it finds its rows by
+  what they hold; a row that points at another table needs `read` there,
+  since the check says whether the key exists; and a delete needs the
+  right to do what it sets off in the tables that point at its own.
+- **A revoke is in force when the command returns**, for every
+  connection, statements they keep prepared included. A role's
+  transaction that was reading is ended, and one that holds the write
+  lock delays the revoke until it ends.
+- **A right held on every table is taken from every table.** `revoke
+  shop reporting read orders` is refused while `reporting` holds `read`
+  on all: revoke it everywhere, then grant the tables it is to keep.
+- **Only the database's password and the administrator's change
+  roles.** A role cannot grant, checkpoint, check, see `stats` or dump,
+  whatever it holds.
+- **Dropping a table drops the rights on it.** A table made again
+  under the name starts with none.
+- **Roles are in the database's files**, not in `ACCESS`: a dump
+  carries them, a restore brings them back with their passwords, and
+  dropping the database drops them.
+- **A database with no roles is unchanged**, on disk and on the wire.
+
+### A role that only reads, for an agent
+
+What a debugging agent or a reporting job should be given: the right to
+read, on one table or on a whole database, and nothing else.
+
+```sh
+# A password nobody chose: 32 random bytes.
+export DATABASE_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -d '/+=')
+
+database role create shop agent
+database role grant shop agent read orders       # one table
+# or, in place of the line above:
+database role grant shop agent read              # every table of shop, those made later too
+database role list shop
+```
+
+The agent connects as the role, with that password:
+
+```text
+Rust        Client::connect_url("database://shop:<password>@database:5454?role=agent")
+TypeScript  Client.connect("database://shop:<password>@database:5454?role=agent")
+Python      Client.connect("database://shop:<password>@database:5454?role=agent")
+```
+
+With that role the agent reads the tables it was granted, sees only those in
+`describe`, and is refused everything else with `AccessDenied`: every
+write, every other table, `dump`, `check`, `stats`, `checkpoint`, named
+locks, and any change of roles.
+
+When it is done:
+
+```sh
+database role revoke shop agent read orders      # or, for every table: database role revoke shop agent read
+database role drop shop agent
+```
+
+The revoke is in force when the command returns, for the connections the
+agent has open too; the drop then refuses the role at its next statement
+and at every new connection.
+
+**A role's password must be a long random secret**, as above, which is
+what a program is given. It is stored as a salted SHA-256, as a
+database's password is: enough for a secret nobody can guess, and not
+for one a person chose, which a copy of the data directory or of a dump
+would let someone try at a billion guesses a second.
+
+A database that has roles is stored in a form that a build from before
+roles does not read: such a build refuses to start on the directory
+(`the stored catalog is of an unknown version`, or `a log record holds
+an unknown operation 10`), and refuses a dump of such a database (`a
+record of an unknown kind`), rather than serve it to its one password
+with the roles forgotten. To go back to such a build, drop the roles
+and stop the server in good order first.
+
 A rolling deploy runs two copies of an application against one database
 for a moment. Both work: the server takes any number of connections,
 writers take turns, and a migration lock (`db.lock("shop.migrate")`)
@@ -174,11 +282,12 @@ docker rm -f drill
 - `database stats`: per database, its version, pages, free pages, log
   size, and counts of commits, syncs of the log (commits over syncs is
   how many commits each sync covered), and disk reads and writes; then
-  how the commits of optimistic transactions went: as they stood, run again
-  beside another's commit, or in conflict (and so run again by their
-  client); then the requests received since the server started. Many
-  conflicts mean transactions that read and write the same rows: see
-  `PERFORMANCE.md`.
+  how many pages the cache holds, and the memory held for pages and how
+  much of it is free (see "Memory"); then how the commits of optimistic
+  transactions went: as they stood, run again beside another's commit,
+  or in conflict (and so run again by their client); then the requests
+  received since the server started. Many conflicts mean transactions
+  that read and write the same rows: see `PERFORMANCE.md`.
 - `database checkpoint`: writes everything committed into the data
   files now and empties the logs. Never needed; useful before copying
   the files of a stopped server.
@@ -187,11 +296,12 @@ docker rm -f drill
   milliseconds or more:
 
   ```text
-  database: slow: 153 ms, database "shop", client "shop-web": query "mails" by the whole table, filtered, limit 50: read 0 index entries and 98112 rows
+  database: slow: 153 ms, database "shop", client "shop-web": query "mails" by the server's choice, filtered, limit 50: read 0 index entries and 98112 rows; chose "mails" by the whole table
   ```
 
   How long it took, on which database, for which client (the `name` of
-  its URL), what the statement was, and how much it read to answer. The
+  its URL), what the statement was, how much it read to answer, and the
+  ways in the server chose where the statement named none. The
   statement is described by its table, its way in and its clauses,
   never by its values. Names are written quoted and escaped, as the
   client sent them, so each line of the log is one line. For a statement on its own and for a batch the
@@ -201,12 +311,27 @@ docker rm -f drill
   the write lock, and a `commit` line a wait for the disk, or for an
   optimistic transaction's turn and its statements run again (it then
   counts what that second run read). A transaction's first statement,
-  when it brings the begin with it, includes the begin's wait. There is no planner whose choice could be at
-  fault: a statement is slow because of what its own access path made
-  the server read, and the two counts say which it was. This one read
-  the whole table to return 50 rows, and wants an index range. The
-  same counts for any query, slow or not, are `db.explain(query)`
-  (`CLIENT.md`).
+  when it brings the begin with it, includes the begin's wait. A
+  statement is slow because of what its way in made the server read,
+  and the two counts say how much that was. A way in the statement
+  named is run as named (`by index "mails_user_date"`). Where it named
+  none the line says `by the server's choice` and ends with what was
+  chosen: a range of the primary key or of an index, an index `in its
+  order` for a sorted page, or the whole table where no rule gave a
+  range. The choice is made by fixed rules over the filter and the
+  table's definition (`CLIENT.md`, "Reading"), so the same statement
+  takes the same way every time, and a different way means a different
+  schema or values of another kind. This one named no way in, nothing
+  fit its filter, and it read the whole table to return 50 rows: it
+  wants an index. The same counts and ways for any query, slow or not,
+  are `db.explain(query)` (`CLIENT.md`).
+- **Choosing for nobody.** A server started with `DATABASE_PLAN=off`
+  reads the whole table for every query that names no way in, as every
+  server did before it chose. No answer differs either way; what
+  differs is what untuned statements cost. It is there for comparing
+  the two, and for an application that would rather meet a slow
+  statement than have its cost depend on which indexes exist. One
+  statement can ask the same for itself with `Query::whole()`.
 
 ## When the disk fails
 
@@ -248,7 +373,7 @@ costs availability and not commits.
 
 ```text
 <data>/LOCK               held by the running server
-<data>/ACCESS             each database's salted password hash
+<data>/ACCESS             each database's salted password hash (roles are in the database's own files)
 <data>/<name>.db          the data, in 8 KiB pages
 <data>/<name>.wal-<n>     commits since the last checkpoint
 ```
@@ -292,29 +417,41 @@ The server's memory is the page cache plus a part in proportion to it:
 | | With the default 32 MB |
 |---|---|
 | Page cache (`DATABASE_CACHE_MB`), shared by all databases | 32 MB |
-| Committed pages waiting for their checkpoint, per busy database | up to 4 MB |
-| Pages of a transaction in progress, per writer | up to 8 MB |
-| Requests and results in flight | requests over 64 KiB: 4 MB of them decoded at once, and each connection's next request as sent while it waits; results: their size |
+| Committed pages waiting for their checkpoint, per busy database | up to 4 MB, and as many again while a checkpoint writes them |
+| Pages of a transaction in progress, per writer | up to 8 MB; merging full-text segments beside the writers takes as much again |
+| Requests in flight | requests over 64 KiB: 4 MB of them, counted as sent, decoded at once, which take two to three times that once decoded and their texts cut into words; each connection's next request as sent while it waits; results: their size |
+| Memory freed and not yet given back | with the GNU C library, 20 to 30 MB in its per-thread pools under a load of megabyte statements, and the free part of the pages' memory (below) |
+
+Pages, in the cache or outside it, are kept in memory the server maps
+for them alone (on Linux with the GNU C library): a page freed makes
+room for the next, so this memory is never more than the most pages
+held at once, the first three rows of the table, and `database stats`
+shows how much it is and how much of it is free. The rest comes from
+the C library, which keeps a pool for each thread. Every few seconds
+while requests arrive, and as large requests are answered, the server
+hands memory that is free in either back to the system, all but 4 MB of
+the pages'. With the default cache and one database being loaded, then,
+the bound is about 56 MB for pages (32 + 4 + 4 + 8 + 8), about 12 MB for
+large requests, 20 to 30 MB that the C library keeps, and a few
+megabytes of code and thread stacks: about 100 MB.
 
 An idle server with nothing cached holds about 3 MB. Under the
 benchmark's load (`bench/`) it holds 45 to 50 MB once the load has
-passed, and at most 117 to 130 MB while four connections load megabyte
-statements into a table with a full-text index (150 to 171 MB before
-large requests shared a budget): the cache, the requests and their log
-records in flight, and freed memory that the allocator has not yet
-returned. Large requests take turns for 4 MB of memory to be decoded and
-answered in, a request larger than that runs alone, a request waiting
-for its turn is held as it was sent, and the memory each held is
-returned to the system as it is answered (on Linux with the GNU C
-library; elsewhere the budget alone bounds it). A container limit of 128
-MB fits ordinary requests with the default cache, but not quite a bulk
-load of megabyte statements from four connections, which went 2 MB over
-it in one run of six: give that 160 MB, and 192 MB if rows of a megabyte
-and more are common (the load above has rows of 4 kB, and a row is held
-whole), and raise `DATABASE_CACHE_MB` only if `stats` shows many disk
-reads for the working set. A transaction that runs beside other writers
-keeps at most about a megabyte of its own before it takes the write
-lock.
+passed, and at most 81 to 87 MB while four connections load megabyte
+statements into a table with a full-text index (112 to 131 MB before
+pages were kept apart, 150 to 171 MB before large requests shared a
+budget): about 50 MB for pages, 10 to 15 MB of requests and their log
+records in flight, and 20 to 30 MB that the C library's pools keep.
+Large requests take turns for 4 MB of memory to be decoded and answered
+in, a request larger than that runs alone, and a request waiting for its
+turn is held as it was sent. A container limit of 128 MB fits that load
+with the default cache; give 192 MB if rows of a megabyte and more are
+common (the load above has rows of 4 kB, and a row is held whole), and
+raise `DATABASE_CACHE_MB` only if `stats` shows many disk reads for the
+working set, adding to the limit what is added to the cache and half as
+much again for the pages outside it. A transaction that runs beside
+other writers keeps at most about a megabyte of its own before it takes
+the write lock.
 
 The largest single request or result is 256 MiB, and it is held in
 memory while it is handled. A text of tens of megabytes works; a habit

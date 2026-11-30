@@ -288,6 +288,8 @@ fn access(a: &Access) -> Json {
         Access::Search { index, prefix, query, match_prefix } => {
             json!({"kind": "search", "index": index, "prefix": exprs(prefix), "query": expr(query), "match_prefix": match_prefix})
         }
+        // From version 7: no vector of version 2 holds one.
+        Access::Whole => json!({"kind": "whole"}),
     }
 }
 
@@ -405,6 +407,9 @@ fn admin(a: &Admin) -> Json {
         Admin::RestoreBegin { replace } => json!({"kind": "restore_begin", "replace": replace}),
         Admin::RestoreChunk(bytes) => json!({"kind": "restore_chunk", "hex": hex(bytes)}),
         Admin::RestoreEnd => json!({"kind": "restore_end"}),
+        // A request about roles, of a later version: no vector here
+        // holds one.
+        other => unreachable!("{other:?} is not of the vectors' version"),
     }
 }
 

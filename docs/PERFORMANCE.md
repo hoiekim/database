@@ -238,6 +238,57 @@ lookup's 37,800 instructions about 26,000 are the query itself; a sixth
 of all of them is the allocator, which is what "fewer allocations per
 row" under 1 is about. Encoding the rows is untouched.
 
+### Statements nobody tuned: a way in chosen by the server
+
+Every statement of the benchmark names its way in, and the table at the
+top measures those. A statement that names none used to read its whole
+table. The server now reads a range of a key for it where its filter
+gives one (`DESIGN.md`, "Choosing a way in"), and what it answers is
+what it answered. Below are the benchmark's own statements with their
+way in taken out: the session lookup as two filters and a join on an
+equality, the mailbox page as a filter, an `order_by` and a `limit`,
+the count as a filter. Each was run on a server that chooses nothing
+(`DATABASE_PLAN=off`, which is every server before this), on one that
+chooses, and as the benchmark tunes it. What was read is from `explain`
+and does not depend on the machine; the times are `explain`'s too, of a
+second run, on the benchmark's 20,000 sessions and 100,000 mails with
+bodies of 250 bytes (`server/tests/untuned.rs`, with
+`UNTUNED_MAILS=5000`).
+
+| Statement, no way in named | Read with nothing chosen | | Read now | | As tuned | |
+|---|---:|---:|---:|---:|---:|---:|
+| Session lookup with user | 42,000 rows | 11.5 ms | 1 entry, 2 rows | 8 µs | 1 entry, 2 rows | 4 µs |
+| Mailbox page: newest 50 | 100,000 rows | 67 ms | 50 entries, 50 rows | 84 µs | 50 entries, 50 rows | 77 µs |
+| Mailbox page: the 50 after a cursor | 100,000 rows | 56 ms | 50 entries, 50 rows | 120 µs | 50 entries, 50 rows | 77 µs |
+| Count unread of a user's 5,000 mails | 100,000 rows | 47 ms | 5,000 entries, 5,000 rows | 4.6 ms | 5,000 entries, 5,000 rows | 4.6 ms |
+| One mail by a filter on its id | 100,000 rows | 47 ms | 1 row | 3 µs | 1 row | 3 µs |
+
+The untuned statements read what the tuned ones read. The session
+lookup had read every session and, for each, every user; it is now a
+unique index's one entry and a lookup of the user by primary key. The
+page is the index `(user_id, date desc, mail_id)` read in its own order
+until fifty rows are found. What is left between "now" and "as tuned"
+is the look at the filter each time the statement runs, a few
+microseconds: nothing is kept between statements, so there is no plan
+to go stale.
+
+**It costs the tuned statements nothing.** A query that names its way
+in passes one test of its access path and is run as before. The
+instructions the server executes for the benchmark's session lookup,
+which names an index and a key, counted as in "What a request costs"
+(callgrind, one connection, the difference between 60,000 requests and
+20,000):
+
+| | instructions per request |
+|---|---:|
+| Before, measured twice | 33,554 and 33,544 |
+| With the choice in the server, three builds | 33,283, 33,401 and 33,623 |
+
+One build counts the same from run to run; the spread between builds
+is what moving code does to the compiler's inlining, and the figures
+from before lie inside it. The read path's own code is a few
+comparisons longer.
+
 ## Where it is ahead, and why
 
 - **Counting 5,000 rows of a user** (3.1×) and **updating a flag**
@@ -461,6 +512,48 @@ little. The server's CPU time for the load was 47 to 56 s before and 43
 to 55 s after; the trims take part of what was saved (40 to 46 s
 without the budget).
 
+What the peak was made of was then measured, with a counter of the
+bytes in use in the server's allocator, the C library's own account of
+its pools (`mallinfo2`, `malloc_info`) and the process's resident
+memory, sampled every 20 ms during the load (five runs). At its
+highest the process held 113 to 125 MB, of which 43 to 53 MB was in
+use: about 35 MB of pages (private, committed and cached; the cache was
+not full), 3 to 4 MB of words cut ahead, and a few megabytes of decoded
+statements and log records. The C library's pools spanned 134 to 153
+MB, with 80 to 97 MB of it free, in chunks of up to 5 MB in the pools
+of the threads that had run statements. Between trims the
+resident memory climbed by 30 MB in a fifth of a second as writes took
+that free memory again, and fell back at the next trim. Free chunks
+that large are a statement's memory, freed and joined together, which
+the pool cannot give back because pages still in use lie beyond them:
+a page is allocated by the thread that reads or writes it, among the
+statement's short-lived memory, and then stays in the cache. With the
+pools limited to one, the peak was 73 MB, but the load ran slower and
+reads on several connections run at half speed (above); with two, 97
+to 102 MB.
+
+So pages are now taken from memory the server maps for them alone
+(`server/src/memory/pages.rs`): slots of a page's size, and a stack of
+the free ones, with a slot freed taken again before more is mapped, and
+the free ones beyond 4 MB given back to the system when the server
+trims. Over ten runs of the load each, alternating the two builds on
+this machine while it was shared:
+
+| | Most memory held (`VmHWM`) | Server CPU for the load |
+|---|---|---|
+| Before | 111.6, 113.9, 116.1, 118.5, 121.3, 124.4, 124.7, 125.1, 126.7, 131.4 MB | 37.1 to 39.0 s |
+| Pages kept apart | 81.2, 81.3, 82.1, 82.3, 83.1, 83.7, 83.9, 84.8, 85.1, 87.3 MB | 34.6 to 36.6 s |
+
+At the peak (measured as before, in other runs), the pages' memory was
+47 to 49 MB, about 35 MB of it in use, and the C library's pools spanned
+36 to 42 MB, 13 to 15 MB of it in use. On four cores the library makes
+eight pools rather than the six it makes on the three cores these runs
+had; with eight, five runs held 82.1 to 87.3 MB. The peak no longer
+rests on the trims made as large requests are answered: without them it
+was 94 to 96 MB with six pools and 102 MB with eight (two runs each).
+The load's statements a second moved between 6.8 and 14.8 in both builds
+with the machine's other work, and say nothing either way.
+
 Merging beside the writer leaves the data file larger. Stopped as soon
 as the load was over, the server's file held 803 MB: 83,729 pages in
 use and 14,316 free, where it held 665 MB, 73,968 in use and 7,221
@@ -488,6 +581,7 @@ grew by 598 MB and then by 612 MB: 1,800 MB and 1,210 MB in all, with
 | **Hold only what a merge reads**: keep the pages of the segments being merged from being given out again, not every page freed meanwhile | Writers reuse freed pages while a merge runs | Fewer free pages after a load (how many is not measured) | Moderate: the store keeps whole versions, not sets of pages |
 | **Fewer merges dropped**: a writer that merges past 40 segments changes the segments a merge beside it is reading | In the engine-only loads above, 4 of 14 and 10 of 30 merges were dropped and their trees freed | Less work, fewer free pages | Small to moderate: the writer could merge only segments newer than those being merged |
 | **Trim less, at less cost**: return only the pools the large requests used | The CPU time the trims take | A few seconds of the load's CPU | Small; the C library trims all pools at once |
+| **Fewer pools for the threads that run statements**: run large statements on a few threads of their own | The 20 to 30 MB of free memory the C library's pools keep after statements | Most of that | Moderate: a statement would change threads, which a small one should not |
 
 ### 4. Transactions of several requests (0.91×)
 
