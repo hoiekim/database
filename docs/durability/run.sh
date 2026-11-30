@@ -10,10 +10,11 @@
 #   DATABASE_BIN   the `database` binary (default: target/release/database,
 #                  or target/debug/database)
 #   PGBIN          the directory of Postgres' binaries (default: pg_config's)
-#   WORK           a directory to work in (default: a new one under /tmp).
+#   WORK           a directory to work in (default: a new one under /tmp)
+#   PGWORK         where Postgres' clusters are made (default: $WORK/pg).
 #                  Postgres does not run as root: run as root, this script
-#                  runs it as the user `postgres`, who must be able to reach
-#                  $WORK
+#                  runs it as the user `postgres`, who must be able to
+#                  reach that directory
 #   PORT           the first of the ports used on 127.0.0.1 (default 15401)
 #
 # Needs: python3 (for the client in clients/python and for flipping bits),
@@ -23,16 +24,18 @@
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 HERE=$REPO/docs/durability
-BIN=${DATABASE_BIN:-$(ls "$REPO"/target/release/database "$REPO"/target/debug/database 2>/dev/null | head -1)}
+BIN=${DATABASE_BIN:-$REPO/target/release/database}
+[ -x "$BIN" ] || BIN=$REPO/target/debug/database
 PGBIN=${PGBIN:-$(pg_config --bindir 2>/dev/null || ls -d /usr/lib/postgresql/*/bin | tail -1)}
 WORK=${WORK:-$(mktemp -d /tmp/durability.XXXXXX)}
 PORT=${PORT:-15401}
 [ -x "$BIN" ] || { echo "no database binary: build one, or set DATABASE_BIN"; exit 1; }
 [ -x "$PGBIN/postgres" ] || { echo "no Postgres in $PGBIN: set PGBIN"; exit 1; }
-mkdir -p "$WORK/pg" && cd "$WORK" || exit 1
+PGWORK=${PGWORK:-$WORK/pg}
+mkdir -p "$PGWORK" && cd "$WORK" || exit 1
 export DATABASE_ADMIN_PASSWORD=admin PYTHONPATH=$REPO/clients/python
 if [ "$(id -u)" = 0 ]; then
-    chown postgres "$WORK/pg"
+    chown postgres "$PGWORK"
     as_pg() { runuser -u postgres -- "$@"; }
     AS_PG="runuser -u postgres --"
 else
@@ -119,13 +122,13 @@ EOF
 pg_new() {
     local name=$1 port=$2
     shift 2
-    rm -rf "$WORK/pg/$name"
-    as_pg "$PGBIN/initdb" -D "$WORK/pg/$name" -A trust "$@" >/dev/null
+    as_pg rm -rf "$PGWORK/$name"
+    as_pg "$PGBIN/initdb" -D "$PGWORK/$name" -A trust "$@" >/dev/null || return 1
     # TCP alone: a socket's path has a length limit that $WORK may pass.
-    printf "port = %s\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\n" "$port" >>"$WORK/pg/$name/postgresql.conf"
+    printf "port = %s\nlisten_addresses = '127.0.0.1'\nunix_socket_directories = ''\nfsync = on\nsynchronous_commit = on\nfull_page_writes = on\n" "$port" >>"$PGWORK/$name/postgresql.conf"
 }
-pg_start() { as_pg "$PGBIN/pg_ctl" -D "$WORK/pg/$1" -l "$WORK/pg/$1.log" -w start >/dev/null 2>&1 || echo "   Postgres does not start: $(grep -E 'FATAL|PANIC' "$WORK/pg/$1.log" | tail -1)"; }
-pg_stop() { as_pg "$PGBIN/pg_ctl" -D "$WORK/pg/$1" -m fast -w stop >/dev/null 2>&1; }
+pg_start() { as_pg "$PGBIN/pg_ctl" -D "$PGWORK/$1" -l "$PGWORK/$1.log" -w start >/dev/null 2>&1 || echo "   Postgres does not start: $(grep -E 'FATAL|PANIC' "$PGWORK/$1.log" | tail -1)"; }
+pg_stop() { as_pg "$PGBIN/pg_ctl" -D "$PGWORK/$1" -m fast -w stop >/dev/null 2>&1; }
 psql_of() { echo "$AS_PG $PGBIN/psql -h 127.0.0.1 -p $1 -U postgres -X -q -A -t"; }
 q() { local port=$1; shift; as_pg "$PGBIN/psql" -h 127.0.0.1 -p "$port" -U postgres -X -q -A -t "$@" 2>&1 | sed 's/^/   /'; }
 # pg_killed <name>: SIGKILL to the postmaster, and the cluster left as a
@@ -135,12 +138,12 @@ q() { local port=$1; shift; as_pg "$PGBIN/psql" -h 127.0.0.1 -p "$port" -U postg
 # only then, its pid file is removed by hand.
 pg_killed() {
     local pid children
-    pid=$(head -1 "$WORK/pg/$1/postmaster.pid")
+    pid=$(head -1 "$PGWORK/$1/postmaster.pid")
     children=$(pgrep -P "$pid")
     kill -KILL "$pid"
     for child in $children; do gone "$child"; done
     gone "$pid"
-    if kill -0 "$pid" 2>/dev/null; then rm -f "$WORK/pg/$1/postmaster.pid"; fi
+    if kill -0 "$pid" 2>/dev/null; then rm -f "$PGWORK/$1/postmaster.pid"; fi
 }
 
 # ------------------------------------------------------------ experiments
@@ -167,15 +170,16 @@ Client.connect(f"database://shop:secret@127.0.0.1:{sys.argv[1]}").create_table_i
     say "kill: SIGKILL under load, six times: Postgres"
     p=$((PORT + 100))
     rm -f acked.txt
-    pg_new kill $p && pg_start kill
+    pg_new kill $p || return
+    pg_start kill
     q $p -c "create table k(id bigint primary key)"
     for round in 1 2 3 4 5 6; do
-        PSQL=$(psql_of $p) python3 "$HERE/load.py" run pg $p "$(head -1 "$WORK/pg/kill/postmaster.pid")" 2 $round
+        PSQL=$(psql_of $p) python3 "$HERE/load.py" run pg $p "$(head -1 "$PGWORK/kill/postmaster.pid")" 2 $round
         pg_killed kill
         pg_start kill
         PSQL=$(psql_of $p) python3 "$HERE/load.py" verify pg $p || echo "   COMMITS LOST"
     done
-    echo "   crash recoveries in its log: $(grep -c 'database system was interrupted' "$WORK/pg/kill.log")"
+    echo "   crash recoveries in its log: $(grep -c 'database system was interrupted' "$PGWORK/kill.log")"
     pg_stop kill
 }
 
@@ -204,13 +208,14 @@ print(0 if counters[0] >= counters[1] else 1, counters[0], counters[1])' "$d/sho
 
     say "header: one bit flipped in pg_control, at rest: Postgres"
     p=$((PORT + 101))
-    pg_new header $p && pg_start header
+    pg_new header $p || return
+    pg_start header
     q $p -c "create table t(id int primary key, v text)" -c "insert into t select g, 'before the checkpoint' from generate_series(0,99) g" -c "checkpoint" -c "insert into t select g, 'after the checkpoint' from generate_series(100,199) g" -c "select count(*) || ' rows committed' from t"
     pg_stop header
-    flip "$WORK/pg/header/global/pg_control" 100
-    : >"$WORK/pg/header.log"
+    flip "$PGWORK/header/global/pg_control" 100
+    : >"$PGWORK/header.log"
     pg_start header
-    grep -E "FATAL|PANIC" "$WORK/pg/header.log" | sed 's/^/   log: /'
+    grep -E "FATAL|PANIC" "$PGWORK/header.log" | sed 's/^/   log: /'
     pg_stop header
 }
 
@@ -244,20 +249,22 @@ with db.begin() as tx:
     for checksums in "" "-k"; do
         say "page, base: the same in Postgres, initdb ${checksums:-with its defaults (no data checksums in 16)}"
         p=$((PORT + 102))
-        pg_new page $p $checksums && echo "wal_level = replica" >>"$WORK/pg/page/postgresql.conf" && pg_start page
+        pg_new page $p $checksums || return
+        echo "wal_level = replica" >>"$PGWORK/page/postgresql.conf"
+        pg_start page
         q $p -c "create table t(id int primary key, v text)" -c "alter table t alter column v set storage plain" -c "insert into t select g, 'row ' || g || repeat('x', 200) from generate_series(0,1999) g" -c "checkpoint" -c "select 'before: ' || count(*) || ' rows, md5 of them ' || md5(string_agg(v, ',' order by id)) from t"
         local file
         file=$(as_pg "$PGBIN/psql" -h 127.0.0.1 -p $p -U postgres -X -q -A -t -c "select pg_relation_filepath('t')")
         pg_stop page
         echo "   stopped. Byte 4000 of block 30 of $file gets one bit flipped"
-        flip "$WORK/pg/page/$file" $((30 * 8192 + 4000))
-        : >"$WORK/pg/page.log"
+        flip "$PGWORK/page/$file" $((30 * 8192 + 4000))
+        : >"$PGWORK/page.log"
         pg_start page
         echo "   a read of the table:"
         q $p -c "select 'after:  ' || count(*) || ' rows, md5 of them ' || md5(string_agg(v, ',' order by id)) from t"
         echo "   pg_basebackup:"
-        rm -rf "$WORK/pg/page.backup"
-        as_pg "$PGBIN/pg_basebackup" -h 127.0.0.1 -p $p -U postgres -D "$WORK/pg/page.backup" 2>&1 | sed 's/^/      /'
+        rm -rf "$PGWORK/page.backup"
+        as_pg "$PGBIN/pg_basebackup" -h 127.0.0.1 -p $p -U postgres -D "$PGWORK/page.backup" 2>&1 | sed 's/^/      /'
         echo "      (exit ${PIPESTATUS[0]})"
         pg_stop page
     done
@@ -283,19 +290,20 @@ log() {
 
     say "log: the same in Postgres"
     p=$((PORT + 103))
-    pg_new log $p && pg_start log
+    pg_new log $p || return
+    pg_start log
     q $p -c "create table t(id int primary key, v text)" -c "checkpoint"
     for i in $(seq 0 99); do printf "insert into t values (%d, 'acknowledged commit %03d');\n" "$i" "$i"; done | q $p
     pg_killed log
-    file=$(ls "$WORK"/pg/log/pg_wal/0000* | tail -1)
+    file=$(ls "$PGWORK"/log/pg_wal/0000* | tail -1)
     at=$(find_in "$file" "acknowledged commit 050")
     echo "   100 commits acknowledged, the server killed. Byte $at of pg_wal/$(basename "$file"), in the record of commit 050, gets one bit flipped"
     flip "$file" "$at"
-    : >"$WORK/pg/log.log"
+    : >"$PGWORK/log.log"
     pg_start log
     echo "   started again:"
     q $p -c "select count(*) || ' rows, the highest id ' || max(id) from t"
-    grep -E "redo starts|redo done|incorrect|invalid record" "$WORK/pg/log.log" | sed 's/^/   log: /'
+    grep -E "redo starts|redo done|incorrect|invalid record" "$PGWORK/log.log" | sed 's/^/   log: /'
     pg_stop log
 }
 
@@ -320,9 +328,10 @@ sync_before_answer() {
 
     say "sync: the same in Postgres"
     p=$((PORT + 105))
-    pg_new sync $p && pg_start sync
+    pg_new sync $p || return
+    pg_start sync
     q $p -c "create table t(id int primary key, v text)" -c "insert into t values (0, 'warm')"
-    strace -f -y -s 0 -e trace=pwrite64,fdatasync,fsync,sendto,write -o sync.pg -p "$(head -1 "$WORK/pg/sync/postmaster.pid")" 2>/dev/null &
+    strace -f -y -s 0 -e trace=pwrite64,fdatasync,fsync,sendto,write -o sync.pg -p "$(head -1 "$PGWORK/sync/postmaster.pid")" 2>/dev/null &
     tracer=$!
     sleep 1
     q $p -c "insert into t values (1, 'traced')"
@@ -339,13 +348,14 @@ sync_before_answer() {
 backend() {
     say "backend: one server process killed in the middle of a statement: Postgres"
     local p=$((PORT + 104)) pid
-    pg_new backend $p && pg_start backend
+    pg_new backend $p || return
+    pg_start backend
     (as_pg "$PGBIN/psql" -h 127.0.0.1 -p $p -U postgres -X -q -A -t -c "select pg_backend_pid()" -c "select pg_sleep(30)" >backend.out 2>&1 &)
     sleep 1
     pid=$(head -1 backend.out)
     kill -KILL "$pid" 2>/dev/null || { echo "   no connection was made: $(cat backend.out)"; pg_stop backend; return; }
     sleep 2
-    grep -E "terminated by signal|terminating any other|all server processes|interrupted|ready to accept" "$WORK/pg/backend.log" | tail -5 | sed 's/^/   log: /'
+    grep -E "terminated by signal|terminating any other|all server processes|interrupted|ready to accept" "$PGWORK/backend.log" | tail -5 | sed 's/^/   log: /'
     pg_stop backend
 }
 

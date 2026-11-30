@@ -77,11 +77,11 @@ One insert, with each server's system calls traced (`run.sh sync`):
 this server
    pwrite64(13<shop.wal-0000000001>, ""..., 26, 93) = 26
    fdatasync(13<shop.wal-0000000001>) = 0
-   sendto(11<socket:[45178]>, ""..., 10, MSG_NOSIGNAL, NULL, 0) = 10
+   sendto(11<socket:[78422]>, ""..., 10, MSG_NOSIGNAL, NULL, 0) = 10
 Postgres
    pwrite64(13<000000010000000000000001>, ""..., 8192, 5324800) = 8192
    fdatasync(13<000000010000000000000001>) = 0
-   sendto(8<socket:[44333]>, ""..., 22, 0, NULL, 0) = 22
+   sendto(8<socket:[78446]>, ""..., 22, 0, NULL, 0) = 22
 ```
 
 The write, the sync, the answer, in that order, on both. Postgres can
@@ -106,15 +106,15 @@ read back. Six rounds on one data directory (`run.sh kill`):
 
 | | Acknowledged | Of them missing after the restarts | Present though never acknowledged |
 |---|---:|---:|---:|
-| This server | 46,575 | 0 | 10 |
-| Postgres 16 | 127,917 | 0 | 0 |
+| This server | 49,995 | 0 | 6 |
+| Postgres 16 | 134,704 | 0 | 0 |
 
-Neither lost a commit. The ten rows are inserts whose record was in the
+Neither lost a commit. The six rows are inserts whose record was in the
 log when the signal came and whose answer was not yet sent: a commit in
 flight may be there or not, as with any connection lost at the wrong
 moment, and Postgres would show the same with a client that counted
-later. (The counts are not speeds: this server ran as a debug build
-behind a Python client, Postgres behind `psql` pipes.)
+later. (The counts are not speeds: this server ran behind a Python
+client, Postgres behind `psql` pipes.)
 
 The same is a test here (`server/tests/durability.rs`,
 `nothing_acknowledged_is_lost_when_the_server_is_killed`, six kills),
@@ -288,8 +288,11 @@ and the same line.
   before the change with 20 rows of 40;
   `a_checkpoint_cut_at_any_step_leaves_it_or_the_one_before_and_never_an_older`
   and `a_header_copy_that_does_not_check_is_written_again_from_the_other`
-  (`store.rs`). The kill-at-every-step tests run through the second
-  write and the healing start like any other operation.
+  (`store.rs`); and on real files, with a server stopped and started,
+  `a_bit_flipped_in_either_copy_of_the_header_at_rest_loses_no_commit`
+  (`server/tests/durability.rs`). The kill-at-every-step tests run
+  through the second write and the healing start like any other
+  operation.
 - Why the order of the two writes matters only for a write that leaves
   garbage: a header's fields lie in its first 512 bytes, so a write
   torn at its sectors is the old header or the new one, whole. The
@@ -361,14 +364,14 @@ base can be taken, the archive removes nothing for its age.
 ```text
 this server, now
    database base:
-      database: the archive did not take the base of shop.60d6…9b3b: the data file of database "shop" is damaged, and no base is taken of it: page 30 fails its checksum
+      database: the archive did not take the base of shop.650d…d0dc: the data file of database "shop" is damaged, and no base is taken of it: page 30 fails its checksum
       (exit 1)
    database archive:
-      shop.60d6…9b3b: base 1, 16384 bytes, taken 2026-11-30T05:25:52.343350Z
-      shop.60d6…9b3b: whole: 1 bases, log files 1 to 4, 2 commits, ...
+      shop.650d…d0dc: base 1, 16384 bytes, taken 2026-11-30T05:55:06.053624Z
+      shop.650d…d0dc: whole: 1 bases, log files 1 to 4, 2 commits, ...
       (exit 0)
    database recover shop --as copy:
-      copy: restored from shop.60d6…9b3b: base 1, 2 commits after it, the last at 1:446031, made 2026-11-30T05:25:52.824140Z
+      copy: restored from shop.650d…d0dc: base 1, 2 commits after it, the last at 1:446031, made 2026-11-30T05:55:06.481056Z
       (exit 0)
    a read of the copy:
    2000 rows, the highest id 1999
@@ -388,7 +391,10 @@ page, fifty more commits, `database checkpoint`, `database recover shop
   `what_would_restore_a_damaged_database_is_not_removed_for_its_age`
   (which also restores over the damaged database itself: writing the
   procedure down found that a database could not be replaced while its
-  base was refused, as if its log had been).
+  base was refused, as if its log had been). With the `database`
+  command on real files:
+  `no_base_is_taken_of_a_damaged_data_file_and_the_archive_restores_it_whole`
+  (`server/tests/archive.rs`).
 - Cost: one more CRC-32 over each page of a base, beside the one the
   base's own checksum already took.
 
@@ -407,10 +413,10 @@ the cluster starts again from its log (`run.sh backend`):
 
 ```text
 Postgres 16, one backend killed in the middle of a statement
-   log: LOG:  server process (PID 18281) was terminated by signal 9: Killed
+   log: LOG:  server process (PID 22329) was terminated by signal 9: Killed
    log: LOG:  terminating any other active server processes
    log: LOG:  all server processes terminated; reinitializing
-   log: LOG:  database system was interrupted; last known up at 2026-11-30 05:25:59 UTC
+   log: LOG:  database system was interrupted; last known up at 2026-11-30 05:55:12 UTC
    log: LOG:  database system is ready to accept connections
 ```
 
@@ -589,9 +595,12 @@ docs/durability/run.sh header base      # or some of it
 
 It needs Postgres 16 (`initdb`, `pg_ctl`, `pg_basebackup`, `psql`),
 Python 3 for the client in `clients/python`, and `strace` for `sync`.
-Run as root it runs Postgres as the user `postgres`. `DATABASE_BIN`
-names another build of this server: the transcripts marked "before"
-are the same script with a binary built from `b0dc5c2`.
+Run as root it runs Postgres as the user `postgres`, who must be able
+to reach the directory its clusters are made in (`PGWORK`).
+`DATABASE_BIN` names another build of this server: the transcripts
+marked "before" are the same script with a binary built from
+`b0dc5c2`. Each test this change added under `engine/tests` and
+`server/tests` was also run against that commit, and fails there.
 
 The tests named above run with the rest (`cargo test`), and the longer
 hunts of `README.md` cover the changed code: `CRASH_SEEDS=2000 cargo
