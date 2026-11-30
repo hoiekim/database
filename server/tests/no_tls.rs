@@ -1,5 +1,5 @@
 //! A server and a client built without the `tls` feature: neither does in
-//! the clear what it was asked to do under TLS. R-O8, R-O9.
+//! the clear what it was asked to do under TLS. R-O12, R-O13.
 #![cfg(not(feature = "tls"))]
 
 mod common;
@@ -13,7 +13,7 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../protocol/fixtures/tls").join(name)
 }
 
-// R-O9: given a certificate it cannot serve, the server does not start,
+// R-O13: given a certificate it cannot serve, the server does not start,
 // and says how it is built to.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_built_without_tls_does_not_start_with_a_certificate() {
@@ -47,7 +47,7 @@ async fn a_server_built_without_tls_does_not_start_with_a_certificate() {
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err(), "nothing listens");
 }
 
-// R-O8: asked for TLS, a client built without it connects to nothing: it
+// R-O12: asked for TLS, a client built without it connects to nothing: it
 // does not greet in the clear a server that would have answered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_built_without_tls_does_not_connect_in_the_clear_when_asked_for_tls() -> DbResult<()> {

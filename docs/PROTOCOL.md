@@ -21,7 +21,7 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **6**. What a version after 2
+This document describes protocol version **8**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
 it all in one place. The golden vectors are of version 2, and the
 clients in `clients/` greet with version 2.
@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 6.
+  (see "Versions"). A server answers versions 2 to 8.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -155,7 +155,7 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 6, whatever the client said;
+Hello: version u32, server str        the server's own version, 7, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
@@ -200,7 +200,7 @@ tag        u8         which request
 | 19 | Prepared | `id varint, statement opt(Request), params list(Value)` | What the statement answers. From version 3; see "Prepared statements" |
 | 20 | BeginWith | `kind u8, lock_wait_ms varint, statement Request` | What the statement answers. From version 3; see "Beginning with a statement" |
 | 21 | Batch | `items list(BatchItem)`, where `BatchItem` is `statement Request, expect opt(varint)` | One result per statement, or one `Error`. From version 3; see "Batches" |
-| 22 | Explain | `statement Request` | `Rows`: one row of four ints. From version 4; see "Explain" |
+| 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7, a text. From version 4; see "Explain" |
 
 In tags 19 to 22, a field of type `Request` is a request as this table
 gives it, without a `timeout_ms` of its own: its `u8` tag, then its
@@ -368,7 +368,8 @@ BatchItem:  statement Request, expect opt(varint)
 ### Explain
 
 From version 4. `Explain` runs a query and answers with what it read in
-place of its rows.
+place of its rows, and from version 7 with the way into each table it
+read.
 
 ```text
 Explain: statement Request
@@ -385,7 +386,9 @@ Explain: statement Request
   statement.
 - The answer is one `Rows` frame: `more` false, `affected` 1, no
   `total`, the columns `index_entries`, `rows_read`, `rows_returned` and
-  `micros`, and one row of four ints:
+  `micros`, and one row of four ints. To a client that greeted with
+  version 7 or more the frame has a fifth column, `way`, and the row a
+  fifth value, a text:
 
 | Column | |
 |---|---|
@@ -393,6 +396,36 @@ Explain: statement Request
 | `rows_read` | Rows read from tables: in key order, through an index, by a join or a subquery |
 | `rows_returned` | The rows the query returned: its `affected` |
 | `micros` | Microseconds from when the server began on the request to when the query finished. For a `BeginWith`, the wait to begin is included |
+| `way` | From version 7. The way into each table the query read: see below |
+
+- `way` is for a person to read. It is a list of parts joined by `"; "`,
+  each a table's name, quoted and escaped as Rust's `{:?}` writes a
+  string, then ` by ` and the way into it:
+
+| The way in | Written |
+|---|---|
+| The primary key | `its primary key` |
+| An ordered index | `index "name"` |
+| A tree walk | `a tree walk` |
+| A full-text search | `a search of "name"` |
+| Every row | `the whole table` |
+| A tree read in its own order, for a query sorted so | `its primary key, in its order` or `index "name", in its order` |
+
+  The first part is the query's own way in, if it names one (see
+  "Queries"). Then comes one part for each way in the server chose,
+  which ends with `, chosen`: for the query itself if it names none, and
+  for each query inside it that names none and was run (a join's, a
+  subquery's), each distinct choice once, in the order first made, at
+  most eight. The whole table is such a choice: it is what the server
+  reads where nothing narrower is sure to answer the same. A query of
+  no table that chose for nothing has an empty `way`. Examples:
+
+```text
+"mails" by index "mails_user_date"
+"mails" by index "mails_user_date", in its order, chosen
+"mails" by the whole table, chosen
+"sessions" by index "sessions_token"; "users" by its primary key, chosen
+```
 
 ### Requests inside requests
 
@@ -688,9 +721,25 @@ Order:   expr Expr, desc bool, nulls u8 (0 the default, 1 NULLs first, 2 NULLs l
 The server reads the rows `access` names, in key order, then applies
 the rest in a fixed sequence: joins (each run once per row so far), the
 unnest, the filter, grouping and `having`, the sort, offset and limit,
-the select. There is no planner. A table named `""` is one row of no
-table, for a query that only computes. The default null order puts NULLs
-last ascending and first descending.
+the select. A table named `""` is one row of no table, for a query that
+only computes. The default null order puts NULLs last ascending and
+first descending.
+
+**What a query answers is fixed by that sequence. What the server reads
+to answer it is fixed only where the query names its way in.** A query
+names no way in when its `access` is `Primary` with `reverse` false and
+one range whose two bounds are `Unbounded`: every row, which is what a
+client's query is until it is narrowed. For such a query, and for each
+such query inside another (a join's, a subquery's, an insert's source,
+the `rows` of an update or a delete), the server may read a range of
+the primary key or of an index in place of every row, where the query's
+filter gives one. It does so only where the answer is the one the
+sequence above gives over every row: the same rows in the same order,
+or the same error. A client can therefore not tell, except by `Explain`
+and by the time taken. Any other `access` is read as it is written:
+`Whole` (from version 7) is every row and nothing else, and so is a
+`Primary` over every key that is reversed. A server may be set to choose
+for no query; it then reads every row for one that names no way in.
 
 ```text
 Access, a u8 tag:
@@ -699,6 +748,7 @@ Access, a u8 tag:
   3 Walk:    start list(list(Expr)), parent str, direction u8 (0 up, 1 down), index opt(str),
              prune opt(Expr), stop opt(Expr), max_depth u32
   4 Search:  index str, prefix list(Expr), query Expr, match_prefix bool
+  5 Whole:   nothing more                                   every row, by primary key. From version 7
 
 KeyRange:  lower Bound, upper Bound, nulls bool
 Bound, a u8 tag:
@@ -723,6 +773,10 @@ Bound, a u8 tag:
 - **Search** reads the rows whose indexed text holds every word of
   `query`. `prefix` is the values of the full-text index's leading keys,
   all of them.
+- **Whole** reads every row of the table in primary key order, as a
+  `Primary` over every key does, and is never replaced by a range of the
+  server's choosing. From version 7; a server older than that refuses
+  the frame as malformed.
 
 ## Writes
 
@@ -925,6 +979,9 @@ database's own password is answered `AccessDenied`.
 | 15 | Grant | `role str, table opt(str), rights u8` | `Ok` |
 | 16 | Revoke | `role str, table opt(str), rights u8` | `Ok` |
 | 17 | ListRoles | | `Rows` |
+| 18 | Base | `databases list(str)` | `Text`: a line for each base written. From version 8 |
+| 19 | Archive | `history str, commits bool` | `Text`: a report. From version 8 |
+| 20 | Recover | `from str, to Moment, target str, replace bool, password str` | `Text`: what was restored. From version 8 |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1025,6 +1082,39 @@ the three, or a connection that closes first, leaves the server as it
 was. With `replace`, a database in the dump replaces one of the same
 name; without it, such a database is `AlreadyExists`.
 
+**The archive.** A server may keep its log beyond its checkpoints, in a
+directory of its own (`OPERATIONS.md`, "Restoring to a moment"); these
+three requests are about that archive, and a server without one answers
+each with `InvalidRequest`. What the archive's files hold is not part
+of this protocol.
+
+`Base` writes a copy of each named database's data file to the archive,
+or of every database's when none is named. `Archive` reads the archive
+and reports what it holds of the histories `history` names: a
+database's name, the name of one history as a report gives it, or the
+empty string for all of them. It answers `Corrupt` if one of them is
+not whole, and `NotFound` if a name that was given names none. With
+`commits` the report has a line for each commit: its position as
+`generation:offset`, its time, and its size.
+
+`Recover` makes the database `target` what the history `from` held at a
+moment. A `Moment` is a `u8` tag and its fields:
+
+| Tag | Moment | Fields | The commits it holds |
+|---:|---|---|---|
+| 0 | End | | every one the archive has |
+| 1 | Time | `micros zigzag` | those made at or before that many microseconds since 1970-01-01T00:00:00Z |
+| 2 | Position | `generation varint, offset varint` | those up to the one `Archive` lists at that position |
+
+`target` must not exist unless `replace` is set (`AlreadyExists`). A
+database that is replaced keeps its password and `password` is not
+read; one that is new takes `password`, and an empty one is
+`InvalidRequest`. A moment the archive cannot give exactly is
+`InvalidRequest`, and a base that is damaged is `Corrupt`; either
+leaves the server as it was. Connections
+to a database that was replaced are answered `Unavailable` from then
+on, as after a restore of a dump.
+
 ## Broken connections
 
 A connection is **broken** from the moment a request is sent until the
@@ -1075,13 +1165,17 @@ takes nothing away:
 | 4 | The request `Explain` (22) |
 | 5 | A column's last byte is `flags`, which may be followed by `keep_start` (see "Definitions") |
 | 6 | The admin requests about roles, 12 to 17 (see "Roles") |
+| 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
+| 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 
-**What the server does today.** It speaks versions 2 to 6. It answers a
-`Hello` that names a version in that range with its own, 6, and refuses
+**What the server does today.** It speaks versions 2 to 8. It answers a
+`Hello` that names a version in that range with its own, 8, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
-the client greeted with, with one difference: to a client that greeted
-with less than 5, it describes its tables without `keep_start`.
+the client greeted with, with two differences: to a client that greeted
+with less than 5, it describes its tables without `keep_start`; and to
+one that greeted with less than 7, it answers an `Explain` with four
+columns, without `way`.
 
 **The rule a client is written to.** It holds for this server and for
 those after it:
@@ -1090,8 +1184,9 @@ those after it:
   those it sends and those it reads. One that implements only version 2
   sends 2, whatever versions exist by then; one that sends `Prepared`
   sends at least 3, one that sends `Explain` at least 4, one that
-  reads `keep_start` at least 5, and one that sends the requests about
-  roles 6.
+  reads `keep_start` at least 5, one that sends the requests about
+  roles 6, one that sends `Whole` or reads `way` 7, and one that sends `Base`,
+  `Archive` or `Recover` 8.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1122,6 +1217,19 @@ from before roles answers with `AccessDenied`, as it does any database
 it does not have. A client that does not send the six requests need not
 say 6 to connect as a role, and the clients in `clients/`, which greet
 with 2, do.
+
+**Version 7** adds one thing a client sends, the access `Whole`, and
+one thing a client reads, the column `way` of an `Explain`'s answer,
+which the server leaves out for a client that said less than 7. It
+changes the meaning of no frame: a query answers what it answered. What
+changed with the server that first spoke it is what such a server
+*reads* for a query that names no way in (see "Queries"), which no
+version of the protocol ever fixed, and it reads so for a client of any
+version. A client that must have every row read sends `Whole`, which
+takes version 7, or is served by a server set to choose for no query.
+
+**Version 8** adds three admin requests, about the archive of the log,
+and changes nothing a client of an earlier version sends or reads.
 
 **What a client does with what it does not know:**
 
@@ -1157,7 +1265,8 @@ be written. The vectors cover every request and response, every kind of
 value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, and every error code, all of
 version 2. What versions 3 to 6 added has no vectors; "Requests of
-versions 3 and 4, byte by byte" below gives an example of each request.
+versions 3 and 4, byte by byte" below gives an example of each request,
+and of what version 7 added.
 
 A client's tests should at least:
 
@@ -1323,6 +1432,42 @@ e8 07                 timeout_ms: 1000
 01                    one row
 03 00 03 02 03 02       int 0, int 1, int 1
 03 e0 03                int, zigzag 480 = 240
+```
+
+That answer is what a client of versions 4 to 6 reads. From version 7
+there is a fifth column. A query of every row of `t`, asked for as the
+whole table (the access `Whole`), explained, and its answer to a client
+of version 7: no index entries, 50 rows read and returned, in 240
+microseconds, by the way the query named:
+
+```text
+e8 07                 timeout_ms: 1000
+16                    Explain
+09                    statement: Query
+01 74                   table: "t"
+00                      alias: none
+05                      access: Whole
+00 00 00 00 00 00       no joins, no unnest, no filter, no group_by, no having, no order_by
+00 00                   offset 0, no limit
+00 00 00                select: every column; distinct: false; with_total: false
+```
+
+```text
+03                    Rows
+00                    more: false
+05                    five columns
+0d 69 6e 64 65 78 5f 65 6e 74 72 69 65 73     "index_entries"
+09 72 6f 77 73 5f 72 65 61 64                 "rows_read"
+0d 72 6f 77 73 5f 72 65 74 75 72 6e 65 64     "rows_returned"
+06 6d 69 63 72 6f 73                          "micros"
+03 77 61 79                                   "way"
+01                    affected: 1
+00                    total: none
+01                    one row
+03 00 03 64 03 64       int 0, int 50, int 50
+03 e0 03                int, zigzag 480 = 240
+06 16 22 74 22 20 62 79 20 74 68 65 20 77 68 6f 6c 65 20 74 61 62 6c 65
+                        text, 22 bytes: "t" by the whole table
 ```
 
 ## A request of version 6, byte by byte

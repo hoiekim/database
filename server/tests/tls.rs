@@ -1,6 +1,6 @@
 //! TLS on the TCP port: a client knows the server before it sends its
 //! password, a server that requires TLS serves nothing in the clear, and
-//! a certificate is renewed without a restart. R-O8 to R-O10.
+//! a certificate is renewed without a restart. R-O12 to R-O14.
 //!
 //! For a server built with the `tls` feature; `no_tls.rs` is for one
 //! built without.
@@ -57,7 +57,7 @@ async fn notes(db: &Client) -> DbResult<()> {
     db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])).await
 }
 
-// R-O8: everything a connection does, it does under TLS.
+// R-O12: everything a connection does, it does under TLS.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_verifies_the_server_reads_and_writes_over_tls() -> DbResult<()> {
     let server = tls_server(false).await;
@@ -117,7 +117,7 @@ async fn greet_in_the_clear(port: u16, password: &str) -> (Response, bool) {
     (decode_response(&frame).unwrap(), closed)
 }
 
-// R-O9: with TLS required, a greeting in the clear is refused whatever
+// R-O13: with TLS required, a greeting in the clear is refused whatever
 // password it carries, in a frame the client can read, and nothing is
 // served after it.
 #[tokio::test(flavor = "multi_thread")]
@@ -138,7 +138,7 @@ async fn a_server_that_requires_tls_refuses_a_greeting_in_the_clear_and_says_why
     connect(&server, Tls::authority(fixture("ca.pem"))).await?.ping().await
 }
 
-// R-O9, R-A2: a role is held to TLS as the database's own password is,
+// R-O13, R-A2: a role is held to TLS as the database's own password is,
 // and under TLS to its rights.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_role_is_refused_in_the_clear_and_held_to_its_rights_under_tls() -> DbResult<()> {
@@ -155,13 +155,13 @@ async fn a_role_is_refused_in_the_clear_and_held_to_its_rights_under_tls() -> Db
     reader.tls = Some(Tls::authority(fixture("ca.pem")));
     let reader = Client::connect(reader).await?;
     assert_eq!(reader.query(Query::table("notes")).await?.len(), 0);
-    let written = reader.insert(Insert::into("notes").set("id", 1).set("body", "a")).await.err().expect("a role that only reads does not write");
+    let written = reader.insert(Insert::into("notes").set("id", 1).set("body", "a")).await.expect_err("a role that only reads does not write");
     assert_eq!(written.code, ErrorCode::AccessDenied);
     assert!(!written.message.contains("TLS"), "{}", written.message);
     Ok(())
 }
 
-// R-O9: where TLS is optional, one port serves both, and both see the
+// R-O13: where TLS is optional, one port serves both, and both see the
 // same database.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_where_tls_is_optional_serves_both_on_one_port() -> DbResult<()> {
@@ -182,7 +182,7 @@ async fn a_server_where_tls_is_optional_serves_both_on_one_port() -> DbResult<()
     Ok(())
 }
 
-// R-O8: a server the client cannot verify is not sent a greeting.
+// R-O12: a server the client cannot verify is not sent a greeting.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_refuses_a_server_it_cannot_verify() -> DbResult<()> {
     let server = tls_server(true).await;
@@ -206,7 +206,7 @@ async fn a_client_refuses_a_server_it_cannot_verify() -> DbResult<()> {
     connect(&server, Tls::authority(fixture("ca.pem"))).await?.ping().await
 }
 
-// R-O8: a client told to use TLS never talks in the clear instead.
+// R-O12: a client told to use TLS never talks in the clear instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_that_asks_for_tls_does_not_fall_back_to_a_server_in_the_clear() -> DbResult<()> {
     let (server, plain) = fresh().await;
@@ -223,7 +223,7 @@ async fn a_client_that_asks_for_tls_does_not_fall_back_to_a_server_in_the_clear(
     Ok(())
 }
 
-// R-O8: a client given the server's certificate takes that one and no
+// R-O12: a client given the server's certificate takes that one and no
 // other, whoever signed the other and whatever name it carries.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_given_the_certificate_takes_exactly_that_one() -> DbResult<()> {
@@ -259,7 +259,7 @@ async fn shows(server: &TestServer, file: &str) -> bool {
     false
 }
 
-// R-O10: a certificate replaced on disk is the one new connections are
+// R-O14: a certificate replaced on disk is the one new connections are
 // shown, with no restart; connections already open carry on; and files
 // that cannot be used leave the server on the certificate it has.
 #[tokio::test(flavor = "multi_thread")]
@@ -304,7 +304,7 @@ fn cpu_seconds() -> f64 {
     (fields[11].parse::<f64>().unwrap() + fields[12].parse::<f64>().unwrap()) / 100.0
 }
 
-// R-O9: a connection that has not sent enough to tell what it is costs
+// R-O13: a connection that has not sent enough to tell what it is costs
 // the server no processor time while it waits, is closed when its time
 // to greet is over, and keeps no other connection waiting.
 #[tokio::test(flavor = "multi_thread")]
@@ -344,7 +344,7 @@ async fn a_connection_that_sends_too_little_to_tell_what_it_is_waits_idle_and_is
     Ok(())
 }
 
-// R-O9: a greeting in the clear whose length begins with the byte a
+// R-O13: a greeting in the clear whose length begins with the byte a
 // handshake begins with is a greeting all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_greeting_whose_first_byte_is_a_handshakes_is_served_as_a_greeting() -> DbResult<()> {
@@ -373,7 +373,7 @@ async fn a_greeting_whose_first_byte_is_a_handshakes_is_served_as_a_greeting() -
     Ok(())
 }
 
-// R-O9: a server asked for TLS that cannot serve it does not start.
+// R-O13: a server asked for TLS that cannot serve it does not start.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_does_not_start_on_a_certificate_it_cannot_use() {
     let start = |certificate: PathBuf, key: PathBuf| async move {
@@ -389,7 +389,7 @@ async fn a_server_does_not_start_on_a_certificate_it_cannot_use() {
     assert!(start(fixture("server.pem"), fixture("server.pem")).await.is_some(), "a file with no key in it");
 }
 
-// R-O6 beside R-O9: the Unix domain socket never leaves the host and is
+// R-O6 beside R-O13: the Unix domain socket never leaves the host and is
 // served as it was, where TCP requires TLS.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
@@ -419,7 +419,7 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-// R-O8: the server's own commands reach it under TLS with nothing but
+// R-O12: the server's own commands reach it under TLS with nothing but
 // the settings it was started with, and its settings are held to.
 #[test]
 fn the_command_reaches_a_server_that_requires_tls_and_refuses_half_a_setting() {

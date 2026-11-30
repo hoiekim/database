@@ -950,7 +950,7 @@ describe("against a server that serves TLS", { skip }, () => {
   const url = (server: Server, host: string, settings: string): string => `database://test:${PASSWORD}@${host}:${server.port}?${settings}`;
   const ca = `tls_ca=${encodeURIComponent(fixture("ca.pem"))}`;
 
-  // R-O8: everything a connection does, it does under TLS.
+  // R-O12: everything a connection does, it does under TLS.
   test("a client that verifies the server runs its statements under TLS", async () => {
     const db = await connect(url(required, "localhost", ca));
     await db.createTable(new TableDef("notes").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text)).primaryKey(["id"]));
@@ -992,7 +992,7 @@ describe("against a server that serves TLS", { skip }, () => {
     assert.equal((await byNamedAddress.query(Query.table("notes").key([3]))).length, 1);
   });
 
-  // R-O9: with TLS required, a greeting in the clear is refused whatever
+  // R-O13: with TLS required, a greeting in the clear is refused whatever
   // password it carries, and the answer says why.
   test("a server that requires TLS refuses a client in the clear", async () => {
     for (const password of [PASSWORD, "not-the-password"]) {
@@ -1001,7 +1001,7 @@ describe("against a server that serves TLS", { skip }, () => {
     }
   });
 
-  // R-O9: where TLS is optional, one port serves both, and both see the
+  // R-O13: where TLS is optional, one port serves both, and both see the
   // same data.
   test("a server where TLS is optional serves both", async () => {
     const secured = await connect(optional.config("test"));
@@ -1013,7 +1013,7 @@ describe("against a server that serves TLS", { skip }, () => {
     assert.deepEqual((await clear.query(Query.table("notes"))).column(), [1, 2]);
   });
 
-  // R-O8: a server the client cannot verify is not sent a greeting, also
+  // R-O12: a server the client cannot verify is not sent a greeting, also
   // where the server would have served the client in the clear.
   test("a client refuses a server it cannot verify", async () => {
     for (const server of [required, optional]) {
@@ -1035,7 +1035,7 @@ describe("against a server that serves TLS", { skip }, () => {
     assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
   });
 
-  // R-O8: a client told to use TLS never talks in the clear instead.
+  // R-O12: a client told to use TLS never talks in the clear instead.
   test("a client asked for TLS does not talk to a server that serves none", async () => {
     const refused = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", ca)));
     assert.match(refused.message, /the TLS handshake with the database at 127\.0\.0\.1:\d+ failed: .*does not serve TLS/);

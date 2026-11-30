@@ -1,5 +1,6 @@
 //! The storage engine.
 
+pub mod archive;
 pub mod blob;
 pub mod btree;
 pub mod cache;
@@ -13,6 +14,7 @@ pub mod exec;
 pub mod fts;
 pub mod keys;
 pub mod page;
+pub mod plan;
 pub mod row;
 pub mod store;
 pub mod text;

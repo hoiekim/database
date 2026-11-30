@@ -238,6 +238,57 @@ lookup's 37,800 instructions about 26,000 are the query itself; a sixth
 of all of them is the allocator, which is what "fewer allocations per
 row" under 1 is about. Encoding the rows is untouched.
 
+### Statements nobody tuned: a way in chosen by the server
+
+Every statement of the benchmark names its way in, and the table at the
+top measures those. A statement that names none used to read its whole
+table. The server now reads a range of a key for it where its filter
+gives one (`DESIGN.md`, "Choosing a way in"), and what it answers is
+what it answered. Below are the benchmark's own statements with their
+way in taken out: the session lookup as two filters and a join on an
+equality, the mailbox page as a filter, an `order_by` and a `limit`,
+the count as a filter. Each was run on a server that chooses nothing
+(`DATABASE_PLAN=off`, which is every server before this), on one that
+chooses, and as the benchmark tunes it. What was read is from `explain`
+and does not depend on the machine; the times are `explain`'s too, of a
+second run, on the benchmark's 20,000 sessions and 100,000 mails with
+bodies of 250 bytes (`server/tests/untuned.rs`, with
+`UNTUNED_MAILS=5000`).
+
+| Statement, no way in named | Read with nothing chosen | | Read now | | As tuned | |
+|---|---:|---:|---:|---:|---:|---:|
+| Session lookup with user | 42,000 rows | 11.5 ms | 1 entry, 2 rows | 8 µs | 1 entry, 2 rows | 4 µs |
+| Mailbox page: newest 50 | 100,000 rows | 67 ms | 50 entries, 50 rows | 84 µs | 50 entries, 50 rows | 77 µs |
+| Mailbox page: the 50 after a cursor | 100,000 rows | 56 ms | 50 entries, 50 rows | 120 µs | 50 entries, 50 rows | 77 µs |
+| Count unread of a user's 5,000 mails | 100,000 rows | 47 ms | 5,000 entries, 5,000 rows | 4.6 ms | 5,000 entries, 5,000 rows | 4.6 ms |
+| One mail by a filter on its id | 100,000 rows | 47 ms | 1 row | 3 µs | 1 row | 3 µs |
+
+The untuned statements read what the tuned ones read. The session
+lookup had read every session and, for each, every user; it is now a
+unique index's one entry and a lookup of the user by primary key. The
+page is the index `(user_id, date desc, mail_id)` read in its own order
+until fifty rows are found. What is left between "now" and "as tuned"
+is the look at the filter each time the statement runs, a few
+microseconds: nothing is kept between statements, so there is no plan
+to go stale.
+
+**It costs the tuned statements nothing.** A query that names its way
+in passes one test of its access path and is run as before. The
+instructions the server executes for the benchmark's session lookup,
+which names an index and a key, counted as in "What a request costs"
+(callgrind, one connection, the difference between 60,000 requests and
+20,000):
+
+| | instructions per request |
+|---|---:|
+| Before, measured twice | 33,554 and 33,544 |
+| With the choice in the server, three builds | 33,283, 33,401 and 33,623 |
+
+One build counts the same from run to run; the spread between builds
+is what moving code does to the compiler's inlining, and the figures
+from before lie inside it. The read path's own code is a few
+comparisons longer.
+
 ## Where it is ahead, and why
 
 - **Counting 5,000 rows of a user** (3.1×) and **updating a flag**
@@ -720,6 +771,63 @@ but starved the merges during the bulk load itself: 1-2 merges beside
 the writers instead of 67-70, the writers merging for themselves
 instead, and the load slower (6.8-7.0 statements a second against
 7.6-7.7, p99 1.4-2.6 s against 0.8-1.2 s). It was not kept.
+## What keeping the log costs
+
+A server started with `DATABASE_ARCHIVE` copies each log file to the
+archive before a checkpoint removes it (`OPERATIONS.md`, "Restoring to
+a moment"). What that costs the server was counted on durable inserts
+from one connection, each its own commit, of a row like the
+benchmark's event: the instructions the server executes, under
+callgrind, as the difference between a run of 3,000 inserts and one of
+1,000, divided by 2,000; and its syncs, under `strace`, over 5,000.
+
+| Per durable insert | Before the archive existed | Without an archive | With one |
+|---|---:|---:|---:|
+| Instructions in the server | 47,820 | 47,900 | 49,220 |
+| Syncs of the log | 1 | 1 | 1 |
+| Bytes of log | 71 | 71 | 80 |
+
+| Over 5,000 inserts and a clean stop | | | |
+|---|---:|---:|---:|
+| `fdatasync` and `fsync` calls | 5,013 | 5,013 | 5,019 |
+| Memory held at the end | 6.3 MB | 6.3 MB | 6.2 MB |
+| Seconds | 3.7 | 3.6 | 3.7 |
+
+| The server at rest | Before the archive existed | With this, no archive | With an archive |
+|---|---:|---:|---:|
+| The binary | 3,427,304 bytes | 3,514,720 bytes | the same |
+| Memory of its own when idle (heap and stacks) | 360 kB | 368 kB | 368 kB |
+| Idle resident memory in all | 4.5 to 4.6 MB | 5.1 to 5.4 MB | 5.0 MB |
+
+The binary is 87 kB larger. An idle server holds the memory of its own
+that it held; what its resident size gains, half a megabyte, is pages
+of the larger binary that the system has mapped in from the file, which
+it shares with the file cache and takes back when it wants them (four
+starts of each build, an empty data directory, read after two seconds).
+
+**Without an archive** the commit path has seven instructions it did
+not have: two tests of whether to stamp and one of whether the commit
+is the first since a checkpoint. The rest of the 80 is the compiler
+placing the same work differently in a rebuilt binary: the counts of
+functions this change does not touch, the runtime's among them, moved
+by more than that in both directions. The log is byte for byte what it
+was.
+
+**With one**, a commit reads the clock and writes nine bytes more,
+under the lock it already holds, and waits for the same one sync. The
+1,400 instructions are that and the checkpoint's work, which is the
+larger part by what each does, though the two were not counted apart:
+each log file is read back record by record and checked before it is
+copied, on the engine's own thread and not on a commit's way. The copy is two syncs
+on the archive for each log file (the file, and its directory), and as
+many for a base. The archive takes the room of the log, and a base the
+room of its data file; the server holds no more memory for it than a
+megabyte's buffer while a file is copied.
+
+A base is read from the data file as a checkpoint left it, while
+commits go on; no checkpoint of that database is made meanwhile, so its
+log and the pages waiting for a checkpoint grow for as long as the copy
+takes. That was not measured on a large database.
 
 ## What TLS costs
 

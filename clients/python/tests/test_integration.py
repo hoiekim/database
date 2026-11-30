@@ -863,7 +863,7 @@ class OverTls(unittest.TestCase):
 
     ca = "tls_ca=" + quote(fixture("ca.pem"), safe="")
 
-    # R-O8: everything a connection does, it does under TLS.
+    # R-O12: everything a connection does, it does under TLS.
     def test_a_client_that_verifies_the_server_runs_its_statements_under_tls(self) -> None:
         db = self.connect(self.url(self.required, "localhost", self.ca))
         db.create_table(TableDef("notes").column(ColumnDef("id", Type.INT)).column(ColumnDef("body", Type.TEXT)).primary_key(["id"]))
@@ -902,14 +902,14 @@ class OverTls(unittest.TestCase):
         by_named_address = dataclasses.replace(self.required.config("test"), host="localhost", tls=Tls(ca=fixture("ca.pem"), name="::1"))
         self.assertEqual(len(self.connect(by_named_address).query(Query.table("notes").key([3]))), 1)
 
-    # R-O9: with TLS required, a greeting in the clear is refused whatever
+    # R-O13: with TLS required, a greeting in the clear is refused whatever
     # password it carries, and the answer says why.
     def test_a_server_that_requires_tls_refuses_a_client_in_the_clear(self) -> None:
         for password in (PASSWORD, "not-the-password"):
             refused = self.code(ErrorCode.ACCESS_DENIED, self.required.config("test", password, clear=True))
             self.assertIn("only under TLS", refused.message)
 
-    # R-O9: where TLS is optional, one port serves both, and both see the
+    # R-O13: where TLS is optional, one port serves both, and both see the
     # same data.
     def test_a_server_where_tls_is_optional_serves_both(self) -> None:
         secured = self.connect(self.optional.config("test"))
@@ -920,7 +920,7 @@ class OverTls(unittest.TestCase):
         self.assertEqual(secured.query(Query.table("notes")).column(), [1, 2])
         self.assertEqual(clear.query(Query.table("notes")).column(), [1, 2])
 
-    # R-O8: a server the client cannot verify is not sent a greeting, also
+    # R-O12: a server the client cannot verify is not sent a greeting, also
     # where the server would have served the client in the clear.
     def test_a_client_refuses_a_server_it_cannot_verify(self) -> None:
         for to in (self.required, self.optional):
@@ -940,7 +940,7 @@ class OverTls(unittest.TestCase):
         empty = self.code(ErrorCode.CONNECTION, self.url(self.required, "localhost", "tls_ca=" + quote(fixture("server.key"), safe="")))
         self.assertRegex(empty.message, r"TLS cannot be set up: .*server\.key: .")
 
-    # R-O8: a client told to use TLS never talks in the clear instead.
+    # R-O12: a client told to use TLS never talks in the clear instead.
     def test_a_client_asked_for_tls_does_not_talk_to_a_server_that_serves_none(self) -> None:
         assert server is not None
         refused = self.code(ErrorCode.CONNECTION, self.url(server, "127.0.0.1", self.ca))
@@ -948,7 +948,7 @@ class OverTls(unittest.TestCase):
         # The same client without the setting is served: it was the TLS.
         self.connect(server.config()).ping()
 
-    # R-O8: the server speaks TLS 1.3 and nothing older.
+    # R-O12: the server speaks TLS 1.3 and nothing older.
     def test_a_peer_limited_to_tls_1_2_is_refused(self) -> None:
         def handshake(newest: ssl.TLSVersion) -> Optional[str]:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
