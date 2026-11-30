@@ -1,5 +1,5 @@
-//! The database server: listens on a TCP port, and on a Unix domain
-//! socket if it is given one, and serves the requests of
+//! The database server: listens on a TCP port, under TLS if it is given a
+//! certificate, and on a Unix domain socket if it is given one, and serves the requests of
 //! `database-protocol` from the databases in its data directory.
 //!
 //! One task per connection reads a request, runs it on a blocking thread
@@ -11,6 +11,8 @@ mod access;
 mod gate;
 pub mod memory;
 mod session;
+#[cfg(feature = "tls")]
+mod tls;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -27,6 +29,28 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 
 pub use access::sha256;
+
+/// The certificate a server shows, and whether it insists on TLS.
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    /// A PEM file: the server's certificate, followed by those of the
+    /// authorities between it and the one clients trust, if any.
+    pub certificate: PathBuf,
+    /// A PEM file: the certificate's private key.
+    pub key: PathBuf,
+    /// Whether a connection over TCP in the clear is still served. Off,
+    /// it is refused in its greeting: every password and row on the
+    /// network is then encrypted. On is for the days in which clients
+    /// are moved to TLS one by one.
+    pub plain: bool,
+}
+
+impl TlsConfig {
+    /// TLS required of every connection over TCP.
+    pub fn new(certificate: impl Into<PathBuf>, key: impl Into<PathBuf>) -> TlsConfig {
+        TlsConfig { certificate: certificate.into(), key: key.into(), plain: false }
+    }
+}
 
 /// Blocks the size of a page from a pool of their own (`memory`), in the
 /// server and in its tests alike.
@@ -45,6 +69,13 @@ pub struct ServerConfig {
     /// may connect is decided by the file's permissions, and then by the
     /// password, as on TCP. Not on systems without such sockets.
     pub socket: Option<PathBuf>,
+    /// The certificate to serve TLS with on the TCP listener, and whether
+    /// connections in the clear are still taken there. `None` serves TCP
+    /// in the clear alone. The Unix domain socket is never encrypted:
+    /// what goes through it does not leave the host. A server built
+    /// without the `tls` feature does not start when given one: it does
+    /// not serve in the clear what it was asked to encrypt.
+    pub tls: Option<TlsConfig>,
     /// The password for administering: creating and dropping databases,
     /// dumping, restoring.
     pub admin_password: String,
@@ -87,6 +118,7 @@ impl ServerConfig {
             data_dir: data_dir.into(),
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             socket: None,
+            tls: None,
             admin_password: admin_password.to_string(),
             cache_bytes: 32 * 1024 * 1024,
             sync: true,
@@ -105,6 +137,9 @@ pub(crate) struct State {
     pub engine: Engine,
     pub access: Mutex<access::Access>,
     pub config: ServerConfig,
+    /// The certificate for TLS, if the server was given one.
+    #[cfg(feature = "tls")]
+    pub tls: Option<Arc<tls::Tls>>,
     /// Named locks: the database and name, and the connection holding it.
     pub locks: Mutex<HashMap<(String, String), u64>>,
     pub lock_freed: Notify,
@@ -171,7 +206,57 @@ where
         // may then take it that nothing of the connections is left, the
         // hold on the data directory included.
         let _serving = serving;
-        session::serve(reader, writer, state, id, stopping).await;
+        session::serve(reader, writer, state, id, stopping, None).await;
+    });
+}
+
+/// How long a connection has to say what it is and, if it is TLS, to
+/// finish the handshake: as long as it has for its greeting.
+#[cfg(feature = "tls")]
+const HANDSHAKE_PATIENCE: Duration = Duration::from_secs(10);
+
+#[cfg(feature = "tls")]
+fn tls_required() -> database_protocol::error::DbError {
+    database_protocol::error::DbError::new(
+        database_protocol::error::ErrorCode::AccessDenied,
+        "this server takes connections over TCP only under TLS, and this one came in the clear: turn TLS on in the client",
+    )
+}
+
+/// Serves one connection accepted over TCP by a server that has a
+/// certificate: under TLS if that is how the connection begins, and
+/// otherwise in the clear, or not at all where TLS is required.
+#[cfg(feature = "tls")]
+fn connect_tls(state: &Arc<State>, stopping: &watch::Receiver<bool>, tls: &Arc<tls::Tls>, stream: tokio::net::TcpStream) {
+    let id = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
+    let (state, stopping, tls) = (state.clone(), stopping.clone(), tls.clone());
+    state.open.count.fetch_add(1, Ordering::Relaxed);
+    let serving = Serving(state.open.clone());
+    // The handshake waits on the client, so it is the connection's own
+    // task that makes it: the listener goes on accepting.
+    tokio::spawn(async move {
+        let _serving = serving;
+        // In the clear where that is not served, the greeting is still
+        // read, so that the refusal is the answer to it: a frame the
+        // client reads, where a closed connection would tell it nothing.
+        let refusal = (!tls.plain_allowed()).then(tls_required);
+        match tokio::time::timeout(HANDSHAKE_PATIENCE, tls::begins(stream)).await {
+            Ok(Some(tls::Begins::Handshake(stream))) => {
+                let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_PATIENCE, tls.acceptor().accept(stream)).await else { return };
+                let (reader, writer) = tokio::io::split(stream);
+                session::serve(reader, writer, state, id, stopping, None).await;
+            }
+            Ok(Some(tls::Begins::Plain(stream))) => {
+                let (reader, writer) = stream.into_split();
+                session::serve(reader, writer, state, id, stopping, refusal).await;
+            }
+            Ok(Some(tls::Begins::PlainRead(stream))) => {
+                let (reader, writer) = tokio::io::split(stream);
+                session::serve(reader, writer, state, id, stopping, refusal).await;
+            }
+            // It closed, or it has had its time.
+            Ok(None) | Err(_) => {}
+        }
     });
 }
 
@@ -206,6 +291,17 @@ impl Server {
         // Recovery reads and writes files: keep it off the async threads.
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
         let access = access::Access::load(&config.data_dir)?;
+        #[cfg(feature = "tls")]
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(tls::Tls::open(tls.clone())?)),
+            None => None,
+        };
+        #[cfg(not(feature = "tls"))]
+        if config.tls.is_some() {
+            return Err(std::io::Error::other(
+                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
+            ));
+        }
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         #[cfg(unix)]
@@ -222,6 +318,8 @@ impl Server {
             engine,
             access: Mutex::new(access),
             config,
+            #[cfg(feature = "tls")]
+            tls,
             locks: Mutex::new(HashMap::new()),
             lock_freed: Notify::new(),
             open: Arc::default(),
@@ -267,6 +365,11 @@ impl Server {
                 // Requests are small and each waits for its answer:
                 // never hold one back to send it with the next.
                 let _ = stream.set_nodelay(true);
+                #[cfg(feature = "tls")]
+                if let Some(tls) = &accept_state.tls {
+                    connect_tls(&accept_state, &accept_stopping, tls, stream);
+                    continue;
+                }
                 let (reader, writer) = stream.into_split();
                 connect(&accept_state, &accept_stopping, reader, writer);
             }

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use database_protocol::error::{DbError, DbResult};
 
+use crate::tls::{Tls, Trust};
+
 pub const DEFAULT_PORT: u16 = 5454;
 
 #[derive(Clone, Debug)]
@@ -16,6 +18,13 @@ pub struct Config {
     /// used: for a client on the server's own host, where it saves each
     /// request the trip through the network stack.
     pub socket: Option<PathBuf>,
+    /// Whether connections over TCP are encrypted, and how the server is
+    /// then known to be the server. `None` sends everything in the clear,
+    /// the password included, which is right only on a network nobody
+    /// else can listen on. A server may refuse such a connection (its
+    /// `DATABASE_TLS`). A Unix domain socket is never encrypted, so a
+    /// configuration with both this and `socket` is refused.
+    pub tls: Option<Tls>,
     /// Empty for a connection that only administers the server.
     pub database: String,
     /// The role of the database to connect as, if any: `password` is
@@ -52,6 +61,7 @@ impl Config {
             host: host.to_string(),
             port,
             socket: None,
+            tls: None,
             database: database.to_string(),
             role: None,
             password: password.to_string(),
@@ -87,8 +97,14 @@ impl Config {
     /// connect through the server's Unix domain socket instead of the
     /// host and port, `&optimistic_runs=1` (see the field), and
     /// `&role=reader` to connect as a role of the database, with the
-    /// role's password in the password's place. The
-    /// database may be named before the password or as the path; an
+    /// role's password in the password's place. `&tls=on`
+    /// encrypts the connection and verifies the server against the
+    /// system's certificate authorities; `&tls_ca=<file>` against the
+    /// authorities in that file instead; `&tls_cert=<file>` by its being
+    /// exactly that certificate; `&tls_name=<name>` names what the
+    /// certificate must be for, where that is not the host. Each of the
+    /// last three turns TLS on by itself, and `&tls=off` is the default:
+    /// see `Config::tls`. The database may be named before the password or as the path; an
     /// administrator's URL names none. Percent-encoding is decoded in
     /// every part.
     pub fn from_url(url: &str) -> DbResult<Config> {
@@ -107,6 +123,7 @@ impl Config {
         }
         let database = if path.is_empty() { user } else { path };
         let mut config = Config::new(host, port, &decode(database)?, &decode(password)?);
+        let (mut on, mut trust, mut name) = (None, None, None);
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (key, value) = pair.split_once('=').ok_or_else(|| bad("a setting without a value"))?;
             let value = decode(value)?;
@@ -124,6 +141,25 @@ impl Config {
                     config.socket = Some(PathBuf::from(value));
                 }
                 "name" => config.name = value,
+                "tls" => {
+                    on = Some(match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => return Err(bad("tls must be on or off")),
+                    })
+                }
+                "tls_ca" | "tls_cert" => {
+                    if value.is_empty() || trust.is_some() {
+                        return Err(bad("one of tls_ca and tls_cert, which must be a path"));
+                    }
+                    trust = Some(if key == "tls_ca" { Trust::Authority(PathBuf::from(value)) } else { Trust::Certificate(PathBuf::from(value)) });
+                }
+                "tls_name" => {
+                    if value.is_empty() {
+                        return Err(bad("tls_name must be a name"));
+                    }
+                    name = Some(value);
+                }
                 "role" => {
                     if value.is_empty() || config.database.is_empty() {
                         return Err(bad("role must be the name of a role, of a database the URL names"));
@@ -132,6 +168,17 @@ impl Config {
                 }
                 _ => return Err(bad("an unknown setting")),
             }
+        }
+        // A setting that says how to verify the server is not one to
+        // drop quietly: with `tls=off` beside it, the URL contradicts
+        // itself.
+        match (on, trust.is_some() || name.is_some()) {
+            (Some(false), true) => return Err(bad("tls=off beside a setting that only TLS uses")),
+            (Some(true), _) | (None, true) => config.tls = Some(Tls { trust: trust.unwrap_or(Trust::System), name }),
+            _ => {}
+        }
+        if config.tls.is_some() && config.socket.is_some() {
+            return Err(bad("a Unix domain socket is not encrypted: give socket or TLS, not both"));
         }
         Ok(config)
     }
@@ -175,6 +222,17 @@ mod tests {
         assert_eq!(local.socket.as_deref(), Some(std::path::Path::new("/run/database/database.sock")));
         assert_eq!((local.optimistic_runs, local.address().as_str()), (1, "/run/database/database.sock"));
 
+        let plain = Config::from_url("database://shop:pw@db?tls=off").unwrap();
+        assert_eq!(plain.tls, None);
+        let system = Config::from_url("database://shop:pw@db?tls=on").unwrap();
+        assert_eq!(system.tls, Some(Tls::system()));
+        let authority = Config::from_url("database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com").unwrap();
+        assert_eq!(authority.tls, Some(Tls::authority("/etc/database/ca.pem").name("db.example.com")));
+        let exactly = Config::from_url("database://shop:pw@db?tls=on&tls_cert=server.pem").unwrap();
+        assert_eq!(exactly.tls, Some(Tls::certificate("server.pem")));
+        for bad in ["database://a:b@h/d?tls=yes", "database://a:b@h/d?tls=off&tls_ca=ca.pem", "database://a:b@h/d?tls=off&tls_name=db", "database://a:b@h/d?tls_ca=", "database://a:b@h/d?tls_ca=a&tls_cert=b", "database://a:b@h/d?tls_name=", "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock"] {
+            assert!(Config::from_url(bad).is_err(), "{bad}");
+        }
         let role = Config::from_url("database://shop:rolepw@db?role=reader").unwrap();
         assert_eq!((role.database.as_str(), role.role.as_deref(), role.password.as_str(), role.greeting_database().as_str()), ("shop", Some("reader"), "rolepw", "shop/reader"));
         assert_eq!(c.greeting_database(), "blog");

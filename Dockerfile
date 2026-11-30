@@ -16,8 +16,13 @@ COPY client client
 COPY server server
 COPY bench bench
 
+# The server's cargo features, separated by commas. None by default;
+# `docker build --build-arg FEATURES=tls .` builds a server that can
+# serve TLS (docs/OPERATIONS.md, "TLS").
+ARG FEATURES=""
+
 # --locked: the dependencies are exactly those of Cargo.lock.
-RUN cargo build --release --locked -p database-server
+RUN cargo build --release --locked -p database-server --features "$FEATURES"
 
 FROM debian:bookworm-slim
 

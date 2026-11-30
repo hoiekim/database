@@ -23,6 +23,13 @@ jobs:
           cargo test -p database-bench --features sqlite --locked
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked
+      # TLS is a feature the steps above leave off, as an ordinary build
+      # does: they prove the server without it, and that such a server
+      # refuses a certificate. These prove it with.
+      - name: With TLS
+        run: |
+          cargo test --workspace --locked --features database-server/tls,database-bench/tls
+          cargo clippy --workspace --all-targets --locked --features database-server/tls,database-bench/tls
 
   # The clients in other languages: each must write the bytes of
   # protocol/fixtures/vectors.json (which the Rust tests above keep true
@@ -34,8 +41,9 @@ jobs:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
     steps:
       - uses: actions/checkout@v4
+      # With TLS, which both clients' tests ask of it.
       - name: Build the server
-        run: cargo build -p database-server --locked
+        run: cargo build -p database-server --locked --features tls
       - uses: actions/setup-node@v4
         with:
           node-version: 22

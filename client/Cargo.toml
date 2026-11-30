@@ -6,10 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# TLS for connections over TCP. Off unless asked for: it brings in rustls
+# and its ciphers, which a client on a private network does not need.
+[features]
+tls = ["dep:rustls", "dep:tokio-rustls"]
+
 [dependencies]
 database-protocol = { path = "../protocol" }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
 serde_json.workspace = true
+rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

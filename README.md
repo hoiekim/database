@@ -46,7 +46,7 @@ db.transaction(|tx| async move {
 ## What it does
 
 - **What an ordinary web application asks of Postgres**, written down as
-  86 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
+  92 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
   cite it. Tables with defaults, checks and foreign keys; unique,
   partial, expression and multi-valued indexes; joins, subqueries and
   aggregates; upserts and compare-and-swap; JSON; exact decimals; trees;
@@ -68,13 +68,15 @@ db.transaction(|tx| async move {
   commit (`docs/OPERATIONS.md`, "Restoring to a moment").
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
-  changes. Dependencies: an async runtime, a CRC, a JSON library.
+  changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
+  a build that asks for TLS (`--features tls`), a TLS library with its
+  ciphers.
 
 ## What it does not
 
 SQL, a cost-based planner (a query that names no index gets one by
 rule, with no statistics; nothing is reordered), stored functions,
-views, replication, TLS, parallel writers, regular expressions,
+views, replication, parallel writers, regular expressions,
 collations. `docs/CLIENT.md` ends with the
 full list and what to do instead.
 
@@ -148,7 +150,9 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
+cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
 cargo test                     # everything: minutes to build, seconds to run
+cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
 CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
 FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
@@ -166,6 +170,7 @@ The tests, by what they prove:
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; memory stays bounded with data many times the cache |
+| `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
 | `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see |

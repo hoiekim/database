@@ -829,6 +829,56 @@ commits go on; no checkpoint of that database is made meanwhile, so its
 log and the pages waiting for a checkpoint grow for as long as the copy
 takes. That was not measured on a large database.
 
+## What TLS costs
+
+TLS (`OPERATIONS.md`, "TLS") is rustls, built for TLS 1.3 alone with
+`ring` for its ciphers, and it is a cargo feature, `tls`, that an
+ordinary build leaves off: what it costs in size is paid only by a
+server built to serve it. Measured on 4 cores under Linux, with the
+client on the server's cores: the build before TLS was added, the
+ordinary build after, and the build with the feature, in the clear and
+under TLS. Three runs of the session lookup each, one of
+`bench --connections`:
+
+| | Before | Ordinary build | Built with `tls`, in the clear | Under TLS |
+|---|---:|---:|---:|---:|
+| The `database` binary, bytes | 3,427,304 | 3,444,760 | 5,590,696 | |
+| Memory when idle | 3.7 to 4.0 MB | 3.8 to 3.9 MB | 4.7 to 4.8 MB | 5.7 to 5.8 MB |
+| Memory for each open connection | 22.0 kB | 22.1 kB | 22.1 kB | 30.1 kB |
+| A new connection, to its first answer, median | 157 µs | 164 µs | 151 µs | 516 µs |
+| the same, 99th percentile | 326 µs | 532 µs | 372 µs | 1,270 µs |
+| Session lookup, 1 connection, per second | 20,595 to 22,853 | 20,277 to 22,501 | 21,295 to 22,759 | 19,201 to 21,099 |
+| the same, median | 41 to 45 µs | 42 to 46 µs | 41 to 44 µs | 44 to 49 µs |
+| Session lookup, 16 connections, per second | 88,851 to 95,158 | 84,194 to 95,731 | 85,932 to 91,732 | 81,667 to 91,567 |
+
+What these say:
+
+- **The ordinary build is what it was.** It is 17 kB larger, for the
+  settings it reads and the refusals it gives, and its idle memory and
+  its requests are within what one run differs from the next.
+- **Built with `tls`, the binary is 2.1 MB larger**, and about 0.9 MB
+  of that is in memory when the server is idle, whether or not it has a
+  certificate. That is the binary's own pages, read from its file and
+  given back under memory pressure, not memory the server allocates. A
+  connection in the clear never enters the TLS code, and costs what it
+  did.
+- **A certificate in use is another megabyte when idle**: the code
+  that serves it, now read in.
+- **A request under TLS costs 3 to 5 µs more** on one connection, a
+  tenth of a session lookup: its request and its answer are each
+  encrypted on one side and decrypted on the other, and both sides ran
+  on this machine. From sixteen connections the difference was inside
+  the spread of these runs; an earlier set of runs, on a quieter
+  machine, put it at 10 to 12%.
+- **A handshake costs under 0.4 ms**, both sides counted, with a P-256
+  certificate. A pool that keeps its connections pays it once for each.
+- **A connection under TLS holds 8 kB more** on the server: the
+  session's keys and its buffers.
+
+The ranges are across the runs. `bench --connections` and `BENCH_TLS=1`
+(below) make them again, with `--binary` to name the server and the
+benchmark built with `--features database-bench/tls`.
+
 ## Running it
 
 ```sh
@@ -842,6 +892,8 @@ BENCH_REPEAT="mailbox:30" BENCH_WORKLOADS=mailbox ./target/release/bench --only 
 BENCH_KEEP=1 BENCH_WORKLOADS=mailbox ./target/release/bench --only ours   # keep this server's loaded data for the next run
 BENCH_CONNECTIONS=1 BENCH_WORKLOADS=upsert ./target/release/bench --only ours
 BENCH_SOCKET=1 ./target/release/bench  # both servers through Unix domain sockets, not TCP
+BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this server under TLS
+./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```
