@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/hoiekim/database"
 keywords = ["database", "protocol"]
 categories = ["database"]
-include = ["/src"]
+include = ["/src", "/LICENSE"]
 
 [dependencies]
 serde_json.workspace = true

@@ -10,7 +10,7 @@ homepage = "https://github.com/hoiekim/database/tree/main/clients/rust#readme"
 readme = "README.md"
 keywords = ["database", "client"]
 categories = ["database"]
-include = ["/src", "/README.md"]
+include = ["/src", "/README.md", "/LICENSE"]
 
 # TLS for connections over TCP. Off unless asked for: it brings in rustls
 # and its ciphers, which a client on a private network does not need.

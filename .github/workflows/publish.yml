@@ -10,6 +10,11 @@ name: publish
 # package.json's or pyproject.toml's). Each registry takes the upload by
 # trusted publishing. crates.io and npm set that up only on a package that
 # already exists, so their first version goes up with a token (below).
+#
+# Each client has two jobs. The first tests and packages it, running every
+# build and install script it needs, with no way to publish. The second
+# holds the publishing credential and runs none of the project's code: it
+# uploads what the first one made.
 on:
   push:
     tags:
@@ -21,8 +26,20 @@ permissions:
   contents: read
 
 jobs:
-  rust:
+  rust-test:
     if: startsWith(github.ref_name, 'rust-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version, test, and package
+        run: |
+          test "rust-v$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "nibdb") | .version')" = "$GITHUB_REF_NAME"
+          cargo test --workspace --locked
+          cargo test --workspace --locked --features database-server/tls,database-bench/tls
+          cargo publish --dry-run --locked -p nibdb-protocol -p nibdb
+
+  rust-publish:
+    needs: rust-test
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -32,26 +49,18 @@ jobs:
       FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check the version, and test
-        run: |
-          test "rust-v$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "nibdb") | .version')" = "$GITHUB_REF_NAME"
-          cargo test --workspace --locked
-          cargo test --workspace --locked --features database-server/tls,database-bench/tls
       - uses: rust-lang/crates-io-auth-action@v1
         if: env.FIRST_TOKEN == ''
         id: auth
+      # Built and verified by rust-test: nothing is compiled here.
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.FIRST_TOKEN }}
-        run: cargo publish --locked -p nibdb-protocol -p nibdb
+        run: cargo publish --locked --no-verify -p nibdb-protocol -p nibdb
 
-  typescript:
+  typescript-test:
     if: startsWith(github.ref_name, 'typescript-v')
     runs-on: ubuntu-latest
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
     steps:
@@ -61,32 +70,47 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
-      # Trusted publishing needs npm 11.5.1 or later.
-      - run: npm install -g npm@^11.5.1
-      - name: Check the version, and test
+      - name: Check the version, test, and package
         working-directory: clients/typescript
         run: |
           test "typescript-v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
           npm ci
           npm test
-      - name: Publish
-        working-directory: clients/typescript
-        env:
-          # npm sets a trusted publisher only on a package that exists, so
-          # the first version goes up with a token. Unused once it is set.
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
           cp ../../LICENSE .
-          npm publish --access public
+          mkdir -p "$RUNNER_TEMP/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
 
-  python:
-    if: startsWith(github.ref_name, 'python-v')
+  typescript-publish:
+    needs: typescript-test
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: npm
     permissions:
       contents: read
       id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: npm
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish npm/*.tgz --access public
+
+  python-test:
+    if: startsWith(github.ref_name, 'python-v')
+    runs-on: ubuntu-latest
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
     steps:
@@ -96,17 +120,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Check the version, and test
+      - name: Check the version, test, and build
         working-directory: clients/python
         run: |
           test "python-v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$GITHUB_REF_NAME"
           python -m unittest discover -s tests -t .
-      - name: Build
-        working-directory: clients/python
-        run: |
           cp ../../LICENSE .
           python -m pip install build
           python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: clients/python/dist/
+          if-no-files-found: error
+
+  python-publish:
+    needs: python-test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: clients/python/dist
+          packages-dir: dist/
