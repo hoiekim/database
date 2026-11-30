@@ -879,6 +879,27 @@ mod tests {
         assert!(!quiet(&before, &usage(later, 0, 0, 11, 0)));
     }
 
+    // The rule rests on the kernel's counts: where they cannot be read,
+    // merging never gives way, and nothing else says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernels_counts_are_read_and_a_threads_time_on_a_cpu_rises_as_it_works() {
+        let work = || {
+            let started = Instant::now();
+            let mut n = 0u64;
+            while started.elapsed() < Duration::from_millis(50) {
+                n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(7));
+            }
+        };
+        work();
+        let before = Usage::now().expect("the kernel's counts of this thread and of the process");
+        assert!(before.cpu > 0, "{before:?}");
+        work();
+        let after = Usage::now().expect("the kernel's counts, read again");
+        assert!(after.cpu > before.cpu, "{before:?}, then {after:?}");
+        assert!(after.at > before.at);
+    }
+
     /// Counts of a server whose other threads are always waiting for a
     /// CPU, and using one unless `QUIET`: each look finds a second more
     /// of everything, so that each merge seems to have cost a second.
