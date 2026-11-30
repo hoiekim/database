@@ -787,22 +787,77 @@ the change and without, and a lone durable insert takes the same 62,000 instruct
 in the server (callgrind, the difference between runs of 2,000 and
 10,000 inserts).
 
-What remains is the quarter of a minute after the bulk load. The
-engine's thread that merges full-text segments goes on with the segments
-the load left due, and on one CPU it takes a third to a half of it from
-the requests: during the session lookups that follow the load, the
-request threads spent 300-370 ms of each second waiting for the CPU
-while it ran, and under 15 ms once it was done
-(`/proc/<pid>/task/*/schedstat`). The workloads that run in that window
-in the benchmark's order came out, in one run against Postgres, at 0.71×
-(session lookup, one connection), 0.85× (durable insert, one connection)
-and 0.66× (durable insert, 16 connections); the same workloads on a
-fresh database are at par or ahead. Running the merging thread at the
-lowest priority (`nice` 19) cut the requests' wait to 70-85 ms a second,
-but starved the merges during the bulk load itself: 1-2 merges beside
-the writers instead of 67-70, the writers merging for themselves
-instead, and the load slower (6.8-7.0 statements a second against
-7.6-7.7, p99 1.4-2.6 s against 0.8-1.2 s). It was not kept.
+### One CPU: the window after the bulk load
+
+The bulk load leaves full-text segments due: on one CPU the index stood
+at 32 to 40 segments when the load ended (writers had merged 420 to 470
+runs themselves at the limit of 40, and the merging thread 65 to 95,
+with 135 to 160 of its merges dropped). The engine's thread then merged
+them down to 8, for 6 to 7 seconds at 40 to 45% of the CPU, which is the
+window the session lookups and durable inserts run in. Two things in it
+slowed them, measured with the server on CPU 0 and the client on CPUs 1
+and 2, from `/proc/<pid>/task/*/schedstat`, `/proc/diskstats` and
+`database stats` sampled five times a second:
+
+- **The CPU.** The request threads spent 310 to 370 ms of each second
+  waiting for it while the merges ran, and 1 to 2 ms on the same
+  database once merged.
+- **The disk, and the version a merge holds.** The merges read 25 to 80
+  MB/s and wrote 25 to 170 MB/s. And a merge holds the version it reads,
+  so that no page freed while it runs is given out again: durable
+  inserts beside it took new pages from the end of the file, which grew
+  by 27,000 pages in the 1.4 s of 16-connection inserts. With the
+  merging thread kept from merging after the load, those inserts ran at
+  21,800 a second against 7,600 to 10,300.
+
+So merging gives way when it is only tidying up (see "Full-text
+indexes" in `DESIGN.md`): after a merge that held up the server's other
+threads, while no writer is making segments due and no search is
+meeting them, the thread pauses before the next merge for nineteen
+times what the merge cost, until the server goes quiet. Two shapes were
+tried first and dropped. Pausing in small steps inside a merge kept the
+version held for twenty times as long, and the durable inserts beside it
+grew the file by 15,000 to 20,000 pages a second and ran no faster. And
+judging contention by the merging thread's own wait for the CPU missed
+it on several cores: there, requests waited 1,200 ms a second in all
+while the thread itself waited 18 ms, so the wait is read for all the
+other threads of the process.
+
+The load and the four workloads after it, three runs of each build
+interleaved on the shared machine (rates, ops/s):
+
+| `BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256` | merging as before | giving way |
+|---|---:|---:|
+| bulk load (statements/s) | 7.4-7.5 | 7.2-7.4 |
+| session lookup, 1 connection | 10,751-12,198 | 15,781-17,303 |
+| session lookup, 16 connections | 28,325-33,833 | 36,251-49,125 |
+| durable insert, 1 connection | 1,390-1,624 | 1,862-3,073 |
+| durable insert, 16 connections | 7,902-9,400 | 17,390-22,656 |
+| request threads' wait for the CPU, session lookups on 1 connection | 313-355 ms/s | 4-102 ms/s |
+| merging thread's CPU time in the 7 s after the load | 2.3-2.7 s | 0.2-0.4 s |
+
+An earlier set of three runs each, of a first version of the same rule,
+gave the same picture, with loads of 7.4-7.7 statements a second before
+and 7.8-8.0 after. Against Postgres in the same runs, in four runs with
+the rule: session lookup on one connection 1.14-1.72×, durable insert on
+one connection 1.37-1.96×, on 16 connections 1.28-2.06×; in two runs
+without it 0.76-0.96×, 0.86-0.95× and 0.56-0.69×. Durable
+inserts move most with the shared disk.
+
+What it costs is the backlog, which waits. In the benchmark's full order
+on one CPU the next search finds 23 to 32 segments where it found 8, and
+pays for the merges: a search that meets segments due makes merging
+urgent again, and the backlog was merged during the search, at 444 and
+507 searches a second against 1,152 and 1,267 (two runs each). On three
+CPUs shared by the server and the client (`taskset -c 0-2`, no limits)
+nothing changed that the noise shows: the load at 14.5-15.5 statements a
+second against 14.6-14.9, the index merged down to 8 before the search
+in every run, and the search at 3,020-4,347 against 2,875-4,413 a second.
+Running the merging thread at the lowest priority (`nice` 19) instead was
+tried before: it starved the merges during the load itself (1-2 merges
+beside the writers instead of 67-70) and slowed the load to 6.8-7.0
+statements a second.
+
 ## What keeping the log costs
 
 A server started with `DATABASE_ARCHIVE` copies each log file to the

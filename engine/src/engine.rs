@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use database_protocol::error::{DbError, ErrorCode};
 
@@ -49,13 +49,105 @@ struct Due {
     /// Set to have the thread leave segments be: tests then merge by
     /// hand, at moments of their choosing.
     paused: AtomicBool,
+    /// How many times some database has said so: what the thread
+    /// compares, across a merge, to tell whether writers are making
+    /// segments due as it merges.
+    times: AtomicU64,
 }
 
 impl Due {
     fn say(&self) {
+        self.times.fetch_add(1, Ordering::Relaxed);
         *self.said.lock().unwrap() = true;
         self.wake.notify_one();
     }
+}
+
+// ------------------------------------------------ giving way to requests
+
+/// A merge that only tidied up, and held up requests while it ran, is
+/// followed by a pause of this many times what it cost, less one: so that
+/// for as long as requests keep coming such merges take at most a
+/// twentieth of a CPU and of a disk.
+const GIVE_WAY: u64 = 20;
+
+/// The server's other threads were held up by a merge when they spent
+/// more than this share of its time waiting for a CPU: a tenth.
+const HELD_UP: u64 = 10;
+
+/// A KiB read from the disk or written to it, counted as what it costs a
+/// disk that moves 128 MiB a second, in nanoseconds.
+const NANOS_PER_KIB: u64 = 7_630;
+
+/// How often a pause looks whether the server has gone quiet, which ends
+/// it: its other threads used less than a tenth of one CPU since the
+/// last look.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// What the kernel counts of the merging thread and of the rest of the
+/// process, at one moment: the thread's CPU time and the bytes it read
+/// from and wrote to the disk, and the other threads' CPU time and time
+/// spent waiting for a CPU. Linux keeps these in `/proc`; elsewhere
+/// there are none, and merging never gives way.
+#[derive(Clone, Copy, Debug)]
+struct Usage {
+    at: Instant,
+    /// Nanoseconds.
+    cpu: u64,
+    /// Bytes.
+    disk: u64,
+    others_cpu: u64,
+    others_waited: u64,
+}
+
+impl Usage {
+    /// The counts for the calling thread and its process, as they are.
+    fn now() -> Option<Usage> {
+        let at = Instant::now();
+        // Time on a CPU, and time waiting for one, in nanoseconds.
+        let times = |text: &str| -> Option<(u64, u64)> {
+            let mut fields = text.split_whitespace().map(|f| f.parse::<u64>().ok());
+            Some((fields.next()??, fields.next()??))
+        };
+        let (cpu, waited) = times(&std::fs::read_to_string("/proc/thread-self/schedstat").ok()?)?;
+        let (mut all_cpu, mut all_waited) = (0u64, 0u64);
+        for task in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+            // A thread that ends meanwhile is simply not counted.
+            if let Some((cpu, waited)) = std::fs::read_to_string(task.path().join("schedstat")).ok().as_deref().and_then(times) {
+                all_cpu += cpu;
+                all_waited += waited;
+            }
+        }
+        let disk = std::fs::read_to_string("/proc/thread-self/io").map_or(0, |text| {
+            text.lines()
+                .filter(|line| line.starts_with("read_bytes:") || line.starts_with("write_bytes:"))
+                .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .sum()
+        });
+        Some(Usage { at, cpu, disk, others_cpu: all_cpu.saturating_sub(cpu), others_waited: all_waited.saturating_sub(waited) })
+    }
+}
+
+/// How long to pause after a merge, made between `before` and `after`,
+/// that only tidied up: not at all if the server's other threads spent
+/// no more than a tenth of that time waiting for a CPU; otherwise
+/// `GIVE_WAY` less one times what the merge cost, its CPU time and its
+/// disk traffic both.
+fn give_way(before: &Usage, after: &Usage) -> Option<Duration> {
+    let took = u64::try_from(after.at.duration_since(before.at).as_nanos()).unwrap_or(u64::MAX);
+    let waited = after.others_waited.saturating_sub(before.others_waited);
+    if waited.saturating_mul(HELD_UP) <= took {
+        return None;
+    }
+    let cost = after.cpu.saturating_sub(before.cpu) + after.disk.saturating_sub(before.disk) / 1024 * NANOS_PER_KIB;
+    Some(Duration::from_nanos(cost.saturating_mul(GIVE_WAY - 1)))
+}
+
+/// Whether the server's other threads used less than a tenth of one CPU
+/// between two looks.
+fn quiet(before: &Usage, after: &Usage) -> bool {
+    let took = u64::try_from(after.at.duration_since(before.at).as_nanos()).unwrap_or(u64::MAX);
+    after.others_cpu.saturating_sub(before.others_cpu).saturating_mul(10) < took
 }
 
 struct Inner {
@@ -117,6 +209,47 @@ impl Inner {
         self.due.say();
         db
     }
+
+    /// What makes merges urgent, as counts that only rise: commits that
+    /// leave segments due, and searches that meet segments due. A merge
+    /// made while neither rose only tidies up.
+    fn urgency(&self) -> (u64, u64) {
+        (self.due.times.load(Ordering::Relaxed), crate::fts::searches_behind())
+    }
+
+    /// The merging thread's pause after a merge that gave way: up to
+    /// `longest`, and over as soon as the engine stops or is paused,
+    /// merges become urgent again (`urgency` is no longer `was`), or
+    /// the server goes quiet.
+    fn give_way(&self, longest: Duration, was: (u64, u64), mut last: Usage, measure: fn() -> Option<Usage>) {
+        let until = Instant::now().checked_add(longest);
+        loop {
+            {
+                // Looked at under the lock that commits say so under:
+                // one that says so after the look still wakes the wait.
+                let said = self.due.said.lock().unwrap();
+                if *self.stopping.lock().unwrap() || self.due.paused.load(Ordering::Relaxed) || self.urgency() != was {
+                    return;
+                }
+                let now = Instant::now();
+                let left = match until {
+                    Some(until) if now >= until => return,
+                    Some(until) => until - now,
+                    None => LOOK,
+                };
+                // Woken early by a commit that leaves segments due, or
+                // by the engine stopping.
+                drop(self.due.wake.wait_timeout(said, left.min(LOOK)).unwrap());
+            }
+            let Some(usage) = measure() else { return };
+            if usage.at.duration_since(last.at) >= LOOK / 2 {
+                if quiet(&last, &usage) {
+                    return;
+                }
+                last = usage;
+            }
+        }
+    }
 }
 
 pub struct Engine {
@@ -160,7 +293,14 @@ impl Engine {
     }
 
     /// Opens on any file system: tests pass one that can simulate a crash.
-    pub fn open_with(vfs: Arc<dyn Vfs>, dir: &Path, mut options: EngineOptions, lock: Option<std::fs::File>) -> Result<Engine> {
+    pub fn open_with(vfs: Arc<dyn Vfs>, dir: &Path, options: EngineOptions, lock: Option<std::fs::File>) -> Result<Engine> {
+        Self::open_measured(vfs, dir, options, lock, Usage::now)
+    }
+
+    /// Opens with `measure` for what the merging thread reads of the
+    /// process when it decides whether to give way: tests pass counts of
+    /// their own making.
+    fn open_measured(vfs: Arc<dyn Vfs>, dir: &Path, mut options: EngineOptions, lock: Option<std::fs::File>, measure: fn() -> Option<Usage>) -> Result<Engine> {
         vfs.create_dir_all(dir)?;
         if let Some(archive) = &options.archive {
             // An archive that is not there now is no reason not to
@@ -237,6 +377,16 @@ impl Engine {
         })?;
         // Merges wait for a database to say that segments are due: an
         // engine nobody writes to merges nothing and wakes for nothing.
+        //
+        // Merges are urgent while writers are making segments due, or
+        // searches are meeting them: then each follows the last as soon
+        // as it is made. Otherwise what is due is a backlog that nothing
+        // adds to, as a bulk load leaves, and merging it is only tidying
+        // up: after a merge that held up the server's other threads (they
+        // waited for a CPU while it ran), the thread gives way to them
+        // before it makes the next. It pauses between merges and never
+        // inside one: a merge holds the version it reads, and with it
+        // every page freed meanwhile.
         let merging = inner.clone();
         let merger = std::thread::Builder::new().name("merger".into()).spawn(move || loop {
             let stopping = || *merging.stopping.lock().unwrap();
@@ -259,7 +409,17 @@ impl Engine {
                 // meanwhile: either way there is nothing more to do here.
                 let mut more = true;
                 while more && !stopping() && !merging.due.paused.load(Ordering::Relaxed) {
+                    let was = merging.urgency();
+                    let before = measure();
                     more = db.merge_text_segments(&stopping).unwrap_or(false);
+                    if !more || merging.urgency() != was {
+                        continue;
+                    }
+                    if let (Some(before), Some(after)) = (before, measure()) {
+                        if let Some(longest) = give_way(&before, &after) {
+                            merging.give_way(longest, was, after, measure);
+                        }
+                    }
                 }
             }
         })?;
@@ -683,6 +843,143 @@ impl std::fmt::Display for Restored {
 mod tests {
     use super::*;
     use crate::vfs::MemVfs;
+    use database_protocol::expr::col;
+    use database_protocol::message::Ddl;
+    use database_protocol::query::{Insert, Query};
+    use database_protocol::schema::{ColumnDef, IndexDef, TableDef, TextConfig};
+    use database_protocol::value::Type;
+
+    const MS: u64 = 1_000_000;
+
+    fn usage(at: Instant, cpu_ms: u64, disk_kib: u64, others_cpu_ms: u64, others_waited_ms: u64) -> Usage {
+        Usage { at, cpu: cpu_ms * MS, disk: disk_kib * 1024, others_cpu: others_cpu_ms * MS, others_waited: others_waited_ms * MS }
+    }
+
+    #[test]
+    fn a_merge_gives_way_only_when_other_threads_waited_for_a_cpu_while_it_ran() {
+        let start = Instant::now();
+        let before = usage(start, 0, 0, 0, 0);
+        let later = start + Duration::from_millis(100);
+        // A merge of 100 ms, 20 of them on a CPU, that read and wrote a
+        // MiB, beside threads that waited 5 ms for a CPU: it held up
+        // nobody.
+        assert_eq!(give_way(&before, &usage(later, 20, 1024, 300, 5)), None);
+        // Beside threads that waited 30 ms, it held them up: it is
+        // followed by nineteen times what it cost.
+        let cost = 20 * MS + 1024 * NANOS_PER_KIB;
+        assert_eq!(give_way(&before, &usage(later, 20, 1024, 300, 30)), Some(Duration::from_nanos(19 * cost)));
+    }
+
+    #[test]
+    fn a_server_is_quiet_when_its_other_threads_used_less_than_a_tenth_of_a_cpu() {
+        let start = Instant::now();
+        let before = usage(start, 0, 0, 0, 0);
+        let later = start + Duration::from_millis(100);
+        assert!(quiet(&before, &usage(later, 50, 0, 9, 0)));
+        assert!(!quiet(&before, &usage(later, 0, 0, 11, 0)));
+    }
+
+    // The rule rests on the kernel's counts: where they cannot be read,
+    // merging never gives way, and nothing else says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernels_counts_are_read_and_a_threads_time_on_a_cpu_rises_as_it_works() {
+        let work = || {
+            let started = Instant::now();
+            let mut n = 0u64;
+            while started.elapsed() < Duration::from_millis(50) {
+                n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(7));
+            }
+        };
+        work();
+        let before = Usage::now().expect("the kernel's counts of this thread and of the process");
+        assert!(before.cpu > 0, "{before:?}");
+        work();
+        let after = Usage::now().expect("the kernel's counts, read again");
+        assert!(after.cpu > before.cpu, "{before:?}, then {after:?}");
+        assert!(after.at > before.at);
+    }
+
+    /// Counts of a server whose other threads are always waiting for a
+    /// CPU, and using one unless `QUIET`: each look finds a second more
+    /// of everything, so that each merge seems to have cost a second.
+    static QUIET: AtomicBool = AtomicBool::new(false);
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+
+    fn held_up() -> Option<Usage> {
+        let n = LOOKS.fetch_add(1, Ordering::Relaxed) + 1;
+        let others_cpu = if QUIET.load(Ordering::Relaxed) { 0 } else { n * 4000 };
+        Some(usage(Instant::now(), n * 1000, 0, others_cpu, n * 4000))
+    }
+
+    #[test]
+    fn a_merge_that_only_tidies_up_gives_way_until_merges_are_wanted_or_the_server_is_quiet() {
+        let _small = crate::fts::tests::segments_of(600);
+        let options = EngineOptions { merging_paused: true, ..EngineOptions::default() };
+        let engine = Engine::open_measured(Arc::new(MemVfs::new()), Path::new("/data"), options, None, held_up).unwrap();
+        let db = engine.create_database("test").unwrap();
+        let wait = Duration::from_secs(5);
+        let notes = TableDef::new("notes")
+            .column(ColumnDef::new("id", Type::Int))
+            .column(ColumnDef::new("body", Type::Text))
+            .primary_key(["id"])
+            .index(IndexDef::new("notes_search").full_text(TextConfig::Simple, [(col("body"), 1.0)]));
+        let mut txn = db.begin_write(wait, false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: notes, if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let add = |ids: std::ops::Range<i64>| {
+            let mut txn = db.begin_write(wait, false).unwrap();
+            for id in ids {
+                let body = (0..20).map(|k| format!("w{}", (id * 7 + k) % 50)).collect::<Vec<_>>().join(" ");
+                txn.insert(&Insert::into("notes").set("id", id).set("body", body), None).unwrap();
+            }
+            txn.commit().unwrap();
+        };
+        // Segments left due by writers that have stopped: a backlog,
+        // several merges long, that nothing adds to.
+        for n in 0..150 {
+            add(n..n + 1);
+        }
+        let made = || db.merges_beside.load(Ordering::Relaxed);
+        let until_made = |count: u64| {
+            let deadline = Instant::now() + wait;
+            while made() < count && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(made() >= count, "{} merges were made, where {count} were expected", made());
+        };
+
+        // The first merge only tidies up, and the server's threads were
+        // waiting for a CPU meanwhile: the thread pauses after it.
+        engine.pause_merging(false);
+        until_made(1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(made(), 1, "the thread gave way after a merge that only tidied up");
+
+        // A commit that leaves segments due ends the pause.
+        add(1000..1020);
+        until_made(2);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(made(), 2, "and gave way again after the next merge");
+
+        // So does a search that meets segments due.
+        db.begin_read().query(&Query::table("notes").search("notes_search", Vec::<database_protocol::expr::Expr>::new(), "w3"), None).unwrap();
+        until_made(3);
+
+        // And a server gone quiet: the rest is merged.
+        QUIET.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + wait;
+        loop {
+            let before = made();
+            std::thread::sleep(Duration::from_millis(400));
+            if made() == before || Instant::now() > deadline {
+                break;
+            }
+        }
+        engine.pause_merging(true);
+        assert!(!db.merge_text_segments(&|| false).unwrap(), "nothing was left due");
+        assert!(made() > 4, "{} merges were made", made());
+    }
 
     // R-O2
     #[test]
