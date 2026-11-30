@@ -107,6 +107,15 @@ pub struct Options {
     /// base is written whenever the newest is this old, so that there is
     /// one to remove up to. Zero keeps everything, for ever.
     pub archive_keep: Duration,
+    /// With an archive: how long after it refused a file the file is
+    /// offered again, with a checkpoint made for that alone. The
+    /// archive may be back at any moment.
+    pub archive_retry: Duration,
+    /// How long after a base was refused for the data file's damage the
+    /// file is read through again, unless a base is asked for. Reading
+    /// it is the whole cost of a base, and a damaged page mends only by
+    /// being written anew.
+    pub damaged_retry: Duration,
     /// Whether a query that names no way in has one chosen for it
     /// (`plan.rs`). Where not, such a query reads its whole table, as
     /// one that asks for it with `Access::Whole` always does.
@@ -115,7 +124,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60), archive_keep: Duration::from_secs(7 * 24 * 3600) }
+        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60), archive_keep: Duration::from_secs(7 * 24 * 3600), archive_retry: ARCHIVE_RETRY, damaged_retry: DAMAGED_RETRY }
     }
 }
 
@@ -178,18 +187,20 @@ pub struct Database {
     moment: AtomicI64,
     /// When the first commit since the last checkpoint was made.
     first_commit: Mutex<Instant>,
-    /// When the archive last refused a file, for trying again.
-    archive_failed: Mutex<Option<Instant>>,
+    /// When something was last refused the archive, and how long after
+    /// that a checkpoint is due for trying again: see `settle_logs`.
+    archive_failed: Mutex<Option<(Instant, Duration)>>,
 }
 
 pub(crate) fn data_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.db"))
 }
 
-/// How long after the archive refused a file it is offered again.
+/// How long after the archive refused a file it is offered again, unless
+/// `Options::archive_retry` says otherwise.
 const ARCHIVE_RETRY: Duration = Duration::from_secs(5);
 /// How long after a base was refused for the data file's damage the file
-/// is read through again, unless a base is asked for.
+/// is read through again, unless `Options::damaged_retry` says otherwise.
 const DAMAGED_RETRY: Duration = Duration::from_secs(3600);
 
 /// Ends the name a data file is made under, before it is whole.
@@ -813,9 +824,11 @@ impl Database {
         if self.has_failed() {
             return false;
         }
-        // Log files the archive refused are offered again now and then,
-        // whether or not anything was committed since.
-        if held(&self.archive_failed).is_some_and(|at| at.elapsed() > ARCHIVE_RETRY) {
+        // What the archive was refused is tried again now and then,
+        // whether or not anything was committed since: a log file the
+        // archive did not take soon, and a base that was not taken of a
+        // damaged data file when the file is due to be read again.
+        if held(&self.archive_failed).is_some_and(|(at, wait)| at.elapsed() > wait) {
             return true;
         }
         if self.commits_since_checkpoint.load(Ordering::Relaxed) == 0 {
@@ -915,7 +928,19 @@ impl Database {
             }
         }
         progress.error = refused.clone();
-        *held(&self.archive_failed) = refused.as_ref().map(|_| Instant::now());
+        // When to try again by itself, with nothing committed. An
+        // archive that refused may take what it is offered at any
+        // moment, and is offered it again soon. Not so where the archive
+        // has every log file and all that is refused is a base, by this
+        // server, of a data file it found damaged: until the file is
+        // read again (`put_base`) the answer is the one it remembers,
+        // and a checkpoint made for it would hold writers off and look
+        // at the archive to learn nothing. That one waits for the file's
+        // next reading, counted from when the damage was found.
+        *held(&self.archive_failed) = refused.as_ref().map(|why| match &progress.damaged {
+            Some((found, damage)) if damage == why && progress.chain == Chain::Next(generation) => (*found, self.options.damaged_retry),
+            _ => (Instant::now(), self.options.archive_retry),
+        });
         Ok(refused)
     }
 
@@ -970,7 +995,7 @@ impl Database {
         // or when a base is asked for.
         let meta = self.store.meta();
         let put_base = |progress: &mut Progress| {
-            if let Some((_, why)) = progress.damaged.as_ref().filter(|(found, _)| !base && found.elapsed() < DAMAGED_RETRY) {
+            if let Some((_, why)) = progress.damaged.as_ref().filter(|(found, _)| !base && found.elapsed() < self.options.damaged_retry) {
                 return Err(why.clone());
             }
             let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
