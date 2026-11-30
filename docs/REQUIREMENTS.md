@@ -30,7 +30,8 @@ Not built, because the applications this is for do not need it:
 `UNION` (two queries, merged by the caller), sequences other than
 auto-incrementing ids, triggers and stored functions (each is an
 expression the application can build, see R-Q20 and R-Q17), views,
-replication, explicit isolation levels, cursors, `COPY`.
+replication, parallel commits (transactions run beside one another
+and commit one at a time), explicit isolation levels, cursors, `COPY`.
 
 ## A. Values
 
