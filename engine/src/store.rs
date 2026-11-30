@@ -1250,5 +1250,13 @@ mod tests {
         let (writer, id) = fork.lock().unwrap().take().expect("the dirty pages were written out");
         let page = writer.page(id).unwrap();
         assert!(page[HEADER..].iter().all(|b| *b == 0xBB), "page {id} holds what the fork wrote (the freed page was {old})");
+        // The freed page was only held back while it was being written:
+        // it is among the free ones since.
+        let (held, free) = {
+            let alloc = store.alloc.lock().unwrap();
+            (alloc.after_writing.clone(), alloc.free.clone())
+        };
+        assert!(held.is_empty(), "{held:?} are still held back");
+        assert!(free.contains(&old), "page {old} is free to be given out again: {free:?}");
     }
 }
