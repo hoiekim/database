@@ -452,9 +452,11 @@ impl Database {
     }
 
     fn lock_writes(self: &Arc<Self>, wait: Duration) -> Result<WriteGuard> {
-        let deadline = Instant::now() + wait;
         let mut writing = self.writing.lock().unwrap();
+        // The clock is read only by a writer that has to wait.
+        let deadline = writing.0.then(|| Instant::now() + wait);
         while writing.0 {
+            let deadline = deadline.expect("read when the lock was held");
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(Error::db(ErrorCode::LockTimeout, format!("waited {wait:?} for the write lock of {:?}", self.name)));

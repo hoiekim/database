@@ -605,6 +605,11 @@ impl Store {
         }
         // A page still being written out waits until it has been: given
         // out now, its next user's write could come first.
+        if mem.writing.is_empty() {
+            drop(mem);
+            alloc.free.extend(released);
+            return;
+        }
         let (held, released): (Vec<PageId>, Vec<PageId>) = released.into_iter().partition(|id| mem.writing.contains(id));
         drop(mem);
         alloc.after_writing.extend(held);

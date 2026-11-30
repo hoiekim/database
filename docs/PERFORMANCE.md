@@ -147,6 +147,38 @@ hashes fit for their keys. By the profiler's count an upsert went from
 of which 13 are the statement. Postgres runs eight of them at once on
 four cores.
 
+*The work of one request.* With eight connections the turn is about
+half busy at 40,000 upserts a second: what bounds the rate is what each
+request costs in CPU. Of an upsert's 51,600 instructions, by the
+profiler's count, about 3,400 moved a 736-byte request by value a dozen
+times between the socket and the job that runs it; 1,500 tested the
+window's `when(expired, ..)` a second time; 1,700 made every column's
+value again to check NOT NULL and built a proposed row that an upsert
+finding its row threw away; and more went to reading the clock for
+deadlines needed only by a writer that waits, to a timer kept for a
+connection that holds nothing, and to copying lists and keys that could
+be borrowed. A request is now boxed once and moved as a
+pointer, a repeated condition is tested once per row (`DESIGN.md`,
+"Executing requests"), NOT NULL is told from the stored bytes, an entry
+replaced by one of its size moves nothing else in its page, and the rest
+is borrowed or not done.
+
+What the server executes per request, by `valgrind --tool=callgrind`
+with one connection on data loaded once (`BENCH_CONNECTIONS=1
+BENCH_KEEP=1`): the difference between `BENCH_REPEAT` of 1 and of 3,
+divided by the requests between. The counts vary by a few hundred
+instructions from run to run, with the allocator's state; the ranges
+are of two or three runs.
+
+| Request | instructions before | after | | allocations before | after |
+|---|---:|---:|---:|---:|---:|
+| Rate-limit upsert, unlogged | 51,570-51,630 | 38,380-39,650 | 0.76× | 50 | 38 |
+| Rate-limit upsert, durable | 53,690-53,790 | 41,440 | 0.77× | 58 | 46 |
+| Flag update by key | 73,470-73,670 | 64,960 | 0.88× | 58.7 | 53.7 |
+| Transfer transaction (per transaction) | 172,450-176,990 | 150,930 | 0.86× | 155-159 | 143 |
+
+The rate on four cores was not measured with these changes.
+
 ### The mailbox page: 0.67× to 0.70×, or 0.8×
 
 *What was wrong.* Not the disk: the pages the workload reads fit in the

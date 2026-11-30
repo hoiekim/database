@@ -78,7 +78,9 @@ impl Gate {
     /// Runs `job` when its turn comes: now, on this thread, if nobody
     /// has the turn; otherwise later, on the thread of whoever does.
     pub fn run(self: &Arc<Self>, job: Job) {
-        let began = std::time::Instant::now();
+        // When the waiting began: the clock is read only by a job that
+        // finds the turn taken.
+        let mut began = None;
         let mut spins = 0u32;
         loop {
             let mut inner = self.inner.lock().unwrap();
@@ -87,6 +89,7 @@ impl Gate {
                 inner.brief = true;
                 break;
             }
+            let began = *began.get_or_insert_with(std::time::Instant::now);
             // Behind a job, and nothing else: it ends within microseconds,
             // sooner than this connection's task could be put to sleep
             // and woken. Wait for it here, a moment.

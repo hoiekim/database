@@ -8,6 +8,7 @@
 //! records are fed to the same functions again: the result is the same
 //! rows and the same indexes, wherever the pages land.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,13 +21,13 @@ use database_protocol::message::{Ddl, RowSet};
 use database_protocol::query::*;
 use database_protocol::rights::Rights;
 use database_protocol::schema::*;
-use database_protocol::value::Value;
+use database_protocol::value::{Type, Value};
 
 use crate::blob;
 use crate::btree::{self, Cursor};
 use crate::catalog::{self, plain_columns, Catalog, Role, Table, TableMeta};
 use crate::error::{Error, Result};
-use crate::eval::{eval, frame_value, holds, Cost, Ctx, Frame, Scope, Tape};
+use crate::eval::{eval, frame_value, holds, Assignments, Cost, Ctx, Frame, Scope, Tape};
 use crate::exec::{self, encode_prefix, entry_pk, fetch, for_each_match, index_parts, pk_parts};
 use crate::fts;
 use crate::keys;
@@ -98,16 +99,20 @@ fn row_scope<'a>(frame: &'a [Frame<'a>]) -> Scope<'a> {
 
 /// What a statement returns, with `ALL` spelled out as the table's
 /// columns.
-fn returned(table: &Table, items: &[Select]) -> Vec<Select> {
+fn returned<'s>(table: &Table, items: &'s [Select]) -> Cow<'s, [Select]> {
+    let is_all = |item: &Select| item.name == ALL && matches!(&item.expr, Expr::Column(None, name) if name == ALL);
+    if !items.iter().any(is_all) {
+        return Cow::Borrowed(items);
+    }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if item.name == ALL && item.expr == Expr::Column(None, ALL.to_string()) {
+        if is_all(item) {
             out.extend(table.cols.iter().filter(|c| !c.dropped).map(|c| Select { name: c.def.name.clone(), expr: Expr::Column(None, c.def.name.clone()) }));
         } else {
             out.push(item.clone());
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn is_full_text(table: &Table, i: usize) -> bool {
@@ -183,8 +188,33 @@ pub fn entry_keys(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> R
     Ok(index_entries(ctx, table, i, row, pk)?.into_iter().map(|e| e.key).collect())
 }
 
+/// The primary key of a row of `values`, each of its column's type: as
+/// `encode_prefix` makes it, without copying a value that the key's type
+/// takes as it is.
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
-    encode_prefix(table.pk.iter().map(|i| values[*i].clone()).collect(), pk_parts(table))
+    let mut out = Vec::with_capacity(48);
+    for (i, (ty, desc)) in table.pk.iter().zip(pk_parts(table)) {
+        let value = &values[*i];
+        let same = matches!(
+            (value, ty),
+            (_, None)
+                | (Value::Null, _)
+                | (Value::Bool(_), Some(Type::Bool))
+                | (Value::Int(_), Some(Type::Int))
+                | (Value::Text(_), Some(Type::Text))
+                | (Value::Bytes(_), Some(Type::Bytes))
+                | (Value::Uuid(_), Some(Type::Uuid))
+                | (Value::Timestamp(_), Some(Type::Timestamp))
+                | (Value::Date(_), Some(Type::Date))
+        );
+        if same {
+            keys::encode(&mut out, value, *desc);
+        } else {
+            let ty = ty.as_ref().expect("a key part without a type takes any value");
+            keys::encode(&mut out, &value.clone().coerce(ty)?, *desc);
+        }
+    }
+    Ok(out)
 }
 
 /// The primary key of another row that already holds this unique entry.
@@ -554,16 +584,36 @@ impl Tx {
     /// Checks NOT NULL and the table's checks against a row about to be
     /// stored. `changed` limits the checks to those reading these columns.
     fn check_row(&self, table: &Table, values: &Row, changed: Option<&[usize]>) -> Result<()> {
-        let ctx = self.ctx();
-        let frame = [Frame { alias: &table.name, table, row: Some(values) }];
+        // The columns checked are those just made of values (all of a new
+        // row, the changed ones of an update), so their bytes are whole
+        // values and NULL is told from them alone.
+        Self::check_not_null(table, changed, |i| match values.is_null(i) {
+            Some(null) => null,
+            None => table.cols[i].fill.is_null(),
+        })?;
+        self.check_checks(table, values, changed)
+    }
+
+    /// Checks NOT NULL, told by `is_null` whether a column of the row is.
+    fn check_not_null(table: &Table, changed: Option<&[usize]>, is_null: impl Fn(usize) -> bool) -> Result<()> {
         for (i, col) in table.cols.iter().enumerate() {
             if col.dropped || col.def.nullable || changed.is_some_and(|c| !c.contains(&i)) {
                 continue;
             }
-            if frame_value(&ctx, &frame[0], i)?.is_null() {
+            if is_null(i) {
                 return Err(violation(ErrorCode::NotNullViolation, &table.name, &col.def.name, format!("column {:?} of {:?} cannot be null", col.def.name, table.name)));
             }
         }
+        Ok(())
+    }
+
+    /// Checks the table's checks: `check_row` after NOT NULL.
+    fn check_checks(&self, table: &Table, values: &Row, changed: Option<&[usize]>) -> Result<()> {
+        if table.checks.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.ctx();
+        let frame = [Frame { alias: &table.name, table, row: Some(values) }];
         let scope = row_scope(&frame);
         for check in &table.checks {
             if let Some(changed) = changed {
@@ -629,8 +679,10 @@ impl Tx {
         if changed.is_empty() {
             return Ok(());
         }
-        for (child, fks) in self.catalog.children_of(&table.name) {
-            for fk in &fks {
+        // The tables are looked through where they are, not gathered
+        // first: nearly always none points here.
+        for child in self.catalog.tables.values() {
+            for fk in child.foreign_keys.iter().filter(|fk| fk.ref_table == table.name) {
                 let refs: Vec<usize> = fk.ref_columns.iter().map(|c| table.col(c)).collect::<Result<_>>()?;
                 if !refs.iter().any(|i| changed.contains(i)) {
                     continue;
@@ -648,7 +700,7 @@ impl Tx {
                 if child.name != table.name {
                     self.need_of_another(&child.name, Rights::READ)?;
                 }
-                if !self.children_pointing_at(&child, fk, &[was])?.is_empty() {
+                if !self.children_pointing_at(child, fk, &[was])?.is_empty() {
                     return Err(violation(
                         ErrorCode::ForeignKeyViolation,
                         &table.name,
@@ -663,7 +715,7 @@ impl Tx {
 
     /// The unique index a row would break, and the row that holds the
     /// key. `only` limits the search to some indexes.
-    fn find_conflict(&self, table: &Table, values: &Row, pk: &[u8], only: Option<&[usize]>) -> Result<Option<(String, Vec<u8>)>> {
+    fn find_conflict<'t>(&self, table: &'t Table, values: &Row, pk: &[u8], only: Option<&[usize]>) -> Result<Option<(&'t str, Vec<u8>)>> {
         let ctx = self.ctx();
         for i in 0..table.indexes.len() {
             if !table.indexes[i].def.unique || only.is_some_and(|o| !o.contains(&i)) {
@@ -671,7 +723,7 @@ impl Tx {
             }
             for entry in index_entries(&ctx, table, i, values, pk)? {
                 if let Some(holder) = unique_holder(&ctx, table, i, &entry, pk)? {
-                    return Ok(Some((table.indexes[i].def.name.clone(), holder)));
+                    return Ok(Some((&table.indexes[i].def.name, holder)));
                 }
             }
         }
@@ -716,7 +768,7 @@ impl Tx {
         self.check_row(&table, &new, Some(&changed))?;
         let touched: Vec<usize> = (0..table.indexes.len()).filter(|i| table.indexes[*i].reads.iter().any(|c| changed.contains(c))).collect();
         if let Some((index, _)) = self.find_conflict(&table, &new, pk, Some(&touched))? {
-            return Err(Self::unique_error(&table, &index));
+            return Err(Self::unique_error(&table, index));
         }
         self.check_parents(&table, &new, Some(&changed))?;
         self.check_children_keep_their_parent(&table, old, &new, &changed)?;
@@ -928,28 +980,44 @@ impl Tx {
                     Value::Null
                 };
             }
-            let proposed = Row::from_values(&values);
-            self.check_row(&table, &proposed, None)?;
+            // The row as it would be stored, made when something needs
+            // it: an upsert that finds its row checks the values alone
+            // where the table has no checks, and stores something else.
+            let mut proposed = None;
+            let made = |proposed: &mut Option<Row>| -> Row { proposed.take().unwrap_or_else(|| Row::from_values(&values)) };
+            // NOT NULL as `check_row` checks it: a value is NULL exactly
+            // where its stored bytes are.
+            Self::check_not_null(&table, None, |i| values[i].is_null())?;
+            if !table.checks.is_empty() {
+                let row = made(&mut proposed);
+                self.check_checks(&table, &row, None)?;
+                proposed = Some(row);
+            }
             let pk = pk_of(&table, &values)?;
 
             // Which unique key, if any, the row would break. The row
             // that holds its primary key is kept: an upsert reads it.
             let mut held = fetch(&self.ctx(), &table, &pk)?;
             let conflict = if held.is_some() {
-                Some((PRIMARY.to_string(), pk.clone()))
+                Some((PRIMARY, pk.clone()))
             } else {
-                self.find_conflict(&table, &proposed, &pk, None)?
+                let row = made(&mut proposed);
+                let conflict = self.find_conflict(&table, &row, &pk, None)?;
+                proposed = Some(row);
+                conflict
             };
             let existing = match (&ins.on_conflict, conflict) {
                 (_, None) => None,
-                (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, &index)),
+                (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, index)),
                 (OnConflict::DoNothing { target: None }, Some(_)) => continue,
                 (OnConflict::DoNothing { target: Some(target) }, Some((index, _))) | (OnConflict::DoUpdate { target, .. }, Some((index, _))) if *target != index => {
                     // It breaks another key. Does it break the named one
                     // too? That one decides.
-                    let named = self.conflict_on(&table, &proposed, &pk, target)?;
+                    let row = made(&mut proposed);
+                    let named = self.conflict_on(&table, &row, &pk, target)?;
+                    proposed = Some(row);
                     match (named, &ins.on_conflict) {
-                        (None, _) => return Err(Self::unique_error(&table, &index)),
+                        (None, _) => return Err(Self::unique_error(&table, index)),
                         (Some(_), OnConflict::DoNothing { .. }) => continue,
                         (Some(holder), _) => Some(holder),
                     }
@@ -961,6 +1029,7 @@ impl Tx {
             // The row as written, and as it was before if it was there.
             let (stored, old) = match existing {
                 None => {
+                    let proposed = made(&mut proposed);
                     self.check_parents(&table, &proposed, None)?;
                     self.apply_insert_row(&ins.table, &values, &proposed, ahead.and_then(|ahead| ahead.row(ins, n)))?;
                     (proposed, None)
@@ -982,7 +1051,8 @@ impl Tx {
                                 continue;
                             }
                         }
-                        set.iter().map(|a| Ok((table.col(&a.column)?, eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
+                        let mut assignments = Assignments::new();
+                        set.iter().map(|a| Ok((table.col(&a.column)?, assignments.eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
                     };
                     let new = self.update_row(&ins.table, &holder, changes, Some(&current))?;
                     (new, Some(current))
@@ -1064,8 +1134,9 @@ impl Tx {
         // First find every row and work out its new values and what to
         // return, all read from the rows as they are now; then write.
         let targets = self.targets(&upd.rows, &mut |ctx, scope, hit| {
+            let mut assignments = Assignments::new();
             let changes: Vec<(usize, Value)> =
-                cols.iter().zip(&upd.set).map(|(i, a)| Ok((*i, Self::fit_column(&table, *i, eval(ctx, scope, &a.value)?)?))).collect::<Result<_>>()?;
+                cols.iter().zip(&upd.set).map(|(i, a)| Ok((*i, Self::fit_column(&table, *i, assignments.eval(ctx, scope, &a.value)?)?))).collect::<Result<_>>()?;
             let returned = if returning.is_empty() {
                 Vec::new()
             } else {

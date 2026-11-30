@@ -43,8 +43,8 @@ impl Session {
     /// Answers a large insert that is a transaction of its own, into a
     /// table with text to cut into words. Any other request is handed
     /// back, to be answered the usual way.
-    pub(super) async fn load(&mut self, request: Request, deadline: Option<Instant>) -> Result<Vec<Response>, Request> {
-        let Request::Insert(insert) = &request else { return Err(request) };
+    pub(super) async fn load(&mut self, request: Box<Request>, deadline: Option<Instant>) -> Result<Vec<Response>, Box<Request>> {
+        let Request::Insert(insert) = &*request else { return Err(request) };
         if self.txn.is_some() || brief(&request, self.request_bytes) || !matches!(insert.source, InsertSource::Values(_)) {
             return Err(request);
         }
@@ -60,7 +60,7 @@ impl Session {
         drop(catalog);
         // Described only where slow statements are logged at all.
         let described = self.state.config.slow_statement.map(|_| shape(&request, self.state.config.plan));
-        let Request::Insert(insert) = request else { unreachable!("seen above to be an insert") };
+        let Request::Insert(insert) = *request else { unreachable!("seen above to be an insert") };
         self.read = Read::default();
         let answer = self.loaded(db, insert, ahead, deadline).await;
         self.slow(started, || described.unwrap_or_default());

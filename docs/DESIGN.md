@@ -135,10 +135,12 @@ would have to rewrite them); a cursor keeps the path it came down by.
 
 A change to one entry moves the bytes after it within its page, on the
 page itself if the writer made the page in this transaction and on one
-copy otherwise; a page is taken apart into its cells only when it must
-split. Keys that arrive in rising order fill their pages: a full
-rightmost page is left as it is and a new one started. A `Builder`
-writes a whole tree from sorted entries, each page once.
+copy otherwise; an entry replaced by one of the same size (a branch's
+child that moved, most rows written again) moves nothing else. A page
+is taken apart into its cells only when it must split. Keys that arrive
+in rising order fill their pages: a full rightmost page is left as it
+is and a new one started. A `Builder` writes a whole tree from sorted
+entries, each page once.
 
 ### Keys (`keys.rs`)
 
@@ -555,6 +557,16 @@ row of an upsert, the old row of an update. NULL follows SQL's
 three-valued logic. Comparing values of different kinds is an error,
 except that text is read as a uuid, timestamp, date or decimal when
 compared with one, as an untyped SQL literal would be.
+
+The assignments of an update, or of an upsert's update, are evaluated
+against the row one after the other, as written, with one exception: a
+`when(..)` condition that several of them repeat is evaluated once for
+the row. Every assignment sees the same row, the same proposed values
+and the same clock, so the condition holds or fails alike each time;
+one that draws a random id or reads a table is evaluated each time, as
+written. A rate limit's upsert (`when(expired, now(), ..)` for the
+start of its window, `when(expired, 1, ..)` for its count) tests its
+window once.
 
 Writes find their rows with a query, collect them, then change them one
 by one through three functions (`apply_insert`, `apply_update`,

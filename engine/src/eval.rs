@@ -332,27 +332,36 @@ fn resolve<'s, 'a>(scope: &'s Scope<'a>, table: Option<&str>, name: &str) -> Opt
 }
 
 fn column(ctx: &Ctx, scope: &Scope, table: Option<&str>, name: &str) -> Result<Value> {
-    if table.is_none() {
-        let mut s = Some(scope);
-        while let Some(sc) = s {
-            if let Some((item, value)) = sc.item {
-                if item == name {
-                    return Ok(value.clone());
+    let found = match table {
+        Some(_) => resolve(scope, table, name),
+        // A bare name is the item of `each` or a named value of the
+        // innermost scope that has it, or the column of the innermost
+        // table that has it: a table's own column hides an outer query's
+        // names. Each scope is looked through once, outward.
+        None => 'outward: {
+            let mut s = Some(scope);
+            while let Some(sc) = s {
+                if let Some((item, value)) = sc.item {
+                    if item == name {
+                        return Ok(value.clone());
+                    }
                 }
-            }
-            if let Some((names, values)) = sc.named {
-                if let Some(i) = names.iter().position(|n| n == name) {
-                    return Ok(values[i].clone());
+                if let Some((names, values)) = sc.named {
+                    if let Some(i) = names.iter().position(|n| n == name) {
+                        return Ok(values[i].clone());
+                    }
                 }
+                for frame in sc.frames.iter().rev() {
+                    if let Some(i) = frame.table.by_name.get(name) {
+                        break 'outward Some((frame, *i));
+                    }
+                }
+                s = sc.outer;
             }
-            // A table's own column hides an outer query's names.
-            if sc.frames.iter().any(|f| f.table.by_name.contains_key(name)) {
-                break;
-            }
-            s = sc.outer;
+            None
         }
-    }
-    match resolve(scope, table, name) {
+    };
+    match found {
         Some((frame, i)) => frame_value(ctx, frame, i),
         None => Err(Error::Db(DbError::not_found(match table {
             Some(t) => format!("no column {t}.{name}"),
@@ -395,6 +404,77 @@ pub fn truth(value: &Value) -> Result<Option<bool>> {
 /// Whether a filter keeps the row: only when the condition is true.
 pub fn holds(ctx: &Ctx, scope: &Scope, condition: &Expr) -> Result<bool> {
     Ok(truth(&eval(ctx, scope, condition)?)? == Some(true))
+}
+
+/// Whether an expression gives the same value, or the same error, each
+/// time it is evaluated against the same scope, and leaves nothing
+/// behind: it draws no random id and reads no table (a subquery counts
+/// the rows it reads). `now()` is read once per transaction.
+fn repeatable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subquery(..) | Expr::Call(Func::RandomUuid, _) => false,
+        Expr::Value(_) | Expr::Column(..) | Expr::Excluded(_) | Expr::Old(_) | Expr::Depth | Expr::Rank | Expr::Param(_) => true,
+        Expr::Not(e) | Expr::IsNull(e, _) | Expr::Neg(e) | Expr::Cast(e, _, _) => repeatable(e),
+        Expr::And(parts) | Expr::Or(parts) | Expr::List(parts) | Expr::Call(_, parts) => parts.iter().all(repeatable),
+        Expr::Cmp(_, a, b) | Expr::Arith(_, a, b) | Expr::In(a, b, _) | Expr::Like { expr: a, pattern: b, .. } => repeatable(a) && repeatable(b),
+        Expr::Case(branches, otherwise) => branches.iter().all(|(c, v)| repeatable(c) && repeatable(v)) && otherwise.as_deref().is_none_or(repeatable),
+        Expr::Agg { arg, filter, .. } => arg.as_deref().is_none_or(repeatable) && filter.as_deref().is_none_or(repeatable),
+    }
+}
+
+/// The values of the assignments a statement makes to one row, each
+/// evaluated as `eval` would, except that a `when(..)` condition that
+/// several of them repeat is evaluated once for the row.
+///
+/// An upsert that keeps a window commonly tests the same condition in
+/// each assignment (`when(expired, ..)` for the start and for the
+/// count). All are evaluated against the same row, the same proposed
+/// values and the same clock, so a condition that is `repeatable` holds
+/// or fails alike each time; one that fails stops the statement at its
+/// first evaluation, which is the one that is kept.
+pub struct Assignments<'e> {
+    known: [Option<(&'e Expr, bool)>; 4],
+}
+
+impl<'e> Assignments<'e> {
+    pub fn new() -> Assignments<'e> {
+        Assignments { known: [None; 4] }
+    }
+
+    pub fn eval(&mut self, ctx: &Ctx, scope: &Scope, expr: &'e Expr) -> Result<Value> {
+        let Expr::Case(branches, otherwise) = expr else { return eval(ctx, scope, expr) };
+        if scope.aggs.is_some() {
+            return eval(ctx, scope, expr);
+        }
+        for (condition, value) in branches {
+            if self.holds(ctx, scope, condition)? {
+                return eval(ctx, scope, value);
+            }
+        }
+        match otherwise {
+            Some(e) => eval(ctx, scope, e),
+            None => Ok(Value::Null),
+        }
+    }
+
+    fn holds(&mut self, ctx: &Ctx, scope: &Scope, condition: &'e Expr) -> Result<bool> {
+        // Whether a condition is `repeatable` is asked only of one that
+        // is met again, which most never are.
+        if let Some((_, held)) = self.known.iter().flatten().find(|(known, _)| *known == condition && repeatable(condition)) {
+            return Ok(*held);
+        }
+        let held = holds(ctx, scope, condition)?;
+        if let Some(free) = self.known.iter_mut().find(|k| k.is_none()) {
+            *free = Some((condition, held));
+        }
+        Ok(held)
+    }
+}
+
+impl Default for Assignments<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Reads a text as the kind of the value it is compared with, the way an
@@ -1559,6 +1639,61 @@ mod tests {
         let row = Row::parse(crate::row::assemble(&cols)).unwrap();
         for (i, n) in [(0, 1), (1, 1), (2, 0)] {
             assert!(kept_chars(kept_of(&row, i), n).is_none() && kept_ascii(kept_of(&row, i), n).is_none());
+        }
+    }
+
+    #[test]
+    fn assignments_give_what_each_evaluated_alone_gives() {
+        use crate::btree::tests::MemPages;
+        use database_protocol::expr::{col, excluded, now, seconds, val, when};
+        use database_protocol::schema::{ColumnDef, TableDef};
+        let def = TableDef::new("throttle").column(ColumnDef::new("key", Type::Text)).column(ColumnDef::new("window_start", Type::Timestamp)).column(ColumnDef::new("hits", Type::Int)).primary_key(["key"]);
+        let table = Table::create(&def, 1, &Catalog::default()).unwrap();
+        let p = MemPages::new();
+        let (catalog, cost, tape) = (Catalog::default(), Cost::default(), Tape::default());
+        let expired = col("window_start").le(now() - seconds(60));
+        let lucky = Expr::Call(Func::RandomUuid, vec![]).eq(Expr::Call(Func::RandomUuid, vec![]));
+        let broken = col("hits").div(0).eq(1);
+        let statements: Vec<Vec<Expr>> = vec![
+            // The window of a rate limit: one condition, twice.
+            vec![when(expired.clone(), now(), col("window_start")), when(expired.clone(), 1, col("hits") + 1)],
+            // The same, and a third that tests it once more.
+            vec![when(expired.clone(), now(), col("window_start")), when(expired.clone(), 1, col("hits") + 1), when(expired.clone(), excluded("hits"), val(Value::Null))],
+            // A condition that is not one, and one that fails: the
+            // first evaluation ends the statement either way.
+            vec![when(col("hits"), 1, 2), when(col("hits"), 1, 2)],
+            vec![when(broken.clone(), 1, 2), when(broken.clone(), 1, 2)],
+            // Not a `when` at all, and branches that differ.
+            vec![col("hits") + 1, when(expired.clone(), when(expired.clone(), 3, 4), 5)],
+        ];
+        let excluded_values = [Value::Text("k".into()), Value::Timestamp(0), Value::Int(1)];
+        for (start, hits) in [(0, 5), (100_000_000, 7), (-1, i64::MAX)] {
+            let row = Row::from_values(&[Value::Text("k".into()), Value::Timestamp(start), Value::Int(hits)]);
+            let frames = [Frame { alias: "throttle", table: &table, row: Some(&row) }];
+            let scope = Scope { frames: &frames, excluded: Some(&excluded_values), ..Scope::default() };
+            for now in [0, 60_000_000, 160_000_000] {
+                let ctx = Ctx { pages: &p, catalog: &catalog, now, deadline: None, tape: Some(&tape), params: &[], cost: &cost, plan: false, role: None };
+                for exprs in &statements {
+                    let mut assignments = Assignments::new();
+                    let shared: Result<Vec<Value>> = exprs.iter().map(|e| assignments.eval(&ctx, &scope, e)).collect();
+                    let alone: Result<Vec<Value>> = exprs.iter().map(|e| eval(&ctx, &scope, e)).collect();
+                    match (shared, alone) {
+                        (Ok(a), Ok(b)) => assert_eq!(a, b, "{exprs:?}"),
+                        (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{exprs:?}"),
+                        (a, b) => panic!("{exprs:?}: {a:?} shared, {b:?} alone"),
+                    }
+                }
+                // A condition that draws is drawn for each assignment
+                // that tests it, as it would be alone.
+                tape.record(true);
+                let drawing = [when(lucky.clone(), 1, 2), when(lucky.clone(), 1, 2)];
+                let mut assignments = Assignments::new();
+                for e in &drawing {
+                    assignments.eval(&ctx, &scope, e).unwrap();
+                }
+                assert_eq!(tape.take_drawn().len(), 4);
+                tape.record(false);
+            }
         }
     }
 

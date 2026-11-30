@@ -284,6 +284,13 @@ fn apply(buf: &mut [u8], edit: &Edit) {
         Edit::Replace(i, cell) => {
             let at = offset(buf, i);
             let old_end = if i + 1 < n { offset(buf, i + 1) } else { end };
+            // A cell of the same size takes the old one's place, and
+            // nothing else moves: so it is for a branch's child that
+            // moved, and for most rows written again.
+            if old_end - at == cell.len() {
+                buf[at..old_end].copy_from_slice(cell);
+                return;
+            }
             let new_end = at + cell.len();
             buf.copy_within(old_end..end, new_end);
             buf[at..new_end].copy_from_slice(cell);
@@ -344,7 +351,7 @@ fn change<P: PagesMut>(p: &mut P, id: PageId, page: Page, edit: &Edit) -> Result
     );
     let new = p.alloc_page(copy)?;
     p.free(id);
-    Ok(Outcome::Now(vec![(Vec::new(), new)]))
+    Ok(Outcome::Moved(new))
 }
 
 /// Splits cells that overflow one page into runs that each fit, as even
@@ -380,6 +387,9 @@ fn partition(cells: &[&[u8]]) -> Vec<std::ops::Range<usize>> {
 enum Outcome {
     /// Still the same page number.
     Same,
+    /// Now this one page, in the old one's place: what `Now` says with
+    /// one page, without a list to say it in.
+    Moved(PageId),
     /// Now these pages, each with the lowest key it may hold. The first
     /// takes the place of the old page and its key is not used. Empty when
     /// the subtree is gone.
@@ -402,7 +412,7 @@ fn write_node<P: PagesMut>(p: &mut P, id: PageId, kind: u8, cells: &[&[u8]], app
         }
         let new = p.alloc(buf)?;
         p.free(id);
-        return Ok(Outcome::Now(vec![(Vec::new(), new)]));
+        return Ok(Outcome::Moved(new));
     }
     // A key added at the far end is most often the next of a rising
     // sequence: leave the full page as it is and start a new one, so pages
@@ -440,8 +450,16 @@ fn write_node<P: PagesMut>(p: &mut P, id: PageId, kind: u8, cells: &[&[u8]], app
 }
 
 /// Rewrites a branch after its child `i` became `pages`.
-fn replace_child<P: PagesMut>(p: &mut P, id: PageId, page: Page, i: usize, pages: Vec<(Vec<u8>, PageId)>) -> Result<Outcome> {
+fn replace_child<P: PagesMut>(p: &mut P, id: PageId, page: Page, i: usize, outcome: Outcome) -> Result<Outcome> {
     let node = Node::new(&page, id)?;
+    let pages = match outcome {
+        Outcome::Same => return Ok(Outcome::Same),
+        Outcome::Moved(child) => {
+            let cell = branch_cell(child, node.key(i));
+            return change(p, id, page, &Edit::Replace(i, &cell));
+        }
+        Outcome::Now(pages) => pages,
+    };
     match pages.as_slice() {
         // The child moved: its cell names the new page.
         [(_, child)] => {
@@ -520,6 +538,7 @@ pub fn put<P: PagesMut>(p: &mut P, root: PageId, key: &[u8], value: &[u8]) -> Re
     let (outcome, existed) = put_rec(p, root, key, value, 0)?;
     let root = match outcome {
         Outcome::Same => root,
+        Outcome::Moved(page) => page,
         Outcome::Now(pages) if pages.len() == 1 => pages[0].1,
         Outcome::Now(pages) => {
             let owned: Vec<Vec<u8>> =
@@ -559,10 +578,7 @@ fn put_rec<P: PagesMut>(p: &mut P, id: PageId, key: &[u8], value: &[u8], depth: 
     }
     let i = node.child_for(key);
     let (outcome, existed) = put_rec(p, node.child(i), key, value, depth + 1)?;
-    match outcome {
-        Outcome::Same => Ok((Outcome::Same, existed)),
-        Outcome::Now(pages) => Ok((replace_child(p, id, page, i, pages)?, existed)),
-    }
+    Ok((replace_child(p, id, page, i, outcome)?, existed))
 }
 
 /// Removes `key`. Returns the tree's new root and whether the key was there.
@@ -573,6 +589,7 @@ pub fn delete<P: PagesMut>(p: &mut P, root: PageId, key: &[u8]) -> Result<(PageI
     let (outcome, found) = delete_rec(p, root, key, 0)?;
     let mut root = match outcome {
         Outcome::Same => root,
+        Outcome::Moved(page) => page,
         Outcome::Now(pages) => pages.first().map_or(NO_PAGE, |(_, id)| *id),
     };
     // A branch left with one child adds nothing: the child becomes the root.
@@ -608,10 +625,7 @@ fn delete_rec<P: PagesMut>(p: &mut P, id: PageId, key: &[u8], depth: usize) -> R
     }
     let i = node.child_for(key);
     let (outcome, found) = delete_rec(p, node.child(i), key, depth + 1)?;
-    match outcome {
-        Outcome::Same => Ok((Outcome::Same, found)),
-        Outcome::Now(pages) => Ok((replace_child(p, id, page, i, pages)?, found)),
-    }
+    Ok((replace_child(p, id, page, i, outcome)?, found))
 }
 
 /// Frees every page of a tree, and calls `on_value` with each value first
@@ -1116,14 +1130,21 @@ pub(crate) mod tests {
             let mut cells: Vec<Vec<u8>> = Vec::new();
             let mut page = build(kind, &[]);
             for _ in 0..400 {
-                let cell: Vec<u8> = (0..rng.below(if round % 3 == 0 { 600 } else { 40 }) + 1)
+                let mut cell: Vec<u8> = (0..rng.below(if round % 3 == 0 { 600 } else { 40 }) + 1)
                     .map(|_| rng.next() as u8)
                     .collect();
                 let pick = rng.below(10);
+                // Half the replacements are by a cell of the old one's
+                // size, which takes its place with nothing else moved.
+                let same = rng.below(2) == 0;
                 let edit = if cells.is_empty() || pick < 5 {
                     Edit::Insert(rng.below(cells.len() as u64 + 1) as usize, &cell)
                 } else if pick < 8 {
-                    Edit::Replace(rng.below(cells.len() as u64) as usize, &cell)
+                    let i = rng.below(cells.len() as u64) as usize;
+                    if same {
+                        cell.resize(cells[i].len(), 0x5a);
+                    }
+                    Edit::Replace(i, &cell)
                 } else {
                     Edit::Remove(rng.below(cells.len() as u64) as usize)
                 };

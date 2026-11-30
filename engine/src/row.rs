@@ -443,6 +443,15 @@ impl Row {
         (i < self.cols).then(|| &self.raw[self.starts.at(i)..self.starts.at(i + 1)])
     }
 
+    /// Whether a stored column holds NULL, told from its bytes without
+    /// making its value: NULL is stored as its tag alone, and a value
+    /// in the blob tree is never NULL. `None` if the row was stored
+    /// before the column existed. Bytes that are not a value are not
+    /// noticed here, as they are when the value is made.
+    pub fn is_null(&self, i: usize) -> Option<bool> {
+        self.raw_col(i).map(|col| col == [codec::TAG_NULL])
+    }
+
     pub fn blob(&self, i: usize) -> Option<BlobRef> {
         decode_blob_ref(self.raw_col(i)?)
     }
@@ -764,6 +773,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_column_is_null_by_its_bytes_exactly_where_its_value_is() {
+        let mut rng = Rng::new(11);
+        for _ in 0..2_000 {
+            let n = rng.below(6) as usize + 1;
+            let mut values: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 0)).collect();
+            if rng.below(3) == 0 {
+                values[rng.below(n as u64) as usize] = Value::Null;
+            }
+            let row = Row::from_values(&values);
+            let p = crate::btree::tests::MemPages::new();
+            for (i, value) in values.iter().enumerate() {
+                assert_eq!(row.is_null(i), Some(value.is_null()), "{value:?}");
+                assert_eq!(row.is_null(i), row.value(&p, crate::page::NO_PAGE, i).unwrap().map(|v| v.is_null()));
+            }
+            // A row stored before a column existed does not say.
+            assert_eq!(row.is_null(n), None);
         }
     }
 
