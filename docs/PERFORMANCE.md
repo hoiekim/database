@@ -826,6 +826,64 @@ tried before: it starved the merges during the load itself (1-2 merges
 beside the writers instead of 67-70) and slowed the load to 6.8-7.0
 statements a second.
 
+## What keeping the log costs
+
+A server started with `DATABASE_ARCHIVE` copies each log file to the
+archive before a checkpoint removes it (`OPERATIONS.md`, "Restoring to
+a moment"). What that costs the server was counted on durable inserts
+from one connection, each its own commit, of a row like the
+benchmark's event: the instructions the server executes, under
+callgrind, as the difference between a run of 3,000 inserts and one of
+1,000, divided by 2,000; and its syncs, under `strace`, over 5,000.
+
+| Per durable insert | Before the archive existed | Without an archive | With one |
+|---|---:|---:|---:|
+| Instructions in the server | 47,820 | 47,900 | 49,220 |
+| Syncs of the log | 1 | 1 | 1 |
+| Bytes of log | 71 | 71 | 80 |
+
+| Over 5,000 inserts and a clean stop | | | |
+|---|---:|---:|---:|
+| `fdatasync` and `fsync` calls | 5,013 | 5,013 | 5,019 |
+| Memory held at the end | 6.3 MB | 6.3 MB | 6.2 MB |
+| Seconds | 3.7 | 3.6 | 3.7 |
+
+| The server at rest | Before the archive existed | With this, no archive | With an archive |
+|---|---:|---:|---:|
+| The binary | 3,427,304 bytes | 3,514,720 bytes | the same |
+| Memory of its own when idle (heap and stacks) | 360 kB | 368 kB | 368 kB |
+| Idle resident memory in all | 4.5 to 4.6 MB | 5.1 to 5.4 MB | 5.0 MB |
+
+The binary is 87 kB larger. An idle server holds the memory of its own
+that it held; what its resident size gains, half a megabyte, is pages
+of the larger binary that the system has mapped in from the file, which
+it shares with the file cache and takes back when it wants them (four
+starts of each build, an empty data directory, read after two seconds).
+
+**Without an archive** the commit path has seven instructions it did
+not have: two tests of whether to stamp and one of whether the commit
+is the first since a checkpoint. The rest of the 80 is the compiler
+placing the same work differently in a rebuilt binary: the counts of
+functions this change does not touch, the runtime's among them, moved
+by more than that in both directions. The log is byte for byte what it
+was.
+
+**With one**, a commit reads the clock and writes nine bytes more,
+under the lock it already holds, and waits for the same one sync. The
+1,400 instructions are that and the checkpoint's work, which is the
+larger part by what each does, though the two were not counted apart:
+each log file is read back record by record and checked before it is
+copied, on the engine's own thread and not on a commit's way. The copy is two syncs
+on the archive for each log file (the file, and its directory), and as
+many for a base. The archive takes the room of the log, and a base the
+room of its data file; the server holds no more memory for it than a
+megabyte's buffer while a file is copied.
+
+A base is read from the data file as a checkpoint left it, while
+commits go on; no checkpoint of that database is made meanwhile, so its
+log and the pages waiting for a checkpoint grow for as long as the copy
+takes. That was not measured on a large database.
+
 ## Running it
 
 ```sh
