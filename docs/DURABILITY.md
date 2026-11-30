@@ -274,7 +274,7 @@ this server, now
    started again:
    200 rows, the highest id 199
    check: database shop: version 201, 1 tables, 200 rows, 3 pages in use, 3 free, 81920 bytes
-   log: database: "shop": the first copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page)
+   log: database: "shop": the first copy of the data file's header did not check and was written again from the other: a stop in the middle of a checkpoint leaves it so, and so does a damaged disk (`database check` reads every page). If a build from before both copies were written alike last checkpointed this file, the other copy may be an older checkpoint than the one that was damaged: compare the database with its archive or a dump
 ```
 
 Where Postgres stops and waits for an operator, this server now starts
