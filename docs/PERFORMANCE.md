@@ -842,8 +842,9 @@ its faster one.
 - **Reads:** embedded SQLite answers in the caller's own process, in 6
   µs; no server reached over a socket comes near. Against rqlite, a
   server reached over HTTP, this one answers five times as fast.
-- **Durable writes from one connection** are level with every target
-  that syncs each commit: each waits for one sync.
+- **Durable writes from one connection** are level with embedded
+  SQLite and with Postgres: each waits for one sync of about 11 ms.
+  rqlite's take 33 ms at the median, and this server is 2.33× as fast.
 - **Durable writes from many connections:** commits share a sync here.
   SQLite takes them one at a time, 78 a second through one shared write
   connection; with a connection each, 52 to 59 of 4,000 inserts gave up
