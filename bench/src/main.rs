@@ -301,8 +301,8 @@ impl PgConn {
 }
 
 async fn start_postgres() -> Option<(Server, Pg)> {
-    let bin = ["/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/usr/local/bin", "/usr/bin"].iter().map(Path::new).find(|d| d.join("initdb").exists())?;
-    let root = std::fs::read_to_string("/proc/self/status").ok()?.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"));
+    let bin = ["/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/opt/homebrew/opt/postgresql@16/bin", "/usr/local/opt/postgresql@16/bin", "/usr/local/bin", "/usr/bin"].iter().map(Path::new).find(|d| d.join("initdb").exists())?;
+    let root = std::fs::read_to_string("/proc/self/status").map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"))).unwrap_or(false);
     let dir = bench_dir("postgres");
     // `limited` is the memory cgroup to run in, for the server itself:
     // what prepares its directory runs under no limit.
@@ -325,7 +325,7 @@ async fn start_postgres() -> Option<(Server, Pg)> {
         Command::new("chown").arg("postgres").arg(&dir).status().ok()?;
     }
     let data = dir.join("data");
-    let init = run(&bin.join("initdb"), &["-D", data.to_str()?, "--auth=trust", "--no-sync", "-E", "UTF8", "--locale=C.UTF-8"], None).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
+    let init = run(&bin.join("initdb"), &["-D", data.to_str()?, "--auth=trust", "--no-sync", "-E", "UTF8", if cfg!(target_os = "macos") { "--locale=C" } else { "--locale=C.UTF-8" }], None).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
     if !init.success() {
         return None;
     }
@@ -340,6 +340,9 @@ async fn start_postgres() -> Option<(Server, Pg)> {
     // directory, which the user it runs as owns. (Of a setting given
     // twice, the last holds.)
     .args(through_socket().then(|| ["-c".to_string(), format!("unix_socket_directories={}", dir.display())]).into_iter().flatten())
+    // On macOS Postgres's default sync leaves the write in the drive's
+    // cache, while this server's (F_FULLFSYNC) does not: ask it for the same.
+    .args(cfg!(target_os = "macos").then(|| ["-c".to_string(), "wal_sync_method=fsync_writethrough".to_string()]).into_iter().flatten())
     .stderr(Stdio::null())
     .spawn()
     .ok()?;
