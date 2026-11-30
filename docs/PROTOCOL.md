@@ -21,7 +21,7 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **7**. What a version after 2
+This document describes protocol version **8**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
 it all in one place. The golden vectors are of version 2, and the
 clients in `clients/` greet with version 2.
@@ -108,7 +108,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 7.
+  (see "Versions"). A server answers versions 2 to 8.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -946,6 +946,9 @@ database's own password is answered `AccessDenied`.
 | 15 | Grant | `role str, table opt(str), rights u8` | `Ok` |
 | 16 | Revoke | `role str, table opt(str), rights u8` | `Ok` |
 | 17 | ListRoles | | `Rows` |
+| 18 | Base | `databases list(str)` | `Text`: a line for each base written. From version 8 |
+| 19 | Archive | `history str, commits bool` | `Text`: a report. From version 8 |
+| 20 | Recover | `from str, to Moment, target str, replace bool, password str` | `Text`: what was restored. From version 8 |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1046,6 +1049,39 @@ the three, or a connection that closes first, leaves the server as it
 was. With `replace`, a database in the dump replaces one of the same
 name; without it, such a database is `AlreadyExists`.
 
+**The archive.** A server may keep its log beyond its checkpoints, in a
+directory of its own (`OPERATIONS.md`, "Restoring to a moment"); these
+three requests are about that archive, and a server without one answers
+each with `InvalidRequest`. What the archive's files hold is not part
+of this protocol.
+
+`Base` writes a copy of each named database's data file to the archive,
+or of every database's when none is named. `Archive` reads the archive
+and reports what it holds of the histories `history` names: a
+database's name, the name of one history as a report gives it, or the
+empty string for all of them. It answers `Corrupt` if one of them is
+not whole, and `NotFound` if a name that was given names none. With
+`commits` the report has a line for each commit: its position as
+`generation:offset`, its time, and its size.
+
+`Recover` makes the database `target` what the history `from` held at a
+moment. A `Moment` is a `u8` tag and its fields:
+
+| Tag | Moment | Fields | The commits it holds |
+|---:|---|---|---|
+| 0 | End | | every one the archive has |
+| 1 | Time | `micros zigzag` | those made at or before that many microseconds since 1970-01-01T00:00:00Z |
+| 2 | Position | `generation varint, offset varint` | those up to the one `Archive` lists at that position |
+
+`target` must not exist unless `replace` is set (`AlreadyExists`). A
+database that is replaced keeps its password and `password` is not
+read; one that is new takes `password`, and an empty one is
+`InvalidRequest`. A moment the archive cannot give exactly is
+`InvalidRequest`, and a base that is damaged is `Corrupt`; either
+leaves the server as it was. Connections
+to a database that was replaced are answered `Unavailable` from then
+on, as after a restore of a dump.
+
 ## Broken connections
 
 A connection is **broken** from the moment a request is sent until the
@@ -1097,9 +1133,10 @@ takes nothing away:
 | 5 | A column's last byte is `flags`, which may be followed by `keep_start` (see "Definitions") |
 | 6 | The admin requests about roles, 12 to 17 (see "Roles") |
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
+| 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 
-**What the server does today.** It speaks versions 2 to 7. It answers a
-`Hello` that names a version in that range with its own, 7, and refuses
+**What the server does today.** It speaks versions 2 to 8. It answers a
+`Hello` that names a version in that range with its own, 8, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
 the client greeted with, with two differences: to a client that greeted
@@ -1115,7 +1152,8 @@ those after it:
   sends 2, whatever versions exist by then; one that sends `Prepared`
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
-  roles 6, and one that sends `Whole` or reads `way` 7.
+  roles 6, one that sends `Whole` or reads `way` 7, and one that sends `Base`,
+  `Archive` or `Recover` 8.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1156,6 +1194,9 @@ changed with the server that first spoke it is what such a server
 version of the protocol ever fixed, and it reads so for a client of any
 version. A client that must have every row read sends `Whole`, which
 takes version 7, or is served by a server set to choose for no query.
+
+**Version 8** adds three admin requests, about the archive of the log,
+and changes nothing a client of an earlier version sends or reads.
 
 **What a client does with what it does not know:**
 
