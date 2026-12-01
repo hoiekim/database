@@ -56,7 +56,7 @@ impl Session {
         // change before the insert's turn comes, words were cut for
         // nothing, and the rows are cut as they are written.
         let catalog = db.begin_read().catalog().clone();
-        let Some(ahead) = tokio::task::block_in_place(|| fts::cut_ahead(&catalog, insert)) else { return Err(request) };
+        let Some(ahead) = in_place(|| fts::cut_ahead(&catalog, insert)) else { return Err(request) };
         drop(catalog);
         // Described only where slow statements are logged at all.
         let described = self.state.config.slow_statement.map(|_| shape(&request, self.state.config.plan));

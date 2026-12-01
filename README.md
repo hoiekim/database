@@ -1,7 +1,9 @@
 # database
 
 A small database server in Rust, for applications that would otherwise
-run a Postgres far larger than they need.
+run a Postgres far larger than they need. An application can also hold
+it in its own process, with no server at all, where it would otherwise
+embed SQLite: the same client, the same files, the same promises.
 
 It has no SQL. An application talks to it through a typed client: a
 table, a query and a write are values the application builds, and a
@@ -65,7 +67,14 @@ db.transaction(|tx| async move {
 - **Any moment back.** Given a directory to keep its log in, the server
   copies each log file there before a checkpoint removes it, and
   `database recover` rebuilds a database as it stood at a time or at a
-  commit (`docs/OPERATIONS.md`, "Restoring to a moment").
+  commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
+  every file is checksummed, and a copy of a data file is taken for the
+  archive only if all of its pages check.
+- **A server, or a library.** `Embedded::open("./data")` gives an
+  application the client it would have connected with, on a directory it
+  holds itself: a request is then a call, with nothing encoded and no
+  socket crossed, and a query is answered on the thread that asked. A
+  server can serve the same directory afterwards.
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
   changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
@@ -127,6 +136,44 @@ places:
 to explain each gap, what has been done about them so far, and the
 options for what is left with what each would cost.
 
+`docs/DURABILITY.md` is the same comparison for what a commit survives:
+seventeen faults and promises, each with what it rests on, and six of
+them made on both servers on one machine (an insert with its system
+calls traced, a kill under load, one bit flipped in the header, in a
+page and in the log, a backup of a damaged file). The two are level on
+most, this server is ahead where Postgres
+16 ships without page checksums, and it is behind in one place:
+Postgres with a synchronous standby loses nothing when its disk is
+lost, and this server's archive is up to a minute behind.
+
+## Compared with SQLite
+
+The same benchmark runs six of its workloads against SQLite embedded in
+the benchmark's process (WAL, `synchronous=FULL`), beside this database
+held in the same process (`Embedded`) and beside this server. Medians
+of five runs on the 4-core machine, operations a second:
+
+| Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
+|---|---:|---:|---:|---:|
+| Session lookup (1 thread) | 342,384 | 275,088 | 1.24× | 21,379 |
+| Session lookup (16) | 648,992 | 130,264 | 5.0× | 92,236 |
+| Durable insert (1) | 7,808 | 5,276 | 1.48× | 5,855 |
+| Durable insert (16) | 35,865 | 6,799 | 5.3× | 29,478 |
+| Transaction of several statements (8) | 16,649 | 6,008 | 2.8× | 7,346 |
+| The same, all on one row (8) | 5,077 | 6,254 | 0.81× | 1,886 |
+| The same, as a serial transaction | 18,401 | (6,254) | 2.9× | |
+
+A server cannot be level with a library on a lookup: of the 44 µs one
+took through the server, 2 were the engine's and the rest the way
+there and back. Held in the application's process it is ahead of
+SQLite on five of the six, most where several threads read or commit
+at once. It is behind on transactions that queue for one row, where
+each waits for the disk's sync of the one before it, as SQLite's do,
+and costs more beside that sync. `serial` transactions, which tell
+their caller nothing before it is on disk but let the code inside read
+the newest commit, share those syncs. `docs/PERFORMANCE.md`, "The
+SQLite family", has what was measured and why.
+
 ## Layout
 
 ```text
@@ -136,7 +183,8 @@ client/     the client Rust applications depend on (`database-client`)
 clients/    typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
-server/     the server and the `database` command
+server/     the server and the `database` command; `Embedded`, the same
+            without a network, for an application to hold
 bench/      the benchmark above
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
@@ -144,6 +192,8 @@ docs/       REQUIREMENTS.md   what the database has to do
             DESIGN.md         how it works and why
             OPERATIONS.md     running it: settings, backup, restore
             PERFORMANCE.md    measurements, their causes, and options
+            DURABILITY.md     what a commit survives, beside Postgres, fault by fault
+            durability/       the script that makes those faults on both servers
 ```
 
 ## Building and testing
@@ -153,6 +203,7 @@ cargo build --release          # target/release/database
 cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
+DATABASE_TEST_EMBEDDED=1 cargo test -p database-server --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
 CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
 FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
@@ -169,14 +220,15 @@ The tests, by what they prove:
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
-| `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; memory stays bounded with data many times the cache |
+| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
+| `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
-| `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see |
-| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that |
+| `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see. A copy of the data file's header damaged at rest loses nothing; a panic inside a commit, or at any operation of a checkpoint, stops the database and a restart holds every commit |
+| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age |
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
-| `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored |
+| `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |

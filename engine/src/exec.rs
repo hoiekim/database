@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use database_protocol::error::{DbError, ErrorCode};
 use database_protocol::expr::{AggFunc, ArithOp, Expr, SubqueryKind};
@@ -561,8 +561,12 @@ fn search(ctx: &Ctx, table: &Table, outer: &Scope, index: &str, prefix: &[Expr],
 
 /// The table a query reads. A query of no table reads one that has no
 /// columns and a single row, so that what it selects is computed once.
-fn table_of(ctx: &Ctx, name: &str) -> Result<Arc<Table>> {
-    static NONE: OnceLock<Arc<Table>> = OnceLock::new();
+///
+/// The table is lent for as long as the catalog is, and no share in it
+/// is taken: every thread that reads a table would be counted in and out
+/// of it for each query, in memory they all write to.
+fn table_of<'a>(ctx: &Ctx<'a>, name: &str) -> Result<&'a Table> {
+    static NONE: OnceLock<Table> = OnceLock::new();
     if !name.is_empty() {
         // Every read of a table by a statement begins here: the table a
         // query names, each it joins, and those of the queries inside its
@@ -571,14 +575,12 @@ fn table_of(ctx: &Ctx, name: &str) -> Result<Arc<Table>> {
         if let Some(role) = ctx.role {
             role.need(name, database_protocol::rights::Rights::READ)?;
         }
-        return Ok(ctx.catalog.table(name)?.clone());
+        return Ok(ctx.catalog.table(name)?);
     }
-    Ok(NONE
-        .get_or_init(|| {
-            let meta = TableMeta { id: 0, name: String::new(), cols: Vec::new(), by_name: Default::default(), pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), volatile: true, pk_parts: Default::default() };
-            Arc::new(Table::empty(meta))
-        })
-        .clone())
+    Ok(NONE.get_or_init(|| {
+        let meta = TableMeta { id: 0, name: String::new(), cols: Vec::new(), by_name: Default::default(), pk: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new(), checks: Vec::new(), volatile: true, pk_parts: Default::default() };
+        Table::empty(meta)
+    }))
 }
 
 /// Calls `f` for each row of `q` that survives its joins and its filter,
@@ -588,8 +590,8 @@ fn table_of(ctx: &Ctx, name: &str) -> Result<Arc<Table>> {
 pub fn for_each_match(ctx: &Ctx, q: &Query, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     let table = table_of(ctx, &q.table)?;
     let alias = q.alias.as_deref().unwrap_or(&table.name);
-    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, &table, alias, outer, false));
-    matches_through(ctx, q, &table, alias, chosen, outer, stopped, f)
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+    matches_through(ctx, q, table, alias, chosen, outer, stopped, f)
 }
 
 /// Whether a query's way in is the server's to choose: it names none,
@@ -641,7 +643,7 @@ fn join_level(ctx: &Ctx, q: &Query, level: usize, scope: &Scope, base: &Hit, sto
     }
     if matches == 0 && join.kind == JoinKind::Left && !stopped.get() {
         let table = table_of(ctx, &inner.table)?;
-        let frame = [Frame { alias: inner.alias.as_deref().unwrap_or(&table.name), table: &table, row: None }];
+        let frame = [Frame { alias: inner.alias.as_deref().unwrap_or(&table.name), table, row: None }];
         let padded = Scope { frames: &frame, outer: Some(scope), ..Scope::default() };
         join_level(ctx, q, level + 1, &padded, base, stopped, f)?;
     }
@@ -790,8 +792,8 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     if q.is_aggregate() {
         return aggregate(ctx, q, outer);
     }
-    let (columns, all) = outputs(q, &table);
-    let picks = picks(q, &table);
+    let (columns, all) = outputs(q, table);
+    let picks = picks(q, table);
     let stopped = Cell::new(false);
     let wanted = q.limit.map(|limit| q.offset.saturating_add(limit));
     let mut total = 0u64;
@@ -801,14 +803,14 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // is in that order, and then needs no sort: it stops when it is
     // full (R-Q24).
     let page = !q.order_by.is_empty() && wanted.is_some() && !q.with_total && !q.distinct && q.joins.is_empty();
-    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, &table, alias, outer, page));
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page));
     let in_order = matches!(chosen, Some(Some(Choice::Ordered { .. })));
 
     if q.order_by.is_empty() || in_order {
         // Room for the rows a limit asks for, within reason, at once.
         let mut rows = Vec::with_capacity(q.limit.map_or(0, |limit| limit.min(1024) as usize));
-        matches_through(ctx, q, &table, alias, chosen, outer, &stopped, &mut |scope, hit| {
-            let row = project(ctx, q, scope, &table, &all, picks.as_deref(), hit)?;
+        matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut |scope, hit| {
+            let row = project(ctx, q, scope, table, &all, picks.as_deref(), hit)?;
             if let Some(seen) = &mut distinct {
                 if !seen.insert(row_key(&row)) {
                     return Ok(true);
@@ -830,8 +832,8 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // best rows so far are kept.
     let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     let sort = |rows: &mut Vec<(Vec<Value>, Vec<Value>)>| rows.sort_by(|a, b| order_cmp(&a.0, &b.0, &q.order_by));
-    matches_through(ctx, q, &table, alias, chosen, outer, &stopped, &mut |scope, hit| {
-        let row = project(ctx, q, scope, &table, &all, picks.as_deref(), hit)?;
+    matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut |scope, hit| {
+        let row = project(ctx, q, scope, table, &all, picks.as_deref(), hit)?;
         if let Some(seen) = &mut distinct {
             if !seen.insert(row_key(&row)) {
                 return Ok(true);

@@ -145,6 +145,7 @@ name = "database-bench"
 version = "0.1.0"
 dependencies = [
  "database-client",
+ "database-server",
  "rusqlite",
  "serde_json",
  "tokio",

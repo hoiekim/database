@@ -21,6 +21,9 @@ tls = ["database-client/tls"]
 
 [dependencies]
 database-client = { path = "../client" }
+# The server as a library: the `embedded` target holds the database in
+# the benchmark's own process, as an application can (`Embedded`).
+database-server = { path = "../server" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 tokio-postgres = "0.7"
 # What rqlite and libSQL's server are spoken to in.

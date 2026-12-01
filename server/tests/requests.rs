@@ -677,27 +677,29 @@ async fn where_conflicts_are_the_rule_a_transaction_goes_straight_to_the_lock() 
     let before = conflicts(&other).await;
     assert_eq!(bump(&db, &other, |call| call == 1).await?, 2);
     assert_eq!(conflicts(&other).await, before + 1);
-    // Proof that the second run held the lock: the meddler, asked to
-    // write during it, could not have been let in. It is asked on every
-    // run here, and gives up waiting.
+    // From here on, while conflicts stay the rule, a transaction is not
+    // run beside the others even once: it takes the lock from the start,
+    // which the meddler, asked to write during its one run, finds held
+    // and gives up waiting for. (One in eight still runs beside the
+    // others first, so that the client notices when the conflicts are
+    // over: the one just above was such.)
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
+    let before = conflicts(&other).await;
     db.transaction(|tx| {
         let (other, calls) = (other.clone(), counted.clone());
         async move {
-            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            calls.fetch_add(1, Ordering::SeqCst);
             let seen = balance(&tx, 0).await?;
             let meddled = other.update(Update::table("accounts").key([0]).set("balance", col("balance") + 1000)).await;
-            match call {
-                1 => assert!(meddled.is_ok(), "beside the others, the meddler writes"),
-                _ => assert_eq!(meddled.unwrap_err().code, ErrorCode::LockTimeout, "the second run is the only writer"),
-            }
+            assert_eq!(meddled.unwrap_err().code, ErrorCode::LockTimeout, "its only run is as the only writer");
             tx.update(Update::table("accounts").key([0]).set("balance", seen + 1)).await?;
             Ok::<_, DbError>(())
         }
     })
     .await?;
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(conflicts(&other).await, before);
 
     // When first runs commit again, so does the second chance come back.
     for _ in 0..20 {

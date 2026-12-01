@@ -269,3 +269,48 @@ async fn a_volatile_table_starts_empty_and_costs_no_log() -> DbResult<()> {
     db.admin().check().await?;
     Ok(())
 }
+
+/// Flips one bit of a file where it lies, as a failing disk does to a
+/// page at rest.
+fn flip(path: &std::path::Path, at: u64) {
+    use std::os::unix::fs::FileExt;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    let mut byte = [0u8];
+    file.read_exact_at(&mut byte, at).unwrap();
+    byte[0] ^= 0x01;
+    file.write_all_at(&byte, at).unwrap();
+    file.sync_all().unwrap();
+}
+
+// R-X10, of a data file damaged where it lies: the page that says which
+// checkpoint the file is at is there twice, and a server stopped in good
+// order has nothing else that says it. One bit of either copy, on a real
+// file: every commit is there, and the files check. (Before a checkpoint
+// was written to both copies, the second fifty rows were gone and
+// nothing said so; `docs/DURABILITY.md`, line 7.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bit_flipped_in_either_copy_of_the_header_at_rest_loses_no_commit() -> DbResult<()> {
+    let server = TestServer::start_with(TempDir::new(), |config| config.sync = true).await;
+    let db = server.client("test").await;
+    db.create_table_if_not_exists(TableDef::new("entries").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
+    for id in 0..50i64 {
+        db.insert(Insert::into("entries").set("id", id)).await?;
+    }
+    db.admin().checkpoint().await?;
+    for id in 50..100i64 {
+        db.insert(Insert::into("entries").set("id", id)).await?;
+    }
+    db.close();
+    let mut dir = server.restart_dir().await;
+    for copy in 0..2u64 {
+        flip(&dir.path().join("test.db"), copy * 8192 + 100);
+        let server = TestServer::start_with(dir, |config| config.sync = true).await;
+        let db = Client::connect_url(&server.url("test")).await?;
+        assert_eq!(db.query(Query::table("entries")).await?.len(), 100, "after one bit flipped in copy {copy} of the header");
+        let report = db.admin().check().await?;
+        assert!(report.contains("table entries: 100 rows"), "{report}");
+        db.close();
+        dir = server.restart_dir().await;
+    }
+    Ok(())
+}

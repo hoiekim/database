@@ -31,6 +31,36 @@ its trip through the network stack (a little on Linux, a good deal on
 macOS): add `?socket=/run/database/database.sock` (the server's
 `DATABASE_SOCKET`) to the URL. The host and port are then not used.
 
+An application can also hold the database itself, with no server at
+all, as it would hold SQLite:
+
+```rust
+use database_client::*;
+use database_server::Embedded;
+
+let here = Embedded::open("./data").await?;   // the directory a server would be given
+let db = here.database("shop").await?;        // a `Client`, as above; created if it is not there
+```
+
+The client is the same client, and everything this file says of it
+holds: the same statements, transactions and batches, the same answers,
+a commit on disk before it is answered. What changes is what a request
+costs. Nothing is encoded and nothing crosses a socket; a query on its
+own is answered on the calling thread before the call returns, in a few
+microseconds where a round trip to a server on the same machine is
+some forty (`PERFORMANCE.md`, "The SQLite family"). What it gives up is
+what only a server has: other processes cannot reach the database while
+this one holds its directory (one process at a time, as with two
+servers); there are no passwords and no roles to connect as, since
+whoever holds the directory is its administrator; a transaction left
+open is never timed out; a dump is taken by `database dump` against
+a server on the directory, not through this client; and the process's
+allocator is the server's, which the crate sets. The same directory
+can be served by a server afterwards, and held again after that.
+`here.admin()` is a client on no database, for creating, dropping and
+listing them; `here.close().await` writes a last checkpoint. It runs on
+the application's Tokio runtime, of any number of threads or of one.
+
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
 the client knows the server, and each turns TLS on:
@@ -590,7 +620,11 @@ Dropping a transaction rolls it back.
   0 to take the lock from the start). And while more than a third of a
   client's transactions conflict on their first run, as when many of
   them change the same row, a second run would mostly conflict again:
-  one that conflicts then becomes the only writer at once.
+  one that conflicts then becomes the only writer at once. Nor is the
+  first run worth making for all of them then: only one transaction in
+  eight still runs beside the others first, which is enough for the
+  client to notice when the conflicts are over, and the rest take the
+  lock from the start.
 - **`db.exclusive(work)`, or `db.begin()`, has the database to itself.**
   It waits for any other writer to finish, then holds the write lock
   until it ends; what it reads is the latest committed state and cannot
@@ -599,6 +633,24 @@ Dropping a transaction rolls it back.
   included, so keep it short and never wait on anything else inside
   one. A writer that waits longer than `lock_wait` (30 s) gets
   `LockTimeout`.
+- **`db.serial(work)` is for transactions that queue for the same
+  rows, where the database is held in the application's process.** It
+  has the database to itself and runs `work` once, as `exclusive` does.
+  But an exclusive transaction shows `work` only what is on disk, so
+  each waits for the sync of the one before it, and a queue of them
+  moves at one sync apiece. A serial one reads the newest commit as it
+  stands, and its caller is told nothing until all of that is on disk:
+  not the value `work` returned, not its error, not that it was rolled
+  back. The transactions then follow each other as fast as they run and
+  share the syncs. The price is the rule `transaction` already has, for
+  another reason: `work` must do nothing but talk to the database
+  through `tx`. What it read may rest on a commit that a crash in the
+  next moment takes back, so anything else it did with it (a message
+  sent, a line logged) could be about a database that never was. What
+  the call returns is as safe to act on as any commit; and if the disk
+  fails before what `work` read has reached it, the call fails with
+  the disk's error, whatever `work` returned. Over a connection to a
+  server, `serial` is `exclusive`.
 - **`db.begin_optimistic()`** is what `transaction` begins: `commit()`
   can then fail with `Conflict` (and `tx.conflicted()` says so after a
   statement did), for a caller that would rather decide for itself what
