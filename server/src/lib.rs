@@ -1,6 +1,6 @@
 //! The database server: listens on a TCP port, under TLS if it is given a
 //! certificate, and on a Unix domain socket if it is given one, and serves the requests of
-//! `database-protocol` from the databases in its data directory.
+//! `hoie-database-protocol` from the databases in its data directory.
 //!
 //! One task per connection reads a request, runs it on a blocking thread
 //! (the engine does its own I/O and never awaits), and writes the answer.

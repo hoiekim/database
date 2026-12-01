@@ -1261,10 +1261,11 @@ There is no patience with an idle connection: a transaction left open
 is the application's own, to end. A dump is a stream over a connection
 and is not offered; `database dump` against a server on the directory
 takes one. The data directory is one process's at a time, by the lock a
-server takes on it. And the application takes the server's allocator
-with the server's crate (`memory.rs`, which keeps pages in a pool of
-their own): a process has one, so an application that embeds cannot
-name another.
+server takes on it. And the allocator stays the application's: the
+server's (`memory.rs`, which keeps pages in a pool of their own) is the
+binary's choice, not the crate's, and an application that embeds makes
+it its own with `#[global_allocator]` and `hoie_database::memory::Allocator`,
+or keeps the one it has.
 
 **Runtimes of one thread.** A server's runtime always has several, and
 the session moves a thread's other tasks away before it blocks
