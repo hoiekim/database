@@ -21,16 +21,16 @@ name: publish
 # After an upload, the run tags the commit `<package>-v<version>`
 # (`typescript-v0.1.1`), as the record of what was published from where. A
 # run that failed is run again from the Actions tab ("Run workflow" on
-# main), or by the next push: it publishes what is still missing, and
-# skips what is already up.
+# main; on another branch it publishes nothing), or by the next push: it
+# publishes what is still missing, and skips what is already up.
 #
 # Each registry takes the upload by trusted publishing. crates.io and npm
 # set that up only on a package that already exists, so a new package's
 # first version goes up with a token (below). The embedded packages
 # depend on the client (@hoie/database-client on npm, at the version of
 # clients/typescript; hoie-database-client on PyPI, as
-# bindings/python/pyproject.toml says); a run that raises both publishes
-# the client first.
+# bindings/python/pyproject.toml says): an embedded package publishes
+# only once its client is up, already or from the same run.
 #
 # Each package has two kinds of job. The first tests and packages it,
 # running every build and install script it needs, with no way to
@@ -57,6 +57,8 @@ jobs:
   # the project's code. A registry that answers anything but "there" or
   # "not there" fails the run, rather than publish or skip on a guess.
   plan:
+    # "Run workflow" can name any branch: only main's commits publish.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.plan.outputs.rust }}
@@ -72,6 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: plan
+        # With `shell: bash` the runner adds `-o pipefail`, so a registry's
+        # bad answer inside the block below fails the step.
+        shell: bash
         run: |
           toml() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb"))
           for k in sys.argv[2].split("."): d = d[k]
@@ -82,7 +87,7 @@ jobs:
             case "$code" in
               200) return 1 ;;
               404) return 0 ;;
-              *) echo "::error::$1 answered $code"; exit 1 ;;
+              *) echo "::error::$1 answered $code" >&2; exit 1 ;;
             esac
           }
           rust=$(toml Cargo.toml workspace.package.version)
@@ -369,11 +374,12 @@ jobs:
           path: ${{ runner.temp }}/npm/*.tgz
           if-no-files-found: error
 
-  # After the client, when the same run publishes it: the package names it
-  # as a dependency.
+  # Only once its client is up: already, or published by this run. A
+  # client whose tests failed leaves its publish job "skipped" too, so the
+  # plan says which of the two a skip is.
   embedded-node-publish:
-    needs: [embedded-node-pack, typescript-publish]
-    if: ${{ !cancelled() && needs.embedded-node-pack.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.typescript-publish.result) }}
+    needs: [plan, embedded-node-pack, typescript-publish]
+    if: ${{ !cancelled() && needs.embedded-node-pack.result == 'success' && (needs.plan.outputs.typescript == 'false' || needs.typescript-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -477,10 +483,10 @@ jobs:
           path: bindings/python/dist/*.tar.gz
           if-no-files-found: error
 
-  # After the client, when the same run publishes it.
+  # Only once its client is up, as for Node.
   embedded-python-publish:
-    needs: [embedded-python-test, embedded-python-source, python-publish]
-    if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.python-publish.result) }}
+    needs: [plan, embedded-python-test, embedded-python-source, python-publish]
+    if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
