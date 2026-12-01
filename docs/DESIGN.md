@@ -13,7 +13,8 @@ protocol/   values, expressions, queries, the wire format     (no I/O)
 client/     the typed async client applications use
 clients/    the same client for TypeScript and for Python     (from PROTOCOL.md, not from the Rust)
 engine/     storage, transactions, query execution            (no network, no async)
-server/     the network server and the `database` command
+server/     the network server and the `database` command; and the server
+            without a network, for an application to hold (`Embedded`)
 bench/      the same workloads against this and against Postgres
 ```
 
@@ -113,8 +114,34 @@ Pages are held in three places:
   with a byte budget (`DATABASE_CACHE_MB`, 32 by default) and CLOCK
   eviction. Every query passes through the same few pages at the top of
   each tree, so finding a page there takes no lock that another reader
-  could hold: a lookup only reads its part of the cache, and a query
-  keeps the upper pages it has met at hand for its next row.
+  could hold: a lookup only reads its part of the cache.
+
+**A thread keeps the pages it read last** (`near.rs`): thirty-two of
+them, a quarter of a megabyte at most, between its queries. Finding a
+page in the shared cache waits for nobody, but it writes: the lock of
+that part of the cache is taken and let go, and a share in the page is
+taken and given back. Each of those is a write to memory that every
+reading thread writes to, for the same few pages at the top of each
+tree, and a cache line that several processors write in turn moves
+between them each time. Measured, two threads together looked up fewer
+rows a second than one did alone (`PERFORMANCE.md`, "The SQLite
+family"). A page a thread has kept is read with no write that another
+thread sees. A branch is kept as a copy of the thread's own, because
+even the count of who shares a page is such a write, made by every scan
+that descends through it; a leaf is kept as the share it was read with.
+
+What is kept is still the page for as long as its number names that
+page. A page is never changed once committed, so its number can come to
+name other bytes only by being freed and given out again, and each time
+any number is, the process counts it. A thread lets go of all it keeps
+when that count has moved since it last looked. A reader holds a
+version while it reads, and no page its version can reach is given out
+meanwhile: so what a thread kept under a number was read before that
+number could be given out, and the count moves before it is. Under
+writes the count moves with nearly every commit and little is found
+there, but the top of a written tree is a new page with every commit
+anyway; this is for the reading between writes, and beside the writes
+to other trees.
 
 In the server, the memory of a page in any of the three comes from a
 pool of page-sized slots (`server/src/memory/pages.rs`), not from the C
@@ -550,7 +577,22 @@ tree roots and its counters. The database publishes one version at a
 time as current.
 
 - A **reader** pins the current version and reads its trees. It takes no
-  lock and blocks nobody.
+  lock and blocks nobody, nor is it held up by other readers: beginning
+  to read writes to no memory that another reader writes to. Which
+  version a reader holds it says in a slot of its own, one of
+  sixty-four, each on a cache line to itself (`Store::pin`): it writes
+  the version it saw and looks again, and if that is still the
+  published one, whoever looks for the oldest version held from then on
+  finds the slot, while whoever looked before had read a published
+  version no newer than this one. (If the version has moved on, the
+  hold is made again on the new one.) The version itself, the catalog,
+  a thread takes from what it read last when that is still the newest,
+  through a handle of its own, so that not even the count of who holds
+  the catalog is written by two threads. A reader past the
+  sixty-fourth, or the fifth of one thread, takes the lock and is
+  counted in a map, as every reader once was. Before this, every read
+  took three locks that every other read took (the version, the hold,
+  and the hold let go), and readers queued for them.
 - A **writer** takes the write lock, copies the catalog, and writes new
   pages. At commit it appends its log record, makes its catalog the next
   version, releases the write lock, waits for the fsync, and only then
@@ -1123,6 +1165,14 @@ and a SHA-256.
 A connection that is not a role's pays for none of this but a branch
 where a table is opened.
 
+**The name of a connection's database is not looked up for each
+statement.** A connection outlives neither a dropped database nor one
+restored over; it used to find out by asking the engine, under the lock
+that guards its list of databases, whether the name was still this
+database's, for every statement of every connection. A database that is
+dropped or replaced now says so itself (`Database::is_retired`), and a
+statement asks it.
+
 Given a path, the server also listens on a **Unix domain socket**
 there. A connection is served the same whichever way it came (the
 session is written over any pair of byte streams), and is asked for the
@@ -1156,6 +1206,100 @@ handed back to the system, at most five times a second, rather than
 left in the allocator's pool of the thread that decoded it. Only the GNU
 C library keeps such pools and is asked to (`memory.rs`); built for any
 other, the server has the budget alone.
+
+## In the application's own process (`embedded.rs`)
+
+For a small request, the server is not what is slow: the way to it is.
+A lookup by key is two microseconds of the engine's work, and forty-odd
+from the client's call to its return when a socket lies between, with a
+thread to wake on each side of it (`PERFORMANCE.md`, "The SQLite
+family"). No socket is fast enough to change that, a Unix one included.
+A library the application calls has none of it, and that, not a faster
+engine, is what an embedded database has over a server.
+
+So the server can be held as well as connected to. `Embedded` opens a
+data directory as `Server` does (`State::open`: the same recovery, the
+same log, the same rule that a commit is on disk before it is
+answered) and listens on nothing. It gives out `Client`s, the type an
+application already has, so that everything written against a server's
+client runs against the directory unchanged. What differs is below the
+client, and it is three things.
+
+- **A request is a call.** The client is given the database as a
+  `Local` (two traits the client's crate defines and the server's
+  implements, since the server's crate depends on the client's and not
+  the other way round). Where it would write a frame, it hands the
+  request, the value it is, to a connection that is a **session**: the
+  very type a connection has in the server (`session.rs`), entered
+  below the socket (`Session::local_call`). Nothing is encoded or
+  decoded. So a transaction is here what it is there, by the same
+  code: a fork that is committed as it stands or run again, an
+  exclusive transaction that holds the turn, a batch that is one job,
+  the commit that syncs for the others. The suites that hold the server
+  to its requirements run against this as they stand
+  (`DATABASE_TEST_EMBEDDED`, in `server/tests/common`).
+- **A query on its own is answered where it is asked** (`Local::at_once`,
+  `Database::query_once`): on the calling thread, with no session, no
+  task and nothing to wait for, before the call returns. It is tried
+  for a quarter of a millisecond, as the server tries a read on the
+  thread that received it, and one that proves longer is begun again
+  through a session, which first moves the thread's other tasks
+  elsewhere where the runtime has threads to move them to.
+- **Sessions are kept by thread, not in one pool.** A statement that
+  writes, and every transaction, takes a session and gives it back, and
+  one list of idle sessions would be a lock that every such request of
+  every thread takes. There are sixteen lists, and a thread goes to its
+  own.
+
+A prepared statement is the client's own value, shared and never
+decoded: a session in this process keeps none, and is given the
+statement with each request.
+
+What an embedded database does not have is what only a server needs.
+There is no password: whoever holds the directory is its administrator.
+There is no patience with an idle connection: a transaction left open
+is the application's own, to end. A dump is a stream over a connection
+and is not offered; `database dump` against a server on the directory
+takes one. The data directory is one process's at a time, by the lock a
+server takes on it. And the application takes the server's allocator
+with the server's crate (`memory.rs`, which keeps pages in a pool of
+their own): a process has one, so an application that embeds cannot
+name another.
+
+**Runtimes of one thread.** A server's runtime always has several, and
+the session moves a thread's other tasks away before it blocks
+(`block_in_place`). An application may call from a runtime whose one
+thread is the caller's own, which has nowhere to move them and refuses
+to be asked. There the session simply blocks (`session::in_place`): the
+tasks wait, as they would for any other work of that thread.
+
+### Serial transactions (`Session::begin_serial`)
+
+Transactions that all change one row are in each other's way in any
+database, and each needs what the one before it wrote. An exclusive
+transaction shows its owner what it reads, so everything it can read
+must be on disk first: it begins by waiting for the sync of the commit
+before it, holding the turn, and a queue of such transactions moves at
+one sync apiece. That is also what SQLite does, and what Postgres does
+with its row locks; where the owner is across a network it is the best
+there is.
+
+In one process the owner can be made part of the transaction instead.
+`Client::serial` runs a closure that, by its contract, does nothing but
+talk to the database through the transaction it is given. Such a
+transaction begins on the newest commit as it stands, on disk or not,
+and its owner, the caller, is told nothing until all of that is on
+disk: its value when it commits, its error when it does not, the
+rollback when it rolls back. The session keeps the version the
+transaction began on (`rests_on`), and a commit that wrote nothing, a
+commit that failed and a rollback each wait for that version, as a
+commit that wrote waits for its own, which is later in the log. A crash
+then takes back nothing anyone outside the closure was told. The
+transactions follow each other as fast as they run, and share the
+syncs, as statements on their own and batches always have (a statement
+on its own reads the newest commit too, and its answer waits). It is
+asked for by name and never chosen for anyone: `transaction` and
+`exclusive` are what they were.
 
 ## Dump and restore (`dump.rs`)
 

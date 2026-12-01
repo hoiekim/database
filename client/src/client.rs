@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 use crate::conn::{Pool, PooledConn};
+use crate::local::Local;
 use crate::row::{Row, Rows};
 
 fn unexpected(what: &str) -> DbError {
@@ -352,9 +353,18 @@ impl Client {
     /// Connects, checking the address and the password with one
     /// connection.
     pub async fn connect(config: Config) -> DbResult<Client> {
-        let client = Client { pool: Arc::new(Pool::new(config)) };
+        let client = Client { pool: Arc::new(Pool::new(config, None)) };
         client.ping().await?;
         Ok(client)
+    }
+
+    /// A client of a database that is in this process (`Local`), with
+    /// nothing to connect to: `database_server::Embedded` makes these.
+    /// Of `config`, what is about statements and transactions holds
+    /// (`statement_timeout`, `lock_wait`, `optimistic_runs`); what says
+    /// where a server is and how many connections to keep is not read.
+    pub fn local(local: Arc<dyn Local>, config: Config) -> Client {
+        Client { pool: Arc::new(Pool::new(config, Some(local))) }
     }
 
     pub async fn connect_url(url: &str) -> DbResult<Client> {
@@ -435,7 +445,9 @@ impl Client {
     /// 2 unless set. While more than a third of this client's
     /// transactions conflict on their first run, a second such run would
     /// mostly conflict again, and a transaction that conflicts goes
-    /// straight to the write lock instead.
+    /// straight to the write lock instead; and only one transaction in
+    /// eight is then run beside the others at all, which is enough to
+    /// notice when the conflicts are over.
     ///
     /// The transaction begins on the server with its first statement, not
     /// when `work` is called: the two are sent as one request. What it
@@ -456,8 +468,12 @@ impl Client {
         Fut: Future<Output = Result<T, E>>,
         E: From<DbError>,
     {
+        // Where conflicts are the rule, a run beside the others mostly
+        // conflicts: a second such run is not made, and of the first
+        // runs only enough to notice when that is over.
+        let first = self.pool.first_run();
         for run in 0..self.pool.config.optimistic_runs {
-            if run > 0 && self.pool.contended() {
+            if if run == 0 { first.is_none() } else { self.pool.contended() } {
                 break;
             }
             let tx = self.begin_later(TxnKind::Optimistic).await?;
@@ -465,7 +481,7 @@ impl Client {
                 Ok(value) => match tx.commit().await {
                     Ok(()) => {
                         if run == 0 {
-                            self.pool.note_first_run(false);
+                            self.pool.note_first_run(false, first.unwrap_or(1));
                         }
                         return Ok(value);
                     }
@@ -482,7 +498,7 @@ impl Client {
                 }
             };
             if run == 0 && conflicted {
-                self.pool.note_first_run(true);
+                self.pool.note_first_run(true, 1);
             }
         }
         self.exclusive(work).await
@@ -538,6 +554,57 @@ impl Client {
                 Ok(value)
             }
             Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Runs `work`, once, in a transaction that is the database's only
+    /// writer while it runs, as `exclusive` does, but without first
+    /// waiting for the commits before it to reach the disk: for
+    /// transactions that queue for the same rows.
+    ///
+    /// An `exclusive` transaction shows `work` only what is on disk, so
+    /// each begins by waiting for the sync of the one before it, and a
+    /// queue of them moves at one sync apiece. Here `work` reads the
+    /// newest commit as it stands, which a crash in the next moment may
+    /// still take back, and nothing leaves this call until that cannot
+    /// happen: the value or the error `work` returns is given to the
+    /// caller only once every commit the transaction read is on disk,
+    /// and its own with them. The transactions then follow each other as
+    /// fast as they run and share the syncs.
+    ///
+    /// The price is a rule for `work`: it must do nothing but talk to
+    /// the database through the transaction it is given. Whatever else
+    /// it did with what it read (a message sent, a line written) could
+    /// be about a commit that, after a crash, was never made. What it
+    /// returns is safe to act on, as with any other transaction.
+    ///
+    /// Only a database held in this process (`database_server::Embedded`)
+    /// has such transactions. Over a connection to a server this is
+    /// `exclusive`.
+    pub async fn serial<T, E, F, Fut>(&self, work: F) -> Result<T, E>
+    where
+        F: FnOnce(Transaction) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: From<DbError>,
+    {
+        let mut conn = self.pool.acquire().await?;
+        if !conn.conn().begin_serial().await? {
+            drop(conn);
+            return self.exclusive(work).await;
+        }
+        conn.held = true;
+        let tx = Transaction::on(conn, None);
+        match work(tx.clone()).await {
+            Ok(value) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(e) => {
+                // Answered once what the transaction read is on disk:
+                // the error may rest on it.
                 let _ = tx.rollback().await;
                 Err(e)
             }
@@ -603,6 +670,15 @@ impl Client {
 
 impl Db for Client {
     async fn call(&self, request: Request) -> DbResult<Response> {
+        // A database in this process answers a query where it is asked,
+        // on no connection at all.
+        let request = match &self.pool.local {
+            Some(local) => match local.at_once(request, self.pool.config.statement_timeout) {
+                Ok(answer) => return answer,
+                Err(request) => request,
+            },
+            None => request,
+        };
         let mut conn = self.pool.acquire().await?;
         conn.conn().call(request).await
     }
@@ -957,21 +1033,22 @@ impl Admin<'_> {
     pub async fn dump<W: AsyncWrite + Unpin>(&self, databases: &[&str], out: &mut W) -> DbResult<u64> {
         let mut conn = self.client.pool.acquire().await?;
         let request = Request::Admin(AdminRequest::Dump { databases: databases.iter().map(|d| d.to_string()).collect() });
-        conn.conn().send(&request).await?;
+        let wire = conn.conn().wire("a dump")?;
+        wire.send(&request).await?;
         let mut written = 0u64;
         loop {
-            match conn.conn().receive().await? {
+            match wire.receive().await? {
                 Response::Chunk(bytes) => {
                     out.write_all(&bytes).await.map_err(|e| DbError::new(ErrorCode::Io, format!("writing the dump: {e}")))?;
                     written += bytes.len() as u64;
                 }
                 Response::Ok => {
-                    conn.conn().settle();
+                    wire.settle();
                     out.flush().await.map_err(|e| DbError::new(ErrorCode::Io, format!("writing the dump: {e}")))?;
                     return Ok(written);
                 }
                 Response::Error(e) => {
-                    conn.conn().settle();
+                    wire.settle();
                     return Err(e);
                 }
                 _ => return Err(unexpected("dump")),

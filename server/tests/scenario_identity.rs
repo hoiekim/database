@@ -4636,6 +4636,10 @@ async fn housekeeping(db: &Client, audit_days: i64) -> DbResult<Option<[u64; 8]>
 // transaction, under a named lock that is tried and not waited for.
 #[tokio::test(flavor = "multi_thread")]
 async fn housekeeping_deletes_in_one_pass_what_expired_long_enough_ago() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     db.insert(person("usr_ann", "ann", None)).await?;
@@ -4841,6 +4845,10 @@ async fn a_migration_commits_with_its_bookkeeping_row_or_leaves_no_trace() -> Db
 // four processes that start together one after another.
 #[tokio::test(flavor = "multi_thread")]
 async fn processes_that_start_together_apply_a_migration_once() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     db.insert(person("usr_ann", "ann", None)).await?;
@@ -4872,6 +4880,10 @@ async fn processes_that_start_together_apply_a_migration_once() -> DbResult<()> 
 // connection goes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_named_lock_is_waited_for_or_only_tried_and_is_freed_when_its_holder_goes_away() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let other = Client::connect(db.config().clone()).await?;
@@ -4944,6 +4956,10 @@ async fn add_passkey(db: &Client, id: &str, user: &str) -> DbResult<bool> {
 // connection of the pool and every other process sees what it wrote.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_is_seen_at_once_on_every_pooled_connection() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     db.insert(person("usr_ann", "ann", None)).await?;

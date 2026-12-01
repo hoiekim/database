@@ -1,7 +1,9 @@
 # database
 
 A small database server in Rust, for applications that would otherwise
-run a Postgres far larger than they need.
+run a Postgres far larger than they need. An application can also hold
+it in its own process, with no server at all, where it would otherwise
+embed SQLite: the same client, the same files, the same promises.
 
 It has no SQL. An application talks to it through a typed client: a
 table, a query and a write are values the application builds, and a
@@ -68,6 +70,11 @@ db.transaction(|tx| async move {
   commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
   every file is checksummed, and a copy of a data file is taken for the
   archive only if all of its pages check.
+- **A server, or a library.** `Embedded::open("./data")` gives an
+  application the client it would have connected with, on a directory it
+  holds itself: a request is then a call, with nothing encoded and no
+  socket crossed, and a query is answered on the thread that asked. A
+  server can serve the same directory afterwards.
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
   changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
@@ -139,6 +146,34 @@ most, this server is ahead where Postgres
 Postgres with a synchronous standby loses nothing when its disk is
 lost, and this server's archive is up to a minute behind.
 
+## Compared with SQLite
+
+The same benchmark runs six of its workloads against SQLite embedded in
+the benchmark's process (WAL, `synchronous=FULL`), beside this database
+held in the same process (`Embedded`) and beside this server. Medians
+of five runs on the 4-core machine, operations a second:
+
+| Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
+|---|---:|---:|---:|---:|
+| Session lookup (1 thread) | 342,384 | 275,088 | 1.24× | 21,379 |
+| Session lookup (16) | 648,992 | 130,264 | 5.0× | 92,236 |
+| Durable insert (1) | 7,808 | 5,276 | 1.48× | 5,855 |
+| Durable insert (16) | 35,865 | 6,799 | 5.3× | 29,478 |
+| Transaction of several statements (8) | 16,649 | 6,008 | 2.8× | 7,346 |
+| The same, all on one row (8) | 5,077 | 6,254 | 0.81× | 1,886 |
+| The same, as a serial transaction | 18,401 | (6,254) | 2.9× | |
+
+A server cannot be level with a library on a lookup: of the 44 µs one
+took through the server, 2 were the engine's and the rest the way
+there and back. Held in the application's process it is ahead of
+SQLite on five of the six, most where several threads read or commit
+at once. It is behind on transactions that queue for one row, where
+each waits for the disk's sync of the one before it, as SQLite's do,
+and costs more beside that sync. `serial` transactions, which tell
+their caller nothing before it is on disk but let the code inside read
+the newest commit, share those syncs. `docs/PERFORMANCE.md`, "The
+SQLite family", has what was measured and why.
+
 ## Layout
 
 ```text
@@ -148,7 +183,8 @@ client/     the client Rust applications depend on (`database-client`)
 clients/    typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
-server/     the server and the `database` command
+server/     the server and the `database` command; `Embedded`, the same
+            without a network, for an application to hold
 bench/      the benchmark above
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
@@ -167,6 +203,7 @@ cargo build --release          # target/release/database
 cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
+DATABASE_TEST_EMBEDDED=1 cargo test -p database-server --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
 CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
 FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
@@ -183,6 +220,7 @@ The tests, by what they prove:
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
+| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time. And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |

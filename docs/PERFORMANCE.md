@@ -752,7 +752,9 @@ connection is the disk's sync and little else on both servers.
 ## The SQLite family
 
 `bench/` runs six of the workloads against embedded SQLite, rqlite and
-libSQL's server as well: the session lookup on 1 and 16 connections, the
+libSQL's server as well, and every workload against this database held
+in the benchmark's own process, as embedded SQLite is (`--only
+embedded`: see "Beside embedded SQLite", below): the session lookup on 1 and 16 connections, the
 durable insert on 1 and 16, and the two transfers. The data and the row
 picks are those of the other targets (20 users, 20,000 sessions, 1,000
 accounts; the same `mix`, `token` and `user_id`). The other workloads
@@ -808,6 +810,225 @@ The embedded SQLite and rqlite targets have been run from this
 repository, on Linux (rqlite 10.7.4). The libSQL target has not: it was
 written from the program the comparison was first made with, and only
 its requests have been tested, not their answers from a real `sqld`.
+
+### Beside embedded SQLite: what was measured first
+
+Embedded SQLite is the member of the family this server was furthest
+behind, and the one an application chooses between: a library in its
+own process, or a server. The six workloads, this server over TCP
+beside SQLite in the benchmark's process, on the 4-core machine with
+the client on the server's cores. Operations a second, the median of
+three runs of this server and five of SQLite, taken on the tree as it
+was before any of what follows:
+
+| Workload | this server | SQLite, one write connection | a connection each | this ÷ SQLite |
+|---|---:|---:|---:|---:|
+| session lookup with user (1 connection) | 21,137 | 275,088 | | 0.08× |
+| session lookup with user (16 connections) | 87,817 | 130,264 | | 0.67× |
+| durable insert (1 connection) | 5,586 | 5,276 | | 1.06× |
+| durable insert (16 connections) | 28,511 | 6,799 | 2,174 | 4.2× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 7,640 | 6,008 | 1,789 | 1.27× |
+| transfer transaction, all into one account (8 connections) | 1,581 | 6,254 | 2,032 | 0.25× |
+
+Ahead where commits share a sync, which SQLite's one writer cannot do;
+level on a lone insert, which is the disk's sync on both; and far
+behind on a lookup and on transactions that queue for one row.
+
+### Where the time went
+
+**A lookup is the way to the server, not the server.** The benchmark's
+session lookup (an index entry, its row, the user's row) was run in a
+loop on the engine alone, in one process, with nothing between: 2.0 to
+2.5 µs each, 400,000 to 500,000 a second on one thread, against
+SQLite's 3.5 µs. The same lookup through the server took 44 µs from the
+client's call to its return. So nineteen parts in twenty of a lookup
+were spent between the two processes: the request encoded and written,
+the server's thread woken to read and decode it, the answer encoded and
+written, the client's thread woken to read that. Not in the network
+stack: through the Unix socket (`BENCH_SOCKET=1`) the lookup took 45 µs,
+as over TCP, on this Linux. What costs is two processes taking turns,
+each asleep while the other works. A durable insert told the same: 121
+µs at the median on the engine alone, 171 through the server, 159 in
+SQLite. No socket closes a gap of that kind, and no work on the engine
+could: it was already the faster of the two.
+
+**Readers were in each other's way.** On the engine alone, lookups a
+second from several threads (the machine runs plain computation 3.6
+times as fast on four threads as on one):
+
+| Threads | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| As it was | 437,000-502,000 | 418,000 | 537,000 | 556,000 | 547,000 |
+| A reader's hold and its version taken without locks | 380,000-427,000 | 398,000 | 550,000 | 537,000 | 612,000 |
+| And the pages a thread read last kept by it | 408,000-455,000 | 553,000 | 901,000 | 946,000 | 979,000 |
+| And tables lent, hits not counted, the version and the database not shared | 469,000 | 568,000-692,000 | 831,000-1,008,000 | 963,000-1,094,000 | 1,007,000-1,107,000 |
+| The same, with every page of the lookup kept (four rows a thread) | 551,000 | 789,000 | 1,587,000 | | |
+
+Two threads together read fewer rows than one. "Readers never wait"
+was true of the design and not of the code: every read took three
+locks that every other read took (for the published version, for its
+hold on it, and to let go of the hold). Taking those away changed
+little, and that is the finding: what was left were no locks at all but
+writes to memory every thread writes to. A page found in the shared
+cache cost its reader five such writes (the lock of that part of the
+cache taken and let go, a count of the hit, a share in the page taken
+and given back), and so did a table found in the catalog, the version,
+and the database itself; a lookup made some thirty-five of them, to the
+same few cache lines from every thread, and each moves the line from
+one processor to the next. What is left in the fourth row is the leaves
+of trees larger than a thread keeps: found in the shared cache, with
+its lock and a share in the page. The last row is what the same code
+does when none are.
+
+**Transactions that queue for one row took their turn twice.** A
+transfer first ran beside the others, found at its commit that the
+account had changed, had its statements run again by the server while
+holding the turn, to no end, and then ran a third time as the only
+writer. And as the only writer it waits, with the turn held, for the
+sync of the transaction before it, since it shows its owner what it
+reads: one sync apiece, and six round trips inside the turn.
+
+### What changed
+
+- **Readers share nothing they write to** (`DESIGN.md`, "Pages" and
+  "Transactions"). A reader says which version it holds in a slot of
+  its own, without a lock (`Store::pin`); a thread keeps the version
+  and the pages it read last (`near.rs`); a table is lent to a query
+  and not shared with it; hits in the cache are not counted; a query
+  on its own does not take a share in the database
+  (`Database::query_once`). A connection no longer asks the engine,
+  under the lock on its list of databases, whether its database is
+  still the one of that name, for every statement.
+- **The server can be held instead of connected to** (`Embedded`,
+  `DESIGN.md`, "In the application's own process"): the directory
+  opened in the application's process, and a `Client` of it that is the
+  client applications already have. A request is a call into the
+  session a connection would have had; a query on its own is answered
+  on the calling thread. This is what closes the gap above: it is the
+  gap.
+- **A client that sees mostly conflicts stops running into them.**
+  While more than a third of its transactions conflict on their first
+  run, one in eight is still run beside the others, to notice when
+  that is over, and the rest take the write lock from the start. The
+  wasted run cost its statements twice, the second time under the turn.
+- **Serial transactions** (`Client::serial`), where the database is
+  held in the process: the only writer while it runs, on the newest
+  commit whether or not that is on disk, with nothing told to the
+  caller until all of it is. Asked for by name; `transaction` and
+  `exclusive` mean what they meant.
+
+### Where it stands beside SQLite
+
+`--only ours,embedded,sqlite` on the same machine: this server over
+TCP, this database held in the benchmark's process, and SQLite in the
+benchmark's process. Operations a second: the median of five runs, and
+their range for the two that are compared.
+
+| Workload | this, server | this, embedded | | SQLite, one write connection | | a connection each | embedded ÷ SQLite |
+|---|---:|---:|---|---:|---|---:|---:|
+| session lookup with user (1 connection) | 21,379 | 342,384 | 277,814-414,414 | 275,088 | 255,494-285,782 | | 1.24× |
+| session lookup with user (16 connections) | 92,236 | 648,992 | 568,942-760,759 | 130,264 | 129,260-141,604 | | 5.0× |
+| durable insert (1 connection) | 5,855 | 7,808 | 7,115-8,919 | 5,276 | 4,937-6,270 | | 1.48× |
+| durable insert (16 connections) | 29,478 | 35,865 | 34,985-37,153 | 6,799 | 6,750-7,075 | 2,174 | 5.3× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 7,346 | 16,649 | 14,528-17,669 | 6,008 | 5,912-6,945 | 1,789 | 2.8× |
+| transfer transaction, all into one account (8 connections) | 1,886 | 5,077 | 5,014-5,451 | 6,254 | 5,378-6,934 | 2,032 | 0.81× |
+| the same as a serial transaction | 2,080 | 18,401 | 17,065-19,013 | (6,254) | | | 2.9× |
+| transfer sent whole, as one request (8 connections) | 16,797 | 21,415 | | | | | |
+| transfer sent whole, all into one account (8 connections) | 16,760 | 19,696 | | | | | |
+
+Median latencies of the embedded database: 2 µs for a lookup from one
+task (SQLite: 3 µs) and 4 to 5 µs from sixteen (26 to 50 µs), 95 to 129
+µs for a durable insert (142 to 165 µs).
+
+What to read these with:
+
+- **The single-thread lookup is ahead by a quarter, and the ranges
+  touch**: the slowest of five runs here is slower than the fastest of
+  SQLite's. Both are a few microseconds of one thread's work. With
+  several threads SQLite's readers wait on each other and these do not.
+- **A lone durable insert is the disk's sync and little else on both.**
+  What is ahead here is the little else, and that syncs of a log
+  written in place took less than SQLite's on this disk; how long a
+  sync takes moved by a third between runs.
+- **Transactions that queue for one row are behind SQLite, by a fifth,
+  when they are run as `transaction` runs them**, and that is the one
+  workload where it is. Each such transaction must read what the one
+  before it wrote, and may show its owner only what is on disk: so each
+  waits for the sync before it, here as in SQLite (and as in Postgres),
+  and the two differ by what a transaction costs beside that sync,
+  which is more here: about 45 µs for the five statements through a
+  session, by what a transfer's median on one connection is over an
+  insert's (an inference from the benchmark's own figures, not a
+  profile). It is not a limit the embedding
+  removes: the disk sets it. `serial` is what does, by a different
+  promise to the closure (above), and under it the transactions share
+  syncs: three times SQLite. Which of the two an application's
+  transactions should be is the application's to say; nothing here
+  chooses `serial` for it.
+- **The server is where it was**, within its runs: the same engine was
+  already most of what it did per request, and the way to it is what
+  it is. Its transactions that queue for one row gained a fifth from
+  the wasted run not made (1,581 to 1,886 a second).
+- **SQLite's files are smaller**: 4.0 MB against 6.8 MB for these
+  tables, after a checkpoint.
+
+The other workloads have no SQLite beside them (see the top of this
+section), and the embedded database runs them all. Two runs of every
+workload, this database both ways (ranges; the server as it was before,
+in two runs of its own, in brackets):
+
+| Workload | this, server | this, embedded |
+|---|---:|---:|
+| bulk load, statements | 20-21 (21) | 22 |
+| rate-limit upsert, durable (8 connections) | 20,331-21,071 (21,797-22,314) | 27,506-27,543 |
+| rate-limit upsert, unlogged (8 connections) | 50,066-52,877 (52,277-54,525) | 77,282-79,414 |
+| mailbox page: newest 50 of 5,000 (4 connections) | 13,668-16,300 (15,339-16,203) | 48,144-50,228 |
+| flag update by key (4 connections) | 9,783-10,938 (11,728-12,087) | 13,751-13,969 |
+| count unread of a user's 5,000 mails (4 connections) | 446-451 (436-452) | 564-569 |
+| full-text search, top 20 (4 connections) | 6,276-6,352 (6,187-7,078) | 4,025-4,211 |
+| transfer sent whole, all into one account (8 connections) | 8,580-8,784 (17,774-18,109) | 20,803-23,389 |
+
+Two rows of that table are about when merging ran, not about what was
+measured. The full-text index is merged after the load by a thread
+that gives way to requests and is made urgent again by a search that
+meets segments due ("One CPU: the window after the bulk load"); while
+a merge runs, pages freed by commits are not given out again. The
+embedded run reaches the search sooner, with more segments still to
+merge, and its search is slower for it: run straight after the load,
+both ways, the search was 3,903 a second embedded and 2,987 through
+the server. And the server's last transfer workload fell inside the
+merging that the search set off, in both runs after the change and in
+neither before, because the workload before it now ends sooner: on the
+same data once merged it ran at 16,732 to 17,380 a second (three runs)
+beside 18,559 and 18,635 with the server as it was. The flag update's
+tenth was not looked into further: its runs are two each.
+
+### What it cost, and what is left
+
+| | before | now |
+|---|---:|---:|
+| The `database` binary, bytes | 4,010,944 | 4,218,560 |
+| Server memory when idle | 4.0-4.1 MB | 4.4-4.5 MB |
+| Server memory after a whole run | 53.4-55.0 MB | 52.7-56.2 MB |
+| Most memory the server held in a whole run | 87.9 MB | 91.6-91.7 MB |
+| Server CPU for a whole run | 54.2-54.5 s | 54.1-56.0 s |
+
+The binary is 208 kB larger. Sixty of that is the embedded mode, which
+the server's own binary carries without using; the rest is spread over
+it in what the compiler made of the changed code, and was not all
+traced (holding blocking work behind a pointer, where each piece was
+compiled once for each of two ways to run it, took back 54 kB). A
+thread keeps up to thirty-two pages of its own, a quarter of a megabyte
+at most, outside the cache's budget; a store's sixty-four slots are 4
+kB.
+
+| What is left | What it changes | Expected effect | Cost |
+|---|---|---|---|
+| **A lock for the shared cache that readers do not write to**: readers announce themselves in slots of their own, as they do their version, and whoever changes a part of the cache waits for them | The last writes a lookup makes to shared memory: the cache's lock and the page's count, for each leaf | Four threads at 1.6 million lookups a second where they are at 1.0, by the table above | Moderate, and unsafe code: a page must not be freed under a reader that holds no share in it |
+| **A transaction's statements, cheaper**: about 45 µs for a transfer's five, of which the answers' digests, the catalog copied at each begin and a boxed future per statement are known parts | What a queued transaction adds to its sync | Queued `transaction`s level with SQLite or past it; `serial` and the batch faster in proportion | Not profiled yet |
+| **A prepared statement run without sharing it**: `Prepared::run` takes a share in the statement for every call | Two writes to shared memory per request | A few percent of a lookup from several threads | Small |
+| **`serial` over a connection** | A fourth kind of transaction on the wire | Queued transactions of a server's clients stop waiting for a sync with the turn held: they would still make six round trips inside it | The protocol's version, and the two other clients |
+| **A client that does not need a runtime** | The embedded client is the asynchronous one, on Tokio | An application without one could call it | Moderate: the session is written on the runtime's tasks |
 
 ## At the small end, and the large
 
@@ -1103,6 +1324,8 @@ The SQLite family, on the workloads it runs:
 ```sh
 cargo build --release -p database-server -p database-bench --features database-bench/sqlite
 BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,sqlite,rqlite,libsql
+BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,embedded,sqlite   # and this database in the benchmark's process
+./target/release/bench --only embedded   # every workload, with no server
 ```
 
 Embedded SQLite is compiled in only with the `sqlite` feature, which an
