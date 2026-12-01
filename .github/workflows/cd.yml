@@ -11,8 +11,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # One image for each way the server is built, side by side. The server
+  # has one cargo feature, so there are two: the ordinary build, tagged
+  # `latest`, and the one that can serve TLS, tagged `latest-tls`
+  # (docs/OPERATIONS.md, "TLS"). Each is also tagged by its commit.
   docker-push:
+    name: docker-push${{ matrix.suffix }}
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - features: ""
+            suffix: ""
+          - features: tls
+            suffix: -tls
 
     steps:
       - name: Checkout
@@ -31,15 +43,17 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          # The Dockerfile's ordinary build: a server without TLS.
-          # `build-args: FEATURES=tls` is the one that can serve it
-          # (docs/OPERATIONS.md, "TLS").
           file: ./Dockerfile
+          # The server's cargo features: none, which is the Dockerfile's
+          # own default, or `tls`.
+          build-args: |
+            FEATURES=${{ matrix.features }}
           push: true
           tags: |
-            ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest
-            ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.sha.outputs.short }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest${{ matrix.suffix }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.sha.outputs.short }}${{ matrix.suffix }}
 
+  # After both images are pushed: a failed build of either holds the deploy.
   deploy:
     needs: docker-push
     runs-on: ubuntu-latest
