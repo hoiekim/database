@@ -1,0 +1,23 @@
+[package]
+name = "hoidb-python"
+description = "The Python module of the PyPI package hoidb: the database held in the application's process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+# Python's functions are the interpreter's: a test binary would have none
+# to link.
+test = false
+doctest = false
+
+[dependencies]
+hoidb-frames.workspace = true
+# The stable ABI of Python 3.9: one module for every Python from 3.9 on.
+pyo3 = { version = "0.30", features = ["abi3-py39"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

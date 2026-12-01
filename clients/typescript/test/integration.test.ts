@@ -1,4 +1,6 @@
 // This client against a real server: every kind of request, over TCP.
+// Or, with DATABASE_TEST_EMBEDDED (`server.ts`), against a directory
+// held in this process, but for what only a server has.
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -45,10 +47,12 @@ import {
   type Transaction,
   type ast,
 } from "../src/index.js";
-import { PASSWORD, Server, binary, fixture } from "./server.js";
+import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 
 const path = binary();
-const skip = path === null ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
+const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoidb`, or set DATABASE_BIN" : false;
+/** For what only a server has: passwords and roles, TLS, a dump, a restart, the frames on its socket. */
+const serverAlone = EMBEDDED ? "only a server has this, and with DATABASE_TEST_EMBEDDED there is none" : skip;
 
 async function code(expected: ErrorCode, attempt: Promise<unknown>): Promise<DbError> {
   let caught: unknown;
@@ -87,12 +91,12 @@ const orders = (): TableDef =>
 const day = (n: number): CalendarDate => CalendarDate.fromYmd(2026, 1, n);
 const text = (values: unknown[]): string[] => values.map(String);
 
-describe("against a server", { skip }, () => {
+describe(EMBEDDED ? "against a directory held in this process" : "against a server", { skip }, () => {
   let server: Server;
   const opened: Client[] = [];
 
   before(async () => {
-    server = await Server.start(path!);
+    server = EMBEDDED ? await Server.hold() : await Server.start(path!);
   });
 
   after(async () => {
@@ -417,6 +421,7 @@ describe("against a server", { skip }, () => {
     assert.ok(rows.rows.every((row) => row.get("body") === `${row.int("id")}:${body}`));
 
     // On the wire it was several frames, all but the last marked so.
+    if (EMBEDDED) return;
     const conn = await Conn.open(server.config(name));
     try {
       await conn.send({ kind: "query", query: Query.table("big").spec });
@@ -438,7 +443,7 @@ describe("against a server", { skip }, () => {
     }
   });
 
-  test("a dump read slowly holds the server back", async () => {
+  test("a dump read slowly holds the server back", { skip: serverAlone }, async () => {
     const [name, db] = await fresh();
     await db.createTable(new TableDef("blobs").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Bytes)).primaryKey(["id"]));
     for (let id = 0; id < 16; id++) await db.insert(Insert.into("blobs").set("id", id).set("body", randomBytes(1 << 20)));
@@ -748,7 +753,7 @@ describe("against a server", { skip }, () => {
     assert.equal(((await hurried.get("big", [1]))?.get("text") as string).length, 27 * 40);
   });
 
-  test("a connection left mid-answer is not used again", async () => {
+  test("a connection left mid-answer is not used again", { skip: serverAlone }, async () => {
     const [name] = await fresh();
     const conn = await Conn.open(server.config(name));
     try {
@@ -759,7 +764,7 @@ describe("against a server", { skip }, () => {
     }
   });
 
-  test("databases and passwords", async () => {
+  test("databases and passwords", { skip: serverAlone }, async () => {
     const [name, db] = await fresh();
     const admin = await server.admin();
     opened.push(admin);
@@ -815,7 +820,7 @@ describe("against a server", { skip }, () => {
     return db;
   }
 
-  test("a role does what it was granted and nothing else", async () => {
+  test("a role does what it was granted and nothing else", { skip: serverAlone }, async () => {
     const [name, db] = await withReader();
     // R-A1: the role is named in the greeting's database, which this
     // client's protocol version has like every other.
@@ -848,7 +853,7 @@ describe("against a server", { skip }, () => {
     assert.deepEqual((await reader.query(Query.table("users").columns(["name"]).orderBy(col("name")))).column(), ["ann", "bob"]);
   });
 
-  test("a role connects with its own password and no other", async () => {
+  test("a role connects with its own password and no other", { skip: serverAlone }, async () => {
     const [name] = await withReader();
     // R-A1: the password that opens a role's connection is the role's.
     (await asRole(name, "reader", "reader-password")).close();
@@ -863,7 +868,7 @@ describe("against a server", { skip }, () => {
     await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "reader-password"), role: "reader" }));
   });
 
-  test("a revoke binds the next statement of a role already connected", async () => {
+  test("a revoke binds the next statement of a role already connected", { skip: serverAlone }, async () => {
     const [name] = await withReader();
     const reader = await asRole(name, "reader", "reader-password");
     assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
@@ -877,7 +882,7 @@ describe("against a server", { skip }, () => {
     assert.equal((await reader.query(Query.table("orders"))).rows.length, 0);
   });
 
-  test("check, checkpoint, stats, dump and restore", async () => {
+  test("check, checkpoint, stats, dump and restore", { skip: serverAlone }, async () => {
     const [name, db] = await fresh();
     await db.createTable(users());
     await db.insert(Insert.into("users").columns(["name", "age"]).values(["ann", 30]).values(["bob", 40]));
@@ -906,7 +911,7 @@ describe("against a server", { skip }, () => {
     assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
   });
 
-  test("a pooled connection from before a restart is replaced", async () => {
+  test("a pooled connection from before a restart is replaced", { skip: serverAlone }, async () => {
     const own = await Server.start(path!);
     try {
       const db = await own.client("kept");
@@ -924,7 +929,7 @@ describe("against a server", { skip }, () => {
   });
 });
 
-describe("against a server that serves TLS", { skip }, () => {
+describe("against a server that serves TLS", { skip: serverAlone }, () => {
   /** One that serves nothing in the clear, one that serves both, and one that serves no TLS. */
   let required: Server;
   let optional: Server;

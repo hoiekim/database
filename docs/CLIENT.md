@@ -63,6 +63,31 @@ can be served by a server afterwards, and held again after that.
 listing them; `here.close().await` writes a last checkpoint. It runs on
 the application's Tokio runtime, of any number of threads or of one.
 
+An application in Node or in Python holds the directory the same way,
+with the package `hoidb` of npm or of PyPI, around the TypeScript or
+Python client. What a request means, and what is given up for having
+no server, are as above. What a request costs is not: it is still
+encoded into the frames a server is sent, and a native module in the
+process answers them, on a Tokio runtime of its own.
+
+```ts
+import { open } from "hoidb";
+
+const here = await open("./data");
+const db = await here.database("shop");   // a `Client` of hoidb-client
+```
+
+```python
+import hoidb
+
+here = hoidb.open("./data")
+db = here.database("shop")                 # a `Client` of hoidb_client
+```
+
+`here.admin()` and `here.close()` are as in Rust; `close` also closes
+the clients made from the directory. `bindings/node` and
+`bindings/python` have the rest.
+
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
 the client knows the server, and each turns TLS on:

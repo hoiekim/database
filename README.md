@@ -78,8 +78,11 @@ db.transaction(|tx| async move {
   application the client it would have connected with, on a directory it
   holds itself: a request is then a call, with nothing encoded and no
   socket crossed, and a query is answered on the thread that asked. A
-  server can serve the same directory afterwards. The library is
-  `hoie-database` on [crates.io](https://crates.io/crates/hoie-database).
+  server can serve the same directory afterwards. The library is `hoidb`
+  on [crates.io](https://crates.io/crates/hoidb), and `hoidb` on
+  [npm](https://www.npmjs.com/package/hoidb) and
+  [PyPI](https://pypi.org/project/hoidb/) is the same for Node and
+  Python, under the TypeScript and Python clients.
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
   changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
@@ -189,7 +192,9 @@ clients/    rust/             the client Rust applications depend on (`hoie-data
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
 server/     the server and the `database` command; `Embedded`, the same
-            without a network, for an application to hold (`hoie-database`)
+            without a network, for an application to hold (`hoidb`)
+bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
+                             (`hoidb` on npm and PyPI); frames/, what both share
 bench/      the benchmark above
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
@@ -225,7 +230,7 @@ The tests, by what they prove:
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
-| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
+| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time; a client in another language, handed its connections in place of sockets, is answered in the version of the protocol it greets with. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
@@ -236,7 +241,8 @@ The tests, by what they prove:
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
-| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |
+| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by the package `hoidb`, but for what only a server has |
+| `bindings/node/test`, `bindings/python/tests` | the package `hoidb` for each: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |
 
 ## Running
 

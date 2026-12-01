@@ -1,0 +1,24 @@
+{
+  "name": "hoidb-darwin-x64",
+  "version": "0.1.0",
+  "description": "The native module of hoidb for macOS on x86-64",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hoiekim/database.git",
+    "directory": "bindings/node/npm/darwin-x64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "main": "hoidb.darwin-x64.node",
+  "files": [
+    "hoidb.darwin-x64.node"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

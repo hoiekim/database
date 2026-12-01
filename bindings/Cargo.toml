@@ -1,0 +1,29 @@
+# The database held in an application's process, for applications in Node
+# and in Python: a native module for each, around `hoidb::Embedded`. A
+# workspace of their own, so that what they are built with (Node-API and
+# PyO3 bindings) is in neither the server's lock file nor its image.
+[workspace]
+resolver = "2"
+members = ["frames", "node", "python"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+publish = false
+
+[workspace.dependencies]
+hoidb = { path = "../server" }
+hoidb-protocol = { path = "../protocol" }
+hoidb-frames = { path = "frames" }
+tokio = { version = "1", default-features = false }
+
+# As the server's own build.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"

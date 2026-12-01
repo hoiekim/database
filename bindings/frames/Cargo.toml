@@ -1,0 +1,17 @@
+[package]
+name = "hoidb-frames"
+description = "The database held in this process, answering the frames of the wire protocol: what the Node and Python modules share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+hoidb.workspace = true
+hoidb-protocol.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,92 @@
+# hoidb
+
+A small database with a typed client and no SQL, held in the
+application's own process, where an application would otherwise embed
+SQLite. The client is the one of `hoidb-client`, which connects to the
+database's server; here it is given a data directory the application
+holds itself, and nothing else changes: the same statements,
+transactions and answers, and a commit on disk before it is answered.
+Python 3.9 or later.
+
+```sh
+pip install hoidb
+```
+
+```python
+import hoidb
+from hoidb import ColumnDef, Insert, Query, TableDef, Type
+
+with hoidb.open("./data") as here:      # the directory a server would be given
+    db = here.database("shop")          # a ``Client`` of hoidb-client; the database is created if it is not there
+    db.create_table_if_not_exists(
+        TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("name", Type.TEXT)).primary_key(["id"])
+    )
+    db.insert(Insert.into("items").set("id", 1).set("name", "nut"))
+    items = db.query(Query.table("items"))
+```
+
+The package exports everything `hoidb_client` does, and `hoidb.open`
+(which `from hoidb import *` leaves out, so as not to hide the built-in
+`open`). The client's README and `docs/CLIENT.md` in the repository
+describe the vocabulary; this package changes only where the client's
+requests go.
+
+## The directory
+
+- `hoidb.open(path)` opens the databases in the directory, creating it
+  if it is not there and recovering each database as a server does when
+  it starts.
+- `here.database(name, *, pool_size=None, statement_timeout=None,
+  lock_wait=None)` is a client of the database `name`, which is created
+  if there is none; the settings are a `Config`'s. The client is of the
+  database as it is now: if the database is dropped, or restored over,
+  the client is told so with `UNAVAILABLE`; ask again.
+- `here.admin()` is a client on no database, for creating, dropping and
+  listing databases and restoring.
+- `here.close()` writes a checkpoint of every database and closes the
+  clients made from it; so does the end of a `with` block. Not calling it
+  loses nothing: what was committed is in the log, and the next opening
+  replays it, as after a crash.
+
+## What differs from a server
+
+- **One process has a directory at a time.** While this one holds it,
+  another process, or a server, cannot open it, and `open` raises
+  `OSError`. A server may serve the directory afterwards, and it may be
+  held again after that.
+- **Whoever holds the directory is its administrator.** There are no
+  passwords to give and no roles to connect as. A database created here
+  has no password; a server started on the directory later serves it to
+  the administrator alone until it is given one.
+- **A dump is taken from a server** (`database dump`), not through
+  `admin.dump`, which is refused.
+- **A transaction left open is never timed out.** It is the
+  application's own to end.
+
+Each of the client's connections is a connection of the directory in
+place of a socket: the client writes the frames it would write to a
+server, and the native module answers them as the server would, in this
+process, on threads of its own. A call blocks its thread with the
+interpreter's lock let go of, so other threads run meanwhile. What it
+spares an application is a server to run. The Rust crate `hoidb` spares
+a request the encoding and the other thread as well: a query on its own
+is answered on the thread that asked.
+
+## Platforms
+
+Wheels are built for Linux (manylinux, x86-64 and ARM64) and for macOS
+(x86-64 and ARM64), each one for every Python from 3.9 on. Elsewhere pip
+builds the module from the source distribution, which needs Rust.
+
+## Building and testing
+
+The module is Rust, in `src/` (with `../frames`, which the Node module
+shares); `python/hoidb` is the Python around it.
+
+```sh
+cd bindings/python
+pip install maturin
+maturin build --release --out dist && pip install --no-deps dist/hoidb-*.whl
+PYTHONPATH=../../clients/python python -m unittest discover -s tests -t .   # tests/: what a directory held in this process does that a server does not
+cd ../../clients/python && DATABASE_TEST_EMBEDDED=1 python -m unittest discover -s tests -t .   # the client's own suite, against a directory held in its process
+```

@@ -1,4 +1,6 @@
-"""This client against a real server: every kind of request, over TCP."""
+"""This client against a real server: every kind of request, over TCP.
+Or, with ``DATABASE_TEST_EMBEDDED`` (``server.py``), against a directory
+held in this process, but for what only a server has."""
 
 from __future__ import annotations
 
@@ -12,21 +14,21 @@ import time
 import unittest
 import uuid
 from decimal import Decimal
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Union
 from urllib.parse import quote
 
 from hoie_database_client import *
 from hoie_database_client import codec
 from hoie_database_client.conn import Conn
 
-from .server import PASSWORD, Server, fixture
+from .server import EMBEDDED, PASSWORD, SERVER_ALONE, Held, Server, fixture
 
-server: Optional[Server] = None
+server: Optional[Union[Server, Held]] = None
 
 
 def setUpModule() -> None:
     global server
-    server = Server()
+    server = Held() if EMBEDDED else Server()
 
 
 def tearDownModule() -> None:
@@ -371,6 +373,8 @@ class Statements(Case):
         self.assertTrue(all(row["body"] == f"{row['id']}:{body}" for row in rows))
 
         # On the wire it was several frames, all but the last marked so.
+        if EMBEDDED:
+            return
         conn = Conn(self.server.config(self.name))
         self.addCleanup(conn.close)
         conn.send(codec.request(codec.QUERY, Query.table("big").spec))
@@ -663,6 +667,7 @@ class LocksAndTimeouts(Case):
         # The connection is still good, and nothing was changed.
         self.assertEqual(len(hurried.get("big", [1])["text"]), 27 * 40)  # type: ignore[index]
 
+    @unittest.skipIf(EMBEDDED, SERVER_ALONE)
     def test_a_connection_left_mid_answer_is_not_used_again(self) -> None:
         conn = Conn(self.server.config(self.name))
         self.addCleanup(conn.close)
@@ -672,6 +677,7 @@ class LocksAndTimeouts(Case):
         self.assertEqual(caught.exception.code, ErrorCode.CONNECTION)
 
 
+@unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class Administration(Case):
     def test_databases_and_passwords(self) -> None:
         admin = self.server.admin()
@@ -731,6 +737,7 @@ class Administration(Case):
         self.assertEqual(restored.query(Query.table("users")).column("name"), ["ann", "bob"])
 
 
+@unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class Roles(Case):
     """A database with users and orders, and a role ``reader`` that may
     read users."""
@@ -807,6 +814,7 @@ class Roles(Case):
         self.assertEqual(len(reader.query(Query.table("orders"))), 0)
 
 
+@unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class Restarts(unittest.TestCase):
     def test_a_pooled_connection_from_before_a_restart_is_replaced(self) -> None:
         own = Server()
@@ -830,6 +838,7 @@ class Restarts(unittest.TestCase):
         self.assertEqual(db.query(Query.table("t")).column(), [1])
 
 
+@unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class OverTls(unittest.TestCase):
     """Against a server that serves nothing in the clear, one that serves
     both, and the shared one, which serves no TLS."""
