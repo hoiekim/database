@@ -1,5 +1,5 @@
 {
-  "name": "hoidb",
+  "name": "@hoie/database",
   "version": "0.1.0",
   "description": "A small database with a typed client and no SQL, held in the application's process",
   "keywords": [
@@ -37,13 +37,13 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "hoidb-client": "file:../../clients/typescript"
+    "@hoie/database-client": "file:../../clients/typescript"
   },
   "optionalDependencies": {
-    "hoidb-darwin-arm64": "0.1.0",
-    "hoidb-darwin-x64": "0.1.0",
-    "hoidb-linux-arm64-gnu": "0.1.0",
-    "hoidb-linux-x64-gnu": "0.1.0"
+    "@hoie/database-darwin-arm64": "0.1.0",
+    "@hoie/database-darwin-x64": "0.1.0",
+    "@hoie/database-linux-arm64-gnu": "0.1.0",
+    "@hoie/database-linux-x64-gnu": "0.1.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

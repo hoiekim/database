@@ -50,7 +50,7 @@ import {
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 
 const path = binary();
-const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoidb`, or set DATABASE_BIN" : false;
+const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
 /** For what only a server has: passwords and roles, TLS, a dump, a restart, the frames on its socket. */
 const serverAlone = EMBEDDED ? "only a server has this, and with DATABASE_TEST_EMBEDDED there is none" : skip;
 

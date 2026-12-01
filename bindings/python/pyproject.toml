@@ -3,7 +3,7 @@ requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
-name = "hoidb"
+name = "hoie-database"
 version = "0.1.0"
 description = "A small database with a typed client and no SQL, held in the application's process"
 readme = "README.md"
@@ -16,7 +16,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 requires-python = ">=3.9"
-dependencies = ["hoidb-client ~= 0.1.0"]
+dependencies = ["hoie-database-client ~= 0.1.0"]
 
 [project.urls]
 Homepage = "https://github.com/hoiekim/database/tree/main/bindings/python#readme"
@@ -24,9 +24,9 @@ Repository = "https://github.com/hoiekim/database"
 Issues = "https://github.com/hoiekim/database/issues"
 
 [tool.maturin]
-module-name = "hoidb._native"
+module-name = "hoie_database._native"
 python-source = "python"
 
 [tool.mypy]
 strict = true
-files = ["python/hoidb"]
+files = ["python/hoie_database"]

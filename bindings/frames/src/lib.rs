@@ -4,7 +4,7 @@
 //! (`docs/PROTOCOL.md`) over a socket. Given a `Connection` of this crate
 //! in its place, a client writes the same frames and reads the same
 //! answers: each frame is decoded into the request it carries and put to
-//! a connection of `hoidb::Embedded`, the one a Rust client of the
+//! a connection of `hoie_database::Embedded`, the one a Rust client of the
 //! directory is given, and the responses are encoded back into frames.
 //! Nothing above the client's socket changes, and a database that cannot
 //! be had is refused as a server refuses it: its connections answer with
@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hoidb::{DbError, DbResult, Embedded, ErrorCode, Local, LocalConn};
-use hoidb_protocol::message::{decode_request, encode_response_onto, Response, MAX_FRAME};
+use hoie_database::{DbError, DbResult, Embedded, ErrorCode, Local, LocalConn};
+use hoie_database_protocol::message::{decode_request, encode_response_onto, Response, MAX_FRAME};
 use tokio::sync::RwLock;
 
 fn closed() -> DbError {

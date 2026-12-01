@@ -1,7 +1,7 @@
 {
-  "name": "hoidb-linux-x64-gnu",
+  "name": "@hoie/database-linux-x64-gnu",
   "version": "0.1.0",
-  "description": "The native module of hoidb for Linux on x86-64, with the GNU C library",
+  "description": "The native module of @hoie/database for Linux on x86-64, with the GNU C library",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -17,9 +17,9 @@
   "libc": [
     "glibc"
   ],
-  "main": "hoidb.linux-x64-gnu.node",
+  "main": "hoie-database.linux-x64-gnu.node",
   "files": [
-    "hoidb.linux-x64-gnu.node"
+    "hoie-database.linux-x64-gnu.node"
   ],
   "engines": {
     "node": ">=20"

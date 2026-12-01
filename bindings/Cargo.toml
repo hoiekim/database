@@ -1,5 +1,5 @@
 # The database held in an application's process, for applications in Node
-# and in Python: a native module for each, around `hoidb::Embedded`. A
+# and in Python: a native module for each, around `hoie_database::Embedded`. A
 # workspace of their own, so that what they are built with (Node-API and
 # PyO3 bindings) is in neither the server's lock file nor its image.
 [workspace]
@@ -15,9 +15,9 @@ repository = "https://github.com/hoiekim/database"
 publish = false
 
 [workspace.dependencies]
-hoidb = { path = "../server" }
-hoidb-protocol = { path = "../protocol" }
-hoidb-frames = { path = "frames" }
+hoie-database = { path = "../server" }
+hoie-database-protocol = { path = "../protocol" }
+hoie-database-frames = { path = "frames" }
 tokio = { version = "1", default-features = false }
 
 # As the server's own build.

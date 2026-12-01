@@ -1,23 +1,23 @@
-# hoidb
+# hoie-database
 
 A small database with a typed client and no SQL, held in the
 application's own process, where an application would otherwise embed
-SQLite. The client is the one of `hoidb-client`, which connects to the
+SQLite. The client is the one of `hoie-database-client`, which connects to the
 database's server; here it is given a data directory the application
 holds itself, and nothing else changes: the same statements,
 transactions and answers, and a commit on disk before it is answered.
 Python 3.9 or later.
 
 ```sh
-pip install hoidb
+pip install hoie-database
 ```
 
 ```python
-import hoidb
-from hoidb import ColumnDef, Insert, Query, TableDef, Type
+import hoie_database
+from hoie_database import ColumnDef, Insert, Query, TableDef, Type
 
-with hoidb.open("./data") as here:      # the directory a server would be given
-    db = here.database("shop")          # a ``Client`` of hoidb-client; the database is created if it is not there
+with hoie_database.open("./data") as here:      # the directory a server would be given
+    db = here.database("shop")          # a ``Client`` of hoie-database-client; the database is created if it is not there
     db.create_table_if_not_exists(
         TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("name", Type.TEXT)).primary_key(["id"])
     )
@@ -25,15 +25,15 @@ with hoidb.open("./data") as here:      # the directory a server would be given
     items = db.query(Query.table("items"))
 ```
 
-The package exports everything `hoidb_client` does, and `hoidb.open`
-(which `from hoidb import *` leaves out, so as not to hide the built-in
+The package exports everything `hoie_database_client` does, and `hoie_database.open`
+(which `from hoie_database import *` leaves out, so as not to hide the built-in
 `open`). The client's README and `docs/CLIENT.md` in the repository
 describe the vocabulary; this package changes only where the client's
 requests go.
 
 ## The directory
 
-- `hoidb.open(path)` opens the databases in the directory, creating it
+- `hoie_database.open(path)` opens the databases in the directory, creating it
   if it is not there and recovering each database as a server does when
   it starts.
 - `here.database(name, *, pool_size=None, statement_timeout=None,
@@ -68,7 +68,7 @@ place of a socket: the client writes the frames it would write to a
 server, and the native module answers them as the server would, in this
 process, on threads of its own. A call blocks its thread with the
 interpreter's lock let go of, so other threads run meanwhile. What it
-spares an application is a server to run. The Rust crate `hoidb` spares
+spares an application is a server to run. The Rust crate `hoie-database` spares
 a request the encoding and the other thread as well: a query on its own
 is answered on the thread that asked.
 
@@ -81,12 +81,12 @@ builds the module from the source distribution, which needs Rust.
 ## Building and testing
 
 The module is Rust, in `src/` (with `../frames`, which the Node module
-shares); `python/hoidb` is the Python around it.
+shares); `python/hoie_database` is the Python around it.
 
 ```sh
 cd bindings/python
 pip install maturin
-maturin build --release --out dist && pip install --no-deps dist/hoidb-*.whl
+maturin build --release --out dist && pip install --no-deps dist/hoie_database-*.whl
 PYTHONPATH=../../clients/python python -m unittest discover -s tests -t .   # tests/: what a directory held in this process does that a server does not
 cd ../../clients/python && DATABASE_TEST_EMBEDDED=1 python -m unittest discover -s tests -t .   # the client's own suite, against a directory held in its process
 ```

@@ -9,7 +9,7 @@
 // they fail, so that CI cannot pass by testing nothing.
 //
 // With `DATABASE_TEST_EMBEDDED` set there is no server: the same tests
-// run against a directory held in this process by the package `hoidb`,
+// run against a directory held in this process by the package `@hoie/database`,
 // built in `bindings/node` (`npm ci && npm run native` there), and the
 // tests about what only a server has are skipped.
 
@@ -25,7 +25,7 @@ import { REPOSITORY } from "./describe.js";
 
 export const EMBEDDED = Boolean(process.env.DATABASE_TEST_EMBEDDED);
 
-/** What the tests use of the package `hoidb`'s `Embedded`. */
+/** What the tests use of the package `@hoie/database`'s `Embedded`. */
 interface Held {
   database(name: string, settings?: Partial<Config>): Promise<Client>;
   admin(): Promise<Client>;
@@ -85,10 +85,10 @@ export class Server {
     return server;
   }
 
-  /** No server: the directory of one, held in this process by the package `hoidb`. */
+  /** No server: the directory of one, held in this process by the package `@hoie/database`. */
   static async hold(): Promise<Server> {
-    const hoidb = join(REPOSITORY, "bindings", "node", "dist", "lib", "index.js");
-    const { open } = (await import(pathToFileURL(hoidb).href)) as { open(path: string): Promise<Held> };
+    const embedded = join(REPOSITORY, "bindings", "node", "dist", "lib", "index.js");
+    const { open } = (await import(pathToFileURL(embedded).href)) as { open(path: string): Promise<Held> };
     const server = new Server("", mkdtempSync(join(tmpdir(), "database-typescript-test-")), 0, null);
     server.here = await open(join(server.dir, "data"));
     return server;

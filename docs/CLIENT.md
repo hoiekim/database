@@ -64,24 +64,24 @@ listing them; `here.close().await` writes a last checkpoint. It runs on
 the application's Tokio runtime, of any number of threads or of one.
 
 An application in Node or in Python holds the directory the same way,
-with the package `hoidb` of npm or of PyPI, around the TypeScript or
+with `@hoie/database` from npm or `hoie-database` from PyPI, around the TypeScript or
 Python client. What a request means, and what is given up for having
 no server, are as above. What a request costs is not: it is still
 encoded into the frames a server is sent, and a native module in the
 process answers them, on a Tokio runtime of its own.
 
 ```ts
-import { open } from "hoidb";
+import { open } from "@hoie/database";
 
 const here = await open("./data");
-const db = await here.database("shop");   // a `Client` of hoidb-client
+const db = await here.database("shop");   // a `Client` of @hoie/database-client
 ```
 
 ```python
-import hoidb
+import hoie_database
 
-here = hoidb.open("./data")
-db = here.database("shop")                 # a `Client` of hoidb_client
+here = hoie_database.open("./data")
+db = here.database("shop")                 # a `Client` of hoie_database_client
 ```
 
 `here.admin()` and `here.close()` are as in Rust; `close` also closes

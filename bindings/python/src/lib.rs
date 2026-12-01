@@ -1,5 +1,5 @@
-//! The native module of the PyPI package `hoidb`: `hoidb_frames` for
-//! Python. `python/hoidb/__init__.py` is what an application imports; it
+//! The native module of the PyPI package `hoie-database`: `hoie_database_frames` for
+//! Python. `python/hoie_database/__init__.py` is what an application imports; it
 //! hands these connections to the Python client in place of sockets.
 //!
 //! The client is synchronous, so each call here blocks its thread until
@@ -17,19 +17,19 @@ use tokio::runtime::Runtime;
 
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hoidb").build().expect("the runtime starts"))
+    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hoie-database").build().expect("the runtime starts"))
 }
 
 /// Opens the data directory at `path`, creating it if it is not there.
 #[pyfunction]
 fn open(py: Python<'_>, path: PathBuf) -> PyResult<Directory> {
-    let opened = py.detach(|| runtime().block_on(hoidb_frames::Directory::open(path)));
+    let opened = py.detach(|| runtime().block_on(hoie_database_frames::Directory::open(path)));
     Ok(Directory { inner: opened.map_err(|e| PyOSError::new_err(e.to_string()))? })
 }
 
 #[pyclass(frozen)]
 struct Directory {
-    inner: hoidb_frames::Directory,
+    inner: hoie_database_frames::Directory,
 }
 
 #[pymethods]
@@ -53,7 +53,7 @@ impl Directory {
 
 #[pyclass(frozen, weakref)]
 struct Database {
-    inner: hoidb_frames::Database,
+    inner: hoie_database_frames::Database,
 }
 
 #[pymethods]
@@ -70,7 +70,7 @@ impl Database {
 
 #[pyclass(frozen)]
 struct Connection {
-    inner: hoidb_frames::Connection,
+    inner: hoie_database_frames::Connection,
 }
 
 #[pymethods]

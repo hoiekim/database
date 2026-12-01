@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION};
-use hoidb::{Embedded, Server, ServerConfig};
+use hoie_database::{Embedded, Server, ServerConfig};
 
 /// The directory opened as a test opens it: commits do not wait for the
 /// disk, but for the tests that are about what a commit survives.

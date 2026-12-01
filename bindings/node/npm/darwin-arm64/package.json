@@ -1,7 +1,7 @@
 {
-  "name": "hoidb-darwin-arm64",
+  "name": "@hoie/database-darwin-arm64",
   "version": "0.1.0",
-  "description": "The native module of hoidb for macOS on Apple silicon",
+  "description": "The native module of @hoie/database for macOS on Apple silicon",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -14,9 +14,9 @@
   "cpu": [
     "arm64"
   ],
-  "main": "hoidb.darwin-arm64.node",
+  "main": "hoie-database.darwin-arm64.node",
   "files": [
-    "hoidb.darwin-arm64.node"
+    "hoie-database.darwin-arm64.node"
   ],
   "engines": {
     "node": ">=20"

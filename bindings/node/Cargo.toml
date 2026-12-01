@@ -1,6 +1,6 @@
 [package]
-name = "hoidb-node"
-description = "The Node module of the npm package hoidb: the database held in the application's process"
+name = "hoie-database-node"
+description = "The Node module of the npm package @hoie/database: the database held in the application's process"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,15 +9,15 @@ repository.workspace = true
 publish.workspace = true
 
 [lib]
-name = "hoidb_node"
+name = "hoie_database_node"
 crate-type = ["cdylib"]
 # Node-API's functions are Node's: a test binary would have none to link.
 test = false
 doctest = false
 
 [dependencies]
-hoidb.workspace = true
-hoidb-frames.workspace = true
+hoie-database.workspace = true
+hoie-database-frames.workspace = true
 # Node-API 8 is in every Node from 12.22 on. `tokio_rt` runs the module's
 # async functions on a Tokio runtime of its own, off the JavaScript thread.
 napi = { version = "3.16", default-features = false, features = ["napi8", "tokio_rt"] }

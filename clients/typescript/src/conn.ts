@@ -270,7 +270,7 @@ function secure(socket: net.Socket, config: Config, how: Tls, context: tls.Secur
 
 /**
  * A connection to the database that is not a socket to a server: the
- * database held in this process, as the package `hoidb` gives it. A
+ * database held in this process, as the package `@hoie/database` gives it. A
  * request goes in as the bytes a client writes to a socket, its frame
  * after the frame's length, and the answer comes back as the bytes a
  * server writes back: one frame or several, each after its length.

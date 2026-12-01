@@ -170,65 +170,65 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hoidb"
+name = "hoie-database"
 version = "0.1.0"
 dependencies = [
- "hoidb-client",
- "hoidb-engine",
- "hoidb-protocol",
+ "hoie-database-client",
+ "hoie-database-engine",
+ "hoie-database-protocol",
  "tokio",
 ]
 
 [[package]]
-name = "hoidb-client"
+name = "hoie-database-client"
 version = "0.1.0"
 dependencies = [
- "hoidb-protocol",
+ "hoie-database-protocol",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "hoidb-engine"
+name = "hoie-database-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
- "hoidb-protocol",
+ "hoie-database-protocol",
  "serde_json",
 ]
 
 [[package]]
-name = "hoidb-frames"
+name = "hoie-database-frames"
 version = "0.1.0"
 dependencies = [
- "hoidb",
- "hoidb-protocol",
+ "hoie-database",
+ "hoie-database-protocol",
  "tokio",
 ]
 
 [[package]]
-name = "hoidb-node"
+name = "hoie-database-node"
 version = "0.1.0"
 dependencies = [
- "hoidb",
- "hoidb-frames",
+ "hoie-database",
+ "hoie-database-frames",
  "napi",
  "napi-build",
  "napi-derive",
 ]
 
 [[package]]
-name = "hoidb-protocol"
+name = "hoie-database-protocol"
 version = "0.1.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
-name = "hoidb-python"
+name = "hoie-database-python"
 version = "0.1.0"
 dependencies = [
- "hoidb-frames",
+ "hoie-database-frames",
  "pyo3",
  "tokio",
 ]

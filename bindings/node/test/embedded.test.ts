@@ -1,6 +1,6 @@
 // What a directory held in this process does that a server does not:
 // it is opened and closed by the application, one process at a time,
-// and a client of it is the client of `hoidb-client`. That the client
+// and a client of it is the client of `@hoie/database-client`. That the client
 // works on it, request by request, is the client's own suite, run in
 // clients/typescript with DATABASE_TEST_EMBEDDED.
 
@@ -15,19 +15,19 @@ import { Client, ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, U
 
 /** A data directory of the test's own, removed after it. */
 function directory(t: TestContext): string {
-  const dir = mkdtempSync(join(tmpdir(), "hoidb-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "hoie-database-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return join(dir, "data");
 }
 
 /**
  * Runs `script` in a Node process of its own, with this package as
- * `hoidb` and the directory as `path`. Resolves with what it printed, or
+ * `database` and the directory as `path`. Resolves with what it printed, or
  * rejects with why it failed; a process that does not end of itself
  * within a minute is killed, and that is a failure too.
  */
 function elsewhere(path: string, script: string): Promise<string> {
-  const program = `const hoidb = await import(${JSON.stringify(new URL("../lib/index.js", import.meta.url).href)}); const path = ${JSON.stringify(path)};\n${script}`;
+  const program = `const database = await import(${JSON.stringify(new URL("../lib/index.js", import.meta.url).href)}); const path = ${JSON.stringify(path)};\n${script}`;
   return new Promise((resolve, reject) => {
     execFile(process.execPath, ["--input-type=module", "-e", program], { timeout: 60_000 }, (e, stdout, stderr) => {
       if (e) reject(new Error(`${e.message}\n${stderr}`));
@@ -50,7 +50,7 @@ const accounts = (): TableDef => new TableDef("accounts").column(new ColumnDef("
 
 const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts"))).column("balance");
 
-test("a client of the directory is the client of hoidb-client, and its owner", async (t) => {
+test("a client of the directory is the client of @hoie/database-client, and its owner", async (t) => {
   const here = await open(directory(t));
   try {
     const db = await here.database("shop");
@@ -93,7 +93,7 @@ test("what was committed is there when the directory is opened again", async (t)
   here = await open(path);
   assert.deepEqual(await balances(await here.database("shop")), [10]);
   await here.close();
-  await elsewhere(path, `const db = await (await hoidb.open(path)).database("shop"); await db.insert(hoidb.Insert.into("accounts").set("id", 2).set("balance", 20));`);
+  await elsewhere(path, `const db = await (await database.open(path)).database("shop"); await db.insert(database.Insert.into("accounts").set("id", 2).set("balance", 20));`);
   here = await open(path);
   try {
     assert.deepEqual(await balances(await here.database("shop")), [10, 20]);
@@ -107,9 +107,9 @@ test("one process has the directory at a time", async (t) => {
   const here = await open(path);
   (await here.database("shop")).close();
   await assert.rejects(open(path), /in use/);
-  await assert.rejects(elsewhere(path, `await hoidb.open(path);`), /in use/);
+  await assert.rejects(elsewhere(path, `await database.open(path);`), /in use/);
   await here.close();
-  assert.equal(await elsewhere(path, `const here = await hoidb.open(path); console.log((await (await here.admin()).admin.listDatabases()).join()); await here.close();`), "shop");
+  assert.equal(await elsewhere(path, `const here = await database.open(path); console.log((await (await here.admin()).admin.listDatabases()).join()); await here.close();`), "shop");
 });
 
 test("closing the directory ends the clients made from it", async (t) => {

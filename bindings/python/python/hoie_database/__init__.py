@@ -1,11 +1,11 @@
 """The database held in the application's process: the client of
-``hoidb-client``, the one an application connects to a server with, on a
+``hoie-database-client``, the one an application connects to a server with, on a
 data directory it holds itself.
 
-    import hoidb
-    from hoidb import ColumnDef, TableDef, Type
+    import hoie_database
+    from hoie_database import ColumnDef, TableDef, Type
 
-    here = hoidb.open("./data")
+    here = hoie_database.open("./data")
     db = here.database("shop")  # a ``Client``; the database is created if it is not there
     db.create_table_if_not_exists(TableDef("items").column(ColumnDef("id", Type.INT)).primary_key(["id"]))
     here.close()
@@ -24,14 +24,14 @@ import threading
 import weakref
 from typing import Any, List, Optional, Tuple
 
-from hoidb_client import *
-from hoidb_client import Client, Config, DbError, ErrorCode
-from hoidb_client import __all__ as _client_names
+from hoie_database_client import *
+from hoie_database_client import Client, Config, DbError, ErrorCode
+from hoie_database_client import __all__ as _client_names
 
 from . import _native
 
-# ``open`` is left out, so that ``from hoidb import *`` does not hide the
-# built-in of that name: it is ``hoidb.open``.
+# ``open`` is left out, so that ``from hoie_database import *`` does not hide the
+# built-in of that name: it is ``hoie_database.open``.
 __all__ = ["Embedded", *_client_names]
 
 

@@ -1,8 +1,8 @@
 // The database held in the application's process: the client of
-// `hoidb-client`, the one an application connects to a server with, on a
+// `@hoie/database-client`, the one an application connects to a server with, on a
 // data directory it holds itself.
 //
-//     import { open, ColumnDef, TableDef, Type } from "hoidb";
+//     import { open, ColumnDef, TableDef, Type } from "@hoie/database";
 //
 //     const here = await open("./data");
 //     const db = await here.database("shop");   // a `Client`; the database is created if it is not there
@@ -15,11 +15,11 @@
 // threads of its own. docs/CLIENT.md in the repository has what is the
 // same as with a server and what is not.
 
-import { Client, DbError, type Config, type ErrorCode, config } from "hoidb-client";
+import { Client, DbError, type Config, type ErrorCode, config } from "@hoie/database-client";
 
 import { type NativeDatabase, type NativeDirectory, native } from "./native.js";
 
-export * from "hoidb-client";
+export * from "@hoie/database-client";
 
 /** What a client of `Embedded.database` may be given, as in a `Config`. Times are in seconds. */
 export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;

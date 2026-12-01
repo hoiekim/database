@@ -1,5 +1,5 @@
 [package]
-name = "hoidb-frames"
+name = "hoie-database-frames"
 description = "The database held in this process, answering the frames of the wire protocol: what the Node and Python modules share"
 version.workspace = true
 edition.workspace = true
@@ -9,8 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-hoidb.workspace = true
-hoidb-protocol.workspace = true
+hoie-database.workspace = true
+hoie-database-protocol.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]

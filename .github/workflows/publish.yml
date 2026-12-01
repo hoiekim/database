@@ -3,26 +3,27 @@ name: publish
 # A tag publishes one language's packages, once their tests pass against
 # a real server:
 #
-#   rust-v0.1.0         on crates.io: hoidb-client, and hoidb, the database
-#                       held in the application's process; with
-#                       hoidb-protocol and hoidb-engine, which they are
-#                       built on
-#   typescript-v0.1.0   hoidb-client on npm
-#   python-v0.1.0       hoidb-client on PyPI
-#   embedded-node-v0.1.0     hoidb on npm, the database held in a Node
-#                            application's process, with a package of its
-#                            native module for each platform
-#                            (hoidb-linux-x64-gnu, ...)
-#   embedded-python-v0.1.0   hoidb on PyPI, the same for Python: a wheel
-#                            for each platform, and the source
+#   rust-v0.1.0         on crates.io: hoie-database-client, and
+#                       hoie-database, the database held in the
+#                       application's process; with hoie-database-protocol
+#                       and hoie-database-engine, which they are built on
+#   typescript-v0.1.0   @hoie/database-client on npm
+#   python-v0.1.0       hoie-database-client on PyPI
+#   embedded-node-v0.1.0     @hoie/database on npm, the database held in a
+#                            Node application's process, with a package of
+#                            its native module for each platform
+#                            (@hoie/database-linux-x64-gnu, ...)
+#   embedded-python-v0.1.0   hoie-database on PyPI, the same for Python: a
+#                            wheel for each platform, and the source
 #
 # The version in the tag must be the packages' own (the workspace's,
 # package.json's or pyproject.toml's). Each registry takes the upload by
 # trusted publishing. crates.io and npm set that up only on a package that
 # already exists, so their first version goes up with a token (below).
-# The embedded packages depend on hoidb-client (on npm, at the version
-# of clients/typescript; on PyPI, as bindings/python/pyproject.toml
-# says), which is to be published first.
+# The embedded packages depend on the client (@hoie/database-client on
+# npm, at the version
+# of clients/typescript; hoie-database-client on PyPI, as
+# bindings/python/pyproject.toml says), which is to be published first.
 #
 # Each language has two jobs. The first tests and packages it, running every
 # build and install script it needs, with no way to publish. The second
@@ -203,14 +204,14 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work -e TARGET "$IMAGE" bash -c '
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
             . "$HOME/.cargo/env"
-            cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoidb-node --target "$TARGET"'
-          cp "bindings/target/$TARGET/release/libhoidb_node.so" "bindings/node/npm/$PLATFORM/hoidb.$PLATFORM.node"
+            cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-node --target "$TARGET"'
+          cp "bindings/target/$TARGET/release/libhoie_database_node.so" "bindings/node/npm/$PLATFORM/hoie-database.$PLATFORM.node"
       - name: Build the module (macOS)
         if: runner.os == 'macOS'
         run: |
           rustup target add "$TARGET"
-          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoidb-node --target "$TARGET"
-          cp "bindings/target/$TARGET/release/libhoidb_node.dylib" "bindings/node/npm/$PLATFORM/hoidb.$PLATFORM.node"
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-node --target "$TARGET"
+          cp "bindings/target/$TARGET/release/libhoie_database_node.dylib" "bindings/node/npm/$PLATFORM/hoie-database.$PLATFORM.node"
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -222,18 +223,18 @@ jobs:
           (cd clients/typescript && npm ci && npm run build)
           cd bindings/node
           npm ci
-          cp "npm/$PLATFORM/hoidb.$PLATFORM.node" .
+          cp "npm/$PLATFORM/hoie-database.$PLATFORM.node" .
           npm test
           cd ../../clients/typescript
           npm test
       - uses: actions/upload-artifact@v4
         with:
           name: node-module-${{ matrix.platform }}
-          path: bindings/node/npm/${{ matrix.platform }}/hoidb.${{ matrix.platform }}.node
+          path: bindings/node/npm/${{ matrix.platform }}/hoie-database.${{ matrix.platform }}.node
           if-no-files-found: error
 
   # The package of each platform's module, and the package that depends on
-  # them and on hoidb-client; installed from the tarballs, as an
+  # them and on the client; installed from the tarballs, as an
   # application would install them, before any is published.
   embedded-node-pack:
     needs: embedded-node-test
@@ -255,15 +256,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/npm"
           for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
             test "$(node -p "require('./npm/$platform/package.json').version")" = "$version"
-            test "$(node -p "require('./package.json').optionalDependencies['hoidb-$platform']")" = "$version"
-            cp "$RUNNER_TEMP/modules/node-module-$platform/hoidb.$platform.node" "npm/$platform/"
+            test "$(node -p "require('./package.json').optionalDependencies['@hoie/database-$platform']")" = "$version"
+            cp "$RUNNER_TEMP/modules/node-module-$platform/hoie-database.$platform.node" "npm/$platform/"
             cp ../../LICENSE "npm/$platform/"
             npm pack "./npm/$platform" --pack-destination "$RUNNER_TEMP/npm"
           done
           (cd ../../clients/typescript && npm ci && npm run build && npm pack --pack-destination "$RUNNER_TEMP")
           npm ci
           npm run build
-          npm pkg set "dependencies.hoidb-client=^$(node -p 'require("../../clients/typescript/package.json").version')"
+          npm pkg set "dependencies.@hoie/database-client=^$(node -p 'require("../../clients/typescript/package.json").version')"
           cp ../../LICENSE .
           npm pack --pack-destination "$RUNNER_TEMP/npm"
       - name: Install the packages, and use them
@@ -271,9 +272,9 @@ jobs:
         run: |
           mkdir application && cd application
           npm init -y > /dev/null
-          npm install --no-audit --no-fund ../hoidb-client-*.tgz ../npm/hoidb-linux-x64-gnu-*.tgz ../npm/hoidb-[0-9]*.tgz
+          npm install --no-audit --no-fund ../hoie-database-client-*.tgz ../npm/hoie-database-linux-x64-gnu-*.tgz ../npm/hoie-database-[0-9]*.tgz
           node --input-type=module -e '
-            import { open, ColumnDef, Insert, Query, TableDef, Type } from "hoidb";
+            import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database";
             const here = await open("data");
             const db = await here.database("shop");
             await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
@@ -310,8 +311,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for package in npm/hoidb-[a-z]*.tgz; do npm publish "$package" --access public; done
-          npm publish npm/hoidb-[0-9]*.tgz --access public
+          for package in npm/hoie-database-[a-z]*.tgz; do npm publish "$package" --access public; done
+          npm publish npm/hoie-database-[0-9]*.tgz --access public
 
   # A wheel for each platform, for every Python from 3.9 on, built on
   # Linux in a manylinux image; tested where the runner can load it. The

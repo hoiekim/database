@@ -1,6 +1,6 @@
 [package]
-name = "hoidb-python"
-description = "The Python module of the PyPI package hoidb: the database held in the application's process"
+name = "hoie-database-python"
+description = "The Python module of the PyPI package hoie-database: the database held in the application's process"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ test = false
 doctest = false
 
 [dependencies]
-hoidb-frames.workspace = true
+hoie-database-frames.workspace = true
 # The stable ABI of Python 3.9: one module for every Python from 3.9 on.
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

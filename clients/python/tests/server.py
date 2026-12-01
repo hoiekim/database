@@ -8,7 +8,7 @@ there, the tests that need a server are skipped; with ``DATABASE_BIN`` set to so
 fail, so that CI cannot pass by testing nothing.
 
 With ``DATABASE_TEST_EMBEDDED`` set there is no server: the same tests
-run against a directory held in this process by the package ``hoidb``,
+run against a directory held in this process by the package ``hoie-database``,
 built in ``bindings/python`` and installed where this Python finds it,
 and the tests about what only a server has are skipped.
 """
@@ -153,13 +153,13 @@ class Server:
 
 class Held:
     """No server: the directory of one, held in this process by the
-    package ``hoidb``."""
+    package ``hoie-database``."""
 
     def __init__(self) -> None:
-        import hoidb
+        import hoie_database
 
         self.dir = tempfile.mkdtemp(prefix="database-python-test-")
-        self.here = hoidb.open(os.path.join(self.dir, "data"))
+        self.here = hoie_database.open(os.path.join(self.dir, "data"))
 
     def admin(self) -> Client:
         return self.here.admin()

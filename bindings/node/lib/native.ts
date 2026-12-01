@@ -4,7 +4,7 @@
 
 import { createRequire } from "node:module";
 
-import type { Transport } from "hoidb-client";
+import type { Transport } from "@hoie/database-client";
 
 import { PLATFORMS, platform } from "./platform.js";
 
@@ -26,14 +26,14 @@ interface Native {
 
 function load(): Native {
   const here = platform();
-  if (!(PLATFORMS as readonly string[]).includes(here)) throw new Error(`hoidb has no native module for ${here}, only for ${PLATFORMS.join(", ")}`);
+  if (!(PLATFORMS as readonly string[]).includes(here)) throw new Error(`@hoie/database has no native module for ${here}, only for ${PLATFORMS.join(", ")}`);
   const require = createRequire(import.meta.url);
   try {
-    return require(`../../hoidb.${here}.node`) as Native;
+    return require(`../../hoie-database.${here}.node`) as Native;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw e;
   }
-  return require(`hoidb-${here}`) as Native;
+  return require(`@hoie/database-${here}`) as Native;
 }
 
 export const native = load();

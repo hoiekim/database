@@ -11,7 +11,7 @@ import { platform } from "./dist/lib/platform.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const debug = process.argv.includes("--debug");
-execFileSync("cargo", ["build", "--locked", "-p", "hoidb-node", ...(debug ? [] : ["--release"])], { cwd: here, stdio: "inherit" });
+execFileSync("cargo", ["build", "--locked", "-p", "hoie-database-node", ...(debug ? [] : ["--release"])], { cwd: here, stdio: "inherit" });
 const target = process.env.CARGO_TARGET_DIR ?? join(here, "..", "target");
-const built = join(target, debug ? "debug" : "release", `libhoidb_node.${process.platform === "darwin" ? "dylib" : "so"}`);
-copyFileSync(built, join(here, `hoidb.${platform()}.node`));
+const built = join(target, debug ? "debug" : "release", `libhoie_database_node.${process.platform === "darwin" ? "dylib" : "so"}`);
+copyFileSync(built, join(here, `hoie-database.${platform()}.node`));

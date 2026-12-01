@@ -1,22 +1,22 @@
-# hoidb
+# @hoie/database
 
 A small database with a typed client and no SQL, held in the
 application's own process, where an application would otherwise embed
-SQLite. The client is the one of `hoidb-client`, which connects to the
+SQLite. The client is the one of `@hoie/database-client`, which connects to the
 database's server; here it is given a data directory the application
 holds itself, and nothing else changes: the same statements,
 transactions and answers, and a commit on disk before it is answered.
 Node 20 or later; an ES module.
 
 ```sh
-npm install hoidb
+npm install @hoie/database
 ```
 
 ```ts
-import { open, ColumnDef, Insert, Query, TableDef, Type } from "hoidb";
+import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database";
 
 const here = await open("./data");          // the directory a server would be given
-const db = await here.database("shop");     // a `Client` of hoidb-client; the database is created if it is not there
+const db = await here.database("shop");     // a `Client` of @hoie/database-client; the database is created if it is not there
 
 await db.createTableIfNotExists(
   new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("name", Type.Text)).primaryKey(["id"]),
@@ -27,7 +27,7 @@ const items = await db.query(Query.table("items"));
 await here.close();
 ```
 
-The package exports everything `hoidb-client` does, and `open`. The
+The package exports everything `@hoie/database-client` does, and `open`. The
 client's README and `docs/CLIENT.md` in the repository describe the
 vocabulary; this package changes only where the client's requests go.
 
@@ -66,7 +66,7 @@ Each of the client's connections is a connection of the directory in
 place of a socket: the client writes the frames it would write to a
 server, and the native module answers them as the server would, in this
 process, on threads of its own. What it spares an application is a
-server to run. The Rust crate `hoidb` spares a request the encoding and
+server to run. The Rust crate `hoie-database` spares a request the encoding and
 the other thread as well: a query on its own is answered on the thread
 that asked.
 
@@ -74,8 +74,8 @@ that asked.
 
 The native module comes prebuilt for Linux with the GNU C library and
 for macOS, each on x86-64 and on ARM64, in a package of its own
-(`hoidb-linux-x64-gnu`, `hoidb-linux-arm64-gnu`, `hoidb-darwin-x64`,
-`hoidb-darwin-arm64`) that npm installs for the machine it runs on.
+(`@hoie/database-linux-x64-gnu`, `@hoie/database-linux-arm64-gnu`, `@hoie/database-darwin-x64`,
+`@hoie/database-darwin-arm64`) that npm installs for the machine it runs on.
 
 ## Building and testing
 

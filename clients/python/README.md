@@ -194,7 +194,7 @@ role create|grant|revoke|drop ...`).
 
 ## In the application's process
 
-The package `hoidb` holds the database in the application's own process
+The package `hoie-database` holds the database in the application's own process
 and gives this client of it (`bindings/python` in the repository). It
 does so with `Client.connect(config, connector)`: the connector opens a
 `Transport` for each of the client's connections, which answers the
@@ -221,6 +221,6 @@ python -m unittest discover -s tests -t .
   are made with the server binary's `database role` commands). Skipped if
   no server binary is found; `DATABASE_BIN` names one. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
-  in the test's process by the package `hoidb`, built in
+  in the test's process by the package `hoie-database`, built in
   `bindings/python` and installed, but for those about what only a server
   has.

@@ -1,4 +1,4 @@
-//! The native module of the npm package `hoidb`: `hoidb_frames` for Node.
+//! The native module of the npm package `@hoie/database`: `hoie_database_frames` for Node.
 //! `lib/index.ts` is what an application imports; it hands these
 //! connections to the TypeScript client in place of sockets.
 
@@ -9,12 +9,12 @@ use napi_derive::napi;
 /// Opens the data directory at `path`, creating it if it is not there.
 #[napi]
 pub async fn open(path: String) -> Result<Directory> {
-    Ok(Directory { inner: hoidb_frames::Directory::open(path.into()).await? })
+    Ok(Directory { inner: hoie_database_frames::Directory::open(path.into()).await? })
 }
 
 #[napi]
 pub struct Directory {
-    inner: hoidb_frames::Directory,
+    inner: hoie_database_frames::Directory,
 }
 
 /// Why a directory could not be closed as asked: an error the client's
@@ -48,7 +48,7 @@ impl Directory {
 
 #[napi]
 pub struct Database {
-    inner: hoidb_frames::Database,
+    inner: hoie_database_frames::Database,
 }
 
 #[napi]
@@ -67,7 +67,7 @@ impl Database {
 
 #[napi]
 pub struct Connection {
-    inner: hoidb_frames::Connection,
+    inner: hoie_database_frames::Connection,
 }
 
 #[napi]
