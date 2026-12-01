@@ -9,14 +9,22 @@ on:
     types: [completed]
     branches: [main]
 
-# One run at a time: a newer run cancels an older one, which would only
-# have waited on the deploy hook's lock (409 "already running"). Runs of
-# `ci` can finish out of order, so the run cancelled may be the one for
-# the newer commit: that is why every run deploys the tip of main, not
-# the commit whose tests woke it (the `tip` job).
+# One deploy at a time, and none cut short. Every completed run of `ci`
+# on a branch named main starts a run of this workflow, and the group is
+# taken as soon as the run is queued, before any job's `if`: so only the
+# runs that can deploy share it (the condition is the `tip` job's `if`,
+# and the two must say the same). A run for a failed `ci`, or for a pull
+# request, has a group of its own and can neither cancel nor hold up a
+# deploy.
+#
+# A run in progress is never cancelled, so its two images and its deploy
+# go together. A run that arrives meanwhile waits, and a newer one
+# replaces it while it waits; whichever starts deploys the tip of main as
+# it is then (the `tip` job), so a run replaced, or one woken by a `ci`
+# that finished out of order, loses nothing.
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') && 'deploy' || github.run_id }}
+  cancel-in-progress: false
 
 # The branch and its runs of `ci` are read; nothing is written.
 permissions:
@@ -104,7 +112,9 @@ jobs:
             ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest${{ matrix.suffix }}
             ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.sha.outputs.short }}${{ matrix.suffix }}
 
-  # After both images are pushed: a failed build of either holds the deploy.
+  # After both images are pushed: a failed build of either holds the
+  # deploy, and the run fails, though the other image's tags may already
+  # have moved.
   deploy:
     needs: [tip, docker-push]
     runs-on: ubuntu-latest
