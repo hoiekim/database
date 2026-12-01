@@ -71,3 +71,41 @@ jobs:
       - name: Python client
         working-directory: clients/python
         run: python -m unittest discover -s tests -t .
+
+  # The database held in the process of a Node or a Python application
+  # (`bindings/`): each native module built, its package's own tests, and
+  # its language's client suite run against it instead of a server.
+  bindings:
+    runs-on: ubuntu-latest
+    env:
+      # The clients' suites then run against the packages, and fail if one
+      # is missing, instead of being skipped for want of a server.
+      DATABASE_TEST_EMBEDDED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Node
+        run: |
+          (cd clients/typescript && npm ci && npm run build)
+          cd bindings/node
+          npm ci
+          npm run native
+          npm test
+          cd ../../clients/typescript
+          npm test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Python
+        run: |
+          python -m pip install "maturin>=1.9,<2"
+          cd bindings/python
+          maturin build --release --locked --out dist
+          python -m pip install --no-deps dist/*.whl
+          PYTHONPATH=../../clients/python python -m unittest discover -s tests -t .
+          cd ../../clients/python
+          python -m unittest discover -s tests -t .
+      - name: Lint
+        run: cargo clippy --manifest-path bindings/Cargo.toml --workspace --all-targets --locked
