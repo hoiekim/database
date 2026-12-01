@@ -372,7 +372,7 @@ impl Client {
     }
 
     /// A client of a database that is in this process (`Local`), with
-    /// nothing to connect to: `database_server::Embedded` makes these.
+    /// nothing to connect to: `hoie_database::Embedded` makes these.
     /// Of `config`, what is about statements and transactions holds
     /// (`statement_timeout`, `lock_wait`, `optimistic_runs`); what says
     /// where a server is and how many connections to keep is not read.
@@ -599,7 +599,7 @@ impl Client {
     /// be about a commit that, after a crash, was never made. What it
     /// returns is safe to act on, as with any other transaction.
     ///
-    /// Only a database held in this process (`database_server::Embedded`)
+    /// Only a database held in this process (`hoie_database::Embedded`)
     /// has such transactions. Over a connection to a server this is
     /// `exclusive`.
     pub async fn serial<T, E, F, Fut>(&self, work: F) -> Result<T, E>

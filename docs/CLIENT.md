@@ -1,10 +1,10 @@
 # Using the client
 
-`database-client` is how an application talks to the server. There is no
-SQL: a table, a query and a write are Rust values the application builds,
-and the server carries them out as written. This file is the contract:
-what each piece means, and how the things usually said in SQL are said
-here.
+`hoie-database-client`, the Rust client, is how an application talks to the server.
+There is no SQL: a table, a query and a write are Rust values the
+application builds, and the server carries them out as written. This
+file is the contract: what each piece means, and how the things usually
+said in SQL are said here.
 
 The examples are Rust. The clients for TypeScript (`clients/typescript`)
 and Python (`clients/python`) have the same vocabulary under the same
@@ -15,7 +15,7 @@ request its meaning. Each client's README lists where it differs (how a
 taken). The bytes all three send are `PROTOCOL.md`.
 
 ```rust
-use database_client::*;
+use hoie_database_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 ```
@@ -32,11 +32,11 @@ macOS): add `?socket=/run/database/database.sock` (the server's
 `DATABASE_SOCKET`) to the URL. The host and port are then not used.
 
 An application can also hold the database itself, with no server at
-all, as it would hold SQLite:
+all, as it would hold SQLite. That is the `hoie-database` crate, which has this
+client in it as well:
 
 ```rust
-use database_client::*;
-use database_server::Embedded;
+use hoie_database::*;
 
 let here = Embedded::open("./data").await?;   // the directory a server would be given
 let db = here.database("shop").await?;        // a `Client`, as above; created if it is not there
@@ -54,12 +54,39 @@ this one holds its directory (one process at a time, as with two
 servers); there are no passwords and no roles to connect as, since
 whoever holds the directory is its administrator; a transaction left
 open is never timed out; a dump is taken by `database dump` against
-a server on the directory, not through this client; and the process's
-allocator is the server's, which the crate sets. The same directory
+a server on the directory, not through this client. The process's
+allocator stays the application's: the server's, which keeps database
+pages apart from everything else, is made its own with
+`#[global_allocator] static A: hoie_database::memory::Allocator = hoie_database::memory::Allocator;`. The same directory
 can be served by a server afterwards, and held again after that.
 `here.admin()` is a client on no database, for creating, dropping and
 listing them; `here.close().await` writes a last checkpoint. It runs on
 the application's Tokio runtime, of any number of threads or of one.
+
+An application in Node or in Python holds the directory the same way,
+with `@hoie/database` from npm or `hoie-database` from PyPI, around the TypeScript or
+Python client. What a request means, and what is given up for having
+no server, are as above. What a request costs is not: it is still
+encoded into the frames a server is sent, and a native module in the
+process answers them, on a Tokio runtime of its own.
+
+```ts
+import { open } from "@hoie/database";
+
+const here = await open("./data");
+const db = await here.database("shop");   // a `Client` of @hoie/database-client
+```
+
+```python
+import hoie_database
+
+here = hoie_database.open("./data")
+db = here.database("shop")                 # a `Client` of hoie_database_client
+```
+
+`here.admin()` and `here.close()` are as in Rust; `close` also closes
+the clients made from the directory. `bindings/node` and
+`bindings/python` have the rest.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
@@ -74,7 +101,7 @@ database://shop:<password>@db?tls_cert=/etc/shop/server.pem        exactly this 
 
 In code it is `Config::tls`: `Tls::system()`, `Tls::authority(path)`,
 `Tls::certificate(path)`, each with `.name(..)`. The Rust client is
-built with TLS by its `tls` feature (`database-client = { features =
+built with TLS by its `tls` feature (`hoie-database-client = { version = "0.1", features =
 ["tls"] }`); built without, it refuses these settings when it connects,
 and does not connect in the clear in their place. Three things hold for
 every one of them:
@@ -358,7 +385,7 @@ expected), then methods: `eq ne lt le gt ge`, `is_null`, `is_not_null`,
 `json`, `json_text`, `json_contains`, `cast`, `try_cast`, and so on; free
 functions `all`, `any`, `coalesce`, `least`, `greatest`, `concat`, `when`,
 `case`, `now`, `seconds`/`minutes`/`hours`/`days`, `list`, `call(Func::X, ..)`.
-`database_protocol::expr` documents each.
+`hoie_database_client::expr` documents each.
 
 - NULL is SQL's: a comparison with NULL is NULL, and a filter keeps a row
   only when its condition is true. `is_distinct_from` treats NULL as a

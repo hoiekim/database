@@ -10,11 +10,12 @@ survives.
 
 ```text
 protocol/   values, expressions, queries, the wire format     (no I/O)
-client/     the typed async client applications use
-clients/    the same client for TypeScript and for Python     (from PROTOCOL.md, not from the Rust)
+clients/    rust/: the typed async client applications use;
+            typescript/, python/: the same client in those languages   (from PROTOCOL.md, not from the Rust)
 engine/     storage, transactions, query execution            (no network, no async)
 server/     the network server and the `database` command; and the server
             without a network, for an application to hold (`Embedded`)
+bindings/   `Embedded` for Node and for Python, under the clients of those languages
 bench/      the same workloads against this and against Postgres
 ```
 
@@ -1071,7 +1072,7 @@ A connection says which database it wants and proves it with that
 database's password (stored as a salted hash; the admin password comes
 from the environment and may do anything).
 
-**TLS is below the protocol** (`server/src/tls.rs`, `client/src/tls.rs`).
+**TLS is below the protocol** (`server/src/tls.rs`, `clients/rust/src/tls.rs`).
 Given a certificate and its key, the server serves TLS 1.3 on its TCP
 port; the frames inside are the same frames, and the session is written
 over any pair of byte streams, so nothing above the listener knows.
@@ -1306,10 +1307,11 @@ There is no patience with an idle connection: a transaction left open
 is the application's own, to end. A dump is a stream over a connection
 and is not offered; `database dump` against a server on the directory
 takes one. The data directory is one process's at a time, by the lock a
-server takes on it. And the application takes the server's allocator
-with the server's crate (`memory.rs`, which keeps pages in a pool of
-their own): a process has one, so an application that embeds cannot
-name another.
+server takes on it. And the allocator stays the application's: the
+server's (`memory.rs`, which keeps pages in a pool of their own) is the
+binary's choice, not the crate's, and an application that embeds makes
+it its own with `#[global_allocator]` and `hoie_database::memory::Allocator`,
+or keeps the one it has.
 
 **Runtimes of one thread.** A server's runtime always has several, and
 the session moves a thread's other tasks away before it blocks
@@ -1317,6 +1319,39 @@ the session moves a thread's other tasks away before it blocks
 thread is the caller's own, which has nowhere to move them and refuses
 to be asked. There the session simply blocks (`session::in_place`): the
 tasks wait, as they would for any other work of that thread.
+
+### Node and Python (`bindings/`)
+
+The TypeScript and Python clients are the wire protocol written again
+in each language, and it is the protocol they are held to, not the
+Rust. So an application in Node or Python holds the directory through
+its own client, and the native module under it speaks frames:
+`Embedded::local` gives the database as the Rust client is given it,
+and each of the client's connections, where it would be a socket, is a
+connection of that `Local` (`bindings/frames`). A frame the client
+writes is decoded into its request and put to the connection; the
+responses are encoded back into the frames a server writes; the
+client reads them as it reads a socket. Its builders, codec, pool and
+transactions are the ones it has against a server, and only the
+transport differs (`Transport` in each client's `conn`).
+
+The one thing a socket carries that a local connection did not take is
+the greeting, and it matters: the clients in other languages speak an
+older version of the protocol than the server, and a session answers
+in the version it was greeted with (`as_spoken_by`, and the columns of
+an `Explain`). So a local connection takes a `Hello` as a server's
+does, and answers in its version from then on; it asks no password,
+since whoever holds the directory is its administrator, and refuses a
+greeting that names another database than its own, or a role. A
+database that cannot be had is refused the same way a server refuses
+it: each connection of it answers with an error frame, which the
+client reads as its own error, code and all.
+
+Each module runs the calls on a Tokio runtime of its own: Node's
+promises resolve on its event loop, and Python's calls block their
+thread with the interpreter's lock let go of. The modules are a
+workspace of their own, so the server's lock file and image hold
+nothing of Node-API or PyO3.
 
 ### Serial transactions (`Session::begin_serial`)
 

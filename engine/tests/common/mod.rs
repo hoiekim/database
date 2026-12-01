@@ -8,10 +8,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use database_engine::db::{Database, Options};
-use database_engine::engine::{Engine, EngineOptions};
-use database_engine::store::Limits;
-use database_engine::vfs::{MemVfs, Rng};
+use hoie_database_engine::db::{Database, Options};
+use hoie_database_engine::engine::{Engine, EngineOptions};
+use hoie_database_engine::store::Limits;
+use hoie_database_engine::vfs::{MemVfs, Rng};
 use database_protocol::expr::*;
 use database_protocol::message::Ddl;
 use database_protocol::query::*;
@@ -26,7 +26,7 @@ pub fn options() -> EngineOptions {
     // back, and checkpoints happen, within a short test; and full-text
     // segments of a handful of rows, so that they are made, merged and
     // cleaned of dead rows all the time.
-    database_engine::fts::set_pending_bytes(400);
+    hoie_database_engine::fts::set_pending_bytes(400);
     // The engine's own thread merges no full-text segments here: what it
     // does on the disk, and when, would differ from one run to the next,
     // and these tests have every run be the same. A test that wants
@@ -34,11 +34,11 @@ pub fn options() -> EngineOptions {
     EngineOptions { cache_bytes: 64 * 8192, db: Options { sync: true, limits: Limits { max_dirty: 24, max_private: 24 }, checkpoint_bytes: 64 * 1024, ..Options::default() }, merging_paused: true, ..EngineOptions::default() }
 }
 
-pub fn try_open_with(vfs: &MemVfs, options: EngineOptions) -> database_engine::error::Result<Engine> {
+pub fn try_open_with(vfs: &MemVfs, options: EngineOptions) -> hoie_database_engine::error::Result<Engine> {
     Engine::open_with(Arc::new(vfs.clone()), Path::new(DIR), options, None)
 }
 
-pub fn try_open(vfs: &MemVfs) -> database_engine::error::Result<Engine> {
+pub fn try_open(vfs: &MemVfs) -> hoie_database_engine::error::Result<Engine> {
     try_open_with(vfs, options())
 }
 

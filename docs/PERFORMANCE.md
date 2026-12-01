@@ -1370,7 +1370,6 @@ run ("The bulk load").
 | **Allocations in a statement's way.** 24 for an embedded lookup and 131 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
 | **The reader of debugging information for backtraces** | 0.14 MB of the binary | That much | Not on a stable toolchain: it comes with the standard library as built |
 | **A runtime thread for each core, up to four**, with the engine's two | Seven threads when idle, each asleep; a thread's stack is address space until it is touched | Nothing measurable in memory | None worth its risk |
-| **The allocator an embedding application is given** (`memory.rs`) | The process's allocator is the server's, with its pool of pages | An application's own choice of allocator | A second way to hold pages, measured against the first |
 
 ## At the small end, and the large
 
@@ -1680,7 +1679,7 @@ benchmark's own memory, where it used to report none.
 The SQLite family, on the workloads it runs:
 
 ```sh
-cargo build --release -p database-server -p database-bench --features database-bench/sqlite
+cargo build --release -p hoie-database -p database-bench --features database-bench/sqlite
 BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,sqlite,rqlite,libsql
 BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,embedded,sqlite   # and this database in the benchmark's process
 ./target/release/bench --only embedded   # every workload, with no server

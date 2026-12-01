@@ -35,12 +35,15 @@ jobs:
   # What to deploy: the tip of main, if `ci` has passed on a push of it.
   # If it has not yet, the tip's own run of `ci`, once it passes, starts
   # the run that deploys it; if that fails, nothing is deployed until a
-  # commit on main passes again.
+  # commit on main passes again. And what this repository is set up to do
+  # with it: publish the images, deploy them, both or neither.
   tip:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.tip.outputs.sha }}
+      publish: ${{ steps.set-up.outputs.publish }}
+      deploy: ${{ steps.set-up.outputs.deploy }}
 
     steps:
       - name: The tip of main, if its tests passed
@@ -62,6 +65,43 @@ jobs:
             echo "the tip of main, $tip, has not passed ci yet: its own run deploys it"
           fi
 
+      # Publishing and deploying each take two of the repository's secrets.
+      # With neither of a pair set, that part is skipped and the run says so;
+      # with one set and not the other, the run fails and names the one
+      # missing, since that is a mistake in setting it up rather than a
+      # choice. Only whether each is set is looked at: no value is printed.
+      # The secrets are in this step's environment alone, in a job that
+      # runs none of the project's code.
+      - name: What is set up
+        id: set-up
+        env:
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
+          DEPLOY_SECRET: ${{ secrets.DEPLOY_SECRET }}
+        run: |
+          # check <name> <what> <secret> <secret>: sets <name> to true if
+          # both secrets are set and to false if neither is.
+          check() {
+            if [ -n "${!3}" ] && [ -n "${!4}" ]; then
+              printf -v "$1" true
+            elif [ -z "${!3}" ] && [ -z "${!4}" ]; then
+              printf -v "$1" false
+              echo "::notice::$2 is skipped: the secrets $3 and $4 are not set"
+            else
+              if [ -n "${!3}" ]; then missing=$4; else missing=$3; fi
+              echo "::error::$2 needs both $3 and $4, and $missing is not set"
+              exit 1
+            fi
+          }
+          check publish "Publishing to Docker Hub" DOCKER_HUB_USERNAME DOCKER_HUB_ACCESS_TOKEN
+          check deploy "The deploy" DEPLOY_URL DEPLOY_SECRET
+          if [ "$publish" = false ] && [ "$deploy" = true ]; then
+            echo "::notice::The deploy is skipped as well: it deploys the images, and none are published"
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+
   # One image for each way the server is built, side by side. The server
   # has one cargo feature, so there are two: the ordinary build, tagged
   # `latest`, and the one that can serve TLS, tagged `latest-tls`
@@ -71,7 +111,7 @@ jobs:
   docker-push:
     name: docker-push${{ matrix.suffix }}
     needs: tip
-    if: needs.tip.outputs.sha != ''
+    if: needs.tip.outputs.sha != '' && needs.tip.outputs.publish == 'true'
     runs-on: ubuntu-latest
     # A run that deploys is never cancelled (`concurrency`), so a build that
     # hangs would hold every later deploy back until it timed out. ci's own
@@ -119,9 +159,10 @@ jobs:
 
   # After both images are pushed: a failed build of either holds the
   # deploy, and the run fails, though the other image's tags may already
-  # have moved.
+  # have moved. Skipped, as `docker-push` is, when nothing is published.
   deploy:
     needs: [tip, docker-push]
+    if: needs.tip.outputs.deploy == 'true'
     runs-on: ubuntu-latest
     # The longest the step below can take, and a margin: see its comment.
     timeout-minutes: 125

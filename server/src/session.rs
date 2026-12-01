@@ -358,6 +358,19 @@ async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, buf: &mut Vec<u8>
     sent
 }
 
+/// Whether a client of protocol `version` is served.
+fn spoken(version: u32) -> DbResult<()> {
+    if !(OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
+        return Err(DbError::new(ErrorCode::ProtocolMismatch, format!("the client speaks protocol {version}, the server {OLDEST_PROTOCOL_VERSION} to {PROTOCOL_VERSION}: upgrade the older of the two")));
+    }
+    Ok(())
+}
+
+/// The answer to a greeting that was taken.
+fn welcome() -> Response {
+    Response::Hello { version: PROTOCOL_VERSION, server: format!("database {}", env!("CARGO_PKG_VERSION")) }
+}
+
 /// A response as a client of protocol `version` reads it. A client
 /// older than `COLUMN_FLAGS_VERSION` is described its tables without the
 /// columns' `keep_start`, which it could not decode: each column is then
@@ -426,7 +439,7 @@ where
         _ => return,
     };
     let reply = match &greeted {
-        Ok(()) => Response::Hello { version: PROTOCOL_VERSION, server: format!("database {}", env!("CARGO_PKG_VERSION")) },
+        Ok(()) => welcome(),
         Err(e) => Response::Error(e.clone()),
     };
     let mut sending = Vec::new();
@@ -1085,6 +1098,9 @@ impl Session {
     /// after `timeout` (zero: never): what `serve` does with a frame,
     /// for a request that was never one.
     pub(crate) async fn local_call(&mut self, request: Box<Request>, timeout: Duration) -> DbResult<Vec<Response>> {
+        if let Request::Hello { version, database, client, .. } = &*request {
+            return self.greet_local(*version, database, client);
+        }
         self.state.count_request();
         self.request_bytes = 0;
         let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
@@ -1092,16 +1108,35 @@ impl Session {
             return Err(DbError::invalid("a dump is streamed to a connection, and this one is in the application's own process: take it with `database dump` from a server on the same directory, or copy the directory while nothing has it open"));
         }
         // The statement of a bulk load goes a way of its own.
-        match self.load(request, deadline).await {
+        let mut answer = match self.load(request, deadline).await {
             Ok(answer) => Ok(answer),
             Err(request) => self.answer(request, deadline).await,
+        };
+        if self.version < PROTOCOL_VERSION {
+            for response in answer.iter_mut().flatten() {
+                as_spoken_by(response, self.version);
+            }
         }
+        answer
+    }
+
+    /// The greeting of a client in another language that was handed a
+    /// local connection in place of a socket (`Embedded::local`): it
+    /// says which version of the protocol the answers are to be in.
+    /// Whoever holds the directory is its administrator, so no password
+    /// is asked for; the database named is the one the connection is to.
+    fn greet_local(&mut self, version: u32, database: &str, client: &str) -> DbResult<Vec<Response>> {
+        spoken(version)?;
+        if database != self.name {
+            return Err(DbError::invalid(format!("this connection is to the database {:?}, and its greeting names {database:?}", self.name)));
+        }
+        self.version = version;
+        self.client = client.to_string();
+        Ok(vec![welcome()])
     }
 
     fn greet(&mut self, version: u32, database: String, password: &str) -> DbResult<()> {
-        if !(OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
-            return Err(DbError::new(ErrorCode::ProtocolMismatch, format!("the client speaks protocol {version}, the server {OLDEST_PROTOCOL_VERSION} to {PROTOCOL_VERSION}: upgrade the older of the two")));
-        }
+        spoken(version)?;
         // A greeting that names a role is that role's or nobody's: the
         // password is then compared with the role's alone, so that the
         // administrator's password, sent with a role's name by mistake,

@@ -8,7 +8,7 @@ from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Opti
 
 from . import ast, codec
 from .builders import ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, _column, _index, _table
-from .conn import Config, Lease, Pool
+from .conn import Config, Connector, Lease, Pool
 from .errors import DbError, ErrorCode
 from .values import Timestamp
 
@@ -374,15 +374,19 @@ class Client(Db):
     """A handle on the database, safe to share between threads. It keeps
     a small pool of connections and opens them as they are needed."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, connector: Optional[Connector] = None) -> None:
+        """With a ``connector``, the connections are the ones it opens and
+        the address in ``config`` is not used."""
         self.config = config
-        self._pool = Pool(config)
+        self._pool = Pool(config, connector)
 
     @staticmethod
-    def connect(target: Union[str, Config]) -> "Client":
+    def connect(target: Union[str, Config], connector: Optional[Connector] = None) -> "Client":
         """Connects to a ``database://`` URL or a ``Config``, checking the
-        address and the password with one connection."""
-        client = Client(Config.from_url(target) if isinstance(target, str) else target)
+        address and the password with one connection. With a
+        ``connector``, the connections are the ones it opens, and the
+        address is not used."""
+        client = Client(Config.from_url(target) if isinstance(target, str) else target, connector)
         client.ping()
         return client
 

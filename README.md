@@ -11,12 +11,16 @@ query names the index it reads. That is what keeps it small: there is no
 parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
-is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` has the same
-vocabulary for TypeScript and for Python, and `docs/PROTOCOL.md` is the
-wire protocol, for writing one in any other language.
+is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
+vocabulary for TypeScript and for Python. All three are published:
+`hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
+and [PyPI](https://pypi.org/project/hoie-database-client/), and
+`@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client).
+`docs/PROTOCOL.md` is the wire protocol, for writing one in any other
+language.
 
 ```rust
-use database_client::*;
+use hoie_database_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 
@@ -74,7 +78,11 @@ db.transaction(|tx| async move {
   application the client it would have connected with, on a directory it
   holds itself: a request is then a call, with nothing encoded and no
   socket crossed, and a query is answered on the thread that asked. A
-  server can serve the same directory afterwards.
+  server can serve the same directory afterwards. The library is
+  `hoie-database` on [crates.io](https://crates.io/crates/hoie-database).
+  The same for Node and Python, under the TypeScript and Python clients,
+  is `@hoie/database` on [npm](https://www.npmjs.com/package/@hoie/database)
+  and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
 - **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
   when idle and 12 kB more for each open connection; a page cache with
   a fixed budget; no thread that wakes while nothing is asked of it.
@@ -204,12 +212,14 @@ of its own, where this database has one cache with one budget.
 ```text
 protocol/   values, expressions, queries, the wire format
             fixtures/vectors.json   golden vectors: messages and their bytes
-client/     the client Rust applications depend on (`database-client`)
-clients/    typescript/       the same client for Node, on node:net alone
+clients/    rust/             the client Rust applications depend on (`hoie-database-client`)
+            typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
 server/     the server and the `database` command; `Embedded`, the same
-            without a network, for an application to hold
+            without a network, for an application to hold (`hoie-database`)
+bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
+                             (`@hoie/database`, `hoie-database`); frames/, what both share
 bench/      the benchmark above
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
@@ -225,13 +235,13 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
-cargo build --release -p database-server --features tls   # the same, able to serve TLS: 1.7 MB larger
+cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 1.7 MB larger
 cargo test                     # everything: minutes to build, seconds to run
-cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
-DATABASE_TEST_EMBEDDED=1 cargo test -p database-server --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
-CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
-PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
-FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
+cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
+DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
+CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
+PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
+FAULT_SCRIPTS=20 cargo test -p hoie-database-engine --test faults     # and another
 ```
 
 The tests, by what they prove:
@@ -245,7 +255,7 @@ The tests, by what they prove:
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
-| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
+| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time; a client in another language, handed its connections in place of sockets, is answered in the version of the protocol it greets with. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
@@ -257,7 +267,8 @@ The tests, by what they prove:
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
 | in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
-| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |
+| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by `@hoie/database` or `hoie-database`, but for what only a server has |
+| `bindings/node/test`, `bindings/python/tests` | the packages `@hoie/database` and `hoie-database`: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |
 
 ## Running
 

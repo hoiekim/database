@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
-from database_client import conn as connection
+from hoie_database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
+from hoie_database_client import conn as connection
 
 
 def encode(value: Any) -> bytes:
@@ -154,7 +154,7 @@ class ValueMapping(unittest.TestCase):
 class FakeConn:
     """Stands in for a connection where only the pool's bookkeeping is tested."""
 
-    def __init__(self, config: Config, context: object = None) -> None:
+    def __init__(self, config: Config, context: object = None, connector: object = None) -> None:
         self.broken = False
         self.closed = False
 
@@ -277,7 +277,7 @@ class Syntax(unittest.TestCase):
     def test_the_package_is_written_in_the_syntax_of_python_3_9(self) -> None:
         """What pyproject.toml promises. This checks the grammar only: the
         tests themselves run on whatever Python runs them."""
-        package = Path(__file__).resolve().parents[1] / "database_client"
+        package = Path(__file__).resolve().parents[1] / "hoie_database_client"
         sources = sorted(package.glob("*.py"))
         self.assertGreater(len(sources), 5)
         for source in sources:

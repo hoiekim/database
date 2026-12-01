@@ -2,7 +2,7 @@
 //!
 //! A `Client` usually reaches its database through a connection to a
 //! server. It can also be given the database itself, opened in the
-//! application's process by `database_server::Embedded`: then a request
+//! application's process by `hoie_database::Embedded`: then a request
 //! is a call, not a message. Nothing is encoded, nothing crosses a
 //! socket, and no other thread has to be woken to answer; a query is
 //! answered on the thread that asked, before the call returns.

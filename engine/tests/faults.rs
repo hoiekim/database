@@ -35,14 +35,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use database_engine::db::{Database, WriteTxn};
-use database_engine::dump::Restore;
-use database_engine::engine::{Engine, EngineOptions};
-use database_engine::error::{Error, Result};
-use database_engine::page::PAGE_SIZE;
-use database_engine::store::Limits;
-use database_engine::vfs::{sectors, Entry, Fate, Fault, MemVfs, Op, OpKind, Plan, Rng, Vfs};
-use database_engine::wal::wal_generation;
+use hoie_database_engine::db::{Database, WriteTxn};
+use hoie_database_engine::dump::Restore;
+use hoie_database_engine::engine::{Engine, EngineOptions};
+use hoie_database_engine::error::{Error, Result};
+use hoie_database_engine::page::PAGE_SIZE;
+use hoie_database_engine::store::Limits;
+use hoie_database_engine::vfs::{sectors, Entry, Fate, Fault, MemVfs, Op, OpKind, Plan, Rng, Vfs};
+use hoie_database_engine::wal::wal_generation;
 use database_protocol::error::ErrorCode;
 use database_protocol::expr::*;
 use database_protocol::message::Ddl;
@@ -504,7 +504,7 @@ fn a_dump() -> Arc<(Vec<u8>, State)> {
     }
     txn.commit().unwrap();
     let mut dump = Vec::new();
-    database_engine::dump::dump(&engine, &[], &|_| Vec::new(), &mut dump).unwrap();
+    hoie_database_engine::dump::dump(&engine, &[], &|_| Vec::new(), &mut dump).unwrap();
     Arc::new((dump, state))
 }
 

@@ -1,6 +1,6 @@
 //! The database server: listens on a TCP port, under TLS if it is given a
 //! certificate, and on a Unix domain socket if it is given one, and serves the requests of
-//! `database-protocol` from the databases in its data directory.
+//! `hoie-database-protocol` from the databases in its data directory.
 //!
 //! One task per connection reads a request, runs it on a blocking thread
 //! (the engine does its own I/O and never awaits), and writes the answer.
@@ -30,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 
 pub use access::sha256;
+pub use database_client::*;
 pub use embedded::Embedded;
 
 /// The certificate a server shows, and whether it insists on TLS.
@@ -54,8 +55,10 @@ impl TlsConfig {
     }
 }
 
-/// Blocks the size of a page from a pool of their own (`memory`), in the
-/// server and in its tests alike.
+// The allocator is the process's to choose: the server binary, its tests
+// and the bench make `memory::Allocator` theirs, and an application that
+// holds the database chooses its own.
+#[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: memory::Allocator = memory::Allocator;
 
@@ -189,7 +192,7 @@ impl State {
         #[cfg(not(feature = "tls"))]
         if config.tls.is_some() {
             return Err(std::io::Error::other(
-                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
+                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p hoie-database --features tls`, or start it without a certificate",
             ));
         }
         #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
