@@ -1,0 +1,166 @@
+name: cd
+
+# After the tests: a commit on main is built and deployed only once `ci`
+# has passed on a push of it. A run of `ci` for a pull request deploys
+# nothing, even one from a fork whose branch is named main.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+
+# One deploy at a time, and none cut short. Every completed run of `ci`
+# on a branch named main starts a run of this workflow, and the group is
+# taken as soon as the run is queued, before any job's `if`: so only the
+# runs that can deploy share it (the condition is the `tip` job's `if`,
+# and the two must say the same). A run for a failed `ci`, or for a pull
+# request, has a group of its own and can neither cancel nor hold up a
+# deploy.
+#
+# A run in progress is never cancelled, so its two images and its deploy
+# go together. A run that arrives meanwhile waits, and a newer one
+# replaces it while it waits; whichever starts deploys the tip of main as
+# it is then (the `tip` job), so a run replaced, or one woken by a `ci`
+# that finished out of order, loses nothing.
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') && 'deploy' || github.run_id }}
+  cancel-in-progress: false
+
+# The branch and its runs of `ci` are read; nothing is written.
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  # What to deploy: the tip of main, if `ci` has passed on a push of it.
+  # If it has not yet, the tip's own run of `ci`, once it passes, starts
+  # the run that deploys it; if that fails, nothing is deployed until a
+  # commit on main passes again.
+  tip:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.tip.outputs.sha }}
+
+    steps:
+      - name: The tip of main, if its tests passed
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)
+          if [ "$tip" = "$TESTED" ]; then
+            passed=1
+          else
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&head_sha=$tip&per_page=1" --jq .total_count)
+          fi
+          if [ "$passed" -gt 0 ]; then
+            echo "deploying $tip, the tip of main"
+            echo "sha=$tip" >> "$GITHUB_OUTPUT"
+          else
+            echo "the tip of main, $tip, has not passed ci yet: its own run deploys it"
+          fi
+
+  # One image for each way the server is built, side by side. The server
+  # has one cargo feature, so there are two: the ordinary build, tagged
+  # `latest`, and the one that can serve TLS, tagged `latest-tls`
+  # (docs/OPERATIONS.md, "TLS"). Each is also tagged by its commit. Both
+  # are for amd64: an arm64 image would be built under emulation, many
+  # times slower for a Rust release build, and nothing runs one yet.
+  docker-push:
+    name: docker-push${{ matrix.suffix }}
+    needs: tip
+    if: needs.tip.outputs.sha != ''
+    runs-on: ubuntu-latest
+    # A run that deploys is never cancelled (`concurrency`), so a build that
+    # hangs would hold every later deploy back until it timed out. ci's own
+    # builds take under three minutes on these runners, and the image's,
+    # with its pull and push, a few more: 30 is well above that.
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - features: ""
+            suffix: ""
+          - features: tls
+            suffix: -tls
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.tip.outputs.sha }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+      - name: Get short SHA
+        id: sha
+        env:
+          SHA: ${{ needs.tip.outputs.sha }}
+        run: echo "short=${SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          # The server's cargo features: none, which is the Dockerfile's
+          # own default, or `tls`.
+          build-args: |
+            FEATURES=${{ matrix.features }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest${{ matrix.suffix }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.sha.outputs.short }}${{ matrix.suffix }}
+
+  # After both images are pushed: a failed build of either holds the
+  # deploy, and the run fails, though the other image's tags may already
+  # have moved.
+  deploy:
+    needs: [tip, docker-push]
+    runs-on: ubuntu-latest
+    # The longest the step below can take, and a margin: see its comment.
+    timeout-minutes: 125
+
+    steps:
+      # The deploy hook answers when the deploy ends. It runs one deploy at a
+      # time and answers 409 while another is in flight, and while it or the
+      # proxy in front of it restarts, the connection can be refused or cut
+      # (000) or answered 502 or 504. Those are retried a minute apart, up to
+      # 10 tries; any other answer fails the job. A curl timeout isn't retried:
+      # by 660 seconds the hook has already stopped the deploy.
+      #
+      # At most 10 tries of 660 s and 9 waits of 60 s between them: 7,140 s,
+      # just under two hours, which the job's `timeout-minutes` covers. A
+      # change to `--max-time`, the number of tries or the wait changes it.
+      - name: Trigger deploy
+        env:
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
+          DEPLOY_SECRET: ${{ secrets.DEPLOY_SECRET }}
+          SHA: ${{ needs.tip.outputs.sha }}
+        run: |
+          # Only the status is printed: the URL and the response stay out of public logs.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            rc=0
+            out=$(curl -s -o /dev/null --max-time 660 -w '%{http_code} %{time_total}' -X POST "$DEPLOY_URL" \
+              -H "Authorization: Bearer $DEPLOY_SECRET" \
+              -H "Content-Type: application/json" \
+              --data "{\"sha\":\"${SHA}\",\"repo\":\"${GITHUB_REPOSITORY}\"}") || rc=$?
+            status=${out%% *}
+            case $rc in
+              0) ;;
+              7|18|52|56|92) status=000 ;;
+              *) echo "attempt $attempt: curl exited $rc after ${out#* }s"; exit 1 ;;
+            esac
+            echo "attempt $attempt: deploy hook answered $status after ${out#* }s"
+            case "$status" in
+              2??) exit 0 ;;
+              000|409|502|504) [ "$attempt" = 10 ] || sleep 60 ;;
+              *) exit 1 ;;
+            esac
+          done
+          exit 1
