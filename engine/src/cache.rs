@@ -10,7 +10,9 @@
 //! lock. Looking a page up only reads its shard (the mark that the page
 //! was touched is an atomic), so readers never wait for each other, on
 //! the same page or not: every query goes through the same few pages at
-//! the top of each tree.
+//! the top of each tree. (They still each write to the shard's lock and
+//! to the page's count of who shares it; a thread keeps the pages it
+//! read last to itself for that reason: see `near.rs`.)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,9 +35,10 @@ struct Shard {
     map: HashMap<Key, usize, crate::page::PageHash>,
     slots: Vec<Slot>,
     hand: usize,
-    /// Counted per shard, so that threads reading different shards do
-    /// not pass one counter back and forth.
-    hits: AtomicU64,
+    /// Lookups that did not find their page: each is followed by a read
+    /// of the file. The ones that did are not counted: a count is a
+    /// write, and every thread that reads would make it to the same
+    /// memory for the same few pages at the top of each tree.
     misses: AtomicU64,
 }
 
@@ -68,7 +71,6 @@ impl PageCache {
                 if !slot.touched.load(Ordering::Relaxed) {
                     slot.touched.store(true, Ordering::Relaxed);
                 }
-                shard.hits.fetch_add(1, Ordering::Relaxed);
                 Some(slot.page.clone())
             }
             None => {
@@ -158,10 +160,9 @@ impl PageCache {
         self.per_shard * SHARDS
     }
 
-    /// Lookups that found their page, and those that did not.
-    pub fn stats(&self) -> (u64, u64) {
-        let count = |of: fn(&Shard) -> &AtomicU64| self.shards.iter().map(|s| of(&s.read().unwrap()).load(Ordering::Relaxed)).sum();
-        (count(|s| &s.hits), count(|s| &s.misses))
+    /// Lookups that did not find their page.
+    pub fn misses(&self) -> u64 {
+        self.shards.iter().map(|s| s.read().unwrap().misses.load(Ordering::Relaxed)).sum()
     }
 }
 

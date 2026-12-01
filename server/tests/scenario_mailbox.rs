@@ -864,6 +864,10 @@ async fn migrate(db: &Client, model: Vec<TableDef>, hash: &str) -> DbResult<Vec<
 // R-S1, R-S8, R-X1, R-X2, R-X5: the boot migration compares the model with the live schema and adds what is missing, in one transaction under a named lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_migration_adds_missing_columns_in_a_transaction_under_a_named_lock() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     // A database made by an older release: sessions without the three
     // single-sign-on columns, mailboxes without `subscribed` and `special_use`.
@@ -944,6 +948,10 @@ async fn a_migration_adds_missing_columns_in_a_transaction_under_a_named_lock() 
 // R-X5: two instances start at once during a rolling deploy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_instance_skips_maintenance_and_queues_for_migration() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let other = second_instance(&db).await?;
@@ -988,6 +996,10 @@ async fn a_second_instance_skips_maintenance_and_queues_for_migration() -> DbRes
 // R-S11, R-S3, R-Q17: boot maintenance drops and builds indexes on a table that already holds rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn maintenance_builds_indexes_over_rows_that_are_already_there() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let ann = user(&db, "ann").await?;
@@ -1354,6 +1366,10 @@ fn put_session(id: &str, user: Uuid, max_age: i64, optional: &[(&str, Expr)]) ->
 // R-W4, R-Q1, R-X4: the session is read and written on every HTTP request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_is_upserted_on_every_request_and_keeps_what_a_request_leaves_out() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let ann = user(&db, "ann").await?;
@@ -2068,6 +2084,10 @@ async fn a_mapping_upsert_returns_the_uid_that_stuck() -> DbResult<()> {
 // R-X4, R-W12, R-W1, R-Q1: saving a mail takes several statements, with no transaction, on whichever connections are free.
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_a_mail_is_several_statements_each_visible_to_every_connection_at_once() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let ann = user(&db, "ann").await?;
@@ -4365,6 +4385,10 @@ async fn full_text_search_stems_ranks_and_highlights() -> DbResult<()> {
 // R-Q17, R-X4, R-W10: which mails a full-text search may show; the index follows every write, as a trigger-kept tsvector column would.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_text_search_shows_spam_but_not_drafts_or_expunged_mail() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let (ann, bob) = (user(&db, "ann").await?, user(&db, "bob").await?);
@@ -4705,6 +4729,10 @@ async fn text_is_read_as_the_columns_type_or_refused() -> DbResult<()> {
 // R-X9, R-X8, R-X1: every connection has a statement timeout; one that fires fails that call and nothing else.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_past_its_deadline_is_stopped_and_leaves_nothing_behind() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let (_server, db) = fresh().await;
     schema(&db).await?;
     let ann = user(&db, "ann").await?;

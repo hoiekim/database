@@ -17,7 +17,9 @@
 //! page, a flag update, a small transaction, a filtered count, a search.
 //!
 //! `--only` takes the targets to run, by name and separated by commas:
-//! `ours`, `postgres`, `sqlite` (embedded, see `sqlite.rs`), `rqlite`
+//! `ours`, `embedded` (this database held in the benchmark's own process,
+//! as an application can hold it: every workload, through the same
+//! client), `postgres`, `sqlite` (embedded, see `sqlite.rs`), `rqlite`
 //! and `libsql` (servers, see `family.rs`), or `all`. The SQLite family
 //! runs the session lookup, the durable insert and the transfers.
 //! `limits.rs` runs each server on a few CPUs and under a memory limit.
@@ -768,7 +770,15 @@ const WORKLOADS: &[Workload] = &[
     ),
     ("transfer sent whole, as one request (8 connections)", 8, 6_000),
     ("transfer sent whole, all into one account (8 connections)", 8, 6_000),
+    // The transfer transaction again, statement by statement, as
+    // `Client::serial` runs it: for this database alone, and of use
+    // where it is held in the benchmark's process (over a connection
+    // such a transaction is an exclusive one).
+    ("transfer in a serial transaction, all into one account (8 connections)", 8, 6_000),
 ];
+
+/// The workloads only this database has a way to run.
+const OURS_ALONE: [usize; 1] = [14];
 
 /// The connections and operations of a workload in this run.
 fn sized(index: usize) -> (usize, u64) {
@@ -916,6 +926,23 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                         }
                     }
                 }
+                14 => {
+                    let Some((from, to)) = transfer_between(11, mix(n + 7 * 11)) else { return };
+                    let Target::Ours(db) = &target else { unreachable!("run against this database alone") };
+                    db.serial(|tx| async move {
+                        let a: Decimal = tx.execute(&st.account, [from]).await?.one()?.get("balance")?;
+                        let _b: Decimal = tx.execute(&st.account, [to]).await?.one()?.get("balance")?;
+                        if a.is_negative() {
+                            return Ok(());
+                        }
+                        tx.execute(&st.debit, [from]).await?;
+                        tx.execute(&st.credit, [to]).await?;
+                        tx.execute(&st.ledger, [from, to]).await?;
+                        Ok::<_, DbError>(())
+                    })
+                    .await
+                    .unwrap();
+                }
                 12 | 13 => {
                     // The same transfers, between the same accounts, as
                     // one request: see `Client::batch`.
@@ -1020,7 +1047,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
     };
     let mut timings = Vec::new();
     for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
-        if !selected(workload) {
+        if !selected(workload) || (OURS_ALONE.contains(&index) && !matches!(target, Target::Ours(_))) {
             timings.push(None);
             continue;
         }
@@ -1073,6 +1100,39 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
     drop(target);
     drop(server);
     Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, notes: cost.notes }
+}
+
+// ------------------------------------------------- in the same process
+
+/// Runs every workload against this database held in the benchmark's own
+/// process (`database_server::Embedded`), through the client the server
+/// is asked through: the same statements, prepared the same way, from
+/// the same tasks. There is no process of its own to measure, as with
+/// embedded SQLite.
+async fn run_embedded(name: &str, server: &Server, here: database_server::Embedded, target: Target) -> Report {
+    let mails = selected(BULK_LOAD) || ON_MAILS.iter().any(|index| selected(WORKLOADS[*index].0));
+    eprintln!("{name}: loading");
+    load(&target).await;
+    let load = if mails { Some(load_mails(&target).await) } else { None };
+    let mut timings = Vec::new();
+    for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
+        if !selected(workload) {
+            timings.push(None);
+            continue;
+        }
+        eprintln!("{name}: {workload}");
+        timings.push(Some(run_workload(&target, index).await));
+    }
+    if let Target::Ours(db) = &target {
+        if std::env::var_os("BENCH_DETAILS").is_some() {
+            eprintln!("{name}: {}", db.admin().stats().await.unwrap().trim_end().replace('\n', "; "));
+        }
+        db.admin().checkpoint().await.unwrap();
+    }
+    let disk = disk_bytes(&server.dir);
+    drop(target);
+    here.close().await.expect("the embedded database: its last checkpoint");
+    Report { name: name.to_string(), idle_memory: None, memory: None, peak: None, cpu: None, disk, load, timings, notes: Vec::new() }
 }
 
 // ------------------------------------------------------ the SQLite family
@@ -1272,7 +1332,7 @@ fn print(reports: &[Report]) {
 }
 
 /// What `--only` may name.
-const TARGETS: [&str; 5] = ["ours", "postgres", "sqlite", "rqlite", "libsql"];
+const TARGETS: [&str; 6] = ["ours", "embedded", "postgres", "sqlite", "rqlite", "libsql"];
 
 fn main() {
     // Before any thread is started: the limits may move this process to
@@ -1309,6 +1369,19 @@ async fn bench() {
             setup_ours(&client).await.unwrap();
         }
         reports.push(run("database", server, Target::Ours(client), loaded).await);
+    }
+    if wanted("embedded") {
+        let dir = bench_dir("embedded");
+        let _ = std::fs::remove_dir_all(&dir);
+        let server = Server { child: None, dir: dir.clone(), as_postgres: false, cage: None, name: "database, embedded" };
+        if limits().memory().is_some() {
+            eprintln!("database, embedded: it runs inside the benchmark, on its CPUs and under no memory limit");
+        }
+        let config = database_server::ServerConfig { cache_bytes: 32 * 1024 * 1024, ..database_server::ServerConfig::new(&dir, "") };
+        let here = database_server::Embedded::open_with(config).await.expect("the embedded database: its directory");
+        let client = here.database("bench").await.expect("the embedded database");
+        setup_ours(&client).await.unwrap();
+        reports.push(run_embedded("database, embedded", &server, here, Target::Ours(client)).await);
     }
     if wanted("postgres") {
         match start_postgres().await {

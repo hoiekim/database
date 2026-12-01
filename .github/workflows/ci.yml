@@ -15,6 +15,19 @@ jobs:
         run: cargo build --workspace --all-targets --locked
       - name: Test
         run: cargo test --workspace --locked
+      # The suites that hold a server to its requirements, against the
+      # same directory held in the test's own process instead
+      # (`database_server::Embedded`): no socket and no codec between,
+      # the same sessions below. The tests among them that need a server
+      # (they connect by address, or are about its patience with a
+      # connection) pass without running.
+      - name: Held in the application's process
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+        run: >
+          cargo test -p database-server --locked
+          --test scenario_identity --test scenario_mailbox --test scenario_workspace --test scenario_ledger
+          --test acid --test optimistic --test shapes --test smoke --test untuned --test embedded
       # Embedded SQLite in the benchmark is behind a feature the other
       # steps leave off, because it compiles SQLite's C source.
       - name: The benchmark with SQLite

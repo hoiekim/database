@@ -156,6 +156,12 @@ pub struct Database {
     latest: Mutex<Arc<Snapshot>>,
     /// The newest durable version: what readers see.
     published: Mutex<Arc<Snapshot>>,
+    /// Its number, for a reader to compare, without the lock, with the
+    /// number of the version its thread read last (`published_now`).
+    /// Written with the lock held, after `published` and before the store
+    /// is told: so it is never behind the version the store has readers
+    /// hold.
+    published_version: AtomicU64,
     /// Versions committed and not yet durable, oldest first.
     pending: Mutex<VecDeque<Arc<Snapshot>>>,
     /// Commits whose owners asked to be told when they are durable.
@@ -165,6 +171,8 @@ pub struct Database {
     /// more is accepted: what is on disk is still consistent, and a
     /// restart recovers it.
     failed: AtomicBool,
+    /// Set when the database is dropped or replaced: see `retire`.
+    retired: AtomicBool,
     options: Options,
     last_commit: Mutex<Instant>,
     commits_since_checkpoint: AtomicU64,
@@ -493,11 +501,13 @@ impl Database {
             writing: Mutex::new((false, 0)),
             write_free: Condvar::new(),
             latest: Mutex::new(snapshot.clone()),
+            published_version: AtomicU64::new(snapshot.version),
             published: Mutex::new(snapshot),
             pending: Mutex::new(VecDeque::new()),
             waiters: Mutex::new(Waiters { list: Vec::new(), syncing: false }),
             checkpointing: Mutex::new(()),
             failed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             options,
             last_commit: Mutex::new(Instant::now()),
             commits_since_checkpoint: AtomicU64::new(0),
@@ -539,6 +549,7 @@ impl Database {
     /// Refuses everything from now on: the database is being dropped or
     /// replaced.
     pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
         self.failed.store(true, Ordering::Relaxed);
         // A checkpoint already under way ends by deleting log files by
         // name: it must be done before the name can be given to another
@@ -552,6 +563,13 @@ impl Database {
 
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the database was dropped or replaced: its name is then
+    /// nobody's, or another database's. (One that stopped after a disk
+    /// error has failed, and is still the database of its name.)
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     fn lock_writes(self: &Arc<Self>, wait: Duration) -> Result<WriteGuard> {
@@ -579,10 +597,52 @@ impl Database {
         while pending.front().is_some_and(|s| s.version <= version) {
             let snapshot = pending.pop_front().unwrap();
             if snapshot.version > published.version {
-                self.store.publish(snapshot.version);
+                // The version is here before the store has readers hold
+                // it: a reader holds a version first and takes the
+                // newest version there is after, and what it holds must
+                // be no newer than what it reads (`begin_read`).
+                let version = snapshot.version;
                 *published = snapshot;
+                self.published_version.store(version, Ordering::SeqCst);
+                self.store.publish(version);
             }
         }
+    }
+
+    /// The newest durable version, as `published` holds it, without its
+    /// lock where this thread read that very version last: every reader
+    /// begins here, and a lock they all take is one they all wait for.
+    ///
+    /// What a thread keeps, and gives out, is a snapshot of its own
+    /// making that names the same catalog: a reader takes a share in its
+    /// snapshot and gives it back, and with one snapshot for all, each
+    /// of those is a write to memory every reading thread writes to.
+    fn published_now(&self) -> Arc<Snapshot> {
+        thread_local! {
+            /// The versions this thread read last, each with its
+            /// database's store: of the few databases a thread serves.
+            static SEEN: std::cell::RefCell<Vec<(u64, Arc<Snapshot>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        const KEPT: usize = 4;
+        let (uid, version) = (self.store.uid(), self.published_version.load(Ordering::SeqCst));
+        let seen = SEEN.try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            if let Some((_, snapshot)) = seen.iter().find(|(of, snapshot)| *of == uid && snapshot.version == version) {
+                return snapshot.clone();
+            }
+            let snapshot = {
+                let published = self.published.lock().unwrap();
+                Arc::new(Snapshot { version: published.version, catalog: published.catalog.clone() })
+            };
+            seen.retain(|(of, _)| *of != uid);
+            if seen.len() >= KEPT {
+                seen.remove(0);
+            }
+            seen.push((uid, snapshot.clone()));
+            snapshot
+        });
+        // A thread that is ending has let go of what it kept.
+        seen.unwrap_or_else(|_| self.published.lock().unwrap().clone())
     }
 
     /// The newest committed version, durable or not.
@@ -676,11 +736,45 @@ impl Database {
     }
 
     /// Starts a transaction that reads the newest durable version.
+    ///
+    /// No lock is taken on the way, in a thread that reads again what it
+    /// read last. The version is held first and looked up after: what is
+    /// held is then the version read or an older one, which keeps as much
+    /// (`store::Pin`).
     pub fn begin_read(self: &Arc<Self>) -> ReadTxn {
-        let published = self.published.lock().unwrap();
         let pinned = self.store.pin();
-        debug_assert_eq!(pinned, published.version);
-        ReadTxn { db: self.clone(), snapshot: published.clone(), pinned, now: now_micros(), cost: Cost::default(), plan: self.options.plan, role: None }
+        let snapshot = self.published_now();
+        debug_assert!(pinned.version() <= snapshot.version);
+        ReadTxn { db: self.clone(), snapshot, pinned: Some(pinned), now: now_micros(), cost: Cost::default(), plan: self.options.plan, role: None }
+    }
+
+    /// Runs one query as a reading transaction of its own would, on the
+    /// newest durable version, as `role` if one is named. Returns its
+    /// rows and what it read.
+    ///
+    /// This is `begin_read` and `query_with` for a query that is all its
+    /// transaction does, which is most of them: the database is lent for
+    /// the query, where a transaction to be kept takes a share in it,
+    /// and that share is one more write, per query, to memory that every
+    /// thread which reads the database writes to.
+    pub fn query_once(&self, role: Option<&str>, q: &Query, params: &[Value], deadline: Option<Instant>) -> (Result<RowSet>, Read) {
+        struct Held<'a>(&'a Store, Option<crate::store::Pin>);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                if let Some(pin) = self.1.take() {
+                    self.0.unpin(pin);
+                }
+            }
+        }
+        // As a reader begins: the hold first, then the version.
+        let _held = Held(&self.store, Some(self.store.pin()));
+        let snapshot = self.published_now();
+        let role = role.map(|name| crate::catalog::role_in(&snapshot.catalog, name));
+        let cost = Cost::default();
+        let recent = Recent { store: &self.store };
+        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref() };
+        let rows = exec::query(&ctx, q, &Scope::default());
+        (rows, cost.take())
     }
 
     /// Starts a transaction that may write, waiting up to `wait` for the
@@ -733,13 +827,15 @@ impl Database {
         // A version is held as a reader holds one, and held before the
         // newest is looked up: no page of that version, nor of any made
         // since, is given out again while the merge reads.
-        struct Held<'a>(&'a Store, u64);
+        struct Held<'a>(&'a Store, Option<crate::store::Pin>);
         impl Drop for Held<'_> {
             fn drop(&mut self) {
-                self.0.unpin(self.1);
+                if let Some(pin) = self.1.take() {
+                    self.0.unpin(pin);
+                }
             }
         }
-        let _held = Held(&self.store, self.store.pin());
+        let _held = Held(&self.store, Some(self.store.pin()));
         let read = self.latest.lock().unwrap().clone();
         let stop = || give_up() || self.has_failed();
         for table in read.catalog.tables.values() {
@@ -799,10 +895,9 @@ impl Database {
     /// reader does. It cannot commit as it is: see `WriteTxn::attach`.
     pub fn begin_fork(self: &Arc<Self>) -> Result<WriteTxn> {
         self.check_failed()?;
-        let (base, pinned) = {
-            let published = self.published.lock().unwrap();
-            (published.clone(), self.store.pin())
-        };
+        // As a reader begins: the hold first, then the version.
+        let pinned = self.store.pin();
+        let base = self.published_now();
         let mut tx = Tx::new(self.writer(true), (*base.catalog).clone(), now_micros());
         tx.plan = self.options.plan;
         // Its owner will ask what each statement drew, to draw it again
@@ -1356,7 +1451,8 @@ impl Database {
 pub struct ReadTxn {
     db: Arc<Database>,
     snapshot: Arc<Snapshot>,
-    pinned: u64,
+    /// Its hold on a version: that of `snapshot`, or an older one.
+    pinned: Option<crate::store::Pin>,
     now: i64,
     /// What its queries have read since it was last asked.
     cost: Cost,
@@ -1367,54 +1463,22 @@ pub struct ReadTxn {
     role: Option<Arc<Role>>,
 }
 
-/// The pages one query has read, kept at hand for as long as it runs. A
-/// query that looks up many rows reads the same few upper pages of a tree
-/// for each: here they are found without going back to the shared cache
-/// and its locks.
+/// The pages of a store as a reading transaction reads them: through
+/// what its thread keeps at hand (`near.rs`). A query that looks up many
+/// rows reads the same few upper pages of a tree for each, and so does
+/// the next query on the thread: there they are found without going back
+/// to the shared cache and its locks.
 struct Recent<'a> {
     store: &'a Store,
-    pages: std::cell::RefCell<crate::page::PageMap<crate::page::Page>>,
-}
-
-/// As many pages as a query keeps for itself: half a megabyte.
-const RECENT_PAGES: usize = 64;
-
-impl<'a> Recent<'a> {
-    /// With room from the start for the pages of a few lookups: a map
-    /// grown a step at a time is built again at each step. (Room for all
-    /// it keeps would be a block too large for the allocator's per-thread
-    /// caches, taken for every query.)
-    fn new(store: &'a Store) -> Recent<'a> {
-        let pages = crate::page::PageMap::with_capacity_and_hasher(RECENT_PAGES / 4, Default::default());
-        Recent { store, pages: std::cell::RefCell::new(pages) }
-    }
 }
 
 impl Pages for Recent<'_> {
     fn page(&self, id: PageId) -> Result<crate::page::Page> {
-        if let Some(page) = self.pages.borrow().get(&id) {
-            return Ok(page.clone());
-        }
-        let page = self.store.read(id)?;
-        let mut pages = self.pages.borrow_mut();
-        if pages.len() >= RECENT_PAGES {
-            // The leaves go: each is read once or a few times. The pages
-            // above them are read again for every row looked up, and
-            // stay unless they alone fill the room.
-            pages.retain(|_, page| crate::page::kind(page) == crate::page::KIND_BRANCH);
-            if pages.len() >= RECENT_PAGES / 2 {
-                pages.clear();
-            }
-        }
-        pages.insert(id, page.clone());
-        Ok(page)
+        crate::near::page(self.store, id)
     }
 
     fn view(&self, id: PageId, read: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        if let Some(page) = self.pages.borrow().get(&id) {
-            return read(page);
-        }
-        read(&self.page(id)?)
+        crate::near::view(self.store, id, read)
     }
 }
 
@@ -1434,9 +1498,9 @@ impl ReadTxn {
 
     /// Runs a query with `params` for its `Expr::Param`s.
     pub fn query_with(&self, q: &Query, params: &[Value], deadline: Option<Instant>) -> Result<RowSet> {
-        // A version's pages never change, so what the query has read
-        // once it may read again from its own copy.
-        let recent = Recent::new(&self.db.store);
+        // A version's pages never change, so what the thread has read
+        // once it may read again from what it kept.
+        let recent = Recent { store: &self.db.store };
         let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() };
         exec::query(&ctx, q, &Scope::default())
     }
@@ -1485,7 +1549,9 @@ impl ReadTxn {
 
 impl Drop for ReadTxn {
     fn drop(&mut self) {
-        self.db.store.unpin(self.pinned);
+        if let Some(pinned) = self.pinned.take() {
+            self.db.store.unpin(pinned);
+        }
     }
 }
 
@@ -1518,7 +1584,7 @@ pub struct WriteTxn {
     savepoints: Vec<Savepoint>,
     guard: Option<WriteGuard>,
     /// For a fork: the version it holds as a reader would.
-    pinned: Option<u64>,
+    pinned: Option<crate::store::Pin>,
 }
 
 fn aborted() -> Error {

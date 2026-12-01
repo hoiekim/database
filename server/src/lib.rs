@@ -8,6 +8,7 @@
 //! is rolled back if the connection ends first.
 
 mod access;
+mod embedded;
 mod gate;
 pub mod memory;
 mod session;
@@ -29,6 +30,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 
 pub use access::sha256;
+pub use embedded::Embedded;
 
 /// The certificate a server shows, and whether it insists on TLS.
 #[derive(Clone, Debug)]
@@ -160,6 +162,86 @@ pub(crate) struct State {
     pub forks: [AtomicU64; 3],
 }
 
+impl State {
+    /// Opens the data directory and recovers every database in it: what
+    /// a server does before it listens, and all that an application
+    /// which holds the databases in its own process (`embedded.rs`) has
+    /// done for it.
+    pub(crate) async fn open(config: ServerConfig) -> std::io::Result<Arc<State>> {
+        // What a database holds outside the cache is kept in proportion
+        // to it: an eighth in committed pages waiting to be written, a
+        // quarter in the pages of an open transaction.
+        let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
+        let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
+        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
+        let dir = config.data_dir.clone();
+        // Recovery reads and writes files: keep it off the async threads.
+        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
+        let access = access::Access::load(&config.data_dir)?;
+        #[cfg(feature = "tls")]
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(tls::Tls::open(tls.clone())?)),
+            None => None,
+        };
+        #[cfg(not(feature = "tls"))]
+        if config.tls.is_some() {
+            return Err(std::io::Error::other(
+                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
+            ));
+        }
+        #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+        let mut state = State::of(engine, access, config);
+        #[cfg(feature = "tls")]
+        {
+            state.tls = tls;
+        }
+        Ok(Arc::new(state))
+    }
+
+    /// The state of a server around an engine that is already open, with
+    /// no certificate: what `open` makes, and what a test makes of an
+    /// engine on a disk of its own.
+    pub(crate) fn of(engine: Engine, access: access::Access, config: ServerConfig) -> State {
+        State {
+            engine,
+            access: Mutex::new(access),
+            config,
+            #[cfg(feature = "tls")]
+            tls: None,
+            locks: Mutex::new(HashMap::new()),
+            lock_freed: Notify::new(),
+            open: Arc::default(),
+            connections: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            gates: Mutex::new(HashMap::new()),
+            forks: Default::default(),
+        }
+    }
+}
+
+/// While requests arrive, and once more after they stop, memory that was
+/// freed is handed back to the system. With no requests this does
+/// nothing. It ends when it is told to stop, or when the state it looks
+/// at is gone: it holds no share in that, so that whoever lets go of the
+/// state last has let go of the data directory with it, at once.
+pub(crate) fn tidy(state: &Arc<State>, stopping: &watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    let (state, mut stopping) = (Arc::downgrade(state), stopping.clone());
+    tokio::spawn(async move {
+        let mut seen = 0;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = stopping.changed() => return,
+            }
+            let Some(now) = state.upgrade().map(|state| state.requests.load(Ordering::Relaxed)) else { return };
+            if now != seen {
+                seen = now;
+                let _ = tokio::task::spawn_blocking(memory::trim).await;
+            }
+        }
+    })
+}
+
 /// How many connections are being served, and a way to be told when one
 /// ends.
 #[derive(Default)]
@@ -281,27 +363,8 @@ impl Server {
     /// Opens the data directory, recovers every database in it, and
     /// starts accepting connections.
     pub async fn start(config: ServerConfig) -> std::io::Result<Server> {
-        // What a database holds outside the cache is kept in proportion
-        // to it: an eighth in committed pages waiting to be written, a
-        // quarter in the pages of an open transaction.
-        let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
-        let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
-        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
-        let dir = config.data_dir.clone();
-        // Recovery reads and writes files: keep it off the async threads.
-        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
-        let access = access::Access::load(&config.data_dir)?;
-        #[cfg(feature = "tls")]
-        let tls = match &config.tls {
-            Some(tls) => Some(Arc::new(tls::Tls::open(tls.clone())?)),
-            None => None,
-        };
-        #[cfg(not(feature = "tls"))]
-        if config.tls.is_some() {
-            return Err(std::io::Error::other(
-                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
-            ));
-        }
+        let state = State::open(config).await?;
+        let config = &state.config;
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         #[cfg(unix)]
@@ -314,40 +377,8 @@ impl Server {
             return Err(std::io::Error::other("this system has no Unix domain sockets"));
         }
         let socket = config.socket.clone();
-        let state = Arc::new(State {
-            engine,
-            access: Mutex::new(access),
-            config,
-            #[cfg(feature = "tls")]
-            tls,
-            locks: Mutex::new(HashMap::new()),
-            lock_freed: Notify::new(),
-            open: Arc::default(),
-            connections: AtomicU64::new(0),
-            requests: AtomicU64::new(0),
-            gates: Mutex::new(HashMap::new()),
-            forks: Default::default(),
-        });
         let (stop, stopping) = watch::channel(false);
-        // While requests arrive, and once more after they stop, memory
-        // that was freed is handed back to the system. An idle server
-        // does nothing here.
-        let mut tasks = Vec::new();
-        let (tidy_state, mut tidy_stop) = (state.clone(), stopping.clone());
-        tasks.push(tokio::spawn(async move {
-            let mut seen = 0;
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = tidy_stop.changed() => return,
-                }
-                let now = tidy_state.requests.load(Ordering::Relaxed);
-                if now != seen {
-                    seen = now;
-                    let _ = tokio::task::spawn_blocking(memory::trim).await;
-                }
-            }
-        }));
+        let mut tasks = vec![tidy(&state, &stopping)];
         let (accept_state, accept_stopping) = (state.clone(), stopping.clone());
         tasks.push(tokio::spawn(async move {
             let mut stopped = accept_stopping.clone();

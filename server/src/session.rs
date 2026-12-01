@@ -185,7 +185,7 @@ enum Txn {
 
 type RestoreTask = tokio::task::JoinHandle<DbResult<Vec<(String, Vec<u8>)>>>;
 
-struct Session {
+pub(crate) struct Session {
     id: u64,
     state: Arc<State>,
     /// The database the connection is on. Empty for one that only
@@ -219,6 +219,14 @@ struct Session {
     /// The named locks this connection holds.
     held: Vec<String>,
     restore: Option<(mpsc::Sender<Vec<u8>>, RestoreTask)>,
+    /// Whether the connection is one the application made in its own
+    /// process (`embedded.rs`): its requests come as values, never as
+    /// bytes, and it is the owner of what it holds.
+    local: bool,
+    /// For a serial transaction (`begin_serial`): the version it began
+    /// on, which may not have reached the disk when it began, and must
+    /// have before its owner is told how the transaction ended.
+    rests_on: Option<u64>,
 }
 
 fn already_open() -> DbError {
@@ -242,7 +250,30 @@ fn admin_only() -> DbError {
 /// moved the thread's other tasks elsewhere. The request never changes
 /// threads, which is most of what a small one costs.
 async fn blocking<T>(f: impl FnOnce() -> T) -> DbResult<T> {
-    Ok(tokio::task::block_in_place(f))
+    Ok(in_place(f))
+}
+
+/// Runs `f`, which may block, on this thread, with the thread's other
+/// tasks moved elsewhere first where the runtime has threads to move
+/// them to. The server's always has. An application that holds the
+/// database in its own process (`embedded.rs`) may run it from a runtime
+/// of one thread that is the caller's own, which has no other thread to
+/// give its tasks to and refuses to be asked: there `f` simply runs, and
+/// the tasks wait as they would for any other work of that thread.
+pub(crate) fn in_place<T>(f: impl FnOnce() -> T) -> T {
+    // The work is compiled once, behind a pointer, and not once for
+    // each of the two ways it may be run: it is whole statements, and
+    // the server's binary was a twentieth larger for holding each twice.
+    let (mut f, mut out) = (Some(f), None);
+    run_in_place(&mut || out = f.take().map(|f| f()));
+    out.expect("the work was run")
+}
+
+fn run_in_place(run: &mut dyn FnMut()) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
+        _ => run(),
+    }
 }
 
 /// The largest frame taken from a connection that has not yet said who
@@ -279,7 +310,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut BufReader<R>, largest: us
 
 /// How long a read may run on a thread that serves other connections
 /// too, before it is moved to one of its own.
-const QUICK: Duration = Duration::from_micros(250);
+pub(crate) const QUICK: Duration = Duration::from_micros(250);
 
 /// How many times longer than a writing transaction a reading one may
 /// sit idle before its connection is closed.
@@ -369,6 +400,8 @@ where
         read: Read::default(),
         held: Vec::new(),
         restore: None,
+        local: false,
+        rests_on: None,
     };
 
     // The greeting, within ten seconds.
@@ -626,7 +659,7 @@ fn is_lock_timeout(e: &database_engine::error::Error) -> bool {
 fn begin_write(db: &As, wait: Duration, interactive: bool) -> DbResult<WriteTxn> {
     match db.begin_write(Duration::ZERO, interactive) {
         Err(e) if is_lock_timeout(&e) => {
-            tokio::task::block_in_place(|| db.begin_write(wait, interactive)).map_err(|e| e.into_db())
+            in_place(|| db.begin_write(wait, interactive)).map_err(|e| e.into_db())
         }
         other => other.map_err(|e| e.into_db()),
     }
@@ -637,7 +670,7 @@ fn begin_write(db: &As, wait: Duration, interactive: bool) -> DbResult<WriteTxn>
 fn attach(txn: &mut WriteTxn, wait: Duration) -> DbResult<bool> {
     match txn.attach(Duration::ZERO) {
         Err(e) if is_lock_timeout(&e) => {
-            tokio::task::block_in_place(|| txn.attach(wait)).map_err(|e| e.into_db())
+            in_place(|| txn.attach(wait)).map_err(|e| e.into_db())
         }
         other => other.map_err(|e| e.into_db()),
     }
@@ -980,6 +1013,86 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// A connection made by the application that holds the server's
+    /// state in its own process, to `database` or to none: it has said
+    /// no password, and may do what the administrator may.
+    pub(crate) fn local(state: Arc<State>, name: String, database: Option<Arc<Database>>) -> Session {
+        let id = state.connections.fetch_add(1, Ordering::Relaxed) + 1;
+        Session {
+            id,
+            state,
+            name,
+            database,
+            gate: None,
+            admin: true,
+            role: None,
+            began_as: None,
+            txn: None,
+            request_bytes: 0,
+            kept: HashMap::new(),
+            kept_bytes: 0,
+            uses: 0,
+            client: String::new(),
+            version: PROTOCOL_VERSION,
+            read: Read::default(),
+            held: Vec::new(),
+            restore: None,
+            local: true,
+            rests_on: None,
+        }
+    }
+
+    /// Whether the connection holds nothing: no transaction, no named
+    /// lock, no restore under way. Another may then use it.
+    pub(crate) fn holds_nothing(&self) -> bool {
+        self.txn.is_none() && self.held.is_empty() && self.restore.is_none() && self.rests_on.is_none()
+    }
+
+    /// Begins a transaction that is the database's only writer until it
+    /// ends, as an exclusive one is, but on the newest commit as it
+    /// stands, without waiting for that commit to reach the disk.
+    ///
+    /// An exclusive transaction shows its owner what it reads, so all of
+    /// it must be on disk first: it begins by waiting for the sync of
+    /// the commit before it, with the turn held, and transactions that
+    /// queue for the turn then take one sync each. This one is for an
+    /// owner that is part of the transaction: code that does nothing
+    /// with what it reads but decide what to write, and is told how the
+    /// transaction ended (committed, rolled back, failed) only once the
+    /// version it began on is on disk, and its own commit with it. The
+    /// transactions of such owners follow each other as fast as they
+    /// run, and share the syncs.
+    pub(crate) async fn begin_serial(&mut self, wait: Duration) -> DbResult<Vec<Response>> {
+        if self.txn.is_some() {
+            return Err(already_open());
+        }
+        let db = self.database()?;
+        self.began_as = None;
+        let turn = self.turn(wait).await?;
+        let txn = begin_write(&db, wait, false)?;
+        self.rests_on = Some(txn.base());
+        self.txn = Some(Txn::Write(Box::new(txn), turn));
+        Ok(vec![Response::Ok])
+    }
+
+    /// Answers a request of a local connection, which must give up
+    /// after `timeout` (zero: never): what `serve` does with a frame,
+    /// for a request that was never one.
+    pub(crate) async fn local_call(&mut self, request: Request, timeout: Duration) -> DbResult<Vec<Response>> {
+        self.state.requests.fetch_add(1, Ordering::Relaxed);
+        self.request_bytes = 0;
+        let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+        if matches!(request, Request::Admin(Admin::Dump { .. })) {
+            return Err(DbError::invalid("a dump is streamed to a connection, and this one is in the application's own process: take it with `database dump` from a server on the same directory, or copy the directory while nothing has it open"));
+        }
+        let request = Box::new(request);
+        // The statement of a bulk load goes a way of its own.
+        match self.load(request, deadline).await {
+            Ok(answer) => Ok(answer),
+            Err(request) => self.answer(request, deadline).await,
+        }
+    }
+
     fn greet(&mut self, version: u32, database: String, password: &str) -> DbResult<()> {
         if !(OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
             return Err(DbError::new(ErrorCode::ProtocolMismatch, format!("the client speaks protocol {version}, the server {OLDEST_PROTOCOL_VERSION} to {PROTOCOL_VERSION}: upgrade the older of the two")));
@@ -1018,11 +1131,14 @@ impl Session {
     /// connection's role, if it has one.
     fn database(&self) -> DbResult<As> {
         let db = self.database.clone().ok_or_else(|| DbError::invalid("this connection is on no database"))?;
-        // The name may have been given to another database since.
-        match self.state.engine.database(&self.name) {
-            Ok(current) if Arc::ptr_eq(&current, &db) => Ok(As::new(db, self.role.clone())),
-            _ => Err(DbError::new(ErrorCode::Unavailable, format!("database {:?} was dropped or replaced; reconnect", self.name))),
+        // The name may have been given to another database since. The
+        // database itself says so: looking the name up would take, for
+        // every statement of every connection, the one lock that guards
+        // the engine's list of them.
+        if db.is_retired() {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("database {:?} was dropped or replaced; reconnect", self.name)));
         }
+        Ok(As::new(db, self.role.clone()))
     }
 
     /// Answers a request. `Err` means the connection must close.
@@ -1120,6 +1236,12 @@ impl Session {
                     // Dropping it gives pages back: off the async thread.
                     blocking(move || drop(txn)).await?;
                 }
+                // What a serial transaction read decided that it was
+                // rolled back: that must be on disk before its owner
+                // hears of it.
+                if let Some(version) = self.rests_on.take() {
+                    durable(&self.database()?, version).await?;
+                }
                 Ok(vec![Response::Ok])
             }
             Request::Now if self.txn.is_none() => Ok(vec![Response::Time(now_micros())]),
@@ -1214,12 +1336,22 @@ impl Session {
         match self.txn.take() {
             Some(Txn::Write(txn, turn)) => {
                 let db = self.database()?;
-                let committed = txn.commit_start().map_err(|e| e.into_db())?;
+                let rests_on = self.rests_on.take();
+                let committed = txn.commit_start().map_err(|e| e.into_db());
                 // The next writer may start while this reaches the disk.
                 drop(turn);
-                if let Some(committed) = committed {
-                    durable(&db, committed.version()).await?;
+                // A serial transaction's owner is told nothing, not even
+                // that its commit failed or wrote nothing, before what
+                // it read is on disk. Its own commit, if it made one, is
+                // later in the log than all of that.
+                let version = match &committed {
+                    Ok(Some(committed)) => Some(committed.version()),
+                    _ => rests_on,
+                };
+                if let Some(version) = version {
+                    durable(&db, version).await?;
                 }
+                committed?;
                 Ok(vec![Response::Ok])
             }
             Some(Txn::Fork(fork)) => self.commit_fork(*fork, deadline).await,
@@ -1309,6 +1441,16 @@ impl Session {
     /// brings it.
     fn prepared(&mut self, id: u64, statement: Option<Arc<Request>>, params: Vec<Value>) -> DbResult<Stmt> {
         let bytes = self.request_bytes;
+        // In the application's own process the statement is the client's
+        // own, decoded by nobody and shared as it is: there is nothing to
+        // keep, and each request brings it.
+        if self.local {
+            return match statement {
+                Some(statement) if matches!(*statement, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_)) => Ok(Stmt { request: Held::Kept(statement), params, bytes }),
+                Some(_) => Err(DbError::invalid("only a query, an insert, an update or a delete can be prepared")),
+                None => Err(DbError::new(ErrorCode::NotPrepared, format!("this connection keeps no statement numbered {id}: send it again with the statement"))),
+            };
+        }
         self.uses += 1;
         let (statement, bytes) = match statement {
             Some(statement) => {
@@ -1732,9 +1874,18 @@ impl Session {
     /// session is dropped, so that it also runs if the task serving the
     /// connection panics.
     fn end(&mut self) {
-        // An open transaction rolls back as it is dropped.
+        // An open transaction rolls back as it is dropped: on a thread
+        // that may block, where there is a runtime to give it one. (A
+        // connection of the application's own may be dropped where there
+        // is none.)
         if let Some(txn) = self.txn.take() {
-            tokio::task::spawn_blocking(move || drop(txn));
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(txn))),
+                Err(_) => drop(txn),
+            }
+        }
+        if self.held.is_empty() {
+            return;
         }
         for name in std::mem::take(&mut self.held) {
             self.state.locks.lock().unwrap().remove(&(self.name.clone(), name));
