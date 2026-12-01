@@ -11,7 +11,7 @@ use common::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use hoidb::{Embedded, Server, ServerConfig};
+use hoie_database::{Embedded, Server, ServerConfig};
 
 /// The directory opened as a test opens it: commits do not wait for the
 /// disk, but for the tests that are about what a commit survives.

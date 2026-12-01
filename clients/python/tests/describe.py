@@ -16,8 +16,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from hoidb_client import Date, DbError, Json, Timestamp, ast, codec
-from hoidb_client.values import decimal_from_parts, decimal_parts
+from hoie_database_client import Date, DbError, Json, Timestamp, ast, codec
+from hoie_database_client.values import decimal_from_parts, decimal_parts
 
 FIXTURES = Path(__file__).resolve().parents[3] / "protocol" / "fixtures" / "vectors.json"
 

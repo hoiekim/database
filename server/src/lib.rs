@@ -189,7 +189,7 @@ impl State {
         #[cfg(not(feature = "tls"))]
         if config.tls.is_some() {
             return Err(std::io::Error::other(
-                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p hoidb --features tls`, or start it without a certificate",
+                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p hoie-database --features tls`, or start it without a certificate",
             ));
         }
         #[cfg_attr(not(feature = "tls"), allow(unused_mut))]

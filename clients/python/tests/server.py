@@ -3,7 +3,7 @@ empty data directory and a free port, stopped and removed afterwards.
 
 The binary is ``$DATABASE_BIN`` if that is set, and otherwise
 ``target/debug/database`` of this repository, built with TLS, which the
-tests ask of it (``cargo build --features tls -p hoidb``). With neither
+tests ask of it (``cargo build --features tls -p hoie-database``). With neither
 there, the tests that need a server are skipped; with ``DATABASE_BIN`` set to something that is not there, they
 fail, so that CI cannot pass by testing nothing.
 """
@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from typing import Dict, Optional
 
-from hoidb_client import Client, Config, DbError, Tls
+from hoie_database_client import Client, Config, DbError, Tls
 
 ADMIN_PASSWORD = "admin-password"
 PASSWORD = "test-password"
@@ -55,7 +55,7 @@ class Server:
         self.tls = tls
         path = binary()
         if path is None:
-            raise unittest.SkipTest("no server binary: run `cargo build -p hoidb`, or set DATABASE_BIN")
+            raise unittest.SkipTest("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
         self.path = path
         self.dir = tempfile.mkdtemp(prefix="database-python-test-")
         with socket.socket() as probe:

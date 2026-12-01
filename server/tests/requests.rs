@@ -754,9 +754,9 @@ async fn clients_on_the_same_host_connect_through_a_unix_socket() -> DbResult<()
 
     // A second server is not given a socket that one is listening on.
     let elsewhere = TempDir::new();
-    let mut config = hoidb::ServerConfig::new(elsewhere.path(), ADMIN_PASSWORD);
+    let mut config = hoie_database::ServerConfig::new(elsewhere.path(), ADMIN_PASSWORD);
     config.socket = Some(path.clone());
-    let second = hoidb::Server::start(config).await;
+    let second = hoie_database::Server::start(config).await;
     assert_eq!(second.err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
     assert_eq!(balance(&db, 0).await?, 90, "and the first goes on listening");
 
@@ -775,9 +775,9 @@ async fn clients_on_the_same_host_connect_through_a_unix_socket() -> DbResult<()
     drop(db);
     let dir = server.restart_dir().await;
     std::fs::write(&path, b"not a socket").unwrap();
-    let mut config = hoidb::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+    let mut config = hoie_database::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
     config.socket = Some(path.clone());
-    let refused = hoidb::Server::start(config).await;
+    let refused = hoie_database::Server::start(config).await;
     assert!(refused.err().is_some_and(|e| e.to_string().contains("not a socket")));
     assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
     Ok(())

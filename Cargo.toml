@@ -31,7 +31,7 @@ panic = "unwind"
 
 # The storage tests run thousands of simulated crashes; unoptimized, the
 # page and checksum code makes them take minutes.
-[profile.dev.package.hoidb-engine]
+[profile.dev.package.hoie-database-engine]
 opt-level = 2
 [profile.dev.package.crc32fast]
 opt-level = 3

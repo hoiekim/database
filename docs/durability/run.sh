@@ -86,7 +86,7 @@ cli() { local port=$1; shift; DATABASE_LISTEN=127.0.0.1:$port "$BIN" "$@"; }
 table_t() {
     python3 - "$1" <<'EOF'
 import sys
-from hoidb_client import *
+from hoie_database_client import *
 db = Client.connect(f"database://shop:secret@127.0.0.1:{sys.argv[1]}")
 db.create_table_if_not_exists(TableDef("t").column(ColumnDef("id", Type.INT)).column(ColumnDef("v", Type.TEXT)).primary_key(["id"]))
 EOF
@@ -95,7 +95,7 @@ EOF
 rows() {
     python3 - "$@" <<'EOF'
 import sys
-from hoidb_client import *
+from hoie_database_client import *
 port, database, first, last, text = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 db = Client.connect(f"database://{database}:secret@127.0.0.1:{port}")
 for i in range(first, last):
@@ -106,7 +106,7 @@ EOF
 count() {
     python3 - "$@" <<'EOF'
 import sys
-from hoidb_client import *
+from hoie_database_client import *
 try:
     db = Client.connect(f"database://{sys.argv[2]}:secret@127.0.0.1:{sys.argv[1]}")
     rows = db.query(Query.table("t"))
@@ -156,7 +156,7 @@ kill_under_load() {
     rm -rf "$d" "$d.log" acked.txt && mkdir "$d" && start "$d" "$p" || return
     DATABASE_PASSWORD=secret cli "$p" create shop
     python3 -c 'import sys
-from hoidb_client import *
+from hoie_database_client import *
 Client.connect(f"database://shop:secret@127.0.0.1:{sys.argv[1]}").create_table_if_not_exists(TableDef("k").column(ColumnDef("id", Type.INT)).primary_key(["id"]))' "$p"
     for round in 1 2 3 4 5 6; do
         python3 "$HERE/load.py" run ours "$p" "$(cat "$d.pid")" 2 $round
@@ -227,7 +227,7 @@ page_and_base() {
     rm -rf "$d" "$d.log" "$a" && mkdir "$d" "$a" && start "$d" "$p" DATABASE_ARCHIVE="$a" || return
     DATABASE_PASSWORD=secret cli "$p" create shop && table_t "$p"
     python3 -c 'import sys
-from hoidb_client import *
+from hoie_database_client import *
 db = Client.connect(f"database://shop:secret@127.0.0.1:{sys.argv[1]}")
 with db.begin() as tx:
     for i in range(2000):

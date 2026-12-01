@@ -2,7 +2,7 @@
 // empty data directory and a free port, stopped and removed afterwards.
 //
 // The binary is `$DATABASE_BIN` if that is set, and otherwise
-// `target/debug/database` of this repository (`cargo build -p hoidb
+// `target/debug/database` of this repository (`cargo build -p hoie-database
 // --features tls`, since the tests ask TLS of it). With
 // neither there, the tests that need a server
 // are skipped; with `DATABASE_BIN` set to something that is not there,

@@ -5,13 +5,13 @@ A typed async client for the database server, on tokio. Without the
 
 ```toml
 [dependencies]
-hoidb-client = "0.1"
+hoie-database-client = "0.1"
 # or, to connect under TLS:
-hoidb-client = { version = "0.1", features = ["tls"] }
+hoie-database-client = { version = "0.1", features = ["tls"] }
 ```
 
 ```rust
-use hoidb_client::*;
+use hoie_database_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 

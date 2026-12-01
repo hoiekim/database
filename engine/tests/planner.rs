@@ -18,10 +18,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::*;
-use hoidb_engine::db::Database;
-use hoidb_engine::error::Error;
-use hoidb_engine::eval::{Chosen, Read, Way};
-use hoidb_engine::vfs::{MemVfs, Rng};
+use hoie_database_engine::db::Database;
+use hoie_database_engine::error::Error;
+use hoie_database_engine::eval::{Chosen, Read, Way};
+use hoie_database_engine::vfs::{MemVfs, Rng};
 use database_protocol::expr::*;
 use database_protocol::message::{Ddl, RowSet};
 use database_protocol::query::*;
@@ -653,7 +653,7 @@ fn both_ways(db: &Arc<Database>, q: &Query, params: &[Value]) -> (Result<RowSet,
 }
 
 /// The two tables, read whole in the transaction that changed them.
-fn tables(tx: &mut hoidb_engine::db::WriteTxn) -> String {
+fn tables(tx: &mut hoie_database_engine::db::WriteTxn) -> String {
     let t = tx.query(&Query::table("t").whole(), None);
     let u = tx.query(&Query::table("u").whole(), None);
     format!("{}\n{}", shown(&t), shown(&u))
@@ -699,7 +699,7 @@ fn write_both_ways(db: &Arc<Database>, write: &Write, params: &[Value]) -> Read 
     read
 }
 
-fn new_database(vfs: &MemVfs) -> (hoidb_engine::engine::Engine, Arc<Database>) {
+fn new_database(vfs: &MemVfs) -> (hoie_database_engine::engine::Engine, Arc<Database>) {
     let engine = open(vfs);
     let db = engine.create_database("d").unwrap();
     (engine, db)
@@ -790,7 +790,7 @@ fn a_chosen_way_in_answers_as_the_whole_table_does() {
 // ------------------------------------------------- the rules, one by one
 
 /// A database with these tables and rows.
-fn database(tables: Vec<TableDef>, rows: Vec<Insert>) -> (hoidb_engine::engine::Engine, Arc<Database>) {
+fn database(tables: Vec<TableDef>, rows: Vec<Insert>) -> (hoie_database_engine::engine::Engine, Arc<Database>) {
     let vfs = MemVfs::new();
     let (engine, db) = new_database(&vfs);
     let mut tx = db.begin_write(WAIT, false).unwrap();
@@ -806,7 +806,7 @@ fn database(tables: Vec<TableDef>, rows: Vec<Insert>) -> (hoidb_engine::engine::
 
 /// 1,000 notes of 20 owners, 50 each, a day for every 20 notes, a
 /// category that is NULL for every fourth; and the 20 owners.
-fn notes() -> (hoidb_engine::engine::Engine, Arc<Database>) {
+fn notes() -> (hoie_database_engine::engine::Engine, Arc<Database>) {
     let notes = TableDef::new("notes")
         .column(ColumnDef::new("id", Type::Int))
         .column(ColumnDef::new("owner", Type::Int))

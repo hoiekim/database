@@ -1,4 +1,4 @@
-# hoidb
+# hoie-database
 
 A small database with a typed client and no SQL. A table, a query and a
 write are values the application builds, and a query names the index it
@@ -11,12 +11,12 @@ commit on disk before it is answered.
 
 ```toml
 [dependencies]
-hoidb = "0.1"
+hoie-database = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 ```rust
-use hoidb::*;
+use hoie_database::*;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,15 +42,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 One process holds a directory at a time. The same directory can be
 served over TCP afterwards by the `database` command this crate also
-installs (`cargo install hoidb`), and an application on another host
-then connects with [`hoidb-client`](https://crates.io/crates/hoidb-client).
+installs (`cargo install hoie-database`), and an application on another host
+then connects with [`hoie-database-client`](https://crates.io/crates/hoie-database-client).
 
 The process's allocator stays the application's. The server's, which
 keeps database pages apart from everything else, is made its own with:
 
 ```rust
 #[global_allocator]
-static ALLOCATOR: hoidb::memory::Allocator = hoidb::memory::Allocator;
+static ALLOCATOR: hoie_database::memory::Allocator = hoie_database::memory::Allocator;
 ```
 
 The client's contract, and how what is usually said in SQL is said

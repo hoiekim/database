@@ -22,7 +22,7 @@ COPY bench bench
 ARG FEATURES=""
 
 # --locked: the dependencies are exactly those of Cargo.lock.
-RUN cargo build --release --locked -p hoidb --features "$FEATURES"
+RUN cargo build --release --locked -p hoie-database --features "$FEATURES"
 
 FROM debian:bookworm-slim
 

@@ -144,8 +144,8 @@ dependencies = [
 name = "database-bench"
 version = "0.1.0"
 dependencies = [
- "hoidb",
- "hoidb-client",
+ "hoie-database",
+ "hoie-database-client",
  "rusqlite",
  "serde_json",
  "tokio",
@@ -310,12 +310,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "hoidb"
+name = "hoie-database"
 version = "0.1.0"
 dependencies = [
- "hoidb-client",
- "hoidb-engine",
- "hoidb-protocol",
+ "hoie-database-client",
+ "hoie-database-engine",
+ "hoie-database-protocol",
  "rustls",
  "serde_json",
  "tokio",
@@ -323,10 +323,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "hoidb-client"
+name = "hoie-database-client"
 version = "0.1.0"
 dependencies = [
- "hoidb-protocol",
+ "hoie-database-protocol",
  "rustls",
  "serde_json",
  "tokio",
@@ -334,16 +334,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "hoidb-engine"
+name = "hoie-database-engine"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
- "hoidb-protocol",
+ "hoie-database-protocol",
  "serde_json",
 ]
 
 [[package]]
-name = "hoidb-protocol"
+name = "hoie-database-protocol"
 version = "0.1.0"
 dependencies = [
  "serde_json",

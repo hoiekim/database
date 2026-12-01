@@ -12,8 +12,8 @@ import unittest
 import uuid
 from typing import Any, Dict
 
-from hoidb_client import *
-from hoidb_client import ast, codec
+from hoie_database_client import *
+from hoie_database_client import ast, codec
 
 from . import describe
 

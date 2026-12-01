@@ -1,6 +1,6 @@
 [package]
-name = "hoidb-protocol"
-description = "What the hoidb client and server share: values, table definitions, queries, and how they travel"
+name = "hoie-database-protocol"
+description = "What the hoie-database client and server share: values, table definitions, queries, and how they travel"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

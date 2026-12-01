@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hoidb-client"
+name = "hoie-database-client"
 version = "0.1.0"
 description = "The Python client for the database server"
 readme = "README.md"
@@ -24,11 +24,11 @@ Repository = "https://github.com/hoiekim/database"
 Issues = "https://github.com/hoiekim/database/issues"
 
 [tool.setuptools]
-packages = ["hoidb_client"]
+packages = ["hoie_database_client"]
 
 [tool.setuptools.package-data]
-hoidb_client = ["py.typed"]
+hoie_database_client = ["py.typed"]
 
 [tool.mypy]
 strict = true
-files = ["hoidb_client"]
+files = ["hoie_database_client"]

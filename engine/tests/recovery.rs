@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use hoidb_engine::db::Database;
-use hoidb_engine::engine::{Engine, EngineOptions};
-use hoidb_engine::vfs::{MemVfs, Rng};
+use hoie_database_engine::db::Database;
+use hoie_database_engine::engine::{Engine, EngineOptions};
+use hoie_database_engine::vfs::{MemVfs, Rng};
 use database_protocol::query::*;
 use database_protocol::value::Value;
 
@@ -52,7 +52,7 @@ impl Merger {
 
 /// One random transaction of a few statements. Returns the model as it
 /// is if the transaction commits.
-fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id: &mut i64) -> Result<Option<Model>, hoidb_engine::error::Error> {
+fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id: &mut i64) -> Result<Option<Model>, hoie_database_engine::error::Error> {
     let mut after = model.clone();
     // One in three runs as a fork: without the write lock until it is
     // done, then attached, which nothing here ever prevents.
@@ -117,7 +117,7 @@ fn random_transaction(rng: &mut Rng, db: &Arc<Database>, model: &Model, next_id:
 /// power cuts it must leave no trace, and none of its pages lost.
 struct Bystander {
     rng: Rng,
-    fork: Option<(hoidb_engine::db::WriteTxn, u64)>,
+    fork: Option<(hoie_database_engine::db::WriteTxn, u64)>,
 }
 
 impl Bystander {
@@ -598,7 +598,7 @@ fn readers_keep_their_version_while_writers_go_on() {
     let mut rng = Rng::new(5);
     let mut model = Model::new();
     let mut next_id = 1;
-    let mut held: Vec<(hoidb_engine::db::ReadTxn, Model)> = Vec::new();
+    let mut held: Vec<(hoie_database_engine::db::ReadTxn, Model)> = Vec::new();
     for step in 0..300 {
         if let Some(after) = random_transaction(&mut rng, &db, &model, &mut next_id).unwrap() {
             model = after;
@@ -640,13 +640,13 @@ fn a_dump_restores_to_the_same_rows() {
         }
     }
     let mut dump = Vec::new();
-    let rows = hoidb_engine::dump::dump(&engine, &[], &|name| format!("note for {name}").into_bytes(), &mut dump).unwrap();
+    let rows = hoie_database_engine::dump::dump(&engine, &[], &|name| format!("note for {name}").into_bytes(), &mut dump).unwrap();
     assert_eq!(rows, model.len() as u64);
 
     // Into an empty server.
     let other_vfs = MemVfs::new();
     let other = open(&other_vfs);
-    let mut restore = hoidb_engine::dump::Restore::new(&other, false);
+    let mut restore = hoie_database_engine::dump::Restore::new(&other, false);
     for piece in dump.chunks(7_777) {
         restore.feed(piece).unwrap();
     }
@@ -657,7 +657,7 @@ fn a_dump_restores_to_the_same_rows() {
     verify(&other.database("test").unwrap(), &model);
 
     // Over an existing database only when told to replace it.
-    let mut refused = hoidb_engine::dump::Restore::new(&other, false);
+    let mut refused = hoie_database_engine::dump::Restore::new(&other, false);
     assert!(refused.feed(&dump).is_err());
     drop(refused);
     verify(&other.database("test").unwrap(), &model);
@@ -669,7 +669,7 @@ fn a_dump_restores_to_the_same_rows() {
         d[at] ^= 0x10;
         d
     }] {
-        let mut restore = hoidb_engine::dump::Restore::new(&engine, true);
+        let mut restore = hoie_database_engine::dump::Restore::new(&engine, true);
         let fed = restore.feed(&damaged);
         assert!(fed.is_err() || restore.finish().is_err());
         verify(&engine.database("test").unwrap(), &model);

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use common::*;
 use database_protocol::message::{decode_response, encode_request, Request, Response, PROTOCOL_VERSION};
-use hoidb::TlsConfig;
+use hoie_database::TlsConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The certificates of `protocol/fixtures/tls`: `server` and `renewed`
@@ -378,9 +378,9 @@ async fn a_greeting_whose_first_byte_is_a_handshakes_is_served_as_a_greeting() -
 async fn a_server_does_not_start_on_a_certificate_it_cannot_use() {
     let start = |certificate: PathBuf, key: PathBuf| async move {
         let dir = TempDir::new();
-        let mut config = hoidb::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+        let mut config = hoie_database::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
         config.tls = Some(TlsConfig::new(certificate, key));
-        hoidb::Server::start(config).await.err().map(|e| e.to_string())
+        hoie_database::Server::start(config).await.err().map(|e| e.to_string())
     };
     let mismatched = start(fixture("server.pem"), fixture("renewed.key")).await.expect("a key that is not the certificate's");
     assert!(mismatched.contains("TLS certificate cannot be used"), "{mismatched}");

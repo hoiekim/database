@@ -54,11 +54,11 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use database_client::{Client, Config, DbError, Moment, Rights, Tls, DEFAULT_PORT};
-use hoidb::{Server, ServerConfig, TlsConfig};
+use hoie_database::{Server, ServerConfig, TlsConfig};
 
-/// Blocks the size of a page from a pool of their own (`hoidb::memory`).
+/// Blocks the size of a page from a pool of their own (`hoie_database::memory`).
 #[global_allocator]
-static ALLOCATOR: hoidb::memory::Allocator = hoidb::memory::Allocator;
+static ALLOCATOR: hoie_database::memory::Allocator = hoie_database::memory::Allocator;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -347,7 +347,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    hoidb::memory::configure();
+    hoie_database::memory::configure();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let command = if args.is_empty() { String::new() } else { args.remove(0) };
     // Few threads, each with room for deeply nested expressions; the
