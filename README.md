@@ -11,12 +11,16 @@ query names the index it reads. That is what keeps it small: there is no
 parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
-is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` has the same
-vocabulary for TypeScript and for Python, and `docs/PROTOCOL.md` is the
-wire protocol, for writing one in any other language.
+is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
+vocabulary for TypeScript and for Python. All three are published:
+`hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
+and [PyPI](https://pypi.org/project/hoie-database-client/), and
+`@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client).
+`docs/PROTOCOL.md` is the wire protocol, for writing one in any other
+language.
 
 ```rust
-use database_client::*;
+use hoie_database_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 
@@ -74,7 +78,8 @@ db.transaction(|tx| async move {
   application the client it would have connected with, on a directory it
   holds itself: a request is then a call, with nothing encoded and no
   socket crossed, and a query is answered on the thread that asked. A
-  server can serve the same directory afterwards.
+  server can serve the same directory afterwards. The library is
+  `hoie-database` on [crates.io](https://crates.io/crates/hoie-database).
 - **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
   page cache with a fixed budget, no background work when nothing
   changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
@@ -179,12 +184,12 @@ SQLite family", has what was measured and why.
 ```text
 protocol/   values, expressions, queries, the wire format
             fixtures/vectors.json   golden vectors: messages and their bytes
-client/     the client Rust applications depend on (`database-client`)
-clients/    typescript/       the same client for Node, on node:net alone
+clients/    rust/             the client Rust applications depend on (`hoie-database-client`)
+            typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
 server/     the server and the `database` command; `Embedded`, the same
-            without a network, for an application to hold
+            without a network, for an application to hold (`hoie-database`)
 bench/      the benchmark above
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
@@ -200,13 +205,13 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
-cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
+cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 2 MB larger
 cargo test                     # everything: minutes to build, seconds to run
-cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
-DATABASE_TEST_EMBEDDED=1 cargo test -p database-server --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
-CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
-PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
-FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
+cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
+DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
+CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
+PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
+FAULT_SCRIPTS=20 cargo test -p hoie-database-engine --test faults     # and another
 ```
 
 The tests, by what they prove:

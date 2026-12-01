@@ -1,0 +1,155 @@
+name: publish
+
+# A tag publishes one language's packages, once their tests pass against
+# a real server:
+#
+#   rust-v0.1.0         on crates.io: hoie-database-client, and
+#                       hoie-database, the database held in the
+#                       application's process; with hoie-database-protocol
+#                       and hoie-database-engine, which they are built on
+#   typescript-v0.1.0   @hoie/database-client on npm
+#   python-v0.1.0       hoie-database-client on PyPI
+#
+# The version in the tag must be the packages' own (the workspace's,
+# package.json's or pyproject.toml's). Each registry takes the upload by
+# trusted publishing. crates.io and npm set that up only on a package that
+# already exists, so their first version goes up with a token (below).
+#
+# Each language has two jobs. The first tests and packages it, running every
+# build and install script it needs, with no way to publish. The second
+# holds the publishing credential and runs none of the project's code: it
+# uploads what the first one made.
+on:
+  push:
+    tags:
+      - "rust-v*"
+      - "typescript-v*"
+      - "python-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  rust-test:
+    if: startsWith(github.ref_name, 'rust-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version, test, and package
+        run: |
+          test "rust-v$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "hoie-database") | .version')" = "$GITHUB_REF_NAME"
+          cargo test --workspace --locked
+          cargo test --workspace --locked --features hoie-database/tls,database-bench/tls
+          cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
+
+  rust-publish:
+    needs: rust-test
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      FIRST_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rust-lang/crates-io-auth-action@v1
+        if: env.FIRST_TOKEN == ''
+        id: auth
+      # Built and verified by rust-test: nothing is compiled here.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.FIRST_TOKEN }}
+        run: cargo publish --locked --no-verify -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
+
+  typescript-test:
+    if: startsWith(github.ref_name, 'typescript-v')
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check the version, test, and package
+        working-directory: clients/typescript
+        run: |
+          test "typescript-v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+          npm ci
+          npm test
+          cp ../../LICENSE .
+          mkdir -p "$RUNNER_TEMP/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+
+  typescript-publish:
+    needs: typescript-test
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: npm
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish npm/*.tgz --access public
+
+  python-test:
+    if: startsWith(github.ref_name, 'python-v')
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check the version, test, and build
+        working-directory: clients/python
+        run: |
+          test "python-v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$GITHUB_REF_NAME"
+          python -m unittest discover -s tests -t .
+          cp ../../LICENSE .
+          python -m pip install build
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: clients/python/dist/
+          if-no-files-found: error
+
+  python-publish:
+    needs: python-test
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

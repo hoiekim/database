@@ -48,7 +48,7 @@ import {
 import { PASSWORD, Server, binary, fixture } from "./server.js";
 
 const path = binary();
-const skip = path === null ? "no server binary: run `cargo build -p database-server`, or set DATABASE_BIN" : false;
+const skip = path === null ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
 
 async function code(expected: ErrorCode, attempt: Promise<unknown>): Promise<DbError> {
   let caught: unknown;

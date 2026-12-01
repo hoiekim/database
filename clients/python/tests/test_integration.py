@@ -15,9 +15,9 @@ from decimal import Decimal
 from typing import Any, List, Optional
 from urllib.parse import quote
 
-from database_client import *
-from database_client import codec
-from database_client.conn import Conn
+from hoie_database_client import *
+from hoie_database_client import codec
+from hoie_database_client.conn import Conn
 
 from .server import PASSWORD, Server, fixture
 

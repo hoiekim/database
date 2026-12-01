@@ -1322,7 +1322,7 @@ optimistic transactions went: as they stood, run again, or in conflict.
 The SQLite family, on the workloads it runs:
 
 ```sh
-cargo build --release -p database-server -p database-bench --features database-bench/sqlite
+cargo build --release -p hoie-database -p database-bench --features database-bench/sqlite
 BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,sqlite,rqlite,libsql
 BENCH_WORKLOADS="session,durable insert,transfer" ./target/release/bench --only ours,embedded,sqlite   # and this database in the benchmark's process
 ./target/release/bench --only embedded   # every workload, with no server

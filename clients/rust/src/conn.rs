@@ -674,7 +674,7 @@ impl Pool {
         #[cfg(not(feature = "tls"))]
         {
             let _ = tls;
-            Err(DbError::new(ErrorCode::Connection, "this client was built without TLS and will not connect in the clear in its place: build it with the `tls` feature (database-client = { features = [\"tls\"] })"))
+            Err(DbError::new(ErrorCode::Connection, "this client was built without TLS and will not connect in the clear in its place: build it with the `tls` feature (hoie-database-client = { version = \"0.1\", features = [\"tls\"] })"))
         }
     }
 

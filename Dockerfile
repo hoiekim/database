@@ -12,7 +12,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY protocol protocol
 COPY engine engine
-COPY client client
+COPY clients/rust clients/rust
 COPY server server
 COPY bench bench
 
@@ -22,7 +22,7 @@ COPY bench bench
 ARG FEATURES=""
 
 # --locked: the dependencies are exactly those of Cargo.lock.
-RUN cargo build --release --locked -p database-server --features "$FEATURES"
+RUN cargo build --release --locked -p hoie-database --features "$FEATURES"
 
 FROM debian:bookworm-slim
 

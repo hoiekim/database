@@ -144,52 +144,12 @@ dependencies = [
 name = "database-bench"
 version = "0.1.0"
 dependencies = [
- "database-client",
- "database-server",
+ "hoie-database",
+ "hoie-database-client",
  "rusqlite",
  "serde_json",
  "tokio",
  "tokio-postgres",
-]
-
-[[package]]
-name = "database-client"
-version = "0.1.0"
-dependencies = [
- "database-protocol",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "database-engine"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "database-protocol",
- "serde_json",
-]
-
-[[package]]
-name = "database-protocol"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "database-server"
-version = "0.1.0"
-dependencies = [
- "database-client",
- "database-engine",
- "database-protocol",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
@@ -347,6 +307,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "hoie-database"
+version = "0.1.0"
+dependencies = [
+ "hoie-database-client",
+ "hoie-database-engine",
+ "hoie-database-protocol",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "hoie-database-client"
+version = "0.1.0"
+dependencies = [
+ "hoie-database-protocol",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "hoie-database-engine"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "hoie-database-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "hoie-database-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

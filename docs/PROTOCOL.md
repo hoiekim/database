@@ -1279,7 +1279,7 @@ The vectors are of one version, and stay so when the crate moves to a
 later one: a later server must still read and write every message of
 this version as the file has it. To change what a version's messages
 are (which a released version never should): change `protocol/`, run
-`PROTOCOL_VECTORS=write cargo test -p database-protocol --test vectors`,
+`PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors`,
 and update this document and the clients until every test passes again.
 
 ## Two messages, byte by byte

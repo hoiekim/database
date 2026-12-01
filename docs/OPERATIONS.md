@@ -97,15 +97,15 @@ connections in the clear.
 half as large again, so an ordinary build is without it:
 
 ```sh
-cargo build --release -p database-server --features tls
+cargo build --release -p hoie-database --features tls
 docker build --build-arg FEATURES=tls -t database .
 ```
 
 A server built without it, and given a certificate, does not start: it
 says `this server was built without TLS` and how it is built with, and
 does not serve in the clear what it was asked to encrypt. The same
-feature is the Rust client's (`database-client = { features = ["tls"]
-}`), which without it refuses a URL that asks for TLS; the TypeScript
+feature is the Rust client's (`hoie-database-client = { version = "0.1", features =
+["tls"] }`), which without it refuses a URL that asks for TLS; the TypeScript
 and Python clients use their platform's TLS and are always able.
 
 ```sh

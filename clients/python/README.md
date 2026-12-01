@@ -3,8 +3,12 @@
 A synchronous client for the database server, on the standard library
 alone: no dependency to install, nothing compiled. Python 3.9 or later.
 
+```sh
+pip install hoie-database-client
+```
+
 ```python
-from database_client import *
+from hoie_database_client import *
 
 db = Client.connect("database://shop:secret@database:5454")
 
@@ -191,7 +195,7 @@ role create|grant|revoke|drop ...`).
 ## Tests
 
 ```sh
-cargo build -p database-server --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
 cd clients/python
 python -m unittest discover -s tests -t .
 ```
