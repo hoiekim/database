@@ -123,7 +123,8 @@ jobs:
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish npm/*.tgz --access public
+        # `./`: without it npm reads `npm/<name>.tgz` as a GitHub repository.
+        run: npm publish ./npm/*.tgz --access public
 
   python-test:
     if: startsWith(github.ref_name, 'python-v')
@@ -311,8 +312,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for package in npm/hoie-database-[a-z]*.tgz; do npm publish "$package" --access public; done
-          npm publish npm/hoie-database-[0-9]*.tgz --access public
+          for package in ./npm/hoie-database-[a-z]*.tgz; do npm publish "$package" --access public; done
+          npm publish ./npm/hoie-database-[0-9]*.tgz --access public
 
   # A wheel for each platform, for every Python from 3.9 on, built on
   # Linux in a manylinux image; tested where the runner can load it. The
