@@ -207,6 +207,15 @@ of a later protocol version than it greets with. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
+## In the application's process
+
+The package `@hoie/database` holds the database in the application's own process
+and gives this client of it (`bindings/node` in the repository). It
+does so with `Client.connect(config, connector)`: the connector opens a
+`Transport` for each of the client's connections, which answers the
+frames the client writes as a server would, and the address in
+`config` is not used.
+
 ## Tests
 
 ```sh
@@ -226,4 +235,7 @@ npm test
   server, in the clear and under TLS with the certificates of
   `protocol/fixtures/tls`, and connecting as a role (the roles themselves
   are made with the server binary's `database role` commands). Skipped if
-  no server binary is found; `DATABASE_BIN` names one.
+  no server binary is found; `DATABASE_BIN` names one. With
+  `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
+  in the test's process by the package `@hoie/database`, built in `bindings/node`,
+  but for those about what only a server has.

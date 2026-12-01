@@ -9,22 +9,35 @@ name: publish
 #                       and hoie-database-engine, which they are built on
 #   typescript-v0.1.0   @hoie/database-client on npm
 #   python-v0.1.0       hoie-database-client on PyPI
+#   embedded-node-v0.1.0     @hoie/database on npm, the database held in a
+#                            Node application's process, with a package of
+#                            its native module for each platform
+#                            (@hoie/database-linux-x64-gnu, ...)
+#   embedded-python-v0.1.0   hoie-database on PyPI, the same for Python: a
+#                            wheel for each platform, and the source
 #
 # The version in the tag must be the packages' own (the workspace's,
 # package.json's or pyproject.toml's). Each registry takes the upload by
 # trusted publishing. crates.io and npm set that up only on a package that
 # already exists, so their first version goes up with a token (below).
+# The embedded packages depend on the client (@hoie/database-client on
+# npm, at the version
+# of clients/typescript; hoie-database-client on PyPI, as
+# bindings/python/pyproject.toml says), which is to be published first.
 #
 # Each language has two jobs. The first tests and packages it, running every
 # build and install script it needs, with no way to publish. The second
 # holds the publishing credential and runs none of the project's code: it
-# uploads what the first one made.
+# uploads what the first one made. The embedded packages are built and
+# tested on each platform by jobs of the first kind.
 on:
   push:
     tags:
       - "rust-v*"
       - "typescript-v*"
       - "python-v*"
+      - "embedded-node-v*"
+      - "embedded-python-v*"
 
 permissions:
   contents: read
@@ -149,6 +162,244 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: python-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  # The native module, built and tested where it is to run. On Linux it is
+  # built in an image with an older C library (that of Node 20's own
+  # binaries), so that it loads wherever Node does; it is tested on the
+  # runner. The module for Intel Macs is built on Apple silicon, where it
+  # cannot be loaded, so it is built and not tested.
+  embedded-node-test:
+    if: startsWith(github.ref_name, 'embedded-node-v')
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_aarch64
+          - platform: darwin-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+          - platform: darwin-x64
+            runner: macos-14
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the module (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work -e TARGET "$IMAGE" bash -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            . "$HOME/.cargo/env"
+            cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-node --target "$TARGET"'
+          cp "bindings/target/$TARGET/release/libhoie_database_node.so" "bindings/node/npm/$PLATFORM/hoie-database.$PLATFORM.node"
+      - name: Build the module (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-node --target "$TARGET"
+          cp "bindings/target/$TARGET/release/libhoie_database_node.dylib" "bindings/node/npm/$PLATFORM/hoie-database.$PLATFORM.node"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        if: matrix.platform != 'darwin-x64'
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+        run: |
+          (cd clients/typescript && npm ci && npm run build)
+          cd bindings/node
+          npm ci
+          cp "npm/$PLATFORM/hoie-database.$PLATFORM.node" .
+          npm test
+          cd ../../clients/typescript
+          npm test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-module-${{ matrix.platform }}
+          path: bindings/node/npm/${{ matrix.platform }}/hoie-database.${{ matrix.platform }}.node
+          if-no-files-found: error
+
+  # The package of each platform's module, and the package that depends on
+  # them and on the client; installed from the tarballs, as an
+  # application would install them, before any is published.
+  embedded-node-pack:
+    needs: embedded-node-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: node-module-*
+          path: ${{ runner.temp }}/modules
+      - name: Check the versions, and pack
+        working-directory: bindings/node
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test "embedded-node-v$version" = "$GITHUB_REF_NAME"
+          mkdir -p "$RUNNER_TEMP/npm"
+          for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
+            test "$(node -p "require('./npm/$platform/package.json').version")" = "$version"
+            test "$(node -p "require('./package.json').optionalDependencies['@hoie/database-$platform']")" = "$version"
+            cp "$RUNNER_TEMP/modules/node-module-$platform/hoie-database.$platform.node" "npm/$platform/"
+            cp ../../LICENSE "npm/$platform/"
+            npm pack "./npm/$platform" --pack-destination "$RUNNER_TEMP/npm"
+          done
+          (cd ../../clients/typescript && npm ci && npm run build && npm pack --pack-destination "$RUNNER_TEMP")
+          npm ci
+          npm run build
+          npm pkg set "dependencies.@hoie/database-client=^$(node -p 'require("../../clients/typescript/package.json").version')"
+          cp ../../LICENSE .
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
+      - name: Install the packages, and use them
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir application && cd application
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund ../hoie-database-client-*.tgz ../npm/hoie-database-linux-x64-gnu-*.tgz ../npm/hoie-database-[0-9]*.tgz
+          node --input-type=module -e '
+            import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database";
+            const here = await open("data");
+            const db = await here.database("shop");
+            await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+            await db.insert(Insert.into("t").set("id", 1));
+            if ((await db.query(Query.table("t"))).length !== 1) throw new Error("the row is not there");
+            await here.close();
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-embedded
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+
+  embedded-node-publish:
+    needs: embedded-node-pack
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-embedded
+          path: npm
+      # The platforms' packages first: the one that names them comes last.
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for package in npm/hoie-database-[a-z]*.tgz; do npm publish "$package" --access public; done
+          npm publish npm/hoie-database-[0-9]*.tgz --access public
+
+  # A wheel for each platform, for every Python from 3.9 on, built on
+  # Linux in a manylinux image; tested where the runner can load it. The
+  # wheel for Intel Macs is built on Apple silicon, and not tested.
+  embedded-python-test:
+    if: startsWith(github.ref_name, 'embedded-python-v')
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64 }
+          - { runner: macos-14, target: aarch64 }
+          - { runner: macos-14, target: x86_64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Check the version
+        working-directory: bindings/python
+        run: |
+          test "embedded-python-v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$GITHUB_REF_NAME"
+          cp ../../LICENSE .
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          args: --release --locked --out dist
+      - name: Test
+        if: runner.os == 'Linux' || matrix.target == 'aarch64'
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+        run: |
+          python -m pip install --no-deps bindings/python/dist/*.whl
+          cd bindings/python
+          PYTHONPATH=../../clients/python python -m unittest discover -s tests -t .
+          cd ../../clients/python
+          python -m unittest discover -s tests -t .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-embedded-${{ runner.os }}-${{ matrix.target }}
+          path: bindings/python/dist/*.whl
+          if-no-files-found: error
+
+  # The source, for a platform without a wheel: a wheel is built from it
+  # alone, as pip would build one, and tested.
+  embedded-python-source:
+    if: startsWith(github.ref_name, 'embedded-python-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the source, a wheel from it, and test
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+        run: |
+          cp LICENSE bindings/python/
+          python -m pip install "maturin>=1.9,<2"
+          (cd bindings/python && maturin sdist --out dist)
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheel" bindings/python/dist/*.tar.gz
+          python -m pip install --no-deps "$RUNNER_TEMP"/wheel/*.whl
+          cd bindings/python
+          PYTHONPATH=../../clients/python python -m unittest discover -s tests -t .
+          cd ../../clients/python
+          python -m unittest discover -s tests -t .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-embedded-source
+          path: bindings/python/dist/*.tar.gz
+          if-no-files-found: error
+
+  embedded-python-publish:
+    needs: [embedded-python-test, embedded-python-source]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-embedded-*
+          merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:

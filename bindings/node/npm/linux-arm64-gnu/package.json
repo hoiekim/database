@@ -1,0 +1,27 @@
+{
+  "name": "@hoie/database-linux-arm64-gnu",
+  "version": "0.1.0",
+  "description": "The native module of @hoie/database for Linux on ARM64, with the GNU C library",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hoiekim/database.git",
+    "directory": "bindings/node/npm/linux-arm64-gnu"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "main": "hoie-database.linux-arm64-gnu.node",
+  "files": [
+    "hoie-database.linux-arm64-gnu.node"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

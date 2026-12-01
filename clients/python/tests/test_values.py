@@ -154,7 +154,7 @@ class ValueMapping(unittest.TestCase):
 class FakeConn:
     """Stands in for a connection where only the pool's bookkeeping is tested."""
 
-    def __init__(self, config: Config, context: object = None) -> None:
+    def __init__(self, config: Config, context: object = None, connector: object = None) -> None:
         self.broken = False
         self.closed = False
 

@@ -4,3 +4,4 @@ target
 docs
 clients/typescript
 clients/python
+bindings
