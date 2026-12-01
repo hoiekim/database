@@ -2,16 +2,19 @@
 //! client of the directory does what a client of a server does, with the
 //! same answers and the same promises, on a runtime of several threads
 //! or of one; what it commits is there when the directory is opened
-//! again, by the application or by a server; and one process has the
-//! directory at a time.
+//! again, by the application or by a server; one process has the
+//! directory at a time; and a client in another language, handed its
+//! connections in place of sockets, is answered as a server answers it.
 
 mod common;
 use common::*;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use hoie_database::{Embedded, Server, ServerConfig};
+use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use hoidb::{Embedded, Server, ServerConfig};
 
 /// The directory opened as a test opens it: commits do not wait for the
 /// disk, but for the tests that are about what a commit survives.
@@ -388,5 +391,58 @@ async fn a_statement_to_be_logged_if_slow_is_answered_the_same() -> DbResult<()>
     db.create_table(accounts()).await?;
     db.insert(Insert::into("accounts").set("id", 1).set("balance", 10)).await?;
     assert_eq!(db.execute(&Prepared::new(Query::table("accounts").key([param(0)])), [1]).await?.one()?.get::<i64>("balance")?, 10);
+    Ok(())
+}
+
+fn hello(version: u32, database: &str) -> Request {
+    Request::Hello { version, database: database.to_string(), password: String::new(), client: "another language".to_string() }
+}
+
+// A client in another language is handed connections of the directory in
+// place of sockets (`Embedded::local`). It greets as it would greet a
+// server, and is answered in the version of the protocol it greeted with:
+// a client older than a column's flags is described the column without
+// them, and one older than the way a query took is told nothing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_version() -> DbResult<()> {
+    let dir = TempDir::new();
+    let here = open(&dir, false).await;
+    let db = here.database("shop").await?;
+    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text).keep_start(64)).primary_key(["id"])).await?;
+    let local = here.local("shop").await?;
+    for version in OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION {
+        let mut conn = local.connect()?;
+        let greeted = conn.call(hello(version, "shop"), Duration::ZERO).await?;
+        assert!(matches!(greeted[..], [Response::Hello { version: PROTOCOL_VERSION, .. }]), "{greeted:?}");
+        let described = conn.call(Request::Describe, Duration::ZERO).await?;
+        let [Response::Tables(tables)] = &described[..] else { panic!("{described:?}") };
+        assert_eq!(tables[0].columns[1].keep_start, if version >= COLUMN_FLAGS_VERSION { 64 } else { 0 }, "version {version}");
+        // `Explain` is a request of version 4 on.
+        if version >= 4 {
+            let explained = conn.call(Request::Explain(Box::new(Request::Query(Query::table("notes")))), Duration::ZERO).await?;
+            let [Response::Rows { set, .. }] = &explained[..] else { panic!("{explained:?}") };
+            assert_eq!(set.columns.len(), if version >= CHOSEN_WAY_VERSION { 5 } else { 4 }, "version {version}");
+        }
+    }
+    // Refused as a server refuses a greeting: a version it does not
+    // speak. And a greeting that names another database than the one
+    // the connection is to, or a role of it: whoever holds the directory
+    // is its owner.
+    let mut conn = local.connect()?;
+    for (version, database, refused) in [
+        (OLDEST_PROTOCOL_VERSION - 1, "shop", ErrorCode::ProtocolMismatch),
+        (PROTOCOL_VERSION + 1, "shop", ErrorCode::ProtocolMismatch),
+        (PROTOCOL_VERSION, "other", ErrorCode::InvalidRequest),
+        (PROTOCOL_VERSION, "shop/reader", ErrorCode::InvalidRequest),
+        (PROTOCOL_VERSION, "", ErrorCode::InvalidRequest),
+    ] {
+        assert_eq!(conn.call(hello(version, database), Duration::ZERO).await.unwrap_err().code, refused, "{version} {database:?}");
+    }
+    // On no database, for administering, the greeting names none.
+    let mut admin = here.local_admin().connect()?;
+    assert_eq!(admin.call(hello(PROTOCOL_VERSION, "shop"), Duration::ZERO).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(matches!(admin.call(hello(OLDEST_PROTOCOL_VERSION, ""), Duration::ZERO).await?[..], [Response::Hello { .. }]));
+    let listed = admin.call(Request::Admin(Admin::ListDatabases), Duration::ZERO).await?;
+    assert!(matches!(&listed[..], [Response::Names(names)] if names == &["shop"]), "{listed:?}");
     Ok(())
 }
