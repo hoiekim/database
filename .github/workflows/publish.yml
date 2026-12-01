@@ -1,62 +1,135 @@
 name: publish
 
-# A tag publishes one language's packages, once their tests pass against
-# a real server:
+# A push to main publishes every package whose version is not on its
+# registry yet, once its tests pass against a real server. A release is a
+# pull request that raises a version; merged, it publishes. The packages:
 #
-#   rust-v0.1.0         on crates.io: hoie-database-client, and
-#                       hoie-database, the database held in the
-#                       application's process; with hoie-database-protocol
-#                       and hoie-database-engine, which they are built on
-#   typescript-v0.1.0   @hoie/database-client on npm
-#   python-v0.1.0       hoie-database-client on PyPI
-#   embedded-node-v0.1.0     @hoie/database on npm, the database held in a
-#                            Node application's process, with a package of
-#                            its native module for each platform
-#                            (@hoie/database-linux-x64-gnu, ...)
-#   embedded-python-v0.1.0   hoie-database on PyPI, the same for Python: a
-#                            wheel for each platform, and the source
+#   rust              on crates.io: hoie-database-client, and
+#                     hoie-database, the database held in the
+#                     application's process; with hoie-database-protocol
+#                     and hoie-database-engine, which they are built on
+#                     (the workspace's version, in Cargo.toml)
+#   typescript        @hoie/database-client on npm (clients/typescript)
+#   python            hoie-database-client on PyPI (clients/python)
+#   embedded-node     @hoie/database on npm, the database held in a Node
+#                     application's process, with a package of its native
+#                     module for each platform (@hoie/database-linux-x64-gnu,
+#                     ...) (bindings/node)
+#   embedded-python   hoie-database on PyPI, the same for Python: a wheel
+#                     for each platform, and the source (bindings/python)
 #
-# The version in the tag must be the packages' own (the workspace's,
-# package.json's or pyproject.toml's). Each registry takes the upload by
-# trusted publishing. crates.io and npm set that up only on a package that
-# already exists, so their first version goes up with a token (below).
-# The embedded packages depend on the client (@hoie/database-client on
-# npm, at the version
-# of clients/typescript; hoie-database-client on PyPI, as
-# bindings/python/pyproject.toml says), which is to be published first.
+# After an upload, the run tags the commit `<package>-v<version>`
+# (`typescript-v0.1.1`), as the record of what was published from where. A
+# run that failed is run again from the Actions tab ("Run workflow" on
+# main; on another branch it publishes nothing), or by the next push: it
+# publishes what is still missing, and skips what is already up.
 #
-# Each language has two jobs. The first tests and packages it, running every
-# build and install script it needs, with no way to publish. The second
-# holds the publishing credential and runs none of the project's code: it
-# uploads what the first one made. The embedded packages are built and
-# tested on each platform by jobs of the first kind.
+# Each registry takes the upload by trusted publishing. crates.io and npm
+# set that up only on a package that already exists, so a new package's
+# first version goes up with a token (below). The embedded packages
+# depend on the client (@hoie/database-client on npm, at the version of
+# clients/typescript; hoie-database-client on PyPI, as
+# bindings/python/pyproject.toml says): an embedded package publishes
+# only once its client is up, already or from the same run.
+#
+# Each package has two kinds of job. The first tests and packages it,
+# running every build and install script it needs, with no way to
+# publish. The second holds the publishing credential and runs none of the
+# project's code: it uploads what the first one made. The embedded
+# packages are built and tested on each platform by jobs of the first
+# kind.
 on:
   push:
-    tags:
-      - "rust-v*"
-      - "typescript-v*"
-      - "python-v*"
-      - "embedded-node-v*"
-      - "embedded-python-v*"
+    branches: [main]
+  workflow_dispatch:
+
+# One run at a time, so two merges never upload the same version at once.
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
+  # Which packages have a version their registry does not have yet. It
+  # reads the manifests as data and asks the registries; it runs none of
+  # the project's code. A registry that answers anything but "there" or
+  # "not there" fails the run, rather than publish or skip on a guess.
+  plan:
+    # "Run workflow" can name any branch: only main's commits publish.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      typescript: ${{ steps.plan.outputs.typescript }}
+      python: ${{ steps.plan.outputs.python }}
+      embedded-node: ${{ steps.plan.outputs.embedded-node }}
+      embedded-python: ${{ steps.plan.outputs.embedded-python }}
+      rust-version: ${{ steps.plan.outputs.rust-version }}
+      typescript-version: ${{ steps.plan.outputs.typescript-version }}
+      python-version: ${{ steps.plan.outputs.python-version }}
+      embedded-node-version: ${{ steps.plan.outputs.embedded-node-version }}
+      embedded-python-version: ${{ steps.plan.outputs.embedded-python-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        # With `shell: bash` the runner adds `-o pipefail`, so a registry's
+        # bad answer inside the block below fails the step.
+        shell: bash
+        run: |
+          toml() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb"))
+          for k in sys.argv[2].split("."): d = d[k]
+          print(d)' "$1" "$2"; }
+          # 200: that version is up. 404: it is not. Anything else stops the run.
+          missing() {
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "$1")
+            case "$code" in
+              200) return 1 ;;
+              404) return 0 ;;
+              *) echo "::error::$1 answered $code" >&2; exit 1 ;;
+            esac
+          }
+          rust=$(toml Cargo.toml workspace.package.version)
+          typescript=$(jq -r .version clients/typescript/package.json)
+          python=$(toml clients/python/pyproject.toml project.version)
+          embedded_node=$(jq -r .version bindings/node/package.json)
+          embedded_python=$(toml bindings/python/pyproject.toml project.version)
+          {
+            echo "rust-version=$rust"
+            echo "typescript-version=$typescript"
+            echo "python-version=$python"
+            echo "embedded-node-version=$embedded_node"
+            echo "embedded-python-version=$embedded_python"
+            r=false
+            for crate in hoie-database-protocol hoie-database-client hoie-database-engine hoie-database; do
+              missing "https://crates.io/api/v1/crates/$crate/$rust" && r=true
+            done
+            echo "rust=$r"
+            missing "https://registry.npmjs.org/@hoie%2fdatabase-client/$typescript" && echo typescript=true || echo typescript=false
+            missing "https://pypi.org/pypi/hoie-database-client/$python/json" && echo python=true || echo python=false
+            n=false
+            for package in database database-linux-x64-gnu database-linux-arm64-gnu database-darwin-x64 database-darwin-arm64; do
+              missing "https://registry.npmjs.org/@hoie%2f$package/$embedded_node" && n=true
+            done
+            echo "embedded-node=$n"
+            missing "https://pypi.org/pypi/hoie-database/$embedded_python/json" && echo embedded-python=true || echo embedded-python=false
+          } | tee -a "$GITHUB_OUTPUT"
+
   rust-test:
-    if: startsWith(github.ref_name, 'rust-v')
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check the version, test, and package
+      - name: Test, and package
         run: |
-          test "rust-v$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "hoie-database") | .version')" = "$GITHUB_REF_NAME"
           cargo test --workspace --locked
           cargo test --workspace --locked --features hoie-database/tls,database-bench/tls
           cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
 
   rust-publish:
-    needs: rust-test
+    needs: [plan, rust-test]
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -69,14 +142,26 @@ jobs:
       - uses: rust-lang/crates-io-auth-action@v1
         if: env.FIRST_TOKEN == ''
         id: auth
-      # Built and verified by rust-test: nothing is compiled here.
+      # Built and verified by rust-test: nothing is compiled here. Each
+      # crate in the order they depend on each other, skipping one a run
+      # cut short already published.
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.FIRST_TOKEN }}
-        run: cargo publish --locked --no-verify -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
+          VERSION: ${{ needs.plan.outputs.rust-version }}
+        run: |
+          for crate in hoie-database-protocol hoie-database-client hoie-database-engine hoie-database; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "https://crates.io/api/v1/crates/$crate/$VERSION")
+            case "$code" in
+              200) echo "$crate $VERSION is already up" ;;
+              404) cargo publish --locked --no-verify -p "$crate" ;;
+              *) echo "::error::crates.io answered $code for $crate"; exit 1 ;;
+            esac
+          done
 
   typescript-test:
-    if: startsWith(github.ref_name, 'typescript-v')
+    needs: plan
+    if: needs.plan.outputs.typescript == 'true'
     runs-on: ubuntu-latest
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
@@ -87,10 +172,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check the version, test, and package
+      - name: Test, and package
         working-directory: clients/typescript
         run: |
-          test "typescript-v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
           npm ci
           npm test
           cp ../../LICENSE .
@@ -127,7 +211,8 @@ jobs:
         run: npm publish ./npm/*.tgz --access public
 
   python-test:
-    if: startsWith(github.ref_name, 'python-v')
+    needs: plan
+    if: needs.plan.outputs.python == 'true'
     runs-on: ubuntu-latest
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
@@ -138,10 +223,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Check the version, test, and build
+      - name: Test, and build
         working-directory: clients/python
         run: |
-          test "python-v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$GITHUB_REF_NAME"
           python -m unittest discover -s tests -t .
           cp ../../LICENSE .
           python -m pip install build
@@ -167,6 +251,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true
 
   # The native module, built and tested where it is to run. On Linux it is
   # built in an image with an older C library (that of Node 20's own
@@ -174,7 +259,8 @@ jobs:
   # runner. The module for Intel Macs is built on Apple silicon, where it
   # cannot be loaded, so it is built and not tested.
   embedded-node-test:
-    if: startsWith(github.ref_name, 'embedded-node-v')
+    needs: plan
+    if: needs.plan.outputs.embedded-node == 'true'
     strategy:
       matrix:
         include:
@@ -253,7 +339,6 @@ jobs:
         working-directory: bindings/node
         run: |
           version=$(node -p 'require("./package.json").version')
-          test "embedded-node-v$version" = "$GITHUB_REF_NAME"
           mkdir -p "$RUNNER_TEMP/npm"
           for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
             test "$(node -p "require('./npm/$platform/package.json').version")" = "$version"
@@ -289,8 +374,12 @@ jobs:
           path: ${{ runner.temp }}/npm/*.tgz
           if-no-files-found: error
 
+  # Only once its client is up: already, or published by this run. A
+  # client whose tests failed leaves its publish job "skipped" too, so the
+  # plan says which of the two a skip is.
   embedded-node-publish:
-    needs: embedded-node-pack
+    needs: [plan, embedded-node-pack, typescript-publish]
+    if: ${{ !cancelled() && needs.embedded-node-pack.result == 'success' && (needs.plan.outputs.typescript == 'false' || needs.typescript-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -308,18 +397,24 @@ jobs:
           name: npm-embedded
           path: npm
       # The platforms' packages first: the one that names them comes last.
+      # One a run cut short already published is skipped.
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for package in ./npm/hoie-database-[a-z]*.tgz; do npm publish "$package" --access public; done
-          npm publish ./npm/hoie-database-[0-9]*.tgz --access public
+          for package in ./npm/hoie-database-[a-z]*.tgz ./npm/hoie-database-[0-9]*.tgz; do
+            name=$(tar -xzOf "$package" package/package.json | jq -r .name)
+            version=$(tar -xzOf "$package" package/package.json | jq -r .version)
+            if npm view "$name@$version" version > /dev/null 2>&1; then echo "$name $version is already up"; continue; fi
+            npm publish "$package" --access public
+          done
 
   # A wheel for each platform, for every Python from 3.9 on, built on
   # Linux in a manylinux image; tested where the runner can load it. The
   # wheel for Intel Macs is built on Apple silicon, and not tested.
   embedded-python-test:
-    if: startsWith(github.ref_name, 'embedded-python-v')
+    needs: plan
+    if: needs.plan.outputs.embedded-python == 'true'
     strategy:
       matrix:
         include:
@@ -333,11 +428,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Check the version
+      - name: The license, into the package
         working-directory: bindings/python
-        run: |
-          test "embedded-python-v$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')" = "$GITHUB_REF_NAME"
-          cp ../../LICENSE .
+        run: cp ../../LICENSE .
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -363,7 +456,8 @@ jobs:
   # The source, for a platform without a wheel: a wheel is built from it
   # alone, as pip would build one, and tested.
   embedded-python-source:
-    if: startsWith(github.ref_name, 'embedded-python-v')
+    needs: plan
+    if: needs.plan.outputs.embedded-python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -389,8 +483,10 @@ jobs:
           path: bindings/python/dist/*.tar.gz
           if-no-files-found: error
 
+  # Only once its client is up, as for Node.
   embedded-python-publish:
-    needs: [embedded-python-test, embedded-python-source]
+    needs: [plan, embedded-python-test, embedded-python-source, python-publish]
+    if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -405,3 +501,32 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true
+
+  # The record: each package published by this run gets the tag
+  # `<package>-v<version>` on the commit it was built from. It runs only
+  # git, and a tag pushed with this run's token starts no other workflow.
+  tag:
+    needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag what was published
+        env:
+          PUBLISHED: >-
+            rust-v${{ needs.plan.outputs.rust-version }}=${{ needs.rust-publish.result }}
+            typescript-v${{ needs.plan.outputs.typescript-version }}=${{ needs.typescript-publish.result }}
+            python-v${{ needs.plan.outputs.python-version }}=${{ needs.python-publish.result }}
+            embedded-node-v${{ needs.plan.outputs.embedded-node-version }}=${{ needs.embedded-node-publish.result }}
+            embedded-python-v${{ needs.plan.outputs.embedded-python-version }}=${{ needs.embedded-python-publish.result }}
+        run: |
+          for entry in $PUBLISHED; do
+            tag=${entry%%=*}
+            [ "${entry#*=}" = success ] || continue
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then echo "$tag exists"; continue; fi
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag"
+          done
