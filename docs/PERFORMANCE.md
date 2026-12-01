@@ -77,87 +77,84 @@ Four cores:
 
 | Workload | this, per second | median | Postgres 16, per second | median | this ÷ Postgres, of medians |
 |---|---:|---:|---:|---:|---:|
-| bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections), statements | 17.5-18.7 (6) | 17.9 | 11.2-12.6 (6) | 12.1 | 1.48× |
-| session lookup with user (1 connection) | 17,341-18,832 (6) | 17,854 | 12,357-17,299 (6) | 16,072 | 1.11× |
-| session lookup with user (16 connections) | 76,312-80,506 (6) | 78,084 | 64,541-74,885 (6) | 71,494 | 1.09× |
-| durable insert (1 connection) | 2,173-4,004 (6) | 3,308 | 2,163-3,592 (6) | 3,072 | 1.08× |
-| durable insert (16 connections) | 9,589-22,116 (6) | 18,546 | 15,530-21,163 (6) | 19,184 | 0.97× |
-| rate-limit upsert, durable (8 connections) | 12,065-15,779 (6) | 14,822 | 9,140-15,564 (6) | 12,851 | 1.15× |
-| rate-limit upsert, unlogged (8 connections) | 40,436-49,953 (6) | 45,930 | 37,619-49,855 (6) | 43,630 | 1.05× |
-| mailbox page: newest 50 of 5,000 (4 connections) | 12,543-14,787 (6) | 13,434 | 9,036-11,554 (6) | 10,109 | 1.33× |
-| flag update by key (4 connections) | 7,056-8,716 (6) | 7,888 | 2,724-4,153 (6) | 3,149 | 2.50× |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 4,391-6,732 (6) | 6,029 | 4,702-6,628 (6) | 5,937 | 1.02× |
-| transfer transaction, all into one account (8 connections) | 894-1,156 (6) | 1,100 | 847-1,160 (6) | 978 | 1.13× |
-| count unread of a user's 5,000 mails (4 connections) | 359-398 (6) | 382 | 131-147 (6) | 138 | 2.76× |
-| full-text search, top 20 (4 connections) | 4,750-6,086 (6) | 5,361 | 1,449-2,032 (6) | 1,827 | 2.93× |
-| transfer sent whole, as one request (8 connections) | 5,682-13,262 (6) | 11,970 | 8,000-11,063 (6) | 9,112 | 1.31× |
-| transfer sent whole, all into one account (8 connections) | 6,796-12,889 (6) | 11,760 | 1,479-2,151 (6) | 1,720 | 6.84× |
+| bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections), statements | 17.9-19.3 (6) | 18.4 | 11.0-12.6 (6) | 12.2 | 1.50× |
+| session lookup with user (1 connection) | 19,985-22,245 (6) | 21,168 | 17,578-18,759 (6) | 18,498 | 1.14× |
+| session lookup with user (16 connections) | 88,822-100,954 (6) | 90,334 | 85,220-91,494 (6) | 87,816 | 1.03× |
+| durable insert (1 connection) | 2,854-5,433 (6) | 4,528 | 4,375-5,728 (6) | 4,856 | 0.93× |
+| durable insert (16 connections) | 18,978-29,333 (6) | 26,266 | 23,796-27,553 (6) | 26,344 | 1.00× |
+| rate-limit upsert, durable (8 connections) | 18,761-22,355 (6) | 20,518 | 14,792-18,584 (6) | 18,222 | 1.13× |
+| rate-limit upsert, unlogged (8 connections) | 54,444-59,632 (6) | 57,564 | 50,141-61,056 (6) | 57,734 | 1.00× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 13,012-16,187 (6) | 15,246 | 11,258-12,048 (6) | 11,608 | 1.31× |
+| flag update by key (4 connections) | 9,719-12,810 (6) | 10,303 | 3,321-4,513 (6) | 4,189 | 2.46× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 6,358-8,444 (6) | 7,750 | 4,641-8,223 (6) | 6,934 | 1.12× |
+| transfer transaction, all into one account (8 connections) | 1,676-2,134 (6) | 1,936 | 1,467-1,670 (6) | 1,563 | 1.24× |
+| count unread of a user's 5,000 mails (4 connections) | 418-502 (6) | 438 | 182-193 (6) | 184 | 2.38× |
+| full-text search, top 20 (4 connections) | 4,209-7,116 (6) | 6,212 | 961-2,064 (6) | 1,392 | 4.46× |
+| transfer sent whole, as one request (8 connections) | 9,523-19,660 (6) | 15,600 | 12,306-14,490 (6) | 13,641 | 1.14× |
+| transfer sent whole, all into one account (8 connections) | 12,504-18,917 (6) | 16,242 | 2,192-2,932 (6) | 2,595 | 6.26× |
 
 | | this | Postgres 16 |
 |---|---:|---:|
-| Memory when idle, before any request | 3.5-3.8 MB | 46.2-46.3 MB |
-| Memory after the run | 45.8-51.5 MB | 155-161 MB |
-| Most memory held during the run | 85.0-90.2 MB | 155-161 MB |
-| CPU time for the whole run | 61.1-64.6 s | 138-158 s |
-| Data files on disk after a checkpoint | 928-956 MB | 1,142-1,146 MB |
+| Memory when idle, before any request | 3.6-3.7 MB | 45.9-46.1 MB |
+| Memory after the run | 33.5-54.8 MB | 155-159 MB |
+| Most memory held during the run | 86.2-91.8 MB | 155-159 MB |
+| CPU time for the whole run | 58.3-61.3 s | 134-147 s |
+| Data files on disk after a checkpoint | 904-980 MB | 1,153-1,177 MB |
 | Log files on disk after a checkpoint | 0 MB | 1,024 MB |
-
-The server's memory when idle is as it has been since it was built as
-one unit ("Footprint"); in the runs of this table it was 4.2 to 4.3 MB.
-The other figures, and the server's rates in the table above, are those
-runs'. What the same change did to them is set out there, from runs of
-the server before it and after: its rates between where they were and a
-tenth above, workload by workload, a few per cent less CPU for a run,
-and the rest within what one run differs from the next. Postgres was not
-run again beside it, so the ratios stand as they were measured: the
-change moves them, if at all, toward this server.
 
 One CPU and 256 MB:
 
 | Workload | this, per second | median | Postgres 16, per second | median | this ÷ Postgres, of medians |
 |---|---:|---:|---:|---:|---:|
-| bulk load, statements | 8.3-8.7 (5) | 8.5 | 3.6-3.7 (2) | 3.7 | 2.33× |
-| session lookup with user (1 connection) | 15,790-18,904 (5) | 17,308 | 15,106-16,050 (2) | 15,578 | 1.11× |
-| session lookup with user (16 connections) | 40,045-53,443 (5) | 48,142 | 19,307-20,641 (2) | 19,974 | 2.41× |
-| durable insert (1 connection) | 2,626-5,121 (5) | 3,874 | 3,943-4,145 (2) | 4,044 | 0.96× |
-| durable insert (16 connections) | 18,978-26,237 (5) | 21,414 | 12,346-13,100 (2) | 12,723 | 1.68× |
-| rate-limit upsert, durable (8 connections) | 12,678-22,360 (5) | 20,643 | 10,139-11,861 (2) | 11,000 | 1.88× |
-| rate-limit upsert, unlogged (8 connections) | 39,133-44,151 (5) | 42,909 | 20,475-20,974 (2) | 20,724 | 2.07× |
-| mailbox page (4 connections) | 8,791-11,061 (5) | 10,253 | 4,426-4,472 (2) | 4,449 | 2.30× |
-| flag update by key (4 connections) | 6,004-7,620 (5) | 6,892 | 1,170-1,491 (2) | 1,330 | 5.18× |
-| transfer transaction (8 connections) | 3,670-4,954 (5) | 4,540 | 3,333-3,801 (2) | 3,567 | 1.27× |
-| transfer transaction, all into one account (8 connections) | 1,450-1,759 (5) | 1,570 | 1,472-1,518 (2) | 1,495 | 1.05× |
-| count unread (4 connections) | 134-142 (5) | 138 | 11.7-12.6 (2) | 12.1 | 11.4× |
-| full-text search (4 connections) | 453-496 (5) | 482 | 3.2 and 155 | | 3.1× and 150× |
-| transfer sent whole (8 connections) | 11,517-16,548 (5) | 13,479 | 6,319-6,841 (2) | 6,580 | 2.05× |
-| transfer sent whole, all into one account (8 connections) | 9,872-16,483 (5) | 14,095 | 2,358-2,469 (2) | 2,414 | 5.84× |
+| bulk load, statements | 8.5-8.9 (5) | 8.6 | 3.3-3.4 (2) | 3.3 | 2.57× |
+| session lookup with user (1 connection) | 18,919-20,078 (5) | 19,631 | 15,500-18,246 (2) | 16,873 | 1.16× |
+| session lookup with user (16 connections) | 58,461-69,906 (5) | 66,826 | 22,390-22,933 (2) | 22,662 | 2.95× |
+| durable insert (1 connection) | 4,479-5,041 (5) | 4,864 | 2,827-4,351 (2) | 3,589 | 1.36× |
+| durable insert (16 connections) | 24,500-30,211 (5) | 28,793 | 13,764-15,792 (2) | 14,778 | 1.95× |
+| rate-limit upsert, durable (8 connections) | 22,381-25,254 (5) | 23,525 | 8,545-11,028 (2) | 9,786 | 2.40× |
+| rate-limit upsert, unlogged (8 connections) | 47,336-50,952 (5) | 49,520 | 13,289-18,811 (2) | 16,050 | 3.09× |
+| mailbox page (4 connections) | 10,164-11,416 (5) | 11,100 | 3,444-3,728 (2) | 3,586 | 3.10× |
+| flag update by key (4 connections) | 7,397-11,129 (5) | 8,941 | 930-952 (2) | 941 | 9.50× |
+| transfer transaction (8 connections) | 5,089-7,425 (5) | 5,989 | 3,330-4,007 (2) | 3,668 | 1.63× |
+| transfer transaction, all into one account (8 connections) | 2,005-2,325 (5) | 2,171 | 1,740-1,769 (2) | 1,754 | 1.24× |
+| count unread (4 connections) | 146-162 (5) | 159 | 12.8-14.0 (2) | 13.4 | 11.9× |
+| full-text search (4 connections) | 482-502 (5) | 495 | 3.4 and 3.4 | 3.4 | 146× |
+| transfer sent whole (8 connections) | 14,555-17,294 (5) | 14,961 | 7,646-8,003 (2) | 7,824 | 1.91× |
+| transfer sent whole, all into one account (8 connections) | 16,055-18,816 (5) | 17,004 | 2,789-2,941 (2) | 2,865 | 5.94× |
 
-There this server held 75.4 to 77.4 MB at most and used 57 to 60 s of
-CPU for a run; Postgres held 212 and 234 MB and used 193 and 773 s.
+There this server held 75.2 to 75.8 MB at most and used 55 to 57 s of
+CPU for a run; Postgres held 213 and 214 MB and used 739 and 740 s.
 
-Five things to read these with:
+Six things to read these with:
 
 - **Runs differ more than the servers do** on several rows. Durable
   inserts wait for a sync of the log, and what a sync took on this
-  disk differed by more than a factor of two between runs, for both
-  servers. A ratio between 0.9× and 1.1× here says the two are level,
-  not which is ahead. A set taken some hours earlier, on the tree as it
-  was before the archive of the log and TLS were added (nine runs of
-  this server and six of Postgres on four cores, four and two on one
-  CPU), had the two rows that are under 1× here on the other side:
-  durable inserts on 16 connections at 1.23×, and on one connection on
-  one CPU at 1.89×.
+  disk differed by nearly a factor of two between runs, for both
+  servers: lone inserts here ran at 2,854 to 5,433 a second on four
+  cores. A ratio between 0.9× and 1.1× says the two are level, not
+  which is ahead.
+- **These runs replace a set of the same size**, made before the server
+  was built as one unit ("Footprint"). Both servers ran faster on this
+  day than on that one, and twelve of the fifteen ratios on four cores
+  are within 0.2 of what they were. The lone durable insert was at
+  1.08× and is at 0.93×, level both times; durable inserts from sixteen
+  connections were at 0.97× and are at 1.00×. Three moved by more: the
+  count was at 2.76× with Postgres at 138 a second, where it ran 184
+  here; the search at 2.93× with Postgres at 1,827, where it ran 1,392;
+  and the transfer sent whole into one account at 6.84×, where this
+  server ran a third faster here and Postgres a half.
 - **The unlogged upsert is level with Postgres, not ahead of it.**
   What each one still costs the server is counted under "Unlogged
   upserts from eight connections" below.
-- **Postgres's search on one CPU was 3.2 a second in one run and 155
-  in the other**, and 3.0 and 3.1 in the two runs of the earlier set.
-  Why was not looked into. This server's search there is what the
-  backlog of merges leaves it (see "One CPU: the window after the bulk
-  load").
+- **Postgres's search on one CPU was 3.4 a second in both runs.** It
+  was 3.2 in one run of the set before and 155 in the other, and 3.0
+  and 3.1 in the set before that. Why was not looked into. This
+  server's search there is what the backlog of merges leaves it (see
+  "One CPU: the window after the bulk load").
 - **The data files are larger than in the first table.** After the load
-  alone they are 848 to 862 MB, with the free pages the load's merges
-  leave behind ("The bulk load", below), which later writes take.
+  alone they were 848 to 862 MB when that was measured, with the free
+  pages the load's merges leave behind ("The bulk load", below), which
+  later writes take.
 - **The machine has four cores**, with the client on them too. Nothing
   here says how the two compare on sixteen.
 
@@ -167,15 +164,19 @@ The first version of this document found four workloads well behind
 Postgres, each a consequence of the design. Each was traced again, and
 the design changed where the trace said to.
 
-| Workload | this ÷ Postgres, then | now |
-|---|---:|---:|
-| Transfer transaction (8 connections) | 0.32× | 0.91× |
-| Bulk load of 100,000 mails | 0.39× | 0.73× |
-| Unlogged upsert (8 connections) | 0.57× | 0.80× |
-| Mailbox page, with a preview of each body | 0.67× | 0.70× (0.8× on a server that has only read) |
-| Durable insert (1 and 16 connections) | 0.82×, 0.88× | 0.93×, 0.86× |
-| Count over 5,000 rows | 2.38× | 3.08× |
-| Full-text search | 2.28× | 2.51× |
+| Workload | this ÷ Postgres, at first | with these changes | now ("Where it stands") |
+|---|---:|---:|---:|
+| Transfer transaction (8 connections) | 0.32× | 0.91× | 1.12× |
+| Bulk load of 100,000 mails | 0.39× | 0.73× | 1.50× |
+| Unlogged upsert (8 connections) | 0.57× | 0.80× | 1.00× |
+| Mailbox page, with a preview of each body | 0.67× | 0.70× (0.8× on a server that has only read) | 1.31× |
+| Durable insert (1 and 16 connections) | 0.82×, 0.88× | 0.93×, 0.86× | 0.93×, 1.00× |
+| Count over 5,000 rows | 2.38× | 3.08× | 2.38× |
+| Full-text search | 2.28× | 2.51× | 4.46× |
+
+The middle column is what this section's changes brought, as it was
+measured with them; the last is where each stands today, after what
+the later sections describe.
 
 Two changes to the benchmark itself belong beside those figures. The
 transfer workload picked its accounts with a number that repeats in a
@@ -184,7 +185,7 @@ picks them well mixed, as it was meant to, and a second transfer
 workload makes every transaction contend for one account on purpose.
 Both servers ran the old pattern and both run the new ones.
 
-### A transaction of several requests: 0.32× to 0.91×
+### A transaction of several requests: 0.32× to 0.91× then, 1.12× now
 
 *What was wrong.* A transaction held the database's one write turn from
 `begin` to `commit`, round trips included. Sampled during the workload,
@@ -206,7 +207,7 @@ run again by the client.
 three writes, commit) to Postgres' six, and its five statements run
 twice on the server.
 
-### Transactions that contend for one row: 0.98×
+### Transactions that contend for one row: 0.98× then, 1.24× now
 
 Eight connections all crediting one account are in each other's way in
 any database. Postgres makes each wait for the row's lock. Here each
@@ -219,7 +220,7 @@ holding that row: here through its round trips as the only writer, in
 Postgres through its commit's sync. What this server wastes is the CPU
 and the round trips of the runs that conflict.
 
-### Unlogged upserts from eight connections: 0.57× to 0.80×
+### Unlogged upserts from eight connections: 0.57× to 0.80× then, 1.00× now
 
 *What was wrong.* Two things, found one after the other. Writers took
 the turn through an asynchronous lock, so each statement waited for the
@@ -280,7 +281,7 @@ On four cores with nothing else running, eight connections then made
 where they had made 33,381 to 44,078 (twelve runs), beside Postgres at
 42,892 to 49,488 (twelve runs, median 46,036).
 
-### The mailbox page: 0.67× to 0.70×, or 0.8×
+### The mailbox page: 0.67× to 0.70×, or 0.8×, then; 1.31× now
 
 *What was wrong.* Not the disk: the pages the workload reads fit in the
 cache. Every query passes through the same few pages at the top of each
@@ -424,23 +425,29 @@ comparisons longer.
 
 ## Where it is ahead, and why
 
-- **Counting 5,000 rows of a user** (3.1×) and **updating a flag**
+- **Counting 5,000 rows of a user** (2.4×) and **updating a flag**
   (2.5×). Postgres compresses a 4 kB body to 1.7 kB and then keeps it
   inside the row, so its rows are 2 kB each: counting a user's unread
   mails walks 10 MB of rows, and setting a flag writes a new 2 kB
   version of the row and logs it. Here the body lives outside the row,
   which is then about 200 bytes. (The same choice is what costs the
   mailbox page its second lookup.)
-- **Full-text search** (2.5×). The index is per user, and it holds each
+- **Full-text search** (4.5×). The index is per user, and it holds each
   row's score, so ranking needs nothing but the index. Postgres ranks
   from the stored search vector, which it must fetch for each candidate.
 - **Memory, CPU and disk.** One process with a fixed page cache instead
   of a process per connection; no second copy of the text as a search
-  vector. The whole run took half of Postgres' CPU time.
+  vector. The whole run took under half of Postgres' CPU time.
 
 ## Where it is still behind, and the options
 
-### 1. The mailbox page (0.70×)
+These five were behind when this section was first written, and the
+figure each heading gives first is of that time. By the medians of
+"Where it stands" none of them is behind now by more than its runs
+differ: what was done about each is told under it, and what each
+still costs the server is what the options that remain are for.
+
+### 1. The mailbox page (0.70× then, 1.31× now)
 
 *Done: the start of a large text kept in its row.* A column can keep
 the first bytes of its large values in the row (`ColumnDef::keep_start`,
@@ -562,7 +569,7 @@ What is left of the options:
 | **Encode the rows as they are read**, instead of making a value of each column, keeping them, encoding them and dropping them | Three of a page's four allocations per row, and the 46,000 instructions of dropping a page's values | Perhaps a sixth of a page | Large: the executor answers in values, which joins, sorting and the server's own callers all take |
 | **A preview column** kept by the application | No large value is read | A fifth, with nothing to build | None in the server; a column to maintain |
 
-### 2. Unlogged upserts from many connections (0.80×)
+### 2. Unlogged upserts from many connections (0.80× then, 1.00× now)
 
 | Option | What it changes | Expected effect | Cost |
 |---|---|---|---|
@@ -579,7 +586,7 @@ unlogged upserts that three runs of each could show, and with the
 server on one CPU they ran at 26,216 a second in the one run taken,
 against 34,784 and 38,282 without it.
 
-### 3. The bulk load (0.73×)
+### 3. The bulk load (0.73× then, 1.50× now)
 
 Building and merging full-text segments was two thirds of the single
 writer's time, most of it small allocations: a copy of every word of
@@ -722,7 +729,7 @@ grew by 598 MB and then by 612 MB: 1,800 MB and 1,210 MB in all, with
 | **Trim less, at less cost**: return only the pools the large requests used | The CPU time the trims take | A few seconds of the load's CPU | Small; the C library trims all pools at once |
 | **Fewer pools for the threads that run statements**: run large statements on a few threads of their own | The 20 to 30 MB of free memory the C library's pools keep after statements | Most of that | Moderate: a statement would change threads, which a small one should not |
 
-### 4. Transactions of several requests (0.91×)
+### 4. Transactions of several requests (0.91× then, 1.12× now)
 
 Three of the four options that stood here are done (see "What a
 request costs"):
@@ -749,7 +756,7 @@ request costs"):
 |---|---|---|---|
 | **Wait instead of running again**, for rows that have just conflicted: a transaction that is about to read such a row waits for the one that holds it | Contended transactions queue for the row, as in Postgres, without holding up the writers of other rows | The runs that conflict; and transactions on other rows no longer wait behind the contended ones | Large: this is row locking, with its waits and its deadlocks to time out |
 
-### 5. Point lookups and durable inserts (0.85× to 1.06×)
+### 5. Point lookups and durable inserts (0.85× to 1.06× then, 0.93× to 1.14× now)
 
 Within a tenth, sometimes ahead. A lookup's cost was mostly outside the
 engine: decoding the request into a query value and encoding the rows.
@@ -941,19 +948,19 @@ otherwise measured over a fifteenth of a second.
 
 | Workload | this, server | this, embedded | | SQLite, one write connection | | a connection each | embedded ÷ SQLite |
 |---|---:|---:|---|---:|---|---:|---:|
-| session lookup with user (1 connection) | 24,714 | 357,748 | 308,778-360,853 | 262,560 | 256,487-274,450 | | 1.36× |
-| session lookup with user (16 connections) | 104,590 | 1,021,918 | 912,541-1,058,834 | 172,895 | 167,159-176,250 | | 5.9× |
-| durable insert (1 connection) | 5,868 | 9,645 | 8,132-10,163 | 8,670 | 7,985-9,184 | | 1.11× |
-| durable insert (16 connections) | 33,219 | 40,317 | 39,510-42,017 | 8,691 | 7,859-9,163 | 8,048 | 4.6× |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 9,165 | 20,351 | 20,211-21,751 | 7,570 | 7,339-7,879 | 6,694 | 2.7× |
-| transfer transaction, all into one account (8 connections) | 2,297 | 6,600 | 6,419-6,716 | 7,101 | 6,946-7,569 | 6,701 | 0.93× |
-| the same as a serial transaction | 2,635 | 22,347 | 21,347-24,486 | (7,101) | | | 3.1× |
-| transfer sent whole, as one request (8 connections) | 18,725 | 24,320 | | | | | |
-| transfer sent whole, all into one account (8 connections) | 19,886 | 24,723 | | | | | |
+| session lookup with user (1 connection) | 22,191 | 313,378 | 276,722-322,801 | 254,010 | 230,617-254,652 | | 1.23× |
+| session lookup with user (16 connections) | 97,438 | 915,657 | 874,375-976,808 | 166,673 | 165,939-178,133 | | 5.5× |
+| durable insert (1 connection) | 5,856 | 8,142 | 8,122-8,814 | 8,331 | 7,223-8,630 | | 0.98× |
+| durable insert (16 connections) | 31,673 | 36,643 | 35,852-36,887 | 7,616 | 7,008-7,845 | 7,403 | 4.8× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 8,215 | 18,048 | 17,593-19,478 | 6,826 | 6,598-7,109 | 6,279 | 2.6× |
+| transfer transaction, all into one account (8 connections) | 2,205 | 5,775 | 5,643-6,181 | 6,826 | 6,339-7,212 | 5,908 | 0.85× |
+| the same as a serial transaction | 2,390 | 21,894 | 19,597-23,495 | (6,826) | | | 3.2× |
+| transfer sent whole, as one request (8 connections) | 17,244 | 22,709 | | | | | |
+| transfer sent whole, all into one account (8 connections) | 18,160 | 22,444 | | | | | |
 
 Median latencies of the embedded database: 2 µs for a lookup from one
-task (SQLite: 3 µs) and 3 µs from sixteen (51 to 61 µs), 91 to 111 µs
-for a durable insert (97 to 102 µs).
+task (SQLite: 3 µs) and 3 µs from sixteen (45 to 59 µs), 107 to 114 µs
+for a durable insert (104 to 122 µs).
 
 The table this one replaces was of five runs at the workloads' usual
 length, made when the embedded mode was added: 342,384 and 648,992
@@ -965,34 +972,34 @@ on every row but the first (130,264 lookups from sixteen connections,
 the day's disk, and the longer runs. The ratios are of the same day's
 runs on both sides. One column depends on the length: writers with a
 connection each wait for each other inside SQLite, and at the usual
-length that column was 2,603, 2,039 and 2,790 on this day where it is
-8,048, 6,694 and 6,701 at ten times it. Why was not looked into.
+length that column was 2,300, 2,039 and 2,034 on this day where it is
+7,403, 6,279 and 5,908 at ten times it. Why was not looked into.
 
 What to read these with:
 
-- **The single-thread lookup is ahead by a third**, and the ranges no
+- **The single-thread lookup is ahead by a quarter**, and the ranges no
   longer touch. Both are a few microseconds of one thread's work. With
   several threads SQLite's readers wait on each other and these do not.
 - **A lone durable insert is the disk's sync and little else on both**,
   and the two are level: the ranges overlap, and how long a sync takes
   moves by a third between runs.
-- **Transactions that queue for one row are behind SQLite, by less than
-  a tenth, when they are run as `transaction` runs them**, and that is
-  the one workload where it is. Each such transaction must read what the
-  one before it wrote, and may show its owner only what is on disk: so
-  each waits for the sync before it, here as in SQLite (and as in
-  Postgres), and the two differ by what a transaction costs beside that
-  sync, which is more here: 79 µs of CPU for such a transfer where
-  SQLite spends 53 ("Footprint", "What an operation costs in CPU"). It
-  is not a limit the embedding removes: the disk sets it. `serial` is
-  what does, by a different promise to the closure (above), and under it
-  the transactions share syncs: over three times SQLite. Which of the
-  two an application's transactions should be is the application's to
-  say; nothing here chooses `serial` for it.
-- **The server is some 7% faster on lookups than it was, and less
-  than that elsewhere**, from being built as one unit ("Footprint").
-  The way to it is what it was: 37 µs for a lookup, of which the
-  engine's part is 2.
+- **Transactions that queue for one row are behind SQLite, by a seventh,
+  when they are run as `transaction` runs them**, and that is the one
+  workload where it is behind by more than its runs differ. Each such
+  transaction must read what the one before it wrote, and may show its
+  owner only what is on disk: so each waits for the sync before it, here
+  as in SQLite (and as in Postgres), and the two differ by what a
+  transaction costs beside that sync, which is more here: 88 µs of CPU
+  for such a transfer where SQLite spends 57 ("Footprint", "What an
+  operation costs in CPU"). It is not a limit the embedding removes: the
+  disk sets it. `serial` is what does, by a different promise to the
+  closure (above), and under it the transactions share syncs: over three
+  times SQLite. Which of the two an application's transactions should be
+  is the application's to say; nothing here chooses `serial` for it.
+- **The server is a few per cent faster on lookups than it was, and
+  level elsewhere**, from being built as one unit ("Footprint"). The
+  way to it is what it was: 42 µs for a lookup, of which the engine's
+  part is 2.
 - **SQLite's files are smaller**: 4.0 MB against 6.2 MB for these
   tables, after a checkpoint.
 
@@ -1048,13 +1055,12 @@ kB.
 
 That table is of the day the embedded mode was added. The binary and
 the idle memory have since been taken back, and more: built as one
-unit the server is 3.2 MB, carries none of the embedded mode, and
-holds 3.7 MB when idle ("Footprint").
+unit the server is 3.2 MB and holds 3.7 MB when idle ("Footprint").
 
 | What is left | What it changes | Expected effect | Cost |
 |---|---|---|---|
 | **A lock for the shared cache that readers do not write to**: readers announce themselves in slots of their own, as they do their version, and whoever changes a part of the cache waits for them | The last writes a lookup makes to shared memory: the cache's lock and the page's count, for each leaf | Four threads at 1.6 million lookups a second where they are at 1.0, by the table above | Moderate, and unsafe code: a page must not be freed under a reader that holds no share in it |
-| **A transaction's statements, cheaper**: 79 µs of CPU for a queued transfer's five, where SQLite spends 53. A seventh of a transfer's instructions went with the build as one unit and with what a request carried and a task kept ("Footprint"); of the 116,000 left, the engine is two fifths, the allocator a quarter, copying a tenth, and the session's own work (the answers' digests, the catalog copied at each begin) a tenth | What a queued transaction adds to its sync | Queued `transaction`s level with SQLite or past it; `serial` and the batch faster in proportion | The allocations are the next part, and are a change to what the engine hands the session ("Footprint", "What is left") |
+| **A transaction's statements, cheaper**: 88 µs of CPU for a queued transfer's five, where SQLite spends 57. A seventh of a transfer's instructions went with the build as one unit and with what a request carried and a task kept ("Footprint"); of the 116,000 left, the engine is two fifths, the allocator a quarter, copying a tenth, and the session's own work (the answers' digests, the catalog copied at each begin) a tenth | What a queued transaction adds to its sync | Queued `transaction`s level with SQLite or past it; `serial` and the batch faster in proportion | The allocations are the next part, and are a change to what the engine hands the session ("Footprint", "What is left") |
 | **A prepared statement run without sharing it**: `Prepared::run` takes a share in the statement for every call | Two writes to shared memory per request | A few percent of a lookup from several threads | Small |
 | **`serial` over a connection** | A fourth kind of transaction on the wire | Queued transactions of a server's clients stop waiting for a sync with the turn held: they would still make six round trips inside it | The protocol's version, and the two other clients |
 | **A client that does not need a runtime** | The embedded client is the asynchronous one, on Tokio | An application without one could call it | Moderate: the session is written on the runtime's tasks |
@@ -1095,28 +1101,40 @@ How each figure was taken:
 | | this, server | this, embedded | SQLite, embedded | Postgres 16 |
 |---|---:|---:|---:|---:|
 | What is installed | one binary, 3.2 MB | nothing | nothing | 48 MB, the server's binary 10.5 of them |
-| A program that keeps one table | 0.9 MB, and the server | 2.9 MB | 2.3 MB | |
+| What it adds to a program that keeps one table | 0.4 MB, and the server | 2.4 MB | 2.0 MB | |
+| As a library by itself | | 3.0 MB for Node, 2.9 MB for Python | 1.5 MB, this system's `libsqlite3` | |
 | The smallest database on disk | 32 kB | 32 kB | 8 kB | 40 MB, an empty cluster |
 | Threads when idle | 7 | 2, beside the application's | none | 6 processes |
-| Context switches a second when idle | 0 | 0 | 0 | 10 |
-| Memory when idle | 3.7 MB | 3.4 MB | 2.8 MB | 26.4 MB |
+| Context switches a second when idle | 0 | 0 | 0 | 9 to 10 |
+| Memory when idle | 3.7 MB | 3.5 MB | 2.8 MB | 26.3 MB |
 | Memory for each connection held open | 11.6 kB | a session, 400 bytes | a page cache of its own, 2 MB when full | 1.1 MB |
-| Memory after the six workloads | 12.6 MB | 16.7 MB | 9.7 MB | 66.3 MB |
-| Most memory held during them | 14.7 MB | 16.7 MB | 52.0 MB | 66.3 MB |
-| CPU for the six workloads | 4.7 s | 2.5 s | 3.4 s | 8.7 s |
+| Memory after the six workloads | 12.6 MB | 17.3 MB | 10.1 MB | 66.3 MB |
+| Most memory held during them | 14.7 MB | 17.3 MB | 51.9 MB | 66.3 MB |
+| CPU for the six workloads | 4.7 s | 2.4 s | 3.0 s | 8.3 s |
 | Data on disk after them | 6.3 MB | 6.2 MB | 4.0 MB | 30.2 MB, and 32 MB of log |
 
 How to read the rows:
 
-- **A program that keeps one table** is the same few lines three
-  times: it opens a database, makes a table, writes a row and reads it
-  back; holding this database (`Embedded`), holding SQLite (`rusqlite`
-  with the SQLite it bundles), or connecting to a server. Each is built
-  as the server is and stripped. The same program holding nothing, on
-  the runtime this database's client needs and SQLite does not, is 0.5
-  MB. Its memory when idle is the row below: the proportional size of
-  that program with its database open, of which the program's own
-  pages, read from its file, are 2.6 MB for this database.
+- **What it adds to a program** is one small program built three
+  times, as the server is built, and stripped: it opens a database,
+  makes a table, writes a row and reads it back, holding this database
+  (`Embedded`), holding SQLite (`rusqlite` with the SQLite it bundles),
+  or connecting to a server. The three are 2.9, 2.3 and 0.9 MB. From
+  each is taken the same program holding nothing: 0.5 MB on the runtime
+  this database's client needs, and 0.3 MB without one for SQLite's.
+  These are sizes of compiled code with the engine in it. A package
+  that only wraps a database's calls for a language is far smaller than
+  either, and says nothing of the engine it calls.
+- **As a library by itself**: the native module that `@hoie/database`
+  and `hoie-database` carry for Node and for Python is this database
+  with its runtime, 3.0 and 2.9 MB (they were 3.5 and 3.4 before they
+  were built as the server is). SQLite as this system installs it is a
+  shared library of 1.5 MB; as `rusqlite` bundles it, with full-text
+  search, JSON and R-trees compiled in, it is the 2.0 MB above.
+- **Memory when idle** for the two embedded columns is the
+  proportional size of that small program with its database open; of
+  it the program's own pages, read from its file, are 2.6 MB for this
+  database.
 - **The server's 3.7 MB when idle** is as the benchmark reads it before
   its first request. Before anything has connected it is 2.7 to 2.9
   MB, of which 1.9 MB is the binary's own pages (read from the file,
@@ -1124,14 +1142,15 @@ How to read the rows:
   allocated.
 - **Postgres** is started as the benchmark starts it, with
   `shared_buffers=64MB` and nothing connected; the benchmark's sixteen
-  connections are sixteen more processes and 18 MB. Its ten context
-  switches a second are its background processes, which run on timers.
+  connections are sixteen more processes and 18 MB. Its nine or ten
+  context switches a second are its background processes, which run on
+  timers.
 - **The four rows about the six workloads** are of the workloads every
   target runs (the two session lookups, the two durable inserts, the
   two transfers), at their usual length, each target alone. For the
   server and Postgres they are the server's processes; for the two
   embedded ones they are the whole benchmark, which holds 3 MB and its
-  client's work besides. SQLite's 52.0 MB is with sixteen readers
+  client's work besides. SQLite's 51.9 MB is with sixteen readers
   open: by its defaults each connection has a page cache of its own, of
   up to 2 MB, and that accounts for the difference (an inference from
   the defaults; it was not taken apart). This database has one cache,
@@ -1150,18 +1169,18 @@ under "Where it stands beside SQLite".
 
 | Workload | this, server | this, embedded | SQLite, one write connection | a connection each | Postgres 16 |
 |---|---:|---:|---:|---:|---:|
-| session lookup with user (1 connection) | 21.8 | 2.9 | 3.9 | | 30.1 |
-| session lookup with user (16 connections) | 13.7 | 3.9 | 22.2 | | 25.6 |
-| durable insert (1 connection) | 51.5 | 33.0 | 31.5 | | 57.0 |
-| durable insert (16 connections) | 50.7 | 45.6 | 44.3 | 33.8 | 62.7 |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 179 | 97.8 | 52.2 | 40.0 | 212 |
-| transfer transaction, all into one account (8 connections) | 205 | 78.5 | 52.5 | 38.7 | 472 |
-| transfer sent whole, as one request (8 connections) | 84.8 | 68.7 | | | 134 |
-| transfer sent whole, all into one account (8 connections) | 81.3 | 68.0 | | | 382 |
-| transfer in a serial transaction, all into one account (8 connections) | 157 | 63.2 | | | |
+| session lookup with user (1 connection) | 24.5 | 3.2 | 4.0 | | 31.9 |
+| session lookup with user (16 connections) | 14.7 | 4.3 | 22.9 | | 27.0 |
+| durable insert (1 connection) | 55.5 | 36.0 | 33.5 | | 59.2 |
+| durable insert (16 connections) | 51.6 | 49.5 | 49.1 | 37.2 | 67.6 |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 193 | 107 | 58.3 | 42.0 | 230 |
+| transfer transaction, all into one account (8 connections) | 207 | 88.0 | 56.5 | 43.3 | 494 |
+| transfer sent whole, as one request (8 connections) | 92.0 | 73.2 | | | 142 |
+| transfer sent whole, all into one account (8 connections) | 87.0 | 73.5 | | | 402 |
+| transfer in a serial transaction, all into one account (8 connections) | 169 | 64.8 | | | |
 
 - **The server's column leaves out its client**, and the embedded
-  columns count theirs: so a lookup that costs the server 14 to 22 µs
+  columns count theirs: so a lookup that costs the server 15 to 25 µs
   costs the whole of an application that holds the database 3 to 4.
   The difference is the way to a server, on the server's side alone:
   a frame read and decoded, an answer encoded and written, a thread
@@ -1171,19 +1190,19 @@ under "Where it stands beside SQLite".
   spend there is processor time and not waiting; where exactly was not
   looked into. This database's lookup costs a microsecond more from
   sixteen than from one.
-- **A durable insert is thirty to sixty microseconds of CPU
+- **A durable insert is thirty to seventy microseconds of CPU
   everywhere**; the rest of its time is the disk's.
-- **A transfer costs this database twice SQLite's CPU**, 98 µs against
-  52, where its rate is nearly three times SQLite's: SQLite's transfers
-  run one behind the other and these run beside each other, on more
-  cores. Part of the difference is what an optimistic transaction keeps
-  so that it can be run a second time, each request and a digest of its
-  answer (`DESIGN.md`, "The server"); most of it is not one thing, and
-  what a transfer's instructions are is counted under "What was changed"
-  and "What is left".
+- **A transfer costs this database nearly twice SQLite's CPU**, 107 µs
+  against 58, where its rate is two and a half times SQLite's: SQLite's
+  transfers run one behind the other and these run beside each other, on
+  more cores. Part of the difference is what an optimistic transaction
+  keeps so that it can be run a second time, each request and a digest
+  of its answer (`DESIGN.md`, "The server"); most of it is not one
+  thing, and what a transfer's instructions are is counted under "What
+  was changed" and "What is left".
 - **Postgres uses more CPU than this server on every row**, from a
-  tenth more on a durable insert to nearly five times as much where
-  whole transfers queue for one row.
+  little more on a lone durable insert to four and a half times as much
+  where whole transfers queue for one row.
 
 ### What was changed
 
@@ -1191,14 +1210,13 @@ Four things, in the order of what they gave. The figures before are of
 the tree as it was, built and run beside the one that has them.
 
 **The binary is built as one unit, optimized whole** (`Cargo.toml`):
-4,266,792 bytes became 3,205,968, a quarter less. It was built as four
+4,264,096 bytes became 3,200,752, a quarter less. It was built as four
 units with thin link-time optimization. Each unit kept its own copy of
 whatever generic code it used: by the symbols of a build that keeps
-them, 528 kB of the server's code was second and later copies of
-functions of one name, and the code of the embedded mode was in a
-server that never calls it. Built as one unit the code is 2.60 MB where
-it was 3.34, the tables for unwinding 351 kB where they were 588, and
-the copies 69 kB. Calls between the client, the session and the engine
+them, 531 kB of the server's code was second and later copies of
+functions of one name. Built as one unit the code is 2.59 MB where
+it was 3.33, the tables for unwinding 352 kB where they were 588, and
+the copies 71 kB. Calls between the client, the session and the engine
 can now be inlined across the crates. A release build of the server
 takes 50 s on this machine where it took 31; the tests build without
 it. Optimizing for size as well (`opt-level` 2) was tried and left out:
@@ -1215,7 +1233,7 @@ the command line talks to a server with, JSON, relocations.
 **An idle server wakes for nothing.** Two things woke it, where "no
 background work when nothing changes" is what R-O5 asks. The thread
 that makes checkpoints looked at every database four times a second
-for as long as the server ran: 80 of the 88 context switches of twenty
+for as long as the server ran: 80 of the 89 context switches of twenty
 idle seconds. It now waits to be told by a database that a checkpoint
 may come due (its first commit since the last one, or something its
 archive refused), and looks four times a second only while one is
@@ -1252,30 +1270,31 @@ where it comes up.
 
 | | before | now |
 |---|---:|---:|
-| The `database` binary, bytes | 4,266,792 | 3,205,968 |
-| Server memory when idle | 4.1-4.6 MB | 3.5-3.8 MB |
-| Context switches in twenty idle seconds | 88 | 0 |
+| The `database` binary, bytes | 4,264,096 | 3,200,752 |
+| Server memory when idle | 4.4-4.6 MB | 3.5-3.7 MB |
+| Context switches in twenty idle seconds | 89 | 0 |
 | A connection's task, bytes | 5,040 | 2,720 |
 | Server memory for each open connection | 13.9 kB | 11.6 kB |
-| What an embedded connection allocates for each statement, bytes | 3,952 | 896 |
-| Instructions for an embedded lookup | 23,760 | 22,315 |
-| Instructions for an embedded transfer of five statements | 135,662 | 116,195 |
-| of which copying memory | 20,456 | 11,692 |
-| Server CPU for a whole run of every workload | 52.8-59.0 s | 51.5-56.1 s |
-| The embedded database's, with the benchmark's own | 52.1-57.2 s | 50.4-51.1 s |
+| What an embedded connection allocates for each statement, bytes | 4,688 | 896 |
+| Instructions for an embedded lookup | 23,708 | 22,300 |
+| Instructions for an embedded transfer of five statements | 136,083 | 116,245 |
+| of which copying memory | 20,812 | 11,640 |
+| Server CPU for a whole run of every workload | 58.0-62.3 s | 58.3-61.3 s |
+| The embedded database's, with the benchmark's own | 55.8-57.5 s | 53.8-55.3 s |
 
 The instructions are counted under `valgrind --tool=callgrind` from one
 connection, as the difference between a workload run once and three
-times over. Of the 19,500 a transfer no longer takes, 6,500 went with
-the build as one unit (it was 129,148 then) and 13,000 with what a
-request carries and a task keeps; of a lookup's 1,400, 800 and 600. A
-lookup makes one allocation more than it did, 24, for the pointer its
-request is behind, and a transfer four fewer, 131. 896 bytes is under
-the kilobyte or so up to which the system's allocator gives memory out
-and takes it back from a list the thread keeps for itself; 3,952 was
-not, and each cost several hundred instructions where the other costs
-some tens. A test holds both sizes (`a_connection_s_task_stays_small`),
-since nothing else would notice them grow.
+times over. By a count made between the two changes, about a third of
+what a transfer no longer takes went with the build as one unit and
+two thirds with what a request carries and a task keeps; of a lookup's,
+a little over half and a little under. A lookup makes one allocation
+more than it did, 24, for the pointer its request is behind, and a
+transfer five fewer, 130. 896 bytes is under the kilobyte or so up to
+which the system's allocator gives memory out and takes it back from a
+list the thread keeps for itself; 4,688 was not, and each cost several
+hundred instructions where the other costs some tens. A test holds both
+sizes (`a_connection_s_task_stays_small`), since nothing else would
+notice them grow.
 
 ### Nothing became slower
 
@@ -1286,80 +1305,89 @@ length. Operations a second, the median and the range.
 
 | Workload | server, before | | now | | | embedded, before | | now | | |
 |---|---:|---|---:|---|---:|---:|---|---:|---|---:|
-| session lookup with user (1 connection) | 23,098 | 21,865-23,580 | 24,714 | 23,575-25,326 | 1.07× | 296,063 | 289,109-315,267 | 357,748 | 308,778-360,853 | 1.21× |
-| session lookup with user (16 connections) | 97,449 | 93,924-97,782 | 104,590 | 99,113-105,401 | 1.07× | 877,718 | 821,675-989,361 | 1,021,918 | 912,541-1,058,834 | 1.16× |
-| durable insert (1 connection) | 5,990 | 5,577-6,283 | 5,868 | 5,138-6,858 | 0.98× | 8,136 | 8,111-8,793 | 9,645 | 8,132-10,163 | 1.19× |
-| durable insert (16 connections) | 31,243 | 30,357-33,018 | 33,219 | 28,551-36,119 | 1.06× | 36,611 | 35,821-39,428 | 40,317 | 39,510-42,017 | 1.10× |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 8,744 | 8,666-8,956 | 9,165 | 8,713-9,476 | 1.05× | 18,765 | 18,274-19,392 | 20,351 | 20,211-21,751 | 1.08× |
-| transfer transaction, all into one account (8 connections) | 2,329 | 2,290-2,475 | 2,297 | 2,292-2,623 | 0.99× | 6,372 | 5,745-6,557 | 6,600 | 6,419-6,716 | 1.04× |
-| transfer sent whole, as one request (8 connections) | 18,280 | 17,231-18,986 | 18,725 | 16,629-20,293 | 1.02× | 24,506 | 22,741-25,303 | 24,320 | 21,174-26,661 | 0.99× |
-| transfer sent whole, all into one account (8 connections) | 18,539 | 16,720-19,855 | 19,886 | 16,087-21,643 | 1.07× | 23,578 | 22,010-26,794 | 24,723 | 23,714-25,362 | 1.05× |
-| transfer in a serial transaction, all into one account (8 connections) | 2,606 | 2,439-2,697 | 2,635 | 2,504-2,748 | 1.01× | 19,251 | 18,293-21,026 | 22,347 | 21,347-24,486 | 1.16× |
+| session lookup with user (1 connection) | 21,851 | 21,625-22,955 | 22,191 | 20,568-23,967 | 1.02× | 262,642 | 228,154-310,732 | 313,378 | 276,722-322,801 | 1.19× |
+| session lookup with user (16 connections) | 93,124 | 91,407-95,756 | 97,438 | 96,436-101,676 | 1.05× | 889,735 | 763,713-945,877 | 915,657 | 874,375-976,808 | 1.03× |
+| durable insert (1 connection) | 5,327 | 5,099-6,078 | 5,856 | 4,956-5,993 | 1.10× | 8,271 | 8,104-9,098 | 8,142 | 8,122-8,814 | 0.98× |
+| durable insert (16 connections) | 29,947 | 26,591-32,963 | 31,673 | 25,684-32,873 | 1.06× | 33,788 | 32,821-37,700 | 36,643 | 35,852-36,887 | 1.08× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 8,170 | 7,863-8,344 | 8,215 | 6,782-9,188 | 1.01× | 16,840 | 16,346-18,521 | 18,048 | 17,593-19,478 | 1.07× |
+| transfer transaction, all into one account (8 connections) | 2,203 | 2,069-2,341 | 2,205 | 2,012-2,374 | 1.00× | 5,403 | 5,059-5,745 | 5,775 | 5,643-6,181 | 1.07× |
+| transfer sent whole, as one request (8 connections) | 17,362 | 16,967-17,967 | 17,244 | 16,480-19,000 | 0.99× | 20,680 | 19,358-23,285 | 22,709 | 20,189-24,634 | 1.10× |
+| transfer sent whole, all into one account (8 connections) | 17,472 | 15,814-17,951 | 18,160 | 16,986-19,731 | 1.04× | 19,701 | 18,667-24,233 | 22,444 | 22,132-24,902 | 1.14× |
+| transfer in a serial transaction, all into one account (8 connections) | 2,416 | 2,243-2,486 | 2,390 | 2,200-2,496 | 0.99× | 17,279 | 16,883-18,741 | 21,894 | 19,597-23,495 | 1.27× |
 
 And what an operation cost in CPU in the same runs, in microseconds
 (the server's alone; the benchmark's own for the embedded database):
 
 | Workload | server, before | now | | embedded, before | now | |
 |---|---:|---:|---:|---:|---:|---:|
-| session lookup with user (1 connection) | 24.3 | 21.8 | 0.90× | 3.4 | 2.9 | 0.85× |
-| session lookup with user (16 connections) | 15.0 | 13.7 | 0.91× | 4.5 | 3.9 | 0.87× |
-| durable insert (1 connection) | 54.0 | 51.5 | 0.95× | 38.0 | 33.0 | 0.87× |
-| durable insert (16 connections) | 52.9 | 50.7 | 0.96× | 52.6 | 45.6 | 0.87× |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 190 | 179 | 0.94× | 110 | 97.8 | 0.89× |
-| transfer transaction, all into one account (8 connections) | 211 | 205 | 0.97× | 87.5 | 78.5 | 0.90× |
-| transfer sent whole, as one request (8 connections) | 91.0 | 84.8 | 0.93× | 71.0 | 68.7 | 0.97× |
-| transfer sent whole, all into one account (8 connections) | 87.8 | 81.3 | 0.93× | 72.3 | 68.0 | 0.94× |
-| transfer in a serial transaction, all into one account (8 connections) | 169 | 157 | 0.93× | 74.2 | 63.2 | 0.85× |
+| session lookup with user (1 connection) | 25.3 | 24.5 | 0.97× | 3.9 | 3.2 | 0.82× |
+| session lookup with user (16 connections) | 15.4 | 14.7 | 0.95× | 4.5 | 4.3 | 0.96× |
+| durable insert (1 connection) | 58.5 | 55.5 | 0.95× | 38.5 | 36.0 | 0.94× |
+| durable insert (16 connections) | 55.2 | 51.6 | 0.93× | 55.9 | 49.5 | 0.89× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 202 | 193 | 0.96× | 118 | 107 | 0.91× |
+| transfer transaction, all into one account (8 connections) | 220 | 207 | 0.94× | 102 | 88.0 | 0.86× |
+| transfer sent whole, as one request (8 connections) | 93.0 | 92.0 | 0.99× | 81.2 | 73.2 | 0.90× |
+| transfer sent whole, all into one account (8 connections) | 91.8 | 87.0 | 0.95× | 82.7 | 73.5 | 0.89× |
+| transfer in a serial transaction, all into one account (8 connections) | 176 | 169 | 0.96× | 81.5 | 64.8 | 0.80× |
 
 Three of the eighteen medians are under what they were, by one or two
-parts in a hundred: the server's durable insert from one connection and
-its transfer into one account, and the embedded transfer sent whole.
-Each has its runs on both sides of the ones before it. The CPU for an
-operation is less than it was in all eighteen.
+parts in a hundred: the server's transfer sent whole and its serial
+transfer, and the embedded durable insert from one connection. Each has
+its runs on both sides of the ones before it. The CPU for an operation
+is less than it was in all eighteen.
 
-The other workloads, at their usual length, five runs each way of the
+The other workloads, at their usual length, six runs each way of the
 server and three of the embedded database:
 
 | Workload | server, before | | now | | | embedded, before | | now | | |
 |---|---:|---|---:|---|---:|---:|---|---:|---|---:|
-| bulk load, statements | 20.2 | 18.4-20.7 | 20.0 | 18.7-21.7 | 0.99× | 20.4 | 19.0-20.5 | 20.7 | 18.8-21.4 | 1.01× |
-| rate-limit upsert, durable (8 connections) | 23,422 | 18,084-25,079 | 23,361 | 19,904-25,750 | 1.00× | 25,270 | 22,475-26,382 | 28,145 | 28,009-29,519 | 1.11× |
-| rate-limit upsert, unlogged (8 connections) | 56,876 | 51,387-61,180 | 63,725 | 62,553-66,596 | 1.12× | 75,151 | 69,544-80,352 | 87,510 | 85,746-99,537 | 1.16× |
-| mailbox page: newest 50 of 5,000 (4 connections) | 16,225 | 13,854-17,766 | 17,017 | 16,084-17,753 | 1.05× | 51,841 | 47,867-55,094 | 56,847 | 51,660-57,675 | 1.10× |
-| flag update by key (4 connections) | 12,217 | 11,518-13,039 | 12,363 | 8,709-13,624 | 1.01× | 13,088 | 12,503-15,485 | 14,504 | 13,772-14,557 | 1.11× |
-| count unread of a user's 5,000 mails (4 connections) | 460 | 459-519 | 486 | 458-518 | 1.06× | 627 | 530-635 | 665 | 653-689 | 1.06× |
-| full-text search, top 20 (4 connections) | 6,662 | 4,828-7,359 | 6,104 | 5,458-7,262 | 0.92× | 4,927 | 4,815-5,280 | 5,309 | 5,237-10,508 | 1.08× |
+| bulk load, statements | 17.5 | 15.6-18.8 | 18.4 | 17.9-19.3 | 1.05× | 18.6 | 18.3-18.7 | 19.8 | 19.3-20.8 | 1.06× |
+| rate-limit upsert, durable (8 connections) | 20,475 | 10,205-23,102 | 20,518 | 18,761-22,355 | 1.00× | 23,090 | 22,410-25,088 | 24,963 | 16,580-28,126 | 1.08× |
+| rate-limit upsert, unlogged (8 connections) | 51,990 | 50,462-56,110 | 57,564 | 54,444-59,632 | 1.11× | 73,731 | 61,668-83,937 | 80,238 | 78,478-88,698 | 1.09× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 14,273 | 13,462-15,293 | 15,246 | 13,012-16,187 | 1.07× | 51,368 | 41,521-51,937 | 46,970 | 42,058-51,958 | 0.91× |
+| flag update by key (4 connections) | 10,364 | 9,730-11,871 | 10,303 | 9,719-12,810 | 0.99× | 13,907 | 11,343-14,000 | 13,502 | 12,933-15,664 | 0.97× |
+| count unread of a user's 5,000 mails (4 connections) | 480 | 432-497 | 438 | 418-502 | 0.91× | 577 | 542-605 | 569 | 555-637 | 0.99× |
+| full-text search, top 20 (4 connections) | 6,362 | 5,714-6,605 | 6,212 | 4,209-7,116 | 0.98× | 4,705 | 4,683-4,743 | 4,766 | 4,599-4,873 | 1.01× |
 
-The server's bulk load and durable upsert are where they were, to a
-part in a hundred. Its full-text search is the one row under: 0.92×,
-with runs on both sides of the ones before. That search runs while the
-index is still being merged after the load, and its rate is the
-moment's (under "Where it stands beside SQLite" the same is said of an
-earlier table). Run alone after the load at ten times its length, four
-times each way, it was 5,680 a second where it was 5,948, again inside
-each other's range. So it was run where merging has no part: on one
-loaded database with its index merged, the two servers in turn on the
-same files, six runs each at ten times the length. There it is 6,848
-searches a second (6,636 to 6,995) where it was 6,831 (6,647 to 7,221),
-and 388 µs of the server's CPU for each where it was 387. The search is
-what it was; what differs between runs is how much merging it meets.
+Six of the fourteen are under what they were, each inside the other's
+range: the server's flag update, count and search, and the embedded
+mailbox page, flag update and count. These workloads run in the minute
+after the bulk load, while the full-text index is still being merged
+beside them, and their rates are the moment's (under "Where it stands
+beside SQLite" the same is said of an earlier table). So the four that
+read or write mails were run where merging has no part: on one loaded
+database with its index merged, the two servers in turn on the same
+files, six runs each at ten times the length.
+
+| On merged data, through the server | before | | now | | | CPU for each, before | now |
+|---|---:|---|---:|---|---:|---:|---:|
+| mailbox page: newest 50 of 5,000 (4 connections) | 14,822 | 13,782-15,780 | 15,146 | 14,256-16,345 | 1.02× | 113 µs | 112 µs |
+| flag update by key (4 connections) | 10,640 | 10,204-11,226 | 10,874 | 9,414-11,466 | 1.02× | 103 µs | 98.8 µs |
+| count unread of a user's 5,000 mails (4 connections) | 454 | 441-473 | 469 | 439-491 | 1.03× | 7,252 µs | 6,903 µs |
+| full-text search, top 20 (4 connections) | 7,118 | 6,830-7,391 | 7,168 | 7,115-7,395 | 1.01× | 362 µs | 365 µs |
+
+Each is what it was or a little more, for the same CPU or less: what
+differs between whole runs is how much merging a workload meets. The
+embedded database keeps no loaded data from one run of the benchmark to
+the next, so it was not run this way; its three rows under are of three
+runs each.
 
 What a whole run of every workload took, from those runs:
 
 | | server, before | now | embedded, before | now |
 |---|---:|---:|---:|---:|
-| Memory when idle | 4.1-4.2 MB | 3.6 MB | 6.9-7.0 MB | 5.9-6.1 MB |
-| Most memory held | 87.0-90.1 MB | 86.1-91.9 MB | 98.1-102.4 MB | 100.8-102.1 MB |
-| CPU for the run | 52.8-59.0 s | 51.5-56.1 s | 52.1-57.2 s | 50.4-51.1 s |
-| Data files after a checkpoint | 912-999 MB | 895-1,066 MB | 938-1,055 MB | 1,043-1,118 MB |
+| Memory when idle | 4.4-4.6 MB | 3.6-3.7 MB | 7.0-7.2 MB | 6.0 MB |
+| Most memory held | 86.8-88.8 MB | 86.2-91.8 MB | 96.4-106.0 MB | 97.2-101.9 MB |
+| CPU for the run | 58.0-62.3 s | 58.3-61.3 s | 55.8-57.5 s | 53.8-55.3 s |
+| Data files after a checkpoint | 906-1,012 MB | 904-980 MB | 938-1,018 MB | 1,044-1,058 MB |
 
 The embedded columns are the benchmark's own process. What the server
-held after a run is left out: 22 to 57 MB now and 20 to 56 before, by
+held after a run is left out: 34 to 55 MB now and 50 to 56 before, by
 how lately it had handed memory back when it was read. The most it
-held, which it holds during the bulk load, was looked at again in six
-runs of the load each way: 87.9 to 90.4 MB, where it was 86.1 to 90.7.
-And the files' size is the bulk load's free pages, which differ run by
-run ("The bulk load").
+held, which it holds during the bulk load, has a median half a megabyte
+above what it was (88.6 MB and 88.1) and a wider range. And the files'
+size is the bulk load's free pages, which differ run by run ("The bulk
+load").
 
 ### What is left
 
@@ -1367,7 +1395,7 @@ run ("The bulk load").
 |---|---|---|---|
 | **A data file that shrinks.** Pages a load's merges or a delete free are kept for later writes and the file never grows shorter | 1.6 times SQLite's file for the six workloads' rows, and the free pages of the bulk load in the whole run ("The bulk load") | Disk given back after a large delete | Moderate, and risk where there is least room for it: the pages at the end must be moved under the checkpoint's rules |
 | **The 8 KiB a connection reads into** is most of the 11.6 kB an open one costs | 8 MB for a thousand idle connections | Half of it, with 4 KiB | A request between 4 and 8 KiB would take two reads from its socket: it was sized so that a small request is one |
-| **Allocations in a statement's way.** 24 for an embedded lookup and 131 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
+| **Allocations in a statement's way.** 24 for an embedded lookup and 130 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
 | **The reader of debugging information for backtraces** | 0.14 MB of the binary | That much | Not on a stable toolchain: it comes with the standard library as built |
 | **A runtime thread for each core, up to four**, with the engine's two | Seven threads when idle, each asleep; a thread's stack is address space until it is touched | Nothing measurable in memory | None worth its risk |
 
@@ -1640,9 +1668,9 @@ benchmark built with `--features database-bench/tls`.
 
 That table is of the day TLS was added. Since the server is built as
 one unit ("Footprint") every size in it is smaller, and what TLS adds
-is what it added: built with `tls` the binary is 4,956,024 bytes where
-the ordinary build is 3,205,968, so 1.7 MB larger; it holds 4.6 MB when
-idle and 5.5 MB once it serves a certificate; and an open connection
+is what it added: built with `tls` the binary is 4,945,144 bytes where
+the ordinary build is 3,200,752, so 1.7 MB larger; it holds 4.5 MB when
+idle and 5.3 MB once it serves a certificate; and an open connection
 costs it 11.6 kB in the clear and 19.5 kB under TLS, still 8 kB more.
 
 ## Running it

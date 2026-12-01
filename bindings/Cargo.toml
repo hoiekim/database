@@ -20,10 +20,12 @@ hoie-database-protocol = { path = "../protocol" }
 hoie-database-frames = { path = "frames" }
 tokio = { version = "1", default-features = false }
 
-# As the server's own build.
+# As the server's own build: one unit, optimized whole (the server's
+# `Cargo.toml` says why). The Node module is 3.0 MB so and the Python
+# one 2.9, where they were 3.5 and 3.4.
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 strip = true
 panic = "unwind"

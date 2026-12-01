@@ -863,11 +863,11 @@ large requests, 20 to 30 MB that the C library keeps, and a few
 megabytes of code and thread stacks: about 100 MB.
 
 An idle server with nothing cached holds under 4 MB; one built with
-TLS under 5 MB, and 5.5 MB once it serves it; each open connection adds
+TLS under 5 MB, and 5.3 MB once it serves it; each open connection adds
 12 kB, or 20 kB under TLS (`PERFORMANCE.md`, "Footprint" and "What TLS
-costs"). Under the
-benchmark's load (`bench/`) it holds 45 to 50 MB once the load has
-passed, and at most 81 to 87 MB while four connections load megabyte
+costs"). Under the benchmark's load (`bench/`) it holds 35 to 55 MB
+once the load has passed, and at most 86 to 92 MB while four
+connections load megabyte
 statements into a table with a full-text index (112 to 131 MB before
 pages were kept apart, 150 to 171 MB before large requests shared a
 budget): about 50 MB for pages, 10 to 15 MB of requests and their log

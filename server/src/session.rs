@@ -2241,7 +2241,7 @@ mod tests {
     // bulk load, an explanation, a fork run again) holds while it
     // waits, unless that is behind a pointer: the task was 5,040 bytes
     // so, and a call into a session held in the application's process
-    // 3,952, allocated anew for every statement.
+    // 4,688, allocated anew for every statement.
     #[tokio::test]
     async fn a_connection_s_task_stays_small() {
         let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions { merging_paused: true, ..EngineOptions::default() }, None).unwrap();
