@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "nibdb"
+name = "hoidb-client"
 version = "0.1.0"
 description = "The Python client for the database server"
 readme = "README.md"
@@ -24,11 +24,11 @@ Repository = "https://github.com/hoiekim/database"
 Issues = "https://github.com/hoiekim/database/issues"
 
 [tool.setuptools]
-packages = ["nibdb"]
+packages = ["hoidb_client"]
 
 [tool.setuptools.package-data]
-nibdb = ["py.typed"]
+hoidb_client = ["py.typed"]
 
 [tool.mypy]
 strict = true
-files = ["nibdb"]
+files = ["hoidb_client"]

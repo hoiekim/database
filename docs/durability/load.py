@@ -31,7 +31,7 @@ def run(which, port, pid, seconds, rnd):
     stop = threading.Event()
 
     def ours(w):
-        from database_client import Client, Insert
+        from hoidb_client import Client, Insert
         db = Client.connect(f"database://shop:secret@127.0.0.1:{port}?pool=1")
         n = 0
         while not stop.is_set():
@@ -77,7 +77,7 @@ def run(which, port, pid, seconds, rnd):
 def verify(which, port):
     acked = set(int(line) for line in open("acked.txt"))
     if which == "ours":
-        from database_client import Client, Query
+        from hoidb_client import Client, Query
         db = Client.connect(f"database://shop:secret@127.0.0.1:{port}")
         have = set(row["id"] for row in db.query(Query.table("k")))
     else:

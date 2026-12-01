@@ -1,6 +1,6 @@
 // The TypeScript client for the database server.
 //
-//     import { Client, ColumnDef, Insert, KeyRange, Query, TableDef, Type } from "nibdb";
+//     import { Client, ColumnDef, Insert, KeyRange, Query, TableDef, Type } from "hoidb-client";
 //
 //     const db = await Client.connect("database://shop:secret@database:5454");
 //     await db.createTableIfNotExists(

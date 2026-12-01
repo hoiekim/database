@@ -1,12 +1,16 @@
 [package]
-name = "database-engine"
-description = "The storage engine: page file, write-ahead log, copy-on-write B+trees, tables and indexes"
+name = "hoidb-engine"
+description = "The storage engine of the hoidb database: page file, write-ahead log, copy-on-write B+trees, tables and indexes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+keywords = ["database", "storage"]
+categories = ["database-implementations"]
+include = ["/src", "/LICENSE"]
 
 [dependencies]
-database-protocol = { package = "nibdb-protocol", path = "../protocol" }
+database-protocol = { package = "hoidb-protocol", path = "../protocol", version = "0.1.0" }
 crc32fast.workspace = true
 serde_json.workspace = true

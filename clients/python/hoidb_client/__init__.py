@@ -1,6 +1,6 @@
 """The Python client for the database server.
 
-    from nibdb import *
+    from hoidb_client import *
 
     db = Client.connect("database://shop:secret@database:5454")
     db.create_table_if_not_exists(

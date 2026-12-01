@@ -359,7 +359,7 @@ def col(name: str) -> Expr:
 
 def val(value: Any) -> Expr:
     """A constant. Any Python value the database has a kind for; see
-    ``nibdb.values``."""
+    ``hoidb_client.values``."""
     if isinstance(value, Expr) or isinstance(value, _NODES):
         raise TypeError("val() takes a plain value, not an expression")
     return Expr(ast.Lit(value))

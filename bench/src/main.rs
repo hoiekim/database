@@ -32,7 +32,7 @@
 //! domain socket and both clients connect through it, as an application
 //! on the server's own host could. `BENCH_TLS=1` has this server serve
 //! TLS and its client connect under it (both built with their `tls`
-//! feature: `--features database-server/tls,database-bench/tls`), with the certificate of
+//! feature: `--features hoidb/tls,database-bench/tls`), with the certificate of
 //! `BENCH_TLS_CERT` and `BENCH_TLS_KEY` (default: the tests' own, in
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with
@@ -54,6 +54,11 @@ use std::time::{Duration, Instant};
 
 use database_client::*;
 use tokio_postgres::types::ToSql;
+
+/// The server's allocator, for the database held in this process
+/// (`Embedded`), as the server binary has it.
+#[global_allocator]
+static ALLOCATOR: database_server::memory::Allocator = database_server::memory::Allocator;
 
 use limits::limits;
 

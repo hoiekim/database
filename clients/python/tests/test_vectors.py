@@ -13,7 +13,7 @@ import re
 import unittest
 from typing import Any, Callable, Dict
 
-from nibdb import ErrorCode, ast, codec
+from hoidb_client import ErrorCode, ast, codec
 
 from . import describe
 

@@ -28,13 +28,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use database_engine::archive::{parse_history, position_text, Archive, Moment};
-use database_engine::cache::PageCache;
-use database_engine::db::{Database, Options};
-use database_engine::engine::{Engine, EngineOptions};
-use database_engine::error::Error;
-use database_engine::vfs::{Fate, Fault, MemVfs, Op, OpKind, Rng, Vfs};
-use database_engine::wal;
+use hoidb_engine::archive::{parse_history, position_text, Archive, Moment};
+use hoidb_engine::cache::PageCache;
+use hoidb_engine::db::{Database, Options};
+use hoidb_engine::engine::{Engine, EngineOptions};
+use hoidb_engine::error::Error;
+use hoidb_engine::vfs::{Fate, Fault, MemVfs, Op, OpKind, Rng, Vfs};
+use hoidb_engine::wal;
 use database_protocol::error::ErrorCode;
 use database_protocol::message::Ddl;
 use database_protocol::query::*;
@@ -472,11 +472,11 @@ fn a_restored_database_is_a_history_of_its_own() {
 }
 
 /// What a power cut leaves of each change no sync had made durable.
-type Cut = Box<dyn FnMut(&database_engine::vfs::Unsynced) -> Fate>;
+type Cut = Box<dyn FnMut(&hoidb_engine::vfs::Unsynced) -> Fate>;
 
 /// The disk as it stood before operation `at` of a journal kept from
 /// `base` on, cut there the way `fate` says.
-fn cut(base: &MemVfs, journal: &[database_engine::vfs::Entry], at: usize, fate: &mut Cut) -> MemVfs {
+fn cut(base: &MemVfs, journal: &[hoidb_engine::vfs::Entry], at: usize, fate: &mut Cut) -> MemVfs {
     let disk = base.snapshot();
     for entry in &journal[..at] {
         disk.apply(entry);
@@ -720,11 +720,11 @@ fn a_log_that_is_archived_says_when_each_commit_was_made_and_an_older_build_refu
     // time as a change.
     let file = vfs.open(&wal::wal_path(Path::new(DIR), "test", generation), false).unwrap();
     let mut raw = vec![0u8; file.len().unwrap() as usize];
-    database_engine::vfs::read_exact_at(&*file, &mut raw, 0).unwrap();
+    hoidb_engine::vfs::read_exact_at(&*file, &mut raw, 0).unwrap();
     let first = records[0].as_slice();
     let at = raw.windows(first.len()).position(|window| window == first).expect("the record's changes are in the file");
     let stamped = &raw[at - wal::STAMP_LEN..at + first.len()];
-    let mut tx = database_engine::write::Tx::new(database_engine::store::Writer::new(db.store().clone()), (**db.begin_read().catalog()).clone(), 0);
+    let mut tx = hoidb_engine::write::Tx::new(hoidb_engine::store::Writer::new(db.store().clone()), (**db.begin_read().catalog()).clone(), 0);
     let refused = tx.replay(stamped).unwrap_err();
     assert!(matches!(&refused, Error::Corrupt(what) if what.contains("unknown operation 241")), "{refused}");
     tx.writer.rollback();
@@ -1031,7 +1031,7 @@ fn what_the_archive_cannot_remove_is_said_and_refuses_no_log_and_no_drop() {
 #[test]
 fn an_archive_told_to_keep_longer_than_there_has_been_time_keeps_everything() {
     for keep in [std::time::Duration::MAX, std::time::Duration::from_secs(200_000_000 * 24 * 3600)] {
-        assert!(database_engine::archive::horizon(keep) < 0, "{keep:?}");
+        assert!(hoidb_engine::archive::horizon(keep) < 0, "{keep:?}");
         let vfs = MemVfs::new();
         let engine = keeping(&vfs, keep);
         let db = create(&engine);
@@ -1074,7 +1074,7 @@ fn a_base_is_not_taken_of_a_data_file_with_a_damaged_page() {
     db.checkpoint().unwrap();
     let (history, archive) = (history(&vfs), archive_of(&vfs));
     let data = Path::new(DIR).join("test.db");
-    let page = database_engine::page::PAGE_SIZE as u64;
+    let page = hoidb_engine::page::PAGE_SIZE as u64;
     let (used, free) = a_page_in_use_and_one_free(&db);
 
     // A page no checkpoint names is nobody's: transactions write such
@@ -1146,9 +1146,9 @@ fn a_base_that_holds_a_damaged_page_is_said_and_is_not_restored_from() {
     // bit flipped, and the trailer's checksum of the bytes as they are.
     let file = vfs.open(&dir.join(&name), false).unwrap();
     let mut bytes = vec![0u8; file.len().unwrap() as usize];
-    database_engine::vfs::read_exact_at(&*file, &mut bytes, 0).unwrap();
+    hoidb_engine::vfs::read_exact_at(&*file, &mut bytes, 0).unwrap();
     let len = bytes.len() - 40;
-    bytes[used as usize * database_engine::page::PAGE_SIZE + 100] ^= 0x40;
+    bytes[used as usize * hoidb_engine::page::PAGE_SIZE + 100] ^= 0x40;
     let crc = crc32fast::hash(&bytes[..len]);
     bytes[len + 32..len + 36].copy_from_slice(&crc.to_le_bytes());
     let crc = crc32fast::hash(&bytes[len..len + 36]);
@@ -1177,7 +1177,7 @@ fn a_base_that_holds_a_damaged_page_is_said_and_is_not_restored_from() {
 // R-O8
 #[test]
 fn a_base_is_not_taken_of_a_data_file_whose_checkpoint_is_damaged() {
-    let page = database_engine::page::PAGE_SIZE as u64;
+    let page = hoidb_engine::page::PAGE_SIZE as u64;
     let data = Path::new(DIR).join("test.db");
     for which in ["its free list", "both copies of its header", "one copy of its header"] {
         let vfs = MemVfs::new();
@@ -1238,7 +1238,7 @@ fn what_would_restore_a_damaged_database_is_not_removed_for_its_age() {
     let (history, archive) = (history(&vfs), archive_of(&vfs));
     let held = archive.list(&history).unwrap();
     let (used, _) = a_page_in_use_and_one_free(&db);
-    vfs.corrupt(&Path::new(DIR).join("test.db"), u64::from(used) * database_engine::page::PAGE_SIZE as u64 + 100);
+    vfs.corrupt(&Path::new(DIR).join("test.db"), u64::from(used) * hoidb_engine::page::PAGE_SIZE as u64 + 100);
 
     let mut later = 0i64;
     for round in 0..6 {
@@ -1314,7 +1314,7 @@ fn one_more(db: &Arc<Database>, id: i64) {
 /// one that was written, which the server learns when it next reads it.
 fn refused_a_base(vfs: &MemVfs, db: &Arc<Database>) -> (u32, u64) {
     let (used, _) = a_page_in_use_and_one_free(db);
-    let place = u64::from(used) * database_engine::page::PAGE_SIZE as u64 + 100;
+    let place = u64::from(used) * hoidb_engine::page::PAGE_SIZE as u64 + 100;
     vfs.corrupt(&Path::new(DIR).join("test.db"), place);
     let refused = db.base_copy().expect_err("a base was taken of a damaged data file").to_string();
     assert!(refused.contains(&format!("page {used} fails its checksum")), "{refused}");

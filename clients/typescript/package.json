@@ -1,5 +1,5 @@
 {
-  "name": "nibdb",
+  "name": "hoidb-client",
   "version": "0.1.0",
   "description": "The TypeScript client for the database server",
   "keywords": [

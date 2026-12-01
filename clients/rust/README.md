@@ -5,13 +5,13 @@ A typed async client for the database server, on tokio. Without the
 
 ```toml
 [dependencies]
-nibdb = "0.1"
+hoidb-client = "0.1"
 # or, to connect under TLS:
-nibdb = { version = "0.1", features = ["tls"] }
+hoidb-client = { version = "0.1", features = ["tls"] }
 ```
 
 ```rust
-use nibdb::*;
+use hoidb_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 

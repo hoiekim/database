@@ -1,6 +1,6 @@
 # Using the client
 
-`nibdb`, the Rust client, is how an application talks to the server.
+`hoidb-client`, the Rust client, is how an application talks to the server.
 There is no SQL: a table, a query and a write are Rust values the
 application builds, and the server carries them out as written. This
 file is the contract: what each piece means, and how the things usually
@@ -15,7 +15,7 @@ request its meaning. Each client's README lists where it differs (how a
 taken). The bytes all three send are `PROTOCOL.md`.
 
 ```rust
-use nibdb::*;
+use hoidb_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 ```
@@ -32,11 +32,11 @@ macOS): add `?socket=/run/database/database.sock` (the server's
 `DATABASE_SOCKET`) to the URL. The host and port are then not used.
 
 An application can also hold the database itself, with no server at
-all, as it would hold SQLite:
+all, as it would hold SQLite. That is the `hoidb` crate, which has this
+client in it as well:
 
 ```rust
-use database_client::*;
-use database_server::Embedded;
+use hoidb::*;
 
 let here = Embedded::open("./data").await?;   // the directory a server would be given
 let db = here.database("shop").await?;        // a `Client`, as above; created if it is not there
@@ -54,8 +54,10 @@ this one holds its directory (one process at a time, as with two
 servers); there are no passwords and no roles to connect as, since
 whoever holds the directory is its administrator; a transaction left
 open is never timed out; a dump is taken by `database dump` against
-a server on the directory, not through this client; and the process's
-allocator is the server's, which the crate sets. The same directory
+a server on the directory, not through this client. The process's
+allocator stays the application's: the server's, which keeps database
+pages apart from everything else, is made its own with
+`#[global_allocator] static A: hoidb::memory::Allocator = hoidb::memory::Allocator;`. The same directory
 can be served by a server afterwards, and held again after that.
 `here.admin()` is a client on no database, for creating, dropping and
 listing them; `here.close().await` writes a last checkpoint. It runs on
@@ -74,7 +76,7 @@ database://shop:<password>@db?tls_cert=/etc/shop/server.pem        exactly this 
 
 In code it is `Config::tls`: `Tls::system()`, `Tls::authority(path)`,
 `Tls::certificate(path)`, each with `.name(..)`. The Rust client is
-built with TLS by its `tls` feature (`nibdb = { version = "0.1", features =
+built with TLS by its `tls` feature (`hoidb-client = { version = "0.1", features =
 ["tls"] }`); built without, it refuses these settings when it connects,
 and does not connect in the clear in their place. Three things hold for
 every one of them:
@@ -358,7 +360,7 @@ expected), then methods: `eq ne lt le gt ge`, `is_null`, `is_not_null`,
 `json`, `json_text`, `json_contains`, `cast`, `try_cast`, and so on; free
 functions `all`, `any`, `coalesce`, `least`, `greatest`, `concat`, `when`,
 `case`, `now`, `seconds`/`minutes`/`hours`/`days`, `list`, `call(Func::X, ..)`.
-`nibdb::expr` documents each.
+`hoidb_client::expr` documents each.
 
 - NULL is SQL's: a comparison with NULL is NULL, and a filter keeps a row
   only when its condition is true. `is_distinct_from` treats NULL as a

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use common::*;
-use database_server::TlsConfig;
+use hoidb::TlsConfig;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../protocol/fixtures/tls").join(name)
@@ -18,13 +18,13 @@ fn fixture(name: &str) -> PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_built_without_tls_does_not_start_with_a_certificate() {
     let dir = TempDir::new();
-    let mut config = database_server::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+    let mut config = hoidb::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
     config.tls = Some(TlsConfig::new(fixture("server.pem"), fixture("server.key")));
-    let refused = database_server::Server::start(config.clone()).await.err().expect("it does not start").to_string();
+    let refused = hoidb::Server::start(config.clone()).await.err().expect("it does not start").to_string();
     assert!(refused.contains("built without TLS") && refused.contains("--features tls"), "{refused}");
     // Not even where connections in the clear were to be taken as well.
     config.tls.as_mut().unwrap().plain = true;
-    assert!(database_server::Server::start(config).await.is_err());
+    assert!(hoidb::Server::start(config).await.is_err());
 
     // The command, given the same in its environment, likewise: it
     // leaves no server listening.

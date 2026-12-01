@@ -12,8 +12,8 @@ import unittest
 import uuid
 from typing import Any, Dict
 
-from nibdb import *
-from nibdb import ast, codec
+from hoidb_client import *
+from hoidb_client import ast, codec
 
 from . import describe
 

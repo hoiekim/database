@@ -19,17 +19,17 @@
 //! To write the file again after a deliberate change:
 //!
 //! ```sh
-//! PROTOCOL_VECTORS=write cargo test -p nibdb-protocol --test vectors
+//! PROTOCOL_VECTORS=write cargo test -p hoidb-protocol --test vectors
 //! ```
 
-use nibdb_protocol::codec::RESERVE;
-use nibdb_protocol::decimal::{Decimal, MAX_SCALE};
-use nibdb_protocol::error::{DbError, ErrorCode};
-use nibdb_protocol::expr::*;
-use nibdb_protocol::message::*;
-use nibdb_protocol::query::*;
-use nibdb_protocol::schema::*;
-use nibdb_protocol::value::{Type, Value, MAX_JSON_DEPTH};
+use hoidb_protocol::codec::RESERVE;
+use hoidb_protocol::decimal::{Decimal, MAX_SCALE};
+use hoidb_protocol::error::{DbError, ErrorCode};
+use hoidb_protocol::expr::*;
+use hoidb_protocol::message::*;
+use hoidb_protocol::query::*;
+use hoidb_protocol::schema::*;
+use hoidb_protocol::value::{Type, Value, MAX_JSON_DEPTH};
 use serde_json::{json, Map, Value as Json};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/vectors.json");
@@ -889,7 +889,7 @@ fn the_fixtures_are_what_this_crate_encodes() {
         panic!(
             "{FIXTURES} is not what this crate encodes (first difference on line {line}).\n\
              If the wire format was changed on purpose, update docs/PROTOCOL.md and the clients in clients/, then write the file again:\n\
-             PROTOCOL_VECTORS=write cargo test -p nibdb-protocol --test vectors"
+             PROTOCOL_VECTORS=write cargo test -p hoidb-protocol --test vectors"
         );
     }
 }

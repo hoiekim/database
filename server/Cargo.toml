@@ -1,31 +1,37 @@
 [package]
-name = "database-server"
-description = "The database server and its command line: serve, dump, restore, check"
+name = "hoidb"
+description = "A small database with a typed client and no SQL: held in the application's process, or served over TCP by its command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+homepage = "https://github.com/hoiekim/database/tree/main/server#readme"
+readme = "README.md"
+keywords = ["database", "embedded"]
+categories = ["database-implementations", "database"]
+include = ["/src", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "database"
 path = "src/main.rs"
 
 [lib]
-name = "database_server"
+name = "hoidb"
 path = "src/lib.rs"
 
 # TLS on the TCP port, and in the commands that reach the server. Off
 # unless asked for: it makes the binary more than half as large again,
 # and a server on a private network has no use for it.
 #
-#   cargo build --release -p database-server --features tls
+#   cargo build --release -p hoidb --features tls
 [features]
 tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
 
 [dependencies]
-database-protocol = { package = "nibdb-protocol", path = "../protocol" }
-database-engine = { path = "../engine" }
-database-client = { package = "nibdb", path = "../clients/rust" }
+database-protocol = { package = "hoidb-protocol", path = "../protocol", version = "0.1.0" }
+database-engine = { package = "hoidb-engine", path = "../engine", version = "0.1.0" }
+database-client = { package = "hoidb-client", path = "../clients/rust", version = "0.1.0" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

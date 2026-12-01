@@ -144,33 +144,12 @@ dependencies = [
 name = "database-bench"
 version = "0.1.0"
 dependencies = [
- "nibdb",
+ "hoidb",
+ "hoidb-client",
  "rusqlite",
  "serde_json",
  "tokio",
  "tokio-postgres",
-]
-
-[[package]]
-name = "database-engine"
-version = "0.1.0"
-dependencies = [
- "crc32fast",
- "nibdb-protocol",
- "serde_json",
-]
-
-[[package]]
-name = "database-server"
-version = "0.1.0"
-dependencies = [
- "database-engine",
- "nibdb",
- "nibdb-protocol",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
 ]
 
 [[package]]
@@ -331,6 +310,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoidb"
+version = "0.1.0"
+dependencies = [
+ "hoidb-client",
+ "hoidb-engine",
+ "hoidb-protocol",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "hoidb-client"
+version = "0.1.0"
+dependencies = [
+ "hoidb-protocol",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "hoidb-engine"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "hoidb-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "hoidb-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,24 +451,6 @@ dependencies = [
  "libc",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "nibdb"
-version = "0.1.0"
-dependencies = [
- "nibdb-protocol",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "nibdb-protocol"
-version = "0.1.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]

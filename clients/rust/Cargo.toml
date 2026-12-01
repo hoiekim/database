@@ -1,6 +1,6 @@
 [package]
-name = "nibdb"
-description = "The typed async client applications use to talk to the nibdb database server"
+name = "hoidb-client"
+description = "The typed async client applications use to talk to the hoidb database server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,7 @@ include = ["/src", "/README.md", "/LICENSE"]
 tls = ["dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
-database-protocol = { package = "nibdb-protocol", path = "../../protocol", version = "0.1.0" }
+database-protocol = { package = "hoidb-protocol", path = "../../protocol", version = "0.1.0" }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
 serde_json.workspace = true
 rustls = { workspace = true, optional = true }

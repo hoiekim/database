@@ -17,7 +17,7 @@ jobs:
         run: cargo test --workspace --locked
       # The suites that hold a server to its requirements, against the
       # same directory held in the test's own process instead
-      # (`database_server::Embedded`): no socket and no codec between,
+      # (`hoidb::Embedded`): no socket and no codec between,
       # the same sessions below. The tests among them that need a server
       # (they connect by address, or are about its patience with a
       # connection) pass without running.
@@ -25,7 +25,7 @@ jobs:
         env:
           DATABASE_TEST_EMBEDDED: "1"
         run: >
-          cargo test -p database-server --locked
+          cargo test -p hoidb --locked
           --test scenario_identity --test scenario_mailbox --test scenario_workspace --test scenario_ledger
           --test acid --test optimistic --test shapes --test smoke --test untuned --test embedded
       # Embedded SQLite in the benchmark is behind a feature the other
@@ -41,8 +41,8 @@ jobs:
       # refuses a certificate. These prove it with.
       - name: With TLS
         run: |
-          cargo test --workspace --locked --features database-server/tls,database-bench/tls
-          cargo clippy --workspace --all-targets --locked --features database-server/tls,database-bench/tls
+          cargo test --workspace --locked --features hoidb/tls,database-bench/tls
+          cargo clippy --workspace --all-targets --locked --features hoidb/tls,database-bench/tls
 
   # The clients in other languages: each must write the bytes of
   # protocol/fixtures/vectors.json (which the Rust tests above keep true
@@ -56,7 +56,7 @@ jobs:
       - uses: actions/checkout@v4
       # With TLS, which both clients' tests ask of it.
       - name: Build the server
-        run: cargo build -p database-server --locked --features tls
+        run: cargo build -p hoidb --locked --features tls
       - uses: actions/setup-node@v4
         with:
           node-version: 22

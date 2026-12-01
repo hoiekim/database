@@ -4,11 +4,11 @@ A client for the database server on Node's standard library alone
 (`node:net`, `node:tls`): no runtime dependency. Node 20 or later; an ES module.
 
 ```sh
-npm install nibdb
+npm install hoidb-client
 ```
 
 ```ts
-import { Client, ColumnDef, IndexDef, KeyRange, Query, TableDef, Type, Update, col, count } from "nibdb";
+import { Client, ColumnDef, IndexDef, KeyRange, Query, TableDef, Type, Update, col, count } from "hoidb-client";
 
 const db = await Client.connect("database://shop:secret@database:5454");
 
@@ -210,7 +210,7 @@ role create|grant|revoke|drop ...`).
 ## Tests
 
 ```sh
-cargo build -p database-server --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoidb --features tls   # the integration tests start target/debug/database, and ask TLS of it
 cd clients/typescript
 npm ci
 npm test
