@@ -143,7 +143,7 @@ impl Embedded {
         latencies.sort();
         let done = latencies.len();
         let at = |part: usize| latencies.get(done * part / 100).copied().unwrap_or_default();
-        (Timing { ops: done as u64, seconds, p50: at(50), p99: at(99) }, gave_up.into_inner())
+        (Timing { ops: done as u64, seconds, p50: at(50), p99: at(99), cpu: None }, gave_up.into_inner())
     }
 }
 

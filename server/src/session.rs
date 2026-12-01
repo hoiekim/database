@@ -27,6 +27,7 @@
 //! whole, as a batch: it runs as one job, with nothing to run twice.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::Hasher;
 use std::io::Write;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -116,7 +117,11 @@ struct Step {
 
 /// A transaction that runs beside the writers: see the top of this file.
 struct Fork {
-    txn: WriteTxn,
+    /// Behind a pointer, as every transaction a connection holds is: it
+    /// is some hundreds of bytes, and what carries a fork to its commit
+    /// (the connection's task, the job that commits it) would otherwise
+    /// carry all of them, at each step once more.
+    txn: Box<WriteTxn>,
     steps: Vec<Step>,
     /// The size of the requests kept in `steps`.
     bytes: usize,
@@ -246,20 +251,21 @@ fn admin_only() -> DbError {
 }
 
 /// Runs engine code, which blocks on locks and on the disk, where it
-/// holds up no other connection: on this thread, after the runtime has
-/// moved the thread's other tasks elsewhere. The request never changes
-/// threads, which is most of what a small one costs.
-async fn blocking<T>(f: impl FnOnce() -> T) -> DbResult<T> {
-    Ok(in_place(f))
-}
-
-/// Runs `f`, which may block, on this thread, with the thread's other
+/// holds up no other connection: on this thread, with the thread's other
 /// tasks moved elsewhere first where the runtime has threads to move
-/// them to. The server's always has. An application that holds the
-/// database in its own process (`embedded.rs`) may run it from a runtime
-/// of one thread that is the caller's own, which has no other thread to
-/// give its tasks to and refuses to be asked: there `f` simply runs, and
-/// the tasks wait as they would for any other work of that thread.
+/// them to. The request never changes threads, which is most of what a
+/// small one costs.
+///
+/// The server's runtime always has such threads. An application that
+/// holds the database in its own process (`embedded.rs`) may run it from
+/// a runtime of one thread that is the caller's own, which has no other
+/// thread to give its tasks to and refuses to be asked: there `f` simply
+/// runs, and the tasks wait as they would for any other work of that
+/// thread.
+///
+/// It is a call and not something awaited, though whoever calls it is a
+/// task: a task keeps room for whatever it holds across each thing it
+/// awaits, the work and its outcome included, and nothing waits here.
 pub(crate) fn in_place<T>(f: impl FnOnce() -> T) -> T {
     // The work is compiled once, behind a pointer, and not once for
     // each of the two ways it may be run: it is whole statements, and
@@ -461,7 +467,7 @@ where
             share = budget::budget().take(frame.len(), !holds_turn) => Some(share),
             _ = stopping.changed() => break,
         };
-        state.requests.fetch_add(1, Ordering::Relaxed);
+        state.count_request();
         let outcome = match decode_request(&frame) {
             Ok((request, timeout_ms)) => {
                 // Boxed once here, and moved as a pointer from here on.
@@ -1078,14 +1084,13 @@ impl Session {
     /// Answers a request of a local connection, which must give up
     /// after `timeout` (zero: never): what `serve` does with a frame,
     /// for a request that was never one.
-    pub(crate) async fn local_call(&mut self, request: Request, timeout: Duration) -> DbResult<Vec<Response>> {
-        self.state.requests.fetch_add(1, Ordering::Relaxed);
+    pub(crate) async fn local_call(&mut self, request: Box<Request>, timeout: Duration) -> DbResult<Vec<Response>> {
+        self.state.count_request();
         self.request_bytes = 0;
         let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
-        if matches!(request, Request::Admin(Admin::Dump { .. })) {
+        if matches!(*request, Request::Admin(Admin::Dump { .. })) {
             return Err(DbError::invalid("a dump is streamed to a connection, and this one is in the application's own process: take it with `database dump` from a server on the same directory, or copy the directory while nothing has it open"));
         }
-        let request = Box::new(request);
         // The statement of a bulk load goes a way of its own.
         match self.load(request, deadline).await {
             Ok(answer) => Ok(answer),
@@ -1195,17 +1200,27 @@ impl Session {
                     Ok(statement) if !is_statement(&statement.request) => Err(not_a_statement()),
                     other => other,
                 };
-                let begun = match allowed {
-                    Ok(statement) => self.begin(kind, Duration::from_millis(lock_wait_ms)).await.map(|()| statement),
-                    Err(e) => Err(e),
-                };
-                match begun {
-                    Ok(statement) if explain => self.explain(started, statement, deadline).await,
-                    Ok(statement) => self.timed(started, statement, deadline).await,
+                // (Each refusal is dealt with where it is found, and not
+                // carried to one place: carried across the wait for the
+                // begin, it would be room every request's task keeps.)
+                let statement = match allowed {
+                    Ok(statement) => statement,
                     Err(e) => {
                         self.txn = Some(Txn::Dead(e.clone()));
-                        Err(e)
+                        return Err(e);
                     }
+                };
+                if let Err(e) = self.begin(kind, Duration::from_millis(lock_wait_ms)).await {
+                    self.txn = Some(Txn::Dead(e.clone()));
+                    return Err(e);
+                }
+                if explain {
+                    // Behind a pointer, here and below: explaining is
+                    // rare, and what it holds while it waits would
+                    // otherwise be room every request's answer is given.
+                    Box::pin(self.explain(started, statement, deadline)).await
+                } else {
+                    self.timed(started, statement, deadline).await
                 }
             }
             Request::Batch(items) => {
@@ -1219,7 +1234,7 @@ impl Session {
             Request::Explain(statement) => {
                 let statement = self.resolve(statement)?;
                 explainable(&statement)?;
-                self.explain(Instant::now(), statement, deadline).await
+                Box::pin(self.explain(Instant::now(), statement, deadline)).await
             }
             Request::Commit => {
                 // A commit waits for the disk, and an optimistic one may
@@ -1234,7 +1249,7 @@ impl Session {
             Request::Rollback => {
                 if let Some(txn) = self.txn.take() {
                     // Dropping it gives pages back: off the async thread.
-                    blocking(move || drop(txn)).await?;
+                    in_place(move || drop(txn));
                 }
                 // What a serial transaction read decided that it was
                 // rolled back: that must be on disk before its owner
@@ -1261,7 +1276,8 @@ impl Session {
                 self.unlock(&name);
                 Ok(vec![Response::Ok])
             }
-            Request::Admin(admin) => self.admin(admin).await,
+            // (Behind a pointer, as explaining is.)
+            Request::Admin(admin) => Box::pin(self.admin(admin)).await,
             _ => {
                 let statement = self.resolve(request)?;
                 self.timed(Instant::now(), statement, deadline).await
@@ -1376,7 +1392,7 @@ impl Session {
             }
             // A fork reads what is on disk, and waits for nobody.
             TxnKind::Optimistic => Txn::Fork(Box::new(Fork {
-                txn: db.begin_fork().map_err(|e| e.into_db())?,
+                txn: Box::new(db.begin_fork().map_err(|e| e.into_db())?),
                 steps: Vec::new(),
                 bytes: 0,
                 spent: Duration::ZERO,
@@ -1508,7 +1524,7 @@ impl Session {
             parts.push(Part { stmt, expect: item.expect });
         }
         if parts.iter().all(|part| matches!(*part.stmt.request, Request::Query(_))) {
-            let (result, read) = blocking(move || batch_read(&db, &parts, deadline)).await?;
+            let (result, read) = in_place(move || batch_read(&db, &parts, deadline));
             self.read = read;
             return result;
         }
@@ -1533,7 +1549,7 @@ impl Session {
         } else {
             let turn = self.turn(wait).await?;
             let db = db.clone();
-            let outcome = blocking(move || batch_write(&db, &mut parts, deadline, wait)).await?;
+            let outcome = in_place(move || batch_write(&db, &mut parts, deadline, wait));
             drop(turn);
             outcome
         };
@@ -1557,7 +1573,10 @@ impl Session {
             }
             // A fork asked for more than is worth doing twice becomes the
             // writer first.
-            Some(Txn::Fork(fork)) if !fork.takes(&statement) => self.settle(deadline).await?,
+            // (Behind a pointer: it is rare, and what runs a fork's
+            // statements again is more than every other statement's
+            // task should keep room for.)
+            Some(Txn::Fork(fork)) if !fork.takes(&statement) => Box::pin(self.settle(deadline)).await?,
             _ => {}
         }
         // A read is tried first on this thread, for a moment. Most take
@@ -1597,86 +1616,87 @@ impl Session {
             }
         }
         let brief = brief(&statement.request, statement.bytes);
-        match self.txn.take() {
-            Some(Txn::Fork(mut fork)) => {
-                let started = Instant::now();
-                let (mut fork, statement, result) = if brief {
-                    let result = run_write(&mut fork.txn, &mut statement, deadline);
-                    (fork, statement, result)
-                } else {
-                    blocking(move || {
+        // In a transaction a statement waits for nothing: it runs, here
+        // or with the thread's other tasks moved away. That is settled
+        // first, so that the transaction is not something the task keeps
+        // room for across the waits of a statement that has none.
+        if let Some(txn) = self.txn.take() {
+            return match txn {
+                Txn::Fork(mut fork) => {
+                    let started = Instant::now();
+                    let (mut fork, statement, result) = if brief {
                         let result = run_write(&mut fork.txn, &mut statement, deadline);
                         (fork, statement, result)
-                    })
-                    .await?
-                };
-                self.read = fork.txn.take_read();
-                fork.record(statement, &result, started.elapsed());
-                self.txn = Some(Txn::Fork(fork));
-                result
-            }
-            Some(mut txn) => {
-                let mut run = move |txn: &mut Txn| match txn {
-                    Txn::Read(txn) => run_read(txn, &statement, deadline),
-                    Txn::Write(txn, _) => run_write(txn, &mut statement, deadline),
-                    Txn::Fork(_) | Txn::Dead(_) => unreachable!("answered above"),
-                };
-                let (txn, result) = if brief {
-                    let result = run(&mut txn);
-                    (txn, result)
-                } else {
-                    blocking(move || {
+                    } else {
+                        in_place(move || {
+                            let result = run_write(&mut fork.txn, &mut statement, deadline);
+                            (fork, statement, result)
+                        })
+                    };
+                    self.read = fork.txn.take_read();
+                    fork.record(statement, &result, started.elapsed());
+                    self.txn = Some(Txn::Fork(fork));
+                    result
+                }
+                mut txn => {
+                    let mut run = move |txn: &mut Txn| match txn {
+                        Txn::Read(txn) => run_read(txn, &statement, deadline),
+                        Txn::Write(txn, _) => run_write(txn, &mut statement, deadline),
+                        Txn::Fork(_) | Txn::Dead(_) => unreachable!("answered above"),
+                    };
+                    let (txn, result) = if brief {
                         let result = run(&mut txn);
                         (txn, result)
-                    })
-                    .await?
-                };
-                self.read = match &txn {
-                    Txn::Read(txn) => txn.take_read(),
-                    Txn::Write(txn, _) => txn.take_read(),
-                    Txn::Fork(_) | Txn::Dead(_) => Read::default(),
-                };
-                self.txn = Some(txn);
-                result
-            }
-            // A statement alone is its own transaction: a write takes
-            // its turn, runs, and answers once it is on disk.
-            None if is_write(&statement.request) => {
-                let wait = self.state.config.lock_wait;
-                let (result, version, read) = if brief {
-                    let db = db.clone();
-                    // The request comes back with the outcome, to be
-                    // taken apart here and not while the turn is held.
-                    let (outcome, _statement) = self
-                        .in_turn(wait, move || {
-                            let outcome = lone_write(&db, &mut statement, deadline, wait);
-                            (outcome, statement)
+                    } else {
+                        in_place(move || {
+                            let result = run(&mut txn);
+                            (txn, result)
                         })
-                        .await?;
-                    outcome
-                } else {
-                    let turn = self.turn(wait).await?;
-                    let db = db.clone();
-                    let outcome =
-                        blocking(move || lone_write(&db, &mut statement, deadline, wait)).await?;
-                    drop(turn);
-                    outcome
-                };
-                self.read = read;
-                durable(&db, version).await?;
-                result
-            }
-            None => {
-                let (result, read) = blocking(move || {
-                    let txn = db.begin_read();
-                    let result = run_read(&txn, &statement, deadline);
-                    (result, txn.take_read())
+                    };
+                    self.read = match &txn {
+                        Txn::Read(txn) => txn.take_read(),
+                        Txn::Write(txn, _) => txn.take_read(),
+                        Txn::Fork(_) | Txn::Dead(_) => Read::default(),
+                    };
+                    self.txn = Some(txn);
+                    result
+                }
+            };
+        }
+        // A statement alone is its own transaction. A read runs and is
+        // answered.
+        if !is_write(&statement.request) {
+            let (result, read) = in_place(move || {
+                let txn = db.begin_read();
+                let result = run_read(&txn, &statement, deadline);
+                (result, txn.take_read())
+            });
+            self.read = read;
+            return result;
+        }
+        // A write takes its turn, runs, and answers once it is on disk.
+        let wait = self.state.config.lock_wait;
+        let (result, version, read) = if brief {
+            let db = db.clone();
+            // The request comes back with the outcome, to be taken apart
+            // here and not while the turn is held.
+            let (outcome, _statement) = self
+                .in_turn(wait, move || {
+                    let outcome = lone_write(&db, &mut statement, deadline, wait);
+                    (outcome, statement)
                 })
                 .await?;
-                self.read = read;
-                result
-            }
-        }
+            outcome
+        } else {
+            let turn = self.turn(wait).await?;
+            let db = db.clone();
+            let outcome = in_place(move || lone_write(&db, &mut statement, deadline, wait));
+            drop(turn);
+            outcome
+        };
+        self.read = read;
+        durable(&db, version).await?;
+        result
     }
 
     /// Commits the connection's fork.
@@ -1687,7 +1707,7 @@ impl Session {
     ) -> DbResult<Vec<Response>> {
         let db = self.database()?;
         if fork.txn.has_failed() {
-            blocking(move || drop(fork)).await?;
+            in_place(move || drop(fork));
             return Err(DbError::new(
                 ErrorCode::TransactionAborted,
                 "an earlier statement failed: the transaction can only be rolled back",
@@ -1696,7 +1716,7 @@ impl Session {
         if !fork.txn.has_written() {
             // It only read, and all of it from one version that was on
             // disk: there is nothing to check and nothing to wait for.
-            blocking(move || drop(fork)).await?;
+            in_place(move || drop(fork));
             return Ok(vec![Response::Ok]);
         }
         let wait = fork.wait;
@@ -1707,7 +1727,7 @@ impl Session {
         } else {
             let turn = self.turn(wait).await?;
             let (db, state) = (db.clone(), self.state.clone());
-            let outcome = blocking(move || commit_fork(&state, &db, fork, deadline)).await?;
+            let outcome = in_place(move || commit_fork(&state, &db, fork, deadline));
             drop(turn);
             outcome
         };
@@ -1725,7 +1745,7 @@ impl Session {
         };
         match self.settle_fork(*fork, deadline).await {
             Ok((txn, turn)) => {
-                self.txn = Some(Txn::Write(Box::new(txn), turn));
+                self.txn = Some(Txn::Write(txn, turn));
                 Ok(())
             }
             Err(e) => {
@@ -1739,14 +1759,14 @@ impl Session {
         &mut self,
         fork: Fork,
         deadline: Option<Instant>,
-    ) -> DbResult<(WriteTxn, Turn)> {
+    ) -> DbResult<(Box<WriteTxn>, Turn)> {
         let db = self.database()?;
         let wait = fork.wait;
         let turn = self.turn(wait).await?;
         // From here on it shows its owner the newest version, which must
         // be on disk first.
         durable(&db, db.latest_version()).await?;
-        let txn = blocking(move || {
+        let txn = in_place(move || {
             let Fork { mut txn, mut steps, .. } = fork;
             if attach(&mut txn, wait)? {
                 return Ok(txn);
@@ -1759,9 +1779,8 @@ impl Session {
             // What running it again read was counted when each statement
             // first ran: it is not the next statement's to report.
             again.take_read();
-            Ok::<_, DbError>(again)
-        })
-        .await??;
+            Ok::<_, DbError>(Box::new(again))
+        })?;
         Ok((txn, turn))
     }
 
@@ -1794,44 +1813,40 @@ impl Session {
     /// Runs `work` when the connection's turn to write comes, wherever
     /// the turn finds it (see `Gate::run`), and returns what it returned.
     /// `work` must be brief. Fails if the turn has not come within `wait`.
-    async fn in_turn<T: Send + 'static>(
-        &mut self,
-        wait: Duration,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> DbResult<T> {
+    ///
+    /// The work is handed to the gate here, before anything is awaited,
+    /// and what is awaited is only its outcome: so the task that waits
+    /// keeps room for neither the work nor what it returns, which are a
+    /// statement and its answer.
+    fn in_turn<T: Send + 'static>(&mut self, wait: Duration, work: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = DbResult<T>> + Send {
         const WAITING: u8 = 0;
         const BEGUN: u8 = 1;
         const GIVEN_UP: u8 = 2;
-        let lost = || DbError::new(ErrorCode::Internal, "the outcome of a write was lost");
         let state = Arc::new(AtomicU8::new(WAITING));
         let (tell, mut told) = oneshot::channel();
         let job_state = state.clone();
         self.gate().run(Box::new(move || {
             // Not if its connection has stopped waiting for it.
-            if job_state
-                .compare_exchange(WAITING, BEGUN, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
+            if job_state.compare_exchange(WAITING, BEGUN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 let _ = tell.send(work());
             }
         }));
-        // With nobody ahead of it, it has run already.
-        match told.try_recv() {
-            Ok(outcome) => return Ok(outcome),
-            Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
-            Err(oneshot::error::TryRecvError::Empty) => {}
-        }
-        match tokio::time::timeout(wait, &mut told).await {
-            Ok(outcome) => outcome.map_err(|_| lost()),
-            Err(_)
-                if state
-                    .compare_exchange(WAITING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok() =>
-            {
-                Err(lock_timeout(wait))
+        async move {
+            let lost = || DbError::new(ErrorCode::Internal, "the outcome of a write was lost");
+            // With nobody ahead of it, it has run already.
+            match told.try_recv() {
+                Ok(outcome) => return Ok(outcome),
+                Err(oneshot::error::TryRecvError::Closed) => return Err(lost()),
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+            if let Ok(outcome) = tokio::time::timeout(wait, &mut told).await {
+                return outcome.map_err(|_| lost());
+            }
+            if state.compare_exchange(WAITING, GIVEN_UP, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Err(lock_timeout(wait));
             }
             // It began just as the wait ran out: it will finish.
-            Err(_) => told.await.map_err(|_| lost()),
+            told.await.map_err(|_| lost())
         }
     }
 
@@ -1944,38 +1959,36 @@ impl Session {
                 if state.engine.database(&name).is_ok() {
                     return if if_not_exists { Ok(vec![Response::Ok]) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
                 }
-                blocking(move || {
+                in_place(move || {
                     state.engine.create_database(&name).map_err(|e| e.into_db())?;
                     state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
-                })
-                .await??;
+                })?;
                 Ok(vec![Response::Ok])
             }
             Admin::DropDatabase { name, if_exists } => {
                 if state.engine.database(&name).is_err() {
                     return if if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found(format!("no database {name:?}"))) };
                 }
-                blocking(move || {
+                in_place(move || {
                     state.engine.drop_database(&name).map_err(|e| e.into_db())?;
                     state.access.lock().unwrap().remove(&name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
-                })
-                .await??;
+                })?;
                 Ok(vec![Response::Ok])
             }
             Admin::SetPassword { name, password } => {
                 state.engine.database(&name).map_err(|e| e.into_db())?;
-                blocking(move || state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))).await??;
+                in_place(move || state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())))?;
                 Ok(vec![Response::Ok])
             }
             Admin::ListDatabases => Ok(vec![Response::Names(state.engine.names())]),
             Admin::Checkpoint => {
                 let targets = self.targets()?;
-                blocking(move || targets.iter().try_for_each(|db| db.checkpoint())).await?.map_err(|e| e.into_db())?;
+                in_place(move || targets.iter().try_for_each(|db| db.checkpoint())).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Ok])
             }
             Admin::Check => {
                 let targets = self.targets()?;
-                let report = blocking(move || targets.iter().map(|db| db.check()).collect::<Result<String, _>>()).await?.map_err(|e| e.into_db())?;
+                let report = in_place(move || targets.iter().map(|db| db.check()).collect::<Result<String, _>>()).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
             }
             Admin::Stats => {
@@ -2029,15 +2042,15 @@ impl Session {
             }
             Admin::Dump { .. } => unreachable!("handled by the caller"),
             Admin::Base { databases } => {
-                let report = blocking(move || state.engine.base_copy(&databases)).await?.map_err(|e| e.into_db())?;
+                let report = in_place(move || state.engine.base_copy(&databases)).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
             }
             Admin::Archive { history, commits } => {
-                let report = blocking(move || state.engine.archive_report(&history, commits)).await?.map_err(|e| e.into_db())?;
+                let report = in_place(move || state.engine.archive_report(&history, commits)).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
             }
             Admin::Recover { from, to, target, replace, password } => {
-                let report = blocking(move || {
+                let report = in_place(move || {
                     // A database that is replaced keeps its password;
                     // one that is new needs one before it has a name.
                     let known = !state.access.lock().unwrap().note(&target).is_empty();
@@ -2049,8 +2062,7 @@ impl Session {
                         state.access.lock().unwrap().set(&target, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
                     }
                     Ok(report)
-                })
-                .await??;
+                })?;
                 Ok(vec![Response::Text(report)])
             }
         }
@@ -2068,13 +2080,12 @@ impl Session {
         let wait = self.state.config.lock_wait;
         let turn = self.turn(wait).await?;
         let writing = db.clone();
-        let version = blocking(move || {
+        let version = in_place(move || {
             let mut txn = begin_write(&writing, wait, false)?;
             let base = txn.base();
             txn.change_roles(change).map_err(|e| e.into_db())?;
             Ok::<_, DbError>(txn.commit_start().map_err(|e| e.into_db())?.map_or(base, |committed| committed.version()))
-        })
-        .await?;
+        });
         drop(turn);
         durable(&db, version?).await?;
         Ok(vec![Response::Ok])
@@ -2185,6 +2196,35 @@ mod tests {
         fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
             self.0.rename(from, to)
         }
+    }
+
+    // What a connection costs the server in memory while it is open
+    // and idle is mostly its task, and a task keeps room for the
+    // largest thing a request may hold across a wait. A transaction or
+    // a request carried by value through the calls that answer it is
+    // held once in each of them, and so is whatever a rare request (a
+    // bulk load, an explanation, a fork run again) holds while it
+    // waits, unless that is behind a pointer: the task was 5,040 bytes
+    // so, and a call into a session held in the application's process
+    // 3,952, allocated anew for every statement.
+    #[tokio::test]
+    async fn a_connection_s_task_stays_small() {
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions { merging_paused: true, ..EngineOptions::default() }, None).unwrap();
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
+        let (reader, writer) = tokio::io::duplex(64);
+        let (_stop, stopping) = watch::channel(false);
+        let task = serve(reader, writer, state.clone(), 1, stopping, None);
+        let mut session = Session::local(state, String::new(), None);
+        let call = session.local_call(Box::new(Request::Ping), Duration::ZERO);
+        let (task, call) = (std::mem::size_of_val(&task), std::mem::size_of_val(&call));
+        // They are 2,720 and 896 as this is written. The second bound
+        // is not a round number by chance: up to about a kilobyte, the
+        // system's allocator gives memory out and takes it back from a
+        // list the thread keeps for itself, in some tens of
+        // instructions, and past it each takes several hundred.
+        assert!(task <= 3072, "a connection's task is {task} bytes");
+        assert!(call <= 1024, "a call into a local session is {call} bytes");
     }
 
     /// The count `stats` gives for the log's syncs.

@@ -75,9 +75,10 @@ db.transaction(|tx| async move {
   holds itself: a request is then a call, with nothing encoded and no
   socket crossed, and a query is answered on the thread that asked. A
   server can serve the same directory afterwards.
-- **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
-  page cache with a fixed budget, no background work when nothing
-  changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
+- **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
+  when idle and 12 kB more for each open connection; a page cache with
+  a fixed budget; no thread that wakes while nothing is asked of it.
+  Dependencies: an async runtime, a CRC, a JSON library; and, only in
   a build that asks for TLS (`--features tls`), a TLS library with its
   ciphers.
 
@@ -151,28 +152,52 @@ lost, and this server's archive is up to a minute behind.
 The same benchmark runs six of its workloads against SQLite embedded in
 the benchmark's process (WAL, `synchronous=FULL`), beside this database
 held in the same process (`Embedded`) and beside this server. Medians
-of five runs on the 4-core machine, operations a second:
+of five runs (three of SQLite) on the 4-core machine, operations a
+second:
 
 | Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
 |---|---:|---:|---:|---:|
-| Session lookup (1 thread) | 342,384 | 275,088 | 1.24× | 21,379 |
-| Session lookup (16) | 648,992 | 130,264 | 5.0× | 92,236 |
-| Durable insert (1) | 7,808 | 5,276 | 1.48× | 5,855 |
-| Durable insert (16) | 35,865 | 6,799 | 5.3× | 29,478 |
-| Transaction of several statements (8) | 16,649 | 6,008 | 2.8× | 7,346 |
-| The same, all on one row (8) | 5,077 | 6,254 | 0.81× | 1,886 |
-| The same, as a serial transaction | 18,401 | (6,254) | 2.9× | |
+| Session lookup (1 thread) | 357,748 | 262,560 | 1.36× | 24,714 |
+| Session lookup (16) | 1,021,918 | 172,895 | 5.9× | 104,590 |
+| Durable insert (1) | 9,645 | 8,670 | 1.11× | 5,868 |
+| Durable insert (16) | 40,317 | 8,691 | 4.6× | 33,219 |
+| Transaction of several statements (8) | 20,351 | 7,570 | 2.7× | 9,165 |
+| The same, all on one row (8) | 6,600 | 7,101 | 0.93× | 2,297 |
+| The same, as a serial transaction | 22,347 | (7,101) | 3.1× | |
 
-A server cannot be level with a library on a lookup: of the 44 µs one
-took through the server, 2 were the engine's and the rest the way
+A server cannot be level with a library on a lookup: of the 37 µs one
+takes through the server, 2 are the engine's and the rest the way
 there and back. Held in the application's process it is ahead of
-SQLite on five of the six, most where several threads read or commit
-at once. It is behind on transactions that queue for one row, where
-each waits for the disk's sync of the one before it, as SQLite's do,
-and costs more beside that sync. `serial` transactions, which tell
-their caller nothing before it is on disk but let the code inside read
-the newest commit, share those syncs. `docs/PERFORMANCE.md`, "The
-SQLite family", has what was measured and why.
+SQLite on four of the six, most where several threads read or commit
+at once, and level with it on a lone durable insert, which is the
+disk's sync on both. It is behind on transactions that queue for one
+row, where each waits for the disk's sync of the one before it, as
+SQLite's do, and costs more beside that sync. `serial` transactions,
+which tell their caller nothing before it is on disk but let the code
+inside read the newest commit, share those syncs.
+`docs/PERFORMANCE.md`, "The SQLite family", has what was measured and
+why.
+
+What each takes besides time, on the same six workloads:
+
+| | this, embedded | SQLite | this, server | Postgres 16 |
+|---|---:|---:|---:|---:|
+| A program that keeps one table; or what is installed | 2.9 MB | 2.3 MB | 3.2 MB | 48 MB |
+| Memory when idle | 3.4 MB | 2.8 MB | 3.7 MB | 26 MB |
+| Most memory held during the workloads | 17 MB | 52 MB | 15 MB | 66 MB |
+| CPU for a lookup | 2.9 µs | 3.9 µs | 21.8 µs | 30.1 µs |
+| CPU for a transaction of several statements | 98 µs | 52 µs | 179 µs | 212 µs |
+| Data on disk afterwards | 6.2 MB | 4.0 MB | 6.3 MB | 30 MB, and 32 MB of log |
+| Wakes when nothing is asked | never | never | never | ten times a second |
+
+For the two embedded columns, memory when idle is of a small program
+that holds the database open, and the rows after it are of the whole
+benchmark process, its client included; the two servers' leave their
+clients out. SQLite is the smaller on disk and in an application's
+binary, and cheaper for a transaction's statements. It held three times
+the memory this database did: each of its connections has a page cache
+of its own, where this database has one cache with one budget.
+`docs/PERFORMANCE.md`, "Footprint", has how each figure was taken.
 
 ## Layout
 
@@ -200,7 +225,7 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
-cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
+cargo build --release -p database-server --features tls   # the same, able to serve TLS: 1.7 MB larger
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
 DATABASE_TEST_EMBEDDED=1 cargo test -p database-server --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
@@ -230,6 +255,7 @@ The tests, by what they prove:
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
+| in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |
 

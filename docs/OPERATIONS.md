@@ -856,14 +856,16 @@ shows how much it is and how much of it is free. The rest comes from
 the C library, which keeps a pool for each thread. Every few seconds
 while requests arrive, and as large requests are answered, the server
 hands memory that is free in either back to the system, all but 4 MB of
-the pages'. With the default cache and one database being loaded, then,
+the pages'; once more after the last request, and then it does not look
+again until the next one. With the default cache and one database being loaded, then,
 the bound is about 56 MB for pages (32 + 4 + 4 + 8 + 8), about 12 MB for
 large requests, 20 to 30 MB that the C library keeps, and a few
 megabytes of code and thread stacks: about 100 MB.
 
-An idle server with nothing cached holds about 4 MB; one built with
-TLS about 5 MB, and about 6 MB once it serves it; each open connection adds 22 kB, or 30 kB under TLS
-(`PERFORMANCE.md`, "What TLS costs"). Under the
+An idle server with nothing cached holds under 4 MB; one built with
+TLS under 5 MB, and 5.5 MB once it serves it; each open connection adds
+12 kB, or 20 kB under TLS (`PERFORMANCE.md`, "Footprint" and "What TLS
+costs"). Under the
 benchmark's load (`bench/`) it holds 45 to 50 MB once the load has
 passed, and at most 81 to 87 MB while four connections load megabyte
 statements into a table with a full-text index (112 to 131 MB before

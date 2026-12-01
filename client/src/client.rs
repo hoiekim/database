@@ -199,9 +199,19 @@ pub trait Db: Sync {
     /// built on this.
     fn call(&self, request: Request) -> impl Future<Output = DbResult<Response>> + Send;
 
+    /// `call`, for a request that is behind a pointer already. A request
+    /// is some hundreds of bytes whatever it asks, and passes through
+    /// several hands on its way; the statements below are put behind a
+    /// pointer where they are made, and are handed on as that.
+    #[doc(hidden)]
+    fn call_boxed(&self, request: Box<Request>) -> impl Future<Output = DbResult<Response>> + Send {
+        async move { self.call(*request).await }
+    }
+
     /// Runs a query.
     fn query(&self, query: Query) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Query(query)).await?) }
+        let request = Box::new(Request::Query(query));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Runs a query that gives at most one row.
@@ -223,15 +233,18 @@ pub trait Db: Sync {
     /// Inserts rows. The result holds what `returning` asked for and, as
     /// `affected`, how many rows were inserted or updated.
     fn insert(&self, insert: Insert) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Insert(insert)).await?) }
+        let request = Box::new(Request::Insert(insert));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     fn update(&self, update: Update) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Update(update)).await?) }
+        let request = Box::new(Request::Update(update));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     fn delete(&self, delete: Delete) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Delete(delete)).await?) }
+        let request = Box::new(Request::Delete(delete));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Runs a query and says what it made the server read, instead of
@@ -251,8 +264,8 @@ pub trait Db: Sync {
     /// in order: see `Prepared`. The result is what the statement gives
     /// when run as it is: a query's rows, or what a write returns.
     fn execute<V: Into<Value>>(&self, prepared: &Prepared, params: impl IntoIterator<Item = V>) -> impl Future<Output = DbResult<Rows>> + Send {
-        let request = prepared.run(params);
-        async move { rows(self.call(request).await?) }
+        let request = Box::new(prepared.run(params));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Creates a table. An error if one of that name exists.
@@ -685,6 +698,10 @@ impl Client {
 
 impl Db for Client {
     async fn call(&self, request: Request) -> DbResult<Response> {
+        self.call_boxed(Box::new(request)).await
+    }
+
+    async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
         // A database in this process answers a query where it is asked,
         // on no connection at all.
         let request = match &self.pool.local {
@@ -695,7 +712,7 @@ impl Db for Client {
             None => request,
         };
         let mut conn = self.pool.acquire().await?;
-        conn.conn().call(request).await
+        conn.conn().call_boxed(request).await
     }
 }
 
@@ -799,6 +816,10 @@ impl TxInner {
 
 impl Db for Transaction {
     async fn call(&self, request: Request) -> DbResult<Response> {
+        self.call_boxed(Box::new(request)).await
+    }
+
+    async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
         let mut state = self.inner.state.lock().await;
         let TxState { conn, pending } = &mut *state;
         let conn = conn.as_mut().ok_or_else(ended)?;
@@ -810,11 +831,11 @@ impl Db for Transaction {
             // ended (see `Request::BeginWith`).
             Some((kind, lock_wait_ms)) => {
                 conn.held = true;
-                Request::BeginWith { kind, lock_wait_ms, statement: Box::new(request) }
+                Box::new(Request::BeginWith { kind, lock_wait_ms, statement: request })
             }
             None => request,
         };
-        let result = conn.conn().call(request).await;
+        let result = conn.conn().call_boxed(request).await;
         if result.is_err() && begin.is_some() && conn.conn().never_left() {
             // Refused here, before it was sent (it was too large to
             // send): the server has begun nothing. The transaction is
