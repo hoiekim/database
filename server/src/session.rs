@@ -219,6 +219,19 @@ struct Session {
     /// The named locks this connection holds.
     held: Vec<String>,
     restore: Option<(mpsc::Sender<Vec<u8>>, RestoreTask)>,
+    /// The database this connection holds for a move, if it holds one.
+    holding: Option<Holding>,
+}
+
+/// A database held for a move to another server (`Admin::Hold`), for as
+/// long as the connection that asked lives: however that ends, the
+/// database takes writes again, unless it was dropped meanwhile.
+struct Holding(Arc<Database>);
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 fn already_open() -> DbError {
@@ -369,6 +382,7 @@ where
         read: Read::default(),
         held: Vec::new(),
         restore: None,
+        holding: None,
     };
 
     // The greeting, within ten seconds.
@@ -1877,6 +1891,26 @@ impl Session {
                 Ok(vec![Response::Ok])
             }
             Admin::Dump { .. } => unreachable!("handled by the caller"),
+            Admin::Hold { name } => {
+                if self.holding.is_some() {
+                    return Err(DbError::invalid("this connection already holds a database for a move: one at a time"));
+                }
+                let db = state.engine.database(&name).map_err(|e| e.into_db())?;
+                let wait = state.config.lock_wait;
+                let held = db.clone();
+                let version = blocking(move || held.hold(wait)).await?.map_err(|e| e.into_db())?;
+                // From here the connection's end lets go of it, whatever
+                // becomes of this request.
+                self.holding = Some(Holding(db.clone()));
+                // The commits made just before the hold may still be on
+                // their way to the disk: the answer waits for them, so
+                // that a dump begun after it holds them all.
+                if let Err(e) = durable(&As::new(db, None), version).await {
+                    self.holding = None;
+                    return Err(e);
+                }
+                Ok(vec![Response::Ok])
+            }
             Admin::Base { databases } => {
                 let report = blocking(move || state.engine.base_copy(&databases)).await?.map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])

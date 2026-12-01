@@ -23,6 +23,8 @@
 //! database recover <name> [--to <moment>] [--as <name>] [--replace]
 //!                                      restore a database from the archive as it stood at a moment:
 //!                                      a time, a commit's position, or `end`
+//! database move <name> --to <host[:port]>
+//!                                      move a database to another server, which then is the one that has it
 //! ```
 //!
 //! `serve` reads its settings from the environment:
@@ -48,6 +50,10 @@
 //! they need nothing else. Where `DATABASE_TLS_CERT` is set and no socket
 //! is, they connect under TLS and take for the server whoever presents
 //! exactly that certificate.
+//!
+//! `move` reaches the server it moves a database to in the same way,
+//! with `DATABASE_TO_ADMIN_PASSWORD` if that server's administrator's
+//! password is another, and never through the socket.
 
 use std::io::IsTerminal;
 use std::net::SocketAddr;
@@ -76,6 +82,36 @@ async fn admin() -> Result<Client, String> {
 /// A connection with the administrator's password to one database, or
 /// with an empty name to none.
 async fn admin_on(database: &str) -> Result<Client, String> {
+    Client::connect(admin_config(database)?).await.map_err(|e| e.to_string())
+}
+
+/// The server a database is moved to, as `move --to` names it: a host,
+/// and a port if it is not this server's. It is reached as this server
+/// is, but never through the socket: with `DATABASE_TO_ADMIN_PASSWORD`,
+/// or this server's administrator's password if that is not set, and
+/// under TLS if this server has a certificate, taking for the other
+/// server whoever shows that same certificate. Servers that hand each
+/// other databases share one.
+async fn admin_at(to: &str) -> Result<Client, String> {
+    let port = listen_address()?.port();
+    let (host, port) = match to.rsplit_once(':') {
+        // An IPv6 address holds colons of its own, and takes brackets
+        // to be given a port.
+        Some((host, port)) if !host.is_empty() && (!host.contains(':') || host.ends_with(']')) => (host, port.parse().map_err(|_| format!("{to:?} is not a host and a port"))?),
+        _ => (to, port),
+    };
+    let password = match env("DATABASE_TO_ADMIN_PASSWORD") {
+        Some(password) => password,
+        None => admin_password()?,
+    };
+    let mut config = Config::new(host.trim_start_matches('[').trim_end_matches(']'), port, "", &password);
+    config.tls = env("DATABASE_TLS_CERT").map(Tls::certificate);
+    config.name = "database-cli".to_string();
+    config.statement_timeout = std::time::Duration::ZERO;
+    Client::connect(config).await.map_err(|e| format!("the server at {to}: {e}"))
+}
+
+fn admin_config(database: &str) -> Result<Config, String> {
     let host = env("DATABASE_HOST").unwrap_or_else(|| "127.0.0.1".to_string());
     let mut config = Config::new(&host, listen_address()?.port(), database, &admin_password()?);
     config.socket = env("DATABASE_SOCKET").map(Into::into);
@@ -88,7 +124,7 @@ async fn admin_on(database: &str) -> Result<Client, String> {
     config.pool_size = 1;
     // A dump or a restore of everything takes as long as it takes.
     config.statement_timeout = std::time::Duration::ZERO;
-    Client::connect(config).await.map_err(|e| e.to_string())
+    Ok(config)
 }
 
 fn text(e: DbError) -> String {
@@ -338,7 +374,20 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             print!("{}", admin().await?.admin().recover(&from, to, &target, replace, &password).await.map_err(text)?);
             Ok(())
         }
-        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
+        "move" => {
+            let usage = "move <name> --to <host[:port]>";
+            let to = take_option(&mut args, "--to").ok_or_else(|| format!("usage: database {usage}"))?;
+            let name = one_name(&args, usage)?;
+            // One connection holds the database while another dumps it.
+            let mut config = admin_config("")?;
+            config.pool_size = 2;
+            let source = Client::connect(config).await.map_err(text)?;
+            let destination = admin_at(&to).await?;
+            let bytes = database_client::move_database(&source, &destination, &name).await.map_err(text)?;
+            eprintln!("database: moved {name}: {bytes} bytes, now at {to} and no longer here");
+            Ok(())
+        }
+        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace] | move <name> --to <host[:port]>".to_string()),
     }
 }
 

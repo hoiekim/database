@@ -922,6 +922,31 @@ describe("against a server", { skip }, () => {
       await own.stop();
     }
   });
+
+  test("a client whose database is gone from the server finds the one that is there next", async () => {
+    // What a database moved to another server looks like to a client
+    // that goes by its name: the server it was on answers `Unavailable`,
+    // and the next connection leads to where the database now is.
+    const own = await Server.start(path!);
+    try {
+      const db = await own.client("moved", { poolSize: 1 });
+      const admin = await own.admin();
+      const table = new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]);
+      await db.createTable(table);
+      await db.insert(Insert.into("t").set("id", 1));
+      await admin.admin.dropDatabase("moved");
+      await admin.admin.createDatabase("moved", PASSWORD);
+      // The connection it had is told so once, and is not kept.
+      await code(ErrorCode.Unavailable, db.query(Query.table("t")));
+      await db.createTable(table);
+      await db.insert(Insert.into("t").set("id", 2));
+      assert.deepEqual((await db.query(Query.table("t"))).column(), [2]);
+      db.close();
+      admin.close();
+    } finally {
+      await own.stop();
+    }
+  });
 });
 
 describe("against a server that serves TLS", { skip }, () => {

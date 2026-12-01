@@ -15,6 +15,7 @@ clients/    the same client for TypeScript and for Python     (from PROTOCOL.md,
 engine/     storage, transactions, query execution            (no network, no async)
 server/     the network server and the `database` command
 bench/      the same workloads against this and against Postgres
+deploy/     kubernetes/: several servers on a cluster, as shards
 ```
 
 An application holds a `Client`. A request is a Rust value (`Query`, `Insert`,
@@ -1172,6 +1173,125 @@ they were dumped: each record's checksum is verified, but unique keys,
 foreign keys and checks are not tested again. Only when the whole stream
 has been read and verified are the databases renamed into place. A stream that is cut short or
 damaged leaves the server as it was.
+
+## Shards (`deploy/kubernetes/`, `client.rs`, `db.rs`)
+
+Several servers on a cluster, each with databases of its own. The
+server was built as one process on one directory, and stays that: what
+follows is what was put around it, and the one thing put into it.
+
+**A shard holds whole databases.** The other meaning of the word, one
+table's rows divided among servers by key, was not built. A query that
+reads two keys would then read two servers, and either a transaction
+spans servers, which takes a commit protocol between them and a failure
+of its own (a participant that answers after the coordinator has given
+up), or it may not, and "several statements as one" is true only of
+rows that happen to live together. Everything this server promises
+rests on one writer and one log per database. A database on one shard
+keeps all of it, and nothing else in this document changes. What that
+buys is more databases, and a busy one moved away from the rest. It
+does not buy a larger database, nor a second copy of any.
+
+**Routing is a name, resolved by the client.** Three places could have
+known where a database is:
+
+- *Each client*, with a list of shards. That is the same logic three
+  times over, in three languages, and a list every application has to
+  be given again when a shard is added.
+- *A router* that speaks the protocol and passes connections on. It is
+  one more process between every request and its answer, where a round
+  trip is counted in tens of microseconds (`PERFORMANCE.md`); it has to
+  end TLS, since the database's name is inside it, and so holds the
+  key and reads every password; and it is something else that must be
+  up.
+- *The cluster's DNS*, which is what was chosen: a Service of type
+  `ExternalName` for each database, `db-<name>`, whose answer is the
+  name of the shard's pod. A client connects to a host, as it always
+  has, and reaches the shard itself. Nothing is added to the path of a
+  request and nothing to any client's configuration but the host.
+
+What the name costs is that it is followed only when a connection is
+made. So the one change to the clients: a connection that was answered
+`Unavailable` is not kept (`gone`, in each client's pool). The database
+it was opened on is not there any more, and the next request's
+connection resolves the name again. Without that, a pool went on
+handing out connections to a server that had answered "reconnect".
+
+**Where a database is, is not written down anywhere but on the shard.**
+A table of placements would be a second truth to keep in step with the
+first, by something that can die between the two. The shards'
+directories are the record; the names are made from them by
+`shards.sh sync`, which asks each shard for its list, and are never
+read back as more than a hint. So no failure leaves the names wrong
+for longer than until the next `sync`, and there is no state to back
+up beside the shards themselves. The script is a shell script over
+`kubectl` because the alternative, a controller in the cluster, would
+bring a Kubernetes client into a workspace whose dependencies are
+counted (`Cargo.toml`), to do what an operator does a few times a year.
+While a shard does not answer, what it holds is unknown: `sync` then
+removes no name, and `create` creates nothing, since a name must be
+free on every shard.
+
+**Moving a database needed one thing of the server: the hold.** A dump
+reads one moment, and a database goes on committing after it. Copied
+and then dropped, it would lose every commit made in between, each of
+them acknowledged. What exists does not close that:
+
+- The write lock, held by an administrator's transaction for the length
+  of the copy, does keep writers out. But the drop that must follow
+  hands the log to the archive first, in a checkpoint that waits for
+  that same lock; and released before the drop, the lock goes to
+  whichever writer was waiting. A transaction that goes quiet for a
+  minute is also rolled back.
+- A changed password keeps new connections out and leaves the open
+  ones writing.
+
+So a database can be **held** (`Database::hold`, `Admin::Hold`): a flag
+that every writer looks at once it has the write lock, set by a holder
+that has it. Taking the lock to set it is what orders the two: a
+writer that got the lock first has written its record before the hold
+returns, and one that gets it after finds the flag and writes nothing.
+The answer to `Hold` then waits until the newest version is on disk and
+published, since the commits just before it may still be on their way
+and a dump reads what is published. From that answer on, a dump is the
+database, finally. Checkpoints, the archive and merges go on: they
+take the lock without being writers.
+
+**The hold is a connection's, and nothing else's.** It is kept in
+memory, in the session, and let go when the session ends (`Holding`).
+That is what makes every failure safe without a step to undo it: the
+command killed, the network cut, the source restarted, all end the
+connection, and the database takes writes again, on the server that
+still has it. And the drop that ends a move is sent on that same
+connection (`Held::drop_database`), so it cannot arrive after the hold
+was lost: a database that has taken a write since it was copied is
+never the one dropped. A hold that survived a restart would need
+undoing by hand after every failed move, and would be a way to leave a
+database refusing writes with nobody holding it.
+
+**The order of a move** (`move_database`): the destination is asked
+whether it has the name; the source is held; the dump is piped into a
+restore, which builds the database aside and names it only when the
+stream has ended whole; the source drops. Before the last step both
+have the database and only the source is led to; after it only the
+destination has it. A failure before the drop leaves the source, let go
+of, and nothing at the destination. The names are pointed only after
+the drop, by the script: pointed before, clients would write to the
+destination while the source could still be let go of and written to.
+Between the drop and the name, the database is reached by nobody,
+which is the price of never having it written in two places.
+
+One outcome is not settled by the command: the connection lost while
+the source is asked to drop. The request may be in the server or
+nowhere, and asking the source afterwards does not decide it, since a
+drop under way would still show the database. So the command removes
+nothing and says what to look at. It is the only way a database comes
+to be on two shards, and `sync` names it instead of choosing.
+
+**What is not there.** A move under load, with writes going on: that is
+a copy kept current, which is replication. Rebalancing by itself.
+Anything that makes a shard's databases available while its pod is
+down.
 
 ## Limits worth knowing
 

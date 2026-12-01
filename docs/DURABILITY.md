@@ -597,6 +597,17 @@ not a repair. What it would take, without a standby:
   makes the first choice: a commit waits for its standby for as long as
   it takes.
 
+**Several servers do not close it either.** Run as shards
+(`OPERATIONS.md`, "On Kubernetes"), each server holds databases of its
+own and no copy of another's: every line of this comparison holds for
+each shard as it does for one server, and so does this one. A shard
+that loses its data volume has lost what its archive was not yet
+handed. The one thing that crosses two servers, the move of a database,
+copies it only while it takes no writes and drops it from the first
+only when the second has all of it, so a move has no interval of its
+own in which a commit is in one place alone and unacknowledged
+elsewhere (R-O15, `server/tests/shards.rs`).
+
 Smaller things this comparison found and did not change:
 
 - **The password file is not checked.** `ACCESS` holds each database's

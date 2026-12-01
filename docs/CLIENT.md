@@ -25,6 +25,16 @@ in the URL). Clone it freely. Everything that reads or writes is a method
 of the `Db` trait, which `Client` and `Transaction` both implement, so a
 function can take `db: &impl Db` and run either way.
 
+The pool looks after its connections by itself. One that sat idle is
+tried before it is used, so a server restart is not seen; and one that
+was answered `Unavailable` is not kept, since the database it was
+opened on is no longer there to be used through it: dropped, restored
+over, or moved to another server. That request fails, and the next has
+a new connection to the same host, which on a cluster is a name that
+leads to wherever the database now is (`OPERATIONS.md`, "On
+Kubernetes"). A write that fails with `Unavailable` was not made, and
+can be made again.
+
 An application on the server's own host can connect through the
 server's Unix domain socket instead of TCP, which saves every request
 its trip through the network stack (a little on Linux, a good deal on
@@ -775,6 +785,22 @@ dropped or the process dies. It occupies one pooled connection.
 | `to_tsvector` / `@@` / `ts_rank` / `ts_headline` | a full-text index, `search`, `Expr::Rank`, `Func::Headline` |
 | a stored function | a Rust function that returns an `Expr` |
 
+## Several servers
+
+A client is given one host and talks to one server. Where there are
+several servers, as shards (`OPERATIONS.md`, "On Kubernetes"), each
+database is on one of them and has a name that leads there, and the
+client is given that name: nothing in the client knows of shards. No
+query and no transaction reaches two databases, on one server or on
+two.
+
+`move_database(&source, &destination, name)` moves a database from one
+server to another, given a client on each with its administrator's
+password, and is what `database move` runs. `source.admin().hold(name)`
+is its first step by itself: a guard, for as long as which the database
+takes no write. `OPERATIONS.md`, "Moving a database to another server",
+has what a move guarantees and what an application sees of it.
+
 ## Not here
 
 Things Postgres has that this does not, so that nobody goes looking:
@@ -783,4 +809,5 @@ common matches); collations (text orders by bytes); `UNION`; window
 functions other than `with_total`; adding a foreign key or a check to a
 table that exists (declare them at creation); changing a column's type;
 cancelling another connection's statement (each request has its own
-deadline, `statement_timeout`).
+deadline, `statement_timeout`); a query, a join or a transaction over
+two databases, whether or not one server has both.

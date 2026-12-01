@@ -157,6 +157,12 @@ except DbError as e:
         ...
 ```
 
+A request answered `Unavailable` was not carried out, and its
+connection is not kept: the database it was opened on was dropped,
+restored over or moved to another server. The next request opens a new
+connection to the same host, which finds the database where it now is
+(`docs/OPERATIONS.md`, "On Kubernetes").
+
 ## Administration
 
 `db.admin` has `create_database`, `drop_database`, `set_password`,

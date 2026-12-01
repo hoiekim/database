@@ -35,7 +35,7 @@ mod connector;
 mod row;
 mod tls;
 
-pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, RoleRights, Roles, Statement, Transaction};
+pub use client::{move_database, Admin, Batch, Client, Db, Explained, Held, LockGuard, Prepared, RoleRights, Roles, Statement, Transaction};
 pub use config::{Config, DEFAULT_PORT};
 pub use row::{FromRow, Row, Rows};
 pub use tls::{Tls, Trust};

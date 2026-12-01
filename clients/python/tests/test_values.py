@@ -156,6 +156,7 @@ class FakeConn:
 
     def __init__(self, config: Config, context: object = None) -> None:
         self.broken = False
+        self.gone = False
         self.closed = False
 
     def close(self) -> None:

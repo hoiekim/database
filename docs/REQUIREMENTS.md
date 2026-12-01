@@ -32,7 +32,11 @@ auto-incrementing ids, triggers and stored functions (each is an
 expression the application can build, see R-Q20 and R-Q17), views,
 replication, parallel commits (optimistic transactions run beside one
 another and commit one at a time), explicit isolation levels, cursors,
-`COPY`.
+`COPY`. And a database spread over several servers: where there are
+several (R-O16), each database is on one of them, whole, and no query
+or transaction spans two. Several servers hold more databases than
+one; they do not keep a database available when its server is down,
+which would take the replication that is left out.
 
 ## A. Values
 
@@ -148,6 +152,8 @@ another and commit one at a time), explicit isolation levels, cursors,
 | R-O12 | A client on another host reaches the server over an encrypted connection, and knows it is the server before it sends its password: by the certificate authorities its system trusts, by an authority it is given, or by the certificate itself. A client asked to do so never talks in the clear instead | TLS 1.3 on the TCP port: `DATABASE_TLS_CERT`, `DATABASE_TLS_KEY`; `?tls=on`, `tls_ca=`, `tls_name=`, `tls_cert=` |
 | R-O13 | A server given a certificate serves nothing over TCP in the clear unless it is told to: a greeting that comes so is refused, in an answer the client can read. A server that cannot serve the TLS it is asked for does not start | `DATABASE_TLS`: `required` unless set to `optional` |
 | R-O14 | A certificate is renewed without a restart and without disturbing open connections; a renewal that cannot be used leaves the server on the certificate it has | The files are read again when they change |
+| R-O15 | A database is moved from one server to another while both run, with everything it holds, and no commit is lost to the move: every commit the first server acknowledged is on the second, and nothing is acknowledged that is not. A move that fails, or is cut off, leaves the database on the first server as it was, and nothing of it on the second | `database move`: the database is held, so that it takes no write, dumped as it stands, restored on the other server, and dropped by the connection that holds it; a hold ends with its connection |
+| R-O16 | More databases than one server should hold: several servers, each with databases of its own, on a cluster that restarts them on their volumes. An application reaches its database by one name wherever it is, with any of the three clients as they are, and goes on by itself after its database was moved. What is recorded of where a database is can always be made again from the servers | `deploy/kubernetes/`: a StatefulSet of shards; a name in the cluster's DNS for each database, kept by `shards.sh` from what each shard holds; a client lets go of a connection that was answered `Unavailable` |
 
 ## G. Access
 

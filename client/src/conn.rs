@@ -147,6 +147,12 @@ pub(crate) struct Conn {
     /// requests: after an I/O error, a timeout, or a caller that went away
     /// mid-request.
     broken: bool,
+    /// Set when the server answered `Unavailable`: the database this
+    /// connection was opened on was dropped, replaced or moved to
+    /// another server, or takes no requests for now. The connection is
+    /// not kept for another request: the next one opens its own, which
+    /// finds the database where it now is.
+    gone: bool,
     last_used: Instant,
     statement_timeout: Duration,
     lock_wait: Duration,
@@ -168,6 +174,7 @@ impl Conn {
         let mut conn = Conn {
             stream: BufReader::with_capacity(READ_BUFFER, stream),
             broken: false,
+            gone: false,
             last_used: Instant::now(),
             statement_timeout: config.statement_timeout,
             lock_wait: config.lock_wait,
@@ -294,7 +301,14 @@ impl Conn {
             result = self.exchange(&request).await;
         }
         self.note_kept(&mut request, result.as_ref().err());
+        self.note_gone(result.as_ref().err());
         result
+    }
+
+    fn note_gone(&mut self, error: Option<&DbError>) {
+        if matches!(error, Some(e) if e.code == ErrorCode::Unavailable) {
+            self.gone = true;
+        }
     }
 
     /// Sends a batch and reads the answer of each of its `statements`.
@@ -306,6 +320,7 @@ impl Conn {
             result = self.exchange_batch(&request, statements).await;
         }
         self.note_kept(&mut request, result.as_ref().err());
+        self.note_gone(result.as_ref().err());
         result
     }
 
@@ -515,7 +530,7 @@ impl PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            if !conn.broken && !self.held {
+            if !conn.broken && !conn.gone && !self.held {
                 self.pool.idle.lock().unwrap().push(conn);
             }
         }
