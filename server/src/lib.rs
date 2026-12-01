@@ -189,12 +189,25 @@ impl State {
                 "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
             ));
         }
-        Ok(Arc::new(State {
+        #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+        let mut state = State::of(engine, access, config);
+        #[cfg(feature = "tls")]
+        {
+            state.tls = tls;
+        }
+        Ok(Arc::new(state))
+    }
+
+    /// The state of a server around an engine that is already open, with
+    /// no certificate: what `open` makes, and what a test makes of an
+    /// engine on a disk of its own.
+    pub(crate) fn of(engine: Engine, access: access::Access, config: ServerConfig) -> State {
+        State {
             engine,
             access: Mutex::new(access),
             config,
             #[cfg(feature = "tls")]
-            tls,
+            tls: None,
             locks: Mutex::new(HashMap::new()),
             lock_freed: Notify::new(),
             open: Arc::default(),
@@ -202,7 +215,7 @@ impl State {
             requests: AtomicU64::new(0),
             gates: Mutex::new(HashMap::new()),
             forks: Default::default(),
-        }))
+        }
     }
 }
 

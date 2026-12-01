@@ -1294,7 +1294,15 @@ rollback when it rolls back. The session keeps the version the
 transaction began on (`rests_on`), and a commit that wrote nothing, a
 commit that failed and a rollback each wait for that version, as a
 commit that wrote waits for its own, which is later in the log. A crash
-then takes back nothing anyone outside the closure was told. The
+then takes back nothing anyone outside the closure was told. And if
+the wait itself fails, because the disk did, the caller is told that
+and nothing else: not the value the closure returned, and not its
+error either (`Client::serial` gives the rollback's failure in the
+error's place), since both were made of a commit that may never have
+been. `embedded.rs` holds this to a disk whose syncs of the log a test
+can hold open and fail: each of the three ways such a transaction ends
+is answered only once the commit it read is on disk, and none is
+answered with its own outcome when the disk refuses that commit. The
 transactions follow each other as fast as they run, and share the
 syncs, as statements on their own and batches always have (a statement
 on its own reads the newest commit too, and its answer waits). It is

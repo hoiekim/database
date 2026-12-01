@@ -575,6 +575,11 @@ impl Client {
     /// and its own with them. The transactions then follow each other as
     /// fast as they run and share the syncs.
     ///
+    /// If that never comes to pass, because the disk fails first, the
+    /// call fails with the disk's error whatever `work` returned: what
+    /// `work` made of a commit that may never have been is nobody's to
+    /// act on.
+    ///
     /// The price is a rule for `work`: it must do nothing but talk to
     /// the database through the transaction it is given. Whatever else
     /// it did with what it read (a message sent, a line written) could
@@ -603,10 +608,20 @@ impl Client {
                 Ok(value)
             }
             Err(e) => {
-                // Answered once what the transaction read is on disk:
-                // the error may rest on it.
-                let _ = tx.rollback().await;
-                Err(e)
+                // `work`'s error may rest on what it read, so it is the
+                // caller's only once that is on disk, which is what the
+                // rollback waits for. If the wait fails (the disk did,
+                // and the commit `work` read may be one that never was),
+                // the caller is told that and not what `work` made of
+                // the commit. A transaction `work` ended itself has
+                // waited already.
+                if tx.has_ended().await {
+                    return Err(e);
+                }
+                match tx.rollback().await {
+                    Ok(()) => Err(e),
+                    Err(lost) => Err(lost.into()),
+                }
             }
         }
     }
@@ -741,6 +756,12 @@ impl Transaction {
         let result = conn.conn().call(request).await;
         conn.held = false;
         ok(self.inner.note(result)?)
+    }
+
+    /// Whether the transaction was committed or rolled back already,
+    /// through this handle or a clone of it.
+    async fn has_ended(&self) -> bool {
+        self.inner.state.lock().await.conn.is_none()
     }
 
     /// Whether the server has ended the transaction because a commit

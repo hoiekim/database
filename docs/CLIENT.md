@@ -647,8 +647,10 @@ Dropping a transaction rolls it back.
   through `tx`. What it read may rest on a commit that a crash in the
   next moment takes back, so anything else it did with it (a message
   sent, a line logged) could be about a database that never was. What
-  the call returns is as safe to act on as any commit. Over a
-  connection to a server, `serial` is `exclusive`.
+  the call returns is as safe to act on as any commit; and if the disk
+  fails before what `work` read has reached it, the call fails with
+  the disk's error, whatever `work` returned. Over a connection to a
+  server, `serial` is `exclusive`.
 - **`db.begin_optimistic()`** is what `transaction` begins: `commit()`
   can then fail with `Conflict` (and `tx.conflicted()` says so after a
   statement did), for a caller that would rather decide for itself what

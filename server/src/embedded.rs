@@ -297,3 +297,271 @@ impl Local for Here {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database_client::{col, ColumnDef, Db, Insert, Query, TableDef, Type, Update};
+    use database_engine::engine::{Engine, EngineOptions};
+    use database_engine::vfs::{File, MemVfs, Vfs};
+    use std::path::Path;
+    use std::sync::Condvar;
+    use tokio::sync::mpsc;
+
+    /// What the syncs of the log do: go through, wait, or fail.
+    #[derive(Default)]
+    struct Syncs {
+        held: bool,
+        failing: bool,
+    }
+
+    /// A disk whose syncs of the log can be held open, and made to fail:
+    /// a commit is then in the log and not on disk for as long as a test
+    /// likes, which on a real disk is a few hundred microseconds.
+    #[derive(Clone)]
+    struct Disk {
+        files: Arc<MemVfs>,
+        syncs: Arc<(Mutex<Syncs>, Condvar)>,
+    }
+
+    impl Disk {
+        fn new() -> Disk {
+            Disk { files: Arc::new(MemVfs::new()), syncs: Arc::default() }
+        }
+
+        /// Holds the syncs until `release` or `fail`, or until what
+        /// this returns is dropped: a test that fails while they are
+        /// held must not leave them so, or the threads that wait on
+        /// the disk never end and the test hangs where it should fail.
+        #[must_use]
+        fn hold(&self) -> Held {
+            self.syncs.0.lock().unwrap().held = true;
+            Held(self.clone())
+        }
+
+        fn release(&self) {
+            self.syncs.0.lock().unwrap().held = false;
+            self.syncs.1.notify_all();
+        }
+
+        /// Fails the syncs that wait and every one after.
+        fn fail(&self) {
+            self.syncs.0.lock().unwrap().failing = true;
+            self.release();
+        }
+    }
+
+    struct Held(Disk);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// What a transaction says it read, or a failure if it says nothing
+    /// in good time: it is then stuck, and the test is not to be.
+    async fn said(seen: &mut mpsc::UnboundedReceiver<i64>) -> i64 {
+        tokio::time::timeout(Duration::from_secs(20), seen.recv()).await.expect("a transaction did not get as far as its read").expect("a transaction ended without reading")
+    }
+
+    struct LogFile {
+        file: Arc<dyn File>,
+        syncs: Arc<(Mutex<Syncs>, Condvar)>,
+    }
+
+    impl File for LogFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            self.file.write_at(buf, offset)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            let mut syncs = self.syncs.0.lock().unwrap();
+            while syncs.held {
+                syncs = self.syncs.1.wait(syncs).unwrap();
+            }
+            if syncs.failing {
+                return Err(std::io::Error::other("the disk failed under a sync"));
+            }
+            drop(syncs);
+            self.file.sync()
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.file.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.file.set_len(len)
+        }
+    }
+
+    impl Vfs for Disk {
+        fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn File>> {
+            let file = self.files.open(path, create)?;
+            // The log's files alone: a data file is synced by a
+            // checkpoint, which these tests do not wait for.
+            if path.to_string_lossy().contains(".wal-") {
+                return Ok(Arc::new(LogFile { file, syncs: self.syncs.clone() }));
+            }
+            Ok(file)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.files.remove(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.files.exists(path)
+        }
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.files.list(dir)
+        }
+        fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.files.list_dirs(dir)
+        }
+        fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.files.remove_dir(dir)
+        }
+        fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+            self.files.create_dir_all(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.files.sync_dir(dir)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.files.rename(from, to)
+        }
+    }
+
+    /// A database on such a disk, with one account of 100, and a client
+    /// of it as an application that holds it has one.
+    async fn bank(disk: &Disk) -> (Arc<Database>, Client) {
+        let options = EngineOptions { merging_paused: true, ..EngineOptions::default() };
+        let engine = Engine::open_with(Arc::new(disk.clone()), Path::new("/data"), options, None).unwrap();
+        let database = engine.create_database("bank").unwrap();
+        // No passwords are kept: the directory named holds no file of them.
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, ServerConfig::new("/data", "")));
+        let db = Client::local(Arc::new(Here::new(state, "bank", Some(database.clone()))), Config::new("", 0, "bank", ""));
+        db.create_table(TableDef::new("accounts").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"])).await.unwrap();
+        db.insert(Insert::into("accounts").set("id", 1).set("balance", 100)).await.unwrap();
+        (database, db)
+    }
+
+    async fn balance(db: &impl Db) -> DbResult<i64> {
+        db.query_one(Query::table("accounts").key([1])).await?.get("balance")
+    }
+
+    /// Empties the account in a statement of its own, whose sync the
+    /// disk holds: returns the commit's version once it is in the log,
+    /// and the statement, which waits.
+    async fn unsynced_withdrawal(database: &Arc<Database>, db: &Client) -> (u64, tokio::task::JoinHandle<DbResult<()>>) {
+        let writer = {
+            let db = db.clone();
+            tokio::spawn(async move { db.update(Update::table("accounts").key([1]).set("balance", 0)).await.map(|_| ()) })
+        };
+        loop {
+            let newest = database.latest_version();
+            if !database.is_published(newest) {
+                return (newest, writer);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    // What `Client::serial` promises: the transaction reads the newest
+    // commit whether or not that is on disk, and its caller hears
+    // nothing of how it ended before it is. Three ways it ends: having
+    // only read, rolled back by its own error, and with a write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_serial_transaction_tells_its_caller_nothing_before_what_it_read_is_on_disk() {
+        let disk = Disk::new();
+        let (database, db) = bank(&disk).await;
+        let _held = disk.hold();
+        let (unsynced, writer) = unsynced_withdrawal(&database, &db).await;
+
+        // Each says what it read while it is still inside, and what was
+        // on disk when its call returned.
+        let (saw, mut seen) = mpsc::unbounded_channel::<i64>();
+        let mut waiting = Vec::new();
+        for ending in ["read", "error", "write"] {
+            let (database, db, saw) = (database.clone(), db.clone(), saw.clone());
+            waiting.push(tokio::spawn(async move {
+                let ended = db
+                    .serial(|tx| async move {
+                        let balance = balance(&tx).await?;
+                        saw.send(balance).unwrap();
+                        match ending {
+                            "error" => return Err(DbError::invalid("insufficient funds")),
+                            "write" => drop(tx.update(Update::table("accounts").key([1]).set("balance", col("balance") + 1)).await?),
+                            _ => {}
+                        }
+                        Ok(balance)
+                    })
+                    .await;
+                (ending, ended, database.is_published(unsynced))
+            }));
+            // Inside, each reads the withdrawal that no disk holds yet.
+            assert_eq!(said(&mut seen).await, 0, "the transaction that ends with a {ending}");
+        }
+
+        // None of the callers has been told anything, nor has the
+        // withdrawal's: the disk has not said the commit is on it.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!database.is_published(unsynced));
+        assert!(!writer.is_finished(), "the withdrawal was answered before it was on disk");
+        for call in &waiting {
+            assert!(!call.is_finished(), "a serial transaction was answered before what it read was on disk");
+        }
+
+        disk.release();
+        writer.await.unwrap().unwrap();
+        for call in waiting {
+            let (ending, ended, on_disk) = call.await.unwrap();
+            assert!(on_disk, "the transaction that ends with a {ending} was answered before the commit it read was on disk");
+            match ending {
+                "error" => assert_eq!(ended.unwrap_err().message, "insufficient funds"),
+                _ => assert_eq!(ended.unwrap(), 0),
+            }
+        }
+        assert_eq!(balance(&db).await.unwrap(), 1);
+    }
+
+    // And if the disk never takes the commit: what the transaction made
+    // of it is nobody's to act on. The caller is told of the disk, not
+    // "insufficient funds" about an account that, on disk, has funds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_serial_transaction_that_read_what_never_reached_the_disk_fails_with_the_disk_s_error() {
+        let disk = Disk::new();
+        let (database, db) = bank(&disk).await;
+        let _held = disk.hold();
+        let (_, writer) = unsynced_withdrawal(&database, &db).await;
+
+        let (saw, mut seen) = mpsc::unbounded_channel::<i64>();
+        let mut waiting = Vec::new();
+        for ending in ["read", "error"] {
+            let (db, saw) = (db.clone(), saw.clone());
+            waiting.push(tokio::spawn(async move {
+                db.serial(|tx| async move {
+                    let balance = balance(&tx).await?;
+                    saw.send(balance).unwrap();
+                    if ending == "error" {
+                        return Err(DbError::invalid("insufficient funds"));
+                    }
+                    Ok(balance)
+                })
+                .await
+            }));
+            assert_eq!(said(&mut seen).await, 0);
+        }
+        // Both have ended inside and wait for the disk. It fails.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        disk.fail();
+
+        assert!(writer.await.unwrap().is_err(), "a commit the disk refused was answered as made");
+        for call in waiting {
+            let refused = call.await.unwrap().expect_err("a transaction was answered though what it read is not on disk");
+            assert!(matches!(refused.code, ErrorCode::Io | ErrorCode::Unavailable), "{refused:?}");
+            assert_ne!(refused.message, "insufficient funds");
+        }
+    }
+}
