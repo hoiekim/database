@@ -26,7 +26,11 @@ name: publish
 #
 # Each registry takes the upload by trusted publishing. crates.io and npm
 # set that up only on a package that already exists, so a new package's
-# first version goes up with a token (below). The embedded packages
+# first version goes up with a token (below). PyPI takes a project's first
+# upload from a pending publisher, and it refuses two pending publishers
+# with the same repository, workflow and environment, so its two projects
+# publish from two environments: hoie-database-client from `pypi`,
+# hoie-database from `pypi-embedded`. The embedded packages
 # depend on the client (@hoie/database-client on npm, at the version of
 # clients/typescript; hoie-database-client on PyPI, as
 # bindings/python/pyproject.toml says): an embedded package publishes
@@ -488,7 +492,7 @@ jobs:
     needs: [plan, embedded-python-test, embedded-python-source, python-publish]
     if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: pypi-embedded
     permissions:
       contents: read
       id-token: write
