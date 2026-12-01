@@ -73,6 +73,11 @@ jobs:
     needs: tip
     if: needs.tip.outputs.sha != ''
     runs-on: ubuntu-latest
+    # A run that deploys is never cancelled (`concurrency`), so a build that
+    # hangs would hold every later deploy back until it timed out. ci's own
+    # builds take under three minutes on these runners, and the image's,
+    # with its pull and push, a few more: 30 is well above that.
+    timeout-minutes: 30
     strategy:
       matrix:
         include:
