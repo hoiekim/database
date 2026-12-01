@@ -2,6 +2,7 @@
 
 import { readFileSync } from "node:fs";
 import * as net from "node:net";
+import { Duplex } from "node:stream";
 import * as tls from "node:tls";
 
 import type * as ast from "./ast.js";
@@ -267,7 +268,47 @@ function secure(socket: net.Socket, config: Config, how: Tls, context: tls.Secur
   });
 }
 
-/** One connection: a socket that carries one request at a time. */
+/**
+ * A connection to the database that is not a socket to a server: the
+ * database held in this process, as the package `hoidb` gives it. A
+ * request goes in as the bytes a client writes to a socket, its frame
+ * after the frame's length, and the answer comes back as the bytes a
+ * server writes back: one frame or several, each after its length.
+ */
+export interface Transport {
+  call(frame: Uint8Array): Promise<Uint8Array>;
+  /**
+   * Ends the connection: its transaction is rolled back and its named
+   * locks are let go of, as a server does when a socket closes.
+   */
+  close(): void;
+}
+
+/** Opens a `Transport` for each connection a client makes, in place of a socket to a server. */
+export type Connector = () => Transport | Promise<Transport>;
+
+/** A `Transport` as the stream a connection writes and reads: each frame written is answered before the next is taken. */
+class Answered extends Duplex {
+  constructor(private readonly transport: Transport) {
+    super();
+  }
+
+  override _write(frame: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void): void {
+    this.transport.call(frame).then((answer) => {
+      this.push(answer);
+      done();
+    }, done);
+  }
+
+  override _read(): void {}
+
+  override _destroy(error: Error | null, done: (error?: Error | null) => void): void {
+    this.transport.close();
+    done(error);
+  }
+}
+
+/** One connection: a socket, or a `Transport`, that carries one request at a time. */
 export class Conn {
   /**
    * Set while the stream cannot be trusted to be between two requests:
@@ -288,7 +329,7 @@ export class Conn {
   private readonly patienceMs: number;
 
   private constructor(
-    private readonly socket: net.Socket,
+    private readonly socket: Duplex,
     config: Config,
   ) {
     this.statementTimeoutMs = Math.trunc(config.statementTimeout * 1000);
@@ -329,6 +370,15 @@ export class Conn {
     // Nothing is sent before the server is known to be the server: the
     // greeting carries the password.
     const socket = config.tls ? await secure(plain, config, config.tls, context!) : plain;
+    return Conn.greet(socket, config);
+  }
+
+  /** A connection over `transport` in place of a socket. The address in `config` is not used. */
+  static over(transport: Transport, config: Config): Promise<Conn> {
+    return Conn.greet(new Answered(transport), config);
+  }
+
+  private static async greet(socket: Duplex, config: Config): Promise<Conn> {
     const conn = new Conn(socket, config);
     try {
       const hello: ast.Request = { kind: "hello", version: PROTOCOL_VERSION, database: greetingDatabase(config), password: config.password, client: config.name };
@@ -348,6 +398,8 @@ export class Conn {
 
   /** Whether the connection, while it waits in the pool, keeps the process from ending. */
   keepsProcessAlive(keeps: boolean): void {
+    // A transport between requests holds nothing that could.
+    if (!(this.socket instanceof net.Socket)) return;
     if (keeps) this.socket.ref();
     else this.socket.unref();
   }
@@ -492,8 +544,18 @@ export class Pool {
   private readonly waiters: (() => void)[] = [];
   private context: tls.SecureContext | undefined;
 
-  constructor(readonly config: Config) {
+  /** With a `connector`, the connections are the ones it opens and the address in `config` is not used. */
+  constructor(
+    readonly config: Config,
+    private readonly connector?: Connector,
+  ) {
     this.free = Math.max(1, config.poolSize);
+  }
+
+  private async open(): Promise<Conn> {
+    if (this.connector) return Conn.over(await this.connector(), this.config);
+    if (this.config.tls) this.context ??= tlsContext(this.config.tls);
+    return Conn.open(this.config, this.context);
   }
 
   async acquire(): Promise<Lease> {
@@ -504,8 +566,7 @@ export class Pool {
         const conn = this.idle.pop();
         if (!conn) {
           const generation = this.generation;
-          if (this.config.tls) this.context ??= tlsContext(this.config.tls);
-          return new Lease(this, await Conn.open(this.config, this.context), generation);
+          return new Lease(this, await this.open(), generation);
         }
         // The server closed it while it waited (a restart, say).
         if (conn.broken) {
