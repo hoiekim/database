@@ -419,8 +419,9 @@ What an application sees, with any of the three clients:
    the new one, every request fails: first with `Unavailable` on the
    connections that were open, then with `AccessDenied` from the old
    shard, which no longer has it. The script points the name at once;
-   clients follow when the cluster's DNS stops giving the old answer,
-   which is a matter of seconds with the usual settings.
+   clients follow when the cluster's DNS stops giving the old answer.
+   How long that is, is the cluster's to say: CoreDNS keeps such an
+   answer for five seconds unless set otherwise.
 3. Then requests are answered by the new shard. The client that was
    connected carries on by itself: it does not need to be made again,
    and the application does not need a restart.
@@ -477,6 +478,12 @@ There is one copy of each database, on its shard's volume. So:
   one shard at a time, the highest first, each once the one before
   answers. Each shard's databases are away for its restart: a
   checkpoint on the way down and a start with nothing to replay.
+  The command in one shard's pod greets the other shard as a client
+  of its own build does, and a server refuses a client newer than
+  itself (`PROTOCOL.md`, "Versions"): move databases before a change
+  of image or after it, not while some shards have the new one and
+  some the old. A move to an older shard fails before anything is
+  held.
 
 Nothing here should be read as high availability. A database that must
 stay up through the loss of a node needs a second copy that is kept
@@ -523,6 +530,36 @@ Where that puts both on one disk, the archive protects against a
 mistake (a table emptied, a database dropped) and not against the
 disk: give the `archive` claim a class of its own for that, or keep
 dumps elsewhere.
+
+### What of this was run, and where
+
+- **Against real servers**, by the tests (`README.md` lists them): the
+  hold, the move and what clients see of it, a move under load, a move
+  that fails at each step it can, the archive of a shard a database
+  left, the certificate of "Bringing the shards up" for a shard's name
+  and a database's, and `shards.sh` itself, with a stand-in for
+  `kubectl` that runs the real command beside real servers and keeps
+  the names as files.
+- **In Docker**, by hand: three containers of the image's last stage
+  with the pod's settings (user 1000, a read-only root file system, no
+  capabilities, the 192 MiB limit, a volume each for `/data` and
+  `/archive`, the certificate mounted as a Secret is); `database ping`
+  as the probe; a database created, written to through TLS by its
+  cluster name, moved from one container to another by the other's
+  name; a container killed and started again with its rows; a stop
+  that checkpoints and exits 0; a certificate replaced the way a
+  kubelet replaces a Secret's files, and served without a restart.
+- **Against the Kubernetes 1.34 schemas**: `database.yaml` and the
+  Service `shards.sh` writes are valid.
+- **Not on a cluster.** The manifests have not been applied to one, and
+  `shards.sh` has not run against a real `kubectl`: where this was
+  written, a cluster's node could not start a container. So what a
+  cluster does with these objects is taken from its documentation and
+  not seen: that a pod returns to its volume, that the probes gate
+  readiness as written, that an `ExternalName` is followed and how
+  soon a changed one, that a Secret's volume gets the group the pod
+  runs as. Bring the shards up on a cluster that holds nothing yet,
+  and move a database there, before trusting it with one that matters.
 
 ## Roles
 
