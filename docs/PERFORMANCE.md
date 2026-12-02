@@ -467,7 +467,8 @@ What that does was counted, not timed: the instructions the server
 executes per request, from one connection, on the benchmark's 100,000
 mails, under callgrind, as the difference between a run of 3N requests
 and one of N, divided by 2N. Callgrind counts the same whatever else
-the machine is doing. The ratios above were not measured again.
+the machine is doing. The rates were measured again with it made: see
+"Where it stands".
 
 | Request | Before | Start kept | |
 |---|---:|---:|---:|
