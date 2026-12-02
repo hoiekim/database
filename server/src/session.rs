@@ -311,6 +311,17 @@ const KEPT_BUFFER: usize = 256 * 1024;
 /// What a connection reads from its socket at a time.
 const READ_BUFFER: usize = 8 * 1024;
 
+/// A request being answered, counted for as long as this lives.
+#[cfg(feature = "cluster")]
+struct Answering<'a>(&'a crate::cluster::Activity);
+
+#[cfg(feature = "cluster")]
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.busy.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Returns when the connection's database has gone from this server;
 /// never, for a connection on no database.
 #[cfg(feature = "cluster")]
@@ -486,9 +497,11 @@ where
         };
         state.requests.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "cluster")]
-        if let Some(activity) = &activity {
+        let _answering = activity.as_ref().map(|activity| {
             activity.requests.fetch_add(1, Ordering::Relaxed);
-        }
+            activity.busy.fetch_add(1, Ordering::Relaxed);
+            Answering(activity)
+        });
         let outcome = match decode_request(&frame) {
             Ok((request, timeout_ms)) => {
                 // Boxed once here, and moved as a pointer from here on.

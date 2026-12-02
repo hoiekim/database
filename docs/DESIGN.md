@@ -1218,6 +1218,39 @@ could land between the checkpoint and the removal, acknowledged and
 gone. The same hold is what `database move` rests on, between two
 servers that share nothing.
 
+**A server keeps the file of what it lets go** (`detach_database`
+with `keep`, `resume_database`). Reading a database back from the
+archive costs in proportion to its size, and the commonest waking is
+of a database that slept a while on a cluster whose servers did not
+change. So the data file is not removed but renamed to a name that is
+no database's, with its emptied log file. It is then, to the byte,
+what the archive holds as that history. If the next server asked for
+the database is the one that kept it, and the cluster's record still
+names that history, nothing was committed anywhere since: the file is
+renamed back and opened as after a stop in good order, and the
+database carries on as the same history, with no base copied either
+way. If the record names another history, some server had it
+meanwhile, and the file is removed unread. The record is what decides,
+never the file's presence or age. What is kept is bounded
+(`DATABASE_WARM_MB`), the oldest going first; and the record says
+which server kept the file (`last`), so that the router asks it first.
+
+**Idle is no request, not no connection.** An application's pool keeps
+connections for as long as it runs, so a database judged by its
+connections never sleeps. Each connection counts its requests into
+one counter of its database; when a database comes to a server, one
+task is started for it, which sleeps `DATABASE_IDLE_SECONDS`, looks at
+the counter, and lets the database go if it has not moved. A database
+that is used costs one atomic add a request and one look every five
+minutes; a server with no database has no task at all. When a
+database goes, its connections are closed by the server rather than
+left to be told at their next request: a closed connection is found
+by the check every client makes of one that has sat idle, before it
+sends anything, so the application sees a slow request where it would
+have seen a failed one; and a connection that held a named lock gives
+it up there and then, where left open it would hold on one server a
+lock that the database's next server knows nothing of.
+
 **The catalog is files, and its one operation is a hard link.** Who
 has a database must be decided once, by servers and routers that can
 all die at any moment. The usual answer is a consensus store, which is

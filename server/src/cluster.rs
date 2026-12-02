@@ -257,6 +257,10 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 /// requests it has had, and a word to its connections when it goes.
 pub(crate) struct Activity {
     pub requests: AtomicU64,
+    /// Requests being answered now. A database is not let go for being
+    /// idle while one is (a dump may take longer than a database may
+    /// sit idle), and its file is not kept if one still reads it.
+    pub busy: AtomicU64,
     gone: tokio::sync::watch::Sender<bool>,
 }
 
@@ -289,7 +293,7 @@ impl Cluster {
             activity.requests.fetch_add(1, Ordering::Relaxed);
             return activity.clone();
         }
-        let activity = Arc::new(Activity { requests: AtomicU64::new(1), gone: tokio::sync::watch::channel(false).0 });
+        let activity = Arc::new(Activity { requests: AtomicU64::new(1), busy: AtomicU64::new(0), gone: tokio::sync::watch::channel(false).0 });
         uses.insert(name.to_string(), activity.clone());
         drop(uses);
         if !self.idle.is_zero() {
@@ -304,7 +308,7 @@ impl Cluster {
                     if cluster.stopping.load(Ordering::Relaxed) || !cluster.uses.lock().unwrap().get(&name).is_some_and(|now| Arc::ptr_eq(now, &watched)) {
                         return;
                     }
-                    if watched.requests.load(Ordering::Relaxed) != seen {
+                    if watched.requests.load(Ordering::Relaxed) != seen || watched.busy.load(Ordering::Relaxed) > 0 {
                         continue;
                     }
                     match detach(&state, &name).await {
@@ -448,8 +452,11 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     // No write from here on: what the archive is handed is all of it.
     let version = db.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
     let size = std::fs::metadata(state.config.data_dir.join(format!("{name}.db"))).map_or(u64::MAX, |file| file.len());
-    // Kept, if it is this server's to keep and not more than it keeps.
-    let keep = record && size <= cluster.warm;
+    // Kept, if it is this server's to keep, not more than it keeps, and
+    // read by nobody now: a file that is kept may be opened and written
+    // again, and a request still reading it must find it as it was.
+    let read_now = cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    let keep = record && size <= cluster.warm && !read_now;
     let gone = db.settle(version).and_then(|()| state.engine.detach_database(name, keep));
     let history = match gone {
         Ok(history) => history,

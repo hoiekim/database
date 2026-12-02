@@ -266,11 +266,13 @@ two databases. What a cluster adds is that the server is not fixed:
 - A database **nobody is using is on no server**. All of it is in the
   archive, and it costs no memory, no processor and no connection
   anywhere.
-- The **first connection to it wakes it**: a server restores it from
-  the archive and serves it. The client waits for that and notices
-  nothing else.
-- After `DATABASE_IDLE_SECONDS` (300) without a connection it **goes
-  back** to the archive.
+- The **first connection to it wakes it**: a server has it back, from
+  the file it kept if it was the one that let it go, and otherwise
+  from the archive, and serves it. The client waits for that and
+  notices nothing else.
+- After `DATABASE_IDLE_SECONDS` (300) without a request it **goes
+  back** to the archive. Connections do not keep it: an application
+  that holds a pool open and asks nothing lets its database sleep.
 - A **server that stops lets go** of every database it has, and the
   others take them up as they are asked for. So servers are added and
   taken away at will, and a new image is rolled out without any
@@ -295,7 +297,8 @@ database detach <name>               let a database go from this server
 | `DATABASE_CLUSTER` | (none) | the **catalog**: a directory every server and router of the cluster mounts. Setting it makes a server one of the cluster |
 | `DATABASE_ARCHIVE` | (required) | the archive, which the cluster's servers share: it is where every database is kept |
 | `DATABASE_NODE` | (required) | this server's address as the routers and the other servers reach it, `host:port` |
-| `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no connection before it goes back to the archive; `0`: never by itself |
+| `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
+| `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
 not start, and says how it is built with.
@@ -391,17 +394,31 @@ one is moved off a busy server by hand.
 
 ### What an application sees
 
-- **A database that was asleep**: its first connection takes as long
-  as restoring it from the archive takes, which grows with its size
-  ("What it costs", `PERFORMANCE.md`). Give `connect_timeout` room for
-  the largest database that may sleep, or set `DATABASE_IDLE_SECONDS`
-  to `0` for a cluster whose databases should never sleep.
+- **A database that was asleep** is woken by its first connection,
+  which waits for it. On the server that let it go and kept its file,
+  that is a few milliseconds whatever its size. On another server it
+  is read from the archive, which takes in proportion to its size:
+  measured here, 14 ms for a megabyte, 0.4 s for a hundred, 3.4 s for
+  a gigabyte (`PERFORMANCE.md`, "What a cluster costs"). The router
+  asks the server that kept it first. Give `connect_timeout` room for
+  the largest database that may wake elsewhere, or set
+  `DATABASE_IDLE_SECONDS` to `0` for a cluster whose databases should
+  never sleep.
+- **A database that goes to sleep closes its connections.** The three
+  clients try a connection that has sat idle before they use it (after
+  20 seconds, in each), find it closed and open another, which wakes
+  the database: the application sees a slower request and no error.
+  That is why `DATABASE_IDLE_SECONDS` should not be set under 30: a
+  connection idle for less than its client's check is used as it is,
+  and that one request fails with `Connection`.
 - **A database let go while it was in use** (its server stopped, or
-  `detach`): each open connection is answered `Unavailable` once, and
-  the three clients open a new one by themselves, which finds or wakes
-  it elsewhere. A request that failed so was not carried out. Nothing
-  that was acknowledged is lost on the way: a database is handed to
-  the archive whole, and holds no writes while it is.
+  `detach`): a request under way is answered; then its connections
+  are closed, or answered `Unavailable`, and the three clients open
+  new ones by themselves, which find or wake it elsewhere. A request
+  that failed so was not carried out, unless it failed with
+  `Connection` after it was sent, which says nothing either way, as
+  on one server. Nothing that was acknowledged is lost: a database is
+  handed to the archive whole, and takes no write while it is.
 - **A server that died**: connections fail until it is back (below).
 
 ### When a server dies
@@ -480,14 +497,16 @@ What the manifest decides, and what it leaves to you:
   set `storageClassName` on the `database-shared` claim. It holds
   every database of the cluster and their history, so it is the thing
   to size, to back up and to keep.
-- **Each server's own volume** holds only the databases it has at the
-  moment. It matters when a server is killed: what it had not yet
-  handed to the archive is there.
+- **Each server's own volume** holds the databases it has at the
+  moment, and up to `DATABASE_WARM_MB` of those it let go, kept to be
+  had back at once. It matters when a server is killed: what it had
+  not yet handed to the archive is there. Size it for the databases
+  one server may have awake at once, plus what it keeps.
 - **Servers** start at two and are scaled between one and eight by
   processor use. Take the autoscaler out to set the number yourself
   (`kubectl scale statefulset database`). Scaling down stops the
   highest-numbered server, which lets its databases go first.
-- **Routers** are two, and stateless. They use about 2 MB each.
+- **Routers** are two, and stateless.
 - **TLS, and nothing in the clear**, at the servers. The routers pass
   it through.
 - **A minute's grace becomes two** for a server that stops: it hands
@@ -507,9 +526,11 @@ whole cluster dump each server, or attach what is asleep first.
 ### What of this was run, and where
 
 - **Against real servers and a real router**, by the tests
-  (`README.md` lists them): a database let go when idle and woken by a
+  (`README.md` lists them): a database let go when it has had no
+  request, with its client still connected, and woken by a
   connection, in the clear and under TLS; not woken by a wrong
-  password; databases spread over servers; two servers asked for one
+  password; had back from the file its server kept, and from the
+  archive when another server had it since; databases spread over servers; two servers asked for one
   database at once, and two creating one name at once; writers that
   carry on through servers stopping under them, with every
   acknowledged commit accounted for; a server killed, back, taken from
