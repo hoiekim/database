@@ -346,7 +346,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/npm"
           for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
             test "$(node -p "require('./npm/$platform/package.json').version")" = "$version"
-            test "$(node -p "require('./package.json').optionalDependencies['@hoie/database-$platform']")" = "$version"
             cp "$RUNNER_TEMP/modules/node-module-$platform/hoie-database.$platform.node" "npm/$platform/"
             cp ../../LICENSE "npm/$platform/"
             npm pack "./npm/$platform" --pack-destination "$RUNNER_TEMP/npm"
@@ -355,6 +354,12 @@ jobs:
           npm ci
           npm run build
           npm pkg set "dependencies.@hoie/database-client=^$(node -p 'require("../../clients/typescript/package.json").version')"
+          # The platforms' packages are named only in the package that is
+          # published: committed, they would put versions not yet on npm into
+          # the lock file that development and CI install from.
+          for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
+            npm pkg set "optionalDependencies.@hoie/database-$platform=$version"
+          done
           cp ../../LICENSE .
           npm pack --pack-destination "$RUNNER_TEMP/npm"
       - name: Install the packages, and use them
