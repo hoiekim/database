@@ -29,8 +29,8 @@ name: publish
 # first version goes up with a token (below). PyPI takes a project's first
 # upload from a pending publisher, and it refuses two pending publishers
 # with the same repository, workflow and environment, so its two projects
-# publish from two environments: hoie-database-client from `pypi`,
-# hoie-database from `pypi-embedded`. The embedded packages
+# publish from two environments: hoie-database-client from `pypi-client`,
+# hoie-database from `pypi`. The embedded packages
 # depend on the client (@hoie/database-client on npm, at the version of
 # clients/typescript; hoie-database-client on PyPI, as
 # bindings/python/pyproject.toml says): an embedded package publishes
@@ -243,7 +243,7 @@ jobs:
   python-publish:
     needs: python-test
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: pypi-client
     permissions:
       contents: read
       id-token: write
@@ -492,7 +492,7 @@ jobs:
     needs: [plan, embedded-python-test, embedded-python-source, python-publish]
     if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
     runs-on: ubuntu-latest
-    environment: pypi-embedded
+    environment: pypi
     permissions:
       contents: read
       id-token: write
