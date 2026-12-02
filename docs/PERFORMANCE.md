@@ -1,10 +1,10 @@
 # Performance against Postgres
 
-What was measured, where this server is ahead of Postgres and where it
-is behind, why, and what could be done about each gap that remains. The
-numbers are from `bench/`; the explanations come from tracing and
-profiling the server while the benchmark ran, and say so where they are
-inference rather than measurement.
+Where this server stands against Postgres, why, and how each gap the
+first measurement found was closed. The numbers are from `bench/`;
+the explanations come from tracing and profiling the server while the
+benchmark ran, and say so where they are inference rather than
+measurement.
 
 ## The run
 
@@ -21,57 +21,19 @@ Rust client: this one's, and `tokio-postgres` with prepared statements.
 - **Machine:** 4 cores, with the benchmark client on the same cores as
   the server.
 - **Runs differ.** On this machine a workload's rate moves by a tenth
-  from run to run, and now and then by more. The table is one run of
-  both servers; three runs of this server and four of Postgres were
-  made, and the last column gives the ratio of their medians.
+  from run to run, and now and then by more. Each figure below is a
+  range over several runs, and the ratio is of their medians.
 
-| Workload | this, per second | median | 99th | Postgres 16, per second | median | 99th | this ÷ Postgres | of medians |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections), statements | 10.3 | 360.2 ms | 1140.6 ms | 14.1 | 238.4 ms | 756.3 ms | 0.73× | 0.76× |
-| session lookup with user (1 connection) | 15,383 | 55 µs | 214 µs | 18,072 | 51 µs | 92 µs | 0.85× | 0.88× |
-| session lookup with user (16 connections) | 76,622 | 168 µs | 660 µs | 72,442 | 187 µs | 711 µs | 1.06× | 0.96× |
-| durable insert (1 connection) | 4,426 | 187 µs | 650 µs | 4,741 | 182 µs | 505 µs | 0.93× | 0.95× |
-| durable insert (16 connections) | 18,945 | 676 µs | 4059 µs | 22,154 | 645 µs | 2282 µs | 0.86× | 0.89× |
-| rate-limit upsert, durable (8 connections) | 16,477 | 432 µs | 1646 µs | 17,019 | 436 µs | 1207 µs | 0.97× | 1.10× |
-| rate-limit upsert, unlogged (8 connections) | 43,249 | 167 µs | 503 µs | 53,981 | 125 µs | 531 µs | 0.80× | 0.75× |
-| mailbox page: newest 50 of 5,000 (4 connections) | 8,523 | 399 µs | 1329 µs | 12,154 | 291 µs | 798 µs | 0.70× | 0.69× |
-| flag update by key (4 connections) | 9,457 | 358 µs | 2520 µs | 3,734 | 596 µs | 4317 µs | 2.53× | 2.34× |
-| transfer transaction: 2 reads, 3 writes (8 connections) | 6,314 | 1190 µs | 2778 µs | 6,970 | 1084 µs | 2774 µs | 0.91× | 0.95× |
-| transfer transaction, all into one account (8 connections) | 1,212 | 6350 µs | 12.5 ms | 1,234 | 5390 µs | 22.7 ms | 0.98× | 0.99× |
-| count unread of a user's 5,000 mails (4 connections) | 478 | 7774 µs | 17.2 ms | 155 | 24.5 ms | 46.7 ms | 3.08× | 3.09× |
-| full-text search, top 20 (4 connections) | 5,750 | 583 µs | 2095 µs | 2,291 | 1676 µs | 3273 µs | 2.51× | 3.24× |
-
-| | this | Postgres 16 |
-|---|---:|---:|
-| Memory when idle, before any request | 3.5 MB | 46.0 MB |
-| Memory after the run | 45.9 MB | 152.3 MB |
-| Most memory held during the run (the bulk load) | 131 to 150 MB | not measured |
-| CPU time for the whole run | 58.9 s | 120.6 s |
-| Data files on disk after a checkpoint | 640.8 MB | 1,142.3 MB |
-| Log files on disk after a checkpoint | 0 MB | 1,024.0 MB |
-
-Three things to hold against these figures:
-
-- The full-text index here is kept per user (`on(["user_id"])`), which
-  the search workload uses. The Postgres index is one GIN index over
-  all users, the usual arrangement there; a search then filters by user
-  afterwards. Part of the search result is that difference in schema.
-- Postgres stores a search vector with word positions for each mail
-  (6.4 kB a mail in this data), which this server does not keep. That is
-  two thirds of its data files.
-- Postgres keeps the log segments it has used, to write over them again:
-  1,024 MB in this run. This server deletes its log at a checkpoint. The
-  table counts data and log apart.
 
 ## Where it stands
 
-The table above is the benchmark as it was first measured. With every
-change this document describes made, it was run again on the same
-machine with nothing else running, on four cores and then with each
+With every change this document describes made, the benchmark was run
+on the same machine with nothing else running, on four cores and then with each
 server on one CPU under 256 MB (`BENCH_SERVER_CPUS=1
 BENCH_SERVER_MEMORY_MB=256`, see "At the small end, and the large").
 The ranges are over the runs counted in brackets, and the last column
-is the ratio of the medians.
+is the ratio of the medians. The benchmark as it was first measured is
+under "The first run", further down, with what changed since.
 
 Four cores:
 
@@ -151,7 +113,7 @@ Six things to read these with:
   and 3.1 in the set before that. Why was not looked into. This
   server's search there is what the backlog of merges leaves it (see
   "One CPU: the window after the bulk load").
-- **The data files are larger than in the first table.** After the load
+- **The data files are larger than in the first run's table.** After the load
   alone they were 848 to 862 MB when that was measured, with the free
   pages the load's merges leave behind ("The bulk load", below), which
   later writes take.
@@ -366,8 +328,8 @@ loopback address and 8 to 11 µs over a Unix socket on macOS, and at 10
 to 11 µs against 9 µs on Linux: a third of a point lookup on the one,
 a few percent on the other.
 
-*What is left.* The table at the top of this file was measured before
-these changes and has not been run again on that machine. Of a prepared
+*What is left.* The first run's table was measured before these
+changes; "Where it stands" is the benchmark with them made. Of a prepared
 lookup's 37,800 instructions about 26,000 are the query itself; a sixth
 of all of them is the allocator, which is what "fewer allocations per
 row" under 1 is about. Encoding the rows is untouched.
@@ -439,13 +401,59 @@ comparisons longer.
   of a process per connection; no second copy of the text as a search
   vector. The whole run took under half of Postgres' CPU time.
 
-## Where it is still behind, and the options
+## The first run
 
-These five were behind when this section was first written, and the
-figure each heading gives first is of that time. By the medians of
-"Where it stands" none of them is behind now by more than its runs
-differ: what was done about each is told under it, and what each
-still costs the server is what the options that remain are for.
+The table every gap below was named from: the benchmark as first
+measured, one run of each server shown, with the ratio of the medians
+of three runs of this server and four of Postgres in the last column.
+It is kept as the record of where this started. Today's figures are
+under "Where it stands".
+
+| Workload | this, per second | median | 99th | Postgres 16, per second | median | 99th | this ÷ Postgres | of medians |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections), statements | 10.3 | 360.2 ms | 1140.6 ms | 14.1 | 238.4 ms | 756.3 ms | 0.73× | 0.76× |
+| session lookup with user (1 connection) | 15,383 | 55 µs | 214 µs | 18,072 | 51 µs | 92 µs | 0.85× | 0.88× |
+| session lookup with user (16 connections) | 76,622 | 168 µs | 660 µs | 72,442 | 187 µs | 711 µs | 1.06× | 0.96× |
+| durable insert (1 connection) | 4,426 | 187 µs | 650 µs | 4,741 | 182 µs | 505 µs | 0.93× | 0.95× |
+| durable insert (16 connections) | 18,945 | 676 µs | 4059 µs | 22,154 | 645 µs | 2282 µs | 0.86× | 0.89× |
+| rate-limit upsert, durable (8 connections) | 16,477 | 432 µs | 1646 µs | 17,019 | 436 µs | 1207 µs | 0.97× | 1.10× |
+| rate-limit upsert, unlogged (8 connections) | 43,249 | 167 µs | 503 µs | 53,981 | 125 µs | 531 µs | 0.80× | 0.75× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 8,523 | 399 µs | 1329 µs | 12,154 | 291 µs | 798 µs | 0.70× | 0.69× |
+| flag update by key (4 connections) | 9,457 | 358 µs | 2520 µs | 3,734 | 596 µs | 4317 µs | 2.53× | 2.34× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 6,314 | 1190 µs | 2778 µs | 6,970 | 1084 µs | 2774 µs | 0.91× | 0.95× |
+| transfer transaction, all into one account (8 connections) | 1,212 | 6350 µs | 12.5 ms | 1,234 | 5390 µs | 22.7 ms | 0.98× | 0.99× |
+| count unread of a user's 5,000 mails (4 connections) | 478 | 7774 µs | 17.2 ms | 155 | 24.5 ms | 46.7 ms | 3.08× | 3.09× |
+| full-text search, top 20 (4 connections) | 5,750 | 583 µs | 2095 µs | 2,291 | 1676 µs | 3273 µs | 2.51× | 3.24× |
+
+| | this | Postgres 16 |
+|---|---:|---:|
+| Memory when idle, before any request | 3.5 MB | 46.0 MB |
+| Memory after the run | 45.9 MB | 152.3 MB |
+| Most memory held during the run (the bulk load) | 131 to 150 MB | not measured |
+| CPU time for the whole run | 58.9 s | 120.6 s |
+| Data files on disk after a checkpoint | 640.8 MB | 1,142.3 MB |
+| Log files on disk after a checkpoint | 0 MB | 1,024.0 MB |
+
+Three things to hold against these figures:
+
+- The full-text index here is kept per user (`on(["user_id"])`), which
+  the search workload uses. The Postgres index is one GIN index over
+  all users, the usual arrangement there; a search then filters by user
+  afterwards. Part of the search result is that difference in schema.
+- Postgres stores a search vector with word positions for each mail
+  (6.4 kB a mail in this data), which this server does not keep. That is
+  two thirds of its data files.
+- Postgres keeps the log segments it has used, to write over them again:
+  1,024 MB in this run. This server deletes its log at a checkpoint. The
+  table counts data and log apart.
+
+## The gaps the first run left, and how each was closed
+
+These five were behind in the first run, and the figure each heading
+gives first is of that run. By the medians of "Where it stands" none
+of them is behind now by more than its runs differ: what was done about
+each is told under it, and what each still costs the server is what the
+options that remain are for.
 
 ### 1. The mailbox page (0.70× then, 1.31× now)
 
