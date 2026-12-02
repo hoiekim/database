@@ -21,6 +21,14 @@ path = "src/lib.rs"
 #   cargo build --release -p database-server --features tls
 [features]
 tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
+# A server that is one of several, and the router in front of them:
+# databases that come to a server when they are asked for and leave it
+# when they are not, and the command that moves one between two
+# servers. Off unless asked for: a server on its own has no use for any
+# of it, and is then the code and the size it was.
+#
+#   cargo build --release -p database-server --features cluster
+cluster = ["database-engine/cluster", "database-client/cluster"]
 
 [dependencies]
 database-protocol = { path = "../protocol" }

@@ -2,8 +2,8 @@
 //! shard's own name in a cluster and every database's, and by which the
 //! shards' own commands know each other. R-O16 with R-O12.
 //!
-//! For a server built with the `tls` feature.
-#![cfg(feature = "tls")]
+//! For a server built with the `tls` and `cluster` features.
+#![cfg(all(feature = "tls", feature = "cluster"))]
 
 mod common;
 use std::path::{Path, PathBuf};

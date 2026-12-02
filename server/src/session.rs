@@ -220,14 +220,17 @@ struct Session {
     held: Vec<String>,
     restore: Option<(mpsc::Sender<Vec<u8>>, RestoreTask)>,
     /// The database this connection holds for a move, if it holds one.
+    #[cfg(feature = "cluster")]
     holding: Option<Holding>,
 }
 
 /// A database held for a move to another server (`Admin::Hold`), for as
 /// long as the connection that asked lives: however that ends, the
 /// database takes writes again, unless it was dropped meanwhile.
+#[cfg(feature = "cluster")]
 struct Holding(Arc<Database>);
 
+#[cfg(feature = "cluster")]
 impl Drop for Holding {
     fn drop(&mut self) {
         self.0.release();
@@ -382,9 +385,13 @@ where
         read: Read::default(),
         held: Vec::new(),
         restore: None,
+        #[cfg(feature = "cluster")]
         holding: None,
     };
 
+    #[cfg(feature = "cluster")]
+    let mut using: Option<crate::cluster::Using> = None;
+    let mut admitted: DbResult<()> = Ok(());
     // The greeting, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader, GREETING_FRAME)).await;
     let greeted = match hello {
@@ -393,7 +400,22 @@ where
             Ok((Request::Hello { version, database, password, client }, _)) => {
                 session.client = client;
                 session.version = version;
-                session.greet(version, database, &password)
+                // One of a cluster first has the database here, if it is
+                // this server's to have.
+                #[cfg(feature = "cluster")]
+                if let Some(cluster) = &session.state.cluster {
+                    let name = database.split(ROLE_SEPARATOR).next().unwrap_or_default();
+                    if !name.is_empty() {
+                        // Counted from now, so that it is not let go for
+                        // being idle while this connection comes to it.
+                        using = Some(cluster.using(&session.state, name));
+                    }
+                    admitted = crate::cluster::admit(&session.state, &database, &password).await;
+                }
+                match std::mem::replace(&mut admitted, Ok(())) {
+                    Ok(()) => session.greet(version, database, &password),
+                    Err(e) => Err(e),
+                }
             }
             Ok(_) => Err(DbError::new(ErrorCode::InvalidRequest, "the first request must be a greeting")),
             Err(e) => Err(e),
@@ -408,6 +430,9 @@ where
     if write_response(&mut writer, &mut sending, &reply).await.is_err() || greeted.is_err() {
         return;
     }
+    // Held until the connection ends.
+    #[cfg(feature = "cluster")]
+    let _using = using;
 
     loop {
         // A connection sitting on the write lock is given only so long.
@@ -1808,6 +1833,24 @@ impl Session {
                     return if if_not_exists { Ok(vec![Response::Ok]) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
                 }
                 blocking(move || {
+                    // In a cluster the name is taken for all its servers
+                    // before anything is made under it here.
+                    #[cfg(feature = "cluster")]
+                    if state.cluster.is_some() {
+                        database_engine::engine::check_database_name(&name).map_err(|e| e.into_db())?;
+                        if !crate::cluster::claim(&state, &name)? {
+                            return if if_not_exists { Ok(()) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
+                        }
+                        let made = state.engine.create_database(&name).map_err(|e| e.into_db()).and_then(|_| state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())));
+                        return match made {
+                            Ok(()) => crate::cluster::note_local(&state),
+                            Err(e) => {
+                                let _ = state.engine.drop_database(&name);
+                                let _ = crate::cluster::forget(&state, &name);
+                                Err(e)
+                            }
+                        };
+                    }
                     state.engine.create_database(&name).map_err(|e| e.into_db())?;
                     state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
                 })
@@ -1816,21 +1859,52 @@ impl Session {
             }
             Admin::DropDatabase { name, if_exists } => {
                 if state.engine.database(&name).is_err() {
+                    // In a cluster, a database that no server has is
+                    // dropped where it is: in the archive.
+                    #[cfg(feature = "cluster")]
+                    if state.cluster.is_some() {
+                        let found = blocking(move || crate::cluster::drop_elsewhere(&state, &name)).await??;
+                        return if found || if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found("no such database")) };
+                    }
                     return if if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found(format!("no database {name:?}"))) };
                 }
                 blocking(move || {
                     state.engine.drop_database(&name).map_err(|e| e.into_db())?;
-                    state.access.lock().unwrap().remove(&name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))
+                    state.access.lock().unwrap().remove(&name).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+                    #[cfg(feature = "cluster")]
+                    if state.cluster.is_some() {
+                        crate::cluster::forget(&state, &name)?;
+                    }
+                    Ok::<_, DbError>(())
                 })
                 .await??;
                 Ok(vec![Response::Ok])
             }
             Admin::SetPassword { name, password } => {
+                #[cfg(feature = "cluster")]
+                if state.cluster.is_some() && state.engine.database(&name).is_err() {
+                    blocking(move || crate::cluster::set_password_elsewhere(&state, &name, &password)).await??;
+                    return Ok(vec![Response::Ok]);
+                }
                 state.engine.database(&name).map_err(|e| e.into_db())?;
-                blocking(move || state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))).await??;
+                blocking(move || {
+                    state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+                    #[cfg(feature = "cluster")]
+                    crate::cluster::note_local(&state)?;
+                    Ok::<_, DbError>(())
+                })
+                .await??;
                 Ok(vec![Response::Ok])
             }
-            Admin::ListDatabases => Ok(vec![Response::Names(state.engine.names())]),
+            Admin::ListDatabases => {
+                // In a cluster: every database of it, wherever it is.
+                #[cfg(feature = "cluster")]
+                if let Some(cluster) = &state.cluster {
+                    let all = cluster.catalog.all().map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?;
+                    return Ok(vec![Response::Names(all.into_iter().map(|(name, _)| name).collect())]);
+                }
+                Ok(vec![Response::Names(state.engine.names())])
+            }
             Admin::Checkpoint => {
                 let targets = self.targets()?;
                 blocking(move || targets.iter().try_for_each(|db| db.checkpoint())).await?.map_err(|e| e.into_db())?;
@@ -1866,10 +1940,14 @@ impl Session {
                     }
                     let restored = restore.finish().map_err(|e| e.into_db())?;
                     // The passwords come back with the databases.
-                    let mut access = state.access.lock().unwrap();
-                    for (name, note) in &restored {
-                        access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+                    {
+                        let mut access = state.access.lock().unwrap();
+                        for (name, note) in &restored {
+                            access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+                        }
                     }
+                    #[cfg(feature = "cluster")]
+                    crate::cluster::note_local(&state)?;
                     Ok(restored)
                 });
                 self.restore = Some((chunks, task));
@@ -1891,6 +1969,7 @@ impl Session {
                 Ok(vec![Response::Ok])
             }
             Admin::Dump { .. } => unreachable!("handled by the caller"),
+            #[cfg(feature = "cluster")]
             Admin::Hold { name } => {
                 if self.holding.is_some() {
                     return Err(DbError::invalid("this connection already holds a database for a move: one at a time"));
@@ -1911,6 +1990,27 @@ impl Session {
                 }
                 Ok(vec![Response::Ok])
             }
+            #[cfg(feature = "cluster")]
+            Admin::Attach { name, force } => {
+                if state.cluster.is_none() {
+                    return Err(DbError::invalid("this server is not one of a cluster: it was started without DATABASE_CLUSTER"));
+                }
+                crate::cluster::attach(&state, &name, None, force).await?;
+                Ok(vec![Response::Ok])
+            }
+            #[cfg(feature = "cluster")]
+            Admin::Detach { name } => {
+                if state.cluster.is_none() {
+                    return Err(DbError::invalid("this server is not one of a cluster: it was started without DATABASE_CLUSTER"));
+                }
+                if state.engine.database(&name).is_err() {
+                    return Err(DbError::not_found(format!("this server does not have a database {name:?}")));
+                }
+                crate::cluster::detach(&state, &name).await?;
+                Ok(vec![Response::Ok])
+            }
+            #[cfg(not(feature = "cluster"))]
+            Admin::Hold { .. } | Admin::Attach { .. } | Admin::Detach { .. } => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p database-server --features cluster`")),
             Admin::Base { databases } => {
                 let report = blocking(move || state.engine.base_copy(&databases)).await?.map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])
@@ -1931,6 +2031,8 @@ impl Session {
                     if !known {
                         state.access.lock().unwrap().set(&target, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
                     }
+                    #[cfg(feature = "cluster")]
+                    crate::cluster::note_local(&state)?;
                     Ok(report)
                 })
                 .await??;

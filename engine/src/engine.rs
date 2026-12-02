@@ -483,6 +483,44 @@ impl Engine {
         Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
     }
 
+    /// Takes a database off this server and leaves all of it in the
+    /// archive, as a history that has not ended: another server, or
+    /// this one, restores it from there (`recover_database`) and carries
+    /// it on. Returns the history's name. The caller holds the database
+    /// (`Database::hold`), so that nothing is committed between the
+    /// checkpoint that hands the last of the log over and the files'
+    /// going. Refused, with the database still here, if the archive did
+    /// not take every log file.
+    #[cfg(feature = "cluster")]
+    pub fn detach_database(&self, name: &str) -> Result<String> {
+        self.archive()?;
+        let db = self.database(name)?;
+        if db.has_failed() {
+            return Err(Error::db(ErrorCode::Unavailable, format!("database {name:?} has stopped after a disk error, and is not handed over as it is: restart the server")));
+        }
+        db.checkpoint_archived(LAST_CHECKPOINT_WAIT)?;
+        let Some((history, _)) = db.archive_progress() else {
+            return Err(Error::db(ErrorCode::Internal, format!("database {name:?} has no history in the archive")));
+        };
+        self.take(name, &db)?;
+        db.retire();
+        Database::destroy(&*self.inner.vfs, &self.inner.dir, name)?;
+        Ok(history)
+    }
+
+    /// The history a database is being archived as, if it is.
+    #[cfg(feature = "cluster")]
+    pub fn history_of(&self, name: &str) -> Option<String> {
+        self.database(name).ok()?.archive_progress().map(|(history, _)| history)
+    }
+
+    /// Notes that a history has ended, by its name: one a database was
+    /// restored from and carried on under another.
+    #[cfg(feature = "cluster")]
+    pub fn end_history_named(&self, history: &str) -> Result<()> {
+        self.archive()?.end(history, database_protocol::time::now_micros())
+    }
+
     /// Notes in the archive that a database's history has ended, so
     /// that it is removed from there once it is older than the archive
     /// keeps. A note that cannot be written leaves a history that stays:

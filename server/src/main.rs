@@ -23,8 +23,17 @@
 //! database recover <name> [--to <moment>] [--as <name>] [--replace]
 //!                                      restore a database from the archive as it stood at a moment:
 //!                                      a time, a commit's position, or `end`
+//! ```
+//!
+//! In a build with the `cluster` feature, also:
+//!
+//! ```text
 //! database move <name> --to <host[:port]>
 //!                                      move a database to another server, which then is the one that has it
+//! database route                       run a cluster's router: the address its clients connect to
+//! database attach <name> [--force]     have a database of the cluster on this server
+//! database detach <name>               let a database go from this server, to the cluster's archive
+//! database where                       every database of the cluster, and the server that has it
 //! ```
 //!
 //! `serve` reads its settings from the environment:
@@ -43,6 +52,9 @@
 //! | `DATABASE_ARCHIVE_SECONDS` | `60` | with an archive: the longest a commit waits before its log file is copied there |
 //! | `DATABASE_ARCHIVE_DAYS` | `7` | with an archive: how far back it restores to; what is older is removed from it. `0` keeps everything |
 //! | `DATABASE_PLAN` | `on` | `off` reads the whole table for every query that names no way in, instead of choosing one |
+//! | `DATABASE_CLUSTER` | (none) | a directory the servers of a cluster share: makes this server one of them (the `cluster` feature) |
+//! | `DATABASE_NODE` | (none) | with a cluster: this server's address as the others reach it, `host:port` |
+//! | `DATABASE_IDLE_SECONDS` | `300` | with a cluster: how long a database may have no connection before it is let go to the archive; `0` never |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
@@ -92,6 +104,7 @@ async fn admin_on(database: &str) -> Result<Client, String> {
 /// under TLS if this server has a certificate, taking for the other
 /// server whoever shows that same certificate. Servers that hand each
 /// other databases share one.
+#[cfg(feature = "cluster")]
 async fn admin_at(to: &str) -> Result<Client, String> {
     let port = listen_address()?.port();
     let (host, port) = match to.rsplit_once(':') {
@@ -173,6 +186,14 @@ async fn serve() -> Result<(), String> {
     if let Some(days) = env("DATABASE_ARCHIVE_DAYS") {
         let days = days.parse::<u64>().ok().filter(|days| *days <= 36_500).ok_or_else(|| "DATABASE_ARCHIVE_DAYS is not a number of days up to 36500; 0 keeps everything".to_string())?;
         config.archive_keep = std::time::Duration::from_secs(days * 24 * 3600);
+    }
+    if let Some(dir) = env("DATABASE_CLUSTER") {
+        let node = env("DATABASE_NODE").ok_or_else(|| "DATABASE_CLUSTER is set, and DATABASE_NODE is not: give this server's address as the cluster's other servers reach it, host:port".to_string())?;
+        let idle = match env("DATABASE_IDLE_SECONDS") {
+            Some(seconds) => seconds.parse().map_err(|_| "DATABASE_IDLE_SECONDS is not a number of seconds".to_string())?,
+            None => 300,
+        };
+        config.cluster = Some(database_server::ClusterConfig { dir: dir.into(), node, idle: std::time::Duration::from_secs(idle) });
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
@@ -374,6 +395,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             print!("{}", admin().await?.admin().recover(&from, to, &target, replace, &password).await.map_err(text)?);
             Ok(())
         }
+        #[cfg(feature = "cluster")]
         "move" => {
             let usage = "move <name> --to <host[:port]>";
             let to = take_option(&mut args, "--to").ok_or_else(|| format!("usage: database {usage}"))?;
@@ -387,7 +409,45 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             eprintln!("database: moved {name}: {bytes} bytes, now at {to} and no longer here");
             Ok(())
         }
-        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace] | move <name> --to <host[:port]>".to_string()),
+        #[cfg(feature = "cluster")]
+        "route" => {
+            let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
+            let mut config = database_server::route::RouterConfig::new(cluster);
+            config.listen = listen_address()?;
+            let router = database_server::route::Router::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+            eprintln!("database: routing on {}", router.addr());
+            let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            router.stop().await;
+            eprintln!("database: stopped");
+            Ok(())
+        }
+        #[cfg(feature = "cluster")]
+        "attach" => {
+            let force = take_flag(&mut args, "--force");
+            admin().await?.admin().attach(&one_name(&args, "attach <name> [--force]")?, force).await.map_err(text)
+        }
+        #[cfg(feature = "cluster")]
+        "detach" => admin().await?.admin().detach(&one_name(&args, "detach <name>")?).await.map_err(text),
+        #[cfg(feature = "cluster")]
+        "where" => {
+            let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
+            let catalog = database_server::cluster::Catalog::open(cluster).map_err(|e| e.to_string())?;
+            for (name, record) in catalog.all().map_err(|e| e.to_string())? {
+                match (record.node.is_empty(), record.loaded) {
+                    (true, _) => println!("{name}\tin the archive"),
+                    (false, true) => println!("{name}\t{}", record.node),
+                    (false, false) => println!("{name}\t{}, which has not taken it up yet", record.node),
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "cluster"))]
+        "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p database-server --features cluster")),
+        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }
 

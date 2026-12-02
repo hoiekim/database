@@ -1,12 +1,14 @@
-//! Several servers, each with databases of its own, and a database moved
-//! from one to another: what running shards on a cluster rests on.
+//! A database moved from one server to another while both run, and the
+//! hold it rests on: R-O15.
 //!
-//! A shard is a server. Nothing here spans two: a database is on one of
-//! them, a client reaches it by a name that leads to that one, and the
-//! move is the one thing that touches two servers. These tests start
-//! real servers and stand a forwarder in for the name: what an
-//! `ExternalName` Service is in a cluster, an address that leads to
-//! whichever server the database is on now.
+//! The move is the one thing that touches two servers that share
+//! nothing. (Servers of a cluster share an archive, and a database goes
+//! between them through it: `cluster.rs`.) These tests start real
+//! servers and stand a forwarder in for the name a client reaches its
+//! database by: an address that leads to whichever server has it now.
+//!
+//! For a server built with the `cluster` feature.
+#![cfg(feature = "cluster")]
 
 mod common;
 

@@ -169,6 +169,7 @@ pub struct Database {
     /// write begins and none commits. Reads, checkpoints and the archive
     /// go on. It is in memory alone: a restart lets go of it, as it ends
     /// the connection that held it.
+    #[cfg(feature = "cluster")]
     held: AtomicBool,
     options: Options,
     last_commit: Mutex<Instant>,
@@ -503,6 +504,7 @@ impl Database {
             waiters: Mutex::new(Waiters { list: Vec::new(), syncing: false }),
             checkpointing: Mutex::new(()),
             failed: AtomicBool::new(false),
+            #[cfg(feature = "cluster")]
             held: AtomicBool::new(false),
             options,
             last_commit: Mutex::new(Instant::now()),
@@ -566,6 +568,7 @@ impl Database {
     /// and returns the newest committed version, which is the last there
     /// will be: once that is on disk, a dump holds every commit the
     /// database ever acknowledged. One holder at a time.
+    #[cfg(feature = "cluster")]
     pub fn hold(self: &Arc<Self>, wait: Duration) -> Result<u64> {
         self.check_failed()?;
         let _guard = self.lock_writes(wait)?;
@@ -577,10 +580,12 @@ impl Database {
     }
 
     /// Lets go of `hold`: writes are taken again.
+    #[cfg(feature = "cluster")]
     pub fn release(&self) {
         self.held.store(false, Ordering::Relaxed);
     }
 
+    #[cfg(feature = "cluster")]
     pub fn is_held(&self) -> bool {
         self.held.load(Ordering::Relaxed)
     }
@@ -588,10 +593,28 @@ impl Database {
     /// Asked by a writer that has the write lock, which `hold` took to
     /// set this: so a writer that passes commits before the hold returns
     /// or not at all.
+    #[cfg(feature = "cluster")]
     fn check_held(&self) -> Result<()> {
         if self.held.load(Ordering::Relaxed) {
             return Err(Error::db(ErrorCode::Unavailable, format!("database {:?} is being moved to another server and takes no writes: it takes them again if the move is given up, and is gone from this server once the move is done; reconnect", self.name)));
         }
+        Ok(())
+    }
+
+    /// Without the feature nothing holds a database, and this is nothing.
+    #[cfg(not(feature = "cluster"))]
+    #[inline(always)]
+    fn check_held(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes everything committed up to `version` durable and visible,
+    /// on this thread: for a holder, whose dump or hand-over must hold
+    /// the commits that were on their way to the disk when it took hold.
+    #[cfg(feature = "cluster")]
+    pub fn settle(&self, version: u64) -> Result<()> {
+        let synced = self.fatal(self.wal.sync_to(version))?;
+        self.publish_up_to(synced);
         Ok(())
     }
 
@@ -1832,7 +1855,7 @@ impl WriteTxn {
         self.db.check_failed()?;
         let tx = self.tx.take().expect("present until the transaction ends");
         let db = self.db.clone();
-        if tx.writer.is_clean() && tx.log.buf.is_empty() {
+        if tx.writer.is_clean() && tx.log.buf.is_empty() && !tx.keep {
             // Nothing was written: nothing to make durable.
             return Ok(None);
         }

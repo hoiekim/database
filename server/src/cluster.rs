@@ -1,0 +1,638 @@
+//! A server that is one of several: where each database is, and how one
+//! comes to a server and leaves it.
+//!
+//! The servers of a cluster share one archive (`DATABASE_ARCHIVE`, on
+//! storage all of them mount) and a directory beside it, the **catalog**
+//! (`DATABASE_CLUSTER`). A database's files are on one server at a time,
+//! or on none: all of it is then in the archive, and the first server
+//! asked for it restores it from there. So a database that nobody uses
+//! costs no server anything, and any server can take any database.
+//!
+//! ```text
+//! <cluster>/db/<name>/<epoch>     where the database is, as of that epoch
+//! <cluster>/nodes/<node>          a server that takes databases
+//! ```
+//!
+//! **A record is replaced, never changed.** Each state of a database is
+//! a file named by a number one higher than the last, and a file comes
+//! to be by a hard link from a finished one: the file system refuses the
+//! link if the name exists. So of two servers that would both take a
+//! database, or two routers that would send it to different servers, one
+//! makes the next record and the other finds it made, reads it, and does
+//! as it says. Nothing is locked and nothing expires: a server that dies
+//! in the middle of anything leaves a record that says what it was
+//! doing, which it finishes or undoes when it is back.
+//!
+//! What this asks of the shared storage: that a hard link to an existing
+//! name fails, and that a file is seen by whoever lists the directory
+//! after it was made. A POSIX file system on the network does both (NFS
+//! from version 3, CephFS). An object store mounted as a file system
+//! does neither.
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use database_protocol::error::{DbError, DbResult, ErrorCode};
+use database_protocol::message::Moment;
+
+use crate::{ClusterConfig, State};
+
+/// Where a database is, as of one epoch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Record {
+    /// The number of this record: one more than the record it replaced.
+    pub epoch: u64,
+    /// The server the database is given to, as others reach it
+    /// (`DATABASE_NODE`). Empty: no server has it, and all of it is in
+    /// the archive.
+    pub node: String,
+    /// Whether that server has restored it and may have committed to
+    /// it. While it has not, the database can be given to another
+    /// server and nothing is lost by it.
+    pub loaded: bool,
+    /// The history in the archive that holds the database: all of it,
+    /// when no server has it, and all but the last moments when one has.
+    pub history: String,
+    /// The database's password, as `ACCESS` keeps it.
+    pub note: Vec<u8>,
+    /// The database was dropped: the name is free.
+    pub dropped: bool,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    (text.len() % 2 == 0).then(|| (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()).flatten()
+}
+
+impl Record {
+    fn text(&self) -> String {
+        format!("node {}\nloaded {}\nhistory {}\nnote {}\ndropped {}\n", self.node, self.loaded as u8, self.history, hex(&self.note), self.dropped as u8)
+    }
+
+    fn parse(epoch: u64, text: &str) -> Option<Record> {
+        let mut record = Record { epoch, ..Record::default() };
+        let mut seen = 0;
+        for line in text.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "node" => record.node = value.to_string(),
+                "loaded" => record.loaded = value == "1",
+                "history" => record.history = value.to_string(),
+                "note" => record.note = unhex(value)?,
+                "dropped" => record.dropped = value == "1",
+                // What a later build wrote, and this one does not need.
+                _ => continue,
+            }
+            seen += 1;
+        }
+        (seen == 5).then_some(record)
+    }
+}
+
+/// The directory a cluster's servers and routers share.
+#[derive(Clone, Debug)]
+pub struct Catalog {
+    dir: PathBuf,
+}
+
+static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
+
+fn file_name_of(node: &str) -> String {
+    node.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
+}
+
+impl Catalog {
+    pub fn open(dir: impl Into<PathBuf>) -> io::Result<Catalog> {
+        let dir = dir.into();
+        std::fs::create_dir_all(dir.join("db"))?;
+        std::fs::create_dir_all(dir.join("nodes"))?;
+        Ok(Catalog { dir })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn of(&self, name: &str) -> PathBuf {
+        self.dir.join("db").join(name)
+    }
+
+    /// The newest record of a database, whatever it says: also that the
+    /// database was dropped. `None` if the name was never used.
+    pub fn newest(&self, name: &str) -> io::Result<Option<Record>> {
+        // A name that could not be a database's is no path to look at.
+        if database_engine::engine::check_database_name(name).is_err() {
+            return Ok(None);
+        }
+        // Read again if the newest record went between the listing and
+        // the read: it is removed only once two newer ones exist.
+        for _ in 0..8 {
+            let entries = match std::fs::read_dir(self.of(name)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let Some(epoch) = entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).max() else { return Ok(None) };
+            match std::fs::read_to_string(self.of(name).join(epoch.to_string())) {
+                Ok(text) => return Record::parse(epoch, &text).map(Some).ok_or_else(|| io::Error::other(format!("the cluster's record {epoch} of {name:?} cannot be read"))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other(format!("the cluster's records of {name:?} change faster than they can be read")))
+    }
+
+    /// Where a database is, if it exists.
+    pub fn read(&self, name: &str) -> io::Result<Option<Record>> {
+        Ok(self.newest(name)?.filter(|record| !record.dropped))
+    }
+
+    /// Makes `to` the record after the one numbered `after` (0: the
+    /// first of that name). False, with nothing changed, if a record
+    /// after that one exists already: somebody else decided first.
+    pub fn swap(&self, name: &str, after: u64, to: &Record) -> io::Result<bool> {
+        let dir = self.of(name);
+        std::fs::create_dir_all(&dir)?;
+        let temporary = dir.join(format!(".new-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+        let written = (|| {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(to.text().as_bytes())?;
+            file.sync_all()
+        })();
+        // The link is the decision: it is made whole or not at all, and
+        // not at all if the name is taken.
+        let linked = written.and_then(|()| std::fs::hard_link(&temporary, dir.join((after + 1).to_string())));
+        let _ = std::fs::remove_file(&temporary);
+        match linked {
+            Ok(()) => {
+                let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
+                // The record before the one replaced is nobody's to read.
+                if after > 1 {
+                    let _ = std::fs::remove_file(dir.join((after - 1).to_string()));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every database of the cluster, with where it is.
+    pub fn all(&self) -> io::Result<Vec<(String, Record)>> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join("db"))?.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if let Some(record) = self.read(&name)? {
+                all.push((name, record));
+            }
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(all)
+    }
+
+    /// Says that a server takes databases, by the address it is reached at.
+    pub fn register(&self, node: &str) -> io::Result<()> {
+        std::fs::write(self.dir.join("nodes").join(file_name_of(node)), node)
+    }
+
+    pub fn unregister(&self, node: &str) {
+        let _ = std::fs::remove_file(self.dir.join("nodes").join(file_name_of(node)));
+    }
+
+    /// The servers that take databases, in no order that means anything.
+    pub fn nodes(&self) -> io::Result<Vec<String>> {
+        let mut nodes = Vec::new();
+        for entry in std::fs::read_dir(self.dir.join("nodes"))?.flatten() {
+            if let Ok(node) = std::fs::read_to_string(entry.path()) {
+                if !node.is_empty() {
+                    nodes.push(node);
+                }
+            }
+        }
+        nodes.sort();
+        Ok(nodes)
+    }
+}
+
+/// This server's part in a cluster.
+pub(crate) struct Cluster {
+    pub catalog: Catalog,
+    pub node: String,
+    idle: Duration,
+    /// One attach or detach of a database at a time.
+    turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The connections on each database, and a count of how often it
+    /// has been taken up: a wait for it to stay idle ends unheeded if
+    /// that count has moved.
+    uses: Mutex<HashMap<String, (u64, u64)>>,
+    stopping: AtomicBool,
+}
+
+fn io_error(e: io::Error) -> DbError {
+    DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}"))
+}
+
+fn elsewhere(name: &str, node: &str) -> DbError {
+    DbError::new(ErrorCode::Unavailable, format!("database {name:?} is at another server of the cluster ({node}); reconnect"))
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> DbResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))
+}
+
+/// One connection's use of a database, given back when it is dropped.
+pub(crate) struct Using {
+    state: Weak<State>,
+    name: String,
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        let Some(state) = self.state.upgrade() else { return };
+        let Some(cluster) = &state.cluster else { return };
+        let taken = {
+            let mut uses = cluster.uses.lock().unwrap();
+            let Some(entry) = uses.get_mut(&self.name) else { return };
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 > 0 {
+                return;
+            }
+            entry.1
+        };
+        cluster.let_go_when_idle(&state, &self.name, taken);
+    }
+}
+
+impl Cluster {
+    pub fn open(config: &ClusterConfig) -> io::Result<Cluster> {
+        Ok(Cluster { catalog: Catalog::open(&config.dir)?, node: config.node.clone(), idle: config.idle, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false) })
+    }
+
+    fn turn(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.turns.lock().unwrap().entry(name.to_string()).or_default().clone()
+    }
+
+    /// Counts a connection on a database.
+    pub fn using(&self, state: &Arc<State>, name: &str) -> Using {
+        let mut uses = self.uses.lock().unwrap();
+        let entry = uses.entry(name.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += 1;
+        Using { state: Arc::downgrade(state), name: name.to_string() }
+    }
+
+    /// Lets a database go once it has had no connection for as long as
+    /// the cluster lets one sit idle. Nothing runs meanwhile: this is
+    /// one sleep, begun when the last connection closed.
+    fn let_go_when_idle(&self, state: &Arc<State>, name: &str, taken: u64) {
+        if self.idle.is_zero() || self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let (state, name, idle) = (Arc::downgrade(state), name.to_string(), self.idle);
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            let Some(state) = state.upgrade() else { return };
+            let Some(cluster) = &state.cluster else { return };
+            if cluster.stopping.load(Ordering::Relaxed) || cluster.uses.lock().unwrap().get(&name) != Some(&(0, taken)) {
+                return;
+            }
+            if let Err(e) = detach(&state, &name).await {
+                // It stays, and is let go the next time it falls idle.
+                if e.code != ErrorCode::NotFound {
+                    eprintln!("database: cluster: {name:?} was idle and could not be let go: {}", e.message);
+                }
+            }
+        });
+    }
+}
+
+/// Before a greeting is answered: has the database it names here, if it
+/// is this server's to have. `password` is checked against the
+/// cluster's record before anything is restored, so that a database is
+/// not woken by whoever does not hold its password; a role's password
+/// is in the database itself, and is checked once it is here.
+pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<()> {
+    let name = database.split(database_protocol::message::ROLE_SEPARATOR).next().unwrap_or_default();
+    if name.is_empty() || state.engine.database(name).is_ok() {
+        return Ok(());
+    }
+    let as_role = name.len() != database.len();
+    attach(state, name, Some((password, as_role)), false).await
+}
+
+fn denied() -> DbError {
+    DbError::new(ErrorCode::AccessDenied, "no such database, or the wrong password")
+}
+
+/// Has the named database on this server, restoring it from the archive
+/// if it is not. With `force`, also when the record gives it to another
+/// server.
+pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&str, bool)>, force: bool) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let turn = cluster.turn(name);
+    let _turn = turn.lock().await;
+    if state.engine.database(name).is_ok() {
+        return Ok(());
+    }
+    if cluster.stopping.load(Ordering::Relaxed) {
+        return Err(DbError::new(ErrorCode::Unavailable, "this server is stopping; reconnect"));
+    }
+    let (work, name, password) = (state.clone(), name.to_string(), password.map(|(password, as_role)| (password.to_string(), as_role)));
+    blocking(move || {
+        let state = work;
+        let unknown = || if password.is_some() { denied() } else { DbError::not_found(format!("no database {name:?}")) };
+        let cluster = state.cluster.as_ref().unwrap();
+        // Until the record gives the database to this server.
+        let mut record = None;
+        for _ in 0..16 {
+            let Some(now) = cluster.catalog.read(&name).map_err(io_error)? else { return Err(unknown()) };
+            if now.node == cluster.node {
+                record = Some(now);
+                break;
+            }
+            // Another server's, taken up there or about to be: only
+            // force takes it from there.
+            if !now.node.is_empty() && !force {
+                return Err(elsewhere(&name, &now.node));
+            }
+            // Nobody's, or taken by force: this server's, if it is first
+            // to say so.
+            let mine = Record { epoch: now.epoch + 1, node: cluster.node.clone(), loaded: false, ..now.clone() };
+            if cluster.catalog.swap(&name, now.epoch, &mine).map_err(io_error)? {
+                if !now.node.is_empty() {
+                    eprintln!("database: cluster: {name:?} is taken from {} by force, as its archive has it: what that server committed since its last log file went to the archive is not in it", now.node);
+                }
+                record = Some(mine);
+                break;
+            }
+        }
+        let Some(record) = record else { return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands; reconnect"))) };
+        // Before anything is read from the archive.
+        if let Some((password, as_role)) = &password {
+            let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
+            if !admin && !as_role && !crate::access::matches(Some(&record.note), password) {
+                return Err(denied());
+            }
+        }
+        if record.history.is_empty() {
+            // Created, and its server died before it had a history.
+            return Err(unknown());
+        }
+        state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
+        state.access.lock().unwrap().set_note(&name, &record.note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+        let history = state.engine.history_of(&name).unwrap_or_default();
+        let loaded = Record { epoch: record.epoch + 1, loaded: true, history, ..record.clone() };
+        if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
+            // Taken away meanwhile, which only force does: the copy made
+            // here was written to by nobody.
+            let _ = state.engine.drop_database(&name);
+            let _ = state.access.lock().unwrap().remove(&name);
+            return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} was given to another server meanwhile; reconnect")));
+        }
+        // What it was restored from is carried on under the new history.
+        // Taken by force, the old one is another server's still, to be
+        // looked at when that server is back.
+        if !force {
+            let _ = state.engine.end_history_named(&record.history);
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Lets the named database go from this server: all of it is then in
+/// the archive, and the record says no server has it. Its connections
+/// are answered `Unavailable` at their next request, and connect again.
+pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let turn = cluster.turn(name);
+    let _turn = turn.lock().await;
+    let (work, name) = (state.clone(), name.to_string());
+    blocking(move || let_go(&work, &name, true)).await?
+}
+
+/// `detach`, by whoever has the database's turn. With `record` false
+/// the cluster's record is left as it is: for a copy that the record
+/// does not give to this server.
+fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let db = state.engine.database(name).map_err(|e| e.into_db())?;
+    // No write from here on: what the archive is handed is all of it.
+    let version = db.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
+    let gone = db.settle(version).and_then(|()| state.engine.detach_database(name));
+    let history = match gone {
+        Ok(history) => history,
+        Err(e) => {
+            db.release();
+            return Err(e.into_db());
+        }
+    };
+    let note = state.access.lock().unwrap().note(name);
+    let _ = state.access.lock().unwrap().remove(name);
+    state.gates.lock().unwrap().remove(name);
+    if !record {
+        return Ok(());
+    }
+    match cluster.catalog.read(name).map_err(io_error)? {
+        Some(now) if now.node == cluster.node => {
+            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false };
+            // Refused only if it was taken by force meanwhile: then the
+            // record is the taker's.
+            let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Brings the record of every database this server has in line with
+/// what it has: a database the record knows nothing of is entered as
+/// this server's (one made by a restore, or there from before the
+/// server was one of a cluster), and one whose history changed (a
+/// restore over it) has the new one noted. A name that another server
+/// holds is an error, and the newcomer here is removed.
+pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
+    let Some(cluster) = &state.cluster else { return Ok(()) };
+    for name in state.engine.names() {
+        let history = state.engine.history_of(&name).unwrap_or_default();
+        let note = state.access.lock().unwrap().note(&name);
+        let now = cluster.catalog.newest(&name).map_err(io_error)?;
+        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false };
+        match now {
+            Some(now) if !now.dropped && now.node == cluster.node => {
+                if now.history != history || now.note != note || !now.loaded {
+                    cluster.catalog.swap(&name, now.epoch, &mine).map_err(io_error)?;
+                }
+            }
+            Some(now) if !now.dropped => {
+                let _ = state.engine.drop_database(&name);
+                let _ = state.access.lock().unwrap().remove(&name);
+                return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}, {}: the one made here was removed", if now.node.is_empty() { "in its archive".to_string() } else { format!("at {}", now.node) })));
+            }
+            other => {
+                let after = other.map_or(0, |dropped| dropped.epoch);
+                if !cluster.catalog.swap(&name, after, &mine).map_err(io_error)? {
+                    let _ = state.engine.drop_database(&name);
+                    let _ = state.access.lock().unwrap().remove(&name);
+                    return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}: the one made here was removed")));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Takes a name for a database about to be created here. `Ok(false)`:
+/// the cluster has a database of that name.
+pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    if now.as_ref().is_some_and(|now| !now.dropped) {
+        return Ok(false);
+    }
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false };
+    cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
+}
+
+/// Says that a database is no more.
+pub(crate) fn forget(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().unwrap();
+    if let Some(now) = cluster.catalog.read(name).map_err(io_error)? {
+        cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+/// Drops a database that is not on this server. One that no server has
+/// goes from the archive's keeping as any dropped database does; one
+/// that another server has is that server's to drop.
+pub(crate) fn drop_elsewhere(state: &Arc<State>, name: &str) -> DbResult<bool> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let Some(now) = cluster.catalog.read(name).map_err(io_error)? else { return Ok(false) };
+    if !now.node.is_empty() && now.node != cluster.node {
+        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is at another server of the cluster ({}): drop it there", now.node)));
+    }
+    if !cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
+        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands: try again")));
+    }
+    if !now.history.is_empty() {
+        let _ = state.engine.end_history_named(&now.history);
+    }
+    Ok(true)
+}
+
+/// Gives a database that no server has another password.
+pub(crate) fn set_password_elsewhere(state: &Arc<State>, name: &str, password: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().unwrap();
+    let Some(now) = cluster.catalog.read(name).map_err(io_error)? else { return Err(DbError::not_found(format!("no database {name:?}"))) };
+    if !now.node.is_empty() {
+        return Err(elsewhere(name, &now.node));
+    }
+    let changed = Record { note: crate::access::secret(password), ..now.clone() };
+    if !cluster.catalog.swap(name, now.epoch, &changed).map_err(io_error)? {
+        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands: try again")));
+    }
+    Ok(())
+}
+
+/// When the server starts: every database in its directory is this
+/// server's by the record, or is entered as such if the cluster has
+/// none of that name, or else is a copy the cluster has moved on from
+/// (taken by force while this server was away). Such a copy is not
+/// served. Its log goes to the archive, where its history stays, to be
+/// looked at and restored from by hand, and its files go from here.
+pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().unwrap();
+    for name in state.engine.names() {
+        let stale = match cluster.catalog.read(&name).map_err(io_error)? {
+            Some(now) => now.node != cluster.node,
+            None => false,
+        };
+        if stale {
+            let history = state.engine.history_of(&name).unwrap_or_default();
+            match let_go(state, &name, false) {
+                Ok(()) => eprintln!("database: cluster: {name:?} was given to another server while this one was away, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
+                Err(e) => return Err(DbError::new(e.code, format!("{name:?} was given to another server while this one was away, and the copy here could not be handed to the archive: {}", e.message))),
+            }
+        }
+    }
+    note_local(state)?;
+    cluster.catalog.register(&cluster.node).map_err(io_error)
+}
+
+/// When the server stops: it takes no more databases, and lets go of
+/// those it has, so that the others take them up at once. One that
+/// cannot be let go stays this server's, on its volume.
+pub(crate) async fn end(state: &Arc<State>) {
+    let Some(cluster) = &state.cluster else { return };
+    cluster.stopping.store(true, Ordering::Relaxed);
+    cluster.catalog.unregister(&cluster.node);
+    for name in state.engine.names() {
+        if let Err(e) = detach(state, &name).await {
+            eprintln!("database: cluster: {name:?} stays with this server, which could not let it go: {}", e.message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> (Catalog, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("database-catalog-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+        (Catalog::open(&dir).unwrap(), dir)
+    }
+
+    #[test]
+    fn a_record_is_replaced_by_one_of_those_who_would() {
+        let (catalog, dir) = catalog();
+        assert_eq!(catalog.read("shop").unwrap(), None);
+        let first = Record { node: "a:1".into(), history: "shop.00".into(), note: vec![7; 48], ..Record::default() };
+        assert!(catalog.swap("shop", 0, &first).unwrap());
+        assert!(!catalog.swap("shop", 0, &Record { node: "b:1".into(), ..Record::default() }).unwrap(), "the name is taken");
+        let read = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(read, Record { epoch: 1, ..first.clone() });
+
+        // Many at once, from the same record: one of them.
+        let winners: Vec<bool> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..16).map(|n| { let catalog = catalog.clone(); scope.spawn(move || catalog.swap("shop", 1, &Record { node: format!("n{n}:1"), ..Record::default() }).unwrap()) }).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert_eq!(winners.iter().filter(|won| **won).count(), 1);
+        let now = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(now.epoch, 2);
+        assert_eq!(now.node, format!("n{}:1", winners.iter().position(|won| *won).unwrap()));
+
+        // Dropped, the name reads as free and can be taken again.
+        assert!(catalog.swap("shop", 2, &Record { dropped: true, ..Record::default() }).unwrap());
+        assert_eq!(catalog.read("shop").unwrap(), None);
+        assert_eq!(catalog.newest("shop").unwrap().unwrap().epoch, 3);
+        assert!(catalog.all().unwrap().is_empty());
+        assert!(catalog.swap("shop", 3, &first).unwrap());
+        assert_eq!(catalog.all().unwrap().len(), 1);
+        // Nothing is left behind but the newest record and the one before.
+        let files: Vec<String> = std::fs::read_dir(dir.join("db/shop")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(files.len(), 2, "{files:?}");
+        // A name that is no database's is no path.
+        assert_eq!(catalog.read("../nodes").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn servers_are_listed_by_the_address_they_gave() {
+        let (catalog, dir) = catalog();
+        catalog.register("database-1.nodes:5454").unwrap();
+        catalog.register("[::1]:5454").unwrap();
+        assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
+        catalog.unregister("[::1]:5454");
+        assert_eq!(catalog.nodes().unwrap(), ["database-1.nodes:5454"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

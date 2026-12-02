@@ -956,12 +956,31 @@ impl Admin<'_> {
     /// every commit it ever acknowledged. Reads go on. The hold lasts as
     /// long as the guard: dropped, or lost with its connection or with
     /// the server, the database takes writes again. See `move_database`.
+    #[cfg(feature = "cluster")]
     pub async fn hold(&self, name: &str) -> DbResult<Held> {
         let mut conn = self.client.pool.acquire().await?;
         // Closed when the guard goes, never used again by another.
         conn.held = true;
         ok(conn.conn().call(Request::Admin(AdminRequest::Hold { name: name.into() })).await?)?;
         Ok(Held { conn, name: name.to_string() })
+    }
+
+    /// Asks a server of a cluster to have the named database, restoring
+    /// it from the cluster's archive if no server has it. With `force`,
+    /// also when another server has it: for a server that is gone for
+    /// good, at the price of what it committed since its last log file
+    /// reached the archive.
+    #[cfg(feature = "cluster")]
+    pub async fn attach(&self, name: &str, force: bool) -> DbResult<()> {
+        ok(self.call(AdminRequest::Attach { name: name.into(), force }).await?)
+    }
+
+    /// Asks a server of a cluster to let the named database go: all of
+    /// it is then in the cluster's archive, and the next connection to
+    /// it has it restored on whichever server is given it.
+    #[cfg(feature = "cluster")]
+    pub async fn detach(&self, name: &str) -> DbResult<()> {
+        ok(self.call(AdminRequest::Detach { name: name.into() }).await?)
     }
 
     /// Writes a dump of the named databases, or of all of them when none
@@ -1016,11 +1035,13 @@ impl Admin<'_> {
 }
 
 /// A database held for a move: see `Admin::hold`.
+#[cfg(feature = "cluster")]
 pub struct Held {
     conn: PooledConn,
     name: String,
 }
 
+#[cfg(feature = "cluster")]
 impl Held {
     pub fn name(&self) -> &str {
         &self.name
@@ -1056,6 +1077,7 @@ impl Held {
 /// source is lost while it is asked to drop the database. Whether it
 /// did is then not known here, and the error says so and what to look
 /// at. The copy at the destination is left alone.
+#[cfg(feature = "cluster")]
 pub async fn move_database(source: &Client, destination: &Client, name: &str) -> DbResult<u64> {
     if destination.admin().list_databases().await?.iter().any(|there| there == name) {
         return Err(DbError::new(ErrorCode::AlreadyExists, format!("the destination already has a database {name:?}: nothing was moved")));
