@@ -510,6 +510,10 @@ jobs:
   # The record: each package published by this run gets the tag
   # `<package>-v<version>` on the commit it was built from. It runs only
   # git, and a tag pushed with this run's token starts no other workflow.
+  # GitHub refuses that token a tag on a commit whose workflow files differ
+  # from the branch's, as when main moved on while this run queued; the
+  # packages are up by then, so a refused tag is a warning that says how
+  # to add it by hand, not a failed run.
   tag:
     needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish]
     if: ${{ !cancelled() }}
@@ -532,5 +536,5 @@ jobs:
             [ "${entry#*=}" = success ] || continue
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then echo "$tag exists"; continue; fi
             git tag "$tag" "$GITHUB_SHA"
-            git push origin "refs/tags/$tag"
+            git push origin "refs/tags/$tag" || echo "::warning::could not push $tag; add it by hand: git push origin $GITHUB_SHA:refs/tags/$tag"
           done
