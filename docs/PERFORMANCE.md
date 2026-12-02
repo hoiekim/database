@@ -1068,10 +1068,9 @@ unit the server is 3.2 MB and holds 3.7 MB when idle ("Footprint").
 
 ### On macOS: the server beside SQLite and rqlite
 
-Measured on 2026-11-29, before the changes under "What changed" above:
-the readers' shared writes and the embedded mode. So this server is
-reached over TCP here, as rqlite is, and its lookups are what they were
-then.
+Measured on 2026-11-29, before the changes under "What changed" above.
+So this server is reached over TCP here, as rqlite is, and its lookups
+and its contended transfers are what they were then.
 
 Measured on 2026-11-29 on a Mac mini (Intel i7-4578U, 2 cores and 4
 threads, macOS 12, its internal SSD). Every target syncs a commit with
@@ -1111,10 +1110,10 @@ its faster one.
   SQLite takes them one at a time, 78 a second through one shared write
   connection; with a connection each, 52 to 59 of 4,000 inserts gave up
   after waiting 10 s for another's lock.
-- **The contended transfer** is the one workload behind both. Sent as an
-  interactive transaction of seven round trips, it conflicts and runs
+- **The contended transfer** was the one workload behind both. Sent as an
+  interactive transaction of seven round trips, it conflicted and ran
   again here, where SQLite runs one writer at a time and rqlite receives
-  it whole as one request. Sent whole here too, it runs at 299 a second:
+  it whole as one request. Sent whole here too, it ran at 299 a second:
   the last row, measured against each target's fastest way of doing
   that transfer (the row above).
 - **The durable inserts against Postgres** are level, as on Linux. The
