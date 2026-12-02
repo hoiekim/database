@@ -319,7 +319,7 @@ async fn databases_are_spread_over_the_servers() -> DbResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn clients_carry_on_through_a_server_that_stops() -> DbResult<()> {
     let shared = Shared::new();
-    let mut nodes = vec![Some(shared.node(Duration::ZERO).await), Some(shared.node(Duration::ZERO).await)];
+    let mut nodes = [Some(shared.node(Duration::ZERO).await), Some(shared.node(Duration::ZERO).await)];
     let router = shared.router().await;
     let catalog = shared.catalog();
     admin(&router).await.admin().create_database("shop", PASSWORD).await?;
@@ -465,7 +465,6 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
 /// A server of the cluster as a process of its own, to be killed.
 struct Process {
     child: Child,
-    port: u16,
 }
 
 impl Process {
@@ -485,7 +484,7 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server binary starts");
-        let process = Process { child, port };
+        let process = Process { child };
         for _ in 0..400 {
             if Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{port}?connect_timeout=1")).await.is_ok() {
                 return process;
