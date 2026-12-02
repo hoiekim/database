@@ -833,7 +833,8 @@ the report says which workload did not complete, and keeps what came
 before.
 
 The embedded SQLite and rqlite targets have been run from this
-repository, on Linux (rqlite 10.7.4). The libSQL target has not: it was
+repository, on Linux (rqlite 10.7.4). The Linux results recorded below
+are embedded SQLite's; rqlite's are recorded only on macOS. The libSQL target has not: it was
 written from the program the comparison was first made with, and only
 its requests have been tested, not their answers from a real `sqld`.
 
@@ -1073,6 +1074,63 @@ unit the server is 3.2 MB and holds 3.7 MB when idle ("Footprint").
 | **A prepared statement run without sharing it**: `Prepared::run` takes a share in the statement for every call | Two writes to shared memory per request | A few percent of a lookup from several threads | Small |
 | **`serial` over a connection** | A fourth kind of transaction on the wire | Queued transactions of a server's clients stop waiting for a sync with the turn held: they would still make six round trips inside it | The protocol's version, and the two other clients |
 | **A client that does not need a runtime** | The embedded client is the asynchronous one, on Tokio | An application without one could call it | Moderate: the session is written on the runtime's tasks |
+
+### On macOS: the server beside SQLite and rqlite
+
+Measured on 2026-11-29, before the changes under "What changed" above.
+So this server is reached over TCP here, as rqlite is, and its lookups
+and its contended transfers are what they were then.
+
+Measured on 2026-11-29 on a Mac mini (Intel i7-4578U, 2 cores and 4
+threads, macOS 12, its internal SSD). Every target syncs a commit with
+`F_FULLFSYNC`, about 11 ms here: this server through Rust's
+`sync_data`, embedded SQLite with `fullfsync=ON`, rqlite 10.7.4 through
+Go's `Sync`, and Postgres 16 with `wal_sync_method=fsync_writethrough`,
+which the benchmark sets on macOS. So the durable rates are bound by
+the disk, and far lower than on Linux; the ratios are what carry over.
+The targets ran one after another and in turn, never at once: three
+rounds of the SQLite family, and six of the durable inserts against
+Postgres. The ranges are over the rounds, and the ratios are of the
+medians. Embedded SQLite's figures are its one-write-connection column,
+its faster one.
+
+| Workload | this, per second | embedded SQLite | rqlite | this ÷ SQLite | this ÷ rqlite |
+|---|---:|---:|---:|---:|---:|
+| session lookup with user (1 connection) | 18,448-19,212 | 143,642-144,543 | 3,643-3,684 | 0.13× | 5.15× |
+| session lookup with user (16 connections) | 33,232-48,164 | 98,746-112,548 | 9,303-9,483 | 0.47× | 5.12× |
+| durable insert (1 connection) | 72.4-77.1 | 68.0-78.8 | 30.3-31.9 | 0.93× | 2.33× |
+| durable insert (16 connections) | 589-611 | 75.3-79.1 | 208-212 | 7.57× | 2.81× |
+| transfer transaction (8 connections) | 296-300 | 77.2-79.3 | 104-108 | 3.84× | 2.78× |
+| transfer transaction, all into one account (8 connections) | 67.6-68.8 | 76.8-79.0 | 106-109 | 0.89× | 0.64× |
+| transfer sent whole, all into one account (8 connections) | 280-319 | 76.8-79.0 (the row above) | 106-109 (the row above) | 3.87× | 2.77× |
+
+| Against Postgres 16 | this, per second | Postgres 16 | this ÷ Postgres |
+|---|---:|---:|---:|
+| durable insert (1 connection) | 74.7-77.8 | 72.9-75.0 | 1.05× |
+| durable insert (16 connections) | 612-628 | 583-622 | 1.01× |
+
+- **Reads:** embedded SQLite answers in the caller's own process, in 6
+  µs; no server reached over a socket comes near. Against rqlite, a
+  server reached over HTTP, this one answers five times as fast.
+- **Durable writes from one connection** are level with embedded
+  SQLite and with Postgres: each waits for one sync of about 11 ms.
+  rqlite's take 33 ms at the median, and this server is 2.33× as fast.
+- **Durable writes from many connections:** commits share a sync here.
+  SQLite takes them one at a time, 78 a second through one shared write
+  connection; with a connection each, 52 to 59 of 4,000 inserts gave up
+  after waiting 10 s for another's lock.
+- **The contended transfer** was the one workload behind both. Sent as an
+  interactive transaction of seven round trips, it conflicted and ran
+  again here, where SQLite runs one writer at a time and rqlite receives
+  it whole as one request. Sent whole here too, it ran at 299 a second:
+  the last row, measured against each target's fastest way of doing
+  that transfer (the row above).
+- **The durable inserts against Postgres** are level, as on Linux. The
+  runs of both servers spread by 3 to 6% here, so the wider spread of
+  this server's Linux runs in "Where it stands" is not seen on this
+  disk.
+- **Memory and CPU are not reported on macOS**: the benchmark reads them
+  from `/proc`, and prints zeros where it cannot.
 
 ## Footprint
 
