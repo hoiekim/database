@@ -1,6 +1,6 @@
 {
   "name": "@hoie/database-client",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "The TypeScript client for the database server",
   "keywords": [
     "database",
