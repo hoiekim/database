@@ -177,13 +177,13 @@ impl Wire {
             receiving: Vec::new(),
             unsent: false,
         };
-        let hello = Request::Hello {
+        let mut hello = Request::Hello {
             version: PROTOCOL_VERSION,
             database: config.greeting_database(),
             password: config.password.clone(),
             client: config.name.clone(),
         };
-        match tokio::time::timeout(config.connect_timeout, conn.call(hello)).await {
+        match tokio::time::timeout(config.connect_timeout, conn.call(&mut hello)).await {
             Ok(Ok(Response::Hello { .. })) => Ok(conn),
             Ok(Ok(_)) => Err(lost("unexpected answer to the greeting")),
             Ok(Err(e)) => Err(e),
@@ -287,26 +287,29 @@ impl Wire {
 
     /// Sends a request and reads its whole answer. An error from the
     /// server is returned as `Err` and leaves the connection usable.
-    pub(crate) async fn call(&mut self, mut request: Request) -> DbResult<Response> {
-        let held = self.hold_back(&mut request);
-        let mut result = self.exchange(&request).await;
+    ///
+    /// The request is lent, not given: it is some hundreds of bytes, and
+    /// this is the innermost of several calls it passes through.
+    pub(crate) async fn call(&mut self, request: &mut Request) -> DbResult<Response> {
+        let held = self.hold_back(request);
+        let mut result = self.exchange(request).await;
         if !held.is_empty() && matches!(&result, Err(e) if e.code == ErrorCode::NotPrepared) {
-            self.give_back(&mut request, held);
-            result = self.exchange(&request).await;
+            self.give_back(request, held);
+            result = self.exchange(request).await;
         }
-        self.note_kept(&mut request, result.as_ref().err());
+        self.note_kept(request, result.as_ref().err());
         result
     }
 
     /// Sends a batch and reads the answer of each of its `statements`.
-    pub(crate) async fn call_batch(&mut self, mut request: Request, statements: usize) -> DbResult<Vec<Response>> {
-        let held = self.hold_back(&mut request);
-        let mut result = self.exchange_batch(&request, statements).await;
+    pub(crate) async fn call_batch(&mut self, request: &mut Request, statements: usize) -> DbResult<Vec<Response>> {
+        let held = self.hold_back(request);
+        let mut result = self.exchange_batch(request, statements).await;
         if !held.is_empty() && matches!(&result, Err(e) if e.code == ErrorCode::NotPrepared) {
-            self.give_back(&mut request, held);
-            result = self.exchange_batch(&request, statements).await;
+            self.give_back(request, held);
+            result = self.exchange_batch(request, statements).await;
         }
-        self.note_kept(&mut request, result.as_ref().err());
+        self.note_kept(request, result.as_ref().err());
         result
     }
 
@@ -421,6 +424,11 @@ pub(crate) struct Near {
 /// several parts is put back together, and an error is the answer's.
 #[inline(never)]
 fn whole(responses: Vec<Response>) -> DbResult<Vec<Response>> {
+    // Nearly every answer is whole as it comes, and is given on as it
+    // is: no error among its responses, none cut in parts.
+    if !responses.iter().any(|response| matches!(response, Response::Error(_) | Response::Rows { more: true, .. })) {
+        return Ok(responses);
+    }
     let mut answers: Vec<Response> = Vec::with_capacity(responses.len());
     let mut open = false;
     for response in responses {
@@ -456,18 +464,18 @@ impl Near {
     /// future the connection gives, behind its pointer, so that nothing
     /// of a local connection is compiled into whoever waits for it.
     #[inline(never)]
-    fn ask(&mut self, request: Request) -> crate::local::Answer<'_> {
+    fn ask(&mut self, request: Box<Request>) -> crate::local::Answer<'_> {
         self.busy = true;
         self.conn.call(request, self.statement_timeout)
     }
 
-    async fn answers(&mut self, request: Request) -> DbResult<Vec<Response>> {
+    async fn answers(&mut self, request: Box<Request>) -> DbResult<Vec<Response>> {
         let responses = self.ask(request).await;
         self.busy = false;
         whole(responses?)
     }
 
-    async fn call(&mut self, request: Request) -> DbResult<Response> {
+    async fn call(&mut self, request: Box<Request>) -> DbResult<Response> {
         only(self.answers(request).await?)
     }
 }
@@ -483,19 +491,29 @@ pub(crate) enum Conn {
 impl Conn {
     /// Sends a request and gives its whole answer. An error from the
     /// database is returned as `Err` and leaves the connection usable.
-    pub(crate) async fn call(&mut self, request: Request) -> DbResult<Response> {
+    pub(crate) async fn call(&mut self, mut request: Request) -> DbResult<Response> {
         match self {
-            Conn::Wire(wire) => wire.call(request).await,
+            Conn::Wire(wire) => wire.call(&mut request).await,
+            Conn::Near(near) => near.call(Box::new(request)).await,
+        }
+    }
+
+    /// `call` for a request that is behind a pointer already, as every
+    /// statement is by the time it comes to a connection: neither kind
+    /// of connection then moves it.
+    pub(crate) async fn call_boxed(&mut self, mut request: Box<Request>) -> DbResult<Response> {
+        match self {
+            Conn::Wire(wire) => wire.call(&mut request).await,
             Conn::Near(near) => near.call(request).await,
         }
     }
 
     /// Sends a batch and gives the answer of each of its `statements`.
-    pub(crate) async fn call_batch(&mut self, request: Request, statements: usize) -> DbResult<Vec<Response>> {
+    pub(crate) async fn call_batch(&mut self, mut request: Request, statements: usize) -> DbResult<Vec<Response>> {
         match self {
-            Conn::Wire(wire) => wire.call_batch(request, statements).await,
+            Conn::Wire(wire) => wire.call_batch(&mut request, statements).await,
             Conn::Near(near) => {
-                let answers = near.answers(request).await?;
+                let answers = near.answers(Box::new(request)).await?;
                 if answers.len() != statements {
                     return Err(lost(format!("a batch of {statements} statements was given {} answers", answers.len())));
                 }
@@ -631,7 +649,7 @@ impl Pool {
             let Some(mut conn) = candidate else { break };
             // A connection that sat idle may have been closed by a server
             // restart: find out before a real request is lost on it.
-            if conn.last_used.elapsed() > Duration::from_secs(20) && conn.call(Request::Ping).await.is_err() {
+            if conn.last_used.elapsed() > Duration::from_secs(20) && conn.call(&mut Request::Ping).await.is_err() {
                 continue;
             }
             return Ok(PooledConn { conn: Some(Conn::Wire(Box::new(conn))), pool: self.clone(), _permit: Some(permit), held: false });

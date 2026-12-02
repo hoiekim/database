@@ -151,7 +151,7 @@ async fn answer(conn: &mut dyn LocalConn, written: &[u8]) -> std::io::Result<Vec
         _ => return Err(std::io::Error::other("a request that is not one whole frame")),
     };
     let responses = match decode_request(frame) {
-        Ok((request, timeout_ms)) => conn.call(request, Duration::from_millis(timeout_ms)).await.unwrap_or_else(|e| vec![Response::Error(e)]),
+        Ok((request, timeout_ms)) => conn.call(Box::new(request), Duration::from_millis(timeout_ms)).await.unwrap_or_else(|e| vec![Response::Error(e)]),
         Err(e) => vec![Response::Error(e)],
     };
     frames(&responses)

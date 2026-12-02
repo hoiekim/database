@@ -83,9 +83,10 @@ db.transaction(|tx| async move {
   The same for Node and Python, under the TypeScript and Python clients,
   is `@hoie/database` on [npm](https://www.npmjs.com/package/@hoie/database)
   and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
-- **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
-  page cache with a fixed budget, no background work when nothing
-  changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
+- **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
+  when idle and 12 kB more for each open connection; a page cache with
+  a fixed budget; no thread that wakes while nothing is asked of it.
+  Dependencies: an async runtime, a CRC, a JSON library; and, only in
   a build that asks for TLS (`--features tls`), a TLS library with its
   ciphers.
 
@@ -102,36 +103,42 @@ full list and what to do instead.
 `bench/` runs hot paths common to web applications against this server
 and against Postgres 16 on the same data. Both sync every commit to
 disk; Postgres gets prepared statements and `shared_buffers=64MB`, this
-server its default 32 MB cache. One run on a 4-core machine:
+server its default 32 MB cache. Six runs of each on a 4-core machine,
+the medians:
 
 | | this | Postgres 16 |
 |---|---:|---:|
-| Memory idle | 3.5 MB | 46.0 MB |
-| Memory after the run | 45.9 MB | 152.3 MB |
-| CPU for the whole run | 58.9 s | 120.6 s |
-| Data files on disk | 641 MB | 1,142 MB |
+| Memory idle | 3.7 MB | 46.0 MB |
+| Memory after the run | 51 MB | 158 MB |
+| CPU for the whole run | 59 s | 138 s |
+| Data files on disk | 940 MB | 1,163 MB |
 
 | Workload | this ÷ Postgres |
 |---|---:|
-| Count over 5,000 rows | 3.08× |
-| Flag update by key | 2.53× |
-| Full-text search | 2.51× |
-| Session lookup (16 connections) | 1.06× |
-| Transaction of several requests, all on one row (8 connections) | 0.98× |
-| Durable upsert (8 connections) | 0.97× |
+| Transaction sent whole, all on one row (8 connections) | 6.26× |
+| Full-text search | 4.46× |
+| Flag update by key | 2.46× |
+| Count over 5,000 rows | 2.38× |
+| Bulk load of 100,000 mails | 1.50× |
+| Mailbox page: newest 50, with a preview of each body | 1.31× |
+| Transaction of several requests, all on one row (8 connections) | 1.24× |
+| Session lookup (1 connection) | 1.14× |
+| Transaction sent whole (8 connections) | 1.14× |
+| Durable upsert (8 connections) | 1.13× |
+| Transaction of several requests (8 connections) | 1.12× |
+| Session lookup (16 connections) | 1.03× |
+| Durable insert (16 connections) | 1.00× |
+| Unlogged upsert (8 connections) | 1.00× |
 | Durable insert (1 connection) | 0.93× |
-| Transaction of several requests (8 connections) | 0.91× |
-| Durable insert (16 connections) | 0.86× |
-| Session lookup (1 connection) | 0.85× |
-| Unlogged upsert (8 connections) | 0.80× |
-| Bulk load of 100,000 mails | 0.73× |
-| Mailbox page: newest 50, with a preview of each body | 0.70× |
 
-It uses a third of the memory and half the CPU and disk, and is faster
-where it reads many rows, searches text or updates in place. On point
-lookups, durable writes and transactions it is within about a tenth of
-Postgres, on either side from run to run. It is **behind** in three
-places:
+It uses a third of the memory and less than half the CPU, and is
+faster where it reads many rows, searches text, updates in place or
+loads in bulk. On point lookups, durable writes and transactions it is
+level with Postgres or a little ahead: runs differ by a tenth on those,
+so a ratio between 0.9× and 1.1× says level and not which is ahead. A
+lone durable insert, the one row under 1×, is the disk's sync on both.
+Three things its design pays for, each measured and explained in the
+file below:
 
 - **A page of mails with a preview of each body** makes a second lookup
   per mail, because large values live outside their rows.
@@ -159,28 +166,52 @@ lost, and this server's archive is up to a minute behind.
 The same benchmark runs six of its workloads against SQLite embedded in
 the benchmark's process (WAL, `synchronous=FULL`), beside this database
 held in the same process (`Embedded`) and beside this server. Medians
-of five runs on the 4-core machine, operations a second:
+of five runs (three of SQLite) on the 4-core machine, operations a
+second:
 
 | Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
 |---|---:|---:|---:|---:|
-| Session lookup (1 thread) | 342,384 | 275,088 | 1.24× | 21,379 |
-| Session lookup (16) | 648,992 | 130,264 | 5.0× | 92,236 |
-| Durable insert (1) | 7,808 | 5,276 | 1.48× | 5,855 |
-| Durable insert (16) | 35,865 | 6,799 | 5.3× | 29,478 |
-| Transaction of several statements (8) | 16,649 | 6,008 | 2.8× | 7,346 |
-| The same, all on one row (8) | 5,077 | 6,254 | 0.81× | 1,886 |
-| The same, as a serial transaction | 18,401 | (6,254) | 2.9× | |
+| Session lookup (1 thread) | 313,378 | 254,010 | 1.23× | 22,191 |
+| Session lookup (16) | 915,657 | 166,673 | 5.5× | 97,438 |
+| Durable insert (1) | 8,142 | 8,331 | 0.98× | 5,856 |
+| Durable insert (16) | 36,643 | 7,616 | 4.8× | 31,673 |
+| Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
+| The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
+| The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
 
-A server cannot be level with a library on a lookup: of the 44 µs one
-took through the server, 2 were the engine's and the rest the way
+A server cannot be level with a library on a lookup: of the 42 µs one
+takes through the server, 2 are the engine's and the rest the way
 there and back. Held in the application's process it is ahead of
-SQLite on five of the six, most where several threads read or commit
-at once. It is behind on transactions that queue for one row, where
-each waits for the disk's sync of the one before it, as SQLite's do,
-and costs more beside that sync. `serial` transactions, which tell
-their caller nothing before it is on disk but let the code inside read
-the newest commit, share those syncs. `docs/PERFORMANCE.md`, "The
-SQLite family", has what was measured and why.
+SQLite on four of the six, most where several threads read or commit
+at once, and level with it on a lone durable insert, which is the
+disk's sync on both. It is behind on transactions that queue for one
+row, where each waits for the disk's sync of the one before it, as
+SQLite's do, and costs more beside that sync. `serial` transactions,
+which tell their caller nothing before it is on disk but let the code
+inside read the newest commit, share those syncs.
+`docs/PERFORMANCE.md`, "The SQLite family", has what was measured and
+why.
+
+What each takes besides time, on the same six workloads:
+
+| | this, embedded | SQLite | this, server | Postgres 16 |
+|---|---:|---:|---:|---:|
+| What it adds to a program; or what is installed | 2.4 MB | 2.0 MB | 3.2 MB | 48 MB |
+| Memory when idle | 3.5 MB | 2.8 MB | 3.7 MB | 26 MB |
+| Most memory held during the workloads | 17 MB | 52 MB | 15 MB | 66 MB |
+| CPU for a lookup | 3.2 µs | 4.0 µs | 24.5 µs | 31.9 µs |
+| CPU for a transaction of several statements | 107 µs | 58 µs | 193 µs | 230 µs |
+| Data on disk afterwards | 6.2 MB | 4.0 MB | 6.3 MB | 30 MB, and 32 MB of log |
+| Wakes when nothing is asked | never | never | never | nine or ten times a second |
+
+For the two embedded columns, memory when idle is of a small program
+that holds the database open, and the rows after it are of the whole
+benchmark process, its client included; the two servers' leave their
+clients out. SQLite is the smaller on disk and in an application's
+binary, and cheaper for a transaction's statements. It held three times
+the memory this database did: each of its connections has a page cache
+of its own, where this database has one cache with one budget.
+`docs/PERFORMANCE.md`, "Footprint", has how each figure was taken.
 
 ## Layout
 
@@ -210,7 +241,7 @@ docs/       REQUIREMENTS.md   what the database has to do
 
 ```sh
 cargo build --release          # target/release/database
-cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 2 MB larger
+cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 1.7 MB larger
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
 DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
@@ -240,6 +271,7 @@ The tests, by what they prove:
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
+| in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by `@hoie/database` or `hoie-database`, but for what only a server has |
 | `bindings/node/test`, `bindings/python/tests` | the packages `@hoie/database` and `hoie-database`: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |

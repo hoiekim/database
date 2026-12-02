@@ -181,6 +181,12 @@ pub struct Database {
     /// writers, and called when a commit leaves segments due. Until it
     /// is set, writers merge what they make due themselves.
     merger: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Set by whoever makes this database's checkpoints when they are
+    /// due, and called when one may have become due where none could
+    /// before: the first commit since a checkpoint, and something the
+    /// archive refused. Between those there is nothing to look for, and
+    /// whoever looks may sleep.
+    stirrer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Held while segments are merged beside the writers: one merge at
     /// a time, and none once the database is retired.
     merging: Mutex<()>,
@@ -513,6 +519,7 @@ impl Database {
             commits_since_checkpoint: AtomicU64::new(0),
             commits: AtomicU64::new(0),
             merger: std::sync::OnceLock::new(),
+            stirrer: std::sync::OnceLock::new(),
             merging: Mutex::new(()),
             merges_beside: AtomicU64::new(0),
             merges_dropped: AtomicU64::new(0),
@@ -914,6 +921,27 @@ impl Database {
         })
     }
 
+    /// Has `stir` called whenever a checkpoint may have become due where
+    /// none could before: see `stirrer`.
+    pub fn stir_with(&self, stir: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.stirrer.set(stir);
+    }
+
+    fn stir(&self) {
+        if let Some(stir) = self.stirrer.get() {
+            stir();
+        }
+    }
+
+    /// Whether a checkpoint can become due with the passing of time
+    /// alone: something was committed since the last one, or the
+    /// archive refused something that is to be offered it again. While
+    /// neither holds, `checkpoint_due` stays false until this database
+    /// stirs.
+    pub fn checkpoint_pending(&self) -> bool {
+        !self.has_failed() && (self.commits_since_checkpoint.load(Ordering::Relaxed) > 0 || held(&self.archive_failed).is_some())
+    }
+
     /// Whether a checkpoint would do some good now.
     pub fn checkpoint_due(&self) -> bool {
         if self.has_failed() {
@@ -1036,6 +1064,11 @@ impl Database {
             Some((found, damage)) if damage == why && progress.chain == Chain::Next(generation) => (*found, self.options.damaged_retry),
             _ => (Instant::now(), self.options.archive_retry),
         });
+        if refused.is_some() {
+            // To be offered again in a while: whoever makes the
+            // checkpoints must be awake to see the while pass.
+            self.stir();
+        }
         Ok(refused)
     }
 
@@ -1880,6 +1913,9 @@ impl WriteTxn {
             db.commits.fetch_add(1, Ordering::Relaxed);
             if db.commits_since_checkpoint.fetch_add(1, Ordering::Relaxed) == 0 {
                 *db.first_commit.lock().unwrap() = Instant::now();
+                // The first since a checkpoint: from now on one will
+                // be due, in time.
+                db.stir();
             }
         }
         // A commit that put nothing in the log, with nothing before it

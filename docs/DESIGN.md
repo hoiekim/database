@@ -283,6 +283,23 @@ where the log is kept, copies it to the archive first (see "The
 archive"). One runs when the log passes 8 MiB or dirty pages pass their
 limit, and at a clean stop.
 
+**One thread of the engine makes them, for every database, and sleeps
+when there is none to make.** While some database holds commits that
+are not yet in its data file, the thread looks four times a second
+whether a checkpoint has come due for it: its log grown long, five
+seconds gone by since its last commit, or, with an archive, its commits'
+time to be copied there. A database with nothing committed since its
+last checkpoint has none to wait for. When that is all of them the
+thread waits to be told otherwise, and a database tells it at two
+moments: its first commit since a checkpoint, and when its archive
+refuses something that is to be offered again. Between those nothing
+comes due that the thread is not already looking for, so a server
+nobody writes to wakes for nothing (R-O5). It did not always: the
+thread used to look every quarter second whatever had happened, which
+was four wake-ups a second for as long as the server ran. Where the
+archive forgets histories that ended long ago, the thread also wakes
+once in ten minutes to look for them.
+
 **Both meta pages hold the newest checkpoint.** The first to be written
 is the one whose turn it is, so that a write of it cut short leaves the
 checkpoint before in the other, whole, with the log that leads on from
@@ -1030,6 +1047,27 @@ A fork run again by the server (see "Transactions") runs each kept
 statement with the values it had the first time: they are part of what
 the connection keeps of a step.
 
+**An open connection is a task, and a task is as large as the most a
+request may hold across a wait.** That is how the runtime lays a task
+out: room for every value alive across each point where it may wait,
+whether or not the request in hand goes that way. So what a request
+holds while it waits is kept small, and what only a rare request holds
+is put behind a pointer when it comes up (a bulk load, an explanation,
+an administrator's request, a fork settled early):
+
+- A request and a transaction are behind pointers, and are handed on
+  as those. A request is some seven hundred bytes whatever it asks,
+  and carried by value it lay once in each call it passed through.
+- Engine work that blocks is called, not awaited (`session::in_place`),
+  so the task keeps room for neither the work nor its outcome.
+- A write's job is handed to the gate before the wait for its outcome
+  begins, and the wait keeps neither the statement nor its answer.
+
+The task is 2.7 kB where it was 5.0, and an open connection costs the
+server 11.6 kB where it cost 13.9, most of it the 8 KiB it reads its
+socket into (`PERFORMANCE.md`, "Footprint"). A test holds the task to
+its size (`a_connection_s_task_stays_small`).
+
 A connection says which database it wants and proves it with that
 database's password (stored as a salted hash; the admin password comes
 from the environment and may do anything).
@@ -1226,19 +1264,26 @@ application already has, so that everything written against a server's
 client runs against the directory unchanged. What differs is below the
 client, and it is three things.
 
-- **A request is a call.** The client is given the database as a
-  `Local` (two traits the client's crate defines and the server's
-  implements, since the server's crate depends on the client's and not
-  the other way round). Where it would write a frame, it hands the
-  request, the value it is, to a connection that is a **session**: the
-  very type a connection has in the server (`session.rs`), entered
-  below the socket (`Session::local_call`). Nothing is encoded or
-  decoded. So a transaction is here what it is there, by the same
-  code: a fork that is committed as it stands or run again, an
-  exclusive transaction that holds the turn, a batch that is one job,
-  the commit that syncs for the others. The suites that hold the server
-  to its requirements run against this as they stand
-  (`DATABASE_TEST_EMBEDDED`, in `server/tests/common`).
+- **A request is a call.** The client is given the database as a `Local`
+  (two traits the client's crate defines and the server's implements,
+  since the server's crate depends on the client's and not the other way
+  round). Where it would write a frame, it hands the request to a
+  connection that is a **session**: the very type a connection has in
+  the server (`session.rs`), entered below the socket
+  (`Session::local_call`). Nothing is encoded or decoded, and nothing is
+  copied either: a request is some seven hundred bytes whatever it asks,
+  so it is put behind a pointer where the client builds it and is handed
+  on as that, through the client, the connection and the session. What
+  answers is a task's worth of state the connection allocates for each
+  call, since the client cannot name its type; it is under a kilobyte,
+  which the system's allocator gives out and takes back from a list the
+  calling thread keeps for itself (`a_connection_s_task_stays_small`).
+  So a transaction is here what it is there, by the same code: a fork
+  that is committed as it stands or run again, an exclusive transaction
+  that holds the turn, a batch that is one job, the commit that syncs
+  for the others. The suites that hold the server to its requirements
+  run against this as they stand (`DATABASE_TEST_EMBEDDED`, in
+  `server/tests/common`).
 - **A query on its own is answered where it is asked** (`Local::at_once`,
   `Database::query_once`): on the calling thread, with no session, no
   task and nothing to wait for, before the call returns. It is tried

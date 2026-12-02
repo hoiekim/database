@@ -412,14 +412,14 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
     let local = here.local("shop").await?;
     for version in OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION {
         let mut conn = local.connect()?;
-        let greeted = conn.call(hello(version, "shop"), Duration::ZERO).await?;
+        let greeted = conn.call(Box::new(hello(version, "shop")), Duration::ZERO).await?;
         assert!(matches!(greeted[..], [Response::Hello { version: PROTOCOL_VERSION, .. }]), "{greeted:?}");
-        let described = conn.call(Request::Describe, Duration::ZERO).await?;
+        let described = conn.call(Box::new(Request::Describe), Duration::ZERO).await?;
         let [Response::Tables(tables)] = &described[..] else { panic!("{described:?}") };
         assert_eq!(tables[0].columns[1].keep_start, if version >= COLUMN_FLAGS_VERSION { 64 } else { 0 }, "version {version}");
         // `Explain` is a request of version 4 on.
         if version >= 4 {
-            let explained = conn.call(Request::Explain(Box::new(Request::Query(Query::table("notes")))), Duration::ZERO).await?;
+            let explained = conn.call(Box::new(Request::Explain(Box::new(Request::Query(Query::table("notes"))))), Duration::ZERO).await?;
             let [Response::Rows { set, .. }] = &explained[..] else { panic!("{explained:?}") };
             assert_eq!(set.columns.len(), if version >= CHOSEN_WAY_VERSION { 5 } else { 4 }, "version {version}");
         }
@@ -436,13 +436,13 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
         (PROTOCOL_VERSION, "shop/reader", ErrorCode::InvalidRequest),
         (PROTOCOL_VERSION, "", ErrorCode::InvalidRequest),
     ] {
-        assert_eq!(conn.call(hello(version, database), Duration::ZERO).await.unwrap_err().code, refused, "{version} {database:?}");
+        assert_eq!(conn.call(Box::new(hello(version, database)), Duration::ZERO).await.unwrap_err().code, refused, "{version} {database:?}");
     }
     // On no database, for administering, the greeting names none.
     let mut admin = here.local_admin().connect()?;
-    assert_eq!(admin.call(hello(PROTOCOL_VERSION, "shop"), Duration::ZERO).await.unwrap_err().code, ErrorCode::InvalidRequest);
-    assert!(matches!(admin.call(hello(OLDEST_PROTOCOL_VERSION, ""), Duration::ZERO).await?[..], [Response::Hello { .. }]));
-    let listed = admin.call(Request::Admin(Admin::ListDatabases), Duration::ZERO).await?;
+    assert_eq!(admin.call(Box::new(hello(PROTOCOL_VERSION, "shop")), Duration::ZERO).await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(matches!(admin.call(Box::new(hello(OLDEST_PROTOCOL_VERSION, "")), Duration::ZERO).await?[..], [Response::Hello { .. }]));
+    let listed = admin.call(Box::new(Request::Admin(Admin::ListDatabases)), Duration::ZERO).await?;
     assert!(matches!(&listed[..], [Response::Names(names)] if names == &["shop"]), "{listed:?}");
     Ok(())
 }
