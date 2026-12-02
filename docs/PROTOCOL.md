@@ -155,12 +155,12 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 7, whatever the client said;
+Hello: version u32, server str        the server's own version, 8, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 6
+`ProtocolMismatch` if the client's version is below 2 or above 8
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), or if the greeting came
 in the clear to a server that requires TLS (see "TLS"), `InvalidRequest`
@@ -200,7 +200,7 @@ tag        u8         which request
 | 19 | Prepared | `id varint, statement opt(Request), params list(Value)` | What the statement answers. From version 3; see "Prepared statements" |
 | 20 | BeginWith | `kind u8, lock_wait_ms varint, statement Request` | What the statement answers. From version 3; see "Beginning with a statement" |
 | 21 | Batch | `items list(BatchItem)`, where `BatchItem` is `statement Request, expect opt(varint)` | One result per statement, or one `Error`. From version 3; see "Batches" |
-| 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7, a text. From version 4; see "Explain" |
+| 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7 or later, a text. From version 4; see "Explain" |
 
 In tags 19 to 22, a field of type `Request` is a request as this table
 gives it, without a `timeout_ms` of its own: its `u8` tag, then its
@@ -1264,9 +1264,11 @@ of its bits, most significant first, so that NaN and the infinities can
 be written. The vectors cover every request and response, every kind of
 value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, and every error code, all of
-version 2. What versions 3 to 6 added has no vectors; "Requests of
-versions 3 and 4, byte by byte" below gives an example of each request,
-and of what version 7 added.
+version 2. What versions 3 to 8 added has no vectors. "Requests of
+versions 3 and 4, byte by byte" below gives an example of each request
+of those versions and of what version 7 added, and "A request of version
+6, byte by byte" one of version 6's. Version 8's three admin requests
+have no example.
 
 A client's tests should at least:
 

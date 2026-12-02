@@ -31,7 +31,7 @@ There is no SQL and no optimizer. A `Query` names the index it reads
 and the range of keys; joins are lookups the client spells out; a filter
 is applied to whatever the range gives. What a query names is exactly
 what runs, so the same request always costs the same, and the executor
-is a few hundred lines.
+is about a thousand lines.
 
 A query that names no way in is the one case where the server chooses:
 a range of the primary key or of an index, read off the query's own
@@ -53,7 +53,8 @@ what is left of the price, and what could be done.
 
 ## Files
 
-A database named `shop` is three kinds of file in the data directory:
+A database named `shop` is two kinds of file in the data directory,
+beside two that the whole server keeps:
 
 ```text
 shop.db             pages of 8 KiB
@@ -280,8 +281,12 @@ the set of dirty pages and starts a new log file (a moment's work); then,
 with writers running again, it writes those pages, syncs, writes one
 meta page, syncs, writes the other, syncs, and deletes the old log, or,
 where the log is kept, copies it to the archive first (see "The
-archive"). One runs when the log passes 8 MiB or dirty pages pass their
-limit, and at a clean stop.
+archive"). One runs when the log passes 8 MiB, when the database has
+been quiet for five seconds after a write, with an archive once a commit
+has waited `DATABASE_ARCHIVE_SECONDS` to be copied, at a clean stop, and,
+after a wait, when the archive refused a log file or a base, whether or
+not anything was committed since. Dirty pages past their limit are
+written out early, without a checkpoint.
 
 **One thread of the engine makes them, for every database, and sleeps
 when there is none to make.** While some database holds commits that
@@ -649,10 +654,12 @@ such as a key already taken, rests on that commit, so the answer waits
 for it as it would for a commit of its own.
 
 A writer that would wait longer than `lock_wait` gets `LockTimeout`. A
-connection that holds a writing transaction open and goes quiet for a
-minute has it rolled back, so a stuck client cannot stop all writes. One
-that sits on a reading transaction is closed after ten: while a snapshot
-is held, no page freed since can be used again.
+connection that holds the write lock in a transaction and goes quiet for
+a minute is closed and the transaction rolled back, so a stuck client
+cannot stop all writes. One that sits on a reading or an optimistic
+transaction, or on one the server has already ended, is closed after ten
+minutes: while a snapshot is held, no page freed since can be used
+again.
 
 ## Executing requests (`exec.rs`, `eval.rs`, `write.rs`)
 

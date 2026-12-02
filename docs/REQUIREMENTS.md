@@ -9,11 +9,11 @@ to lean on.
 
 Each requirement below has an id and says how the database meets it. The
 test that covers it carries the id in a comment, so `grep -r R-W4
-server/tests` finds the proof. `docs/DESIGN.md` explains the choices this
+server/tests engine/tests` finds the proof. `docs/DESIGN.md` explains the choices this
 list forced.
 
 Nothing here is SQL. An application talks to the database through a
-typed Rust client, and where a SQL database did the work in a planner or
+typed client (Rust, TypeScript or Python), and where a SQL database did the work in a planner or
 a stored function, the application now states the access path or builds
 the expression itself. A query whose access path is left unstated is
 given one by the server where its filter allows (R-Q23); what is stated
