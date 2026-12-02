@@ -19,17 +19,17 @@
 //! To write the file again after a deliberate change:
 //!
 //! ```sh
-//! PROTOCOL_VECTORS=write cargo test -p database-protocol --test vectors
+//! PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors
 //! ```
 
-use database_protocol::codec::RESERVE;
-use database_protocol::decimal::{Decimal, MAX_SCALE};
-use database_protocol::error::{DbError, ErrorCode};
-use database_protocol::expr::*;
-use database_protocol::message::*;
-use database_protocol::query::*;
-use database_protocol::schema::*;
-use database_protocol::value::{Type, Value, MAX_JSON_DEPTH};
+use hoie_database_protocol::codec::RESERVE;
+use hoie_database_protocol::decimal::{Decimal, MAX_SCALE};
+use hoie_database_protocol::error::{DbError, ErrorCode};
+use hoie_database_protocol::expr::*;
+use hoie_database_protocol::message::*;
+use hoie_database_protocol::query::*;
+use hoie_database_protocol::schema::*;
+use hoie_database_protocol::value::{Type, Value, MAX_JSON_DEPTH};
 use serde_json::{json, Map, Value as Json};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/vectors.json");
@@ -889,7 +889,7 @@ fn the_fixtures_are_what_this_crate_encodes() {
         panic!(
             "{FIXTURES} is not what this crate encodes (first difference on line {line}).\n\
              If the wire format was changed on purpose, update docs/PROTOCOL.md and the clients in clients/, then write the file again:\n\
-             PROTOCOL_VECTORS=write cargo test -p database-protocol --test vectors"
+             PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors"
         );
     }
 }

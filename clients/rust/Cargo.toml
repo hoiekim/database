@@ -1,10 +1,16 @@
 [package]
-name = "database-client"
-description = "The typed async client applications use to talk to the database server"
+name = "hoie-database-client"
+description = "The typed async client applications use to talk to the hoie-database server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+homepage = "https://github.com/hoiekim/database/tree/main/clients/rust#readme"
+readme = "README.md"
+keywords = ["database", "client"]
+categories = ["database"]
+include = ["/src", "/README.md", "/LICENSE"]
 
 # TLS for connections over TCP. Off unless asked for: it brings in rustls
 # and its ciphers, which a client on a private network does not need.
@@ -12,7 +18,7 @@ publish.workspace = true
 tls = ["dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
-database-protocol = { path = "../protocol" }
+database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.0" }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
 serde_json.workspace = true
 rustls = { workspace = true, optional = true }

@@ -96,6 +96,27 @@ impl Embedded {
     /// statement may take, how long a write waits for its turn, how
     /// often a transaction runs beside the others before it runs alone.
     pub async fn database_with(&self, name: &str, config: Config) -> DbResult<Client> {
+        Ok(Client::local(self.local(name).await?, config))
+    }
+
+    /// A client on no database, for what is about all of them: listing,
+    /// creating and dropping databases, restoring, the archive.
+    pub fn admin(&self) -> Client {
+        Client::local(self.local_admin(), Config::new("", 0, "", ""))
+    }
+
+    /// The database `name` as the clients of `database` are given it,
+    /// created if there is none of that name: for a client that is not
+    /// this crate's `Client`. The clients in other languages speak the
+    /// wire protocol (`docs/PROTOCOL.md`); each frame one of them writes
+    /// is decoded into the request for a connection of this, and the
+    /// responses are encoded back into frames (`bindings/frames` in the
+    /// repository). Such a connection takes the client's greeting,
+    /// `Request::Hello`, as a server does, and answers in the version of
+    /// the protocol it names; it asks no password.
+    ///
+    /// It is the database as it is now, as a client of `database` is.
+    pub async fn local(&self, name: &str) -> DbResult<Arc<dyn Local>> {
         let database = match self.state.engine.database(name) {
             Ok(database) => database,
             Err(_) => {
@@ -110,13 +131,13 @@ impl Embedded {
                 .map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??
             }
         };
-        Ok(Client::local(Arc::new(Here::new(self.state.clone(), name, Some(database))), config))
+        Ok(Arc::new(Here::new(self.state.clone(), name, Some(database))))
     }
 
-    /// A client on no database, for what is about all of them: listing,
-    /// creating and dropping databases, restoring, the archive.
-    pub fn admin(&self) -> Client {
-        Client::local(Arc::new(Here::new(self.state.clone(), "", None)), Config::new("", 0, "", ""))
+    /// No database, as `admin` has it: `local` for what is about all of
+    /// them.
+    pub fn local_admin(&self) -> Arc<dyn Local> {
+        Arc::new(Here::new(self.state.clone(), "", None))
     }
 
     /// The names of the databases in the directory.
@@ -227,7 +248,7 @@ impl Here {
 struct Conn(Session);
 
 impl LocalConn for Conn {
-    fn call(&mut self, request: Request, timeout: Duration) -> Answer<'_> {
+    fn call(&mut self, request: Box<Request>, timeout: Duration) -> Answer<'_> {
         Box::pin(self.0.local_call(request, timeout))
     }
 
@@ -241,14 +262,14 @@ impl LocalConn for Conn {
 }
 
 impl Local for Here {
-    fn at_once(&self, request: Request, timeout: Duration) -> Result<DbResult<Response>, Request> {
+    fn at_once(&self, request: Box<Request>, timeout: Duration) -> Result<DbResult<Response>, Box<Request>> {
         let Some(database) = &self.database else { return Err(request) };
         // A statement that is to be logged if slow is timed, described
         // and logged by a session, as every other is.
         if self.state.config.slow_statement.is_some() {
             return Err(request);
         }
-        let (query, params, mark): (&Query, &[Value], Option<(usize, u64)>) = match &request {
+        let (query, params, mark): (&Query, &[Value], Option<(usize, u64)>) = match &*request {
             Request::Query(query) => (query, &[], None),
             Request::Prepared { id, statement: Some(statement), params } => match &**statement {
                 Request::Query(query) => (query, params, Some(Here::mark_of(*id))),

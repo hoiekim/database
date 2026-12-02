@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use database_client::*;
-use database_server::{Embedded, Server, ServerConfig};
+use hoie_database::{Embedded, Server, ServerConfig};
+
+#[global_allocator]
+static ALLOCATOR: hoie_database::memory::Allocator = hoie_database::memory::Allocator;
 
 pub const ADMIN_PASSWORD: &str = "admin-password";
 pub const PASSWORD: &str = "test-password";

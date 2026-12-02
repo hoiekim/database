@@ -1,0 +1,31 @@
+# The database held in an application's process, for applications in Node
+# and in Python: a native module for each, around `hoie_database::Embedded`. A
+# workspace of their own, so that what they are built with (Node-API and
+# PyO3 bindings) is in neither the server's lock file nor its image.
+[workspace]
+resolver = "2"
+members = ["frames", "node", "python"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+publish = false
+
+[workspace.dependencies]
+hoie-database = { path = "../server" }
+hoie-database-protocol = { path = "../protocol" }
+hoie-database-frames = { path = "frames" }
+tokio = { version = "1", default-features = false }
+
+# As the server's own build: one unit, optimized whole (the server's
+# `Cargo.toml` says why). The Node module is 3.0 MB so and the Python
+# one 2.9, where they were 3.5 and 3.4.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"

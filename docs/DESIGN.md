@@ -10,11 +10,12 @@ survives.
 
 ```text
 protocol/   values, expressions, queries, the wire format     (no I/O)
-client/     the typed async client applications use
-clients/    the same client for TypeScript and for Python     (from PROTOCOL.md, not from the Rust)
+clients/    rust/: the typed async client applications use;
+            typescript/, python/: the same client in those languages   (from PROTOCOL.md, not from the Rust)
 engine/     storage, transactions, query execution            (no network, no async)
 server/     the network server and the `database` command; and the server
             without a network, for an application to hold (`Embedded`)
+bindings/   `Embedded` for Node and for Python, under the clients of those languages
 bench/      the same workloads against this and against Postgres
 ```
 
@@ -281,6 +282,23 @@ meta page, syncs, writes the other, syncs, and deletes the old log, or,
 where the log is kept, copies it to the archive first (see "The
 archive"). One runs when the log passes 8 MiB or dirty pages pass their
 limit, and at a clean stop.
+
+**One thread of the engine makes them, for every database, and sleeps
+when there is none to make.** While some database holds commits that
+are not yet in its data file, the thread looks four times a second
+whether a checkpoint has come due for it: its log grown long, five
+seconds gone by since its last commit, or, with an archive, its commits'
+time to be copied there. A database with nothing committed since its
+last checkpoint has none to wait for. When that is all of them the
+thread waits to be told otherwise, and a database tells it at two
+moments: its first commit since a checkpoint, and when its archive
+refuses something that is to be offered again. Between those nothing
+comes due that the thread is not already looking for, so a server
+nobody writes to wakes for nothing (R-O5). It did not always: the
+thread used to look every quarter second whatever had happened, which
+was four wake-ups a second for as long as the server ran. Where the
+archive forgets histories that ended long ago, the thread also wakes
+once in ten minutes to look for them.
 
 **Both meta pages hold the newest checkpoint.** The first to be written
 is the one whose turn it is, so that a write of it cut short leaves the
@@ -1029,11 +1047,32 @@ A fork run again by the server (see "Transactions") runs each kept
 statement with the values it had the first time: they are part of what
 the connection keeps of a step.
 
+**An open connection is a task, and a task is as large as the most a
+request may hold across a wait.** That is how the runtime lays a task
+out: room for every value alive across each point where it may wait,
+whether or not the request in hand goes that way. So what a request
+holds while it waits is kept small, and what only a rare request holds
+is put behind a pointer when it comes up (a bulk load, an explanation,
+an administrator's request, a fork settled early):
+
+- A request and a transaction are behind pointers, and are handed on
+  as those. A request is some seven hundred bytes whatever it asks,
+  and carried by value it lay once in each call it passed through.
+- Engine work that blocks is called, not awaited (`session::in_place`),
+  so the task keeps room for neither the work nor its outcome.
+- A write's job is handed to the gate before the wait for its outcome
+  begins, and the wait keeps neither the statement nor its answer.
+
+The task is 2.7 kB where it was 5.0, and an open connection costs the
+server 11.6 kB where it cost 13.9, most of it the 8 KiB it reads its
+socket into (`PERFORMANCE.md`, "Footprint"). A test holds the task to
+its size (`a_connection_s_task_stays_small`).
+
 A connection says which database it wants and proves it with that
 database's password (stored as a salted hash; the admin password comes
 from the environment and may do anything).
 
-**TLS is below the protocol** (`server/src/tls.rs`, `client/src/tls.rs`).
+**TLS is below the protocol** (`server/src/tls.rs`, `clients/rust/src/tls.rs`).
 Given a certificate and its key, the server serves TLS 1.3 on its TCP
 port; the frames inside are the same frames, and the session is written
 over any pair of byte streams, so nothing above the listener knows.
@@ -1225,19 +1264,26 @@ application already has, so that everything written against a server's
 client runs against the directory unchanged. What differs is below the
 client, and it is three things.
 
-- **A request is a call.** The client is given the database as a
-  `Local` (two traits the client's crate defines and the server's
-  implements, since the server's crate depends on the client's and not
-  the other way round). Where it would write a frame, it hands the
-  request, the value it is, to a connection that is a **session**: the
-  very type a connection has in the server (`session.rs`), entered
-  below the socket (`Session::local_call`). Nothing is encoded or
-  decoded. So a transaction is here what it is there, by the same
-  code: a fork that is committed as it stands or run again, an
-  exclusive transaction that holds the turn, a batch that is one job,
-  the commit that syncs for the others. The suites that hold the server
-  to its requirements run against this as they stand
-  (`DATABASE_TEST_EMBEDDED`, in `server/tests/common`).
+- **A request is a call.** The client is given the database as a `Local`
+  (two traits the client's crate defines and the server's implements,
+  since the server's crate depends on the client's and not the other way
+  round). Where it would write a frame, it hands the request to a
+  connection that is a **session**: the very type a connection has in
+  the server (`session.rs`), entered below the socket
+  (`Session::local_call`). Nothing is encoded or decoded, and nothing is
+  copied either: a request is some seven hundred bytes whatever it asks,
+  so it is put behind a pointer where the client builds it and is handed
+  on as that, through the client, the connection and the session. What
+  answers is a task's worth of state the connection allocates for each
+  call, since the client cannot name its type; it is under a kilobyte,
+  which the system's allocator gives out and takes back from a list the
+  calling thread keeps for itself (`a_connection_s_task_stays_small`).
+  So a transaction is here what it is there, by the same code: a fork
+  that is committed as it stands or run again, an exclusive transaction
+  that holds the turn, a batch that is one job, the commit that syncs
+  for the others. The suites that hold the server to its requirements
+  run against this as they stand (`DATABASE_TEST_EMBEDDED`, in
+  `server/tests/common`).
 - **A query on its own is answered where it is asked** (`Local::at_once`,
   `Database::query_once`): on the calling thread, with no session, no
   task and nothing to wait for, before the call returns. It is tried
@@ -1261,10 +1307,11 @@ There is no patience with an idle connection: a transaction left open
 is the application's own, to end. A dump is a stream over a connection
 and is not offered; `database dump` against a server on the directory
 takes one. The data directory is one process's at a time, by the lock a
-server takes on it. And the application takes the server's allocator
-with the server's crate (`memory.rs`, which keeps pages in a pool of
-their own): a process has one, so an application that embeds cannot
-name another.
+server takes on it. And the allocator stays the application's: the
+server's (`memory.rs`, which keeps pages in a pool of their own) is the
+binary's choice, not the crate's, and an application that embeds makes
+it its own with `#[global_allocator]` and `hoie_database::memory::Allocator`,
+or keeps the one it has.
 
 **Runtimes of one thread.** A server's runtime always has several, and
 the session moves a thread's other tasks away before it blocks
@@ -1272,6 +1319,39 @@ the session moves a thread's other tasks away before it blocks
 thread is the caller's own, which has nowhere to move them and refuses
 to be asked. There the session simply blocks (`session::in_place`): the
 tasks wait, as they would for any other work of that thread.
+
+### Node and Python (`bindings/`)
+
+The TypeScript and Python clients are the wire protocol written again
+in each language, and it is the protocol they are held to, not the
+Rust. So an application in Node or Python holds the directory through
+its own client, and the native module under it speaks frames:
+`Embedded::local` gives the database as the Rust client is given it,
+and each of the client's connections, where it would be a socket, is a
+connection of that `Local` (`bindings/frames`). A frame the client
+writes is decoded into its request and put to the connection; the
+responses are encoded back into the frames a server writes; the
+client reads them as it reads a socket. Its builders, codec, pool and
+transactions are the ones it has against a server, and only the
+transport differs (`Transport` in each client's `conn`).
+
+The one thing a socket carries that a local connection did not take is
+the greeting, and it matters: the clients in other languages speak an
+older version of the protocol than the server, and a session answers
+in the version it was greeted with (`as_spoken_by`, and the columns of
+an `Explain`). So a local connection takes a `Hello` as a server's
+does, and answers in its version from then on; it asks no password,
+since whoever holds the directory is its administrator, and refuses a
+greeting that names another database than its own, or a role. A
+database that cannot be had is refused the same way a server refuses
+it: each connection of it answers with an error frame, which the
+client reads as its own error, code and all.
+
+Each module runs the calls on a Tokio runtime of its own: Node's
+promises resolve on its event loop, and Python's calls block their
+thread with the interpreter's lock let go of. The modules are a
+workspace of their own, so the server's lock file and image hold
+nothing of Node-API or PyO3.
 
 ### Serial transactions (`Session::begin_serial`)
 

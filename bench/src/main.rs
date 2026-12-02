@@ -32,7 +32,7 @@
 //! domain socket and both clients connect through it, as an application
 //! on the server's own host could. `BENCH_TLS=1` has this server serve
 //! TLS and its client connect under it (both built with their `tls`
-//! feature: `--features database-server/tls,database-bench/tls`), with the certificate of
+//! feature: `--features hoie-database/tls,database-bench/tls`), with the certificate of
 //! `BENCH_TLS_CERT` and `BENCH_TLS_KEY` (default: the tests' own, in
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with
@@ -54,6 +54,11 @@ use std::time::{Duration, Instant};
 
 use database_client::*;
 use tokio_postgres::types::ToSql;
+
+/// The server's allocator, for the database held in this process
+/// (`Embedded`), as the server binary has it.
+#[global_allocator]
+static ALLOCATOR: database_server::memory::Allocator = database_server::memory::Allocator;
 
 use limits::limits;
 
@@ -375,6 +380,48 @@ struct Timing {
     seconds: f64,
     p50: Duration,
     p99: Duration,
+    /// CPU seconds the target used while the workload ran: its server's
+    /// processes, or for a target inside the benchmark the benchmark's
+    /// own, which then counts the client's work with the database's.
+    cpu: Option<f64>,
+}
+
+/// CPU seconds this process has used, in its own threads alone. Nothing
+/// where the system has no `/proc` to read them from: what is not
+/// counted is then left out, and not reported as none used.
+fn own_cpu() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let rest: Vec<&str> = stat.rsplit_once(')').map_or("", |(_, r)| r).split_whitespace().collect();
+    let field = |n: usize| rest.get(n - 3).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    Some((field(14) + field(15)) as f64 / 100.0)
+}
+
+/// `cpu_seconds` of a server, or nothing where it cannot be read: see
+/// `own_cpu`.
+fn server_cpu(root: u32) -> Option<f64> {
+    std::fs::metadata(format!("/proc/{root}/stat")).is_ok().then(|| cpu_seconds(root))
+}
+
+/// The CPU used between two readings, if both were had.
+fn cpu_between(before: Option<f64>, now: Option<f64>) -> Option<f64> {
+    before.zip(now).map(|(before, now)| now - before)
+}
+
+/// What `/proc/self/status` says of this process's memory, in bytes:
+/// what it holds now (`VmRSS`), or the most it has held (`VmHWM`).
+fn own_memory(what: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with(what))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
+/// Runs a workload and notes the CPU that `cpu` counts across it, where
+/// it can be counted.
+async fn with_cpu<F: std::future::Future<Output = Timing>>(cpu: impl Fn() -> Option<f64>, workload: F) -> Timing {
+    let before = cpu();
+    let mut timing = workload.await;
+    timing.cpu = cpu_between(before, cpu());
+    timing
 }
 
 /// Whether a workload is to run. `BENCH_WORKLOADS="transfer,upsert"` runs
@@ -423,7 +470,7 @@ where
     }
     let seconds = started.elapsed().as_secs_f64();
     latencies.sort();
-    Timing { ops: total, seconds, p50: latencies[latencies.len() / 2], p99: latencies[latencies.len() * 99 / 100] }
+    Timing { ops: total, seconds, p50: latencies[latencies.len() / 2], p99: latencies[latencies.len() * 99 / 100], cpu: None }
 }
 
 fn scramble(n: u64) -> u64 {
@@ -1043,7 +1090,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
         eprintln!("{name}: loading");
         load(&target).await;
         if mails {
-            Some(load_mails(&target).await)
+            Some(with_cpu(|| server_cpu(pid), load_mails(&target)).await)
         } else {
             None
         }
@@ -1055,7 +1102,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
             continue;
         }
         eprintln!("{name}: {workload}");
-        timings.push(Some(run_workload(&target, index).await));
+        timings.push(Some(with_cpu(|| server_cpu(pid), run_workload(&target, index)).await));
     }
     let cost = cost(&server, pid, peak);
     // Let each write what it buffers before the files are measured.
@@ -1114,9 +1161,12 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
 /// embedded SQLite.
 async fn run_embedded(name: &str, server: &Server, here: database_server::Embedded, target: Target) -> Report {
     let mails = selected(BULK_LOAD) || ON_MAILS.iter().any(|index| selected(WORKLOADS[*index].0));
+    // The database is open and has answered nothing yet.
+    let idle_memory = own_memory("VmRSS:");
+    let started = own_cpu();
     eprintln!("{name}: loading");
     load(&target).await;
-    let load = if mails { Some(load_mails(&target).await) } else { None };
+    let load = if mails { Some(with_cpu(own_cpu, load_mails(&target)).await) } else { None };
     let mut timings = Vec::new();
     for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
         if !selected(workload) {
@@ -1124,8 +1174,9 @@ async fn run_embedded(name: &str, server: &Server, here: database_server::Embedd
             continue;
         }
         eprintln!("{name}: {workload}");
-        timings.push(Some(run_workload(&target, index).await));
+        timings.push(Some(with_cpu(own_cpu, run_workload(&target, index)).await));
     }
+    let (memory, peak, cpu) = (own_memory("VmRSS:"), own_memory("VmHWM:"), cpu_between(started, own_cpu()));
     if let Target::Ours(db) = &target {
         if std::env::var_os("BENCH_DETAILS").is_some() {
             eprintln!("{name}: {}", db.admin().stats().await.unwrap().trim_end().replace('\n', "; "));
@@ -1135,8 +1186,11 @@ async fn run_embedded(name: &str, server: &Server, here: database_server::Embedd
     let disk = disk_bytes(&server.dir);
     drop(target);
     here.close().await.expect("the embedded database: its last checkpoint");
-    Report { name: name.to_string(), idle_memory: None, memory: None, peak: None, cpu: None, disk, load, timings, notes: Vec::new() }
+    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load, timings, notes: vec![INSIDE.to_string()] }
 }
+
+/// Said under the figures of a target that runs inside the benchmark.
+const INSIDE: &str = "A target that runs inside the benchmark has no process of its own: its memory and CPU are the benchmark's, client included, and the most memory held is the most since the benchmark started. To compare two such targets, run each alone (`--only embedded`, then `--only sqlite`)";
 
 // ------------------------------------------------------ the SQLite family
 
@@ -1231,8 +1285,11 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
         // What the server holds before it has done anything.
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let idle_memory = pid.map(memory);
+    // A member with no process of its own is measured as the benchmark
+    // is: see `INSIDE`.
+    let idle_memory = pid.map(memory).or_else(|| own_memory("VmRSS:"));
     let peak = pid.map(limits::Peak::watch);
+    let started = own_cpu();
     let mut notes = Vec::new();
     match family {
         Family::Remote(remote) => {
@@ -1253,7 +1310,11 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
             continue;
         }
         eprintln!("{name}: {workload}");
-        let (timing, note) = run_family_workload(family, index).await;
+        let before = pid.map_or_else(own_cpu, server_cpu);
+        let (mut timing, note) = run_family_workload(family, index).await;
+        if let Some(timing) = &mut timing {
+            timing.cpu = cpu_between(before, pid.map_or_else(own_cpu, server_cpu));
+        }
         timings[index] = timing;
         notes.extend(note);
     }
@@ -1263,7 +1324,15 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
         db.checkpoint().expect("SQLite: a checkpoint");
     }
     let disk = disk_bytes(&server.dir);
-    let (memory, peak, cpu) = (cost.as_ref().map(|c| c.memory), cost.as_ref().map(|c| c.peak), cost.as_ref().map(|c| c.cpu));
+    let (memory, peak, cpu) = match &cost {
+        Some(cost) => (Some(cost.memory), Some(cost.peak), Some(cost.cpu)),
+        None => {
+            if !notes.iter().any(|note| note == INSIDE) {
+                notes.push(INSIDE.to_string());
+            }
+            (own_memory("VmRSS:"), own_memory("VmHWM:"), cpu_between(started, own_cpu()))
+        }
+    };
     notes.extend(cost.into_iter().flat_map(|c| c.notes));
     Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load: None, timings, notes }
 }
@@ -1278,6 +1347,18 @@ fn rate(per_second: f64) -> String {
         format!("{per_second:.1}")
     } else {
         format!("{per_second:.0}")
+    }
+}
+
+/// Seconds of CPU as microseconds, to one decimal place where few.
+fn micros_of(seconds: f64) -> String {
+    let micros = seconds * 1e6;
+    if micros < 100.0 {
+        format!("{micros:.1} µs")
+    } else if micros < 10_000.0 {
+        format!("{micros:.0} µs")
+    } else {
+        format!("{:.1} ms", micros / 1000.0)
     }
 }
 
@@ -1313,6 +1394,23 @@ fn print(reports: &[Report]) {
     row(BULK_LOAD, &|r| r.load.as_ref());
     for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
         row(name, &|r| r.timings[index].as_ref());
+    }
+    // What each operation cost the target in CPU, where that was counted.
+    if reports.iter().any(|r| r.load.iter().chain(r.timings.iter().flatten()).any(|t| t.cpu.is_some())) {
+        println!();
+        println!("| CPU per operation | {} |", reports.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(" | "));
+        println!("|---|{}", "---:|".repeat(reports.len()));
+        let cpu_row = |name: &str, pick: &dyn Fn(&Report) -> Option<&Timing>| {
+            if reports.iter().all(|r| pick(r).is_none()) {
+                return;
+            }
+            let cells: Vec<String> = reports.iter().map(|r| pick(r).and_then(|t| Some(micros_of(t.cpu? / t.ops.max(1) as f64))).unwrap_or_else(|| "-".to_string())).collect();
+            println!("| {name} | {} |", cells.join(" | "));
+        };
+        cpu_row(BULK_LOAD, &|r| r.load.as_ref());
+        for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
+            cpu_row(name, &|r| r.timings[index].as_ref());
+        }
     }
     println!();
     // A dash where there is no process of the target's own to measure.
@@ -1423,4 +1521,31 @@ async fn bench() {
         std::process::exit(1);
     }
     print(&reports);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A workload's CPU is left out where the system gives no reading of
+    // it (there is no `/proc` to read), and is not reported as none
+    // used: the table prints `-` for a cell that has none.
+    #[tokio::test]
+    async fn a_workload_s_cpu_is_left_out_where_it_cannot_be_read() {
+        let ran = || async { Timing { ops: 4, seconds: 1.0, p50: Duration::ZERO, p99: Duration::ZERO, cpu: None } };
+        assert_eq!(with_cpu(|| None, ran()).await.cpu, None);
+        // Where it can be read, it is what was used between the reading
+        // before the workload and the one after.
+        let used = std::cell::Cell::new(1.0);
+        let reading = || {
+            used.set(used.get() + 0.5);
+            Some(used.get())
+        };
+        assert_eq!(with_cpu(reading, ran()).await.cpu, Some(0.5));
+        // One reading without the other is none.
+        assert_eq!(cpu_between(Some(1.0), None), None);
+        assert_eq!(cpu_between(None, Some(1.0)), None);
+        #[cfg(target_os = "linux")]
+        assert!(own_cpu().is_some() && server_cpu(std::process::id()).is_some());
+    }
 }

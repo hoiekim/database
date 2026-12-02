@@ -3,7 +3,7 @@
 //! tunes them, and against a server that chooses nothing and reads the
 //! whole table, as every server did before (R-Q23, R-Q24, R-W14).
 //!
-//! `UNTUNED_MAILS=5000 cargo test --release -p database-server --test
+//! `UNTUNED_MAILS=5000 cargo test --release -p hoie-database --test
 //! untuned -- --nocapture` runs it at the benchmark's size and prints the
 //! figures `docs/PERFORMANCE.md` gives.
 

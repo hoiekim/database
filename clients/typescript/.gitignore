@@ -1,2 +1,4 @@
 node_modules/
 dist/
+# Copied from the repository's root when a release is built.
+LICENSE

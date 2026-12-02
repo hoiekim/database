@@ -2,7 +2,7 @@
 //!
 //! A `Client` usually reaches its database through a connection to a
 //! server. It can also be given the database itself, opened in the
-//! application's process by `database_server::Embedded`: then a request
+//! application's process by `hoie_database::Embedded`: then a request
 //! is a call, not a message. Nothing is encoded, nothing crosses a
 //! socket, and no other thread has to be woken to answer; a query is
 //! answered on the thread that asked, before the call returns.
@@ -29,12 +29,10 @@ pub trait Local: Send + Sync + 'static {
     /// Any other is handed back, to be put to a connection. `timeout` is
     /// how long the statement may take; zero for no limit.
     ///
-    /// The request comes and goes as the value it is, which is some
-    /// hundreds of bytes, and not behind a pointer: a pointer would be an
-    /// allocation for every query, to spare a copy on the way that is
-    /// not taken for most.
-    #[allow(clippy::result_large_err)]
-    fn at_once(&self, request: Request, timeout: Duration) -> Result<DbResult<Response>, Request>;
+    /// The request is behind a pointer here and from here on: it is some
+    /// hundreds of bytes, and what is handed from the client to a
+    /// connection and on to a session is then eight.
+    fn at_once(&self, request: Box<Request>, timeout: Duration) -> Result<DbResult<Response>, Box<Request>>;
 
     /// A connection: what a transaction or a named lock is held on, and
     /// what answers whatever `at_once` does not.
@@ -50,7 +48,7 @@ pub trait LocalConn: Send {
     /// Answers `request`, which must give up after `timeout` (zero:
     /// never). A connection whose answer was not waited for to its end
     /// is of no further use.
-    fn call(&mut self, request: Request, timeout: Duration) -> Answer<'_>;
+    fn call(&mut self, request: Box<Request>, timeout: Duration) -> Answer<'_>;
 
     /// Whether the connection holds nothing a later user would inherit:
     /// no transaction, no named lock.

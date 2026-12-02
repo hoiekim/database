@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hoie-database"
+version = "0.1.0"
+description = "A small database with a typed client and no SQL, held in the application's process"
+readme = "README.md"
+license = "Apache-2.0"
+keywords = ["database", "embedded"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Database :: Database Engines/Servers",
+    "Typing :: Typed",
+]
+requires-python = ">=3.9"
+dependencies = ["hoie-database-client ~= 0.1.0"]
+
+[project.urls]
+Homepage = "https://github.com/hoiekim/database/tree/main/bindings/python#readme"
+Repository = "https://github.com/hoiekim/database"
+Issues = "https://github.com/hoiekim/database/issues"
+
+[tool.maturin]
+module-name = "hoie_database._native"
+python-source = "python"
+
+[tool.mypy]
+strict = true
+files = ["python/hoie_database"]

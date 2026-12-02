@@ -3,10 +3,14 @@ empty data directory and a free port, stopped and removed afterwards.
 
 The binary is ``$DATABASE_BIN`` if that is set, and otherwise
 ``target/debug/database`` of this repository, built with TLS, which the
-tests ask of it (``cargo build --features tls -p
-database-server``). With neither there, the tests that need a server are
-skipped; with ``DATABASE_BIN`` set to something that is not there, they
+tests ask of it (``cargo build --features tls -p hoie-database``). With neither
+there, the tests that need a server are skipped; with ``DATABASE_BIN`` set to something that is not there, they
 fail, so that CI cannot pass by testing nothing.
+
+With ``DATABASE_TEST_EMBEDDED`` set there is no server: the same tests
+run against a directory held in this process by the package ``hoie-database``,
+built in ``bindings/python`` and installed where this Python finds it,
+and the tests about what only a server has are skipped.
 """
 
 from __future__ import annotations
@@ -22,7 +26,12 @@ import unittest
 from pathlib import Path
 from typing import Dict, Optional
 
-from database_client import Client, Config, DbError, Tls
+from hoie_database_client import Client, Config, DbError, Tls
+
+EMBEDDED = bool(os.environ.get("DATABASE_TEST_EMBEDDED"))
+
+#: Why a test about what only a server has does not run.
+SERVER_ALONE = "only a server has this, and with DATABASE_TEST_EMBEDDED there is none"
 
 ADMIN_PASSWORD = "admin-password"
 PASSWORD = "test-password"
@@ -56,7 +65,7 @@ class Server:
         self.tls = tls
         path = binary()
         if path is None:
-            raise unittest.SkipTest("no server binary: run `cargo build -p database-server`, or set DATABASE_BIN")
+            raise unittest.SkipTest("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
         self.path = path
         self.dir = tempfile.mkdtemp(prefix="database-python-test-")
         with socket.socket() as probe:
@@ -139,4 +148,25 @@ class Server:
     def stop(self) -> None:
         self._stop_process()
         self.log.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class Held:
+    """No server: the directory of one, held in this process by the
+    package ``hoie-database``."""
+
+    def __init__(self) -> None:
+        import hoie_database
+
+        self.dir = tempfile.mkdtemp(prefix="database-python-test-")
+        self.here = hoie_database.open(os.path.join(self.dir, "data"))
+
+    def admin(self) -> Client:
+        return self.here.admin()
+
+    def client(self, database: str, **settings: float) -> Client:
+        return self.here.database(database, **settings)
+
+    def stop(self) -> None:
+        self.here.close()
         shutil.rmtree(self.dir, ignore_errors=True)
