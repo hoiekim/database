@@ -1076,6 +1076,162 @@ The ranges are across the runs. `bench --connections` and `BENCH_TLS=1`
 (below) make them again, with `--binary` to name the server and the
 benchmark built with `--features database-bench/tls`.
 
+## What a cluster costs
+
+A cluster is a build of its own (`--features cluster`), and two
+questions follow: what a server on its own pays for the feature's
+existing, and what a cluster pays for being one. Both measured on one
+4-core machine, commits synced to disk, the shared directory a local
+one.
+
+### A server on its own: nothing that can be measured
+
+A build without the feature has none of its code. Against the commit
+before any of it (`606b296`):
+
+| | before | without `cluster` | with `cluster` |
+|---|---:|---:|---:|
+| Server binary | 4,010,944 B | 4,022,968 B | 4,343,312 B |
+| With TLS | | 6,286,248 B | 6,774,368 B |
+| Memory when idle | 4.0 to 4.3 MB | 4.3 MB | 4.6 MB |
+
+The 12 kB a build without the feature gained is what it needs to say
+no: the three requests of protocol version 9 read and refused by name,
+the settings read so that a server asked to be one of a cluster does
+not start as something else, and the pool's rule for a connection
+answered `Unavailable`. The workloads of `bench/`, run in turn on the
+three, differ by less than their own runs do (two or three runs each:
+no workload's ranges are apart), so nothing is claimed either way
+below about five percent.
+
+A build with the feature, run as a server on its own, is 320 kB
+larger and holds 0.3 MB more. What it does more for each request is
+nothing, and for each writer one read of a flag.
+
+### A cluster
+
+`what_a_cluster_costs` in `server/tests/cluster.rs` makes these: two
+servers and a router in one process, rows of a kilobyte.
+
+| | |
+|---|---:|
+| A database created, connected to, and its first request answered | 6 ms |
+| A row by its key, to the server itself | 62 µs |
+| The same through the router | 70 µs |
+| A connection to a database that is awake, and a row read | 0.7 ms |
+
+The router costs each request **about 8 µs**, an eighth of the
+shortest request there is: one more pass through the loopback and one
+copy. Between pods it is one more hop of the cluster's network, which
+this does not measure.
+
+Waking a database, from the connection to the first row:
+
+| Data file | from the file its server kept | from the archive |
+|---:|---:|---:|
+| 1 MB | 5.6 ms | 14 ms |
+| 98 MB | 5.2 ms | 371 ms |
+| 980 MB | 5.3 ms | 3,383 ms |
+
+And letting one go: 4 ms where the file is kept, whatever its size;
+where it is not, 4 ms for a megabyte, 53 ms for a hundred, 0.6 s for
+a gigabyte, which is the checkpoint that hands the archive the last
+of its log.
+
+From the kept file the cost is three records written to the catalog,
+a rename and the opening of the file: it does not grow with the
+database. From the archive the file is copied and checked page by
+page, at about 300 MB a second here, and then carries on as a history
+of its own whose base is written at its first checkpoint: twice the
+database's size in writes. Both would be saved by reading pages from
+the archive as they are asked for, which the engine does not do.
+
+### Against what a serverless database is asked for
+
+Targets taken from what providers publish, and what was measured
+here. The provider figures were not measured, and are not guarantees
+of theirs.
+
+| | Reference | Target | Here |
+|---|---|---|---|
+| Provisioning | Neon, about 1 s | ≤ 1 s | **6 ms**, to the first request answered |
+| Cold start | Neon, about 500 ms | ≤ 500 ms | **5 ms** from a kept file, at any size measured. From the archive: 14 ms at 1 MB, 371 ms at 98 MB, **3.4 s at 980 MB** |
+| Resume | Aurora, about 15 s | ≤ 500 ms | the same thing here as a cold start: the row above |
+| Idle compute, for a database | none charged | none | **none**: a database asleep is on no server. Its file may be kept on a volume |
+| Idle compute, for the cluster | none allocated | none | **not none**: one server (4.6 MB, no CPU when nothing happens) and one router are what listens |
+| Noticing that capacity is needed | Neon, 5 s | ≤ 1 s | for a database to be on a server at all, **no delay**: the connection is the signal. For more servers, **15 s or more**, which is Kubernetes' |
+| Capacity set by hand, for a database | none | none | **none**: a name and a password |
+| Scaling done by hand | none | none | **none** between the limits the autoscaler is given |
+
+Where the target is not met, and why:
+
+- **A cold start from the archive, above about 130 MB.** It copies
+  the database, and at the 300 MB a second measured here half a
+  second is 130 MB. Three things bring a large database under the
+  target, in rising cost. A server that kept the file is asked first,
+  which is the case this was built for and covers a database that
+  sleeps and wakes on a cluster whose servers stay. `DATABASE_WARM_MB`
+  raised to the volume's size makes that the rule. And pages fetched
+  on demand, with the file filled in behind, would make any wake cost
+  what its first query touches: that is a change to how the engine
+  finds a page, not to the cluster, and is not made here.
+- **The cluster's own floor is not zero.** A provider's is not
+  either: something of theirs holds the socket a sleeping database's
+  client connects to. Theirs is shared among customers and not
+  billed; here it is one router and one server of a few megabytes,
+  which do nothing while nothing happens.
+- **More servers within a second.** Two things stand in the way, and
+  neither is this server's. Kubernetes' autoscaler looks every 15
+  seconds at figures its metrics server gathers every 15, so a rise
+  is acted on after 15 to 30 seconds whatever is asked of it; and a
+  server it then starts is a pod to schedule and a volume to attach
+  before it is a process. A controller of our own that watched load
+  each second would still wait for the pod. What can be had at once
+  is had: a database's share of its server is not allotted, so a
+  database that needs more of the cores its server has takes them
+  with no step to notice or to grant. What it cannot have is more
+  than one server's worth: a database has one writer.
+
+**Not compared here:** CockroachDB and rqlite, which this cluster is
+meant to be measured against for speed and for footprint. Neither
+could be run where this was written. `bench/` has an rqlite target
+(`--only rqlite`); a CockroachDB target does not exist yet, and
+would be the Postgres one with its schema adjusted. Aurora DSQL
+cannot be run anywhere but in AWS. So nothing is claimed against any
+of the three. What can be said without running them is what they do
+that this does not: each keeps several copies of a database and
+loses none of it, nor any time, when a server dies. A cluster here
+keeps one copy of what is newest, and waits for its server.
+
+### One server, beside Postgres, on the day of these measurements
+
+One run of `bench/`, both servers on this machine:
+
+| Workload | this | Postgres 16 | this ÷ Postgres |
+|---|---:|---:|---:|
+| Bulk load | 18.3 | 12.7 | 1.44× |
+| Session lookup (1 connection) | 15,213 | 13,359 | 1.14× |
+| Session lookup (16) | 97,137 | 82,124 | 1.18× |
+| Durable insert (1) | 4,032 | 3,738 | 1.08× |
+| Durable insert (16) | 23,775 | 23,222 | 1.02× |
+| Durable upsert (8) | 14,282 | 14,713 | 0.97× |
+| Unlogged upsert (8) | 55,216 | 52,802 | 1.05× |
+| Mailbox page | 12,616 | 12,011 | 1.05× |
+| Flag update by key | 7,939 | 3,671 | 2.16× |
+| Transfer transaction | 6,861 | 5,806 | 1.18× |
+| Count over 5,000 rows | 457 | 194 | 2.36× |
+| Full-text search | 6,926 | 1,357 | 5.10× |
+| Transfer, one account | 1,301 | 1,292 | 1.01× |
+| Transfer as one request | 14,178 | 10,730 | 1.32× |
+| Same, one account | 13,048 | 2,347 | 5.56× |
+
+Memory idle 4.3 MB against 46.3; at most 89.8 MB against 158.5; CPU
+for the run 61 s against 136; data on disk 929 MB against 1,152. It
+is one run on a machine shared with other work, where the same
+workload moves by a tenth between runs: the ratios near one say
+"level", and are not a lead. The table at the top of this document
+is from a quieter machine and remains the one to quote.
+
 ## Running it
 
 ```sh
