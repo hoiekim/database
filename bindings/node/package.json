@@ -1,6 +1,6 @@
 {
   "name": "@hoie/database",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "A small database with a typed client and no SQL, held in the application's process",
   "keywords": [
     "database",
