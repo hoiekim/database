@@ -1056,7 +1056,7 @@ mod tests {
         assert!(made() > 4, "{} merges were made", made());
     }
 
-    // R-O2
+    // R-O5
     #[test]
     fn the_checkpointer_looks_only_while_a_database_has_a_checkpoint_to_wait_for() {
         // A log of any length is a long one: a checkpoint is due as soon
@@ -1090,7 +1090,9 @@ mod tests {
         let def = TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]);
         txn.ddl(&Ddl::CreateTable { def, if_not_exists: false }, None).unwrap();
         txn.commit().unwrap();
-        assert!(db.checkpoint_pending());
+        // (Nothing is asserted of the database between the commit and
+        // the checkpoint: the thread was woken inside the commit, and may
+        // have made the checkpoint before this one runs again.)
         let started = Instant::now();
         while db.checkpoint_pending() {
             assert!(started.elapsed() < Duration::from_secs(20), "a commit did not wake the checkpointer: {}", db.stats());
@@ -1102,6 +1104,7 @@ mod tests {
         assert!(sleeps(), "the checkpointer goes on looking after the last checkpoint was made");
     }
 
+    // R-O2
     #[test]
     fn a_database_is_taken_out_only_by_whoever_holds_that_very_database() {
         let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions::default(), None).unwrap();

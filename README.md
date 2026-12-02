@@ -108,7 +108,7 @@ the medians:
 
 | | this | Postgres 16 |
 |---|---:|---:|
-| Memory idle | 3.7 MB | 46.0 MB |
+| Memory idle, the benchmark connected (to Postgres, by 16 processes) | 3.7 MB | 46.0 MB |
 | Memory after the run | 51 MB | 158 MB |
 | CPU for the whole run | 59 s | 138 s |
 | Data files on disk | 940 MB | 1,163 MB |
@@ -197,7 +197,7 @@ What each takes besides time, on the same six workloads:
 | | this, embedded | SQLite | this, server | Postgres 16 |
 |---|---:|---:|---:|---:|
 | What it adds to a program; or what is installed | 2.4 MB | 2.0 MB | 3.2 MB | 48 MB |
-| Memory when idle | 3.5 MB | 2.8 MB | 3.7 MB | 26 MB |
+| Memory when idle, nothing connected | 3.5 MB | 2.8 MB | 2.8 MB | 26 MB |
 | Most memory held during the workloads | 17 MB | 52 MB | 15 MB | 66 MB |
 | CPU for a lookup | 3.2 µs | 4.0 µs | 24.5 µs | 31.9 µs |
 | CPU for a transaction of several statements | 107 µs | 58 µs | 193 µs | 230 µs |

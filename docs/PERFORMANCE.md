@@ -1106,7 +1106,7 @@ How each figure was taken:
 | The smallest database on disk | 32 kB | 32 kB | 8 kB | 40 MB, an empty cluster |
 | Threads when idle | 7 | 2, beside the application's | none | 6 processes |
 | Context switches a second when idle | 0 | 0 | 0 | 9 to 10 |
-| Memory when idle | 3.7 MB | 3.5 MB | 2.8 MB | 26.3 MB |
+| Memory when idle, nothing connected | 2.8 MB | 3.5 MB | 2.8 MB | 26.3 MB |
 | Memory for each connection held open | 11.6 kB | a session, 400 bytes | a page cache of its own, 2 MB when full | 1.1 MB |
 | Memory after the six workloads | 12.6 MB | 17.3 MB | 10.1 MB | 66.3 MB |
 | Most memory held during them | 14.7 MB | 17.3 MB | 51.9 MB | 66.3 MB |
@@ -1135,11 +1135,13 @@ How to read the rows:
   proportional size of that small program with its database open; of
   it the program's own pages, read from its file, are 2.6 MB for this
   database.
-- **The server's 3.7 MB when idle** is as the benchmark reads it before
-  its first request. Before anything has connected it is 2.7 to 2.9
-  MB, of which 1.9 MB is the binary's own pages (read from the file,
-  and given back when memory is short) and 0.4 MB is memory the server
-  allocated.
+- **The server's 2.8 MB when idle** is before anything has connected:
+  2.7 to 2.9 MB over its starts, of which 1.9 MB is the binary's own
+  pages (read from the file, and given back when memory is short) and
+  0.4 MB is memory the server allocated. As the benchmark reads it
+  before its first request, with its client connected, it is 3.7 MB,
+  which is the figure of "Where it stands"; Postgres's 46 MB there is
+  with the benchmark's sixteen connections open.
 - **Postgres** is started as the benchmark starts it, with
   `shared_buffers=64MB` and nothing connected; the benchmark's sixteen
   connections are sixteen more processes and 18 MB. Its nine or ten
@@ -1667,9 +1669,9 @@ The ranges are across the runs. `bench --connections` and `BENCH_TLS=1`
 benchmark built with `--features database-bench/tls`.
 
 That table is of the day TLS was added. Since the server is built as
-one unit ("Footprint") every size in it is smaller, and what TLS adds
-is what it added: built with `tls` the binary is 4,945,144 bytes where
-the ordinary build is 3,200,752, so 1.7 MB larger; it holds 4.5 MB when
+one unit ("Footprint") every size in it is smaller, and so is what TLS
+adds: built with `tls` the binary is 4,945,144 bytes where the ordinary
+build is 3,200,752, so 1.7 MB larger where it was 2.1; it holds 4.5 MB when
 idle and 5.3 MB once it serves a certificate; and an open connection
 costs it 11.6 kB in the clear and 19.5 kB under TLS, still 8 kB more.
 
