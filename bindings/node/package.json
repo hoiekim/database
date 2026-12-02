@@ -39,12 +39,6 @@
   "dependencies": {
     "@hoie/database-client": "file:../../clients/typescript"
   },
-  "optionalDependencies": {
-    "@hoie/database-darwin-arm64": "0.1.0",
-    "@hoie/database-darwin-x64": "0.1.0",
-    "@hoie/database-linux-arm64-gnu": "0.1.0",
-    "@hoie/database-linux-x64-gnu": "0.1.0"
-  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.6.0"
