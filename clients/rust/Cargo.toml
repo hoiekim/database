@@ -18,7 +18,7 @@ include = ["/src", "/README.md", "/LICENSE"]
 tls = ["dep:rustls", "dep:tokio-rustls"]
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.1" }
+database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.2" }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
 serde_json.workspace = true
 rustls = { workspace = true, optional = true }

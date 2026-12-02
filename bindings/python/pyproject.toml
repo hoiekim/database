@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "hoie-database"
-version = "0.1.1"
+version = "0.1.2"
 description = "A small database with a typed client and no SQL, held in the application's process"
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,7 +16,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 requires-python = ">=3.9"
-dependencies = ["hoie-database-client ~= 0.1.1"]
+dependencies = ["hoie-database-client ~= 0.1.2"]
 
 [project.urls]
 Homepage = "https://github.com/hoiekim/database/tree/main/bindings/python#readme"
