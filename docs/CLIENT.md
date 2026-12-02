@@ -30,9 +30,9 @@ tried before it is used, so a server restart is not seen; and one that
 was answered `Unavailable` is not kept, since the database it was
 opened on is no longer there to be used through it: dropped, restored
 over, or moved to another server. That request fails, and the next has
-a new connection to the same host, which on a cluster is a name that
-leads to wherever the database now is (`OPERATIONS.md`, "On
-Kubernetes"). A write that fails with `Unavailable` was not made, and
+a new connection to the same host, which in a cluster is the router,
+and leads to wherever the database now is (`OPERATIONS.md`, "A
+cluster"). A write that fails with `Unavailable` was not made, and
 can be made again.
 
 An application on the server's own host can connect through the
@@ -787,19 +787,26 @@ dropped or the process dies. It occupies one pooled connection.
 
 ## Several servers
 
-A client is given one host and talks to one server. Where there are
-several servers, as shards (`OPERATIONS.md`, "On Kubernetes"), each
-database is on one of them and has a name that leads there, and the
-client is given that name: nothing in the client knows of shards. No
-query and no transaction reaches two databases, on one server or on
-two.
+A client is given one host and talks to one server. In a cluster
+(`OPERATIONS.md`, "A cluster") that host is the cluster's router, and
+nothing in the client knows there is more than one server behind it.
+Under TLS the router has to be told which database a connection is
+for before it can read the greeting, and reads it from the name the
+client asks the server to prove: give `tls_name=db-<database>.<the
+cluster's domain>` beside `tls_ca`.
 
-`move_database(&source, &destination, name)` moves a database from one
-server to another, given a client on each with its administrator's
-password, and is what `database move` runs. `source.admin().hold(name)`
-is its first step by itself: a guard, for as long as which the database
-takes no write. `OPERATIONS.md`, "Moving a database to another server",
-has what a move guarantees and what an application sees of it.
+A database that nobody was using is restored on a server by its first
+connection, which waits for that: `connect_timeout` should allow for
+it. No query and no transaction reaches two databases, on one server
+or on two.
+
+With the client's `cluster` feature: `move_database(&source,
+&destination, name)` moves a database between two servers that share
+nothing, given a client on each with its administrator's password,
+and is what `database move` runs; `admin().hold(name)` is its first
+step by itself; `admin().attach(name, force)` and
+`admin().detach(name)` ask a server of a cluster to have a database
+or to let it go.
 
 ## Not here
 

@@ -985,6 +985,8 @@ database's own password is answered `AccessDenied`.
 | 19 | Archive | `history str, commits bool` | `Text`: a report. From version 8 |
 | 20 | Recover | `from str, to Moment, target str, replace bool, password str` | `Text`: what was restored. From version 8 |
 | 21 | Hold | `name str` | `Ok`. From version 9 (see "Holding a database") |
+| 22 | Attach | `name str, force bool` | `Ok`. From version 9 (see "A cluster") |
+| 23 | Detach | `name str` | `Ok`. From version 9 |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1022,6 +1024,39 @@ the server's `lock_wait`. A database that is already held is
 `Unavailable`; one that does not exist, `NotFound`. A connection holds
 one database at a time. A hold is kept in memory only: a server that
 restarts holds nothing, and its connections are gone too.
+
+### A cluster
+
+`Attach` and `Detach` are for a server that is one of a cluster
+(`OPERATIONS.md`, "A cluster"); any other answers `InvalidRequest`.
+
+- `Attach` has the named database on the server asked, restored from
+  the archive the cluster shares if it is not there. `Ok` once it is.
+  If the cluster's record gives it to another server: `Unavailable`,
+  naming that server, unless `force`, which takes it as the archive
+  has it. `NotFound` if the cluster has no such database.
+- `Detach` lets the named database go from the server asked: it takes
+  no write from then, all of it is handed to the archive, and its
+  files are removed. `Ok` once the cluster's record says no server
+  has it. `NotFound` if the server does not have it. Connections to
+  it are answered `Unavailable` from then on.
+
+A cluster needs nothing else of the protocol. A greeting for a
+database that the server asked does not have, and that the cluster's
+record gives to it or to nobody, is answered once the server has
+restored it; one for a database that another server has is answered
+`Unavailable`, and the client connects again through the router.
+`ListDatabases`, `CreateDatabase`, `DropDatabase` and `SetPassword`
+mean the cluster's databases, wherever they are.
+
+The router (`database route`) is not a party to the protocol. It
+reads one frame, the greeting, to learn the database, and sends it on
+unchanged; or under TLS reads the `server_name` of the client's first
+message, `db-<database>.<domain>`, and sends that on unchanged. If no
+server can be reached for a connection that greeted in the clear, the
+router itself answers the greeting with an `Unavailable` error; under
+TLS it closes the connection.
+
 
 ### Roles
 
@@ -1208,7 +1243,7 @@ takes nothing away:
 | 6 | The admin requests about roles, 12 to 17 (see "Roles") |
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
-| 9 | The admin request `Hold` (21) |
+| 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
 
 **What the server does today.** It speaks versions 2 to 9. It answers a
 `Hello` that names a version in that range with its own, 9, and refuses
@@ -1228,7 +1263,8 @@ those after it:
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
-  `Archive` or `Recover` 8, and one that sends `Hold` 9.
+  `Archive` or `Recover` 8, and one that sends `Hold`, `Attach` or
+  `Detach` 9.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1273,8 +1309,10 @@ takes version 7, or is served by a server set to choose for no query.
 **Version 8** adds three admin requests, about the archive of the log,
 and changes nothing a client of an earlier version sends or reads.
 
-**Version 9** adds one admin request, `Hold`, and changes nothing a
-client of an earlier version sends or reads. What such a client may now
+**Version 9** adds three admin requests, `Hold`, `Attach` and
+`Detach`, and changes nothing a client of an earlier version sends or
+reads. A server built without its `cluster` feature reads all three
+and answers each `InvalidRequest`, saying so. What such a client may now
 be told is not new to it: `Unavailable`, which every version has, for a
 write to a database that is being moved.
 

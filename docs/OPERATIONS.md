@@ -24,8 +24,17 @@ database base [name...]              write a base of each database to the archiv
 database archive [name] [--commits]  verify the archive; with --commits, list every commit
 database recover <name> [--to <moment>] [--as <name>] [--replace]
                                      restore a database from the archive as it stood at a moment
+```
+
+In a build with the `cluster` feature (see "A cluster"), also:
+
+```text
 database move <name> --to <host[:port]>
                                      move a database to another server
+database route                       run a cluster's router
+database attach <name> [--force]     have a database of the cluster on this server
+database detach <name>               let one go from this server, to the cluster's archive
+database where                       every database of the cluster, and where it is
 ```
 
 ## The server
@@ -239,51 +248,212 @@ network and do not publish the port beyond loopback. For anything else,
 see "TLS": mount the certificate and its key into the container and
 name them in `DATABASE_TLS_CERT` and `DATABASE_TLS_KEY`.
 
-## On Kubernetes
+## A cluster
 
-`deploy/kubernetes/` runs several servers on a cluster, each with
-databases of its own. Each server is a **shard**.
+Several servers that share one archive, and a router in front of them.
+It is a build of its own, as TLS is, and a server on its own has none
+of it:
 
-**What a shard holds is whole databases.** Every database is on exactly
-one shard, with its one writer, its log and its files, and nothing
-spans two: no query, no transaction, no table. So everything this
-document and `DURABILITY.md` say of a server is true of each shard, and
-an application sees the database it always saw. What shards add is room
-for more databases than one server should hold, and a way to put a busy
-database on a server apart from the others. They do not make one
-database larger than one server, and **they do not make anything more
-available**: there is no second copy of a database on another shard.
-While a shard's pod is down, its databases cannot be reached, and they
-are back when the pod is back on its volume ("When a pod dies", below).
+```sh
+cargo build --release -p database-server --features cluster        # or tls,cluster
+docker build --build-arg FEATURES=tls,cluster -t database:tls-cluster .
+```
+
+**A database is on one server at a time, or on none.** It has its one
+writer, its log and its files, as on a single server, and nothing spans
+two databases. What a cluster adds is that the server is not fixed:
+
+- A database **nobody is using is on no server**. All of it is in the
+  archive, and it costs no memory, no processor and no connection
+  anywhere.
+- The **first connection to it wakes it**: a server restores it from
+  the archive and serves it. The client waits for that and notices
+  nothing else.
+- After `DATABASE_IDLE_SECONDS` (300) without a connection it **goes
+  back** to the archive.
+- A **server that stops lets go** of every database it has, and the
+  others take them up as they are asked for. So servers are added and
+  taken away at will, and a new image is rolled out without any
+  database waiting for its server to come back.
+
+What a cluster does **not** add is a second copy of a database that is
+in use. Its newest commits are on the disk of the server that has it
+until their log file reaches the archive, at most
+`DATABASE_ARCHIVE_SECONDS` (60) later. "When a server dies", below, says
+what follows from that.
 
 ```text
-deploy/kubernetes/database.yaml        the shards: a StatefulSet, the Service that names its pods, a disruption budget
-deploy/kubernetes/kustomization.yaml   for `kubectl apply -k`, to set a namespace, an image, a number of shards
-deploy/kubernetes/shards.sh            where each database is: create, move, drop, list, sync
+database serve      with DATABASE_CLUSTER: a server of the cluster
+database route      the router: the one address clients connect to
+database where      every database of the cluster, and the server that has it
+database attach <name> [--force]     have a database on this server
+database detach <name>               let a database go from this server
 ```
 
-### Bringing the shards up
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_CLUSTER` | (none) | the **catalog**: a directory every server and router of the cluster mounts. Setting it makes a server one of the cluster |
+| `DATABASE_ARCHIVE` | (required) | the archive, which the cluster's servers share: it is where every database is kept |
+| `DATABASE_NODE` | (required) | this server's address as the routers and the other servers reach it, `host:port` |
+| `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no connection before it goes back to the archive; `0`: never by itself |
 
-The image is the one of "In a container", built with TLS, under the
-name your cluster pulls it by:
+A server built without the feature and given `DATABASE_CLUSTER` does
+not start, and says how it is built with.
+
+### The shared directory
+
+The archive and the catalog are on storage that every server and
+router mounts and writes: a file system on the network. The catalog
+holds one small record for each database (the server it is on, the
+history in the archive that holds it, its password's hash) and a file
+for each server.
+
+A record is never changed, only replaced by the next, and the next is
+made by a hard link, which the file system refuses if another was
+first. That is all the coordination there is: two servers cannot both
+take a database, and two routers cannot place it differently. It asks
+two things of the file system: that a hard link to a name that exists
+fails, and that a file is seen by whoever lists its directory after it
+was made. NFS (from version 3), CephFS and their like do both. A
+bucket mounted as a file system (s3fs, gcsfuse) does neither, and must
+not be used.
+
+Nothing here expires and nothing is locked, so no clock and no timeout
+decides who has a database. A server that dies in the middle of
+anything leaves a record that says what it was doing, and finishes or
+undoes it when it is back.
+
+### The router, and how a client connects
+
+`database route` listens on `DATABASE_LISTEN` and needs only
+`DATABASE_CLUSTER`. It reads the first bytes of each connection for the
+database it is for, finds in the catalog the server that has it (or
+gives it to the server with the fewest, if none has), connects there,
+and from then on copies bytes each way.
+
+- **In the clear**, the database is the one the greeting names. The
+  URL is a single server's: `database://shop:<password>@<router>:5454`.
+- **Under TLS**, the database is in the name the client asks the
+  server to prove, which TLS sends before anything is encrypted:
+  `db-<database>.<anything>`. The client names it with `tls_name`:
+
+  ```text
+  database://shop:<password>@database.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem&tls_name=db-shop.shards.svc.cluster.local
+  ```
+
+  The servers' certificate is for `*.<the rest of that name>`, so one
+  certificate serves every database. The router **ends no TLS**: the
+  client proves the server itself, through the router, and the router
+  holds no key and reads no password and no row. A name that is not a
+  database's (`database.shards...`, or none) is a connection for no
+  database in particular, and goes to any server: that is how an
+  administrator's connection reaches the cluster.
+
+The three clients connect so as they are: none knows of a cluster. A
+router keeps nothing of its own, so any number run side by side behind
+one address, and one that dies takes its connections with it and
+nothing else. What the name in a TLS connection decides is only where
+it goes. What it may do there is decided by the greeting, at the
+server, as ever.
+
+**A database is not woken by whoever does not hold its password.** The
+router gives it to a server without knowing who asks; the server
+checks the greeting's password against the hash in the catalog before
+it reads anything from the archive. (A role's password is in the
+database itself, and is checked once it is there: a connection as a
+role wakes the database it names.)
+
+### Administering it
+
+Every command of a single server is run beside any server of the
+cluster, or through the router with the administrator's password, and
+means the cluster:
 
 ```sh
-docker build --build-arg FEATURES=tls -t registry.example.com/database:tls .
-docker push registry.example.com/database:tls
+database create shop            # on the server asked; the name is taken for the whole cluster
+database list                   # every database of the cluster
+database where                  # and where each is
+database drop shop              # on the server that has it, or from the archive if none has
+database password shop
 ```
 
-The shards need two Secrets: the administrator's password, the same for
-all of them, and a certificate, which they share. The certificate is for
-every name in the namespace's DNS that leads to a shard: each shard's
-own, `database-0.database.<namespace>.svc.cluster.local`, and each
-database's, `db-<name>.<namespace>.svc.cluster.local`. Two wildcards
-cover both. With OpenSSL, for a namespace `shards` (an authority as in
-"TLS", then):
+`dump`, `check`, `stats`, `checkpoint`, `base` and the commands about
+roles are about the databases the server asked has at that moment.
+A `restore`, and a `recover --as`, enter what they make in the catalog,
+and are refused a name the cluster already has. `database move`, from
+a server on its own to a server of the cluster, is how a database is
+brought in.
+
+`database detach shop` lets a database go from the server that has it:
+its connections are told `Unavailable` at their next request, connect
+again, and it wakes on the server with the fewest. That is also how
+one is moved off a busy server by hand.
+
+### What an application sees
+
+- **A database that was asleep**: its first connection takes as long
+  as restoring it from the archive takes, which grows with its size
+  ("What it costs", `PERFORMANCE.md`). Give `connect_timeout` room for
+  the largest database that may sleep, or set `DATABASE_IDLE_SECONDS`
+  to `0` for a cluster whose databases should never sleep.
+- **A database let go while it was in use** (its server stopped, or
+  `detach`): each open connection is answered `Unavailable` once, and
+  the three clients open a new one by themselves, which finds or wakes
+  it elsewhere. A request that failed so was not carried out. Nothing
+  that was acknowledged is lost on the way: a database is handed to
+  the archive whole, and holds no writes while it is.
+- **A server that died**: connections fail until it is back (below).
+
+### When a server dies
+
+- **Stopped in good order** (`SIGTERM`: a new image, a scaling down, a
+  drained node): it lets its databases go and the others take them up.
+  Nothing waits for it and nothing is left on its volume.
+- **Killed, or its node lost**: its databases stay its own. Their
+  newest commits are on its volume and nowhere else, so no other
+  server takes them. When the server is back on its volume it replays
+  its log and has every commit it acknowledged. Until then its
+  databases cannot be reached: the router answers that their server
+  does not answer. The other servers and their databases are not
+  touched.
+- **Gone for good**, with its volume: an administrator gives its
+  databases to another server, each as the archive has it.
+
+  ```sh
+  database attach shop --force
+  ```
+
+  What the lost server committed in its last `DATABASE_ARCHIVE_SECONDS`
+  is not in it, and the server logs that it was taken by force. This
+  is never done by itself.
+- **Back after its databases were taken by force**: it does not serve
+  the copies it has. It hands each to the archive, as a history of its
+  own with every commit that server made, removes its files, and says
+  in its log under which name it is to be had
+  (`database recover <history> --as <name>`). So a forced takeover
+  that turns out to have been hasty has lost nothing: both lines of
+  the database exist, and a person decides between them.
+
+Nothing here should be read as high availability. A database that
+must stay up through the loss of the server that has it needs a second
+copy kept current, which this server does not have (`REQUIREMENTS.md`,
+"What is left out").
+
+### On Kubernetes
+
+`deploy/kubernetes/database.yaml` is a cluster: a claim for the shared
+volume, the routers behind a Service, the servers as a StatefulSet
+with a small volume each, and an autoscaler for their number.
 
 ```sh
+docker build --build-arg FEATURES=tls,cluster -t registry.example.com/database:tls-cluster .
+docker push registry.example.com/database:tls-cluster
+
+# A certificate for every database's name in the namespace, from an
+# authority of your own ("TLS"):
 openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -subj "/CN=database" -keyout tls.key -out tls.csr
-printf "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:*.shards.svc.cluster.local,DNS:*.database.shards.svc.cluster.local\n" > tls.ext
+printf "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:*.shards.svc.cluster.local\n" > tls.ext
 openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 -extfile tls.ext -out tls.pem
 
 kubectl create namespace shards
@@ -291,275 +461,74 @@ kubectl -n shards create secret tls database-tls --cert=tls.pem --key=tls.key
 kubectl -n shards create secret generic database-admin \
   --from-literal=password="$(head -c 32 /dev/urandom | base64 | tr -d '/+=')"
 kubectl -n shards apply -f deploy/kubernetes/database.yaml
-kubectl -n shards rollout status statefulset/database
+
+kubectl -n shards exec -i database-0 -c database -- sh -c \
+  'IFS= read -r DATABASE_PASSWORD && export DATABASE_PASSWORD && database create shop' <<< "$SHOP_PASSWORD"
 ```
 
-(Set the image's name in `database.yaml`, or in `kustomization.yaml`
-and apply with `-k`.) A Secret of that shape is also what cert-manager
-writes for a `Certificate` with those two names. What the manifest
-decides, and what it leaves to the cluster:
-
-- **Three shards**, `database-0` to `database-2`, started and stopped
-  independently of each other. `replicas` is the number of shards.
-- **Two volumes for each shard**, claimed from the cluster's default
-  storage class: `/data`, 10 GiB, and `/archive`, 20 GiB, for the log
-  beyond its checkpoints ("Restoring to a moment"). Size them for your
-  data before the first `apply`: a claim's size is not changed by
-  editing the StatefulSet. The volumes are `ReadWriteOnce`, and two
-  pods never share one: a server takes its data directory for itself
-  ("The server"). They outlive the pod, a scaling down and the
-  StatefulSet itself; only deleting a claim removes data.
-- **TLS, and nothing in the clear.** Passwords cross the cluster's
-  network, which other tenants of the cluster may share. A shard whose
-  Secret is missing does not start.
-- **Probes** are `database ping`, as the image's health check is: a
-  shard is ready once every database on it is recovered. A shard that
-  answers nothing for a minute is restarted.
-- **Stopping** sends `SIGTERM`: requests in flight finish, a checkpoint
-  is written, and the next start has nothing to replay. The pod is
-  given a minute for it.
-- **Memory** is requested at 128 MiB and limited at 192 MiB, for the
-  default cache ("Memory"). Raise both with `DATABASE_CACHE_MB`.
-- The server runs as user 1000 with a read-only root file system, no
-  capabilities and no token for the cluster's API, which it never
-  calls.
-- **Not set here:** a NetworkPolicy, since which pods may reach port
-  5454 is yours to say; a storage class; anything that spreads the
-  shards over zones beyond a preference for different nodes.
-
-### Databases
-
-A database is created on one shard and reached by a name of its own:
-
-```sh
-export DATABASE_PASSWORD=$(head -c 32 /dev/urandom | base64 | tr -d '/+=')
-deploy/kubernetes/shards.sh -n shards create shop
-```
+An application in the cluster then connects with
 
 ```text
-shop: created on shard 0
-database://shop:<password>@db-shop.shards.svc.cluster.local:5454
+database://shop:<password>@database.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem&tls_name=db-shop.shards.svc.cluster.local
 ```
 
-It goes to the shard with the fewest databases, or to the one named
-with `--on <shard>`; a shard is its number. The application's URL is
-that line with the password, and how it knows the server, which is the
-authority's certificate (`ca.pem`, mounted from a ConfigMap, say):
+in any of the three clients (the Rust one with its `tls` feature).
+What the manifest decides, and what it leaves to you:
 
-```text
-Rust        Client::connect_url("database://shop:<password>@db-shop.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem")
-TypeScript  Client.connect("database://shop:<password>@db-shop.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem")
-Python      Client.connect("database://shop:<password>@db-shop.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem")
-```
+- **The shared volume must be `ReadWriteMany`**, of a class that is a
+  real file system ("The shared directory"). The manifest names none:
+  set `storageClassName` on the `database-shared` claim. It holds
+  every database of the cluster and their history, so it is the thing
+  to size, to back up and to keep.
+- **Each server's own volume** holds only the databases it has at the
+  moment. It matters when a server is killed: what it had not yet
+  handed to the archive is there.
+- **Servers** start at two and are scaled between one and eight by
+  processor use. Take the autoscaler out to set the number yourself
+  (`kubectl scale statefulset database`). Scaling down stops the
+  highest-numbered server, which lets its databases go first.
+- **Routers** are two, and stateless. They use about 2 MB each.
+- **TLS, and nothing in the clear**, at the servers. The routers pass
+  it through.
+- **A minute's grace becomes two** for a server that stops: it hands
+  every database it has to the archive, a checkpoint each.
+- **Not set here:** a NetworkPolicy; the storage classes; a way for
+  clients outside the cluster to reach the router (a LoadBalancer or
+  an Ingress that passes TCP through, with a DNS name under which
+  `db-<name>` resolves or is given as `tls_name`).
 
-The Rust client needs its `tls` feature. Give the name in full: the
-short forms a pod can also resolve (`db-shop`, `db-shop.shards`) are
-not names the certificate is for, and a client refuses them, unless it
-is told the full one with `&tls_name=`.
-
-**Routing is the cluster's DNS, and nothing else.** `db-shop` is a
-Service of type `ExternalName`: a name that leads to the name of the
-shard's pod. A client resolves it and connects to that shard directly,
-as it would to a single server. There is no router between the two, no
-list of shards in any client, and no request that a shard passes on.
-The three clients are the ones a single server has.
-
-**Where a database is, is written in one place: the shard that has
-it.** The names are made from that, by `shards.sh`, and can be made
-again at any time:
-
-```sh
-deploy/kubernetes/shards.sh -n shards list     # every database, its shard, and whether its name leads there
-deploy/kubernetes/shards.sh -n shards sync     # make every name lead to the shard that has the database
-```
-
-`sync` asks each shard what it holds (`database list`, in its pod) and
-sets the names to match: it gives a name to a database that has none
-(one restored from a dump, or created with `database create` in a
-pod), points a name that leads elsewhere at the right shard, and removes
-the name of a database no shard has. It is safe to run at any time and
-again, and it is what puts things right after any command here that was
-cut short. While a shard does not answer, `sync` leaves alone every
-name whose database it cannot find, since that shard may have it, and
-`create` creates nothing, since that shard may have the name.
-
-A database's name is part of a name in DNS here: `a-z`, `0-9` and `-`,
-at most 60, and no `-` at either end. One that a server allows and DNS
-does not (`my_shop`) gets no name; `sync` says so, and it is reached at
-its shard's own name, which changes if it is moved.
-
-The other commands are run in a shard's pod, as on any server:
-
-```sh
-kubectl -n shards exec database-0 -c database -- database stats
-kubectl -n shards exec database-0 -c database -- database role grant shop reporting read
-```
-
-### Adding a shard, and moving a database
-
-```sh
-kubectl -n shards scale statefulset database --replicas=4
-kubectl -n shards rollout status statefulset/database
-deploy/kubernetes/shards.sh -n shards move shop 3
-```
-
-A new shard is empty. Databases created from then on go to it, as the
-one with the fewest, and existing ones stay where they are until they
-are moved: nothing rebalances by itself.
-
-`move` runs `database move` in the pod of the shard that has the
-database ("Moving a database to another server" has what that
-guarantees), and then points the database's name at the new shard.
-What an application sees, with any of the three clients:
-
-1. While the database is copied, its writes fail with `Unavailable`,
-   and its reads are answered. This lasts as long as a dump and a
-   restore of the database.
-2. From the moment the old shard has dropped it until the name leads to
-   the new one, every request fails: first with `Unavailable` on the
-   connections that were open, then with `AccessDenied` from the old
-   shard, which no longer has it. The script points the name at once;
-   clients follow when the cluster's DNS stops giving the old answer.
-   How long that is, is the cluster's to say: CoreDNS keeps such an
-   answer for five seconds unless set otherwise.
-3. Then requests are answered by the new shard. The client that was
-   connected carries on by itself: it does not need to be made again,
-   and the application does not need a restart.
-
-An application that should not show those failures to its users runs
-its writes again when they fail so. Nothing acknowledged before, during
-or after is lost, and a write that failed was not made.
-
-If `move` is cut off, `list` shows where the database is and `sync`
-points its name there. The one state `sync` will not settle by itself
-is a database on two shards, which is left by a move cut off at its very
-last step, and by nothing else: it says which shard the name leads to,
-which is the one applications were writing to, and leaves the choice
-of what to drop to you.
-
-**Taking a shard away.** A StatefulSet removes its highest-numbered
-pod. Move that shard's databases to the others first, see with `list`
-that it holds none, then scale down:
-
-```sh
-deploy/kubernetes/shards.sh -n shards move shop 0
-deploy/kubernetes/shards.sh -n shards list
-kubectl -n shards scale statefulset database --replicas=3
-```
-
-Its volumes are kept, with whatever was on them. A shard scaled away
-with databases still on it has lost nothing: they cannot be reached
-until it is scaled back.
-
-### When a pod dies
-
-There is one copy of each database, on its shard's volume. So:
-
-- **A pod that is killed or restarted** (out of memory, a node
-  rebooted, a new image) comes back under its name on its volumes. The
-  server replays its log, and every commit it acknowledged is there
-  ("The server", `DURABILITY.md`). Meanwhile the databases of that
-  shard cannot be reached: connections fail, and a client opens new
-  ones by itself once the pod answers. The other shards are not
-  touched.
-- **A node that is lost** takes its shards with it until their pods run
-  elsewhere. Kubernetes does not start a StatefulSet's pod a second
-  time while the first may still be running, so a node that only
-  stopped answering holds its shards until it is back or is removed
-  from the cluster. Whether the pod can then start on another node is
-  the storage class's doing: a volume on the network follows it, a
-  volume that is a disk of the node does not.
-- **A volume that is lost** is the database lost, as far as that shard
-  goes. What is left is the shard's archive, if that is on other
-  storage than the data and survived: every commit up to the last log
-  file it was handed, at most a minute before the loss ("How far behind
-  the archive is"). And the last dump.
-- **A new image** (`kubectl set image`, or a changed manifest) restarts
-  one shard at a time, the highest first, each once the one before
-  answers. Each shard's databases are away for its restart: a
-  checkpoint on the way down and a start with nothing to replay.
-  The command in one shard's pod greets the other shard as a client
-  of its own build does, and a server refuses a client newer than
-  itself (`PROTOCOL.md`, "Versions"): move databases before a change
-  of image or after it, not while some shards have the new one and
-  some the old. A move to an older shard fails before anything is
-  held.
-
-Nothing here should be read as high availability. A database that must
-stay up through the loss of a node needs a second copy that is kept
-current, and this server does not have one (`REQUIREMENTS.md`, "What is
-left out").
-
-### Backup, and the archive
-
-Each shard is backed up as a server is. A dump of every shard:
-
-```sh
-for shard in 0 1 2; do
-  kubectl -n shards exec database-$shard -c database -- database dump | gzip > shard-$shard.dump.gz
-done
-```
-
-A dump is of the databases one shard held at that moment, and can be
-restored on any shard that has none of their names; `sync` then gives
-them their names:
-
-```sh
-gunzip < shard-1.dump.gz | kubectl -n shards exec -i database-1 -c database -- database restore
-deploy/kubernetes/shards.sh -n shards sync
-```
-
-Each shard keeps its own archive, on its `/archive` volume, and
-`database recover` is run in the pod of the shard whose archive holds
-the moment:
-
-```sh
-kubectl -n shards exec database-1 -c database -- database archive shop --commits
-kubectl -n shards exec database-1 -c database -- database recover shop --to 2026-11-25T12:03:07Z --replace
-```
-
-A database that was moved has its past in two archives: up to the move
-in that of the shard it left, where its history ended and is kept for
-as long as the archive keeps (a week), and from the move on in that of
-the shard it is on. A moment before the move is restored on the shard
-it left, under a name that is free on every shard (`--as`), followed by
-`sync`.
-
-The archive volume is claimed from the same storage class as the data.
-Where that puts both on one disk, the archive protects against a
-mistake (a table emptied, a database dropped) and not against the
-disk: give the `archive` claim a class of its own for that, or keep
-dumps elsewhere.
+**Backup** is the shared volume: it holds every database, awake or
+asleep, up to the last log file handed over, and `database recover`
+restores any of them to any moment the archive keeps ("Restoring to a
+moment"), run beside any server. `database dump` on a server writes
+the databases that server has at that moment, so for a dump of the
+whole cluster dump each server, or attach what is asleep first.
 
 ### What of this was run, and where
 
-- **Against real servers**, by the tests (`README.md` lists them): the
-  hold, the move and what clients see of it, a move under load, a move
-  that fails at each step it can, the archive of a shard a database
-  left, the certificate of "Bringing the shards up" for a shard's name
-  and a database's, and `shards.sh` itself, with a stand-in for
-  `kubectl` that runs the real command beside real servers and keeps
-  the names as files.
-- **In Docker**, by hand: three containers of the image's last stage
-  with the pod's settings (user 1000, a read-only root file system, no
-  capabilities, the 192 MiB limit, a volume each for `/data` and
-  `/archive`, the certificate mounted as a Secret is); `database ping`
-  as the probe; a database created, written to through TLS by its
-  cluster name, moved from one container to another by the other's
-  name; a container killed and started again with its rows; a stop
-  that checkpoints and exits 0; a certificate replaced the way a
-  kubelet replaces a Secret's files, and served without a restart.
-- **Against the Kubernetes 1.34 schemas**: `database.yaml` and the
-  Service `shards.sh` writes are valid.
-- **Not on a cluster.** The manifests have not been applied to one, and
-  `shards.sh` has not run against a real `kubectl`: where this was
-  written, a cluster's node could not start a container. So what a
-  cluster does with these objects is taken from its documentation and
-  not seen: that a pod returns to its volume, that the probes gate
-  readiness as written, that an `ExternalName` is followed and how
-  soon a changed one, that a Secret's volume gets the group the pod
-  runs as. Bring the shards up on a cluster that holds nothing yet,
-  and move a database there, before trusting it with one that matters.
+- **Against real servers and a real router**, by the tests
+  (`README.md` lists them): a database let go when idle and woken by a
+  connection, in the clear and under TLS; not woken by a wrong
+  password; databases spread over servers; two servers asked for one
+  database at once, and two creating one name at once; writers that
+  carry on through servers stopping under them, with every
+  acknowledged commit accounted for; a server killed, back, taken from
+  by force, and back again; the commands; the catalog's records under
+  contention.
+- **On one machine's file system.** The shared directory in those
+  tests is a local directory. That a network file system keeps the two
+  promises the catalog needs is taken from its documentation and was
+  not seen. Before trusting a cluster on one, run the tests' own
+  check on it: sixteen processes linking the same name, of which one
+  must succeed (`cargo test -p database-server --features cluster
+  a_record_is_replaced`, with `TMPDIR` on the mount).
+- **Against the Kubernetes 1.34 schemas**: `database.yaml` is valid.
+- **Not on a Kubernetes cluster.** The manifests have not been applied
+  to one: where this was written, a cluster's node could not start a
+  container. That a pod returns to its volume, that the autoscaler
+  scales a StatefulSet as written, that a `ReadWriteMany` claim binds
+  and is writable by the user the pods run as, is taken from
+  Kubernetes' documentation.
 
 ## Roles
 
@@ -720,8 +689,11 @@ database move shop --to db2.example.com
 run beside the server that has `shop`, moves it to the server at
 `db2.example.com`: its tables, rows, counters, roles and password. When
 the command returns, the other server has the database and this one
-does not. It is how a database changes shards ("On Kubernetes"), and
-works between any two servers.
+does not. It is for two servers that share nothing, and how a database
+is brought into a cluster; within a cluster a database changes servers
+through the archive they share ("A cluster"). The command is in a
+build with the `cluster` feature, and both servers must be such
+builds.
 
 - **The database takes no writes while it is moved.** From the first
   moment of the move, every write to it is answered `Unavailable`, "is
@@ -752,8 +724,8 @@ works between any two servers.
 - **Clients are not moved.** A connection that was open to the database
   here is answered `Unavailable` at its next request, and the three
   clients then open a new one, to the host they were given. Point that
-  host at the other server (a name in DNS, a Service in a cluster) once
-  the command has returned. Until then this server refuses them with
+  host at the other server (a name in DNS) once the command has
+  returned. Until then this server refuses them with
   `AccessDenied`, as it does for any database it does not have.
 - **The other server is reached as this one is**: on the port of
   `DATABASE_LISTEN` unless `--to` names one, with

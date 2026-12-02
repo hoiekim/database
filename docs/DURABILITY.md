@@ -597,16 +597,20 @@ not a repair. What it would take, without a standby:
   makes the first choice: a commit waits for its standby for as long as
   it takes.
 
-**Several servers do not close it either.** Run as shards
-(`OPERATIONS.md`, "On Kubernetes"), each server holds databases of its
-own and no copy of another's: every line of this comparison holds for
-each shard as it does for one server, and so does this one. A shard
-that loses its data volume has lost what its archive was not yet
-handed. The one thing that crosses two servers, the move of a database,
-copies it only while it takes no writes and drops it from the first
-only when the second has all of it, so a move has no interval of its
-own in which a commit is in one place alone and unacknowledged
-elsewhere (R-O15, `server/tests/shards.rs`).
+**A cluster does not close it either, and moves it.** In a cluster
+(`OPERATIONS.md`, "A cluster") every line of this comparison holds for
+each server as for one on its own. What changes is where the interval
+shows. A database that is let go, by a server that stops or for being
+idle, is handed to the archive whole, with no write taken meanwhile:
+nothing is lost by a database changing servers, and
+`server/tests/cluster.rs` loads one through servers stopping under it
+to show so. A server that is killed still holds its databases' last
+commits on its own disk and nowhere else, up to
+`DATABASE_ARCHIVE_SECONDS` of them. So the cluster does not give its
+databases to another server by itself, which would lose them; it
+waits, and an administrator who will not wait says so by name
+(`attach --force`). What a synchronous standby buys Postgres here is
+that nobody has to choose.
 
 Smaller things this comparison found and did not change:
 

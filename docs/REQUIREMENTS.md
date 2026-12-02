@@ -32,11 +32,12 @@ auto-incrementing ids, triggers and stored functions (each is an
 expression the application can build, see R-Q20 and R-Q17), views,
 replication, parallel commits (optimistic transactions run beside one
 another and commit one at a time), explicit isolation levels, cursors,
-`COPY`. And a database spread over several servers: where there are
-several (R-O16), each database is on one of them, whole, and no query
-or transaction spans two. Several servers hold more databases than
-one; they do not keep a database available when its server is down,
-which would take the replication that is left out.
+`COPY`. And a database spread over several servers: in a cluster
+(R-O16) each database is on one server, whole, and no query or
+transaction spans two. A cluster holds more databases than one server
+and lets them come and go; it does not keep a database available when
+the server that has it is killed, which would take the replication
+that is left out.
 
 ## A. Values
 
@@ -153,7 +154,10 @@ which would take the replication that is left out.
 | R-O13 | A server given a certificate serves nothing over TCP in the clear unless it is told to: a greeting that comes so is refused, in an answer the client can read. A server that cannot serve the TLS it is asked for does not start | `DATABASE_TLS`: `required` unless set to `optional` |
 | R-O14 | A certificate is renewed without a restart and without disturbing open connections; a renewal that cannot be used leaves the server on the certificate it has | The files are read again when they change |
 | R-O15 | A database is moved from one server to another while both run, with everything it holds, and no commit is lost to the move: every commit the first server acknowledged is on the second, and nothing is acknowledged that is not. A move that fails, or is cut off, leaves the database on the first server as it was, and nothing of it on the second | `database move`: the database is held, so that it takes no write, dumped as it stands, restored on the other server, and dropped by the connection that holds it; a hold ends with its connection |
-| R-O16 | More databases than one server should hold: several servers, each with databases of its own, on a cluster that restarts them on their volumes. An application reaches its database by one name wherever it is, with any of the three clients as they are, and goes on by itself after its database was moved. What is recorded of where a database is can always be made again from the servers | `deploy/kubernetes/`: a StatefulSet of shards; a name in the cluster's DNS for each database, kept by `shards.sh` from what each shard holds; a client lets go of a connection that was answered `Unavailable` |
+| R-O16 | More databases than one server should hold, behind one address: several servers, any of which can serve any database, and an application that connects as it does to one server, with any of the three clients as they are, in the clear or under TLS. Each database is on one server, and two can never both have it, whatever dies when | `--features cluster`: servers that share an archive and a catalog whose records are replaced by a hard link; `database route`, which sends a connection on by its greeting, or under TLS by the name it asks the server to prove |
+| R-O17 | A database nobody uses costs no server anything: no memory, no processor, no connection. It is all in the archive, and is still a database of the cluster | `DATABASE_IDLE_SECONDS`: a database with no connection for that long is held, handed to the archive whole, and removed from its server |
+| R-O18 | A database is on a server when it is asked for: the first connection to one that no server has waits while one restores it, and is served; a connection without its password wakes nothing. Servers are added and taken away while applications run: one that stops hands over all it has, clients carry on by themselves, and no acknowledged commit is lost on the way | The server given a database restores it from the archive when its greeting arrives, after checking the password against the catalog; a server that stops lets go of everything; a client lets go of a connection that was answered `Unavailable` |
+| R-O19 | A server that is killed loses nothing it acknowledged and has its databases when it is back; meanwhile no other server takes them, since their last commits are on its disk alone. An administrator can give them to another server, knowingly, as the archive has them; what the first server had is then kept whole beside, and never served as the database | A record names its server until that server or `attach --force` says otherwise; a server that starts hands to the archive, as a history of its own, any copy the catalog gives to another |
 
 ## G. Access
 

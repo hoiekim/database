@@ -27,13 +27,18 @@ fn free_port() -> u16 {
 }
 
 /// What the servers of one cluster share: the archive and the catalog.
-struct Shared(TempDir);
+struct Shared(TempDir, u64);
 
 impl Shared {
     fn new() -> Shared {
         let dir = TempDir::new();
         std::fs::create_dir_all(dir.path().join("archive")).unwrap();
-        Shared(dir)
+        Shared(dir, 0)
+    }
+
+    /// One whose servers keep the files of what they let go, up to `warm` bytes.
+    fn keeping(warm: u64) -> Shared {
+        Shared(Shared::new().0, warm)
     }
 
     fn archive(&self) -> std::path::PathBuf {
@@ -54,11 +59,11 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster) = (self.archive(), self.cluster());
+        let (archive, cluster, warm) = (self.archive(), self.cluster(), self.1);
         TestServer::start_with(dir, move |config| {
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle });
+            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle, warm });
         })
         .await
     }
@@ -126,21 +131,29 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     shop.roles().grant("reporting", Rights::READ, "events").await?;
     assert!(has_files(&nodes[first], "shop") && !has_files(&nodes[1 - first], "shop"));
 
-    // While it is used it stays, however long.
-    tokio::time::sleep(idle * 3).await;
-    assert_eq!(ids(&shop).await?.len(), 50);
+    // While requests come it stays, however long.
+    for _ in 0..12 {
+        tokio::time::sleep(idle / 4).await;
+        assert_eq!(ids(&shop).await?.len(), 50);
+    }
     assert!(has_files(&nodes[first], "shop"));
 
-    // Its last connection closed, it goes: no server has its files, and
-    // the catalog says so.
-    shop.close();
-    drop(shop);
+    // With no request for a while it goes, though its client is still
+    // connected: an application's idle pool does not keep it. No server
+    // has its files, and the catalog says so.
     until("the idle database to be let go", || catalog.read("shop").unwrap().is_some_and(|now| now.node.is_empty())).await;
     assert!(!has_files(&nodes[0], "shop") && !has_files(&nodes[1], "shop"));
     let away = catalog.read("shop").unwrap().unwrap();
     assert!(!away.loaded && !away.history.is_empty() && away.note.len() == 48);
+    // Its connections were closed, which a client that has sat idle
+    // finds out before it sends a request on one (after twenty seconds,
+    // in the Rust client; this one has not sat so long, and is told).
+    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection);
+    shop.close();
+    drop(shop);
     // It is still a database of the cluster.
     assert_eq!(admin(&router).await.admin().list_databases().await?, ["shop"]);
+    assert!(!has_files(&nodes[0], "shop") && !has_files(&nodes[1], "shop"), "and asking for the list wakes nothing");
 
     // Asked for with the wrong password, it wakes for nobody.
     let wrong = Client::connect_url(&format!("database://shop:not-the-password@{}", router.addr())).await;
@@ -168,6 +181,90 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     }
     assert_eq!(ids(&shop).await?.len(), 54);
     admin(&router).await.admin().check().await?;
+    Ok(())
+}
+
+// R-O18: a server that kept the file of a database it let go has it
+// back from the file, if no server has had it since, and never
+// otherwise: what it then has is what the archive has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_resumed_from_the_file_its_server_kept_only_while_that_is_the_database() -> DbResult<()> {
+    let shared = Shared::keeping(64 << 20);
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let direct = [Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[0]))).await?, Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&nodes[1]))).await?];
+    let kept = |node: &TestServer, name: &str| node.dir.path().join(format!("{name}--asleep.db")).exists();
+    direct[0].admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_table(events()).await?;
+    shop.insert(Insert::into("events").set("id", 1)).await?;
+
+    // Let go and kept; woken where it was, by the router's choice, as
+    // the same history, with nothing read from the archive.
+    direct[0].admin().detach("shop").await?;
+    assert!(kept(&nodes[0], "shop") && !has_files(&nodes[0], "shop"));
+    let asleep = catalog.read("shop").unwrap().unwrap();
+    assert_eq!(asleep.last, at(&nodes[0]));
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    assert_eq!(ids(&shop).await?, BTreeSet::from([1]));
+    let awake = catalog.read("shop").unwrap().unwrap();
+    assert_eq!((awake.node.as_str(), awake.history.as_str()), (at(&nodes[0]).as_str(), asleep.history.as_str()), "it carries on where it was, as what it was");
+    assert!(!kept(&nodes[0], "shop") && has_files(&nodes[0], "shop"));
+    shop.insert(Insert::into("events").set("id", 2)).await?;
+    // And again, and it is in its archive whole each time.
+    for id in 3..=6 {
+        direct[0].admin().detach("shop").await?;
+        Client::connect_url(&url(&router, "shop")).await?.insert(Insert::into("events").set("id", id)).await?;
+    }
+    direct[0].admin().check().await?;
+    assert!(direct[0].admin().archive("shop", false).await?.contains("whole"));
+
+    // Let go, and taken up by the other server, which has no file of it
+    // and reads the archive: every row is there.
+    direct[0].admin().detach("shop").await?;
+    direct[1].admin().attach("shop", false).await?;
+    assert!(kept(&nodes[0], "shop"), "the first server does not know yet");
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    assert_eq!(ids(&shop).await?, (1..=6).collect());
+    shop.insert(Insert::into("events").set("id", 7)).await?;
+    // Let go there, and asked for at the first again: the file it kept
+    // is from before the other server's commit, and is not the database.
+    direct[1].admin().detach("shop").await?;
+    direct[0].admin().attach("shop", false).await?;
+    assert_eq!(ids(&Client::connect_url(&url(&router, "shop")).await?).await?, (1..=7).collect(), "the commit made elsewhere is there");
+    assert!(!kept(&nodes[0], "shop"));
+
+    // A kept file does not outlive its database: dropped, and made
+    // again under the name, the new one has nothing of the old.
+    direct[0].admin().detach("shop").await?;
+    assert!(kept(&nodes[0], "shop"));
+    direct[1].admin().drop_database("shop").await?;
+    direct[1].admin().create_database("shop", PASSWORD).await?;
+    direct[1].admin().detach("shop").await?;
+    direct[0].admin().attach("shop", false).await?;
+    assert!(Client::connect_url(&url(&router, "shop")).await?.describe().await?.is_empty());
+
+    // No more is kept than the server was told to keep: the oldest go.
+    let body = "x".repeat(4000);
+    for name in ["big-a", "big-b", "big-c"] {
+        direct[0].admin().create_database(name, PASSWORD).await?;
+        let db = Client::connect_url(&nodes[0].url(name)).await?;
+        db.create_table(events()).await?;
+        for chunk in 0..25 {
+            let mut insert = Insert::into("events").columns(["id", "body"]);
+            for n in 0..250 {
+                insert = insert.values([Value::Int(chunk * 250 + n), Value::Text(body.clone())]);
+            }
+            db.insert(insert).await?;
+        }
+        direct[0].admin().detach(name).await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!kept(&nodes[0], "big-a") && kept(&nodes[0], "big-c"), "about 25 MB each, and 64 kept");
+    for name in ["big-a", "big-b", "big-c"] {
+        assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
+    }
     Ok(())
 }
 
@@ -315,7 +412,7 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     // Let go by hand, and asked for by hand on the other server.
     assert_eq!(direct[1 - holder].admin().detach("shop").await.unwrap_err().code, ErrorCode::NotFound);
     direct[holder].admin().detach("shop").await?;
-    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection, "its connections were closed");
     // A password changed while no server has it.
     direct[0].admin().set_password("shop", "another").await?;
     direct[1 - holder].admin().attach("shop", false).await?;
@@ -466,5 +563,114 @@ async fn a_killed_server_keeps_its_databases_until_they_are_taken_by_force() -> 
     let history = aside.split("in the archive as ").nth(1).and_then(|rest| rest.split(',').next()).expect("the line names the history");
     other.admin().recover(history, Moment::End, "shop_aside", false, PASSWORD).await?;
     assert_eq!(ids(&Client::connect_url(&url(&router, "shop_aside")).await?).await?, (1..=15).collect(), "every commit the killed server had made");
+    Ok(())
+}
+
+/// Not a test: what the cluster costs, on this machine, with commits
+/// synced to disk. `docs/PERFORMANCE.md`, "What a cluster costs", has
+/// a run of it.
+///
+/// ```sh
+/// cargo test --release -p database-server --features cluster --test cluster what_a_cluster_costs -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn what_a_cluster_costs() -> DbResult<()> {
+    use std::time::Instant;
+    fn median(mut samples: Vec<f64>) -> (f64, f64, f64) {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        (samples[samples.len() / 2], samples[0], samples[samples.len() - 1])
+    }
+    let ms = |from: Instant| from.elapsed().as_secs_f64() * 1000.0;
+    let show = |what: &str, samples: Vec<f64>| {
+        let n = samples.len();
+        let (middle, least, most) = median(samples);
+        println!("{what}: {middle:.1} ms (of {n}: {least:.1} to {most:.1})");
+    };
+    let warm: u64 = std::env::var("CLUSTER_WARM_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(0);
+    println!("servers keep {warm} MB of what they let go");
+    let shared = Shared::new();
+    let node = |port: u16| {
+        let (archive, cluster) = (shared.archive(), shared.cluster());
+        TestServer::start_with(TempDir::new(), move |config| {
+            config.sync = true;
+            config.listen = ([127, 0, 0, 1], port).into();
+            config.archive = Some(archive);
+            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle: Duration::ZERO, warm: warm << 20 });
+        })
+    };
+    let nodes = [node(free_port()).await, node(free_port()).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    let holder_of = |name: &str| catalog.read(name).unwrap().unwrap().node;
+
+    // A database made, and reached: by its first connection, and answered.
+    let mut made = Vec::new();
+    for n in 0..20 {
+        let name = format!("made-{n}");
+        let from = Instant::now();
+        administrator.admin().create_database(&name, PASSWORD).await?;
+        Client::connect_url(&url(&router, &name)).await?.ping().await?;
+        made.push(ms(from));
+    }
+    show("a database created, connected to and answered", made);
+
+    // A request through the router, and to the server itself.
+    administrator.admin().create_database("hop", PASSWORD).await?;
+    let through = Client::connect_url(&url(&router, "hop")).await?;
+    through.create_table(events()).await?;
+    through.insert(Insert::into("events").set("id", 1)).await?;
+    let direct = Client::connect_url(&format!("database://hop:{PASSWORD}@{}", holder_of("hop"))).await?;
+    for (what, db) in [("to the server", &direct), ("through the router", &through), ("to the server", &direct), ("through the router", &through)] {
+        let from = Instant::now();
+        for _ in 0..20_000 {
+            db.get("events", [1]).await?;
+        }
+        println!("a row by its key, {what}: {:.1} µs each", from.elapsed().as_secs_f64() * 1e6 / 20_000.0);
+    }
+
+    // A database of each size: let go, and woken by a connection that
+    // reads one row. Rows of a kilobyte.
+    let sizes: Vec<i64> = std::env::var("CLUSTER_SIZES_MB").ok().map(|list| list.split(',').filter_map(|n| n.parse().ok()).collect()).unwrap_or_else(|| vec![1, 10, 100]);
+    for megabytes in sizes {
+        let name = format!("size-{megabytes}");
+        administrator.admin().create_database(&name, PASSWORD).await?;
+        let db = Client::connect_url(&url(&router, &name)).await?;
+        db.create_table(events()).await?;
+        let body = "x".repeat(1000);
+        let rows = megabytes * 1000;
+        let mut id = 0;
+        while id < rows {
+            let mut insert = Insert::into("events").columns(["id", "body"]);
+            for _ in 0..500.min(rows - id) {
+                id += 1;
+                insert = insert.values([Value::Int(id), Value::Text(body.clone())]);
+            }
+            db.insert(insert).await?;
+        }
+        drop(db);
+        let (mut let_go, mut woken, mut again) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let holder = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", holder_of(&name))).await?;
+            let from = Instant::now();
+            holder.admin().detach(&name).await?;
+            let_go.push(ms(from));
+            let from = Instant::now();
+            let db = Client::connect_url(&url(&router, &name)).await?;
+            assert!(db.get("events", [rows]).await?.is_some());
+            woken.push(ms(from));
+            // And once more, awake: what a connection costs by itself.
+            let from = Instant::now();
+            let db = Client::connect_url(&url(&router, &name)).await?;
+            assert!(db.get("events", [rows]).await?.is_some());
+            again.push(ms(from));
+        }
+        let on_disk = nodes.iter().filter_map(|node| std::fs::metadata(node.dir.path().join(format!("{name}.db"))).ok()).map(|meta| meta.len()).max().unwrap_or(0);
+        println!("{megabytes} MB of rows ({:.0} MB data file):", on_disk as f64 / 1_048_576.0);
+        show("  let go", let_go);
+        show("  asleep: connected to and a row read", woken);
+        show("  awake: connected to and a row read", again);
+    }
     Ok(())
 }

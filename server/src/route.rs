@@ -176,8 +176,10 @@ fn placed(catalog: &Catalog, name: &str, not: &[String]) -> io::Result<Option<St
                 held[at] += 1;
             }
         }
-        let fewest = (0..nodes.len()).min_by_key(|at| held[*at]).expect("there is a server");
-        let given = Record { epoch: 0, node: nodes[fewest].clone(), loaded: false, ..now.clone() };
+        // The server that had it last may have kept its file, and has
+        // it back at once; otherwise the one with the fewest.
+        let chosen = nodes.iter().position(|node| *node == now.last).unwrap_or_else(|| (0..nodes.len()).min_by_key(|at| held[*at]).expect("there is a server"));
+        let given = Record { epoch: 0, node: nodes[chosen].clone(), loaded: false, ..now.clone() };
         if catalog.swap(name, now.epoch, &given)? {
             return Ok(Some(given.node));
         }

@@ -1,10 +1,16 @@
-# Shards of the database on a Kubernetes cluster: docs/OPERATIONS.md,
-# "On Kubernetes".
+# A cluster of the database on Kubernetes: docs/OPERATIONS.md, "On
+# Kubernetes".
 #
-# A shard is one server with a volume of its own, and every database is
-# on exactly one shard. Nothing here copies a database to a second
-# server: while a shard's pod is down, its databases are unavailable,
-# and they are back when the pod is back on its volume.
+# Servers that share one archive, and routers in front of them. A
+# database is on one server at a time, or on none: it comes to a server
+# when a connection asks for it and goes back to the archive when nobody
+# has used it for a while. Servers are added and taken away by a number,
+# or by the autoscaler below.
+#
+# There is one copy of a database's newest commits: on the disk of the
+# server that has it, until its log reaches the archive. A server that
+# dies has its databases when it is back on its volume, and nothing
+# takes them from it meanwhile unless an administrator says so.
 #
 #   kubectl create namespace shards
 #   kubectl -n shards create secret generic database-admin --from-literal=password=...
@@ -12,23 +18,128 @@
 #   kubectl -n shards apply -f database.yaml
 #
 # The image is the one the Dockerfile at the root of the repository
-# builds with `--build-arg FEATURES=tls`, under whatever name your
-# registry gives it.
+# builds with `--build-arg FEATURES=tls,cluster`, under whatever name
+# your registry gives it.
 
-# The shards' own names: database-0.database.<namespace>.svc.cluster.local
-# and so on. No name here leads to "any shard": a client wants the one
-# that has its database, and reaches it by the database's own name,
-# which `shards.sh` keeps (a Service db-<database> beside this one).
+# What every server and router mounts: the archive, which holds every
+# database, and the catalog, which says where each is. It must be a file
+# system that many pods on many nodes can write at once, and that
+# refuses a hard link to a name that exists: NFS, CephFS and the like.
+# Name a class of yours that provides one.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: database-shared
+  labels:
+    app.kubernetes.io/name: database
+spec:
+  accessModes: ["ReadWriteMany"]
+  # storageClassName: <a class that provides ReadWriteMany>
+  resources:
+    requests:
+      storage: 50Gi
+---
+# The cluster's one address: database.<namespace>.svc.cluster.local:5454.
 apiVersion: v1
 kind: Service
 metadata:
   name: database
   labels:
     app.kubernetes.io/name: database
+    app.kubernetes.io/component: router
+spec:
+  selector:
+    app.kubernetes.io/name: database
+    app.kubernetes.io/component: router
+  ports:
+    - name: database
+      port: 5454
+---
+# The routers. Each reads a connection's first bytes for its database,
+# finds or chooses the server, and copies bytes from then on. They end
+# no TLS and hold no key and no password; what they know is in the
+# catalog, so any number run side by side.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: database-router
+  labels:
+    app.kubernetes.io/name: database
+    app.kubernetes.io/component: router
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: database
+      app.kubernetes.io/component: router
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: database
+        app.kubernetes.io/component: router
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: router
+          image: database:tls-cluster
+          imagePullPolicy: IfNotPresent
+          args: ["database", "route"]
+          ports:
+            - name: database
+              containerPort: 5454
+          env:
+            - name: DATABASE_CLUSTER
+              value: /shared/cluster
+          readinessProbe:
+            tcpSocket:
+              port: database
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: database
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 50m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: database-shared
+---
+# The servers' own names, which the catalog knows them by and the
+# routers reach them at: database-0.database-nodes.<namespace>.svc.cluster.local.
+apiVersion: v1
+kind: Service
+metadata:
+  name: database-nodes
+  labels:
+    app.kubernetes.io/name: database
+    app.kubernetes.io/component: server
 spec:
   clusterIP: None
   selector:
     app.kubernetes.io/name: database
+    app.kubernetes.io/component: server
   ports:
     - name: database
       port: 5454
@@ -39,48 +150,48 @@ metadata:
   name: database
   labels:
     app.kubernetes.io/name: database
+    app.kubernetes.io/component: server
 spec:
-  serviceName: database
-  # The number of shards. More are added by raising it; one is removed
-  # only once its databases have been moved off it (`shards.sh`).
-  replicas: 3
-  # The shards do not know of each other: none waits for another to
-  # start or to stop.
+  serviceName: database-nodes
+  # The number of servers, where no autoscaler sets it. One is a cluster.
+  replicas: 2
+  # The servers do not wait for each other to start or to stop.
   podManagementPolicy: Parallel
-  # One shard at a time is restarted for a new image, the highest first,
-  # and the next only once that one answers.
+  # One server at a time is restarted for a new image. It lets its
+  # databases go as it stops, and the others take them up.
   updateStrategy:
     type: RollingUpdate
-  # A shard's volumes outlive its pod, the StatefulSet's scaling and the
-  # StatefulSet itself: only deleting a claim by hand removes data.
+  # A server's volume holds the databases it has, with the commits the
+  # archive has not been handed yet: it outlives the pod, a scaling
+  # down and the StatefulSet. A server that stopped in good order left
+  # nothing on it.
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
     whenScaled: Retain
   selector:
     matchLabels:
       app.kubernetes.io/name: database
+      app.kubernetes.io/component: server
   template:
     metadata:
       labels:
         app.kubernetes.io/name: database
+        app.kubernetes.io/component: server
     spec:
-      # A checkpoint on the way down, after requests in flight have had
-      # their ten seconds: the next start then has nothing to replay.
-      terminationGracePeriodSeconds: 60
-      # The server asks nothing of the cluster's API.
+      # Requests in flight have ten seconds; then each database the
+      # server has is handed to the archive whole, which is a checkpoint
+      # each. A server cut short keeps what it had not handed over, on
+      # its volume, and has it when it is back.
+      terminationGracePeriodSeconds: 120
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
-        # The volumes, and the key of the certificate, are the server's
-        # to read.
         fsGroup: 1000
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
-      # Shards on different nodes where there are nodes for it, so that
-      # a node lost takes as few shards with it as can be.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -88,15 +199,24 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: database
+              app.kubernetes.io/component: server
       containers:
         - name: database
-          image: database:tls
+          image: database:tls-cluster
           imagePullPolicy: IfNotPresent
           args: ["database", "serve"]
           ports:
             - name: database
               containerPort: 5454
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: DATABASE_ADMIN_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -104,40 +224,38 @@ spec:
                   key: password
             - name: DATABASE_DATA
               value: /data
-            # The log beyond its checkpoints, on a volume of its own:
-            # `database recover` restores a database to any moment of the
-            # last week from it. It is the shard's alone, and no further
-            # from the shard's node than its storage class puts it.
             - name: DATABASE_ARCHIVE
-              value: /archive
-            # TLS, and nothing in the clear: passwords cross the
-            # cluster's network. The commands run in this container
-            # (`database ping`, `database move`) know the server, and the
-            # other shards, by this same certificate.
+              value: /shared/archive
+            - name: DATABASE_CLUSTER
+              value: /shared/cluster
+            # What the routers and the other servers reach this one at.
+            - name: DATABASE_NODE
+              value: $(POD_NAME).database-nodes.$(POD_NAMESPACE).svc.cluster.local:5454
+            # A database with no connection for this long goes back to
+            # the archive, and costs no server anything until it is
+            # asked for again. 0: never by itself.
+            - name: DATABASE_IDLE_SECONDS
+              value: "300"
+            # How far the archive may be behind a database that is in
+            # use: what a server lost for good would take with it.
+            - name: DATABASE_ARCHIVE_SECONDS
+              value: "60"
             - name: DATABASE_TLS_CERT
               value: /etc/database/tls/tls.crt
             - name: DATABASE_TLS_KEY
               value: /etc/database/tls/tls.key
-          # Recovery replays the log since the last checkpoint, which
-          # after a kill is at most a few megabytes for each database:
-          # five minutes is far more than that takes, and is there for a
-          # volume that is slow to attach.
           startupProbe:
             exec:
               command: ["database", "ping"]
             periodSeconds: 2
             timeoutSeconds: 3
             failureThreshold: 150
-          # `ping` connects as a client does and is answered once every
-          # database has been recovered.
           readinessProbe:
             exec:
               command: ["database", "ping"]
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 2
-          # Slow to act: a restart costs every database of the shard its
-          # connections, and cures only a server that answers nothing.
           livenessProbe:
             exec:
               command: ["database", "ping"]
@@ -148,8 +266,6 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
-            # docs/OPERATIONS.md, "Memory": 128 MB fits the default cache
-            # under load, and 192 where rows of a megabyte are common.
             limits:
               memory: 192Mi
           securityContext:
@@ -160,12 +276,15 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: archive
-              mountPath: /archive
+            - name: shared
+              mountPath: /shared
             - name: tls
               mountPath: /etc/database/tls
               readOnly: true
       volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: database-shared
         - name: tls
           secret:
             secretName: database-tls
@@ -178,15 +297,37 @@ spec:
         resources:
           requests:
             storage: 10Gi
-    - metadata:
-        name: archive
-      spec:
-        accessModes: ["ReadWriteOnce"]
-        resources:
-          requests:
-            storage: 20Gi
 ---
-# A node drained for maintenance takes one shard down at a time.
+# More servers when the ones there are busy, fewer when they are not.
+# A server that is taken away lets its databases go first, and one that
+# is added takes the next databases that wake. Leave this out to set
+# the number by hand.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: database
+  labels:
+    app.kubernetes.io/name: database
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: database
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      # A database that moves is restored where it wakes: not for a dip.
+      stabilizationWindowSeconds: 600
+---
+# A node drained for maintenance takes one server down at a time.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -198,3 +339,4 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: database
+      app.kubernetes.io/component: server

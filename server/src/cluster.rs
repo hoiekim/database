@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use database_protocol::error::{DbError, DbResult, ErrorCode};
@@ -61,6 +61,9 @@ pub struct Record {
     pub note: Vec<u8>,
     /// The database was dropped: the name is free.
     pub dropped: bool,
+    /// The server that had it last and kept its file, when no server
+    /// has it: that one has it back at once, and is asked first.
+    pub last: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -73,7 +76,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 impl Record {
     fn text(&self) -> String {
-        format!("node {}\nloaded {}\nhistory {}\nnote {}\ndropped {}\n", self.node, self.loaded as u8, self.history, hex(&self.note), self.dropped as u8)
+        format!("node {}\nloaded {}\nhistory {}\nnote {}\ndropped {}\nlast {}\n", self.node, self.loaded as u8, self.history, hex(&self.note), self.dropped as u8, self.last)
     }
 
     fn parse(epoch: u64, text: &str) -> Option<Record> {
@@ -87,6 +90,10 @@ impl Record {
                 "history" => record.history = value.to_string(),
                 "note" => record.note = unhex(value)?,
                 "dropped" => record.dropped = value == "1",
+                "last" => {
+                    record.last = value.to_string();
+                    continue;
+                }
                 // What a later build wrote, and this one does not need.
                 _ => continue,
             }
@@ -226,12 +233,11 @@ pub(crate) struct Cluster {
     pub catalog: Catalog,
     pub node: String,
     idle: Duration,
+    warm: u64,
     /// One attach or detach of a database at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// The connections on each database, and a count of how often it
-    /// has been taken up: a wait for it to stay idle ends unheeded if
-    /// that count has moved.
-    uses: Mutex<HashMap<String, (u64, u64)>>,
+    /// The use made of each database this server has.
+    uses: Mutex<HashMap<String, Arc<Activity>>>,
     stopping: AtomicBool,
 }
 
@@ -247,69 +253,77 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))
 }
 
-/// One connection's use of a database, given back when it is dropped.
-pub(crate) struct Using {
-    state: Weak<State>,
-    name: String,
+/// What is known of the use of a database this server has: how many
+/// requests it has had, and a word to its connections when it goes.
+pub(crate) struct Activity {
+    pub requests: AtomicU64,
+    gone: tokio::sync::watch::Sender<bool>,
 }
 
-impl Drop for Using {
-    fn drop(&mut self) {
-        let Some(state) = self.state.upgrade() else { return };
-        let Some(cluster) = &state.cluster else { return };
-        let taken = {
-            let mut uses = cluster.uses.lock().unwrap();
-            let Some(entry) = uses.get_mut(&self.name) else { return };
-            entry.0 = entry.0.saturating_sub(1);
-            if entry.0 > 0 {
-                return;
-            }
-            entry.1
-        };
-        cluster.let_go_when_idle(&state, &self.name, taken);
+impl Activity {
+    /// Told when the database has gone from this server: a connection
+    /// that waits for its next request closes then, so that its client
+    /// connects again, to wherever the database wakes.
+    pub fn gone(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.gone.subscribe()
     }
 }
 
 impl Cluster {
     pub fn open(config: &ClusterConfig) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::open(&config.dir)?, node: config.node.clone(), idle: config.idle, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false) })
+        Ok(Cluster { catalog: Catalog::open(&config.dir)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false) })
     }
 
     fn turn(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.turns.lock().unwrap().entry(name.to_string()).or_default().clone()
     }
 
-    /// Counts a connection on a database.
-    pub fn using(&self, state: &Arc<State>, name: &str) -> Using {
+    /// Notes a use of a database this server has, and returns what
+    /// counts them. The first use of one sets a watch on it: every
+    /// `idle`, whoever watches looks whether a request has come since,
+    /// and lets the database go if none has. An idle database is so
+    /// looked at once, and a database that is not here not at all.
+    pub fn activity(&self, state: &Arc<State>, name: &str) -> Arc<Activity> {
         let mut uses = self.uses.lock().unwrap();
-        let entry = uses.entry(name.to_string()).or_insert((0, 0));
-        entry.0 += 1;
-        entry.1 += 1;
-        Using { state: Arc::downgrade(state), name: name.to_string() }
+        if let Some(activity) = uses.get(name) {
+            activity.requests.fetch_add(1, Ordering::Relaxed);
+            return activity.clone();
+        }
+        let activity = Arc::new(Activity { requests: AtomicU64::new(1), gone: tokio::sync::watch::channel(false).0 });
+        uses.insert(name.to_string(), activity.clone());
+        drop(uses);
+        if !self.idle.is_zero() {
+            let (state, name, idle, watched) = (Arc::downgrade(state), name.to_string(), self.idle, activity.clone());
+            tokio::spawn(async move {
+                loop {
+                    let seen = watched.requests.load(Ordering::Relaxed);
+                    tokio::time::sleep(idle).await;
+                    let Some(state) = state.upgrade() else { return };
+                    let Some(cluster) = &state.cluster else { return };
+                    // Gone meanwhile, and perhaps back under another watch.
+                    if cluster.stopping.load(Ordering::Relaxed) || !cluster.uses.lock().unwrap().get(&name).is_some_and(|now| Arc::ptr_eq(now, &watched)) {
+                        return;
+                    }
+                    if watched.requests.load(Ordering::Relaxed) != seen {
+                        continue;
+                    }
+                    match detach(&state, &name).await {
+                        Ok(()) => return,
+                        Err(e) if e.code == ErrorCode::NotFound => return,
+                        // It stays, and is looked at again.
+                        Err(e) => eprintln!("database: cluster: {name:?} was idle and could not be let go: {}", e.message),
+                    }
+                }
+            });
+        }
+        activity
     }
 
-    /// Lets a database go once it has had no connection for as long as
-    /// the cluster lets one sit idle. Nothing runs meanwhile: this is
-    /// one sleep, begun when the last connection closed.
-    fn let_go_when_idle(&self, state: &Arc<State>, name: &str, taken: u64) {
-        if self.idle.is_zero() || self.stopping.load(Ordering::Relaxed) {
-            return;
+    /// A database has gone from this server: its connections are told.
+    fn gone(&self, name: &str) {
+        if let Some(activity) = self.uses.lock().unwrap().remove(name) {
+            activity.gone.send_replace(true);
         }
-        let (state, name, idle) = (Arc::downgrade(state), name.to_string(), self.idle);
-        tokio::spawn(async move {
-            tokio::time::sleep(idle).await;
-            let Some(state) = state.upgrade() else { return };
-            let Some(cluster) = &state.cluster else { return };
-            if cluster.stopping.load(Ordering::Relaxed) || cluster.uses.lock().unwrap().get(&name) != Some(&(0, taken)) {
-                return;
-            }
-            if let Err(e) = detach(&state, &name).await {
-                // It stays, and is let go the next time it falls idle.
-                if e.code != ErrorCode::NotFound {
-                    eprintln!("database: cluster: {name:?} was idle and could not be let go: {}", e.message);
-                }
-            }
-        });
     }
 }
 
@@ -385,7 +399,13 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&st
             // Created, and its server died before it had a history.
             return Err(unknown());
         }
-        state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
+        // If this server let it go and kept its file, and no server has
+        // had it since, the file is the database: the archive is not read.
+        let warm = kept_history(&state, &name).is_some_and(|kept| kept == record.history) && state.engine.resume_database(&name).map_err(|e| e.into_db())?;
+        forget_kept(&state, &name);
+        if !warm {
+            state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
+        }
         state.access.lock().unwrap().set_note(&name, &record.note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
         let history = state.engine.history_of(&name).unwrap_or_default();
         let loaded = Record { epoch: record.epoch + 1, loaded: true, history, ..record.clone() };
@@ -399,9 +419,10 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&st
         // What it was restored from is carried on under the new history.
         // Taken by force, the old one is another server's still, to be
         // looked at when that server is back.
-        if !force {
+        if !force && !warm {
             let _ = state.engine.end_history_named(&record.history);
         }
+        cluster.activity(&state, &name);
         Ok(())
     })
     .await?
@@ -426,7 +447,10 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     let db = state.engine.database(name).map_err(|e| e.into_db())?;
     // No write from here on: what the archive is handed is all of it.
     let version = db.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
-    let gone = db.settle(version).and_then(|()| state.engine.detach_database(name));
+    let size = std::fs::metadata(state.config.data_dir.join(format!("{name}.db"))).map_or(u64::MAX, |file| file.len());
+    // Kept, if it is this server's to keep and not more than it keeps.
+    let keep = record && size <= cluster.warm;
+    let gone = db.settle(version).and_then(|()| state.engine.detach_database(name, keep));
     let history = match gone {
         Ok(history) => history,
         Err(e) => {
@@ -434,15 +458,20 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
             return Err(e.into_db());
         }
     };
+    if keep {
+        keep_history(state, name, &history);
+        make_room(state, name);
+    }
     let note = state.access.lock().unwrap().note(name);
     let _ = state.access.lock().unwrap().remove(name);
     state.gates.lock().unwrap().remove(name);
+    cluster.gone(name);
     if !record {
         return Ok(());
     }
     match cluster.catalog.read(name).map_err(io_error)? {
         Some(now) if now.node == cluster.node => {
-            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false };
+            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, last: if keep { cluster.node.clone() } else { String::new() } };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -450,6 +479,52 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
         _ => {}
     }
     Ok(())
+}
+
+/// Where the history of a kept file is noted: the file is the database
+/// only for as long as the cluster's record names that history.
+fn kept_note(state: &Arc<State>, name: &str) -> PathBuf {
+    state.config.data_dir.join(format!("{name}--asleep.history"))
+}
+
+fn keep_history(state: &Arc<State>, name: &str, history: &str) {
+    let _ = std::fs::write(kept_note(state, name), history);
+}
+
+fn kept_history(state: &Arc<State>, name: &str) -> Option<String> {
+    std::fs::read_to_string(kept_note(state, name)).ok()
+}
+
+fn forget_kept(state: &Arc<State>, name: &str) {
+    let _ = std::fs::remove_file(kept_note(state, name));
+    let _ = state.engine.forget_kept(name);
+}
+
+/// Keeps what is kept within what the server was told to keep: the
+/// files kept longest go first, and `spare` last.
+fn make_room(state: &Arc<State>, spare: &str) {
+    let cluster = state.cluster.as_ref().unwrap();
+    let mut kept: Vec<(std::time::SystemTime, u64, String)> = state
+        .engine
+        .kept()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| {
+            let file = std::fs::metadata(state.config.data_dir.join(format!("{name}--asleep.db"))).ok()?;
+            Some((file.modified().ok()?, file.len(), name))
+        })
+        .collect();
+    kept.sort();
+    let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
+    for (_, size, name) in kept {
+        if total <= cluster.warm {
+            break;
+        }
+        if name != spare {
+            forget_kept(state, &name);
+            total -= size;
+        }
+    }
 }
 
 /// Brings the record of every database this server has in line with
@@ -461,10 +536,11 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
 pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
     let Some(cluster) = &state.cluster else { return Ok(()) };
     for name in state.engine.names() {
+        cluster.activity(state, &name);
         let history = state.engine.history_of(&name).unwrap_or_default();
         let note = state.access.lock().unwrap().note(&name);
         let now = cluster.catalog.newest(&name).map_err(io_error)?;
-        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false };
+        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, last: String::new() };
         match now {
             Some(now) if !now.dropped && now.node == cluster.node => {
                 if now.history != history || now.note != note || !now.loaded {
@@ -497,13 +573,15 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, last: String::new() };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
 }
 
 /// Says that a database is no more.
 pub(crate) fn forget(state: &Arc<State>, name: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().unwrap();
+    cluster.gone(name);
+    forget_kept(state, name);
     if let Some(now) = cluster.catalog.read(name).map_err(io_error)? {
         cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)?;
     }
@@ -525,6 +603,7 @@ pub(crate) fn drop_elsewhere(state: &Arc<State>, name: &str) -> DbResult<bool> {
     if !now.history.is_empty() {
         let _ = state.engine.end_history_named(&now.history);
     }
+    forget_kept(state, name);
     Ok(true)
 }
 

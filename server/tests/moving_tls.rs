@@ -68,3 +68,63 @@ async fn one_certificate_serves_every_shard_and_every_database_by_name() -> DbRe
     assert!(by_name(&shards[0], "database-0.database.shards.svc.cluster.local", "").await?.admin().list_databases().await?.is_empty());
     Ok(())
 }
+
+/// A server of a cluster, with the certificate the cluster shares.
+async fn node(shared: &std::path::Path) -> TestServer {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let shared = shared.to_path_buf();
+    TestServer::start_with(TempDir::new(), move |config| {
+        config.listen = ([127, 0, 0, 1], port).into();
+        config.tls = Some(TlsConfig { certificate: fixture("cluster.pem"), key: fixture("cluster.key"), plain: false });
+        config.archive = Some(shared.join("archive"));
+        config.cluster = Some(database_server::ClusterConfig { dir: shared.join("cluster"), node: format!("127.0.0.1:{port}"), idle: std::time::Duration::ZERO, warm: 0 });
+    })
+    .await
+}
+
+// R-O16 with R-O12: under TLS the router knows a connection's database
+// by the name the client asks the server to prove, and reads nothing
+// else: the client proves the server itself, through the router.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_router_sends_a_tls_connection_on_by_the_name_it_asks_for() -> DbResult<()> {
+    let shared = TempDir::new();
+    let nodes = [node(shared.path()).await, node(shared.path()).await];
+    let router = database_server::route::Router::start(database_server::route::RouterConfig::new(shared.path().join("cluster"))).await.unwrap();
+    let through = |name: &str, database: &str| {
+        let (database, password) = if database.is_empty() { ("", ADMIN_PASSWORD) } else { (database, PASSWORD) };
+        let mut config = Config::new("127.0.0.1", router.addr().port(), database, password);
+        config.tls = Some(Tls::authority(fixture("cluster-ca.pem")).name(name));
+        Client::connect(config)
+    };
+    // An administrator, by a name that is no database's, reaches a server.
+    let admin = through("database.shards.svc.cluster.local", "").await?;
+    for name in ["shop", "blog"] {
+        admin.admin().create_database(name, PASSWORD).await?;
+    }
+    let catalog = database_server::cluster::Catalog::open(shared.path().join("cluster")).unwrap();
+    // Let go, so that the router places them: one on each server.
+    for name in ["shop", "blog"] {
+        let holder = catalog.read(name).unwrap().unwrap().node;
+        let server = nodes.iter().find(|node| format!("127.0.0.1:{}", node.port) == holder).unwrap();
+        by_name(server, "database-0.database.shards.svc.cluster.local", "").await?.admin().detach(name).await?;
+    }
+    for name in ["shop", "blog"] {
+        let db = through(&format!("db-{name}.shards.svc.cluster.local"), name).await?;
+        db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
+        db.insert(Insert::into("notes").set("id", name.len() as i64)).await?;
+    }
+    let holders: Vec<String> = ["shop", "blog"].iter().map(|name| catalog.read(name).unwrap().unwrap().node).collect();
+    assert_ne!(holders[0], holders[1], "each went to the server with the fewest");
+    // Asleep again, and woken by a connection under TLS.
+    let server = nodes.iter().find(|node| format!("127.0.0.1:{}", node.port) == holders[0]).unwrap();
+    by_name(server, "database-0.database.shards.svc.cluster.local", "").await?.admin().detach("shop").await?;
+    let shop = through("db-shop.shards.svc.cluster.local", "shop").await?;
+    assert_eq!(column::<i64>(&shop.query(Query::table("notes")).await?, "id"), [4]);
+    // The name says where the connection goes, and the greeting says
+    // what it may do there: a name for one database opens no other.
+    assert_eq!(through("db-shop.shards.svc.cluster.local", "blog").await.err().map(|e| e.code), Some(ErrorCode::Unavailable));
+    // In the clear, the servers refuse it, through the router as directly.
+    let plain = Client::connect_url(&format!("database://shop:{PASSWORD}@{}", router.addr())).await.err().expect("the servers take TLS only");
+    assert!(plain.message.contains("only under TLS"), "{}", plain.message);
+    Ok(())
+}

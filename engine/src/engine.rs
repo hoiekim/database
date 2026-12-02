@@ -280,6 +280,12 @@ pub const RESTORING: &str = "--restoring";
 /// the middle of either leaves is swept the same way.
 const RECOVERING: &str = "--restoring-a-moment";
 
+/// What the data file of a database is named while it is kept on a
+/// server that has let it go: see `Engine::detach_database`. Two dashes,
+/// so that it is no database's name and a start does not open it.
+#[cfg(feature = "cluster")]
+const ASLEEP: &str = "--asleep";
+
 /// A name that is safe as part of a file name.
 pub fn check_database_name(name: &str) -> Result<()> {
     // Two dashes in a row are kept for the engine's own temporary names.
@@ -491,8 +497,13 @@ impl Engine {
     /// checkpoint that hands the last of the log over and the files'
     /// going. Refused, with the database still here, if the archive did
     /// not take every log file.
+    ///
+    /// With `keep`, the data file stays on this server under a name
+    /// that is no database's. It is the database as the archive has it,
+    /// to the byte, for as long as no server takes the history up: then
+    /// `resume_database` has it back without reading the archive.
     #[cfg(feature = "cluster")]
-    pub fn detach_database(&self, name: &str) -> Result<String> {
+    pub fn detach_database(&self, name: &str, keep: bool) -> Result<String> {
         self.archive()?;
         let db = self.database(name)?;
         if db.has_failed() {
@@ -504,8 +515,68 @@ impl Engine {
         };
         self.take(name, &db)?;
         db.retire();
-        Database::destroy(&*self.inner.vfs, &self.inner.dir, name)?;
+        let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        if keep {
+            // With its log file, which the checkpoint left empty: found
+            // again, the database carries on from it as after a stop in
+            // good order, and the archive's copy of its log continues.
+            let kept = format!("{name}{ASLEEP}");
+            vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
+            for generation in wal::list_logs(vfs, dir, name)? {
+                vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
+            }
+            vfs.sync_dir(dir)?;
+        } else {
+            Database::destroy(vfs, dir, name)?;
+        }
         Ok(history)
+    }
+
+    /// Has back a database this server let go of and kept the file of
+    /// (`detach_database`), as it was then. The caller knows that no
+    /// server has had it since. False if no file was kept.
+    #[cfg(feature = "cluster")]
+    pub fn resume_database(&self, name: &str) -> Result<bool> {
+        check_database_name(name)?;
+        let _one = self.inner.recovering.lock().unwrap();
+        let kept = format!("{name}{ASLEEP}");
+        if !self.inner.vfs.exists(&data_path(&self.inner.dir, &kept)) {
+            return Ok(false);
+        }
+        if self.inner.databases().contains_key(name) {
+            return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
+        }
+        let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        wal::remove_logs(vfs, dir, name, |_| true)?;
+        for generation in wal::list_logs(vfs, dir, &kept)? {
+            vfs.rename(&wal::wal_path(dir, &kept, generation), &wal::wal_path(dir, name, generation))?;
+        }
+        vfs.rename(&data_path(dir, &kept), &data_path(dir, name))?;
+        vfs.sync_dir(dir)?;
+        let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
+        let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
+        self.inner.databases().insert(name.to_string(), db);
+        Ok(true)
+    }
+
+    /// Removes the file kept of a database that was let go, if there is one.
+    #[cfg(feature = "cluster")]
+    pub fn forget_kept(&self, name: &str) -> Result<()> {
+        let kept = format!("{name}{ASLEEP}");
+        let path = data_path(&self.inner.dir, &kept);
+        if self.inner.vfs.exists(&path) {
+            self.inner.vfs.remove(&path)?;
+            self.inner.vfs.sync_dir(&self.inner.dir)?;
+        }
+        wal::remove_logs(&*self.inner.vfs, &self.inner.dir, &kept, |_| true)
+    }
+
+    /// The databases whose files are kept, though this server has let
+    /// them go.
+    #[cfg(feature = "cluster")]
+    pub fn kept(&self) -> Result<Vec<String>> {
+        let suffix = format!("{ASLEEP}.db");
+        Ok(self.inner.vfs.list(&self.inner.dir)?.into_iter().filter_map(|file| file.strip_suffix(&suffix).map(str::to_string)).collect())
     }
 
     /// The history a database is being archived as, if it is.

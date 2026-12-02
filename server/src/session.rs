@@ -311,6 +311,18 @@ const KEPT_BUFFER: usize = 256 * 1024;
 /// What a connection reads from its socket at a time.
 const READ_BUFFER: usize = 8 * 1024;
 
+/// Returns when the connection's database has gone from this server;
+/// never, for a connection on no database.
+#[cfg(feature = "cluster")]
+async fn went(gone: &mut Option<watch::Receiver<bool>>) {
+    match gone {
+        Some(gone) => {
+            let _ = gone.wait_for(|gone| *gone).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// Sends one response as a frame. `buf` is the connection's own buffer,
 /// used again for each: an answer of ordinary size allocates nothing.
 async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, buf: &mut Vec<u8>, response: &Response) -> std::io::Result<()> {
@@ -389,8 +401,6 @@ where
         holding: None,
     };
 
-    #[cfg(feature = "cluster")]
-    let mut using: Option<crate::cluster::Using> = None;
     let mut admitted: DbResult<()> = Ok(());
     // The greeting, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader, GREETING_FRAME)).await;
@@ -403,13 +413,7 @@ where
                 // One of a cluster first has the database here, if it is
                 // this server's to have.
                 #[cfg(feature = "cluster")]
-                if let Some(cluster) = &session.state.cluster {
-                    let name = database.split(ROLE_SEPARATOR).next().unwrap_or_default();
-                    if !name.is_empty() {
-                        // Counted from now, so that it is not let go for
-                        // being idle while this connection comes to it.
-                        using = Some(cluster.using(&session.state, name));
-                    }
+                if session.state.cluster.is_some() {
                     admitted = crate::cluster::admit(&session.state, &database, &password).await;
                 }
                 match std::mem::replace(&mut admitted, Ok(())) {
@@ -430,9 +434,15 @@ where
     if write_response(&mut writer, &mut sending, &reply).await.is_err() || greeted.is_err() {
         return;
     }
-    // Held until the connection ends.
+    // In a cluster, a connection's requests are what keeps its database
+    // on this server, and the connection ends when the database goes.
     #[cfg(feature = "cluster")]
-    let _using = using;
+    let activity = match (&state.cluster, &session.database) {
+        (Some(cluster), Some(_)) => Some(cluster.activity(&state, &session.name)),
+        _ => None,
+    };
+    #[cfg(feature = "cluster")]
+    let mut gone = activity.as_ref().map(|activity| activity.gone());
 
     loop {
         // A connection sitting on the write lock is given only so long.
@@ -454,9 +464,16 @@ where
                 None => Ok(read_frame(&mut reader, MAX_FRAME).await),
             }
         };
+        #[cfg(not(feature = "cluster"))]
         let frame = tokio::select! {
             frame = reading => frame,
             _ = stopping.changed() => break,
+        };
+        #[cfg(feature = "cluster")]
+        let frame = tokio::select! {
+            frame = reading => frame,
+            _ = stopping.changed() => break,
+            _ = went(&mut gone) => break,
         };
         let Ok(Ok(Some(frame))) = frame else { break };
         // A large request's share of memory, taken before it is decoded
@@ -468,6 +485,10 @@ where
             _ = stopping.changed() => break,
         };
         state.requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "cluster")]
+        if let Some(activity) = &activity {
+            activity.requests.fetch_add(1, Ordering::Relaxed);
+        }
         let outcome = match decode_request(&frame) {
             Ok((request, timeout_ms)) => {
                 // Boxed once here, and moved as a pointer from here on.

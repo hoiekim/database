@@ -15,7 +15,7 @@ clients/    the same client for TypeScript and for Python     (from PROTOCOL.md,
 engine/     storage, transactions, query execution            (no network, no async)
 server/     the network server and the `database` command
 bench/      the same workloads against this and against Postgres
-deploy/     kubernetes/: several servers on a cluster, as shards
+deploy/     kubernetes/: a cluster of servers and its routers
 ```
 
 An application holds a `Client`. A request is a Rust value (`Query`, `Insert`,
@@ -1174,124 +1174,146 @@ foreign keys and checks are not tested again. Only when the whole stream
 has been read and verified are the databases renamed into place. A stream that is cut short or
 damaged leaves the server as it was.
 
-## Shards (`deploy/kubernetes/`, `client.rs`, `db.rs`)
+## A cluster (`server/src/cluster.rs`, `server/src/route.rs`)
 
-Several servers on a cluster, each with databases of its own. The
-server was built as one process on one directory, and stays that: what
-follows is what was put around it, and the one thing put into it.
+Several servers, and databases that are on one of them at a time or on
+none. The server was built as one process on one directory, and a
+server on its own stays exactly that: everything here is behind a cargo
+feature, `cluster`, in the engine, the client and the server, and a
+build without it has none of the code, not a branch of it
+(`engine/Cargo.toml`). What follows is what the feature adds.
 
-**A shard holds whole databases.** The other meaning of the word, one
-table's rows divided among servers by key, was not built. A query that
-reads two keys would then read two servers, and either a transaction
-spans servers, which takes a commit protocol between them and a failure
-of its own (a participant that answers after the coordinator has given
-up), or it may not, and "several statements as one" is true only of
-rows that happen to live together. Everything this server promises
-rests on one writer and one log per database. A database on one shard
-keeps all of it, and nothing else in this document changes. What that
-buys is more databases, and a busy one moved away from the rest. It
-does not buy a larger database, nor a second copy of any.
+**A database is whole, and on one server.** One table's rows divided
+among servers by key was not built. A query over two keys would read
+two servers, and a transaction would either span them, which takes a
+commit protocol between them and a failure of its own, or be limited
+to rows that happen to live together. Everything this server promises
+rests on one writer and one log per database, and a database that is
+on one server keeps all of it. So a cluster is many databases, each
+small enough for one server, and the question it answers is not how to
+split a database but **which server has it now**.
 
-**Routing is a name, resolved by the client.** Three places could have
-known where a database is:
+**The archive is where a database lives; a server is where it is
+used.** The archive already held what restores a database: a copy of
+its data file and the log since (`archive.rs`), and already let several
+servers keep theirs in one directory. A cluster's servers share it.
+Letting a database go is then a checkpoint that hands the archive the
+last of its log, and removing the files (`Engine::detach_database`);
+taking one up is `recover_database` to the archive's end. No new
+storage format, no new copy path, and the proofs of the archive
+(`engine/tests/archive.rs`) are the proofs of this. What it costs is
+that waking a database reads all of it, and that it carries on as a new
+history with a base of its own, written at its first checkpoint: time
+and bytes in proportion to its size, where a design with pages fetched
+on demand would pay for what is touched. It was chosen for being
+already proved; `PERFORMANCE.md` has what it costs.
 
-- *Each client*, with a list of shards. That is the same logic three
-  times over, in three languages, and a list every application has to
-  be given again when a shard is added.
-- *A router* that speaks the protocol and passes connections on. It is
-  one more process between every request and its answer, where a round
-  trip is counted in tens of microseconds (`PERFORMANCE.md`); it has to
-  end TLS, since the database's name is inside it, and so holds the
-  key and reads every password; and it is something else that must be
-  up.
-- *The cluster's DNS*, which is what was chosen: a Service of type
-  `ExternalName` for each database, `db-<name>`, whose answer is the
-  name of the shard's pod. A client connects to a host, as it always
-  has, and reaches the shard itself. Nothing is added to the path of a
-  request and nothing to any client's configuration but the host.
+**Letting go holds the database first** (`Database::hold`): a flag
+every writer looks at once it has the write lock, set by a holder that
+has it. A writer that got the lock first has written its record before
+the hold returns; one that gets it after finds the flag and writes
+nothing. Then everything committed is made durable, then the
+checkpoint hands it over, then the files go. Without the hold a commit
+could land between the checkpoint and the removal, acknowledged and
+gone. The same hold is what `database move` rests on, between two
+servers that share nothing.
 
-What the name costs is that it is followed only when a connection is
-made. So the one change to the clients: a connection that was answered
-`Unavailable` is not kept (`gone`, in each client's pool). The database
-it was opened on is not there any more, and the next request's
-connection resolves the name again. Without that, a pool went on
-handing out connections to a server that had answered "reconnect".
+**The catalog is files, and its one operation is a hard link.** Who
+has a database must be decided once, by servers and routers that can
+all die at any moment. The usual answer is a consensus store, which is
+a second system to run, or the cluster manager's API, which is a
+client library in a workspace that counts its dependencies
+(`Cargo.toml`). The cluster already depends on a shared file system
+for the archive, so the catalog is on it too. A database's state is a
+file `<name>/<epoch>`; the next state is written beside it under
+another name and linked to `<epoch + 1>`, and `link` fails if that
+exists. That is a compare-and-swap with a full record as its value,
+and it is the whole protocol (`Catalog::swap`). Whoever loses reads
+what the winner wrote and does as it says.
 
-**Where a database is, is not written down anywhere but on the shard.**
-A table of placements would be a second truth to keep in step with the
-first, by something that can die between the two. The shards'
-directories are the record; the names are made from them by
-`shards.sh sync`, which asks each shard for its list, and are never
-read back as more than a hint. So no failure leaves the names wrong
-for longer than until the next `sync`, and there is no state to back
-up beside the shards themselves. The script is a shell script over
-`kubectl` because the alternative, a controller in the cluster, would
-bring a Kubernetes client into a workspace whose dependencies are
-counted (`Cargo.toml`), to do what an operator does a few times a year.
-While a shard does not answer, what it holds is unknown: `sync` then
-removes no name, and `create` creates nothing, since a name must be
-free on every shard.
+Nothing is leased and nothing times out, on purpose. A lease lets
+another server take over when its holder is silent, and is exactly as
+safe as the clocks and the silence are what they seem. Here a record
+names its server until that server, or an administrator, says
+otherwise. The price is that a dead server's databases wait for it.
+That price is paid anyway: their last commits are on its disk.
 
-**Moving a database needed one thing of the server: the hold.** A dump
-reads one moment, and a database goes on committing after it. Copied
-and then dropped, it would lose every commit made in between, each of
-them acknowledged. What exists does not close that:
+**A record says whether its server has taken the database up**
+(`loaded`). A router gives a database to a server by writing a record,
+before that server has heard of it; the server restores it when the
+greeting arrives. Until `loaded` is set the database is still all in
+the archive, so a router whose chosen server does not answer may give
+it to another, and nothing is lost. Once it is set, only that server
+knows the database's last commits, and nobody else may have it.
 
-- The write lock, held by an administrator's transaction for the length
-  of the copy, does keep writers out. But the drop that must follow
-  hands the log to the archive first, in a checkpoint that waits for
-  that same lock; and released before the drop, the lock goes to
-  whichever writer was waiting. A transaction that goes quiet for a
-  minute is also rolled back.
-- A changed password keeps new connections out and leaves the open
-  ones writing.
+**The router reads a connection's first bytes and nothing else.** It
+has to know the database before it can choose a server, and under TLS
+the greeting that names it is encrypted. Ending TLS at the router
+would put the servers' key in it, show it every password, and encrypt
+everything twice. But TLS itself sends one name in the clear before
+anything else: the one the client asks the server to prove. So the
+database goes there, `db-<name>.<the cluster's domain>`, which the
+three clients already let an application set (`tls_name`), and which a
+wildcard certificate covers for every database. The router parses that
+one field (`named_in`), and from then on is `copy_bidirectional`. It
+adds a hop to every request, which `PERFORMANCE.md` measures; a
+redirect that sent the client on to the server directly would save it,
+and would put knowledge of the cluster into three clients.
 
-So a database can be **held** (`Database::hold`, `Admin::Hold`): a flag
-that every writer looks at once it has the write lock, set by a holder
-that has it. Taking the lock to set it is what orders the two: a
-writer that got the lock first has written its record before the hold
-returns, and one that gets it after finds the flag and writes nothing.
-The answer to `Hold` then waits until the newest version is on disk and
-published, since the commits just before it may still be on their way
-and a dump reads what is published. From that answer on, a dump is the
-database, finally. Checkpoints, the archive and merges go on: they
-take the lock without being writers.
+**Who may wake a database** is decided at the server, not the router:
+the router cannot read a password under TLS and should not be trusted
+with one in the clear. The server checks the greeting's password
+against the hash in the record before it reads the archive, so that a
+connection without the password costs a record's write and no
+restore. That is why the hash travels in the record.
 
-**The hold is a connection's, and nothing else's.** It is kept in
-memory, in the session, and let go when the session ends (`Holding`).
-That is what makes every failure safe without a step to undo it: the
-command killed, the network cut, the source restarted, all end the
-connection, and the database takes writes again, on the server that
-still has it. And the drop that ends a move is sent on that same
-connection (`Held::drop_database`), so it cannot arrive after the hold
-was lost: a database that has taken a write since it was copied is
-never the one dropped. A hold that survived a restart would need
-undoing by hand after every failed move, and would be a way to leave a
-database refusing writes with nobody holding it.
+**A server that comes back checks what it has against the catalog**
+(`cluster::begin`). A database the record gives to it is its own. One
+the cluster has no record of is entered, which is how a single server
+becomes the first of a cluster. One the record gives to another server
+was taken by force while this one was away: its copy holds commits the
+other line does not, so it is neither served nor thrown away. It is
+handed to the archive as its own history and its files removed. Both
+lines then exist, and which to keep is a person's decision.
 
-**The order of a move** (`move_database`): the destination is asked
-whether it has the name; the source is held; the dump is piped into a
-restore, which builds the database aside and names it only when the
-stream has ended whole; the source drops. Before the last step both
-have the database and only the source is led to; after it only the
-destination has it. A failure before the drop leaves the source, let go
-of, and nothing at the destination. The names are pointed only after
-the drop, by the script: pointed before, clients would write to the
-destination while the source could still be let go of and written to.
-Between the drop and the name, the database is reached by nobody,
-which is the price of never having it written in two places.
+**Scaling is stopping and starting servers.** A server that stops
+lets go of everything, so no database is tied to a server that is
+going; a server that starts has nothing, and is the one with the
+fewest. The router places by count, with no measure of load: a
+database that is busy stays where it woke until its server stops or
+it is let go by hand. That is crude, and it is what can be had
+without the servers reporting to each other.
 
-One outcome is not settled by the command: the connection lost while
-the source is asked to drop. The request may be in the server or
-nowhere, and asking the source afterwards does not decide it, since a
-drop under way would still show the database. So the command removes
-nothing and says what to look at. It is the only way a database comes
-to be on two shards, and `sync` names it instead of choosing.
+**What is not there.** A second copy of a database in use, and so any
+takeover that loses nothing: that is replication, and with it a
+cluster could let a dead server's databases go to another at once.
+Pages read from the archive as they are needed, which would make
+waking a large database cheap. Load-aware placement.
 
-**What is not there.** A move under load, with writes going on: that is
-a copy kept current, which is replication. Rebalancing by itself.
-Anything that makes a shard's databases available while its pod is
-down.
+## Moving a database between two servers (`client.rs`)
+
+`database move` is for servers that share nothing. It holds the
+database at the source (`Admin::Hold`), pipes a dump into a restore at
+the destination, and has the source drop it.
+
+**The hold is a connection's.** It is kept in the session and let go
+when the session ends (`Holding`). So every failure is safe without a
+step to undo it: the command killed, the network cut, the source
+restarted, all end the connection, and the database takes writes
+again on the server that still has it. And the drop that ends a move
+is sent on that same connection (`Held::drop_database`), so it cannot
+arrive after the hold was lost: a database that has taken a write
+since it was copied is never the one dropped.
+
+**The order** (`move_database`): the destination is asked whether it
+has the name; the source is held; the restore builds the database
+aside and names it only when the stream has ended whole; the source
+drops. A failure before the drop leaves the source, let go of, and
+nothing at the destination. One outcome is not settled by the command:
+the connection lost while the source is asked to drop. The request may
+be in the server or nowhere, and asking afterwards does not decide it,
+since a drop under way would still show the database. So the command
+removes nothing and says what to look at.
 
 ## Limits worth knowing
 

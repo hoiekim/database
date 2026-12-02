@@ -133,6 +133,16 @@ pub struct ClusterConfig {
     /// How long a database may have no connection before it is let go
     /// to the archive. Zero: never by itself.
     pub idle: Duration,
+    /// How many bytes of databases this server has let go it keeps the
+    /// files of, to have them back without reading the archive if it is
+    /// the next to be asked for them. Zero: none.
+    pub warm: u64,
+}
+
+impl ClusterConfig {
+    pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
+        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30 }
+    }
 }
 
 impl ServerConfig {
