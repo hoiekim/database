@@ -52,7 +52,7 @@ client is on npm.
 Check before opening the pull request, with the change committed:
 
 ```sh
-git grep -n "X" -- ':!*.lock' ':!*package-lock.json'   # nothing
+git grep -nF "X" -- ':!*.lock' ':!*package-lock.json' ':!docs/RELEASING.md'   # nothing
 cargo metadata --locked --format-version 1 > /dev/null
 cargo metadata --locked --format-version 1 --manifest-path bindings/Cargo.toml > /dev/null
 cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-client -p hoie-database-engine -p hoie-database
