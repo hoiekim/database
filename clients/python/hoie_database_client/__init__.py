@@ -77,7 +77,7 @@ from .conn import DEFAULT_PORT, Config, Connector, Tls, Transport
 from .errors import DbError, ErrorCode
 from .values import Date, Json, Timestamp
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "ALL",
