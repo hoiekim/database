@@ -2,7 +2,9 @@ name: publish
 
 # A push to main publishes every package whose version is not on its
 # registry yet, once its tests pass against a real server. A release is a
-# pull request that raises a version; merged, it publishes. The packages:
+# pull request that raises a version; merged, it publishes. The steps around
+# it (the files a release changes, the checks after, adding a package) are
+# in docs/RELEASING.md. The packages:
 #
 #   rust              on crates.io: hoie-database-client, and
 #                     hoie-database, the database held in the
