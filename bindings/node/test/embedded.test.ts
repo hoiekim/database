@@ -64,7 +64,8 @@ test("a client of the directory is the client of @hoie/database-client, and its 
 
     // Whoever holds the directory is its administrator, with no password.
     const admin = await here.admin();
-    await admin.admin.createDatabase("other", "");
+    await code(ErrorCode.InvalidRequest, admin.admin.createDatabase("other", ""));
+    await admin.admin.createDatabase("other", "other-password");
     assert.deepEqual((await admin.admin.listDatabases()).sort(), ["other", "shop"]);
     await admin.admin.dropDatabase("other");
     assert.deepEqual(await admin.admin.listDatabases(), ["shop"]);
