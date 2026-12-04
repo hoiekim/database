@@ -446,3 +446,33 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
     assert!(matches!(&listed[..], [Response::Names(names)] if names == &["shop"]), "{listed:?}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedded_opens_without_an_admin_password_but_refuses_empty_passwords_for_databases_and_roles() -> DbResult<()> {
+    let dir1 = TempDir::new();
+    let here1 = Embedded::open(dir1.path()).await.expect("Embedded::open opens without an admin password");
+    here1.close().await.expect("clean close");
+
+    let dir2 = TempDir::new();
+    let here = Embedded::open_with(ServerConfig::new(dir2.path(), "")).await.expect("Embedded::open_with ignores an empty admin password");
+    let admin = here.admin();
+
+    assert_eq!(admin.admin().create_database("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(admin.admin().create_database_if_not_exists("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(admin.admin().list_databases().await?.is_empty(), "neither refused create left a database behind");
+
+    let shop = here.database("shop").await?;
+    assert_eq!(admin.admin().create_database_if_not_exists("shop", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(admin.admin().set_password("shop", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+
+    assert_eq!(shop.roles().create("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(shop.roles().create_if_not_exists("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(shop.roles().list().await?.is_empty());
+
+    shop.roles().create("reader", "role-password").await?;
+    assert_eq!(shop.roles().create_if_not_exists("reader", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(shop.roles().set_password("reader", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    drop((shop, admin));
+    here.close().await.expect("clean close");
+    Ok(())
+}

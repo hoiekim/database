@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use database_protocol::message::{decode_response, encode_request, Request, Response, TxnKind, PROTOCOL_VERSION};
+use hoie_database::{Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn pairs(db: &Client) -> DbResult<()> {
@@ -204,6 +205,59 @@ async fn databases_are_separate_and_guarded() -> DbResult<()> {
     // Its name can be used again, empty.
     admin.admin().create_database("blog", "new").await?;
     assert!(Client::connect_url(&url("blog", "new")).await?.describe().await?.is_empty());
+    Ok(())
+}
+
+// R-O2: neither the server nor any database accepts an empty password.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_passwords_are_refused_for_databases_and_the_server() -> DbResult<()> {
+    let dir = TempDir::new();
+    let err = Server::start(ServerConfig::new(dir.path(), "")).await.err().expect("empty admin password is refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    let mut mutated = ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+    mutated.admin_password.clear();
+    let err = Server::start(mutated).await.err().expect("mutated empty admin password is refused");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none(), "refused start touches nothing on disk");
+
+    let server = TestServer::start().await;
+    let admin = server.admin().await;
+
+    assert_eq!(admin.admin().create_database("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(admin.admin().create_database_if_not_exists("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(admin.admin().list_databases().await?.is_empty(), "neither refused create left a database behind");
+
+    let hello = |database: &str, password: &str| {
+        encode_request(
+            &Request::Hello {
+                version: PROTOCOL_VERSION,
+                database: database.into(),
+                password: password.into(),
+                client: "raw".into(),
+            },
+            0,
+        )
+    };
+    let answers = raw_exchange(server.port, &[hello("empty", "")]).await;
+    assert!(matches!(&answers[0], Some(Response::Error(e)) if e.code == ErrorCode::AccessDenied));
+    let answers = raw_exchange(server.port, &[hello("", "")]).await;
+    assert!(matches!(&answers[0], Some(Response::Error(e)) if e.code == ErrorCode::AccessDenied));
+
+    admin.admin().create_database("shop", "shop-secret").await?;
+    // Even on an existing database, if_not_exists refuses an empty password.
+    assert_eq!(admin.admin().create_database_if_not_exists("shop", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(admin.admin().set_password("shop", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+
+    // Existing credentials still work and empty greetings are refused.
+    let url = |database: &str, password: &str| format!("database://{database}:{password}@127.0.0.1:{}", server.port);
+    let shop = Client::connect_url(&url("shop", "shop-secret")).await?;
+    let answers = raw_exchange(server.port, &[hello("shop", "")]).await;
+    assert!(matches!(&answers[0], Some(Response::Error(e)) if e.code == ErrorCode::AccessDenied));
+
+    // Authorization runs before password validation: non-admin still gets AccessDenied.
+    assert_eq!(shop.admin().create_database("other", "").await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(shop.admin().create_database_if_not_exists("other", "").await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(shop.admin().set_password("shop", "").await.unwrap_err().code, ErrorCode::AccessDenied);
     Ok(())
 }
 

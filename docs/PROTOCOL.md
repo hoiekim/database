@@ -987,7 +987,8 @@ database's own password is answered `AccessDenied`.
 database, or about every database on an administering connection.
 "Any connection" is any that greeted with a database's own password or
 the administrator's: a role is answered `AccessDenied` to every `Admin`
-request.
+request. `CreateDatabase` and `SetPassword` refuse an empty `password`
+with `InvalidRequest`.
 
 ### Roles
 
@@ -1016,9 +1017,12 @@ password, or with the administrator's and that database; to a role
 inside one) and is answered when it is durable.
 
 - **CreateRole** makes a role with no rights. `AlreadyExists` if there
-  is one, unless `if_not_exists`, which then changes nothing.
+  is one, unless `if_not_exists`, which then changes nothing. An empty
+  `password` is `InvalidRequest`.
 - **DropRole** removes a role and its rights. `NotFound` unless
   `if_exists`.
+- **SetRolePassword** changes a role's password. `NotFound` if there is
+  no such role, and `InvalidRequest` when `password` is empty.
 - **Grant** adds rights: on `table`, or without one on every table of
   the database, those made later included. `NotFound` for a role or a
   table that is not there.
@@ -1051,7 +1055,7 @@ the role holds no right on it, the message does not name it.
 | Changes a unique key that another table points at | read on that table |
 | `CreateTable` | schema on every table; and read on each table a foreign key of it points at |
 | Any other schema change | schema on the table |
-| `Describe` | nothing: it lists the tables the role holds any right on |
+| `Describe` | nothing: it lists the tables the role holds any right on, leaving out foreign keys to tables it holds none on |
 | `Lock` | any right but read, on any table |
 
 A table that points at itself needs nothing more for that than the
