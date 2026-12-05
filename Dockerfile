@@ -26,8 +26,19 @@ RUN cargo build --release --locked -p hoie-database --features "$FEATURES"
 
 FROM debian:bookworm-slim
 
+ARG VERSION=""
+ARG REVISION=""
+
+LABEL org.opencontainers.image.title="database" \
+      org.opencontainers.image.description="A small database server in Rust" \
+      org.opencontainers.image.source="https://github.com/hoiekim/database" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
 # Owned by root: the server can read its binary but not change it.
 COPY --from=builder /app/target/release/database /usr/local/bin/database
+COPY LICENSE /usr/share/doc/database/LICENSE
 
 RUN useradd --system --uid 1000 database && mkdir -p /data && chown database:database /data
 USER database
