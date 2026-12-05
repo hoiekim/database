@@ -1171,11 +1171,12 @@ nothing and is not refused. A delete is not left to that, because what
 it removes by cascade should not depend on which rows it finds. The
 log's replay and the loading of a dump run as no role, and are asked
 nothing. The question is asked before the table is looked for, so the
-answer is the same for a table that does not exist. And a refusal names
-only tables the role could know of: the one its statement named, and
-the ones that table's definition names. A table that points at the
-statement's own (which a definition does not say) is named in a refusal
-only to a role that holds some right on it.
+answer is the same for a table that does not exist. `Describe` shows a
+role only the tables it holds some right on, leaving out foreign keys
+to tables it holds none on. A refusal names the table its statement
+named, or the parent of a foreign key checked by a write; a table that
+points at the statement's own is named in a refusal only to a role that
+holds some right on it.
 
 **The session cannot begin a transaction any other way.** Every
 transaction a connection's statements run in is begun through `As`,
