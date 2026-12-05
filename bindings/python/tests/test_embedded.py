@@ -62,7 +62,8 @@ class Directory(unittest.TestCase):
             # Whoever holds the directory is its administrator, with no
             # password.
             admin = here.admin()
-            admin.admin.create_database("other", "")
+            self.code(ErrorCode.INVALID_REQUEST, admin.admin.create_database, "other", "")
+            admin.admin.create_database("other", "other-password")
             self.assertEqual(sorted(admin.admin.list_databases()), ["other", "shop"])
             admin.admin.drop_database("other")
             self.assertEqual(admin.admin.list_databases(), ["shop"])

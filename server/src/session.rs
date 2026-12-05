@@ -1137,6 +1137,9 @@ impl Session {
 
     fn greet(&mut self, version: u32, database: String, password: &str) -> DbResult<()> {
         spoken(version)?;
+        if password.is_empty() {
+            return Err(denied());
+        }
         // A greeting that names a role is that role's or nobody's: the
         // password is then compared with the role's alone, so that the
         // administrator's password, sent with a role's name by mistake,
@@ -1152,7 +1155,7 @@ impl Session {
             self.role = Some(Arc::from(role));
             return Ok(());
         }
-        self.admin = same(&sha256(password.as_bytes()), &sha256(self.state.config.admin_password.as_bytes()));
+        self.admin = !self.state.config.admin_password.is_empty() && same(&sha256(password.as_bytes()), &sha256(self.state.config.admin_password.as_bytes()));
         if database.is_empty() {
             return if self.admin { Ok(()) } else { Err(denied()) };
         }
@@ -1967,12 +1970,12 @@ impl Session {
         }
         match request {
             Admin::CreateRole { name, password, if_not_exists } => {
-                let secret = crate::access::secret(&password);
+                let secret = crate::access::secret(&password).ok_or_else(|| DbError::invalid("a role's password must not be empty"))?;
                 self.change_roles(move |tx| tx.create_role(&name, &secret, if_not_exists)).await
             }
             Admin::DropRole { name, if_exists } => self.change_roles(move |tx| tx.drop_role(&name, if_exists)).await,
             Admin::SetRolePassword { name, password } => {
-                let secret = crate::access::secret(&password);
+                let secret = crate::access::secret(&password).ok_or_else(|| DbError::invalid("a role's password must not be empty"))?;
                 self.change_roles(move |tx| tx.set_role_secret(&name, &secret)).await
             }
             Admin::Grant { role, table, rights } => self.change_roles(move |tx| tx.grant(&role, table.as_deref(), rights)).await,
@@ -1991,6 +1994,9 @@ impl Session {
                 Ok(rows(RowSet { columns: ROLES_COLUMNS.iter().map(|c| c.to_string()).collect(), rows: listed, affected, total: None }))
             }
             Admin::CreateDatabase { name, password, if_not_exists } => {
+                if password.is_empty() {
+                    return Err(DbError::invalid("a database's password must not be empty"));
+                }
                 if state.engine.database(&name).is_ok() {
                     return if if_not_exists { Ok(vec![Response::Ok]) } else { Err(DbError::new(ErrorCode::AlreadyExists, format!("database {name:?} already exists"))) };
                 }
@@ -2011,6 +2017,9 @@ impl Session {
                 Ok(vec![Response::Ok])
             }
             Admin::SetPassword { name, password } => {
+                if password.is_empty() {
+                    return Err(DbError::invalid("a database's password must not be empty"));
+                }
                 state.engine.database(&name).map_err(|e| e.into_db())?;
                 in_place(move || state.access.lock().unwrap().set(&name, &password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string())))?;
                 Ok(vec![Response::Ok])
@@ -2260,6 +2269,22 @@ mod tests {
         // instructions, and past it each takes several hundred.
         assert!(task <= 3072, "a connection's task is {task} bytes");
         assert!(call <= 1024, "a call into a local session is {call} bytes");
+    }
+
+    #[test]
+    fn a_greeting_with_an_empty_password_is_refused_even_against_an_empty_admin_password() {
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions { merging_paused: true, ..EngineOptions::default() }, None).unwrap();
+        engine.create_database("test").unwrap();
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
+        let mut session = Session::local(state, String::new(), None);
+        session.admin = false;
+        session.local = false;
+        for database in ["", "test", "test/reader"] {
+            let err = session.greet(PROTOCOL_VERSION, database.to_string(), "").unwrap_err();
+            assert_eq!(err.code, ErrorCode::AccessDenied, "{database:?}");
+            assert!(!session.admin, "{database:?}");
+        }
     }
 
     /// The count `stats` gives for the log's syncs.

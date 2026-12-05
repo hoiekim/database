@@ -82,7 +82,8 @@ pub struct ServerConfig {
     /// not serve in the clear what it was asked to encrypt.
     pub tls: Option<TlsConfig>,
     /// The password for administering: creating and dropping databases,
-    /// dumping, restoring.
+    /// dumping, restoring. Must not be empty for `Server::start`; not read
+    /// by `Embedded`.
     pub admin_password: String,
     /// Memory for cached pages, in bytes, shared by all databases.
     pub cache_bytes: usize,
@@ -438,6 +439,9 @@ impl Server {
     /// Opens the data directory, recovers every database in it, and
     /// starts accepting connections.
     pub async fn start(config: ServerConfig) -> std::io::Result<Server> {
+        if config.admin_password.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the administrator's password must not be empty"));
+        }
         let state = State::open(config).await?;
         let config = &state.config;
         let listener = TcpListener::bind(config.listen).await?;

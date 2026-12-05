@@ -1562,7 +1562,7 @@ impl ReadTxn {
     }
 
     /// Every table's definition; for a role, of the tables it holds any
-    /// right on.
+    /// right on, with foreign keys to tables it holds none on left out.
     pub fn describe(&self) -> Vec<TableDef> {
         described(&self.snapshot.catalog, self.role.as_deref())
     }
@@ -1589,11 +1589,15 @@ impl Drop for ReadTxn {
 }
 
 /// The definitions a connection is shown: all of them, or for a role
-/// those of the tables it holds some right on.
+/// those of the tables it holds some right on, with foreign keys to
+/// tables it holds none on left out.
 fn described(catalog: &Catalog, role: Option<&Role>) -> Vec<TableDef> {
     let mut defs = catalog.defs_in_order();
     if let Some(role) = role {
         defs.retain(|def| !role.rights_on(&def.name).is_empty());
+        for def in &mut defs {
+            def.foreign_keys.retain(|fk| !role.rights_on(&fk.ref_table).is_empty());
+        }
     }
     defs
 }
@@ -1946,5 +1950,129 @@ impl Drop for WriteTxn {
         if let Some(pinned) = self.pinned.take() {
             self.db.store.unpin(pinned);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use crate::catalog::Table;
+    use database_protocol::rights::Rights;
+    use database_protocol::schema::{ColumnDef, OnDelete};
+    use database_protocol::value::Type;
+
+    fn catalog_with_foreign_keys() -> Catalog {
+        let mut catalog = Catalog { tables: BTreeMap::new(), next_table_id: 5, roles: Arc::default() };
+        let add = |catalog: &mut Catalog, id: u32, def: TableDef| {
+            let table = Table::create(&def, id, catalog).unwrap();
+            catalog.tables.insert(Arc::from(table.name.as_str()), Arc::new(table));
+        };
+        add(
+            &mut catalog,
+            1,
+            TableDef::new("customers")
+                .column(ColumnDef::new("id", Type::Int))
+                .column(ColumnDef::new("code", Type::Int).nullable())
+                .primary_key(["id"])
+                .unique("customers_code", ["code"]),
+        );
+        add(&mut catalog, 2, TableDef::new("Customers").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]));
+        add(
+            &mut catalog,
+            3,
+            TableDef::new("categories")
+                .column(ColumnDef::new("id", Type::Int))
+                .column(ColumnDef::new("parent_id", Type::Int).nullable())
+                .primary_key(["id"])
+                .foreign_key(["parent_id"], "categories", OnDelete::Restrict),
+        );
+        add(
+            &mut catalog,
+            4,
+            TableDef::new("orders")
+                .column(ColumnDef::new("id", Type::Int))
+                .column(ColumnDef::new("buyer_id", Type::Int))
+                .column(ColumnDef::new("category_id", Type::Int))
+                .column(ColumnDef::new("dest_ref", Type::Int).nullable())
+                .primary_key(["id"])
+                .foreign_key(["buyer_id"], "customers", OnDelete::Cascade)
+                .foreign_key(["category_id"], "categories", OnDelete::Restrict)
+                .foreign_key_to(["dest_ref"], "customers", ["code"], OnDelete::Restrict),
+        );
+        catalog
+    }
+
+    fn role_with(everywhere: Rights, grants: &[(&str, Rights)]) -> Role {
+        Role {
+            name: "r".to_string(),
+            secret: Vec::new(),
+            everywhere,
+            tables: grants.iter().map(|(table, rights)| ((*table).to_string(), *rights)).collect(),
+        }
+    }
+
+    #[test]
+    fn described_leaves_out_foreign_keys_to_tables_a_role_has_no_right_on() {
+        let catalog = catalog_with_foreign_keys();
+
+        // Owner / admin sees every table and every foreign key.
+        let all = described(&catalog, None);
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.iter().find(|t| t.name == "orders").unwrap().foreign_keys.len(), 3);
+        assert_eq!(all.iter().find(|t| t.name == "categories").unwrap().foreign_keys.len(), 1);
+
+        // A role with a right everywhere sees every table and every foreign key.
+        let reader = role_with(Rights::READ, &[]);
+        let shown = described(&catalog, Some(&reader));
+        assert_eq!(shown, all);
+
+        // A role with rights on the child only sees neither hidden parents nor their columns.
+        let child_only = role_with(Rights::NONE, &[("orders", Rights::READ)]);
+        let shown = described(&catalog, Some(&child_only));
+        assert_eq!(shown.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["orders"]);
+        assert!(shown[0].foreign_keys.is_empty());
+        let rendered = format!("{shown:?}");
+        assert!(!rendered.contains("customers"), "{rendered}");
+        assert!(!rendered.contains("categories"), "{rendered}");
+        assert!(!rendered.contains("code"), "{rendered}");
+
+        // Mixed foreign keys: any right on one parent (even INSERT, not READ) keeps its FK,
+        // while FKs to hidden parents are dropped; self-referential FKs stay.
+        let mixed = role_with(Rights::NONE, &[("orders", Rights::READ), ("categories", Rights::INSERT)]);
+        let shown = described(&catalog, Some(&mixed));
+        let names: Vec<&str> = shown.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["categories", "orders"]);
+        let categories = shown.iter().find(|t| t.name == "categories").unwrap();
+        assert_eq!(categories.foreign_keys.len(), 1);
+        assert_eq!(categories.foreign_keys[0].ref_table, "categories");
+        let orders = shown.iter().find(|t| t.name == "orders").unwrap();
+        assert_eq!(orders.foreign_keys.len(), 1);
+        assert_eq!(orders.foreign_keys[0].ref_table, "categories");
+        let rendered = format!("{shown:?}");
+        assert!(!rendered.contains("customers"), "{rendered}");
+        assert!(!rendered.contains("code"), "{rendered}");
+
+        // Table names are case-sensitive: a right on "Customers" does not reveal "customers".
+        let wrong_case = role_with(Rights::NONE, &[("orders", Rights::READ), ("Customers", Rights::READ)]);
+        let shown = described(&catalog, Some(&wrong_case));
+        let orders = shown.iter().find(|t| t.name == "orders").unwrap();
+        assert!(orders.foreign_keys.is_empty());
+        assert!(!format!("{orders:?}").contains("customers"));
+
+        // A role with rights on the parent only sees only the parent.
+        let parent_only = role_with(Rights::NONE, &[("customers", Rights::READ)]);
+        let shown = described(&catalog, Some(&parent_only));
+        assert_eq!(shown.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["customers"]);
+        assert!(!format!("{shown:?}").contains("orders"));
+
+        // A dropped role holds no rights and sees nothing.
+        let dropped = Role::without_rights("dropped");
+        assert!(described(&catalog, Some(&dropped)).is_empty());
+
+        // Filtering never mutates the stored catalog.
+        assert_eq!(catalog.table("orders").unwrap().foreign_keys.len(), 3);
+        assert_eq!(described(&catalog, None), all);
     }
 }

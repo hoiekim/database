@@ -533,6 +533,135 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
     Ok(())
 }
 
+// R-A2: Describe leaves out foreign keys to tables a role holds no right
+// on, across every way Describe can be sent, without altering the catalog.
+#[tokio::test(flavor = "multi_thread")]
+async fn describe_leaves_out_foreign_keys_to_tables_a_role_has_no_right_on() -> DbResult<()> {
+    let (server, owner) = shop().await?;
+    owner
+        .create_table(
+            TableDef::new("categories")
+                .column(ColumnDef::new("id", Type::Int))
+                .column(ColumnDef::new("parent_id", Type::Int).nullable())
+                .primary_key(["id"])
+                .foreign_key(["parent_id"], "categories", OnDelete::Restrict),
+        )
+        .await?;
+    owner
+        .create_table(
+            TableDef::new("shipments")
+                .column(ColumnDef::new("id", Type::Int))
+                .column(ColumnDef::new("order_id", Type::Int))
+                .column(ColumnDef::new("dest_ref", Type::Int).nullable())
+                .primary_key(["id"])
+                .foreign_key(["order_id"], "orders", OnDelete::Cascade)
+                .foreign_key_to(["dest_ref"], "customers", ["code"], OnDelete::Restrict),
+        )
+        .await?;
+
+    // A role with READ on `orders` only cannot see `customers`, even though
+    // `orders` has a foreign key to `customers`.
+    owner.roles().create("order_reader", ROLE_PASSWORD).await?;
+    owner.roles().grant("order_reader", Rights::READ, "orders").await?;
+
+    let describe_via = |way: Way| {
+        let server = &server;
+        async move {
+            let mut wire = Wire::role(server, "order_reader").await;
+            let answer = match way {
+                Way::Alone => wire.ask(Request::Describe).await?,
+                Way::BeginWith(kind) => {
+                    let answer = wire.ask(Request::BeginWith { kind, lock_wait_ms: 5_000, statement: Box::new(Request::Describe) }).await?;
+                    wire.ask(Request::Commit).await?;
+                    answer
+                }
+                Way::Within(kind) => {
+                    wire.ask(Request::Begin { kind, lock_wait_ms: 5_000 }).await?;
+                    let answer = wire.ask(Request::Describe).await?;
+                    wire.ask(Request::Commit).await?;
+                    answer
+                }
+                other => unreachable!("Describe does not arrive via {other:?}"),
+            };
+            let Response::Tables(tables) = answer else { panic!("describe is answered with tables: {answer:?}") };
+            Ok::<_, DbError>(tables)
+        }
+    };
+
+    for way in [
+        Way::Alone,
+        Way::Within(TxnKind::Read),
+        Way::BeginWith(TxnKind::Read),
+        Way::Within(TxnKind::Optimistic),
+        Way::BeginWith(TxnKind::Optimistic),
+        Way::Within(TxnKind::Exclusive),
+        Way::BeginWith(TxnKind::Exclusive),
+    ] {
+        let shown = describe_via(way).await?;
+        assert_eq!(shown.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["orders"], "{way:?}");
+        assert!(shown[0].foreign_keys.is_empty(), "{way:?}: {:?}", shown[0].foreign_keys);
+        assert!(!format!("{shown:?}").contains("customers"), "{way:?}: {shown:?}");
+    }
+
+    // Same across every spoken protocol version and through the Rust client.
+    for version in 2..=PROTOCOL_VERSION {
+        let mut wire = Wire::greet(&server, "test/order_reader", ROLE_PASSWORD, version).await?;
+        let Response::Tables(shown) = wire.call(Request::Describe).await else { panic!("describe is answered with tables") };
+        assert_eq!(shown.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["orders"], "version {version}");
+        assert!(shown[0].foreign_keys.is_empty(), "version {version}");
+        assert!(!format!("{shown:?}").contains("customers"), "version {version}: {shown:?}");
+    }
+    let mut cfg = Config::from_url(&server.url("test")).unwrap();
+    cfg.role = Some("order_reader".to_string());
+    cfg.password = ROLE_PASSWORD.to_string();
+    let order_client = Client::connect(cfg).await?;
+    let shown = order_client.describe().await?;
+    assert_eq!(shown.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["orders"]);
+    assert!(shown[0].foreign_keys.is_empty());
+    let orders_def = order_client.describe_table("orders").await?.expect("orders is visible");
+    assert!(orders_def.foreign_keys.is_empty());
+    assert!(!format!("{orders_def:?}").contains("customers"));
+
+    // Mixed foreign keys and self-referential foreign key:
+    // `shipments` points to visible `orders` (INSERT right) and hidden `customers(code)`;
+    // `categories` points to itself.
+    owner.roles().create("packer", ROLE_PASSWORD).await?;
+    owner.roles().grant("packer", Rights::READ, "shipments").await?;
+    owner.roles().grant("packer", Rights::INSERT, "orders").await?;
+    owner.roles().grant("packer", Rights::READ, "categories").await?;
+    let mut packer = Wire::role(&server, "packer").await;
+    let Response::Tables(shown) = packer.call(Request::Describe).await else { panic!("describe is answered with tables") };
+    let categories = shown.iter().find(|t| t.name == "categories").expect("categories visible");
+    assert_eq!(categories.foreign_keys.len(), 1);
+    assert_eq!(categories.foreign_keys[0].ref_table, "categories");
+    let orders = shown.iter().find(|t| t.name == "orders").expect("orders visible");
+    assert!(orders.foreign_keys.is_empty());
+    let shipments = shown.iter().find(|t| t.name == "shipments").expect("shipments visible");
+    assert_eq!(shipments.foreign_keys.len(), 1);
+    assert_eq!(shipments.foreign_keys[0].ref_table, "orders");
+    let rendered = format!("{shown:?}");
+    assert!(!rendered.contains("customers"), "{rendered}");
+    assert!(!rendered.contains("code"), "{rendered}");
+
+    // Granting a right on `customers` reveals the foreign key; revoking it hides it again.
+    owner.roles().grant("order_reader", Rights::READ, "customers").await?;
+    let orders_after_grant = order_client.describe_table("orders").await?.expect("orders is visible");
+    assert_eq!(orders_after_grant.foreign_keys.len(), 1);
+    assert_eq!(orders_after_grant.foreign_keys[0].ref_table, "customers");
+    owner.roles().revoke("order_reader", Rights::READ, "customers").await?;
+    let orders_after_revoke = order_client.describe_table("orders").await?.expect("orders is visible");
+    assert!(orders_after_revoke.foreign_keys.is_empty());
+    assert!(!format!("{orders_after_revoke:?}").contains("customers"));
+
+    // The owner's view of the catalog is untouched.
+    let owner_orders = owner.describe_table("orders").await?.expect("orders exists");
+    assert_eq!(owner_orders.foreign_keys.len(), 1);
+    assert_eq!(owner_orders.foreign_keys[0].ref_table, "customers");
+    let owner_shipments = owner.describe_table("shipments").await?.expect("shipments exists");
+    assert_eq!(owner_shipments.foreign_keys.len(), 2);
+    Ok(())
+}
+
 /// Whether the owner's list of roles shows `role` with a right on `table`.
 fn owner_granted(owner: &Client, role: &str, table: &str) -> bool {
     let listed = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(owner.roles().list())).expect("the roles are listed");
@@ -617,6 +746,40 @@ async fn a_role_connects_with_its_own_password_from_a_client_of_any_version() ->
     // Names are held to what a greeting can carry.
     for bad in ["", "Reader", "a/b", "a b", "a.b"] {
         assert_eq!(owner.roles().create(bad, ROLE_PASSWORD).await.err().map(|e| e.code), Some(ErrorCode::InvalidRequest), "{bad:?}");
+    }
+    Ok(())
+}
+
+// R-A1, R-A3: a role cannot be created with an empty password, nor have its
+// password changed to empty, and an unauthorized role still gets AccessDenied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_cannot_be_given_an_empty_password() -> DbResult<()> {
+    let (server, owner) = shop().await?;
+    let roles = owner.roles();
+
+    assert_eq!(roles.create("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(roles.create_if_not_exists("empty", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert!(roles.list().await?.is_empty(), "neither refused create left a role behind");
+    assert_eq!(Wire::greet(&server, "test/empty", "", PROTOCOL_VERSION).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+
+    roles.create("reader", ROLE_PASSWORD).await?;
+    roles.grant_everywhere("reader", Rights::ALL).await?;
+
+    // Even when the role already exists, if_not_exists refuses an empty password.
+    assert_eq!(roles.create_if_not_exists("reader", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    assert_eq!(roles.set_password("reader", "").await.unwrap_err().code, ErrorCode::InvalidRequest);
+    // The existing password is unchanged, and an empty greeting is refused.
+    assert_eq!(Wire::greet(&server, "test/reader", "", PROTOCOL_VERSION).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    let mut reader = Wire::role(&server, "reader").await;
+
+    // Authorization runs before password validation: a role receives AccessDenied.
+    for request in [
+        Admin::CreateRole { name: "other".into(), password: String::new(), if_not_exists: false },
+        Admin::CreateRole { name: "other".into(), password: String::new(), if_not_exists: true },
+        Admin::SetRolePassword { name: "reader".into(), password: String::new() },
+    ] {
+        let err = reader.ask(Request::Admin(request)).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::AccessDenied);
     }
     Ok(())
 }
