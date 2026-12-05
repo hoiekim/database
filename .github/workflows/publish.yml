@@ -605,7 +605,15 @@ jobs:
           test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$img")" = "$VERSION"
           test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img")" = "$REVISION"
           test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$img")" = "Apache-2.0"
-          docker run --rm -e DATABASE_ADMIN_PASSWORD=verify-release "$img" sh -c '
+          tls_args=()
+          if [ "$SUFFIX" = "-tls" ]; then
+            tls_args=(
+              -v "$PWD/protocol/fixtures/tls:/tls:ro"
+              -e DATABASE_TLS_CERT=/tls/server.pem
+              -e DATABASE_TLS_KEY=/tls/server.key
+            )
+          fi
+          docker run --rm -e DATABASE_ADMIN_PASSWORD=verify-release "${tls_args[@]}" "$img" sh -c '
             set -e
             test -s /usr/share/doc/database/LICENSE
             database serve &
@@ -629,9 +637,12 @@ jobs:
 
   # Runs none of the project's code: downloads the verified image tarballs,
   # checks their embedded OCI labels against the planned version and commit,
-  # and pushes any semver tag not yet on Docker Hub.
+  # and pushes any semver tag not yet on Docker Hub. When this run is also
+  # publishing the Rust crates, wait for rust-test so a failing server,
+  # durability, or TLS test cannot still push immutable Docker tags.
   docker-publish:
-    needs: [plan, docker-test]
+    needs: [plan, docker-test, rust-test]
+    if: ${{ !cancelled() && needs.docker-test.result == 'success' && (needs.plan.outputs.rust == 'false' || needs.rust-test.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
