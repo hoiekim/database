@@ -106,16 +106,22 @@ fn random_salt() -> [u8; 16] {
 
 /// What a password is known by without being kept: a fresh salt and the
 /// hash of the two, 48 bytes. This is what a role's password is stored
-/// as, in its database.
-pub fn secret(password: &str) -> Vec<u8> {
+/// as, in its database. `None` when `password` is empty.
+pub fn secret(password: &str) -> Option<Vec<u8>> {
+    if password.is_empty() {
+        return None;
+    }
     let salt = random_salt();
-    [salt.as_slice(), hash(&salt, password).as_slice()].concat()
+    Some([salt.as_slice(), hash(&salt, password).as_slice()].concat())
 }
 
 /// Whether `password` is the one a secret was made from. The same work
 /// whatever the secret is, a missing one included, so that the answer's
 /// timing does not tell which names exist.
 pub fn matches(secret: Option<&[u8]>, password: &str) -> bool {
+    if password.is_empty() {
+        return false;
+    }
     match secret {
         Some(secret) if secret.len() == 48 => same(&hash(&secret[..16], password), &secret[16..]),
         _ => {
@@ -167,6 +173,9 @@ impl Access {
     }
 
     pub fn check(&self, database: &str, password: &str) -> bool {
+        if password.is_empty() {
+            return false;
+        }
         match self.entries.get(database) {
             Some((salt, stored)) => same(&hash(salt, password), stored),
             // The same work for a database that does not exist, so the
@@ -179,6 +188,9 @@ impl Access {
     }
 
     pub fn set(&mut self, database: &str, password: &str) -> std::io::Result<()> {
+        if password.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "password must not be empty"));
+        }
         let salt = random_salt();
         self.entries.insert(database.to_string(), (salt.to_vec(), hash(&salt, password).to_vec()));
         self.save()
@@ -213,6 +225,23 @@ impl Access {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> TempDir {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let path = std::env::temp_dir().join(format!("database-access-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn sha256_matches_the_standard_vectors() {
         assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -223,31 +252,58 @@ mod tests {
 
     #[test]
     fn a_secret_knows_its_password_and_no_other() {
-        let made = secret("s3cret");
+        let made = secret("s3cret").unwrap();
         assert!(matches(Some(&made), "s3cret"));
         assert!(!matches(Some(&made), "s3cret ") && !matches(Some(&made), ""));
         assert!(!matches(None, "s3cret") && !matches(Some(&made[..47]), "s3cret") && !matches(Some(&[]), ""));
-        assert_ne!(secret("s3cret"), made, "each has a salt of its own");
+        assert_ne!(secret("s3cret").unwrap(), made, "each has a salt of its own");
+    }
+
+    #[test]
+    fn empty_passwords_are_refused_and_never_match() {
+        assert!(secret("").is_none());
+
+        // A stored secret hashed from an empty password still never matches.
+        let salt = [7u8; 16];
+        let legacy = [salt.as_slice(), hash(&salt, "").as_slice()].concat();
+        assert!(!matches(Some(&legacy), ""));
+
+        let dir = TempDir::new("empty");
+        let mut access = Access::load(&dir.0).unwrap();
+        let err = access.set("shop", "").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(access.note("shop").is_empty());
+        assert!(!dir.0.join("ACCESS").exists());
+
+        // Refusing an empty password leaves an existing password untouched.
+        access.set("shop", "s3cret").unwrap();
+        let err = access.set("shop", "").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(access.check("shop", "s3cret"));
+        assert!(Access::load(&dir.0).unwrap().check("shop", "s3cret"));
+
+        // An ACCESS entry holding a salted hash of "" never authenticates.
+        access.set_note("legacy", &legacy).unwrap();
+        assert!(!access.check("legacy", ""));
+        assert!(!Access::load(&dir.0).unwrap().check("legacy", ""));
     }
 
     #[test]
     fn passwords_are_checked_and_kept_across_a_restart() {
-        let dir = std::env::temp_dir().join(format!("database-access-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut access = Access::load(&dir).unwrap();
+        let dir = TempDir::new("restart");
+        let mut access = Access::load(&dir.0).unwrap();
         access.set("shop", "s3cret").unwrap();
         access.set("blog", "other").unwrap();
         assert!(access.check("shop", "s3cret"));
         assert!(!access.check("shop", "other"));
         assert!(!access.check("nobody", "s3cret"));
 
-        let mut again = Access::load(&dir).unwrap();
+        let mut again = Access::load(&dir.0).unwrap();
         assert!(again.check("shop", "s3cret") && again.check("blog", "other"));
         let note = again.note("shop");
         again.remove("shop").unwrap();
         assert!(!again.check("shop", "s3cret"));
         again.set_note("shop", &note).unwrap();
-        assert!(Access::load(&dir).unwrap().check("shop", "s3cret"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(Access::load(&dir.0).unwrap().check("shop", "s3cret"));
     }
 }
