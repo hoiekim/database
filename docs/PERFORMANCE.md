@@ -1793,7 +1793,8 @@ alongside the Markdown table, and repeatable `--workload <exact name>`
 selects workloads without comma ambiguity. `bench/guard.py` runs the
 embedded-vs-SQLite and server-vs-Postgres comparisons against
 `bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, and memory/disk
-ceilings), retrying only breached workloads once to filter out single-run
-VM jitter. `.github/workflows/bench.yml` runs this guard on pull requests
-that touch the engine, server, protocol, Rust client, or benchmark, and
-weekly on `main`.
+ceilings), running two targeted confirmation passes on any breach and
+judging by the median of all three runs so neither a single VM blip nor a
+single lucky retry decides the result. `.github/workflows/bench.yml` runs
+this guard on pull requests that touch the engine, server, protocol, Rust
+client, or benchmark, and weekly on `main`.

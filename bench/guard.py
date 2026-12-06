@@ -3,15 +3,20 @@
 
 Runs `database-bench` with `--json`, evaluates ops/s ratios (`ours / ref`),
 CPU us/op ratios (`ours / ref`), and memory/disk footprint ceilings against
-`bench/thresholds.json`, retries only breached workloads once to filter out
-single-run VM jitter, and writes a Markdown report for `$GITHUB_STEP_SUMMARY`.
+`bench/thresholds.json`, and writes a Markdown report for
+`$GITHUB_STEP_SUMMARY`.
+
+When an initial run breaches a threshold, only the breached workload(s) (or the
+full suite for a footprint breach) are run `--retries` additional times (default
+2, giving 3 samples total) and judged by the median across all samples so that
+neither a one-off VM blip nor a single lucky retry decides the outcome.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -32,7 +37,7 @@ class CheckResult:
     limit: float
     comparator: str  # ">=" or "<="
     passed: bool
-    retried: bool = False
+    samples: int = 1
     detail: str = ""
 
 
@@ -76,40 +81,67 @@ def index_workloads(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def evaluate_workloads(
     suite: str,
-    ours_workloads: dict[str, dict[str, Any]],
-    ref_workloads: dict[str, dict[str, Any]],
+    workload_samples: dict[str, list[tuple[dict[str, Any] | None, dict[str, Any] | None]]],
     rules: dict[str, dict[str, Any]],
-    retried_set: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[CheckResult], list[str]]:
-    retried_set = retried_set or set()
     rows: list[dict[str, Any]] = []
     checks: list[CheckResult] = []
     errors: list[str] = []
 
     for name, spec in rules.items():
-        ours = ours_workloads.get(name)
-        ref = ref_workloads.get(name)
-        if ours is None:
-            errors.append(f"{suite}: missing workload '{name}' in ours report")
-            continue
-        if ref is None:
-            errors.append(f"{suite}: missing workload '{name}' in ref report")
+        samples = workload_samples.get(name)
+        if not samples:
+            errors.append(f"{suite}: missing workload '{name}'")
             continue
 
-        ours_ops = ours.get("ops_per_sec")
-        ref_ops = ref.get("ops_per_sec")
-        if not isinstance(ours_ops, (int, float)) or not isinstance(ref_ops, (int, float)) or ours_ops <= 0 or ref_ops <= 0:
-            errors.append(f"{suite}: invalid ops_per_sec for '{name}' (ours={ours_ops}, ref={ref_ops})")
+        sample_count = len(samples)
+        ours_ops_vals: list[float] = []
+        ref_ops_vals: list[float] = []
+        ops_ratios: list[float] = []
+        ours_cpu_vals: list[float] = []
+        ref_cpu_vals: list[float] = []
+        cpu_ratios: list[float] = []
+        sample_error = False
+
+        for idx, (ours, ref) in enumerate(samples):
+            if ours is None:
+                errors.append(f"{suite}: missing workload '{name}' in ours report (sample {idx + 1}/{sample_count})")
+                sample_error = True
+                break
+            if ref is None:
+                errors.append(f"{suite}: missing workload '{name}' in ref report (sample {idx + 1}/{sample_count})")
+                sample_error = True
+                break
+
+            ours_ops = ours.get("ops_per_sec")
+            ref_ops = ref.get("ops_per_sec")
+            if not isinstance(ours_ops, (int, float)) or not isinstance(ref_ops, (int, float)) or ours_ops <= 0 or ref_ops <= 0:
+                errors.append(f"{suite}: invalid ops_per_sec for '{name}' (ours={ours_ops}, ref={ref_ops}, sample {idx + 1}/{sample_count})")
+                sample_error = True
+                break
+            ours_ops_vals.append(float(ours_ops))
+            ref_ops_vals.append(float(ref_ops))
+            ops_ratios.append(float(ours_ops) / float(ref_ops))
+
+            ours_cpu = ours.get("cpu_us_per_op")
+            ref_cpu = ref.get("cpu_us_per_op")
+            if isinstance(ours_cpu, (int, float)) and isinstance(ref_cpu, (int, float)) and ours_cpu > 0 and ref_cpu > 0:
+                ours_cpu_vals.append(float(ours_cpu))
+                ref_cpu_vals.append(float(ref_cpu))
+                cpu_ratios.append(float(ours_cpu) / float(ref_cpu))
+
+        if sample_error:
             continue
-        ops_ratio = float(ours_ops) / float(ref_ops)
 
-        ours_cpu = ours.get("cpu_us_per_op")
-        ref_cpu = ref.get("cpu_us_per_op")
-        cpu_ratio: float | None = None
-        if isinstance(ours_cpu, (int, float)) and isinstance(ref_cpu, (int, float)) and ref_cpu > 0:
-            cpu_ratio = float(ours_cpu) / float(ref_cpu)
+        ops_ratio = statistics.median(ops_ratios)
+        ours_ops_med = statistics.median(ours_ops_vals)
+        ref_ops_med = statistics.median(ref_ops_vals)
 
-        retried = name in retried_set
+        has_all_cpu = len(cpu_ratios) == sample_count
+        cpu_ratio: float | None = statistics.median(cpu_ratios) if has_all_cpu else None
+        ours_cpu_med: float | None = statistics.median(ours_cpu_vals) if has_all_cpu else None
+        ref_cpu_med: float | None = statistics.median(ref_cpu_vals) if has_all_cpu else None
+
         workload_passed = True
 
         min_ops_ratio = spec.get("min_ops_ratio")
@@ -125,14 +157,14 @@ def evaluate_workloads(
                     limit=float(min_ops_ratio),
                     comparator=">=",
                     passed=ok,
-                    retried=retried,
+                    samples=sample_count,
                 )
             )
 
         max_cpu_ratio = spec.get("max_cpu_ratio")
         if max_cpu_ratio is not None:
-            if cpu_ratio is None or not isinstance(ours_cpu, (int, float)) or ours_cpu <= 0:
-                errors.append(f"{suite}: missing or non-positive cpu_us_per_op for '{name}' (ours={ours_cpu}, ref={ref_cpu})")
+            if cpu_ratio is None:
+                errors.append(f"{suite}: missing or non-positive cpu_us_per_op for '{name}'")
                 workload_passed = False
             else:
                 ok = cpu_ratio <= float(max_cpu_ratio)
@@ -146,23 +178,23 @@ def evaluate_workloads(
                         limit=float(max_cpu_ratio),
                         comparator="<=",
                         passed=ok,
-                        retried=retried,
+                        samples=sample_count,
                     )
                 )
 
         rows.append(
             {
                 "name": name,
-                "ours_ops": float(ours_ops),
-                "ref_ops": float(ref_ops),
+                "ours_ops": ours_ops_med,
+                "ref_ops": ref_ops_med,
                 "ops_ratio": ops_ratio,
                 "min_ops_ratio": float(min_ops_ratio) if min_ops_ratio is not None else None,
-                "ours_cpu_us": float(ours_cpu) if isinstance(ours_cpu, (int, float)) else None,
-                "ref_cpu_us": float(ref_cpu) if isinstance(ref_cpu, (int, float)) else None,
+                "ours_cpu_us": ours_cpu_med,
+                "ref_cpu_us": ref_cpu_med,
                 "cpu_ratio": cpu_ratio,
                 "max_cpu_ratio": float(max_cpu_ratio) if max_cpu_ratio is not None else None,
                 "passed": workload_passed,
-                "retried": retried,
+                "samples": sample_count,
             }
         )
 
@@ -171,26 +203,30 @@ def evaluate_workloads(
 
 def evaluate_footprint(
     suite: str,
-    ours_report: dict[str, Any],
-    ref_report: dict[str, Any],
+    report_samples: list[tuple[dict[str, Any], dict[str, Any]]],
     spec: dict[str, Any],
-    retried: bool = False,
 ) -> tuple[list[dict[str, Any]], list[CheckResult], list[str]]:
     rows: list[dict[str, Any]] = []
     checks: list[CheckResult] = []
     errors: list[str] = []
+    sample_count = len(report_samples)
 
     def check_mb(field_key: str, limit_key: str, label: str) -> None:
         limit = spec.get(limit_key)
-        raw = ours_report.get(field_key)
-        actual = float(raw) / MIB if isinstance(raw, (int, float)) else None
+        vals: list[float] = []
+        for ours_report, _ in report_samples:
+            raw = ours_report.get(field_key)
+            if isinstance(raw, (int, float)):
+                vals.append(float(raw) / MIB)
+        has_all = len(vals) == sample_count and sample_count > 0
         if limit is None:
-            if actual is not None:
-                rows.append({"metric": label, "actual": actual, "unit": "MB", "limit": None, "passed": True, "retried": retried})
+            if has_all:
+                rows.append({"metric": label, "actual": statistics.median(vals), "unit": "MB", "limit": None, "passed": True, "samples": sample_count})
             return
-        if actual is None:
+        if not has_all:
             errors.append(f"{suite}: missing {field_key} in ours report")
             return
+        actual = statistics.median(vals)
         ok = actual <= float(limit)
         checks.append(
             CheckResult(
@@ -201,26 +237,35 @@ def evaluate_footprint(
                 limit=float(limit),
                 comparator="<=",
                 passed=ok,
-                retried=retried,
+                samples=sample_count,
             )
         )
-        rows.append({"metric": label, "actual": actual, "unit": "MB", "limit": float(limit), "passed": ok, "retried": retried})
+        rows.append({"metric": label, "actual": actual, "unit": "MB", "limit": float(limit), "passed": ok, "samples": sample_count})
 
     check_mb("idle_memory_bytes", "max_idle_memory_mb", "Idle memory")
     check_mb("peak_memory_bytes", "max_peak_memory_mb", "Peak memory")
     check_mb("disk_data_bytes", "max_disk_data_mb", "Disk data")
 
     max_cpu_ratio = spec.get("max_cpu_ratio")
-    ours_cpu = ours_report.get("cpu_seconds")
-    ref_cpu = ref_report.get("cpu_seconds")
-    cpu_ratio: float | None = None
-    if isinstance(ours_cpu, (int, float)) and isinstance(ref_cpu, (int, float)) and ref_cpu > 0:
-        cpu_ratio = float(ours_cpu) / float(ref_cpu)
+    ours_cpu_vals: list[float] = []
+    ref_cpu_vals: list[float] = []
+    cpu_ratios: list[float] = []
+    for ours_report, ref_report in report_samples:
+        ours_cpu = ours_report.get("cpu_seconds")
+        ref_cpu = ref_report.get("cpu_seconds")
+        if isinstance(ours_cpu, (int, float)) and isinstance(ref_cpu, (int, float)) and ours_cpu > 0 and ref_cpu > 0:
+            ours_cpu_vals.append(float(ours_cpu))
+            ref_cpu_vals.append(float(ref_cpu))
+            cpu_ratios.append(float(ours_cpu) / float(ref_cpu))
 
+    has_all_cpu = len(cpu_ratios) == sample_count and sample_count > 0
     if max_cpu_ratio is not None:
-        if cpu_ratio is None or not isinstance(ours_cpu, (int, float)) or ours_cpu <= 0:
-            errors.append(f"{suite}: missing or non-positive total cpu_seconds (ours={ours_cpu}, ref={ref_cpu})")
+        if not has_all_cpu:
+            errors.append(f"{suite}: missing or non-positive total cpu_seconds")
         else:
+            cpu_ratio = statistics.median(cpu_ratios)
+            ours_cpu_med = statistics.median(ours_cpu_vals)
+            ref_cpu_med = statistics.median(ref_cpu_vals)
             ok = cpu_ratio <= float(max_cpu_ratio)
             checks.append(
                 CheckResult(
@@ -231,7 +276,7 @@ def evaluate_footprint(
                     limit=float(max_cpu_ratio),
                     comparator="<=",
                     passed=ok,
-                    retried=retried,
+                    samples=sample_count,
                 )
             )
             rows.append(
@@ -241,11 +286,14 @@ def evaluate_footprint(
                     "unit": "x",
                     "limit": float(max_cpu_ratio),
                     "passed": ok,
-                    "retried": retried,
-                    "detail": f"{ours_cpu:.2f}s / {ref_cpu:.2f}s",
+                    "samples": sample_count,
+                    "detail": f"{ours_cpu_med:.2f}s / {ref_cpu_med:.2f}s",
                 }
             )
-    elif cpu_ratio is not None:
+    elif has_all_cpu:
+        cpu_ratio = statistics.median(cpu_ratios)
+        ours_cpu_med = statistics.median(ours_cpu_vals)
+        ref_cpu_med = statistics.median(ref_cpu_vals)
         rows.append(
             {
                 "metric": "Total CPU ratio (ours / ref)",
@@ -253,8 +301,8 @@ def evaluate_footprint(
                 "unit": "x",
                 "limit": None,
                 "passed": True,
-                "retried": retried,
-                "detail": f"{ours_cpu:.2f}s / {ref_cpu:.2f}s",
+                "samples": sample_count,
+                "detail": f"{ours_cpu_med:.2f}s / {ref_cpu_med:.2f}s",
             }
         )
 
@@ -325,8 +373,10 @@ def run_suite(
     config: dict[str, Any],
     out_dir: Path,
     runner: RunnerFn,
-    retries: int = 1,
+    retries: int = 2,
 ) -> SuiteOutcome:
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
     ours_target = config["ours_target"]
     ref_target = config["ref_target"]
     workload_rules: dict[str, dict[str, Any]] = config["workloads"]
@@ -334,50 +384,47 @@ def run_suite(
     all_workloads = list(workload_rules.keys())
 
     ours_report, ref_report = run_pair(suite, ours_target, ref_target, all_workloads, out_dir, "run0", runner)
+    report_samples: list[tuple[dict[str, Any], dict[str, Any]]] = [(ours_report, ref_report)]
+
     ours_wl = index_workloads(ours_report)
     ref_wl = index_workloads(ref_report)
+    workload_samples: dict[str, list[tuple[dict[str, Any] | None, dict[str, Any] | None]]] = {
+        name: [(ours_wl.get(name), ref_wl.get(name))] for name in all_workloads
+    }
 
-    retried_workloads: set[str] = set()
-    footprint_retried = False
+    wl_rows, wl_checks, wl_errors = evaluate_workloads(suite, workload_samples, workload_rules)
+    fp_rows, fp_checks, fp_errors = evaluate_footprint(suite, report_samples, footprint_rules)
 
-    wl_rows, wl_checks, wl_errors = evaluate_workloads(suite, ours_wl, ref_wl, workload_rules, retried_workloads)
-    fp_rows, fp_checks, fp_errors = evaluate_footprint(suite, ours_report, ref_report, footprint_rules, footprint_retried)
-
-    for attempt in range(1, retries + 1):
-        if wl_errors or fp_errors:
-            break
+    if retries > 0 and not wl_errors and not fp_errors:
         failed_fp = [c for c in fp_checks if not c.passed]
         failed_wl = sorted({c.scope for c in wl_checks if not c.passed})
-        if not failed_fp and not failed_wl:
-            break
 
         if failed_fp:
-            # Footprint checks (total CPU, peak memory, disk) require the full suite.
-            print(f"[{suite}] footprint check breached; retrying full suite (attempt {attempt}/{retries})", flush=True)
-            ours_report, ref_report = run_pair(suite, ours_target, ref_target, all_workloads, out_dir, f"retry{attempt}-full", runner)
-            ours_wl = index_workloads(ours_report)
-            ref_wl = index_workloads(ref_report)
-            footprint_retried = True
-            retried_workloads.update(all_workloads)
-        else:
             print(
-                f"[{suite}] {len(failed_wl)} workload(s) breached; retrying only breached workload(s) (attempt {attempt}/{retries}): {', '.join(failed_wl)}",
+                f"[{suite}] footprint check breached; running {retries} confirmation full-suite pass(es) for median of {retries + 1}",
                 flush=True,
             )
-            retry_ours, retry_ref = run_pair(suite, ours_target, ref_target, failed_wl, out_dir, f"retry{attempt}", runner)
-            retry_ours_wl = index_workloads(retry_ours)
-            retry_ref_wl = index_workloads(retry_ref)
-            for name in failed_wl:
-                ours_wl.pop(name, None)
-                ref_wl.pop(name, None)
-                if name in retry_ours_wl:
-                    ours_wl[name] = retry_ours_wl[name]
-                if name in retry_ref_wl:
-                    ref_wl[name] = retry_ref_wl[name]
-                retried_workloads.add(name)
-
-        wl_rows, wl_checks, wl_errors = evaluate_workloads(suite, ours_wl, ref_wl, workload_rules, retried_workloads)
-        fp_rows, fp_checks, fp_errors = evaluate_footprint(suite, ours_report, ref_report, footprint_rules, footprint_retried)
+            for attempt in range(1, retries + 1):
+                retry_ours, retry_ref = run_pair(suite, ours_target, ref_target, all_workloads, out_dir, f"retry{attempt}-full", runner)
+                report_samples.append((retry_ours, retry_ref))
+                retry_ours_wl = index_workloads(retry_ours)
+                retry_ref_wl = index_workloads(retry_ref)
+                for name in all_workloads:
+                    workload_samples[name].append((retry_ours_wl.get(name), retry_ref_wl.get(name)))
+            wl_rows, wl_checks, wl_errors = evaluate_workloads(suite, workload_samples, workload_rules)
+            fp_rows, fp_checks, fp_errors = evaluate_footprint(suite, report_samples, footprint_rules)
+        elif failed_wl:
+            print(
+                f"[{suite}] {len(failed_wl)} workload(s) breached; running {retries} targeted confirmation pass(es) for median of {retries + 1}: {', '.join(failed_wl)}",
+                flush=True,
+            )
+            for attempt in range(1, retries + 1):
+                retry_ours, retry_ref = run_pair(suite, ours_target, ref_target, failed_wl, out_dir, f"retry{attempt}", runner)
+                retry_ours_wl = index_workloads(retry_ours)
+                retry_ref_wl = index_workloads(retry_ref)
+                for name in failed_wl:
+                    workload_samples[name].append((retry_ours_wl.get(name), retry_ref_wl.get(name)))
+            wl_rows, wl_checks, wl_errors = evaluate_workloads(suite, workload_samples, workload_rules)
 
     return SuiteOutcome(
         suite=suite,
@@ -406,6 +453,13 @@ def format_us(value: float | None) -> str:
     return f"{value / 1000.0:.1f} ms"
 
 
+def format_status(passed: bool, samples: int) -> str:
+    status = "PASS" if passed else "FAIL"
+    if samples > 1:
+        status += f" (median of {samples})"
+    return status
+
+
 def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
     lines: list[str] = []
     overall_ok = all(o.passed for o in outcomes)
@@ -432,9 +486,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
                 cpu_cell = f"{row['cpu_ratio']:.2f}x"
                 if row["max_cpu_ratio"] is not None:
                     cpu_cell += f" (<= {row['max_cpu_ratio']:.2f}x)"
-            status = "PASS" if row["passed"] else "FAIL"
-            if row["retried"]:
-                status += " (retry)"
+            status = format_status(row["passed"], row["samples"])
             lines.append(
                 f"| {row['name']} | {format_rate(row['ours_ops'])} | {format_rate(row['ref_ops'])} | {ops_cell} | {format_us(row['ours_cpu_us'])} | {format_us(row['ref_cpu_us'])} | {cpu_cell} | {status} |"
             )
@@ -450,9 +502,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
             limit_str = "-"
             if row["limit"] is not None:
                 limit_str = f"<= {row['limit']:.2f}{unit}" if unit == "x" else f"<= {row['limit']:.1f} {unit}"
-            status = "PASS" if row["passed"] else "FAIL"
-            if row["retried"]:
-                status += " (retry)"
+            status = format_status(row["passed"], row["samples"])
             lines.append(f"| {row['metric']} | {actual_str} | {limit_str} | {status} |")
         lines.append("")
 
@@ -464,17 +514,17 @@ def suggest_thresholds(outcomes: list[SuiteOutcome], config: dict[str, Any]) -> 
     suggested: dict[str, Any] = {}
     for outcome in outcomes:
         suite_cfg = config[outcome.suite]
+        fp_cfg = suite_cfg.get("footprint", {})
+        fp_rows = {row["metric"]: row["actual"] for row in outcome.footprint_rows}
         fp: dict[str, Any] = {}
-        ours = outcome.ours_report
-        ref = outcome.ref_report
-        if "max_idle_memory_mb" in suite_cfg.get("footprint", {}) and isinstance(ours.get("idle_memory_bytes"), (int, float)):
-            fp["max_idle_memory_mb"] = round(max(12.0, (ours["idle_memory_bytes"] / MIB) * 1.5), 1)
-        if "max_peak_memory_mb" in suite_cfg.get("footprint", {}) and isinstance(ours.get("peak_memory_bytes"), (int, float)):
-            fp["max_peak_memory_mb"] = round((ours["peak_memory_bytes"] / MIB) * 1.35, 1)
-        if "max_disk_data_mb" in suite_cfg.get("footprint", {}) and isinstance(ours.get("disk_data_bytes"), (int, float)):
-            fp["max_disk_data_mb"] = round((ours["disk_data_bytes"] / MIB) * 1.25, 1)
-        if isinstance(ours.get("cpu_seconds"), (int, float)) and isinstance(ref.get("cpu_seconds"), (int, float)) and ref["cpu_seconds"] > 0:
-            fp["max_cpu_ratio"] = round((ours["cpu_seconds"] / ref["cpu_seconds"]) * 1.25, 2)
+        if "max_idle_memory_mb" in fp_cfg and "Idle memory" in fp_rows:
+            fp["max_idle_memory_mb"] = round(max(12.0, fp_rows["Idle memory"] * 1.5), 1)
+        if "max_peak_memory_mb" in fp_cfg and "Peak memory" in fp_rows:
+            fp["max_peak_memory_mb"] = round(fp_rows["Peak memory"] * 1.35, 1)
+        if "max_disk_data_mb" in fp_cfg and "Disk data" in fp_rows:
+            fp["max_disk_data_mb"] = round(fp_rows["Disk data"] * 1.25, 1)
+        if "Total CPU ratio (ours / ref)" in fp_rows:
+            fp["max_cpu_ratio"] = round(fp_rows["Total CPU ratio (ours / ref)"] * 1.25, 2)
 
         wls: dict[str, Any] = {}
         for row in outcome.workload_rows:
@@ -501,9 +551,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--suites", default="sqlite,postgres", help="Comma-separated suites to run (sqlite,postgres)")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--summary", type=Path, default=None, help="Path to write Markdown summary (e.g. $GITHUB_STEP_SUMMARY)")
-    parser.add_argument("--retries", type=int, default=1)
+    parser.add_argument("--retries", type=int, default=2, help="Confirmation passes on breach (default 2 => median of 3)")
     parser.add_argument("--mode", choices=["check", "report"], default="check")
     args = parser.parse_args(argv)
+
+    if args.retries < 0:
+        print(f"error: --retries must be >= 0, got {args.retries}", file=sys.stderr)
+        return 2
 
     config = json.loads(args.thresholds.read_text(encoding="utf-8"))
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -79,65 +80,106 @@ class GuardTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertTrue(outcome.passed)
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0], ("ours,postgres", ["w1", "w2"]))
+        self.assertTrue(all(r["samples"] == 1 for r in outcome.workload_rows))
 
-    def test_retries_only_breached_workload_and_passes_on_recovery(self) -> None:
+    def test_median_of_3_passes_when_both_confirmation_retries_recover(self) -> None:
         calls: list[tuple[str, list[str]]] = []
 
         def runner(only: str, workloads: list[str], _path: Path) -> dict:
             calls.append((only, list(workloads)))
             if len(calls) == 1:
-                # w2 dips below 2.0x on initial run; w1 is healthy.
+                # w2 dips below 2.0x on run0; w1 is healthy.
                 return {
                     "reports": [
                         make_report("database", {"w1": (1200, 10.0), "w2": (1500, 20.0)}, cpu_s=6.0),
                         make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
                     ]
                 }
+            # Confirmation runs: 2.3x and 2.5x -> median([1.5, 2.3, 2.5]) = 2.3x >= 2.0x.
+            ours_ops = 2300 if len(calls) == 2 else 2500
             return {
                 "reports": [
-                    make_report("database", {"w2": (2300, 20.0)}, cpu_s=2.0),
+                    make_report("database", {"w2": (ours_ops, 20.0)}, cpu_s=2.0),
                     make_report("Postgres 16", {"w2": (1000, 40.0)}, cpu_s=4.0),
                 ]
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertTrue(outcome.passed)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[1], ("ours,postgres", ["w2"]))
+        self.assertEqual(calls[2], ("ours,postgres", ["w2"]))
         rows = {r["name"]: r for r in outcome.workload_rows}
-        self.assertFalse(rows["w1"]["retried"])
-        self.assertTrue(rows["w2"]["retried"])
+        self.assertEqual(rows["w1"]["samples"], 1)
+        self.assertEqual(rows["w2"]["samples"], 3)
+        self.assertAlmostEqual(rows["w2"]["ops_ratio"], 2.3)
 
-    def test_persistent_ops_or_cpu_regression_fails_after_retry(self) -> None:
+    def test_single_lucky_retry_cannot_mask_real_workload_regression(self) -> None:
         calls: list[tuple[str, list[str]]] = []
 
         def runner(only: str, workloads: list[str], _path: Path) -> dict:
             calls.append((only, list(workloads)))
+            if len(calls) == 1:
+                # w2 fails on run0 (1.5x < 2.0x).
+                return {
+                    "reports": [
+                        make_report("database", {"w1": (1200, 10.0), "w2": (1500, 20.0)}, cpu_s=6.0),
+                        make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                    ]
+                }
+            # retry1 gets lucky (2.4x), retry2 fails (1.6x) -> median([1.5, 2.4, 1.6]) = 1.6x < 2.0x -> FAIL.
+            ours_ops = 2400 if len(calls) == 2 else 1600
             return {
                 "reports": [
-                    # w1 fails CPU ratio (20 / 10 = 2.0 > 1.0) even though ops ratio passes.
-                    make_report("database", {"w1": (1200, 20.0), "w2": (2500, 20.0)}, cpu_s=6.0),
+                    make_report("database", {"w2": (ours_ops, 20.0)}, cpu_s=2.0),
+                    make_report("Postgres 16", {"w2": (1000, 40.0)}, cpu_s=4.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(len(calls), 3)
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertAlmostEqual(rows["w2"]["ops_ratio"], 1.6)
+        self.assertFalse(rows["w2"]["passed"])
+        self.assertEqual(rows["w2"]["samples"], 3)
+
+    def test_persistent_cpu_regression_fails_median_of_3(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            # w1 fails CPU ratio on run0 (2.0x) and retry2 (1.4x) despite lucky retry1 (0.9x) -> median 1.4x > 1.0x.
+            ours_cpu = [20.0, 9.0, 14.0][len(calls) - 1]
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, ours_cpu), "w2": (2500, 20.0)}, cpu_s=6.0),
                     make_report("Postgres 16", {"w1": (1000, 10.0), "w2": (1000, 40.0)}, cpu_s=10.0),
                 ]
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertFalse(outcome.passed)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[1], ("ours,postgres", ["w1"]))
+        self.assertEqual(calls[2], ("ours,postgres", ["w1"]))
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertAlmostEqual(rows["w1"]["cpu_ratio"], 1.4)
 
-    def test_footprint_breach_retries_full_suite(self) -> None:
+    def test_footprint_breach_uses_median_of_3_full_suite_runs(self) -> None:
         calls: list[tuple[str, list[str]]] = []
 
         def runner(only: str, workloads: list[str], _path: Path) -> dict:
             calls.append((only, list(workloads)))
-            peak = 200.0 if len(calls) == 1 else 60.0
+            # Peak spikes to 200 MB on run0, then 60 MB and 62 MB -> median 62 MB <= 128 MB.
+            peak = [200.0, 60.0, 62.0][len(calls) - 1]
             return {
                 "reports": [
                     make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, peak_mb=peak, cpu_s=6.0),
@@ -146,10 +188,39 @@ class GuardTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertTrue(outcome.passed)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertEqual(calls[1], ("ours,postgres", ["w1", "w2"]))
+        self.assertEqual(calls[2], ("ours,postgres", ["w1", "w2"]))
+        fp_by_metric = {r["metric"]: r for r in outcome.footprint_rows}
+        self.assertAlmostEqual(fp_by_metric["Peak memory"]["actual"], 62.0)
+        self.assertEqual(fp_by_metric["Peak memory"]["samples"], 3)
+
+    def test_footprint_cpu_ratio_breach_fails_despite_one_lucky_retry(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(_only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append(list(workloads))
+            # CPU ratios: 0.90 (fail), 0.70 (lucky), 0.85 (fail) -> median 0.85 > 0.75 -> FAIL.
+            cpu_s = [9.0, 7.0, 8.5][len(calls) - 1]
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=cpu_s),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1], ["w1", "w2"])
+        self.assertEqual(calls[2], ["w1", "w2"])
+        cpu_checks = [c for c in outcome.checks if c.scope == "footprint:cpu_ratio"]
+        self.assertEqual(len(cpu_checks), 1)
+        self.assertFalse(cpu_checks[0].passed)
+        self.assertAlmostEqual(cpu_checks[0].actual, 0.85)
 
     def test_sqlite_suite_runs_embedded_and_sqlite_in_separate_invocations(self) -> None:
         calls: list[tuple[str, list[str]]] = []
@@ -172,7 +243,7 @@ class GuardTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("sqlite", cfg, Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("sqlite", cfg, Path(tmp), runner, retries=2)
         self.assertTrue(outcome.passed)
         self.assertEqual(calls, [("embedded", ["w1"]), ("sqlite", ["w1"])])
 
@@ -186,7 +257,7 @@ class GuardTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertFalse(outcome.passed)
         self.assertTrue(any("cpu_us_per_op" in e for e in outcome.errors))
 
@@ -208,30 +279,9 @@ class GuardTests(unittest.TestCase):
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertFalse(outcome.passed)
         self.assertTrue(any("invalid ops_per_sec" in e for e in outcome.errors))
-
-    def test_suggest_thresholds_and_summary_format(self) -> None:
-        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
-            return {
-                "reports": [
-                    make_report("database", {"w1": (2000, 10.0), "w2": (3000, 20.0)}, idle_mb=4.0, peak_mb=50.0, disk_mb=900.0, cpu_s=6.0),
-                    make_report("Postgres 16", {"w1": (1000, 20.0), "w2": (1000, 40.0)}, cpu_s=12.0),
-                ]
-            }
-
-        cfg = self.sample_config()
-        with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", cfg, Path(tmp), runner, retries=0)
-        suggested = guard.suggest_thresholds([outcome], {"postgres": cfg})
-        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["min_ops_ratio"], 1.40)
-        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["max_cpu_ratio"], 0.62, places=2)
-        self.assertAlmostEqual(suggested["postgres"]["footprint"]["max_cpu_ratio"], 0.62, places=2)
-        summary = guard.format_summary([outcome], "check")
-        self.assertIn("Benchmark regression guard: PASS", summary)
-        self.assertIn("`database` vs `Postgres 16`", summary)
-        self.assertIn("2.00x (>= 1.00x)", summary)
 
     def test_retry_omitting_workload_fails_instead_of_mixing_run0(self) -> None:
         calls: list[list[str]] = []
@@ -245,44 +295,54 @@ class GuardTests(unittest.TestCase):
                         make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
                     ]
                 }
-            # Omit w2 from ref on retry; must fail loudly rather than reusing run0's ref w2.
+            if len(calls) == 2:
+                # Omit w2 from ref on retry1; must fail loudly rather than ignoring the bad sample.
+                return {
+                    "reports": [
+                        make_report("database", {"w2": (2500, 20.0)}, cpu_s=2.0),
+                        make_report("Postgres 16", {}, cpu_s=2.0),
+                    ]
+                }
             return {
                 "reports": [
                     make_report("database", {"w2": (2500, 20.0)}, cpu_s=2.0),
-                    make_report("Postgres 16", {}, cpu_s=2.0),
+                    make_report("Postgres 16", {"w2": (1000, 40.0)}, cpu_s=2.0),
                 ]
             }
 
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=2)
         self.assertFalse(outcome.passed)
         self.assertTrue(any("missing workload 'w2'" in e for e in outcome.errors))
 
-    def test_footprint_cpu_ratio_breach_fails_after_retry(self) -> None:
-        calls: list[list[str]] = []
+    def test_suggest_thresholds_and_summary_format(self) -> None:
+        calls = 0
 
-        def runner(_only: str, workloads: list[str], _path: Path) -> dict:
-            calls.append(list(workloads))
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            nonlocal calls
+            calls += 1
+            w2_ops = [1500, 2400, 2600][calls - 1]
             return {
                 "reports": [
-                    # Total CPU ratio 9.0 / 10.0 = 0.90 > 0.75 while all workloads pass.
-                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=9.0),
-                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                    make_report("database", {"w1": (2000, 10.0), "w2": (w2_ops, 20.0)}, idle_mb=4.0, peak_mb=50.0, disk_mb=900.0, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 20.0), "w2": (1000, 40.0)}, cpu_s=12.0),
                 ]
             }
 
+        cfg = self.sample_config()
         with tempfile.TemporaryDirectory() as tmp:
-            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
-        self.assertFalse(outcome.passed)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1], ["w1", "w2"])
-        cpu_checks = [c for c in outcome.checks if c.scope == "footprint:cpu_ratio"]
-        self.assertEqual(len(cpu_checks), 1)
-        self.assertFalse(cpu_checks[0].passed)
+            outcome = guard.run_suite("postgres", cfg, Path(tmp), runner, retries=2)
+        suggested = guard.suggest_thresholds([outcome], {"postgres": cfg})
+        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["min_ops_ratio"], 1.40)
+        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["max_cpu_ratio"], 0.62, places=2)
+        self.assertAlmostEqual(suggested["postgres"]["footprint"]["max_cpu_ratio"], 0.62, places=2)
+        summary = guard.format_summary([outcome], "check")
+        self.assertIn("Benchmark regression guard: PASS", summary)
+        self.assertIn("`database` vs `Postgres 16`", summary)
+        self.assertIn("2.00x (>= 1.00x)", summary)
+        self.assertIn("PASS (median of 3)", summary)
 
     def test_thresholds_json_matches_bench_workload_names(self) -> None:
-        import re
-
         root = Path(__file__).resolve().parent
         thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))
         main_rs = (root / "src" / "main.rs").read_text(encoding="utf-8")

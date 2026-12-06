@@ -5,10 +5,11 @@ name: bench
 # client, or benchmark harness, on a weekly schedule on main, and on demand.
 #
 # Ratios (`this / SQLite`, `this / Postgres`) and footprint ceilings live in
-# `bench/thresholds.json`; any breached workload is retried once before failing
-# to filter out single-run shared-VM jitter. Run with mode=report via
-# workflow_dispatch to print measurements and suggested thresholds without
-# failing the job.
+# `bench/thresholds.json`; any breached workload is run two more times and
+# judged by the median of all three runs to filter out single-run VM jitter
+# without letting a single lucky retry mask a real regression. Run with
+# mode=report via workflow_dispatch to print measurements and suggested
+# thresholds without failing the job.
 on:
   pull_request:
     paths:
