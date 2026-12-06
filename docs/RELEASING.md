@@ -14,11 +14,20 @@ its jobs; this file is the procedure around them.
 | `python` | PyPI | `hoie-database-client` | `clients/python/pyproject.toml` |
 | `embedded-node` | npm | `@hoie/database`, and `@hoie/database-<platform>` for `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-x64` and `darwin-arm64` | `bindings/node/package.json` |
 | `embedded-python` | PyPI | `hoie-database` | `bindings/python/pyproject.toml` |
+| `docker` | Docker Hub | `database:<version>` and `database:<version>-tls` | `Cargo.toml` (`workspace.package.version`) |
 
-All twelve packages move together, on one version. A version has three
-parts: npm takes no fourth. A prerelease such as `0.1.1-1` sorts before
-`0.1.1`, so a range such as `^0.1.1` never picks it, and npm drops build
-metadata such as `0.1.1+1`, which then collides with `0.1.1`.
+All twelve registry packages and both Docker images move together, on one
+version. A version has three parts: npm takes no fourth. A prerelease such as
+`0.1.1-1` sorts before `0.1.1`, so a range such as `^0.1.1` never picks it,
+and npm drops build metadata such as `0.1.1+1`, which then collides with
+`0.1.1`.
+
+`.github/workflows/cd.yml` continues to push the floating `:latest`,
+`:latest-tls`, `:sha-<7>` and `:sha-<7>-tls` tags on every push to `main`
+after `ci` passes; `publish.yml` publishes the immutable semver tags
+`:<version>` and `:<version>-tls` once per version, and both workflows stamp
+each image with OCI `org.opencontainers.image.version` and
+`org.opencontainers.image.revision` labels.
 
 ## Cutting a release
 
@@ -66,7 +75,7 @@ uploaded.
 The run on the merge commit starts with `plan`, which prints each group's
 version and whether it will publish: every group should say `true`. Each
 group then publishes, and the `tag` job tags the commit
-`<group>-v<version>` (`rust-v0.1.3`, `embedded-node-v0.1.3`, ...).
+`<group>-v<version>` (`rust-v0.1.3`, `embedded-node-v0.1.3`, `docker-v0.1.3`, ...).
 
 **A green run does not prove trusted publishing.** npm and the `rust-publish`
 job both fall back to the token without failing when the trusted exchange
@@ -82,6 +91,10 @@ curl -s -A "database release check" https://crates.io/api/v1/crates/hoie-databas
 # PyPI, for each file: the publisher names publish.yml and its environment
 curl -s -H "Accept: application/vnd.pypi.integrity.v1+json" \
   https://pypi.org/integrity/hoie-database/Y/<file>/provenance | jq '.attestation_bundles[0].publisher'
+
+# Docker Hub, for Y and Y-tls: both tags exist and carry matching OCI labels
+curl -s https://hub.docker.com/v2/repositories/<user>/database/tags/Y | jq .name
+docker pull <user>/database:Y && docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' <user>/database:Y
 ```
 
 A PyPI file's name is in `curl -s https://pypi.org/pypi/hoie-database/Y/json | jq -r '.urls[].filename'`.
@@ -91,9 +104,9 @@ A PyPI file's name is in `curl -s https://pypi.org/pypi/hoie-database/Y/json | j
 even after multiple attempts", and everything that needs them is skipped.
 Re-run the failed jobs: "Re-run failed jobs" on the run, or
 `gh run rerun <run-id> --failed`. That is safe to repeat. Jobs that
-succeeded don't run again, `rust-publish` and `embedded-node-publish`
-skip a version their registry already has, the PyPI uploads skip files
-already there, and `tag` skips a tag that exists.
+succeeded don't run again, `rust-publish`, `embedded-node-publish` and
+`docker-publish` skip a version their registry already has, the PyPI uploads
+skip files already there, and `tag` skips a tag that exists.
 
 ## Adding a package
 

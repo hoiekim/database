@@ -138,11 +138,14 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Get short SHA
-        id: sha
+      - name: Get short SHA and version
+        id: meta
         env:
           SHA: ${{ needs.tip.outputs.sha }}
-        run: echo "short=${SHA::7}" >> "$GITHUB_OUTPUT"
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          echo "short=${SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -152,10 +155,12 @@ jobs:
           # own default, or `tls`.
           build-args: |
             FEATURES=${{ matrix.features }}
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ needs.tip.outputs.sha }}
           push: true
           tags: |
             ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest${{ matrix.suffix }}
-            ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.sha.outputs.short }}${{ matrix.suffix }}
+            ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.meta.outputs.short }}${{ matrix.suffix }}
 
   # After both images are pushed: a failed build of either holds the
   # deploy, and the run fails, though the other image's tags may already
