@@ -25,6 +25,13 @@ in the URL). Clone it freely. Everything that reads or writes is a method
 of the `Db` trait, which `Client` and `Transaction` both implement, so a
 function can take `db: &impl Db` and run either way.
 
+`Client::connect` and `Client::connect_url` open one connection and ping
+the server before returning. Where a service needs to start and answer
+health checks while the database is temporarily unreachable, `Client::lazy`
+and `Client::lazy_url` (in TypeScript and Python, `Client.lazy`) parse and
+hold the configuration without opening a connection; the first request
+connects.
+
 An application on the server's own host can connect through the
 server's Unix domain socket instead of TCP, which saves every request
 its trip through the network stack (a little on Linux, a good deal on

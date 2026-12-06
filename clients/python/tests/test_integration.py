@@ -707,6 +707,25 @@ class Administration(Case):
         self.addCleanup(far.close)
         far.ping()
 
+    def test_lazy_client_defers_connecting_until_first_request(self) -> None:
+        self.code(ErrorCode.INVALID_REQUEST, Client.lazy, "not-a-url")
+
+        unreachable = Client.lazy("database://a:b@127.0.0.1:1")
+        self.code(ErrorCode.CONNECTION, unreachable.ping)
+
+        by_url = Client.lazy(f"database://{self.name}:{PASSWORD}@127.0.0.1:{self.server.port}")
+        self.addCleanup(by_url.close)
+        by_url.create_table(TableDef("items").column(ColumnDef("id", Type.INT)).primary_key(["id"]))
+        by_url.insert(Insert.into("items").set("id", 7))
+
+        by_config = Client.lazy(self.server.config(self.name))
+        self.addCleanup(by_config.close)
+        row = by_config.get("items", [7])
+        assert row is not None
+        self.assertEqual(row["id"], 7)
+        by_config.close()
+        by_config.ping()
+
     def test_check_checkpoint_stats_dump_and_restore(self) -> None:
         db = self.db
         db.create_table(users())

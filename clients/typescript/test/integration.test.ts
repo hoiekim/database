@@ -803,6 +803,29 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual(overflows, []);
   });
 
+  test("Client.lazy defers connecting until the first request", { skip: serverAlone }, async () => {
+    const [name] = await fresh();
+    assert.throws(
+      () => Client.lazy("not-a-url"),
+      (e: unknown) => e instanceof DbError && e.codeName === new DbError(ErrorCode.InvalidRequest, "").codeName,
+    );
+
+    const unreachable = Client.lazy("database://a:b@127.0.0.1:1");
+    await code(ErrorCode.Connection, unreachable.ping());
+
+    const byUrl = Client.lazy(`database://${name}:${PASSWORD}@127.0.0.1:${server.port}`);
+    opened.push(byUrl);
+    await byUrl.createTable(new TableDef("items").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+    await byUrl.insert(Insert.into("items").set("id", 7));
+
+    const byConfig = Client.lazy(server.config(name));
+    opened.push(byConfig);
+    const row = await byConfig.get("items", [7]);
+    assert.equal(row?.int("id"), 7);
+    byConfig.close();
+    await byConfig.ping();
+  });
+
   /** A database with users and orders, and a role `reader` that may read users. */
   async function withReader(): Promise<[string, Client]> {
     const [name, db] = await fresh();

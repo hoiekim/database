@@ -468,3 +468,29 @@ async fn a_large_search_index_agrees_with_reading_every_row() -> DbResult<()> {
     db.admin().check().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_client_defers_connection_until_first_request() -> DbResult<()> {
+    // A malformed URL still fails when the client is constructed.
+    let bad = Client::lazy_url("not-a-url").err().expect("malformed URL must fail");
+    assert_eq!(bad.code, ErrorCode::InvalidRequest);
+
+    // An unreachable address builds without opening a socket; only the first request fails.
+    let unreachable = Client::lazy_url("database://a:b@127.0.0.1:1")?;
+    let err = unreachable.ping().await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Connection);
+
+    // Against a live server, both lazy_url and lazy connect on the first request.
+    let (server, _db) = fresh().await;
+    let url = server.url("test");
+    let by_url = Client::lazy_url(&url)?;
+    by_url.create_table(TableDef::new("items").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
+    by_url.insert(Insert::into("items").set("id", 7)).await?;
+
+    let by_config = Client::lazy(Config::from_url(&url)?);
+    let row = by_config.get("items", [7]).await?.expect("row written via lazy_url");
+    assert_eq!(row.get::<i64>("id")?, 7);
+    by_config.close();
+    by_config.ping().await?;
+    Ok(())
+}

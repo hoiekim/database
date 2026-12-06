@@ -381,12 +381,20 @@ class Client(Db):
         self._pool = Pool(config, connector)
 
     @staticmethod
+    def lazy(target: Union[str, Config], connector: Optional[Connector] = None) -> "Client":
+        """Builds a client from a ``database://`` URL or a ``Config``
+        without opening a connection. A malformed URL still raises here;
+        connections open on the first request, so a service can start
+        while the database is temporarily unreachable."""
+        return Client(Config.from_url(target) if isinstance(target, str) else target, connector)
+
+    @staticmethod
     def connect(target: Union[str, Config], connector: Optional[Connector] = None) -> "Client":
         """Connects to a ``database://`` URL or a ``Config``, checking the
         address and the password with one connection. With a
         ``connector``, the connections are the ones it opens, and the
         address is not used."""
-        client = Client(Config.from_url(target) if isinstance(target, str) else target, connector)
+        client = Client.lazy(target, connector)
         client.ping()
         return client
 

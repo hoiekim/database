@@ -366,9 +366,16 @@ impl Client {
     /// Connects, checking the address and the password with one
     /// connection.
     pub async fn connect(config: Config) -> DbResult<Client> {
-        let client = Client { pool: Arc::new(Pool::new(config, None)) };
+        let client = Client::lazy(config);
         client.ping().await?;
         Ok(client)
+    }
+
+    /// Builds a client without opening a connection. Connections are
+    /// opened on the first request, so a service can start while the
+    /// database is temporarily unreachable.
+    pub fn lazy(config: Config) -> Client {
+        Client { pool: Arc::new(Pool::new(config, None)) }
     }
 
     /// A client of a database that is in this process (`Local`), with
@@ -382,6 +389,13 @@ impl Client {
 
     pub async fn connect_url(url: &str) -> DbResult<Client> {
         Client::connect(Config::from_url(url)?).await
+    }
+
+    /// Parses the URL and builds a client without opening a connection.
+    /// A malformed URL still fails here; network and authentication
+    /// errors wait for the first request.
+    pub fn lazy_url(url: &str) -> DbResult<Client> {
+        Ok(Client::lazy(Config::from_url(url)?))
     }
 
     pub fn config(&self) -> &Config {
