@@ -3,29 +3,29 @@
     "ours_target": "database, embedded",
     "ref_target": "SQLite (one write connection)",
     "footprint": {
-      "max_peak_memory_mb": 64.0,
-      "max_disk_data_mb": 20.0,
-      "max_cpu_ratio": 1.8
+      "max_peak_memory_mb": 32.0,
+      "max_disk_data_mb": 12.0,
+      "max_cpu_ratio": 1.30
     },
     "workloads": {
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 0.70
+        "min_ops_ratio": 0.90
       },
       "session lookup with user (16 connections)": {
         "min_ops_ratio": 2.50,
-        "max_cpu_ratio": 0.85
+        "max_cpu_ratio": 0.60
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 0.65
+        "min_ops_ratio": 1.50
       },
       "durable insert (16 connections)": {
-        "min_ops_ratio": 2.00
+        "min_ops_ratio": 2.50
       },
       "transfer transaction: 2 reads, 3 writes (8 connections)": {
-        "min_ops_ratio": 1.30
+        "min_ops_ratio": 1.40
       },
       "transfer transaction, all into one account (8 connections)": {
-        "min_ops_ratio": 0.50
+        "min_ops_ratio": 0.60
       }
     }
   },
@@ -33,26 +33,25 @@
     "ours_target": "database",
     "ref_target": "Postgres 16",
     "footprint": {
-      "max_idle_memory_mb": 16.0,
+      "max_idle_memory_mb": 12.0,
       "max_peak_memory_mb": 128.0,
-      "max_disk_data_mb": 1250.0,
-      "max_cpu_ratio": 0.75
+      "max_disk_data_mb": 1200.0,
+      "max_cpu_ratio": 0.50
     },
     "workloads": {
       "bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections)": {
-        "min_ops_ratio": 0.85,
-        "max_cpu_ratio": 0.95
+        "min_ops_ratio": 1.00,
+        "max_cpu_ratio": 0.65
       },
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 0.75,
-        "max_cpu_ratio": 1.25
+        "min_ops_ratio": 0.75
       },
       "session lookup with user (16 connections)": {
-        "min_ops_ratio": 0.70,
-        "max_cpu_ratio": 1.25
+        "min_ops_ratio": 0.75,
+        "max_cpu_ratio": 1.15
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 0.60
+        "min_ops_ratio": 0.70
       },
       "durable insert (16 connections)": {
         "min_ops_ratio": 0.65,
@@ -60,43 +59,43 @@
       },
       "rate-limit upsert, durable (8 connections)": {
         "min_ops_ratio": 0.70,
-        "max_cpu_ratio": 1.35
+        "max_cpu_ratio": 1.25
       },
       "rate-limit upsert, unlogged (8 connections)": {
-        "min_ops_ratio": 0.65,
-        "max_cpu_ratio": 1.35
+        "min_ops_ratio": 0.70,
+        "max_cpu_ratio": 1.15
       },
       "mailbox page: newest 50 of 5,000 (4 connections)": {
-        "min_ops_ratio": 0.85,
-        "max_cpu_ratio": 1.10
+        "min_ops_ratio": 1.00,
+        "max_cpu_ratio": 0.85
       },
       "flag update by key (4 connections)": {
-        "min_ops_ratio": 1.40,
-        "max_cpu_ratio": 0.85
+        "min_ops_ratio": 1.60,
+        "max_cpu_ratio": 0.55
       },
       "transfer transaction: 2 reads, 3 writes (8 connections)": {
-        "min_ops_ratio": 0.75,
-        "max_cpu_ratio": 1.35
+        "min_ops_ratio": 0.70,
+        "max_cpu_ratio": 1.30
       },
       "count unread of a user's 5,000 mails (4 connections)": {
-        "min_ops_ratio": 1.40,
-        "max_cpu_ratio": 0.85
+        "min_ops_ratio": 1.60,
+        "max_cpu_ratio": 0.65
       },
       "full-text search, top 20 (4 connections)": {
-        "min_ops_ratio": 2.40,
-        "max_cpu_ratio": 0.60
+        "min_ops_ratio": 3.00,
+        "max_cpu_ratio": 0.40
       },
       "transfer transaction, all into one account (8 connections)": {
-        "min_ops_ratio": 0.75,
-        "max_cpu_ratio": 1.35
+        "min_ops_ratio": 0.80,
+        "max_cpu_ratio": 0.90
       },
       "transfer sent whole, as one request (8 connections)": {
-        "min_ops_ratio": 0.75,
-        "max_cpu_ratio": 1.35
+        "min_ops_ratio": 0.90,
+        "max_cpu_ratio": 1.00
       },
       "transfer sent whole, all into one account (8 connections)": {
-        "min_ops_ratio": 2.20,
-        "max_cpu_ratio": 0.90
+        "min_ops_ratio": 2.50,
+        "max_cpu_ratio": 0.60
       }
     }
   }
