@@ -424,15 +424,31 @@ async fn with_cpu<F: std::future::Future<Output = Timing>>(cpu: impl Fn() -> Opt
     timing
 }
 
-/// Whether a workload is to run. `BENCH_WORKLOADS="transfer,upsert"` runs
+static EXACT_WORKLOADS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+fn is_known_workload(name: &str) -> bool {
+    name == BULK_LOAD || WORKLOADS.iter().any(|(workload, _, _)| *workload == name)
+}
+
+fn selected_with(exact: &[String], env_filter: Option<&str>, name: &str) -> bool {
+    if !exact.is_empty() {
+        return exact.iter().any(|wanted| wanted == name);
+    }
+    match env_filter {
+        Some(words) => words.split(',').any(|word| name.contains(word.trim())),
+        None => true,
+    }
+}
+
+/// Whether a workload is to run. `--workload <exact name>` (repeatable)
+/// matches exact names; otherwise `BENCH_WORKLOADS="transfer,upsert"` runs
 /// only those whose name holds one of the words, to study a few without
-/// waiting for the rest; the mails are then loaded only if one of them
+/// waiting for the rest. The mails are then loaded only if one of them
 /// reads mails.
 fn selected(name: &str) -> bool {
-    match std::env::var("BENCH_WORKLOADS") {
-        Ok(words) => words.split(',').any(|word| name.contains(word.trim())),
-        Err(_) => true,
-    }
+    let exact = EXACT_WORKLOADS.get().map(Vec::as_slice).unwrap_or(&[]);
+    let env_filter = std::env::var("BENCH_WORKLOADS").ok();
+    selected_with(exact, env_filter.as_deref(), name)
 }
 
 const BULK_LOAD: &str = "bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections)";
@@ -1432,6 +1448,104 @@ fn print(reports: &[Report]) {
     }
 }
 
+fn timing_json(name: &str, timing: &Timing) -> serde_json::Value {
+    let ops_per_sec = if timing.seconds > 0.0 { timing.ops as f64 / timing.seconds } else { 0.0 };
+    let cpu_us_per_op = timing.cpu.map(|cpu| cpu * 1e6 / timing.ops.max(1) as f64);
+    serde_json::json!({
+        "name": name,
+        "ops": timing.ops,
+        "seconds": timing.seconds,
+        "ops_per_sec": ops_per_sec,
+        "p50_us": timing.p50.as_secs_f64() * 1e6,
+        "p99_us": timing.p99.as_secs_f64() * 1e6,
+        "cpu_seconds": timing.cpu,
+        "cpu_us_per_op": cpu_us_per_op,
+    })
+}
+
+fn reports_json(reports: &[Report]) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = reports
+        .iter()
+        .map(|report| {
+            let mut workloads = Vec::new();
+            if let Some(load) = &report.load {
+                workloads.push(timing_json(BULK_LOAD, load));
+            }
+            for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
+                if let Some(timing) = report.timings.get(index).and_then(Option::as_ref) {
+                    workloads.push(timing_json(name, timing));
+                }
+            }
+            serde_json::json!({
+                "name": report.name,
+                "idle_memory_bytes": report.idle_memory,
+                "memory_bytes": report.memory,
+                "peak_memory_bytes": report.peak,
+                "cpu_seconds": report.cpu,
+                "disk_data_bytes": report.disk.0,
+                "disk_log_bytes": report.disk.1,
+                "workloads": workloads,
+                "notes": report.notes,
+            })
+        })
+        .collect();
+    serde_json::json!({ "reports": entries })
+}
+
+struct CliArgs {
+    only: Option<Vec<String>>,
+    binary: PathBuf,
+    connections: bool,
+    json: Option<PathBuf>,
+    workloads: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<CliArgs, String> {
+    let mut only = None;
+    let mut binary = PathBuf::from("target/release/database");
+    let mut connections = false;
+    let mut json = None;
+    let mut workloads = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--only" => {
+                let value = args.get(i + 1).ok_or_else(|| "--only expects a comma-separated list of targets".to_string())?;
+                let list: Vec<String> = value.split(',').map(|name| name.trim().to_string()).collect();
+                if let Some(unknown) = list.iter().find(|name| *name != "all" && !TARGETS.contains(&name.as_str())) {
+                    return Err(format!("--only {unknown}: not a target. The targets are {}, or all; several are separated by commas", TARGETS.join(", ")));
+                }
+                only = Some(list);
+                i += 2;
+            }
+            "--binary" => {
+                let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--binary expects a path".to_string())?;
+                binary = PathBuf::from(value);
+                i += 2;
+            }
+            "--connections" => {
+                connections = true;
+                i += 1;
+            }
+            "--json" => {
+                let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--json expects a file path".to_string())?;
+                json = Some(PathBuf::from(value));
+                i += 2;
+            }
+            "--workload" => {
+                let value = args.get(i + 1).ok_or_else(|| "--workload expects an exact workload name".to_string())?;
+                if !is_known_workload(value) {
+                    return Err(format!("--workload {value:?}: not a workload name"));
+                }
+                workloads.push(value.clone());
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(CliArgs { only, binary, connections, json, workloads })
+}
+
 /// What `--only` may name.
 const TARGETS: [&str; 6] = ["ours", "embedded", "postgres", "sqlite", "rqlite", "libsql"];
 
@@ -1446,24 +1560,28 @@ fn main() {
 }
 
 async fn bench() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let only: Option<Vec<String>> = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).map(|list| list.split(',').map(|name| name.trim().to_string()).collect());
-    if let Some(unknown) = only.iter().flatten().find(|name| *name != "all" && !TARGETS.contains(&name.as_str())) {
-        eprintln!("--only {unknown}: not a target. The targets are {}, or all; several are separated by commas", TARGETS.join(", "));
-        std::process::exit(2);
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_args(&raw) {
+        Ok(cli) => cli,
+        Err(why) => {
+            eprintln!("{why}");
+            std::process::exit(2);
+        }
+    };
+    if !cli.workloads.is_empty() {
+        let _ = EXACT_WORKLOADS.set(cli.workloads);
     }
     // With no --only: this server and Postgres, on every workload.
-    let wanted = |name: &str| match &only {
+    let wanted = |name: &str| match &cli.only {
         Some(list) => list.iter().any(|o| o == name || o == "all"),
         None => matches!(name, "ours" | "postgres"),
     };
-    let binary = args.iter().position(|a| a == "--binary").and_then(|i| args.get(i + 1)).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("target/release/database"));
-    if args.iter().any(|a| a == "--connections") {
-        return connections::connections(&binary).await;
+    if cli.connections {
+        return connections::connections(&cli.binary).await;
     }
     let mut reports = Vec::new();
     if wanted("ours") {
-        let (server, client) = start_ours(&binary, 32).await;
+        let (server, client) = start_ours(&cli.binary, 32).await;
         // Data kept from an earlier run is used as it is.
         let loaded = !client.describe().await.unwrap().is_empty();
         if !loaded {
@@ -1521,6 +1639,13 @@ async fn bench() {
         std::process::exit(1);
     }
     print(&reports);
+    if let Some(path) = &cli.json {
+        let body = serde_json::to_string_pretty(&reports_json(&reports)).expect("serializing benchmark JSON");
+        if let Err(why) = std::fs::write(path, format!("{body}\n")) {
+            eprintln!("could not write {}: {why}", path.display());
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1547,5 +1672,90 @@ mod tests {
         assert_eq!(cpu_between(None, Some(1.0)), None);
         #[cfg(target_os = "linux")]
         assert!(own_cpu().is_some() && server_cpu(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn exact_workload_selection_distinguishes_names_with_commas() {
+        let contended = "transfer transaction, all into one account (8 connections)";
+        let uncontended = "transfer transaction: 2 reads, 3 writes (8 connections)";
+        let exact = vec![contended.to_string()];
+        assert!(selected_with(&exact, None, contended));
+        assert!(!selected_with(&exact, None, uncontended));
+        assert!(!selected_with(&exact, Some("transfer"), uncontended));
+        // Without exact names, BENCH_WORKLOADS substring selection still works.
+        assert!(selected_with(&[], Some("transfer,upsert"), uncontended));
+        assert!(!selected_with(&[], Some("upsert"), uncontended));
+        assert!(selected_with(&[], None, uncontended));
+    }
+
+    #[test]
+    fn parse_args_validates_flags_and_workloads() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        let parsed = parse_args(&s(&[
+            "--only",
+            "ours,postgres",
+            "--binary",
+            "/tmp/db",
+            "--json",
+            "/tmp/out.json",
+            "--workload",
+            BULK_LOAD,
+            "--workload",
+            "transfer transaction, all into one account (8 connections)",
+        ]))
+        .expect("valid arguments");
+        assert_eq!(parsed.only.as_deref(), Some(&["ours".to_string(), "postgres".to_string()][..]));
+        assert_eq!(parsed.binary, PathBuf::from("/tmp/db"));
+        assert_eq!(parsed.json, Some(PathBuf::from("/tmp/out.json")));
+        assert_eq!(parsed.workloads.len(), 2);
+
+        assert!(parse_args(&s(&["--json"])).is_err());
+        assert!(parse_args(&s(&["--workload"])).is_err());
+        assert!(parse_args(&s(&["--workload", "no such workload"])).is_err());
+        assert!(parse_args(&s(&["--only", "nosuch"])).is_err());
+        assert!(parse_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn reports_json_serializes_timings_and_optional_metrics() {
+        let mut timings: Vec<Option<Timing>> = WORKLOADS.iter().map(|_| None).collect();
+        timings[0] = Some(Timing {
+            ops: 20_000,
+            seconds: 2.0,
+            p50: Duration::from_micros(40),
+            p99: Duration::from_micros(120),
+            cpu: Some(0.5),
+        });
+        let report = Report {
+            name: "database".to_string(),
+            idle_memory: Some(4 * 1024 * 1024),
+            memory: Some(50 * 1024 * 1024),
+            peak: Some(55 * 1024 * 1024),
+            cpu: Some(10.5),
+            disk: (1000, 200),
+            load: Some(Timing {
+                ops: 100_000,
+                seconds: 4.0,
+                p50: Duration::from_millis(8),
+                p99: Duration::from_millis(12),
+                cpu: None,
+            }),
+            timings,
+            notes: vec!["note".to_string()],
+        };
+        let json = reports_json(&[report]);
+        let r = &json["reports"][0];
+        assert_eq!(r["name"], "database");
+        assert_eq!(r["idle_memory_bytes"], 4 * 1024 * 1024);
+        assert_eq!(r["disk_data_bytes"], 1000);
+        assert_eq!(r["disk_log_bytes"], 200);
+        let workloads = r["workloads"].as_array().unwrap();
+        assert_eq!(workloads.len(), 2);
+        assert_eq!(workloads[0]["name"], BULK_LOAD);
+        assert_eq!(workloads[0]["ops_per_sec"], 25_000.0);
+        assert!(workloads[0]["cpu_us_per_op"].is_null());
+        assert_eq!(workloads[1]["name"], WORKLOADS[0].0);
+        assert_eq!(workloads[1]["ops_per_sec"], 10_000.0);
+        assert_eq!(workloads[1]["cpu_us_per_op"], 25.0);
     }
 }

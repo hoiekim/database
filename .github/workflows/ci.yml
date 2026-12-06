@@ -34,6 +34,7 @@ jobs:
         run: |
           cargo clippy -p database-bench --features sqlite --all-targets --locked
           cargo test -p database-bench --features sqlite --locked
+          python3 -m unittest discover -s bench -p 'test_*.py' -v
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked
       # TLS is a feature the steps above leave off, as an ordinary build

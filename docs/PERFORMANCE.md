@@ -1787,3 +1787,14 @@ ordinary build leaves off because it compiles SQLite's C source.
 `rqlited` and `sqld` are found on the `PATH`, or where `BENCH_RQLITED`
 and `BENCH_SQLD` say; a target that is not installed is skipped with a
 line saying so, as Postgres is.
+
+For automated checks, `--json <path>` writes the run's figures as JSON
+alongside the Markdown table, and repeatable `--workload <exact name>`
+selects workloads without comma ambiguity. `bench/guard.py` runs the
+embedded-vs-SQLite and server-vs-Postgres comparisons against
+`bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, and memory/disk
+ceilings), running two targeted confirmation passes on any breach and
+judging by the median of all three runs so neither a single VM blip nor a
+single lucky retry decides the result. `.github/workflows/bench.yml` runs
+this guard on pull requests that touch the engine, server, protocol, Rust
+client, or benchmark, and weekly on `main`.
