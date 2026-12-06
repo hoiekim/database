@@ -155,8 +155,8 @@ class GuardTests(unittest.TestCase):
 
         def runner(only: str, workloads: list[str], _path: Path) -> dict:
             calls.append((only, list(workloads)))
-            # w1 fails CPU ratio on run0 (2.0x) and retry2 (1.4x) despite lucky retry1 (0.9x) -> median 1.4x > 1.0x.
-            ours_cpu = [20.0, 9.0, 14.0][len(calls) - 1]
+            # w1 fails CPU ratio on run0 (2.0x) and retry1 (1.4x) despite lucky retry2 (0.9x) -> median 1.4x > 1.0x.
+            ours_cpu = [20.0, 14.0, 9.0][len(calls) - 1]
             return {
                 "reports": [
                     make_report("database", {"w1": (1200, ours_cpu), "w2": (2500, 20.0)}, cpu_s=6.0),
@@ -178,8 +178,8 @@ class GuardTests(unittest.TestCase):
 
         def runner(only: str, workloads: list[str], _path: Path) -> dict:
             calls.append((only, list(workloads)))
-            # Peak spikes to 200 MB on run0, then 60 MB and 62 MB -> median 62 MB <= 128 MB.
-            peak = [200.0, 60.0, 62.0][len(calls) - 1]
+            # Peak spikes to 200 MB on run0, then 62 MB and 60 MB -> median 62 MB <= 128 MB (not last sample 60 MB).
+            peak = [200.0, 62.0, 60.0][len(calls) - 1]
             return {
                 "reports": [
                     make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, peak_mb=peak, cpu_s=6.0),
@@ -202,8 +202,8 @@ class GuardTests(unittest.TestCase):
 
         def runner(_only: str, workloads: list[str], _path: Path) -> dict:
             calls.append(list(workloads))
-            # CPU ratios: 0.90 (fail), 0.70 (lucky), 0.85 (fail) -> median 0.85 > 0.75 -> FAIL.
-            cpu_s = [9.0, 7.0, 8.5][len(calls) - 1]
+            # CPU ratios: 0.90 (fail), 0.85 (fail), 0.70 (lucky last) -> median 0.85 > 0.75 -> FAIL.
+            cpu_s = [9.0, 8.5, 7.0][len(calls) - 1]
             return {
                 "reports": [
                     make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=cpu_s),
@@ -321,10 +321,13 @@ class GuardTests(unittest.TestCase):
         def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
             nonlocal calls
             calls += 1
+            # run0 has a transient peak memory & CPU spike plus w2 dip; median across 3 full passes is peak=50 MB, cpu=6s/12s=0.50x, w2=2.4x.
+            peak = [200.0, 50.0, 48.0][calls - 1]
+            cpu_s = [10.0, 6.0, 5.5][calls - 1]
             w2_ops = [1500, 2400, 2600][calls - 1]
             return {
                 "reports": [
-                    make_report("database", {"w1": (2000, 10.0), "w2": (w2_ops, 20.0)}, idle_mb=4.0, peak_mb=50.0, disk_mb=900.0, cpu_s=6.0),
+                    make_report("database", {"w1": (2000, 10.0), "w2": (w2_ops, 20.0)}, idle_mb=4.0, peak_mb=peak, disk_mb=900.0, cpu_s=cpu_s),
                     make_report("Postgres 16", {"w1": (1000, 20.0), "w2": (1000, 40.0)}, cpu_s=12.0),
                 ]
             }
@@ -335,6 +338,8 @@ class GuardTests(unittest.TestCase):
         suggested = guard.suggest_thresholds([outcome], {"postgres": cfg})
         self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["min_ops_ratio"], 1.40)
         self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["max_cpu_ratio"], 0.62, places=2)
+        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w2"]["min_ops_ratio"], 1.68)
+        self.assertAlmostEqual(suggested["postgres"]["footprint"]["max_peak_memory_mb"], 67.5)
         self.assertAlmostEqual(suggested["postgres"]["footprint"]["max_cpu_ratio"], 0.62, places=2)
         summary = guard.format_summary([outcome], "check")
         self.assertIn("Benchmark regression guard: PASS", summary)
