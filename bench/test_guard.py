@@ -1,0 +1,247 @@
+"""Unit tests for bench/guard.py."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import guard  # noqa: E402
+
+
+MIB = 1024 * 1024
+
+
+def make_report(
+    name: str,
+    workloads: dict[str, tuple[float, float | None]],
+    *,
+    idle_mb: float = 4.0,
+    peak_mb: float = 50.0,
+    disk_mb: float = 100.0,
+    cpu_s: float = 10.0,
+) -> dict:
+    return {
+        "name": name,
+        "idle_memory_bytes": int(idle_mb * MIB),
+        "memory_bytes": int(peak_mb * MIB),
+        "peak_memory_bytes": int(peak_mb * MIB),
+        "cpu_seconds": cpu_s,
+        "disk_data_bytes": int(disk_mb * MIB),
+        "disk_log_bytes": 0,
+        "workloads": [
+            {
+                "name": wl_name,
+                "ops": 10_000,
+                "seconds": 10_000 / ops if ops > 0 else 0.0,
+                "ops_per_sec": ops,
+                "p50_us": 50.0,
+                "p99_us": 150.0,
+                "cpu_seconds": (cpu_us * 10_000 / 1e6) if cpu_us is not None else None,
+                "cpu_us_per_op": cpu_us,
+            }
+            for wl_name, (ops, cpu_us) in workloads.items()
+        ],
+        "notes": [],
+    }
+
+
+class GuardTests(unittest.TestCase):
+    def sample_config(self) -> dict:
+        return {
+            "ours_target": "database",
+            "ref_target": "Postgres 16",
+            "footprint": {
+                "max_idle_memory_mb": 16.0,
+                "max_peak_memory_mb": 128.0,
+                "max_disk_data_mb": 1250.0,
+                "max_cpu_ratio": 0.75,
+            },
+            "workloads": {
+                "w1": {"min_ops_ratio": 1.0, "max_cpu_ratio": 1.0},
+                "w2": {"min_ops_ratio": 2.0},
+            },
+        }
+
+    def test_passes_without_retry_when_all_metrics_healthy(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertTrue(outcome.passed)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ("ours,postgres", ["w1", "w2"]))
+
+    def test_retries_only_breached_workload_and_passes_on_recovery(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            if len(calls) == 1:
+                # w2 dips below 2.0x on initial run; w1 is healthy.
+                return {
+                    "reports": [
+                        make_report("database", {"w1": (1200, 10.0), "w2": (1500, 20.0)}, cpu_s=6.0),
+                        make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                    ]
+                }
+            return {
+                "reports": [
+                    make_report("database", {"w2": (2300, 20.0)}, cpu_s=2.0),
+                    make_report("Postgres 16", {"w2": (1000, 40.0)}, cpu_s=4.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertTrue(outcome.passed)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ("ours,postgres", ["w2"]))
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertFalse(rows["w1"]["retried"])
+        self.assertTrue(rows["w2"]["retried"])
+
+    def test_persistent_ops_or_cpu_regression_fails_after_retry(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            return {
+                "reports": [
+                    # w1 fails CPU ratio (20 / 10 = 2.0 > 1.0) even though ops ratio passes.
+                    make_report("database", {"w1": (1200, 20.0), "w2": (2500, 20.0)}, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 10.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ("ours,postgres", ["w1"]))
+
+    def test_footprint_breach_retries_full_suite(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            peak = 200.0 if len(calls) == 1 else 60.0
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, peak_mb=peak, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertTrue(outcome.passed)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ("ours,postgres", ["w1", "w2"]))
+
+    def test_sqlite_suite_runs_embedded_and_sqlite_in_separate_invocations(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+        cfg = {
+            "ours_target": "database, embedded",
+            "ref_target": "SQLite (one write connection)",
+            "footprint": {"max_peak_memory_mb": 64.0, "max_disk_data_mb": 20.0, "max_cpu_ratio": 1.5},
+            "workloads": {"w1": {"min_ops_ratio": 1.0, "max_cpu_ratio": 1.0}},
+        }
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            if only == "embedded":
+                return {"reports": [make_report("database, embedded", {"w1": (5000, 3.0)}, peak_mb=18.0, disk_mb=6.0, cpu_s=2.0)]}
+            return {
+                "reports": [
+                    make_report("SQLite (one write connection)", {"w1": (4000, 4.0)}, peak_mb=50.0, disk_mb=4.0, cpu_s=2.5),
+                    make_report("SQLite (a connection each)", {}, peak_mb=50.0, disk_mb=4.0, cpu_s=1.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("sqlite", cfg, Path(tmp), runner, retries=1)
+        self.assertTrue(outcome.passed)
+        self.assertEqual(calls, [("embedded", ["w1"]), ("sqlite", ["w1"])])
+
+    def test_missing_cpu_fails_loudly_when_cpu_ratio_configured(self) -> None:
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, None), "w2": (2500, None)}, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertFalse(outcome.passed)
+        self.assertTrue(any("cpu_us_per_op" in e for e in outcome.errors))
+
+    def test_missing_target_raises_error(self) -> None:
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {"reports": [make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)})]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=0)
+
+    def test_zero_ops_records_error_without_dividing_by_zero(self) -> None:
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (0, 20.0)}, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (0, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertFalse(outcome.passed)
+        self.assertTrue(any("invalid ops_per_sec" in e for e in outcome.errors))
+
+    def test_suggest_thresholds_and_summary_format(self) -> None:
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (2000, 10.0), "w2": (3000, 20.0)}, idle_mb=4.0, peak_mb=50.0, disk_mb=900.0, cpu_s=6.0),
+                    make_report("Postgres 16", {"w1": (1000, 20.0), "w2": (1000, 40.0)}, cpu_s=12.0),
+                ]
+            }
+
+        cfg = self.sample_config()
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", cfg, Path(tmp), runner, retries=0)
+        suggested = guard.suggest_thresholds([outcome], {"postgres": cfg})
+        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["min_ops_ratio"], 1.40)
+        self.assertAlmostEqual(suggested["postgres"]["workloads"]["w1"]["max_cpu_ratio"], 0.62, places=2)
+        self.assertAlmostEqual(suggested["postgres"]["footprint"]["max_cpu_ratio"], 0.62, places=2)
+        summary = guard.format_summary([outcome], "check")
+        self.assertIn("Benchmark regression guard: PASS", summary)
+        self.assertIn("`database` vs `Postgres 16`", summary)
+        self.assertIn("2.00x (>= 1.00x)", summary)
+
+    def test_thresholds_json_matches_bench_workload_names(self) -> None:
+        root = Path(__file__).resolve().parent
+        thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))
+        main_rs = (root / "src" / "main.rs").read_text(encoding="utf-8")
+        for suite_name, suite_cfg in thresholds.items():
+            self.assertGreater(len(suite_cfg["workloads"]), 0, suite_name)
+            for wl_name in suite_cfg["workloads"]:
+                self.assertIn(f'"{wl_name}"', main_rs, f"unknown workload in {suite_name}: {wl_name}")
+
+
+if __name__ == "__main__":
+    unittest.main()

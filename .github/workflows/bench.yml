@@ -1,0 +1,84 @@
+name: bench
+
+# Runs the benchmark regression guard against embedded SQLite and Postgres 16
+# on pull requests that touch the database engine, server, protocol, Rust
+# client, or benchmark harness, on a weekly schedule on main, and on demand.
+#
+# Ratios (`this / SQLite`, `this / Postgres`) and footprint ceilings live in
+# `bench/thresholds.json`; any breached workload is retried once before failing
+# to filter out single-run shared-VM jitter. Run with mode=report via
+# workflow_dispatch to print measurements and suggested thresholds without
+# failing the job.
+on:
+  pull_request:
+    paths:
+      - engine/**
+      - server/**
+      - protocol/**
+      - clients/rust/**
+      - bench/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/bench.yml
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Guard mode: check fails on persistent regressions; report prints calibrated suggestions without failing"
+        type: choice
+        default: check
+        options:
+          - check
+          - report
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Postgres 16 if needed
+        shell: bash
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ] && [ ! -x /usr/lib/postgresql/17/bin/initdb ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-16
+          fi
+          sudo systemctl stop postgresql 2>/dev/null || true
+      - name: Test guard script
+        shell: bash
+        run: python3 -m unittest discover -s bench -p 'test_*.py' -v
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --release --locked -p hoie-database
+          cargo build --release --locked -p database-bench --features sqlite
+      - name: Run benchmark regression guard
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode || 'check' }}
+        run: |
+          export USER="${USER:-$(id -un)}"
+          python3 bench/guard.py \
+            --binary target/release/database \
+            --bench target/release/bench \
+            --thresholds bench/thresholds.json \
+            --out-dir "$RUNNER_TEMP/bench-guard" \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --mode "$MODE"
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-guard-results
+          path: ${{ runner.temp }}/bench-guard
+          if-no-files-found: ignore
+          retention-days: 14
