@@ -388,12 +388,22 @@ export class Client extends Db {
   }
 
   /**
+   * Builds a client from a `database://` URL or a `Config` without
+   * opening a connection. A malformed URL still throws here; connections
+   * open on the first request, so a service can start while the database
+   * is temporarily unreachable.
+   */
+  static lazy(target: string | Config, connector?: Connector): Client {
+    return new Client(typeof target === "string" ? configFromUrl(target) : target, connector);
+  }
+
+  /**
    * Connects to a `database://` URL or a `Config`, checking the address
    * and the password with one connection. With a `connector`, the
    * connections are the ones it opens, and the address is not used.
    */
   static async connect(target: string | Config, connector?: Connector): Promise<Client> {
-    const client = new Client(typeof target === "string" ? configFromUrl(target) : target, connector);
+    const client = Client.lazy(target, connector);
     await client.ping();
     return client;
   }
