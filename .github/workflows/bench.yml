@@ -41,7 +41,9 @@ permissions:
 
 jobs:
   guard:
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04 so Postgres 16 stays fixed alongside the calibrated
+    # thresholds rather than shifting silently when ubuntu-latest moves.
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
