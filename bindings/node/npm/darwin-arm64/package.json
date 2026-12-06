@@ -1,6 +1,6 @@
 {
   "name": "@hoie/database-darwin-arm64",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "The native module of @hoie/database for macOS on Apple silicon",
   "license": "Apache-2.0",
   "repository": {
