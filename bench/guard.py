@@ -368,6 +368,8 @@ def run_suite(
             retry_ours_wl = index_workloads(retry_ours)
             retry_ref_wl = index_workloads(retry_ref)
             for name in failed_wl:
+                ours_wl.pop(name, None)
+                ref_wl.pop(name, None)
                 if name in retry_ours_wl:
                     ours_wl[name] = retry_ours_wl[name]
                 if name in retry_ref_wl:

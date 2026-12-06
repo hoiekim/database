@@ -233,14 +233,85 @@ class GuardTests(unittest.TestCase):
         self.assertIn("`database` vs `Postgres 16`", summary)
         self.assertIn("2.00x (>= 1.00x)", summary)
 
+    def test_retry_omitting_workload_fails_instead_of_mixing_run0(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(_only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append(list(workloads))
+            if len(calls) == 1:
+                return {
+                    "reports": [
+                        make_report("database", {"w1": (1200, 10.0), "w2": (1500, 20.0)}, cpu_s=6.0),
+                        make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                    ]
+                }
+            # Omit w2 from ref on retry; must fail loudly rather than reusing run0's ref w2.
+            return {
+                "reports": [
+                    make_report("database", {"w2": (2500, 20.0)}, cpu_s=2.0),
+                    make_report("Postgres 16", {}, cpu_s=2.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertFalse(outcome.passed)
+        self.assertTrue(any("missing workload 'w2'" in e for e in outcome.errors))
+
+    def test_footprint_cpu_ratio_breach_fails_after_retry(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(_only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append(list(workloads))
+            return {
+                "reports": [
+                    # Total CPU ratio 9.0 / 10.0 = 0.90 > 0.75 while all workloads pass.
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=9.0),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", self.sample_config(), Path(tmp), runner, retries=1)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ["w1", "w2"])
+        cpu_checks = [c for c in outcome.checks if c.scope == "footprint:cpu_ratio"]
+        self.assertEqual(len(cpu_checks), 1)
+        self.assertFalse(cpu_checks[0].passed)
+
     def test_thresholds_json_matches_bench_workload_names(self) -> None:
+        import re
+
         root = Path(__file__).resolve().parent
         thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))
         main_rs = (root / "src" / "main.rs").read_text(encoding="utf-8")
-        for suite_name, suite_cfg in thresholds.items():
-            self.assertGreater(len(suite_cfg["workloads"]), 0, suite_name)
-            for wl_name in suite_cfg["workloads"]:
-                self.assertIn(f'"{wl_name}"', main_rs, f"unknown workload in {suite_name}: {wl_name}")
+
+        bulk_match = re.search(r'const BULK_LOAD:\s*&str\s*=\s*"([^"]+)"', main_rs)
+        self.assertIsNotNone(bulk_match)
+        bulk_load = bulk_match.group(1)
+
+        wl_block = re.search(r'const WORKLOADS:\s*&\[Workload\]\s*=\s*&\[(.*?)\];', main_rs, re.S)
+        self.assertIsNotNone(wl_block)
+        workloads = re.findall(r'\(\s*"([^"]+)"\s*,', wl_block.group(1))
+        self.assertGreater(len(workloads), 0)
+
+        family_match = re.search(r'const FAMILY:\s*\[usize;\s*\d+\]\s*=\s*\[([^\]]+)\]', main_rs)
+        self.assertIsNotNone(family_match)
+        family_names = {workloads[int(i.strip())] for i in family_match.group(1).split(",") if i.strip()}
+
+        ours_alone_match = re.search(r'const OURS_ALONE:\s*\[usize;\s*\d+\]\s*=\s*\[([^\]]+)\]', main_rs)
+        self.assertIsNotNone(ours_alone_match)
+        ours_alone_names = {workloads[int(i.strip())] for i in ours_alone_match.group(1).split(",") if i.strip()}
+        postgres_names = {bulk_load} | (set(workloads) - ours_alone_names)
+
+        self.assertGreater(len(thresholds["sqlite"]["workloads"]), 0)
+        for wl_name in thresholds["sqlite"]["workloads"]:
+            self.assertIn(wl_name, family_names, f"non-FAMILY workload under sqlite: {wl_name}")
+
+        self.assertGreater(len(thresholds["postgres"]["workloads"]), 0)
+        for wl_name in thresholds["postgres"]["workloads"]:
+            self.assertIn(wl_name, postgres_names, f"unsupported workload under postgres: {wl_name}")
 
 
 if __name__ == "__main__":

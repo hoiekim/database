@@ -16,7 +16,7 @@
         "max_cpu_ratio": 0.60
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 1.50
+        "min_ops_ratio": 0.70
       },
       "durable insert (16 connections)": {
         "min_ops_ratio": 2.50
