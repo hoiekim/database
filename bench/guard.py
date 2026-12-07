@@ -312,17 +312,25 @@ def evaluate_footprint(
 RunnerFn = Callable[[str, list[str], Path], dict[str, Any]]
 
 
-def make_subprocess_runner(bench_bin: Path, server_bin: Path) -> RunnerFn:
+def make_subprocess_runner(bench_bin: Path, server_bin: Path, cluster_bin: Path | None = None) -> RunnerFn:
     def run_bench(only: str, workloads: list[str], json_path: Path) -> dict[str, Any]:
         cmd = [
             str(bench_bin),
             "--binary",
             str(server_bin),
-            "--only",
-            only,
-            "--json",
-            str(json_path),
         ]
+        # The server built with the `cluster` feature, for the `cluster`
+        # target alone: every other target runs the ordinary build.
+        if cluster_bin is not None:
+            cmd.extend(["--cluster-binary", str(cluster_bin)])
+        cmd.extend(
+            [
+                "--only",
+                only,
+                "--json",
+                str(json_path),
+            ]
+        )
         for workload in workloads:
             cmd.extend(["--workload", workload])
         print(f"+ {' '.join(cmd)}", flush=True)
@@ -363,6 +371,18 @@ def run_pair(
             raise RuntimeError(f"{suite}: expected target '{ours_target}' not found in postgres JSON")
         if ref_target not in reports:
             raise RuntimeError(f"{suite}: expected target '{ref_target}' not found in postgres JSON (is Postgres installed and running?)")
+        return reports[ours_target], reports[ref_target]
+
+    if suite == "cluster":
+        # The ordinary build on its own, and the cluster's build behind
+        # its router, one after the other in one invocation: the ratio is
+        # what a cluster costs a request, and a first connection.
+        cl_json = runner("ours,cluster", workloads, out_dir / f"{suite}-{tag}.json")
+        reports = index_reports(cl_json)
+        if ours_target not in reports:
+            raise RuntimeError(f"{suite}: expected target '{ours_target}' not found in cluster JSON (was --cluster-binary built with the cluster feature?)")
+        if ref_target not in reports:
+            raise RuntimeError(f"{suite}: expected target '{ref_target}' not found in cluster JSON")
         return reports[ours_target], reports[ref_target]
 
     raise ValueError(f"unknown suite: {suite}")
@@ -453,6 +473,12 @@ def format_us(value: float | None) -> str:
     return f"{value / 1000.0:.1f} ms"
 
 
+def format_ratio(value: float) -> str:
+    # A ratio far below one is shown to the digits that tell it from
+    # its floor: 0.03x against a floor of 0.004x, not against 0.00x.
+    return f"{value:.2f}x" if value >= 0.1 else f"{value:.3f}x"
+
+
 def format_status(passed: bool, samples: int) -> str:
     status = "PASS" if passed else "FAIL"
     if samples > 1:
@@ -478,9 +504,9 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
         lines.append("| Workload | ours ops/s | ref ops/s | ops ratio (floor) | ours CPU/op | ref CPU/op | CPU ratio (ceiling) | Status |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
         for row in outcome.workload_rows:
-            ops_cell = f"{row['ops_ratio']:.2f}x"
+            ops_cell = format_ratio(row["ops_ratio"])
             if row["min_ops_ratio"] is not None:
-                ops_cell += f" (>= {row['min_ops_ratio']:.2f}x)"
+                ops_cell += f" (>= {format_ratio(row['min_ops_ratio'])})"
             cpu_cell = "-"
             if row["cpu_ratio"] is not None:
                 cpu_cell = f"{row['cpu_ratio']:.2f}x"
@@ -548,7 +574,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bench", type=Path, default=Path("target/release/bench"))
     parser.add_argument("--binary", type=Path, default=Path("target/release/database"))
     parser.add_argument("--thresholds", type=Path, default=Path("bench/thresholds.json"))
-    parser.add_argument("--suites", default="sqlite,postgres", help="Comma-separated suites to run (sqlite,postgres)")
+    parser.add_argument("--cluster-binary", type=Path, default=None, help="The server built with --features cluster, for the cluster suite")
+    parser.add_argument("--suites", default="sqlite,postgres", help="Comma-separated suites to run (sqlite,postgres,cluster)")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--summary", type=Path, default=None, help="Path to write Markdown summary (e.g. $GITHUB_STEP_SUMMARY)")
     parser.add_argument("--retries", type=int, default=2, help="Confirmation passes on breach (default 2 => median of 3)")
@@ -575,7 +602,10 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = Path(cleanup_dir.name)
 
     try:
-        runner = make_subprocess_runner(args.bench, args.binary)
+        if "cluster" in suites and args.cluster_binary is None:
+            print("error: the cluster suite needs --cluster-binary, a server built with --features cluster", file=sys.stderr)
+            return 2
+        runner = make_subprocess_runner(args.bench, args.binary, args.cluster_binary)
         outcomes: list[SuiteOutcome] = []
         for suite in suites:
             outcomes.append(run_suite(suite, config[suite], out_dir, runner, retries=args.retries))

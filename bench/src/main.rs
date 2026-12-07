@@ -268,6 +268,128 @@ async fn start_ours(binary: &Path, cache_mb: u32) -> (Server, Client) {
     panic!("the database server did not come up");
 }
 
+/// What the `cluster` target is called: this server as one of a cluster
+/// (of one), reached through the cluster's router.
+const CLUSTER: &str = "database, through a cluster's router";
+/// The database `FIRST_REQUEST` connects to: small, and no other
+/// workload's, so that letting it go disturbs none of them.
+const FIRST_DATABASE: &str = "first";
+
+/// The router of the `cluster` target, and what its server shares with
+/// it. Stopped and removed when dropped.
+struct Cluster {
+    router: Child,
+    /// The server's own port, for what is said to it and not through the
+    /// router.
+    node: u16,
+    shared: PathBuf,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = self.router.kill();
+        let _ = self.router.wait();
+        let _ = std::fs::remove_dir_all(&self.shared);
+    }
+}
+
+/// Starts this server as the one server of a cluster, with a router in
+/// front of it, and returns a client that connects through the router:
+/// every request of every workload then takes the way a cluster's do.
+/// `binary` is a server built with the `cluster` feature. The archive and
+/// the catalog are directories beside the server's own.
+async fn start_cluster(binary: &Path, cache_mb: u32) -> (Server, Cluster, Client) {
+    let dir = bench_dir("cluster");
+    let shared = bench_dir("cluster-shared");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&shared);
+    let (node, port) = (free_port(), free_port());
+    let log = || match std::env::var_os("BENCH_SERVER_LOG") {
+        Some(path) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(path).expect("the server's log file")),
+        None => Stdio::null(),
+    };
+    let cage = limits().cage("cluster");
+    let child = limits()
+        .command(cage.as_ref(), binary)
+        .arg("serve")
+        .env("DATABASE_DATA", &dir)
+        .env("DATABASE_LISTEN", format!("127.0.0.1:{node}"))
+        .env("DATABASE_ADMIN_PASSWORD", "bench-admin")
+        .env("DATABASE_CACHE_MB", cache_mb.to_string())
+        .env("DATABASE_ARCHIVE", shared.join("archive"))
+        .env("DATABASE_CLUSTER", shared.join("cluster"))
+        .env("DATABASE_NODE", format!("127.0.0.1:{node}"))
+        // Nothing is let go but what the benchmark lets go.
+        .env("DATABASE_IDLE_SECONDS", "0")
+        .env_remove("DATABASE_SOCKET")
+        .env_remove("DATABASE_TLS_CERT")
+        .env_remove("DATABASE_TLS_KEY")
+        .stderr(log())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}. Build it first: cargo build --release -p hoie-database --features cluster", binary.display()));
+    let server = Server { child: Some(child), dir, as_postgres: false, cage, name: CLUSTER };
+    // The router is started once the server has made the catalog.
+    let mut router = None;
+    for _ in 0..400 {
+        if router.is_none() && shared.join("cluster").join("nodes").is_dir() {
+            let child = Command::new(binary)
+                .arg("route")
+                .env("DATABASE_LISTEN", format!("127.0.0.1:{port}"))
+                .env("DATABASE_CLUSTER", shared.join("cluster"))
+                .stdout(Stdio::null())
+                .stderr(log())
+                .spawn()
+                .unwrap_or_else(|e| panic!("cannot run {} route: {e}", binary.display()));
+            router = Some(child);
+        }
+        if router.is_some() {
+            if let Ok(admin) = Client::connect(Config::new("127.0.0.1", port, "", "bench-admin")).await {
+                if admin.admin().create_database_if_not_exists("bench", "bench").await.is_ok() {
+                    let mut config = Config::new("127.0.0.1", port, "bench", "bench");
+                    config.pool_size = CONNECTIONS;
+                    let cluster = Cluster { router: router.take().unwrap(), node, shared };
+                    return (server, cluster, Client::connect(config).await.unwrap());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Some(mut router) = router {
+        let _ = router.kill();
+    }
+    panic!("the cluster did not come up: is {} built with the cluster feature?", binary.display());
+}
+
+/// Measures `FIRST_REQUEST`: connections made one after another to a
+/// small database of the server `client` is of, each timed from before
+/// it connects until it has read a row. `before` is run ahead of each
+/// and is not timed.
+async fn first_requests(client: &Client, before: &mut dyn FnMut()) -> Timing {
+    let of = |database: &str, password: &str| {
+        let mut config = client.config().clone();
+        (config.database, config.password, config.pool_size) = (database.to_string(), password.to_string(), 1);
+        config
+    };
+    let admin = Client::connect(of("", "bench-admin")).await.expect("the server's administrator");
+    admin.admin().create_database_if_not_exists(FIRST_DATABASE, "bench").await.expect("a database to connect to");
+    drop(admin);
+    let db = Client::connect(of(FIRST_DATABASE, "bench")).await.expect("the database to connect to");
+    db.create_table(TableDef::new("rows").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await.expect("its table");
+    db.insert(Insert::into("rows").set("id", 1)).await.expect("its row");
+    drop(db);
+    eprintln!("{FIRST_REQUEST}");
+    let mut took = Vec::with_capacity(FIRST_REQUESTS);
+    for _ in 0..FIRST_REQUESTS {
+        before();
+        let from = Instant::now();
+        let db = Client::connect(of(FIRST_DATABASE, "bench")).await.expect("a connection");
+        assert!(db.get("rows", [1]).await.expect("the row").is_some());
+        took.push(from.elapsed());
+    }
+    took.sort();
+    Timing { ops: took.len() as u64, seconds: took.iter().sum::<Duration>().as_secs_f64(), p50: took[took.len() / 2], p99: took[took.len() - 1], cpu: None }
+}
+
 struct Pg {
     clients: Vec<Arc<PgConn>>,
 }
@@ -426,8 +548,18 @@ async fn with_cpu<F: std::future::Future<Output = Timing>>(cpu: impl Fn() -> Opt
 
 static EXACT_WORKLOADS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// Not one of `WORKLOADS`, which are statements sent over connections
+/// that stay: this is what a connection itself costs, to the first row it
+/// reads. Against a server on its own the database is there. Through a
+/// cluster's router it was let go just before, and its server kept its
+/// file: the connection is what wakes it. Measured of this server alone,
+/// in both of those ways, and compared between them.
+const FIRST_REQUEST: &str = "connect and read a row; in a cluster, of a database asleep in the file its server kept";
+/// How many connections `FIRST_REQUEST` is measured over.
+const FIRST_REQUESTS: usize = 30;
+
 fn is_known_workload(name: &str) -> bool {
-    name == BULK_LOAD || WORKLOADS.iter().any(|(workload, _, _)| *workload == name)
+    name == BULK_LOAD || name == FIRST_REQUEST || WORKLOADS.iter().any(|(workload, _, _)| *workload == name)
 }
 
 fn selected_with(exact: &[String], env_filter: Option<&str>, name: &str) -> bool {
@@ -1066,6 +1198,8 @@ struct Report {
     /// `None` for what was not run.
     load: Option<Timing>,
     timings: Vec<Option<Timing>>,
+    /// `FIRST_REQUEST`, where it was measured.
+    first_request: Option<Timing>,
     /// What the figures do not say: operations that gave up, a workload
     /// that did not complete, a server killed for its memory.
     notes: Vec<String>,
@@ -1165,7 +1299,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
     let disk = disk_bytes(&server.dir);
     drop(target);
     drop(server);
-    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, notes: cost.notes }
+    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request: None, notes: cost.notes }
 }
 
 // ------------------------------------------------- in the same process
@@ -1202,7 +1336,7 @@ async fn run_embedded(name: &str, server: &Server, here: database_server::Embedd
     let disk = disk_bytes(&server.dir);
     drop(target);
     here.close().await.expect("the embedded database: its last checkpoint");
-    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load, timings, notes: vec![INSIDE.to_string()] }
+    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load, timings, first_request: None, notes: vec![INSIDE.to_string()] }
 }
 
 /// Said under the figures of a target that runs inside the benchmark.
@@ -1350,7 +1484,7 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
         }
     };
     notes.extend(cost.into_iter().flat_map(|c| c.notes));
-    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load: None, timings, notes }
+    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load: None, timings, first_request: None, notes }
 }
 
 fn mb(bytes: u64) -> String {
@@ -1476,6 +1610,9 @@ fn reports_json(reports: &[Report]) -> serde_json::Value {
                     workloads.push(timing_json(name, timing));
                 }
             }
+            if let Some(timing) = &report.first_request {
+                workloads.push(timing_json(FIRST_REQUEST, timing));
+            }
             serde_json::json!({
                 "name": report.name,
                 "idle_memory_bytes": report.idle_memory,
@@ -1495,6 +1632,9 @@ fn reports_json(reports: &[Report]) -> serde_json::Value {
 struct CliArgs {
     only: Option<Vec<String>>,
     binary: PathBuf,
+    /// The server built with the `cluster` feature, for the `cluster`
+    /// target: `binary`, if none is named.
+    cluster_binary: Option<PathBuf>,
     connections: bool,
     json: Option<PathBuf>,
     workloads: Vec<String>,
@@ -1503,6 +1643,7 @@ struct CliArgs {
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut only = None;
     let mut binary = PathBuf::from("target/release/database");
+    let mut cluster_binary = None;
     let mut connections = false;
     let mut json = None;
     let mut workloads = Vec::new();
@@ -1521,6 +1662,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--binary" => {
                 let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--binary expects a path".to_string())?;
                 binary = PathBuf::from(value);
+                i += 2;
+            }
+            "--cluster-binary" => {
+                let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--cluster-binary expects a path".to_string())?;
+                cluster_binary = Some(PathBuf::from(value));
                 i += 2;
             }
             "--connections" => {
@@ -1543,11 +1689,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(CliArgs { only, binary, connections, json, workloads })
+    Ok(CliArgs { only, binary, cluster_binary, connections, json, workloads })
 }
 
 /// What `--only` may name.
-const TARGETS: [&str; 6] = ["ours", "embedded", "postgres", "sqlite", "rqlite", "libsql"];
+const TARGETS: [&str; 7] = ["ours", "embedded", "cluster", "postgres", "sqlite", "rqlite", "libsql"];
 
 fn main() {
     // Before any thread is started: the limits may move this process to
@@ -1587,7 +1733,31 @@ async fn bench() {
         if !loaded {
             setup_ours(&client).await.unwrap();
         }
-        reports.push(run("database", server, Target::Ours(client), loaded).await);
+        let first_request = if selected(FIRST_REQUEST) { Some(first_requests(&client, &mut || {}).await) } else { None };
+        let mut report = run("database", server, Target::Ours(client), loaded).await;
+        report.first_request = first_request;
+        reports.push(report);
+    }
+    if wanted("cluster") {
+        let binary = cli.cluster_binary.as_ref().unwrap_or(&cli.binary);
+        let (server, cluster, client) = start_cluster(binary, 32).await;
+        setup_ours(&client).await.unwrap();
+        // Let go before each connection, by the server's own command, and
+        // not timed: the connection that follows is.
+        let first_request = if selected(FIRST_REQUEST) {
+            let (binary, node) = (binary.clone(), cluster.node);
+            let mut let_go = move || {
+                let done = Command::new(&binary).args(["detach", FIRST_DATABASE]).env("DATABASE_LISTEN", format!("127.0.0.1:{node}")).env("DATABASE_ADMIN_PASSWORD", "bench-admin").env_remove("DATABASE_SOCKET").env_remove("DATABASE_TLS_CERT").stdout(Stdio::null()).status();
+                assert!(done.is_ok_and(|status| status.success()), "the cluster's server did not let the database go");
+            };
+            Some(first_requests(&client, &mut let_go).await)
+        } else {
+            None
+        };
+        let mut report = run(CLUSTER, server, Target::Ours(client), false).await;
+        report.first_request = first_request;
+        reports.push(report);
+        drop(cluster);
     }
     if wanted("embedded") {
         let dir = bench_dir("embedded");
@@ -1709,6 +1879,11 @@ mod tests {
         assert_eq!(parsed.json, Some(PathBuf::from("/tmp/out.json")));
         assert_eq!(parsed.workloads.len(), 2);
 
+        assert_eq!(parsed.cluster_binary, None);
+        let parsed = parse_args(&s(&["--only", "ours,cluster", "--cluster-binary", "target/release/database-cluster", "--workload", FIRST_REQUEST])).unwrap();
+        assert_eq!(parsed.cluster_binary.as_deref(), Some(Path::new("target/release/database-cluster")));
+        assert_eq!(parsed.workloads, [FIRST_REQUEST]);
+        assert!(parse_args(&s(&["--cluster-binary"])).is_err());
         assert!(parse_args(&s(&["--json"])).is_err());
         assert!(parse_args(&s(&["--workload"])).is_err());
         assert!(parse_args(&s(&["--workload", "no such workload"])).is_err());
@@ -1741,6 +1916,7 @@ mod tests {
                 cpu: None,
             }),
             timings,
+            first_request: None,
             notes: vec!["note".to_string()],
         };
         let json = reports_json(&[report]);

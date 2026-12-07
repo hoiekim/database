@@ -247,6 +247,77 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(outcome.passed)
         self.assertEqual(calls, [("embedded", ["w1"]), ("sqlite", ["w1"])])
 
+    def test_cluster_suite_runs_both_builds_in_one_invocation(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+        cfg = {
+            "ours_target": "database, through a cluster's router",
+            "ref_target": "database",
+            "footprint": {"max_idle_memory_mb": 12.0},
+            "workloads": {"w1": {"min_ops_ratio": 0.5}, "first": {"min_ops_ratio": 0.01}},
+        }
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            return {
+                "reports": [
+                    make_report("database", {"w1": (20_000, 25.0), "first": (5000, None)}),
+                    make_report("database, through a cluster's router", {"w1": (13_000, 23.0), "first": (140, None)}),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("cluster", cfg, Path(tmp), runner, retries=2)
+        self.assertTrue(outcome.passed, outcome.errors)
+        self.assertEqual(calls, [("ours,cluster", ["w1", "first"])])
+
+        # A router that halves what a request costs again is caught, and
+        # so is a first connection that takes a hundred times as long.
+        def slower(only: str, workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (20_000, 25.0), "first": (5000, None)}),
+                    make_report("database, through a cluster's router", {"w1": (8000, 23.0), "first": (40, None)}),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("cluster", cfg, Path(tmp), slower, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(sorted(c.scope for c in outcome.checks if not c.passed), ["first", "w1"])
+
+    def test_cluster_suite_names_the_build_it_lacks(self) -> None:
+        cfg = {"ours_target": "database, through a cluster's router", "ref_target": "database", "workloads": {"w1": {"min_ops_ratio": 0.5}}}
+
+        def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {"reports": [make_report("database", {"w1": (20_000, 25.0)})]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "cluster-binary"):
+                guard.run_suite("cluster", cfg, Path(tmp), runner, retries=0)
+
+    def test_cluster_binary_is_passed_to_the_bench_only_when_given(self) -> None:
+        seen: list[list[str]] = []
+
+        class Done:
+            returncode = 0
+
+        def fake_run(cmd: list[str], check: bool = False) -> Done:
+            seen.append(list(cmd))
+            Path(cmd[cmd.index("--json") + 1]).write_text('{"reports": []}', encoding="utf-8")
+            return Done()
+
+        original = guard.subprocess.run
+        guard.subprocess.run = fake_run  # type: ignore[assignment]
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                guard.make_subprocess_runner(Path("bench"), Path("server"))("ours", ["w1"], Path(tmp) / "a.json")
+                guard.make_subprocess_runner(Path("bench"), Path("server"), Path("server-cluster"))("ours,cluster", ["w1"], Path(tmp) / "b.json")
+        finally:
+            guard.subprocess.run = original  # type: ignore[assignment]
+        self.assertNotIn("--cluster-binary", seen[0])
+        self.assertEqual(seen[1][seen[1].index("--cluster-binary") + 1], "server-cluster")
+        self.assertEqual(seen[1][seen[1].index("--only") + 1], "ours,cluster")
+
     def test_missing_cpu_fails_loudly_when_cpu_ratio_configured(self) -> None:
         def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
             return {
@@ -377,6 +448,18 @@ class GuardTests(unittest.TestCase):
         self.assertGreater(len(thresholds["postgres"]["workloads"]), 0)
         for wl_name in thresholds["postgres"]["workloads"]:
             self.assertIn(wl_name, postgres_names, f"unsupported workload under postgres: {wl_name}")
+
+        # The cluster suite compares this server with itself: any of its
+        # workloads, and the one that is a connection and not a statement.
+        first_match = re.search(r'const FIRST_REQUEST:\s*&str\s*=\s*"([^"]+)"', main_rs)
+        self.assertIsNotNone(first_match)
+        cluster_names = set(workloads) | {first_match.group(1)}
+        self.assertIn(first_match.group(1), thresholds["cluster"]["workloads"])
+        for wl_name in thresholds["cluster"]["workloads"]:
+            self.assertIn(wl_name, cluster_names, f"unsupported workload under cluster: {wl_name}")
+        cluster_target = re.search(r'const CLUSTER:\s*&str\s*=\s*"([^"]+)"', main_rs)
+        self.assertIsNotNone(cluster_target)
+        self.assertEqual(thresholds["cluster"]["ours_target"], cluster_target.group(1))
 
 
 if __name__ == "__main__":
