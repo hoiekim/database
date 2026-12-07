@@ -769,8 +769,21 @@ pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
 /// the record holds so that a role's password is checked before the
 /// database is woken, or said to be elsewhere, for it.
 pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
-    let Some(cluster) = &state.cluster else { return Ok(()) };
-    let Ok(db) = state.engine.database(name) else { return Ok(()) };
+    // Again if another noted the same database meanwhile, with what it
+    // read before this one's change: the record ends as the database is.
+    for _ in 0..64 {
+        if noted(state, name)? {
+            return Ok(());
+        }
+    }
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
+}
+
+/// One try of `note`: false if the record was replaced by another
+/// between its being read and its being written.
+fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
+    let Some(cluster) = &state.cluster else { return Ok(true) };
+    let Ok(db) = state.engine.database(name) else { return Ok(true) };
     cluster.activity(state, name);
     let history = state.engine.history_of(name).unwrap_or_default();
     let note = state.access.lock().unwrap().note(name);
@@ -795,7 +808,7 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     match now {
         Some(now) if !now.dropped && now.node == cluster.node => {
             if now.history != history || now.note != note || now.roles != roles || !now.loaded {
-                cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?;
+                return cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error);
             }
         }
         Some(now) if !now.dropped => {
@@ -810,7 +823,7 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The roles of a database and what each one's password is known by,

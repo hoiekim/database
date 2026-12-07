@@ -489,6 +489,30 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
         let refused = Client::connect_url(&format!("database://shop:{password}@{elsewhere}{role}")).await;
         assert_eq!(refused.err().map(|e| e.code), Some(code), "{password:?} {role:?}");
     }
+    // Roles made by many at once are all in the record: each change
+    // is noted after the others it did not see.
+    let makers: Vec<_> = (0..8).map(|n| {
+        let url = url(&router, "shop");
+        tokio::spawn(async move {
+            let db = Client::connect_url(&url).await?;
+            for m in 0..3 {
+                db.roles().create(&format!("many_{n}_{m}"), "role-password").await?;
+            }
+            for m in 0..3 {
+                db.roles().drop(&format!("many_{n}_{m}")).await?;
+            }
+            db.roles().create(&format!("left_{n}"), "role-password").await
+        })
+    }).collect();
+    for maker in makers {
+        maker.await.unwrap()?;
+    }
+    let mut noted: Vec<String> = catalog.read("shop").unwrap().unwrap().roles.into_iter().map(|(role, _)| role).collect();
+    noted.sort();
+    assert_eq!(noted, (0..8).map(|n| format!("left_{n}")).chain(std::iter::once("reporting".to_string())).collect::<Vec<_>>());
+    for n in 0..8 {
+        shop.roles().drop(&format!("left_{n}")).await?;
+    }
     // Nor does a changed password of the database forget them.
     direct[holder].admin().set_password("shop", "between").await?;
     direct[holder].admin().set_password("shop", PASSWORD).await?;

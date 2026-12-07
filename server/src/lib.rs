@@ -135,7 +135,7 @@ pub struct ServerConfig {
 
 /// How a store is reached, apart from the bucket: what the environment
 /// says (`ObjectsConfig::from_env`), or what a test says.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ObjectsConfig {
     /// `http://host:port` or `https://host`, of a store that is not
     /// Amazon's: the bucket is then the first part of the path. `None`:
@@ -149,6 +149,13 @@ pub struct ObjectsConfig {
     /// A file of the certificate authorities to trust for `https`, in
     /// place of the system's.
     pub ca: Option<PathBuf>,
+}
+
+/// Without the key, which a configuration that is printed must not show.
+impl std::fmt::Debug for ObjectsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectsConfig").field("endpoint", &self.endpoint).field("region", &self.region).field("access_key", &self.access_key).field("ca", &self.ca).finish_non_exhaustive()
+    }
 }
 
 impl ObjectsConfig {
