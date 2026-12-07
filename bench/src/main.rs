@@ -19,7 +19,9 @@
 //! `--only` takes the targets to run, by name and separated by commas:
 //! `ours`, `embedded` (this database held in the benchmark's own process,
 //! as an application can hold it: every workload, through the same
-//! client), `postgres`, `sqlite` (embedded, see `sqlite.rs`), `rqlite`
+//! client), `postgres`, `cockroach` (a single node of CockroachDB, asked
+//! what Postgres is asked, less what it has no way to run: see
+//! `start_cockroach`), `sqlite` (embedded, see `sqlite.rs`), `rqlite`
 //! and `libsql` (servers, see `family.rs`), or `all`. The SQLite family
 //! runs the session lookup, the durable insert and the transfers.
 //! `limits.rs` runs each server on a few CPUs and under a memory limit.
@@ -126,6 +128,12 @@ fn disk_bytes(dir: &Path) -> (u64, u64) {
             let Ok(meta) = entry.metadata() else { continue };
             let name = entry.file_name().to_string_lossy().into_owned();
             if meta.is_dir() {
+                // What CockroachDB says of itself, kept in its store's
+                // directory (the one with Pebble's `CURRENT`): not data,
+                // and not a log a commit waits for.
+                if name == "logs" && dir.join("CURRENT").exists() {
+                    continue;
+                }
                 let (d, l) = disk_bytes(&entry.path());
                 if name == "pg_wal" {
                     log += d + l;
@@ -133,8 +141,9 @@ fn disk_bytes(dir: &Path) -> (u64, u64) {
                     data += d;
                     log += l;
                 }
-            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" {
-                // This server's log, SQLite's, and rqlite's Raft log.
+            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" || is_pebble_log(&name) {
+                // This server's log, SQLite's, rqlite's Raft log, and
+                // the log of CockroachDB's store.
                 log += meta.len();
             } else {
                 data += meta.len();
@@ -142,6 +151,13 @@ fn disk_bytes(dir: &Path) -> (u64, u64) {
         }
     }
     (data, log)
+}
+
+/// Whether a file is a write-ahead log of Pebble, the store under
+/// CockroachDB: a number and `.log`, as `000004.log`. Its Raft log is
+/// written through it, and it has no other.
+fn is_pebble_log(name: &str) -> bool {
+    name.strip_suffix(".log").is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 struct Server {
@@ -400,6 +416,17 @@ async fn first_requests(client: &Client, before: &mut dyn FnMut()) -> Timing {
 
 struct Pg {
     clients: Vec<Arc<PgConn>>,
+    dialect: Dialect,
+    /// Transfers run again because the server asked for it: see
+    /// `run_workload`.
+    retried: AtomicU64,
+}
+
+/// Which server speaks Postgres's protocol to a `Pg`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dialect {
+    Postgres,
+    Cockroach,
 }
 
 /// One connection to Postgres. Each statement is prepared the first time
@@ -496,10 +523,83 @@ async fn start_postgres() -> Option<(Server, Pg)> {
                 tokio::spawn(connection);
                 clients.push(Arc::new(PgConn { client, prepared: Default::default() }));
             }
-            return Some((server, Pg { clients }));
+            return Some((server, Pg { clients, dialect: Dialect::Postgres, retried: AtomicU64::new(0) }));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    None
+}
+
+/// What the `cockroach` target is called.
+const COCKROACH: &str = "CockroachDB, a single node";
+
+/// What `cockroach` is started with: one node that is its own cluster,
+/// without TLS or passwords, as the other servers here are run. Nothing
+/// else is set: its cache, its memory for queries and its synced Raft
+/// log are the ones it ships with.
+fn cockroach_args(store: &Path, sql: u16, http: u16) -> Vec<String> {
+    vec!["start-single-node".to_string(), "--insecure".to_string(), format!("--store={}", store.display()), format!("--listen-addr=127.0.0.1:{sql}"), format!("--http-addr=127.0.0.1:{http}")]
+}
+
+/// Starts a single node of CockroachDB (`cockroach start-single-node
+/// --insecure`) on an empty store under `BENCH_DIR`, and connects to it
+/// as to Postgres, whose protocol it speaks. The program is the one
+/// `BENCH_COCKROACH` names, or `cockroach` on the `PATH`. `None`, with
+/// the reason said, if it is not installed or does not come up.
+///
+/// It is asked what Postgres is asked, in the same words, but for what
+/// it has no way to run: see `create_pg_schema` and `left_out_of`. One
+/// node replicates to no one: what is measured is its SQL layer, its
+/// store and a Raft log of one member, not what agreement between
+/// several nodes costs.
+async fn start_cockroach() -> Option<(Server, Pg)> {
+    let Some(binary) = family::find("BENCH_COCKROACH", "cockroach") else {
+        eprintln!("CockroachDB: no `cockroach` on the PATH and no BENCH_COCKROACH: skipping it");
+        return None;
+    };
+    if through_socket() {
+        eprintln!("CockroachDB: reached over TCP on the loopback address, though BENCH_SOCKET is set");
+    }
+    let dir = bench_dir("cockroach");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok()?;
+    let port = free_port();
+    let cage = limits().cage("cockroach");
+    let spawned = limits()
+        .command(cage.as_ref(), &binary)
+        .args(cockroach_args(&dir, port, free_port()))
+        // A benchmark's node reports nothing about itself to its makers.
+        .env("COCKROACH_SKIP_ENABLING_DIAGNOSTIC_REPORTING", "true")
+        .stdout(Stdio::null())
+        // BENCH_SERVER_LOG=file keeps what the server says.
+        .stderr(match std::env::var_os("BENCH_SERVER_LOG") {
+            Some(path) => Stdio::from(std::fs::File::create(path).expect("the server's log file")),
+            None => Stdio::null(),
+        })
+        .spawn();
+    let child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("CockroachDB: cannot run {}: {e}: skipping it", binary.display());
+            return None;
+        }
+    };
+    let server = Server { child: Some(child), dir, as_postgres: false, cage, name: COCKROACH };
+    let target = format!("host=127.0.0.1 port={port} user=root dbname=defaultdb");
+    // A new store takes a few seconds to become a cluster.
+    for _ in 0..600 {
+        if tokio_postgres::connect(&target, tokio_postgres::NoTls).await.is_ok() {
+            let mut clients = Vec::new();
+            for _ in 0..CONNECTIONS {
+                let (client, connection) = tokio_postgres::connect(&target, tokio_postgres::NoTls).await.ok()?;
+                tokio::spawn(connection);
+                clients.push(Arc::new(PgConn { client, prepared: Default::default() }));
+            }
+            return Some((server, Pg { clients, dialect: Dialect::Cockroach, retried: AtomicU64::new(0) }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("CockroachDB: {} did not come up: skipping it", binary.display());
     None
 }
 
@@ -764,20 +864,172 @@ async fn setup_ours(db: &Client) -> DbResult<()> {
     Ok(())
 }
 
-const PG_SCHEMA: &str = "
-CREATE TABLE users (user_id uuid PRIMARY KEY, username text NOT NULL UNIQUE, disabled boolean NOT NULL DEFAULT false);
-CREATE TABLE sessions (id text PRIMARY KEY, user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE, token_hash bytea NOT NULL UNIQUE, expires_at timestamptz NOT NULL);
-CREATE TABLE events (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), actor text NOT NULL, action text NOT NULL, detail jsonb NOT NULL);
-CREATE TABLE throttle (key text PRIMARY KEY, window_start timestamptz NOT NULL, hits bigint NOT NULL);
-CREATE UNLOGGED TABLE throttle_volatile (key text PRIMARY KEY, window_start timestamptz NOT NULL, hits bigint NOT NULL);
-CREATE TABLE mails (mail_id uuid PRIMARY KEY, user_id uuid NOT NULL, subject text NOT NULL, date timestamptz NOT NULL, from_text text NOT NULL,
-  read boolean NOT NULL DEFAULT false, saved boolean NOT NULL DEFAULT false, text text NOT NULL, updated timestamptz NOT NULL DEFAULT now(),
-  search_vector tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', subject), 'A') || setweight(to_tsvector('english', text), 'B')) STORED);
-CREATE INDEX mails_user_date ON mails (user_id, date DESC, mail_id);
-CREATE INDEX mails_search ON mails USING gin (search_vector);
-CREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric(15,2) NOT NULL);
-CREATE TABLE ledger (id bigserial PRIMARY KEY, from_id bigint NOT NULL, to_id bigint NOT NULL, amount numeric(15,2) NOT NULL);
-";
+/// The tables of Postgres, a statement each. The mails are apart: see
+/// `pg_mails`.
+const PG_SCHEMA: [&str; 7] = [
+    "CREATE TABLE users (user_id uuid PRIMARY KEY, username text NOT NULL UNIQUE, disabled boolean NOT NULL DEFAULT false)",
+    "CREATE TABLE sessions (id text PRIMARY KEY, user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE, token_hash bytea NOT NULL UNIQUE, expires_at timestamptz NOT NULL)",
+    "CREATE TABLE events (id bigserial PRIMARY KEY, at timestamptz NOT NULL DEFAULT now(), actor text NOT NULL, action text NOT NULL, detail jsonb NOT NULL)",
+    "CREATE TABLE throttle (key text PRIMARY KEY, window_start timestamptz NOT NULL, hits bigint NOT NULL)",
+    PG_UNLOGGED,
+    "CREATE TABLE accounts (id bigint PRIMARY KEY, balance numeric(15,2) NOT NULL)",
+    "CREATE TABLE ledger (id bigserial PRIMARY KEY, from_id bigint NOT NULL, to_id bigint NOT NULL, amount numeric(15,2) NOT NULL)",
+];
+
+/// The table of the unlogged upsert: one whose rows no commit waits for.
+const PG_UNLOGGED: &str = "CREATE UNLOGGED TABLE throttle_volatile (key text PRIMARY KEY, window_start timestamptz NOT NULL, hits bigint NOT NULL)";
+
+/// The mails and their indexes: with what the search reads (a weighted
+/// vector of each mail, kept by the server, and an index of them), or
+/// without, for a server that cannot keep it.
+fn pg_mails(search: bool) -> Vec<String> {
+    let vector = ",\n  search_vector tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', subject), 'A') || setweight(to_tsvector('english', text), 'B')) STORED";
+    let mut statements = vec![
+        format!(
+            "CREATE TABLE mails (mail_id uuid PRIMARY KEY, user_id uuid NOT NULL, subject text NOT NULL, date timestamptz NOT NULL, from_text text NOT NULL,\n  \
+             read boolean NOT NULL DEFAULT false, saved boolean NOT NULL DEFAULT false, text text NOT NULL, updated timestamptz NOT NULL DEFAULT now(){})",
+            if search { vector } else { "" }
+        ),
+        "CREATE INDEX mails_user_date ON mails (user_id, date DESC, mail_id)".to_string(),
+    ];
+    if search {
+        statements.push("CREATE INDEX mails_search ON mails USING gin (search_vector)".to_string());
+    }
+    statements
+}
+
+/// The index of the unlogged upsert and of the search among `WORKLOADS`.
+const UNLOGGED_UPSERT: usize = 5;
+const SEARCH: usize = 10;
+
+/// What a target was not asked, and why: said under its figures.
+#[derive(Default)]
+struct LeftOut {
+    /// Workloads, by their index.
+    workloads: Vec<(usize, String)>,
+    /// Why the load of the mails is not timed, if it is not.
+    load: Option<String>,
+}
+
+/// Creates the tables, each statement on its own. Postgres is given all
+/// of them. CockroachDB is given what it can keep:
+///
+/// - no unlogged table. It reads the word and makes an ordinary table,
+///   so the unlogged upsert would be the durable one under another name;
+/// - the mails with their search vector if it takes them, and without if
+///   it refuses (it had no `setweight` and no `||` of two vectors when
+///   this was written). Without, there is no search to run, and its load
+///   of the mails indexes no text, which the others' does: that load is
+///   then not timed against theirs.
+async fn create_pg_schema(pg: &Pg) -> LeftOut {
+    let conn = &pg.clients[0];
+    let mut left_out = LeftOut::default();
+    for statement in PG_SCHEMA {
+        if pg.dialect == Dialect::Cockroach && statement == PG_UNLOGGED {
+            left_out.workloads.push((UNLOGGED_UPSERT, "it has no unlogged table: it reads `UNLOGGED` and makes an ordinary one".to_string()));
+            continue;
+        }
+        conn.batch_execute(statement).await.unwrap();
+    }
+    let mut refused = None;
+    if pg.dialect == Dialect::Cockroach {
+        for statement in pg_mails(true) {
+            if let Err(why) = conn.batch_execute(&statement).await {
+                refused = Some(said(&why));
+                conn.batch_execute("DROP TABLE IF EXISTS mails").await.unwrap();
+                break;
+            }
+        }
+    }
+    if pg.dialect == Dialect::Postgres || refused.is_some() {
+        for statement in pg_mails(refused.is_none()) {
+            conn.batch_execute(&statement).await.unwrap();
+        }
+    }
+    if let Some(why) = refused {
+        left_out.workloads.push((SEARCH, format!("it refused the weighted search vector the search reads: {why}")));
+        left_out.load = Some(format!("its mails were loaded with no text indexed for search ({why}), so their load is not timed against loads that index it"));
+    }
+    left_out
+}
+
+/// What a server said in refusing a statement: its own message.
+fn said(error: &tokio_postgres::Error) -> String {
+    error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().to_string())
+}
+
+/// What a workload asks a server that speaks Postgres's protocol: the
+/// statements it prepares. None for a workload of this database alone.
+fn pg_statements(index: usize) -> Vec<String> {
+    let all = |statements: &[&str]| statements.iter().map(|s| s.to_string()).collect();
+    match index {
+        0 | 1 => all(&[PG_SESSION]),
+        2 | 3 => all(&[PG_EVENT]),
+        4 => vec![pg_upsert("throttle")],
+        UNLOGGED_UPSERT => vec![pg_upsert("throttle_volatile")],
+        6 => all(&[PG_MAILBOX]),
+        7 => all(&[PG_FLAG]),
+        8 | 11 => all(&[PG_HOLD, PG_DEBIT, PG_CREDIT, PG_LEDGER]),
+        9 => all(&[PG_COUNT]),
+        SEARCH => all(&[PG_SEARCH]),
+        12 | 13 => all(&[PG_TRANSFER]),
+        _ => Vec::new(),
+    }
+}
+
+/// Has CockroachDB prepare what each workload that is to run would ask
+/// it, and leaves out the ones it refuses a statement of, with what it
+/// said: a dialect's difference is then a line under the figures and not
+/// a run that stops halfway. Nothing is run and no row is touched.
+/// Postgres is not asked: every statement here was written for it.
+async fn left_out_of(pg: &Pg, left_out: &mut LeftOut) {
+    if pg.dialect != Dialect::Cockroach {
+        return;
+    }
+    for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
+        if !selected(workload) || left_out.workloads.iter().any(|(left, _)| *left == index) {
+            continue;
+        }
+        for statement in pg_statements(index) {
+            if let Err(why) = pg.clients[0].client.prepare(&statement).await {
+                left_out.workloads.push((index, format!("it refused a statement of it: {}", said(&why))));
+                break;
+            }
+        }
+    }
+}
+
+const PG_SESSION: &str = "SELECT s.id, u.username FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled";
+const PG_EVENT: &str = "INSERT INTO events (actor, action, detail) VALUES ($1, $2, $3::text::jsonb)";
+const PG_MAILBOX: &str = "SELECT mail_id, subject, date, from_text, read, saved, left(text, 200) FROM mails WHERE user_id = $1::text::uuid ORDER BY date DESC, mail_id LIMIT 50";
+const PG_FLAG: &str = "UPDATE mails SET read = true, updated = now() WHERE mail_id = $1::text::uuid";
+const PG_HOLD: &str = "SELECT balance::text FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE";
+const PG_DEBIT: &str = "UPDATE accounts SET balance = balance - 1 WHERE id = $1";
+const PG_CREDIT: &str = "UPDATE accounts SET balance = balance + 1 WHERE id = $1";
+const PG_LEDGER: &str = "INSERT INTO ledger (from_id, to_id, amount) VALUES ($1, $2, 1)";
+const PG_COUNT: &str = "SELECT count(*), count(*) FILTER (WHERE NOT read) FROM mails WHERE user_id = $1::text::uuid";
+const PG_SEARCH: &str = "SELECT mail_id, subject, ts_rank(search_vector, q) AS rank FROM mails, plainto_tsquery('english', $2) q WHERE user_id = $1::text::uuid AND search_vector @@ q ORDER BY rank DESC LIMIT 20";
+
+fn pg_upsert(table: &str) -> String {
+    format!(
+        "INSERT INTO {table} AS t (key, window_start, hits) VALUES ($1, now(), 1) ON CONFLICT (key) DO UPDATE SET \
+         window_start = CASE WHEN t.window_start <= now() - interval '60 seconds' THEN now() ELSE t.window_start END, \
+         hits = CASE WHEN t.window_start <= now() - interval '60 seconds' THEN 1 ELSE t.hits + 1 END RETURNING hits"
+    )
+}
+
+/// The transfer transaction, statement by statement: the rows locked in
+/// id order first, so that two transfers never wait on each other.
+async fn pg_transfer(pg: &PgConn, from: i64, to: i64) -> Result<(), tokio_postgres::Error> {
+    let (low, high) = (from.min(to), from.max(to));
+    let params: [&(dyn ToSql + Sync); 2] = [&low, &high];
+    pg.batch_execute("BEGIN").await?;
+    pg.query(PG_HOLD, &params).await?;
+    pg.execute(PG_DEBIT, &[&from]).await?;
+    pg.execute(PG_CREDIT, &[&to]).await?;
+    pg.execute(PG_LEDGER, &[&from, &to]).await?;
+    pg.batch_execute("COMMIT").await
+}
 
 // ---------------------------------------------------------------- the two
 
@@ -800,7 +1052,10 @@ fn pg_uuid(u: Uuid) -> String {
     u.to_string()
 }
 
-async fn load(target: &Target) {
+/// Creates what is not this database's own to create and loads the
+/// users, the sessions and the accounts. Returns what the target is not
+/// asked.
+async fn load(target: &Target) -> LeftOut {
     match target {
         Target::Ours(db) => {
             let mut users = Insert::into("users").columns(["user_id", "username"]);
@@ -820,10 +1075,11 @@ async fn load(target: &Target) {
                 accounts = accounts.values([val(id), val(1000)]);
             }
             db.insert(accounts).await.unwrap();
+            LeftOut::default()
         }
-        Target::Pg(_) => {
+        Target::Pg(server) => {
             let pg = target.pg(0);
-            pg.batch_execute(PG_SCHEMA).await.unwrap();
+            let mut left_out = create_pg_schema(server).await;
             for u in 0..USERS {
                 pg.execute("INSERT INTO users (user_id, username) VALUES ($1::text::uuid, $2)", &[&pg_uuid(user_id(u)), &format!("user{u}")]).await.unwrap();
             }
@@ -839,6 +1095,8 @@ async fn load(target: &Target) {
                 .unwrap();
             }
             pg.execute("INSERT INTO accounts SELECT g, 1000 FROM generate_series(0, 999) g", &[]).await.unwrap();
+            left_out_of(server, &mut left_out).await;
+            left_out
         }
     }
 }
@@ -1024,7 +1282,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                         Target::Pg(_) => {
                             let rows = target
                                 .pg(worker)
-                                .query("SELECT s.id, u.username FROM sessions s JOIN users u ON u.user_id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now() AND NOT u.disabled", &[&hash])
+                                .query(PG_SESSION, &[&hash])
                                 .await
                                 .unwrap();
                             assert_eq!(rows.len(), 1);
@@ -1039,7 +1297,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                             db.execute(&st.event, [Value::from(actor), Value::from(action), Value::from(json)]).await.unwrap();
                         }
                         Target::Pg(_) => {
-                            target.pg(worker).execute("INSERT INTO events (actor, action, detail) VALUES ($1, $2, $3::text::jsonb)", &[&actor, &action, &detail]).await.unwrap();
+                            target.pg(worker).execute(PG_EVENT, &[&actor, &action, &detail]).await.unwrap();
                         }
                     }
                 }
@@ -1051,12 +1309,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                             db.execute(&st.upsert[index - 4], [key]).await.unwrap();
                         }
                         Target::Pg(_) => {
-                            let sql = format!(
-                                "INSERT INTO {table} AS t (key, window_start, hits) VALUES ($1, now(), 1) ON CONFLICT (key) DO UPDATE SET \
-                                 window_start = CASE WHEN t.window_start <= now() - interval '60 seconds' THEN now() ELSE t.window_start END, \
-                                 hits = CASE WHEN t.window_start <= now() - interval '60 seconds' THEN 1 ELSE t.hits + 1 END RETURNING hits"
-                            );
-                            target.pg(worker).query(&sql, &[&key]).await.unwrap();
+                            target.pg(worker).query(&pg_upsert(table), &[&key]).await.unwrap();
                         }
                     }
                 }
@@ -1069,7 +1322,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                         Target::Pg(_) => {
                             let rows = target
                                 .pg(worker)
-                                .query("SELECT mail_id, subject, date, from_text, read, saved, left(text, 200) FROM mails WHERE user_id = $1::text::uuid ORDER BY date DESC, mail_id LIMIT 50", &[&pg_uuid(user)])
+                                .query(PG_MAILBOX, &[&pg_uuid(user)])
                                 .await
                                 .unwrap();
                             assert_eq!(rows.len(), 50);
@@ -1083,7 +1336,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                             assert_eq!(db.execute(&st.flag, [id]).await.unwrap().affected(), 1);
                         }
                         Target::Pg(_) => {
-                            assert_eq!(target.pg(worker).execute("UPDATE mails SET read = true, updated = now() WHERE mail_id = $1::text::uuid", &[&pg_uuid(id)]).await.unwrap(), 1);
+                            assert_eq!(target.pg(worker).execute(PG_FLAG, &[&pg_uuid(id)]).await.unwrap(), 1);
                         }
                     }
                 }
@@ -1105,18 +1358,20 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                             .await
                             .unwrap();
                         }
-                        Target::Pg(_) => {
-                            // Rows locked in id order, so that two
-                            // transfers never wait on each other.
+                        Target::Pg(server) => {
+                            // Run again when the server says to, as an
+                            // application of CockroachDB must: its
+                            // transactions are serializable, and one
+                            // that cannot be is refused with this code
+                            // and not made to wait. The time of every
+                            // try is the operation's. Postgres, at its
+                            // own default of read committed, never asks.
                             let pg = target.pg(worker);
-                            let (low, high) = (from.min(to), from.max(to));
-                            let params: [&(dyn ToSql + Sync); 2] = [&low, &high];
-                            pg.batch_execute("BEGIN").await.unwrap();
-                            pg.query("SELECT balance::text FROM accounts WHERE id IN ($1, $2) ORDER BY id FOR UPDATE", &params).await.unwrap();
-                            pg.execute("UPDATE accounts SET balance = balance - 1 WHERE id = $1", &[&from]).await.unwrap();
-                            pg.execute("UPDATE accounts SET balance = balance + 1 WHERE id = $1", &[&to]).await.unwrap();
-                            pg.execute("INSERT INTO ledger (from_id, to_id, amount) VALUES ($1, $2, 1)", &[&from, &to]).await.unwrap();
-                            pg.batch_execute("COMMIT").await.unwrap();
+                            while let Err(why) = pg_transfer(pg, from, to).await {
+                                assert_eq!(why.code(), Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE), "a transfer: {why}");
+                                pg.batch_execute("ROLLBACK").await.unwrap();
+                                server.retried.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -1127,7 +1382,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                             assert_eq!(db.execute(&st.count, [user]).await.unwrap().one().unwrap().get::<i64>("total").unwrap(), MAILS_PER_USER);
                         }
                         Target::Pg(_) => {
-                            let row = target.pg(worker).query_one("SELECT count(*), count(*) FILTER (WHERE NOT read) FROM mails WHERE user_id = $1::text::uuid", &[&pg_uuid(user)]).await.unwrap();
+                            let row = target.pg(worker).query_one(PG_COUNT, &[&pg_uuid(user)]).await.unwrap();
                             assert_eq!(row.get::<_, i64>(0), MAILS_PER_USER);
                         }
                     }
@@ -1177,10 +1432,7 @@ async fn run_workload(target: &Target, index: usize) -> Timing {
                         Target::Pg(_) => {
                             let rows = target
                                 .pg(worker)
-                                .query(
-                                    "SELECT mail_id, subject, ts_rank(search_vector, q) AS rank FROM mails, plainto_tsquery('english', $2) q WHERE user_id = $1::text::uuid AND search_vector @@ q ORDER BY rank DESC LIMIT 20",
-                                    &[&pg_uuid(user), &words],
-                                )
+                                .query(PG_SEARCH, &[&pg_uuid(user), &words])
                                 .await
                                 .unwrap();
                             assert!(rows.len() <= 20);
@@ -1251,27 +1503,36 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
         _ => None,
     };
     let mails = selected(BULK_LOAD) || ON_MAILS.iter().any(|index| selected(WORKLOADS[*index].0));
+    let mut left_out = LeftOut::default();
     let load = if loaded {
         None
     } else {
         eprintln!("{name}: loading");
-        load(&target).await;
+        left_out = load(&target).await;
         if mails {
-            Some(with_cpu(|| server_cpu(pid), load_mails(&target)).await)
+            // Loaded either way, for the workloads that read the mails.
+            Some(with_cpu(|| server_cpu(pid), load_mails(&target)).await).filter(|_| left_out.load.is_none())
         } else {
             None
         }
     };
     let mut timings = Vec::new();
     for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
-        if !selected(workload) || (OURS_ALONE.contains(&index) && !matches!(target, Target::Ours(_))) {
+        if !selected(workload) || (OURS_ALONE.contains(&index) && !matches!(target, Target::Ours(_))) || left_out.workloads.iter().any(|(left, _)| *left == index) {
             timings.push(None);
             continue;
         }
         eprintln!("{name}: {workload}");
         timings.push(Some(with_cpu(|| server_cpu(pid), run_workload(&target, index)).await));
     }
-    let cost = cost(&server, pid, peak);
+    let mut cost = cost(&server, pid, peak);
+    cost.notes.extend(left_out_notes(name, &left_out, mails));
+    if let Target::Pg(pg) = &target {
+        let retried = pg.retried.load(Ordering::Relaxed);
+        if retried > 0 {
+            cost.notes.push(format!("{name}: {retried} transfer(s) were run again because the server asked for it, and are counted as one operation each, with the time of every try"));
+        }
+    }
     // Let each write what it buffers before the files are measured.
     match &target {
         Target::Ours(db) => {
@@ -1288,6 +1549,10 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
             }
             db.admin().checkpoint().await.unwrap()
         }
+        // CockroachDB has no checkpoint to ask for: what its store has
+        // not yet written into its data files is in its log, and both
+        // are measured as they are.
+        Target::Pg(pg) if pg.dialect == Dialect::Cockroach => {}
         Target::Pg(_) => {
             target.pg(0).batch_execute("CHECKPOINT").await.unwrap();
             // BENCH_DETAILS=1 shows how Postgres stores the mails: how
@@ -1317,6 +1582,14 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
     drop(target);
     drop(server);
     Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request, notes: cost.notes }
+}
+
+/// What is said under the figures of what a target was not asked: each
+/// workload that was chosen and left out, and the load if it was run.
+fn left_out_notes(name: &str, left_out: &LeftOut, mails: bool) -> Vec<String> {
+    let mut notes: Vec<String> = left_out.workloads.iter().filter(|(index, _)| selected(WORKLOADS[*index].0)).map(|(index, why)| format!("{name}: \"{}\" was not run: {why}", WORKLOADS[*index].0)).collect();
+    notes.extend(left_out.load.iter().filter(|_| mails).map(|why| format!("{name}: {why}")));
+    notes
 }
 
 // ------------------------------------------------- in the same process
@@ -1711,7 +1984,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 }
 
 /// What `--only` may name.
-const TARGETS: [&str; 7] = ["ours", "embedded", "cluster", "postgres", "sqlite", "rqlite", "libsql"];
+const TARGETS: [&str; 8] = ["ours", "embedded", "cluster", "postgres", "cockroach", "sqlite", "rqlite", "libsql"];
 
 fn main() {
     // Before any thread is started: the limits may move this process to
@@ -1791,6 +2064,12 @@ async fn bench() {
         match start_postgres().await {
             Some((server, pg)) => reports.push(run("Postgres 16", server, Target::Pg(Arc::new(pg)), false, None).await),
             None => eprintln!("Postgres is not installed here, or would not start: skipping it"),
+        }
+    }
+    if wanted("cockroach") {
+        // Said by `start_cockroach` when it is skipped.
+        if let Some((server, pg)) = start_cockroach().await {
+            reports.push(run(COCKROACH, server, Target::Pg(Arc::new(pg)), false, None).await);
         }
     }
     if wanted("sqlite") {
@@ -1904,6 +2183,71 @@ mod tests {
         assert!(parse_args(&s(&["--workload", "no such workload"])).is_err());
         assert!(parse_args(&s(&["--only", "nosuch"])).is_err());
         assert!(parse_args(&s(&["--bogus"])).is_err());
+        // CockroachDB is a target of its own, beside any other.
+        let parsed = parse_args(&s(&["--only", "cluster,cockroach"])).unwrap();
+        assert_eq!(parsed.only.as_deref(), Some(&["cluster".to_string(), "cockroach".to_string()][..]));
+        assert!(parse_args(&s(&["--only", "cockroachdb"])).is_err());
+    }
+
+    #[test]
+    fn cockroach_is_started_as_one_insecure_node_on_its_own_store_and_ports() {
+        let args = cockroach_args(Path::new("/var/tmp/bench/store"), 26001, 26002);
+        assert_eq!(args, ["start-single-node", "--insecure", "--store=/var/tmp/bench/store", "--listen-addr=127.0.0.1:26001", "--http-addr=127.0.0.1:26002"]);
+    }
+
+    // Every workload but this database's own has statements for a server
+    // that speaks Postgres's protocol: they are what CockroachDB is
+    // asked to prepare before it is asked to run any.
+    #[test]
+    fn every_shared_workload_has_its_postgres_statements() {
+        for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
+            assert_eq!(pg_statements(index).is_empty(), OURS_ALONE.contains(&index), "{name}");
+        }
+        assert!(WORKLOADS[UNLOGGED_UPSERT].0.contains("unlogged") && pg_statements(UNLOGGED_UPSERT)[0].contains("throttle_volatile"));
+        assert!(WORKLOADS[SEARCH].0.contains("search") && pg_statements(SEARCH)[0].contains("search_vector"));
+        assert!(PG_SCHEMA.contains(&PG_UNLOGGED));
+    }
+
+    #[test]
+    fn the_mails_are_made_with_the_search_vector_or_without_any_of_it() {
+        let with = pg_mails(true);
+        assert_eq!(with.len(), 3);
+        assert!(with[0].contains("search_vector tsvector GENERATED ALWAYS AS") && with[2].contains("USING gin (search_vector)"));
+        let without = pg_mails(false);
+        assert_eq!(without.len(), 2);
+        assert!(without.iter().all(|statement| !statement.contains("search") && !statement.contains("tsvector")));
+        // The same table and the same other index either way.
+        assert_eq!(with[0].replace(&with[0][with[0].find(",\n  search_vector").unwrap()..with[0].len() - 1], ""), without[0]);
+        assert_eq!(with[1], without[1]);
+    }
+
+    #[test]
+    fn what_was_left_out_is_said_only_of_what_was_chosen() {
+        let left_out = LeftOut { workloads: vec![(SEARCH, "it refused".to_string())], load: Some("its mails were loaded with no text indexed".to_string()) };
+        // No `--workload` is given under test, so every workload is chosen.
+        let notes = left_out_notes("CockroachDB", &left_out, true);
+        assert_eq!(notes, [format!("CockroachDB: \"{}\" was not run: it refused", WORKLOADS[SEARCH].0), "CockroachDB: its mails were loaded with no text indexed".to_string()]);
+        // The load is not spoken of where no mails were loaded.
+        assert_eq!(left_out_notes("CockroachDB", &left_out, false).len(), 1);
+        assert!(left_out_notes("Postgres 16", &LeftOut::default(), true).is_empty());
+    }
+
+    // CockroachDB's store: its log is Pebble's numbered files, and the
+    // text it logs about itself is neither data nor log.
+    #[test]
+    fn a_cockroach_store_is_measured_as_data_and_log_without_its_text_logs() {
+        assert!(is_pebble_log("000004.log") && !is_pebble_log("cockroach.log") && !is_pebble_log(".log") && !is_pebble_log("000004.sst"));
+        let dir = std::env::temp_dir().join(format!("database-bench-test-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        for (file, bytes) in [("CURRENT", 16), ("000005.sst", 1000), ("000004.log", 300), ("logs/cockroach.log", 5000)] {
+            std::fs::write(dir.join(file), vec![0u8; bytes]).unwrap();
+        }
+        assert_eq!(disk_bytes(&dir), (1016, 300));
+        // A directory of that name anywhere else is counted.
+        std::fs::remove_file(dir.join("CURRENT")).unwrap();
+        assert_eq!(disk_bytes(&dir), (6000, 300));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
