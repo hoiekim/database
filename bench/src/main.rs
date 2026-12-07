@@ -293,6 +293,13 @@ impl Drop for Cluster {
     }
 }
 
+/// Whether `binary` is a server built with the `cluster` feature: one
+/// that is not says so of any command of a cluster's.
+fn has_cluster(binary: &Path) -> bool {
+    let said = Command::new(binary).arg("where").env_remove("DATABASE_CLUSTER").stdout(Stdio::null()).output();
+    said.is_ok_and(|out| !String::from_utf8_lossy(&out.stderr).contains("--features cluster"))
+}
+
 /// Starts this server as the one server of a cluster, with a router in
 /// front of it, and returns a client that connects through the router:
 /// every request of every workload then takes the way a cluster's do.
@@ -374,8 +381,9 @@ async fn first_requests(client: &Client, before: &mut dyn FnMut()) -> Timing {
     admin.admin().create_database_if_not_exists(FIRST_DATABASE, "bench").await.expect("a database to connect to");
     drop(admin);
     let db = Client::connect(of(FIRST_DATABASE, "bench")).await.expect("the database to connect to");
-    db.create_table(TableDef::new("rows").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await.expect("its table");
-    db.insert(Insert::into("rows").set("id", 1)).await.expect("its row");
+    // As it may be already, where data is kept from an earlier run.
+    db.create_table_if_not_exists(TableDef::new("rows").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await.expect("its table");
+    db.insert(Insert::into("rows").set("id", 1).on_conflict_do_nothing()).await.expect("its row");
     drop(db);
     eprintln!("{FIRST_REQUEST}");
     let mut took = Vec::with_capacity(FIRST_REQUESTS);
@@ -1227,12 +1235,21 @@ fn cost(server: &Server, pid: u32, peak: limits::Peak) -> Cost {
     Cost { memory, peak, cpu, notes }
 }
 
-async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -> Report {
+/// `before_first` is what is done ahead of each connection of
+/// `FIRST_REQUEST`, for a target it is measured of: nothing, or letting
+/// the database go. `None`: not measured of this target.
+async fn run(name: &'static str, server: Server, target: Target, loaded: bool, before_first: Option<&mut dyn FnMut()>) -> Report {
     let pid = server.pid().expect("a server of its own");
     // What the server holds before it has done anything.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let idle_memory = memory(pid);
     let peak = limits::Peak::watch(pid);
+    // After the server's idle memory is read, and under the same watch
+    // as everything else: a wake's memory is the run's.
+    let first_request = match (&target, before_first) {
+        (Target::Ours(client), Some(before)) if selected(FIRST_REQUEST) => Some(first_requests(client, before).await),
+        _ => None,
+    };
     let mails = selected(BULK_LOAD) || ON_MAILS.iter().any(|index| selected(WORKLOADS[*index].0));
     let load = if loaded {
         None
@@ -1299,7 +1316,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool) -
     let disk = disk_bytes(&server.dir);
     drop(target);
     drop(server);
-    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request: None, notes: cost.notes }
+    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request, notes: cost.notes }
 }
 
 // ------------------------------------------------- in the same process
@@ -1545,6 +1562,7 @@ fn print(reports: &[Report]) {
     for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
         row(name, &|r| r.timings[index].as_ref());
     }
+    row(FIRST_REQUEST, &|r| r.first_request.as_ref());
     // What each operation cost the target in CPU, where that was counted.
     if reports.iter().any(|r| r.load.iter().chain(r.timings.iter().flatten()).any(|t| t.cpu.is_some())) {
         println!();
@@ -1733,30 +1751,27 @@ async fn bench() {
         if !loaded {
             setup_ours(&client).await.unwrap();
         }
-        let first_request = if selected(FIRST_REQUEST) { Some(first_requests(&client, &mut || {}).await) } else { None };
-        let mut report = run("database", server, Target::Ours(client), loaded).await;
-        report.first_request = first_request;
-        reports.push(report);
+        reports.push(run("database", server, Target::Ours(client), loaded, Some(&mut || {})).await);
     }
-    if wanted("cluster") {
-        let binary = cli.cluster_binary.as_ref().unwrap_or(&cli.binary);
+    // Skipped, as a target that is not installed is, where the server
+    // that was built cannot be one of a cluster.
+    let cluster_binary = cli.cluster_binary.as_ref().unwrap_or(&cli.binary);
+    if wanted("cluster") && !has_cluster(cluster_binary) {
+        eprintln!("cluster: skipped: {} was built without the cluster feature. Build one with `cargo build --release -p hoie-database --features cluster` and name it with --cluster-binary", cluster_binary.display());
+    } else if wanted("cluster") {
+        let binary = cluster_binary;
         let (server, cluster, client) = start_cluster(binary, 32).await;
         setup_ours(&client).await.unwrap();
         // Let go before each connection, by the server's own command, and
         // not timed: the connection that follows is.
-        let first_request = if selected(FIRST_REQUEST) {
+        {
             let (binary, node) = (binary.clone(), cluster.node);
             let mut let_go = move || {
                 let done = Command::new(&binary).args(["detach", FIRST_DATABASE]).env("DATABASE_LISTEN", format!("127.0.0.1:{node}")).env("DATABASE_ADMIN_PASSWORD", "bench-admin").env_remove("DATABASE_SOCKET").env_remove("DATABASE_TLS_CERT").stdout(Stdio::null()).status();
                 assert!(done.is_ok_and(|status| status.success()), "the cluster's server did not let the database go");
             };
-            Some(first_requests(&client, &mut let_go).await)
-        } else {
-            None
-        };
-        let mut report = run(CLUSTER, server, Target::Ours(client), false).await;
-        report.first_request = first_request;
-        reports.push(report);
+            reports.push(run(CLUSTER, server, Target::Ours(client), false, Some(&mut let_go)).await);
+        }
         drop(cluster);
     }
     if wanted("embedded") {
@@ -1774,7 +1789,7 @@ async fn bench() {
     }
     if wanted("postgres") {
         match start_postgres().await {
-            Some((server, pg)) => reports.push(run("Postgres 16", server, Target::Pg(Arc::new(pg)), false).await),
+            Some((server, pg)) => reports.push(run("Postgres 16", server, Target::Pg(Arc::new(pg)), false, None).await),
             None => eprintln!("Postgres is not installed here, or would not start: skipping it"),
         }
     }

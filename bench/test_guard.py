@@ -418,6 +418,27 @@ class GuardTests(unittest.TestCase):
         self.assertIn("2.00x (>= 1.00x)", summary)
         self.assertIn("PASS (median of 3)", summary)
 
+    def test_a_suggested_floor_far_below_one_is_not_rounded_to_none(self) -> None:
+        self.assertEqual(guard.round_floor(0.42), 0.42)
+        self.assertEqual(guard.round_floor(0.371), 0.37)
+        self.assertEqual(guard.round_floor(0.0049), 0.0049)
+        self.assertEqual(guard.round_floor(0.01432), 0.014)
+        self.assertGreater(guard.round_floor(0.007 * 0.70), 0.0)
+        cfg = {"cluster": {"ours_target": "a", "ref_target": "b", "workloads": {"first": {"min_ops_ratio": 0.004}}}}
+        outcome = guard.SuiteOutcome(
+            suite="cluster",
+            ours_target="a",
+            ref_target="b",
+            ours_report={},
+            ref_report={},
+            workload_rows=[{"name": "first", "ops_ratio": 0.007, "cpu_ratio": None}],
+            footprint_rows=[],
+            checks=[],
+            errors=[],
+        )
+        suggested = guard.suggest_thresholds([outcome], cfg)
+        self.assertEqual(suggested["cluster"]["workloads"]["first"]["min_ops_ratio"], 0.0049)
+
     def test_thresholds_json_matches_bench_workload_names(self) -> None:
         root = Path(__file__).resolve().parent
         thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))

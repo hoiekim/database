@@ -535,6 +535,15 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
     return "\n".join(lines)
 
 
+def round_floor(value: float) -> float:
+    """A suggested floor, to two digits that mean something: two decimal
+    places for a ratio near one, and two significant digits for one far
+    below it, which two decimal places would round to no floor at all."""
+    if value >= 0.1 or value <= 0:
+        return round(value, 2)
+    return float(f"{value:.2g}")
+
+
 def suggest_thresholds(outcomes: list[SuiteOutcome], config: dict[str, Any]) -> dict[str, Any]:
     """Compute conservative threshold suggestions from an observed calibration run."""
     suggested: dict[str, Any] = {}
@@ -554,7 +563,7 @@ def suggest_thresholds(outcomes: list[SuiteOutcome], config: dict[str, Any]) -> 
 
         wls: dict[str, Any] = {}
         for row in outcome.workload_rows:
-            entry: dict[str, Any] = {"min_ops_ratio": round(row["ops_ratio"] * 0.70, 2)}
+            entry: dict[str, Any] = {"min_ops_ratio": round_floor(row["ops_ratio"] * 0.70)}
             existing = suite_cfg["workloads"].get(row["name"], {})
             if existing.get("max_cpu_ratio") is not None and row["cpu_ratio"] is not None:
                 entry["max_cpu_ratio"] = round(row["cpu_ratio"] * 1.25, 2)

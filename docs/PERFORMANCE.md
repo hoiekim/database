@@ -2003,13 +2003,16 @@ adds to a request, and to a first connection:
 
 | | on its own | through a cluster's router | ratio | floor |
 |---|---:|---:|---:|---:|
-| Session lookup, 1 connection | 23,219 /s | 13,926 /s | 0.60 | 0.40 |
-| Session lookup, 16 connections | 111,409 /s | 82,226 /s | 0.74 | 0.45 |
-| Durable insert, 16 connections | 24,181 /s | 23,071 /s | 0.95 | 0.70 |
+| Session lookup, 1 connection | 23,219 /s | 13,926 /s | 0.60 | 0.37 |
+| Session lookup, 16 connections | 111,409 /s | 82,226 /s | 0.74 | 0.40 |
+| Durable insert, 16 connections | 24,181 /s | 23,071 /s | 0.95 | 0.65 |
 | A connection, to the first row read | 0.18 ms | 7.0 ms | 0.03 | 0.004 |
 
 One run of `bench/guard.py --suites cluster` on the 4-core machine of
-"What a cluster costs". The last row is a connection to a database that
+"What a cluster costs". The floors are seven tenths of what the
+continuous build's own machine measured, where they are enforced and
+where the router costs a lookup more than it does here (0.53 and 0.57
+on one and on sixteen connections). The last row is a connection to a database that
 is there, against one to a database that was let go a moment before and
 is woken from the file its server kept: the wake the cluster was built
 to make cheap. Its floor is wide, since a wake is three records written
