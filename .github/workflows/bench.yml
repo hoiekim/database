@@ -1,10 +1,12 @@
 name: bench
 
-# Runs the benchmark regression guard against embedded SQLite and Postgres 16
+# Runs the benchmark regression guard against embedded SQLite and Postgres 16,
+# and of this server as one of a cluster against itself on its own,
 # on pull requests that touch the database engine, server, protocol, Rust
 # client, or benchmark harness, on a weekly schedule on main, and on demand.
 #
-# Ratios (`this / SQLite`, `this / Postgres`) and footprint ceilings live in
+# Ratios (`this / SQLite`, `this / Postgres`, `through a cluster's router /
+# on its own`) and footprint ceilings live in
 # `bench/thresholds.json`; any breached workload is run two more times and
 # judged by the median of all three runs to filter out single-run VM jitter
 # without letting a single lucky retry mask a real regression. Run with
@@ -62,6 +64,11 @@ jobs:
       - name: Build release binaries
         shell: bash
         run: |
+          # The server twice: with the `cluster` feature, set aside for the
+          # cluster suite, and then as it is built unless asked otherwise,
+          # which is what every other suite measures.
+          cargo build --release --locked -p hoie-database --features cluster
+          cp target/release/database target/release/database-cluster
           cargo build --release --locked -p hoie-database
           cargo build --release --locked -p database-bench --features sqlite
       - name: Run benchmark regression guard
@@ -72,6 +79,8 @@ jobs:
           export USER="${USER:-$(id -un)}"
           python3 bench/guard.py \
             --binary target/release/database \
+            --cluster-binary target/release/database-cluster \
+            --suites sqlite,postgres,cluster \
             --bench target/release/bench \
             --thresholds bench/thresholds.json \
             --out-dir "$RUNNER_TEMP/bench-guard" \
