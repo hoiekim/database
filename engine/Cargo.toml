@@ -11,6 +11,6 @@ categories = ["database-implementations"]
 include = ["/src", "/LICENSE"]
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.3" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
 crc32fast.workspace = true
 serde_json.workspace = true
