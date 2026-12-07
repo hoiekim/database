@@ -259,6 +259,12 @@ cargo build --release -p hoie-database --features cluster        # or tls,cluste
 docker build --build-arg FEATURES=tls,cluster -t database:tls-cluster .
 ```
 
+The image is also published, beside the other two: `database:latest-cluster`
+and `database:<version>-cluster`, built with `tls,cluster,objects`. It is
+the one image for a cluster's servers and its routers, whether they share
+a directory or an object store ("In an object store"), and run without
+`DATABASE_CLUSTER` it is a server on its own.
+
 **A database is on one server at a time, or on none.** It has its one
 writer, its log and its files, as on a single server, and nothing spans
 two databases. What a cluster adds is that the server is not fixed:

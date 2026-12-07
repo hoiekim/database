@@ -17,7 +17,7 @@ on:
 # request, has a group of its own and can neither cancel nor hold up a
 # deploy.
 #
-# A run in progress is never cancelled, so its two images and its deploy
+# A run in progress is never cancelled, so its three images and its deploy
 # go together. A run that arrives meanwhile waits, and a newer one
 # replaces it while it waits; whichever starts deploys the tip of main as
 # it is then (the `tip` job), so a run replaced, or one woken by a `ci`
@@ -102,11 +102,14 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
 
-  # One image for each way the server is built, side by side. The server
-  # has one cargo feature, so there are two: the ordinary build, tagged
-  # `latest`, and the one that can serve TLS, tagged `latest-tls`
-  # (docs/OPERATIONS.md, "TLS"). Each is also tagged by its commit. Both
-  # are for amd64: an arm64 image would be built under emulation, many
+  # One image for each way the server is run, side by side: the ordinary
+  # build, tagged `latest`; the one that can serve TLS, tagged
+  # `latest-tls` (docs/OPERATIONS.md, "TLS"); and the one that can be a
+  # server of a cluster or its router, tagged `latest-cluster`
+  # ("A cluster"). The last is built with `tls,cluster,objects`: a cluster
+  # routes by a name that TLS carries, and one image keeps what the
+  # servers share in a directory or in an object store, as it is told.
+  # Each is also tagged by its commit. All are for amd64: an arm64 image would be built under emulation, many
   # times slower for a Rust release build, and nothing runs one yet.
   docker-push:
     name: docker-push${{ matrix.suffix }}
@@ -125,6 +128,8 @@ jobs:
             suffix: ""
           - features: tls
             suffix: -tls
+          - features: tls,cluster,objects
+            suffix: -cluster
 
     steps:
       - name: Checkout
@@ -152,7 +157,7 @@ jobs:
           context: .
           file: ./Dockerfile
           # The server's cargo features: none, which is the Dockerfile's
-          # own default, or `tls`.
+          # own default, `tls`, or `tls,cluster,objects`.
           build-args: |
             FEATURES=${{ matrix.features }}
             VERSION=${{ steps.meta.outputs.version }}
@@ -162,8 +167,8 @@ jobs:
             ${{ secrets.DOCKER_HUB_USERNAME }}/database:latest${{ matrix.suffix }}
             ${{ secrets.DOCKER_HUB_USERNAME }}/database:sha-${{ steps.meta.outputs.short }}${{ matrix.suffix }}
 
-  # After both images are pushed: a failed build of either holds the
-  # deploy, and the run fails, though the other image's tags may already
+  # After every image is pushed: a failed build of any holds the
+  # deploy, and the run fails, though the others' tags may already
   # have moved. Skipped, as `docker-push` is, when nothing is published.
   deploy:
     needs: [tip, docker-push]
