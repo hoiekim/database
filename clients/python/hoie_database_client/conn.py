@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, Protocol, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
@@ -240,6 +240,85 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         raise failed(e) from None
 
 
+class Transport(Protocol):
+    """A connection to the database that is not a socket to a server: the
+    database held in this process, as the package ``hoie-database`` gives it. A
+    request goes in as the bytes a client writes to a socket, its frame
+    after the frame's length, and the answer comes back as the bytes a
+    server writes back: one frame or several, each after its length."""
+
+    def call(self, frame: bytes, timeout: Optional[float]) -> bytes:
+        """Answers ``frame``, or raises ``TimeoutError`` once ``timeout``
+        seconds have passed without an answer (``None``: no limit). The
+        connection is then of no further use."""
+        ...
+
+    def close(self) -> None:
+        """Ends the connection: its transaction is rolled back and its
+        named locks are let go of, as a server does when a socket closes."""
+        ...
+
+
+#: Opens a ``Transport`` for each connection a client makes, in place of
+#: a socket to a server.
+Connector = Callable[[], Transport]
+
+
+class _Answered:
+    """A ``Transport`` as the socket a connection writes and reads: each
+    frame sent is answered before ``sendall`` returns, and the answer is
+    read from here."""
+
+    def __init__(self, transport: Transport) -> None:
+        self._transport = transport
+        self._timeout: Optional[float] = None
+        self._answer = memoryview(b"")
+
+    def settimeout(self, timeout: Optional[float]) -> None:
+        self._timeout = timeout
+
+    def sendall(self, frame: bytes) -> None:
+        try:
+            answer = self._transport.call(frame, self._timeout)
+        except TimeoutError:
+            raise socket.timeout("no answer in time") from None
+        self._answer = memoryview(self._answer.tobytes() + answer if self._answer else answer)
+
+    def recv(self, n: int) -> bytes:
+        out, self._answer = self._answer[:n].tobytes(), self._answer[n:]
+        return out
+
+    def close(self) -> None:
+        self._transport.close()
+
+
+def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
+    """A socket to the server, secured if ``config`` asks for TLS."""
+    where = f"{config.host}:{config.port}"
+    host = config.host.strip("[]")
+    if config.tls is not None and context is None:
+        context = config.tls.context()
+    try:
+        # A connect that has not succeeded within a day is not going to.
+        sock = socket.create_connection((host, config.port), timeout=min(config.connect_timeout, _LONGEST_WAIT))
+    except socket.timeout:
+        raise DbError(ErrorCode.CONNECTION, f"timed out connecting to the database at {where}") from None
+    except OSError as e:
+        raise DbError(ErrorCode.CONNECTION, f"cannot reach the database at {where}: {e}") from None
+    try:
+        # Requests are small and each waits for its answer: never
+        # delay one to batch it with the next.
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if config.tls is not None and context is not None:
+            # Nothing is sent before the server is known to be the
+            # server: the greeting carries the password.
+            sock = _secure(sock, context, config.tls.name or host, where)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def _greeting_database(config: Config) -> str:
     """What the greeting names: the database, and the role after it if
     the connection is a role's."""
@@ -247,11 +326,14 @@ def _greeting_database(config: Config) -> str:
 
 
 class Conn:
-    """One connection: a socket that carries one request at a time."""
+    """One connection: a socket, or a ``Transport``, that carries one
+    request at a time."""
 
-    def __init__(self, config: Config, context: Optional[ssl.SSLContext] = None) -> None:
+    def __init__(self, config: Config, context: Optional[ssl.SSLContext] = None, connector: Optional[Connector] = None) -> None:
         """``context`` is what ``config.tls.context()`` made, for a caller
-        that opens more than one connection."""
+        that opens more than one connection. With a ``connector``, the
+        connection is a ``Transport`` it opens, and the address in
+        ``config`` is not used."""
         self.statement_timeout_ms = int(config.statement_timeout * 1000)
         # The server enforces the statement's deadline and answers with
         # an error; this outer limit only catches a server gone silent.
@@ -267,26 +349,9 @@ class Conn:
         #: which finds the database where it now is.
         self.gone = False
         self.last_used = time.monotonic()
-        where = f"{config.host}:{config.port}"
-        host = config.host.strip("[]")
-        if config.tls is not None and context is None:
-            context = config.tls.context()
-        self.sock: socket.socket
+        self.sock: Union[socket.socket, _Answered]
+        self.sock = _Answered(connector()) if connector is not None else _open(config, context)
         try:
-            # A connect that has not succeeded within a day is not going to.
-            self.sock = socket.create_connection((host, config.port), timeout=min(config.connect_timeout, _LONGEST_WAIT))
-        except socket.timeout:
-            raise DbError(ErrorCode.CONNECTION, f"timed out connecting to the database at {where}") from None
-        except OSError as e:
-            raise DbError(ErrorCode.CONNECTION, f"cannot reach the database at {where}: {e}") from None
-        try:
-            # Requests are small and each waits for its answer: never
-            # delay one to batch it with the next.
-            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            if config.tls is not None and context is not None:
-                # Nothing is sent before the server is known to be the
-                # server: the greeting carries the password.
-                self.sock = _secure(self.sock, context, config.tls.name or host, where)
             hello = codec.request(codec.HELLO, codec.PROTOCOL_VERSION, _greeting_database(config), config.password, config.name)
             answer = self._exchange(hello, time.monotonic() + config.connect_timeout)
             if answer.kind != codec.R_HELLO:
@@ -421,8 +486,11 @@ class Lease:
 
 
 class Pool:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, connector: Optional[Connector] = None) -> None:
+        """With a ``connector``, the connections are the ones it opens and
+        the address in ``config`` is not used."""
         self.config = config
+        self._connector = connector
         self._idle: List[Conn] = []
         self._context: Optional[ssl.SSLContext] = None
         # Reentrant: a forgotten lease is given back by its finalizer,
@@ -450,9 +518,9 @@ class Pool:
                     conn = self._idle.pop() if self._idle else None
                     generation = self._generation
                 if conn is None:
-                    if self.config.tls is not None and self._context is None:
+                    if self._connector is None and self.config.tls is not None and self._context is None:
                         self._context = self.config.tls.context()
-                    return Lease(self, Conn(self.config, self._context), generation)
+                    return Lease(self, Conn(self.config, self._context, self._connector), generation)
                 if time.monotonic() - conn.last_used > _IDLE_CHECK_SECONDS:
                     try:
                         conn.call(codec.request(codec.PING))

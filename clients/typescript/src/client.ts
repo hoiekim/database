@@ -2,7 +2,7 @@
 
 import type * as ast from "./ast.js";
 import { ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, type Arg } from "./builders.js";
-import { type Config, type Conn, type Lease, Pool, configFromUrl } from "./conn.js";
+import { type Config, type Conn, type Connector, type Lease, Pool, configFromUrl } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
 import { type ReadValue, Timestamp, fromWire } from "./values.js";
 
@@ -382,17 +382,28 @@ export class LockGuard {
 export class Client extends Db {
   private readonly pool: Pool;
 
-  private constructor(readonly config: Config) {
+  private constructor(readonly config: Config, connector?: Connector) {
     super();
-    this.pool = new Pool(config);
+    this.pool = new Pool(config, connector);
+  }
+
+  /**
+   * Builds a client from a `database://` URL or a `Config` without
+   * opening a connection. A malformed URL still throws here; connections
+   * open on the first request, so a service can start while the database
+   * is temporarily unreachable.
+   */
+  static lazy(target: string | Config, connector?: Connector): Client {
+    return new Client(typeof target === "string" ? configFromUrl(target) : target, connector);
   }
 
   /**
    * Connects to a `database://` URL or a `Config`, checking the address
-   * and the password with one connection.
+   * and the password with one connection. With a `connector`, the
+   * connections are the ones it opens, and the address is not used.
    */
-  static async connect(target: string | Config): Promise<Client> {
-    const client = new Client(typeof target === "string" ? configFromUrl(target) : target);
+  static async connect(target: string | Config, connector?: Connector): Promise<Client> {
+    const client = Client.lazy(target, connector);
     await client.ping();
     return client;
   }

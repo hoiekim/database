@@ -362,6 +362,10 @@ async fn a_writer_waits_for_the_write_lock_and_times_out() -> DbResult<()> {
 // R-X8: a client that dies or dawdles with the write lock does not keep it.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_transaction_gives_the_lock_back() -> DbResult<()> {
+    // Needs a server: see `needs_a_server`.
+    if needs_a_server() {
+        return Ok(());
+    }
     let server = TestServer::start_with(TempDir::new(), |c| c.idle_transaction = Duration::from_millis(200)).await;
     let db = server.client("test").await;
     accounts(&db, 2, 100).await?;

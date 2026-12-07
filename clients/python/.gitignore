@@ -3,3 +3,5 @@ __pycache__/
 .mypy_cache/
 build/
 dist/
+# Copied from the repository's root when a release is built.
+LICENSE

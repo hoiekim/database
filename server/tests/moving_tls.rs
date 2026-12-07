@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::*;
-use database_server::TlsConfig;
+use hoie_database::TlsConfig;
 
 /// `cluster.pem` of `protocol/fixtures/tls` is the certificate
 /// `docs/OPERATIONS.md` has a cluster's shards share, for a namespace
@@ -77,7 +77,7 @@ async fn node(shared: &std::path::Path) -> TestServer {
         config.listen = ([127, 0, 0, 1], port).into();
         config.tls = Some(TlsConfig { certificate: fixture("cluster.pem"), key: fixture("cluster.key"), plain: false });
         config.archive = Some(shared.join("archive"));
-        config.cluster = Some(database_server::ClusterConfig { dir: shared.join("cluster"), node: format!("127.0.0.1:{port}"), idle: std::time::Duration::ZERO, warm: 0 });
+        config.cluster = Some(hoie_database::ClusterConfig { dir: shared.join("cluster"), node: format!("127.0.0.1:{port}"), idle: std::time::Duration::ZERO, warm: 0 });
     })
     .await
 }
@@ -89,7 +89,7 @@ async fn node(shared: &std::path::Path) -> TestServer {
 async fn the_router_sends_a_tls_connection_on_by_the_name_it_asks_for() -> DbResult<()> {
     let shared = TempDir::new();
     let nodes = [node(shared.path()).await, node(shared.path()).await];
-    let router = database_server::route::Router::start(database_server::route::RouterConfig::new(shared.path().join("cluster"))).await.unwrap();
+    let router = hoie_database::route::Router::start(hoie_database::route::RouterConfig::new(shared.path().join("cluster"))).await.unwrap();
     let through = |name: &str, database: &str| {
         let (database, password) = if database.is_empty() { ("", ADMIN_PASSWORD) } else { (database, PASSWORD) };
         let mut config = Config::new("127.0.0.1", router.addr().port(), database, password);
@@ -101,7 +101,7 @@ async fn the_router_sends_a_tls_connection_on_by_the_name_it_asks_for() -> DbRes
     for name in ["shop", "blog"] {
         admin.admin().create_database(name, PASSWORD).await?;
     }
-    let catalog = database_server::cluster::Catalog::open(shared.path().join("cluster")).unwrap();
+    let catalog = hoie_database::cluster::Catalog::open(shared.path().join("cluster")).unwrap();
     // Let go, so that the router places them: one on each server.
     for name in ["shop", "blog"] {
         let holder = catalog.read(name).unwrap().unwrap().node;

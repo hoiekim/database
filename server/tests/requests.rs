@@ -677,27 +677,29 @@ async fn where_conflicts_are_the_rule_a_transaction_goes_straight_to_the_lock() 
     let before = conflicts(&other).await;
     assert_eq!(bump(&db, &other, |call| call == 1).await?, 2);
     assert_eq!(conflicts(&other).await, before + 1);
-    // Proof that the second run held the lock: the meddler, asked to
-    // write during it, could not have been let in. It is asked on every
-    // run here, and gives up waiting.
+    // From here on, while conflicts stay the rule, a transaction is not
+    // run beside the others even once: it takes the lock from the start,
+    // which the meddler, asked to write during its one run, finds held
+    // and gives up waiting for. (One in eight still runs beside the
+    // others first, so that the client notices when the conflicts are
+    // over: the one just above was such.)
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
+    let before = conflicts(&other).await;
     db.transaction(|tx| {
         let (other, calls) = (other.clone(), counted.clone());
         async move {
-            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            calls.fetch_add(1, Ordering::SeqCst);
             let seen = balance(&tx, 0).await?;
             let meddled = other.update(Update::table("accounts").key([0]).set("balance", col("balance") + 1000)).await;
-            match call {
-                1 => assert!(meddled.is_ok(), "beside the others, the meddler writes"),
-                _ => assert_eq!(meddled.unwrap_err().code, ErrorCode::LockTimeout, "the second run is the only writer"),
-            }
+            assert_eq!(meddled.unwrap_err().code, ErrorCode::LockTimeout, "its only run is as the only writer");
             tx.update(Update::table("accounts").key([0]).set("balance", seen + 1)).await?;
             Ok::<_, DbError>(())
         }
     })
     .await?;
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(conflicts(&other).await, before);
 
     // When first runs commit again, so does the second chance come back.
     for _ in 0..20 {
@@ -752,9 +754,9 @@ async fn clients_on_the_same_host_connect_through_a_unix_socket() -> DbResult<()
 
     // A second server is not given a socket that one is listening on.
     let elsewhere = TempDir::new();
-    let mut config = database_server::ServerConfig::new(elsewhere.path(), ADMIN_PASSWORD);
+    let mut config = hoie_database::ServerConfig::new(elsewhere.path(), ADMIN_PASSWORD);
     config.socket = Some(path.clone());
-    let second = database_server::Server::start(config).await;
+    let second = hoie_database::Server::start(config).await;
     assert_eq!(second.err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
     assert_eq!(balance(&db, 0).await?, 90, "and the first goes on listening");
 
@@ -773,9 +775,9 @@ async fn clients_on_the_same_host_connect_through_a_unix_socket() -> DbResult<()
     drop(db);
     let dir = server.restart_dir().await;
     std::fs::write(&path, b"not a socket").unwrap();
-    let mut config = database_server::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+    let mut config = hoie_database::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
     config.socket = Some(path.clone());
-    let refused = database_server::Server::start(config).await;
+    let refused = hoie_database::Server::start(config).await;
     assert!(refused.err().is_some_and(|e| e.to_string().contains("not a socket")));
     assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
     Ok(())

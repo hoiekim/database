@@ -1,10 +1,14 @@
 [package]
-name = "database-engine"
-description = "The storage engine: page file, write-ahead log, copy-on-write B+trees, tables and indexes"
+name = "hoie-database-engine"
+description = "The storage engine of hoie-database: page file, write-ahead log, copy-on-write B+trees, tables and indexes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+keywords = ["database", "storage"]
+categories = ["database-implementations"]
+include = ["/src", "/LICENSE"]
 
 # What a server that is one of several needs of a database, and one on
 # its own does not: holding it so that it takes no write, and letting it
@@ -14,6 +18,6 @@ publish.workspace = true
 cluster = []
 
 [dependencies]
-database-protocol = { path = "../protocol" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
 crc32fast.workspace = true
 serde_json.workspace = true

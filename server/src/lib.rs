@@ -1,6 +1,6 @@
 //! The database server: listens on a TCP port, under TLS if it is given a
 //! certificate, and on a Unix domain socket if it is given one, and serves the requests of
-//! `database-protocol` from the databases in its data directory.
+//! `hoie-database-protocol` from the databases in its data directory.
 //!
 //! One task per connection reads a request, runs it on a blocking thread
 //! (the engine does its own I/O and never awaits), and writes the answer.
@@ -12,6 +12,7 @@ mod access;
 pub mod cluster;
 #[cfg(feature = "cluster")]
 pub mod route;
+mod embedded;
 mod gate;
 pub mod memory;
 mod session;
@@ -21,7 +22,7 @@ mod tls;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +34,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 
 pub use access::sha256;
+pub use database_client::*;
+pub use embedded::Embedded;
 
 /// The certificate a server shows, and whether it insists on TLS.
 #[derive(Clone, Debug)]
@@ -56,8 +59,10 @@ impl TlsConfig {
     }
 }
 
-/// Blocks the size of a page from a pool of their own (`memory`), in the
-/// server and in its tests alike.
+// The allocator is the process's to choose: the server binary, its tests
+// and the bench make `memory::Allocator` theirs, and an application that
+// holds the database chooses its own.
+#[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: memory::Allocator = memory::Allocator;
 
@@ -81,7 +86,8 @@ pub struct ServerConfig {
     /// not serve in the clear what it was asked to encrypt.
     pub tls: Option<TlsConfig>,
     /// The password for administering: creating and dropping databases,
-    /// dumping, restoring.
+    /// dumping, restoring. Must not be empty for `Server::start`; not read
+    /// by `Embedded`.
     pub admin_password: String,
     /// Memory for cached pages, in bytes, shared by all databases.
     pub cache_bytes: usize,
@@ -186,8 +192,11 @@ pub(crate) struct State {
     pub open: Arc<Open>,
     /// Connections accepted, ever: each one's number.
     pub connections: AtomicU64,
-    /// Requests received, ever.
+    /// Requests received, ever: counted with `count_request`.
     pub requests: AtomicU64,
+    /// How a request wakes the task that hands freed memory back, while
+    /// that rests: see `tidy`.
+    pub(crate) rest: Arc<Rest>,
     /// Each database's queue of writers.
     pub gates: Mutex<HashMap<String, Arc<gate::Gate>>>,
     /// Optimistic transactions that wrote, by how their commit went: the
@@ -195,6 +204,171 @@ pub(crate) struct State {
     /// run again on a newer version and answered the same; or they were
     /// run again and did not, and so failed with a conflict.
     pub forks: [AtomicU64; 3],
+}
+
+impl State {
+    /// Opens the data directory and recovers every database in it: what
+    /// a server does before it listens, and all that an application
+    /// which holds the databases in its own process (`embedded.rs`) has
+    /// done for it.
+    pub(crate) async fn open(config: ServerConfig) -> std::io::Result<Arc<State>> {
+        // What a database holds outside the cache is kept in proportion
+        // to it: an eighth in committed pages waiting to be written, a
+        // quarter in the pages of an open transaction.
+        let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
+        let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
+        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
+        let dir = config.data_dir.clone();
+        // Recovery reads and writes files: keep it off the async threads.
+        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
+        let access = access::Access::load(&config.data_dir)?;
+        #[cfg(feature = "tls")]
+        let tls = match &config.tls {
+            Some(tls) => Some(Arc::new(tls::Tls::open(tls.clone())?)),
+            None => None,
+        };
+        #[cfg(not(feature = "tls"))]
+        if config.tls.is_some() {
+            return Err(std::io::Error::other(
+                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p hoie-database --features tls`, or start it without a certificate",
+            ));
+        }
+        #[cfg(not(feature = "cluster"))]
+        if config.cluster.is_some() {
+            return Err(std::io::Error::other("this server was built without `cluster` and cannot be one of several: build it with `cargo build --release -p hoie-database --features cluster`, or start it without DATABASE_CLUSTER"));
+        }
+        #[cfg(feature = "cluster")]
+        let cluster = match &config.cluster {
+            Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
+            Some(cluster) => Some(cluster::Cluster::open(cluster)?),
+            None => None,
+        };
+        #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]
+        let mut state = State::of(engine, access, config);
+        #[cfg(feature = "tls")]
+        {
+            state.tls = tls;
+        }
+        #[cfg(feature = "cluster")]
+        {
+            state.cluster = cluster;
+        }
+        Ok(Arc::new(state))
+    }
+
+    /// The state of a server around an engine that is already open, with
+    /// no certificate: what `open` makes, and what a test makes of an
+    /// engine on a disk of its own.
+    pub(crate) fn of(engine: Engine, access: access::Access, config: ServerConfig) -> State {
+        State {
+            engine,
+            access: Mutex::new(access),
+            config,
+            #[cfg(feature = "tls")]
+            tls: None,
+            #[cfg(feature = "cluster")]
+            cluster: None,
+            locks: Mutex::new(HashMap::new()),
+            lock_freed: Notify::new(),
+            open: Arc::default(),
+            connections: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            rest: Arc::default(),
+            gates: Mutex::new(HashMap::new()),
+            forks: Default::default(),
+        }
+    }
+}
+
+impl State {
+    /// Counts a request, and wakes the task that hands freed memory
+    /// back if it rests (`tidy`).
+    ///
+    /// The count is written and then the task's rest read, and the task
+    /// says that it rests and then reads the count: so of a request and
+    /// a task that meet, at least one sees the other.
+    #[inline]
+    pub(crate) fn count_request(&self) {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        if self.rest.resting.load(Ordering::SeqCst) {
+            self.rest.stir();
+        }
+    }
+}
+
+/// What the task that hands freed memory back and the requests that
+/// wake it have between them. The task has a share in this and none in
+/// the state.
+#[derive(Default)]
+pub(crate) struct Rest {
+    /// Set by the task before it rests, and cleared by whoever wakes it.
+    resting: AtomicBool,
+    wake: Notify,
+    /// How many times the task has looked at the count of requests.
+    looks: AtomicU64,
+}
+
+impl Rest {
+    #[cold]
+    fn stir(&self) {
+        if self.resting.swap(false, Ordering::SeqCst) {
+            self.wake.notify_one();
+        }
+    }
+}
+
+/// How often freed memory is handed back while requests arrive.
+const TIDY_EVERY: Duration = Duration::from_secs(5);
+
+/// While requests arrive, and once more after they stop, memory that was
+/// freed is handed back to the system. With no requests this does
+/// nothing, and wakes for nothing: once it has looked and found that
+/// none came since it last did, it rests on no timer until one is
+/// counted (`State::count_request`). It ends when it is told to stop, or
+/// when whoever could tell it has gone. It holds no share in the state
+/// it looks at, so that whoever lets go of the state last has let go of
+/// the data directory with it, at once.
+pub(crate) fn tidy(state: &Arc<State>, stopping: &watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    tidy_every(state, stopping, TIDY_EVERY)
+}
+
+fn tidy_every(state: &Arc<State>, stopping: &watch::Receiver<bool>, every: Duration) -> tokio::task::JoinHandle<()> {
+    let (rest, state, mut stopping) = (state.rest.clone(), Arc::downgrade(state), stopping.clone());
+    tokio::spawn(async move {
+        let requests = || state.upgrade().map(|state| state.requests.load(Ordering::SeqCst));
+        let mut seen = 0;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = stopping.changed() => return,
+            }
+            rest.looks.fetch_add(1, Ordering::Relaxed);
+            let Some(now) = requests() else { return };
+            if now != seen {
+                seen = now;
+                let _ = tokio::task::spawn_blocking(memory::trim).await;
+                continue;
+            }
+            // Nothing was asked since the last look, and what was free
+            // then has been handed back: there is nothing to look for
+            // until something is asked.
+            rest.resting.store(true, Ordering::SeqCst);
+            match requests() {
+                None => return,
+                // One came between the look and the word that the task
+                // rests, and may not have seen the word.
+                Some(now) if now != seen => {
+                    rest.resting.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            tokio::select! {
+                _ = rest.wake.notified() => {}
+                _ = stopping.changed() => return,
+            }
+        }
+    })
 }
 
 /// How many connections are being served, and a way to be told when one
@@ -318,37 +492,11 @@ impl Server {
     /// Opens the data directory, recovers every database in it, and
     /// starts accepting connections.
     pub async fn start(config: ServerConfig) -> std::io::Result<Server> {
-        // What a database holds outside the cache is kept in proportion
-        // to it: an eighth in committed pages waiting to be written, a
-        // quarter in the pages of an open transaction.
-        let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
-        let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
-        let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
-        let dir = config.data_dir.clone();
-        // Recovery reads and writes files: keep it off the async threads.
-        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
-        let access = access::Access::load(&config.data_dir)?;
-        #[cfg(feature = "tls")]
-        let tls = match &config.tls {
-            Some(tls) => Some(Arc::new(tls::Tls::open(tls.clone())?)),
-            None => None,
-        };
-        #[cfg(not(feature = "tls"))]
-        if config.tls.is_some() {
-            return Err(std::io::Error::other(
-                "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p database-server --features tls`, or start it without a certificate",
-            ));
+        if config.admin_password.is_empty() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the administrator's password must not be empty"));
         }
-        #[cfg(not(feature = "cluster"))]
-        if config.cluster.is_some() {
-            return Err(std::io::Error::other("this server was built without `cluster` and cannot be one of several: build it with `cargo build --release -p database-server --features cluster`, or start it without DATABASE_CLUSTER"));
-        }
-        #[cfg(feature = "cluster")]
-        let cluster = match &config.cluster {
-            Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
-            Some(cluster) => Some(cluster::Cluster::open(cluster)?),
-            None => None,
-        };
+        let state = State::open(config).await?;
+        let config = &state.config;
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         #[cfg(unix)]
@@ -361,22 +509,6 @@ impl Server {
             return Err(std::io::Error::other("this system has no Unix domain sockets"));
         }
         let socket = config.socket.clone();
-        let state = Arc::new(State {
-            engine,
-            access: Mutex::new(access),
-            config,
-            #[cfg(feature = "tls")]
-            tls,
-            #[cfg(feature = "cluster")]
-            cluster,
-            locks: Mutex::new(HashMap::new()),
-            lock_freed: Notify::new(),
-            open: Arc::default(),
-            connections: AtomicU64::new(0),
-            requests: AtomicU64::new(0),
-            gates: Mutex::new(HashMap::new()),
-            forks: Default::default(),
-        });
         // Before the first connection: what is in the directory is this
         // server's by the cluster's record, or is made so, or is not served.
         #[cfg(feature = "cluster")]
@@ -385,25 +517,7 @@ impl Server {
             tokio::task::spawn_blocking(move || cluster::begin(&beginning)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.message))?;
         }
         let (stop, stopping) = watch::channel(false);
-        // While requests arrive, and once more after they stop, memory
-        // that was freed is handed back to the system. An idle server
-        // does nothing here.
-        let mut tasks = Vec::new();
-        let (tidy_state, mut tidy_stop) = (state.clone(), stopping.clone());
-        tasks.push(tokio::spawn(async move {
-            let mut seen = 0;
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = tidy_stop.changed() => return,
-                }
-                let now = tidy_state.requests.load(Ordering::Relaxed);
-                if now != seen {
-                    seen = now;
-                    let _ = tokio::task::spawn_blocking(memory::trim).await;
-                }
-            }
-        }));
+        let mut tasks = vec![tidy(&state, &stopping)];
         let (accept_state, accept_stopping) = (state.clone(), stopping.clone());
         tasks.push(tokio::spawn(async move {
             let mut stopped = accept_stopping.clone();
@@ -493,5 +607,55 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database_engine::vfs::MemVfs;
+    use std::path::Path;
+
+    // R-O5: a server nothing is asked of wakes for nothing. The task
+    // that hands freed memory back looks while requests arrive, once
+    // more after the last, and then not again until the next.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_task_that_hands_memory_back_rests_until_a_request_is_counted() {
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions::default(), None).unwrap();
+        let access = access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, ServerConfig::new("/data", "")));
+        let (stop, stopping) = watch::channel(false);
+        let every = Duration::from_millis(20);
+        let task = tidy_every(&state, &stopping, every);
+        let looks = || state.rest.looks.load(Ordering::Relaxed);
+        // Waits until the task rests, and returns how often it has
+        // looked by then.
+        let rests = || async {
+            let started = std::time::Instant::now();
+            while !state.rest.resting.load(Ordering::SeqCst) {
+                assert!(started.elapsed() < Duration::from_secs(20), "the task goes on looking though nothing is asked");
+                tokio::time::sleep(every / 4).await;
+            }
+            looks()
+        };
+
+        // Nothing asked: one look, and it rests. Ten of its intervals
+        // later it has not looked again.
+        let looked = rests().await;
+        tokio::time::sleep(10 * every).await;
+        assert_eq!(looks(), looked);
+
+        // A request wakes it. It looks, hands back what the request
+        // freed, looks once more, and rests.
+        state.count_request();
+        assert!(!state.rest.resting.load(Ordering::SeqCst));
+        let again = rests().await;
+        assert!(again >= looked + 2, "{again} looks after a request, {looked} before it");
+        tokio::time::sleep(10 * every).await;
+        assert_eq!(looks(), again);
+
+        // Told to stop while it rests, it ends.
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("the task ends when told to stop").unwrap();
     }
 }

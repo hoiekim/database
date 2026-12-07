@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use database_server::cluster::Catalog;
-use database_server::route::{Router, RouterConfig};
-use database_server::ClusterConfig;
+use hoie_database::cluster::Catalog;
+use hoie_database::route::{Router, RouterConfig};
+use hoie_database::ClusterConfig;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
@@ -160,6 +160,29 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
     assert!(!has_files(&nodes[0], "shop") && !has_files(&nodes[1], "shop"));
     assert_eq!(Client::connect_url(&url(&router, "nothing")).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+
+    // Nor for a role without its password, nor for a role it has not got:
+    // what a role's password is known by is in the catalog while the
+    // database is in the archive.
+    for (role, password) in [("reporting", "not-the-password"), ("reporting", PASSWORD), ("nobody", "role-password"), ("nobody", "")] {
+        let refused = Client::connect_url(&format!("database://shop:{password}@{}?role={role}", router.addr())).await;
+        assert_eq!(refused.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{role} with {password:?}");
+        assert!(!has_files(&nodes[0], "shop") && !has_files(&nodes[1], "shop"), "{role} with {password:?} woke it");
+        assert!(catalog.read("shop").unwrap().is_some_and(|now| !now.loaded));
+    }
+    // A name no database could have is refused as any other, at any length.
+    let long = "x".repeat(8000);
+    for name in ["Shop", "sh op", "shop--asleep", long.as_str()] {
+        let refused = Client::connect_url(&format!("database://{PASSWORD}@{}/{name}", router.addr())).await;
+        assert_eq!(refused.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{}", &name[..name.len().min(20)]);
+    }
+    // A role with its password wakes it, as the database's own does.
+    let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
+    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    drop(reporting);
+    let holder = catalog.read("shop").unwrap().unwrap().node;
+    Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach("shop").await?;
+    let away = catalog.read("shop").unwrap().unwrap();
 
     // Asked for by its owner, it is back: rows, index, counters, roles.
     let shop = Client::connect_url(&url(&router, "shop")).await?;
@@ -570,7 +593,7 @@ async fn a_killed_server_keeps_its_databases_until_they_are_taken_by_force() -> 
 /// a run of it.
 ///
 /// ```sh
-/// cargo test --release -p database-server --features cluster --test cluster what_a_cluster_costs -- --ignored --nocapture
+/// cargo test --release -p hoie-database --features cluster --test cluster what_a_cluster_costs -- --ignored --nocapture
 /// ```
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement, run by hand"]

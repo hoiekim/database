@@ -73,7 +73,11 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use database_client::{Client, Config, DbError, Moment, Rights, Tls, DEFAULT_PORT};
-use database_server::{Server, ServerConfig, TlsConfig};
+use hoie_database::{Server, ServerConfig, TlsConfig};
+
+/// Blocks the size of a page from a pool of their own (`hoie_database::memory`).
+#[global_allocator]
+static ALLOCATOR: hoie_database::memory::Allocator = hoie_database::memory::Allocator;
 
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -198,7 +202,7 @@ async fn serve() -> Result<(), String> {
             Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_WARM_MB is not a number of megabytes".to_string())?,
             None => 1024,
         };
-        config.cluster = Some(database_server::ClusterConfig { dir: dir.into(), node, idle: std::time::Duration::from_secs(idle), warm: warm << 20 });
+        config.cluster = Some(hoie_database::ClusterConfig { dir: dir.into(), node, idle: std::time::Duration::from_secs(idle), warm: warm << 20 });
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
@@ -417,9 +421,9 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         #[cfg(feature = "cluster")]
         "route" => {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
-            let mut config = database_server::route::RouterConfig::new(cluster);
+            let mut config = hoie_database::route::RouterConfig::new(cluster);
             config.listen = listen_address()?;
-            let router = database_server::route::Router::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+            let router = hoie_database::route::Router::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
             eprintln!("database: routing on {}", router.addr());
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
             tokio::select! {
@@ -440,7 +444,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         #[cfg(feature = "cluster")]
         "where" => {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
-            let catalog = database_server::cluster::Catalog::open(cluster).map_err(|e| e.to_string())?;
+            let catalog = hoie_database::cluster::Catalog::open(cluster).map_err(|e| e.to_string())?;
             for (name, record) in catalog.all().map_err(|e| e.to_string())? {
                 match (record.node.is_empty(), record.loaded) {
                     (true, _) => println!("{name}\tin the archive"),
@@ -451,13 +455,13 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         #[cfg(not(feature = "cluster"))]
-        "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p database-server --features cluster")),
+        "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
         _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }
 
 fn main() -> ExitCode {
-    database_server::memory::configure();
+    hoie_database::memory::configure();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let command = if args.is_empty() { String::new() } else { args.remove(0) };
     // Few threads, each with room for deeply nested expressions; the

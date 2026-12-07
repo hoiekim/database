@@ -16,6 +16,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
+use crate::local::{Local, LocalConn};
 
 /// Without the `tls` feature there is nothing to connect through, and no
 /// value of this type.
@@ -139,7 +140,7 @@ fn prepared_in(request: &mut Request, f: &mut dyn FnMut(u64, &mut Option<Arc<Req
     }
 }
 
-pub(crate) struct Conn {
+pub(crate) struct Wire {
     /// Read through a buffer: a small answer's length and its body are
     /// then one read from the socket, not two.
     stream: BufReader<Stream>,
@@ -168,10 +169,10 @@ pub(crate) struct Conn {
     unsent: bool,
 }
 
-impl Conn {
-    async fn open(config: &Config, tls: Option<&Connector>) -> DbResult<Conn> {
+impl Wire {
+    async fn open(config: &Config, tls: Option<&Connector>) -> DbResult<Wire> {
         let stream = connect(config, tls).await?;
-        let mut conn = Conn {
+        let mut conn = Wire {
             stream: BufReader::with_capacity(READ_BUFFER, stream),
             broken: false,
             gone: false,
@@ -183,13 +184,13 @@ impl Conn {
             receiving: Vec::new(),
             unsent: false,
         };
-        let hello = Request::Hello {
+        let mut hello = Request::Hello {
             version: PROTOCOL_VERSION,
             database: config.greeting_database(),
             password: config.password.clone(),
             client: config.name.clone(),
         };
-        match tokio::time::timeout(config.connect_timeout, conn.call(hello)).await {
+        match tokio::time::timeout(config.connect_timeout, conn.call(&mut hello)).await {
             Ok(Ok(Response::Hello { .. })) => Ok(conn),
             Ok(Ok(_)) => Err(lost("unexpected answer to the greeting")),
             Ok(Err(e)) => Err(e),
@@ -293,14 +294,17 @@ impl Conn {
 
     /// Sends a request and reads its whole answer. An error from the
     /// server is returned as `Err` and leaves the connection usable.
-    pub(crate) async fn call(&mut self, mut request: Request) -> DbResult<Response> {
-        let held = self.hold_back(&mut request);
-        let mut result = self.exchange(&request).await;
+    ///
+    /// The request is lent, not given: it is some hundreds of bytes, and
+    /// this is the innermost of several calls it passes through.
+    pub(crate) async fn call(&mut self, request: &mut Request) -> DbResult<Response> {
+        let held = self.hold_back(request);
+        let mut result = self.exchange(request).await;
         if !held.is_empty() && matches!(&result, Err(e) if e.code == ErrorCode::NotPrepared) {
-            self.give_back(&mut request, held);
-            result = self.exchange(&request).await;
+            self.give_back(request, held);
+            result = self.exchange(request).await;
         }
-        self.note_kept(&mut request, result.as_ref().err());
+        self.note_kept(request, result.as_ref().err());
         self.note_gone(result.as_ref().err());
         result
     }
@@ -312,14 +316,14 @@ impl Conn {
     }
 
     /// Sends a batch and reads the answer of each of its `statements`.
-    pub(crate) async fn call_batch(&mut self, mut request: Request, statements: usize) -> DbResult<Vec<Response>> {
-        let held = self.hold_back(&mut request);
-        let mut result = self.exchange_batch(&request, statements).await;
+    pub(crate) async fn call_batch(&mut self, request: &mut Request, statements: usize) -> DbResult<Vec<Response>> {
+        let held = self.hold_back(request);
+        let mut result = self.exchange_batch(request, statements).await;
         if !held.is_empty() && matches!(&result, Err(e) if e.code == ErrorCode::NotPrepared) {
-            self.give_back(&mut request, held);
-            result = self.exchange_batch(&request, statements).await;
+            self.give_back(request, held);
+            result = self.exchange_batch(request, statements).await;
         }
-        self.note_kept(&mut request, result.as_ref().err());
+        self.note_kept(request, result.as_ref().err());
         self.note_gone(result.as_ref().err());
         result
     }
@@ -419,41 +423,213 @@ impl Conn {
     }
 }
 
+/// A connection in the application's own process (`local.rs`), as the
+/// client holds one.
+pub(crate) struct Near {
+    conn: Box<dyn LocalConn>,
+    statement_timeout: Duration,
+    lock_wait: Duration,
+    /// Set while a request is being answered. A caller that went away
+    /// meanwhile leaves it set, and the connection is then not used
+    /// again: what it was in the middle of is not known.
+    busy: bool,
+}
+
+/// The responses to one request as one answer: a result that came in
+/// several parts is put back together, and an error is the answer's.
+#[inline(never)]
+fn whole(responses: Vec<Response>) -> DbResult<Vec<Response>> {
+    // Nearly every answer is whole as it comes, and is given on as it
+    // is: no error among its responses, none cut in parts.
+    if !responses.iter().any(|response| matches!(response, Response::Error(_) | Response::Rows { more: true, .. })) {
+        return Ok(responses);
+    }
+    let mut answers: Vec<Response> = Vec::with_capacity(responses.len());
+    let mut open = false;
+    for response in responses {
+        match response {
+            Response::Error(e) => return Err(e),
+            Response::Rows { set, more } => {
+                match answers.last_mut() {
+                    Some(Response::Rows { set: all, .. }) if open => all.rows.extend(set.rows),
+                    _ => answers.push(Response::Rows { set, more: false }),
+                }
+                open = more;
+            }
+            other => {
+                answers.push(other);
+                open = false;
+            }
+        }
+    }
+    Ok(answers)
+}
+
+/// The one answer to a request that has one.
+#[inline(never)]
+fn only(mut answers: Vec<Response>) -> DbResult<Response> {
+    match (answers.pop(), answers.is_empty()) {
+        (Some(answer), true) => Ok(answer),
+        _ => Err(lost("one request was answered with several answers, or none")),
+    }
+}
+
+impl Near {
+    /// The connection's answer to `request`, when it is ready: the
+    /// future the connection gives, behind its pointer, so that nothing
+    /// of a local connection is compiled into whoever waits for it.
+    #[inline(never)]
+    fn ask(&mut self, request: Box<Request>) -> crate::local::Answer<'_> {
+        self.busy = true;
+        self.conn.call(request, self.statement_timeout)
+    }
+
+    async fn answers(&mut self, request: Box<Request>) -> DbResult<Vec<Response>> {
+        let responses = self.ask(request).await;
+        self.busy = false;
+        whole(responses?)
+    }
+
+    async fn call(&mut self, request: Box<Request>) -> DbResult<Response> {
+        only(self.answers(request).await?)
+    }
+}
+
+/// A connection: to a server, or to a database in this process.
+pub(crate) enum Conn {
+    /// In a box: its buffers and its stream are some hundred bytes that
+    /// a local connection, which is two words, should not be sized for.
+    Wire(Box<Wire>),
+    Near(Near),
+}
+
+impl Conn {
+    /// Sends a request and gives its whole answer. An error from the
+    /// database is returned as `Err` and leaves the connection usable.
+    pub(crate) async fn call(&mut self, mut request: Request) -> DbResult<Response> {
+        match self {
+            Conn::Wire(wire) => wire.call(&mut request).await,
+            Conn::Near(near) => near.call(Box::new(request)).await,
+        }
+    }
+
+    /// `call` for a request that is behind a pointer already, as every
+    /// statement is by the time it comes to a connection: neither kind
+    /// of connection then moves it.
+    pub(crate) async fn call_boxed(&mut self, mut request: Box<Request>) -> DbResult<Response> {
+        match self {
+            Conn::Wire(wire) => wire.call(&mut request).await,
+            Conn::Near(near) => near.call(request).await,
+        }
+    }
+
+    /// Sends a batch and gives the answer of each of its `statements`.
+    pub(crate) async fn call_batch(&mut self, mut request: Request, statements: usize) -> DbResult<Vec<Response>> {
+        match self {
+            Conn::Wire(wire) => wire.call_batch(&mut request, statements).await,
+            Conn::Near(near) => {
+                let answers = near.answers(Box::new(request)).await?;
+                if answers.len() != statements {
+                    return Err(lost(format!("a batch of {statements} statements was given {} answers", answers.len())));
+                }
+                Ok(answers)
+            }
+        }
+    }
+
+    /// Whether the last call's request never left this side: see
+    /// `Wire::never_left`. What is asked of a database in this process
+    /// has always been asked.
+    pub(crate) fn never_left(&self) -> bool {
+        match self {
+            Conn::Wire(wire) => wire.never_left(),
+            Conn::Near(_) => false,
+        }
+    }
+
+    /// Begins a serial transaction (`Client::serial`) if the connection
+    /// is one that can: to a database in this process. Returns whether
+    /// it did.
+    pub(crate) async fn begin_serial(&mut self) -> DbResult<bool> {
+        match self {
+            Conn::Wire(_) => Ok(false),
+            Conn::Near(near) => {
+                near.busy = true;
+                let begun = near.conn.begin_serial(near.lock_wait).await;
+                near.busy = false;
+                whole(begun?)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// The connection as one to a server, for what is streamed over it
+    /// frame by frame.
+    pub(crate) fn wire(&mut self, what: &str) -> DbResult<&mut Wire> {
+        match self {
+            Conn::Wire(wire) => Ok(wire),
+            Conn::Near(_) => Err(DbError::invalid(format!("{what} is streamed over a connection to a server, and this database is in the application's own process: run it against a server on the same directory"))),
+        }
+    }
+
+    /// Whether the connection can be used for another request.
+    fn usable(&self) -> bool {
+        match self {
+            // Not one that was answered `Unavailable`: see `Wire::gone`.
+            Conn::Wire(wire) => !wire.broken && !wire.gone,
+            Conn::Near(near) => !near.busy && near.conn.holds_nothing(),
+        }
+    }
+}
+
 pub(crate) struct Pool {
     pub(crate) config: Config,
+    /// The database itself, where it is in this process: connections
+    /// are then asked of it and not opened to a server.
+    pub(crate) local: Option<Arc<dyn Local>>,
     /// What connections are opened through when the client asks for TLS:
     /// made when the first one is.
     #[cfg(feature = "tls")]
     tls: OnceLock<Connector>,
-    idle: Mutex<Vec<Conn>>,
+    idle: Mutex<Vec<Wire>>,
     permits: Arc<Semaphore>,
     /// How often transactions have lately conflicted on their first run:
     /// see `Pool::contended`.
     conflicts: AtomicU32,
+    /// Counts the transactions begun while conflicts were the rule: see
+    /// `Pool::first_run`.
+    begun_contended: AtomicU32,
 }
 
 /// Where `Pool::conflicts` stops rising, and from where it counts as
 /// contention.
 const CONFLICTS_MOST: u32 = 16;
 const CONFLICTS_MANY: u32 = 8;
+/// While conflicts are the rule, one transaction in this many is still
+/// run beside the others first.
+const PROBE_EVERY: u32 = 8;
 
 impl Pool {
-    pub(crate) fn new(config: Config) -> Pool {
+    pub(crate) fn new(config: Config, local: Option<Arc<dyn Local>>) -> Pool {
         let permits = Arc::new(Semaphore::new(config.pool_size.max(1)));
         Pool {
             config,
+            local,
             #[cfg(feature = "tls")]
             tls: OnceLock::new(),
             idle: Mutex::new(Vec::new()), permits,
             conflicts: AtomicU32::new(0),
+            begun_contended: AtomicU32::new(0),
         }
     }
 
     /// Notes how a transaction's first run beside other writers ended.
     /// A conflict counts for two commits, so that the count rises while
-    /// more than a third of the transactions conflict.
-    pub(crate) fn note_first_run(&self, conflicted: bool) {
-        let _ = self.conflicts.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(if conflicted { (n + 2).min(CONFLICTS_MOST) } else { n.saturating_sub(1) }));
+    /// more than a third of the transactions conflict. A commit counts
+    /// for the transactions the run `stood_for`: one, or those that went
+    /// straight to the lock around it (`first_run`).
+    pub(crate) fn note_first_run(&self, conflicted: bool, stood_for: u32) {
+        let _ = self.conflicts.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(if conflicted { (n + 2).min(CONFLICTS_MOST) } else { n.saturating_sub(stood_for) }));
     }
 
     /// Whether conflicts have lately been the rule. A transaction that
@@ -463,20 +639,53 @@ impl Pool {
         self.conflicts.load(Ordering::Relaxed) >= CONFLICTS_MANY
     }
 
+    /// Whether a transaction that begins now is run beside the other
+    /// writers first, and how many transactions that run then stands
+    /// for: always, and for itself, unless conflicts have lately been
+    /// the rule. Then one in `PROBE_EVERY` still is, so that the client
+    /// goes on learning how such runs end and notices when the
+    /// conflicts are over, and the others go straight to the write lock
+    /// (`None`): a first run that conflicts costs its statements twice,
+    /// once on the server at its commit, and that second time is spent
+    /// holding the turn every other writer waits for.
+    pub(crate) fn first_run(&self) -> Option<u32> {
+        if !self.contended() {
+            return Some(1);
+        }
+        self.begun_contended.fetch_add(1, Ordering::Relaxed).is_multiple_of(PROBE_EVERY).then_some(PROBE_EVERY)
+    }
+
     pub(crate) async fn acquire(self: &Arc<Pool>) -> DbResult<PooledConn> {
+        if let Some(local) = &self.local {
+            return self.acquire_near(local);
+        }
         let permit = self.permits.clone().acquire_owned().await.map_err(|_| lost("the client was closed"))?;
         loop {
             let candidate = self.idle.lock().unwrap().pop();
             let Some(mut conn) = candidate else { break };
             // A connection that sat idle may have been closed by a server
             // restart: find out before a real request is lost on it.
-            if conn.last_used.elapsed() > Duration::from_secs(20) && conn.call(Request::Ping).await.is_err() {
+            if conn.last_used.elapsed() > Duration::from_secs(20) && conn.call(&mut Request::Ping).await.is_err() {
                 continue;
             }
-            return Ok(PooledConn { conn: Some(conn), pool: self.clone(), _permit: permit, held: false });
+            return Ok(PooledConn { conn: Some(Conn::Wire(Box::new(conn))), pool: self.clone(), _permit: Some(permit), held: false });
         }
-        let conn = Conn::open(&self.config, self.connector()?).await?;
-        Ok(PooledConn { conn: Some(conn), pool: self.clone(), _permit: permit, held: false })
+        let conn = Wire::open(&self.config, self.connector()?).await?;
+        Ok(PooledConn { conn: Some(Conn::Wire(Box::new(conn))), pool: self.clone(), _permit: Some(permit), held: false })
+    }
+
+    /// A connection to the database in this process, which hands out
+    /// its own, as many as are asked for: there is no server to spare.
+    ///
+    /// Out of line, as is whatever else here is only for such a
+    /// database: every statement a program makes passes through
+    /// `acquire` and through a connection's `call`, each compiled into
+    /// it once more, and a client of a server should not carry in each
+    /// of them the code for a database it does not hold.
+    #[inline(never)]
+    fn acquire_near(self: &Arc<Pool>, local: &Arc<dyn Local>) -> DbResult<PooledConn> {
+        let near = Near { conn: local.connect()?, statement_timeout: self.config.statement_timeout, lock_wait: self.config.lock_wait, busy: false };
+        Ok(PooledConn { conn: Some(Conn::Near(near)), pool: self.clone(), _permit: None, held: false })
     }
 
     /// What the next connection is opened through: nothing, or TLS. A
@@ -499,7 +708,7 @@ impl Pool {
         #[cfg(not(feature = "tls"))]
         {
             let _ = tls;
-            Err(DbError::new(ErrorCode::Connection, "this client was built without TLS and will not connect in the clear in its place: build it with the `tls` feature (database-client = { features = [\"tls\"] })"))
+            Err(DbError::new(ErrorCode::Connection, "this client was built without TLS and will not connect in the clear in its place: build it with the `tls` feature (hoie-database-client = { version = \"0.1\", features = [\"tls\"] })"))
         }
     }
 
@@ -515,7 +724,9 @@ impl Pool {
 pub(crate) struct PooledConn {
     conn: Option<Conn>,
     pool: Arc<Pool>,
-    _permit: OwnedSemaphorePermit,
+    /// Its place among the connections to a server; none for one to a
+    /// database in this process.
+    _permit: Option<OwnedSemaphorePermit>,
     /// The server holds state for this connection: an open transaction or
     /// a named lock.
     pub(crate) held: bool,
@@ -530,8 +741,25 @@ impl PooledConn {
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            if !conn.broken && !conn.gone && !self.held {
-                self.pool.idle.lock().unwrap().push(conn);
+            self.put_back(conn);
+        }
+    }
+}
+
+impl PooledConn {
+    /// Gives the connection back for the next request, if it can serve
+    /// one. Out of line: a connection is dropped wherever one was held.
+    #[inline(never)]
+    fn put_back(&mut self, conn: Conn) {
+        if self.held || !conn.usable() {
+            return;
+        }
+        match conn {
+            Conn::Wire(wire) => self.pool.idle.lock().unwrap().push(*wire),
+            Conn::Near(near) => {
+                if let Some(local) = &self.pool.local {
+                    local.release(near.conn);
+                }
             }
         }
     }

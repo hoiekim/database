@@ -1,22 +1,34 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "database-client"
-version = "0.1.0"
+name = "hoie-database-client"
+version = "0.1.4"
 description = "The Python client for the database server"
 readme = "README.md"
+license = "Apache-2.0"
+keywords = ["database", "client"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Database :: Front-Ends",
+    "Typing :: Typed",
+]
 requires-python = ">=3.9"
 # The standard library only: sockets, ssl, struct, json, decimal, uuid.
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/hoiekim/database/tree/main/clients/python#readme"
+Repository = "https://github.com/hoiekim/database"
+Issues = "https://github.com/hoiekim/database/issues"
+
 [tool.setuptools]
-packages = ["database_client"]
+packages = ["hoie_database_client"]
 
 [tool.setuptools.package-data]
-database_client = ["py.typed"]
+hoie_database_client = ["py.typed"]
 
 [tool.mypy]
 strict = true
-files = ["database_client"]
+files = ["hoie_database_client"]

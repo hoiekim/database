@@ -1,7 +1,9 @@
 # database
 
 A small database server in Rust, for applications that would otherwise
-run a Postgres far larger than they need.
+run a Postgres far larger than they need. An application can also hold
+it in its own process, with no server at all, where it would otherwise
+embed SQLite: the same client, the same files, the same promises.
 
 It has no SQL. An application talks to it through a typed client: a
 table, a query and a write are values the application builds, and a
@@ -9,12 +11,16 @@ query names the index it reads. That is what keeps it small: there is no
 parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
-is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` has the same
-vocabulary for TypeScript and for Python, and `docs/PROTOCOL.md` is the
-wire protocol, for writing one in any other language.
+is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
+vocabulary for TypeScript and for Python. All three are published:
+`hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
+and [PyPI](https://pypi.org/project/hoie-database-client/), and
+`@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client).
+`docs/PROTOCOL.md` is the wire protocol, for writing one in any other
+language.
 
 ```rust
-use database_client::*;
+use hoie_database_client::*;
 
 let db = Client::connect_url("database://shop:secret@database:5454").await?;
 
@@ -68,6 +74,15 @@ db.transaction(|tx| async move {
   commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
   every file is checksummed, and a copy of a data file is taken for the
   archive only if all of its pages check.
+- **A server, or a library.** `Embedded::open("./data")` gives an
+  application the client it would have connected with, on a directory it
+  holds itself: a request is then a call, with nothing encoded and no
+  socket crossed, and a query is answered on the thread that asked. A
+  server can serve the same directory afterwards. The library is
+  `hoie-database` on [crates.io](https://crates.io/crates/hoie-database).
+  The same for Node and Python, under the TypeScript and Python clients,
+  is `@hoie/database` on [npm](https://www.npmjs.com/package/@hoie/database)
+  and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
 - **A cluster, in a build that asks for it** (`--features cluster`):
   several servers behind one address, and databases that are on a
   server only while they are used. One that nobody uses is in the
@@ -79,9 +94,10 @@ db.transaction(|tx| async move {
   (`docs/OPERATIONS.md`, "A cluster"). It is not a second copy of a
   database in use: a server that is killed keeps its databases until
   it is back.
-- **Small.** One process, a 3 MB binary, 3 MB of memory when idle, a
-  page cache with a fixed budget, no background work when nothing
-  changes. Dependencies: an async runtime, a CRC, a JSON library; and, only in
+- **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
+  when idle and 12 kB more for each open connection; a page cache with
+  a fixed budget; no thread that wakes while nothing is asked of it.
+  Dependencies: an async runtime, a CRC, a JSON library; and, only in
   a build that asks for TLS (`--features tls`), a TLS library with its
   ciphers.
 
@@ -99,36 +115,42 @@ full list and what to do instead.
 `bench/` runs hot paths common to web applications against this server
 and against Postgres 16 on the same data. Both sync every commit to
 disk; Postgres gets prepared statements and `shared_buffers=64MB`, this
-server its default 32 MB cache. One run on a 4-core machine:
+server its default 32 MB cache. Six runs of each on a 4-core machine,
+the medians:
 
 | | this | Postgres 16 |
 |---|---:|---:|
-| Memory idle | 3.5 MB | 46.0 MB |
-| Memory after the run | 45.9 MB | 152.3 MB |
-| CPU for the whole run | 58.9 s | 120.6 s |
-| Data files on disk | 641 MB | 1,142 MB |
+| Memory idle, the benchmark connected (to Postgres, by 16 processes) | 3.7 MB | 46.0 MB |
+| Memory after the run | 51 MB | 158 MB |
+| CPU for the whole run | 59 s | 138 s |
+| Data files on disk | 940 MB | 1,163 MB |
 
 | Workload | this ÷ Postgres |
 |---|---:|
-| Count over 5,000 rows | 3.08× |
-| Flag update by key | 2.53× |
-| Full-text search | 2.51× |
-| Session lookup (16 connections) | 1.06× |
-| Transaction of several requests, all on one row (8 connections) | 0.98× |
-| Durable upsert (8 connections) | 0.97× |
+| Transaction sent whole, all on one row (8 connections) | 6.26× |
+| Full-text search | 4.46× |
+| Flag update by key | 2.46× |
+| Count over 5,000 rows | 2.38× |
+| Bulk load of 100,000 mails | 1.50× |
+| Mailbox page: newest 50, with a preview of each body | 1.31× |
+| Transaction of several requests, all on one row (8 connections) | 1.24× |
+| Session lookup (1 connection) | 1.14× |
+| Transaction sent whole (8 connections) | 1.14× |
+| Durable upsert (8 connections) | 1.13× |
+| Transaction of several requests (8 connections) | 1.12× |
+| Session lookup (16 connections) | 1.03× |
+| Durable insert (16 connections) | 1.00× |
+| Unlogged upsert (8 connections) | 1.00× |
 | Durable insert (1 connection) | 0.93× |
-| Transaction of several requests (8 connections) | 0.91× |
-| Durable insert (16 connections) | 0.86× |
-| Session lookup (1 connection) | 0.85× |
-| Unlogged upsert (8 connections) | 0.80× |
-| Bulk load of 100,000 mails | 0.73× |
-| Mailbox page: newest 50, with a preview of each body | 0.70× |
 
-It uses a third of the memory and half the CPU and disk, and is faster
-where it reads many rows, searches text or updates in place. On point
-lookups, durable writes and transactions it is within about a tenth of
-Postgres, on either side from run to run. It is **behind** in three
-places:
+It uses a third of the memory and less than half the CPU, and is
+faster where it reads many rows, searches text, updates in place or
+loads in bulk. On point lookups, durable writes and transactions it is
+level with Postgres or a little ahead: runs differ by a tenth on those,
+so a ratio between 0.9× and 1.1× says level and not which is ahead. A
+lone durable insert, the one row under 1×, is the disk's sync on both.
+Three things its design pays for, each measured and explained in the
+file below:
 
 - **A page of mails with a preview of each body** makes a second lookup
   per mail, because large values live outside their rows.
@@ -151,16 +173,71 @@ most, this server is ahead where Postgres
 Postgres with a synchronous standby loses nothing when its disk is
 lost, and this server's archive is up to a minute behind.
 
+## Compared with SQLite
+
+The same benchmark runs six of its workloads against SQLite embedded in
+the benchmark's process (WAL, `synchronous=FULL`), beside this database
+held in the same process (`Embedded`) and beside this server. Medians
+of five runs (three of SQLite) on the 4-core machine, operations a
+second:
+
+| Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
+|---|---:|---:|---:|---:|
+| Session lookup (1 thread) | 313,378 | 254,010 | 1.23× | 22,191 |
+| Session lookup (16) | 915,657 | 166,673 | 5.5× | 97,438 |
+| Durable insert (1) | 8,142 | 8,331 | 0.98× | 5,856 |
+| Durable insert (16) | 36,643 | 7,616 | 4.8× | 31,673 |
+| Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
+| The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
+| The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
+
+A server cannot be level with a library on a lookup: of the 42 µs one
+takes through the server, 2 are the engine's and the rest the way
+there and back. Held in the application's process it is ahead of
+SQLite on four of the six, most where several threads read or commit
+at once, and level with it on a lone durable insert, which is the
+disk's sync on both. It is behind on transactions that queue for one
+row, where each waits for the disk's sync of the one before it, as
+SQLite's do, and costs more beside that sync. `serial` transactions,
+which tell their caller nothing before it is on disk but let the code
+inside read the newest commit, share those syncs.
+`docs/PERFORMANCE.md`, "The SQLite family", has what was measured and
+why.
+
+What each takes besides time, on the same six workloads:
+
+| | this, embedded | SQLite | this, server | Postgres 16 |
+|---|---:|---:|---:|---:|
+| What it adds to a program; or what is installed | 2.4 MB | 2.0 MB | 3.2 MB | 48 MB |
+| Memory when idle, nothing connected | 3.5 MB | 2.8 MB | 2.8 MB | 26 MB |
+| Most memory held during the workloads | 17 MB | 52 MB | 15 MB | 66 MB |
+| CPU for a lookup | 3.2 µs | 4.0 µs | 24.5 µs | 31.9 µs |
+| CPU for a transaction of several statements | 107 µs | 58 µs | 193 µs | 230 µs |
+| Data on disk afterwards | 6.2 MB | 4.0 MB | 6.3 MB | 30 MB, and 32 MB of log |
+| Wakes when nothing is asked | never | never | never | nine or ten times a second |
+
+For the two embedded columns, memory when idle is of a small program
+that holds the database open, and the rows after it are of the whole
+benchmark process, its client included; the two servers' leave their
+clients out. SQLite is the smaller on disk and in an application's
+binary, and cheaper for a transaction's statements. It held three times
+the memory this database did: each of its connections has a page cache
+of its own, where this database has one cache with one budget.
+`docs/PERFORMANCE.md`, "Footprint", has how each figure was taken.
+
 ## Layout
 
 ```text
 protocol/   values, expressions, queries, the wire format
             fixtures/vectors.json   golden vectors: messages and their bytes
-client/     the client Rust applications depend on (`database-client`)
-clients/    typescript/       the same client for Node, on node:net alone
+clients/    rust/             the client Rust applications depend on (`hoie-database-client`)
+            typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
 engine/     pages, trees, the log, transactions, query execution
-server/     the server and the `database` command
+server/     the server and the `database` command; `Embedded`, the same
+            without a network, for an application to hold (`hoie-database`)
+bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
+                             (`@hoie/database`, `hoie-database`); frames/, what both share
 bench/      the benchmark above
 deploy/     kubernetes/       a cluster on Kubernetes: servers, routers, the volume they share
 docs/       REQUIREMENTS.md   what the database has to do
@@ -171,20 +248,22 @@ docs/       REQUIREMENTS.md   what the database has to do
             PERFORMANCE.md    measurements, their causes, and options
             DURABILITY.md     what a commit survives, beside Postgres, fault by fault
             durability/       the script that makes those faults on both servers
+            RELEASING.md      publishing the packages: a release, its checks, a new package
 ```
 
 ## Building and testing
 
 ```sh
 cargo build --release          # target/release/database
-cargo build --release -p database-server --features tls   # the same, able to serve TLS: 2 MB larger
-cargo build --release -p database-server --features tls,cluster   # and able to be one of a cluster, or its router
+cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 1.7 MB larger
+cargo build --release -p hoie-database --features tls,cluster   # and able to be one of a cluster, or its router
 cargo test                     # everything: minutes to build, seconds to run
-cargo test --workspace --features database-server/tls,database-bench/tls   # and with TLS
-cargo test --workspace --features database-server/tls,database-server/cluster,database-bench/tls   # and as a cluster
-CRASH_SEEDS=2000 cargo test -p database-engine --test recovery   # a longer hunt
-PLAN_SEEDS=2000 cargo test --release -p database-engine --test planner   # the same for the choice of a way in
-FAULT_SCRIPTS=20 cargo test -p database-engine --test faults     # and another
+cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
+cargo test --workspace --features hoie-database/tls,hoie-database/cluster,database-bench/tls   # and as a cluster
+DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
+CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
+PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
+FAULT_SCRIPTS=20 cargo test -p hoie-database-engine --test faults     # and another
 ```
 
 The tests, by what they prove:
@@ -198,21 +277,24 @@ The tests, by what they prove:
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
+| `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time; a client in another language, handed its connections in place of sockets, is answered in the version of the protocol it greets with. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
-| `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole |
+| `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a database not woken by a role without its password, nor by a name no database could have; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole |
 | `server/tests/moving.rs` | a database moved between two servers that share nothing: a held database takes no write by any way one comes, and reads go on; a database moves with its rows, counters, roles and password; writers that load a database through its move lose nothing they were told was committed and find nothing they were not; a move that fails leaves both servers as they were; a moved database is still in the archive of the server it left |
 | `server/tests/moving_tls.rs` | one certificate for every server and every database's name; `database move` between two servers that require TLS; the router sending a TLS connection on by the name it asks for, without ending it |
 | `server/tests/no_cluster.rs` | a server built without the feature does not start as one of a cluster, and answers the requests of one by saying so |
 | `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see. A copy of the data file's header damaged at rest loses nothing; a panic inside a commit, or at any operation of a checkpoint, stops the database and a restart holds every commit |
-| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age |
+| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age. With `cluster`: a database let go is whole in the archive and in the file its server kept, and is the one that was held, never another that took its name meanwhile |
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |
+| in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
-| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`) |
+| `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by `@hoie/database` or `hoie-database`, but for what only a server has |
+| `bindings/node/test`, `bindings/python/tests` | the packages `@hoie/database` and `hoie-database`: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |
 
 ## Running
 

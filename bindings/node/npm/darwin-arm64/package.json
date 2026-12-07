@@ -1,0 +1,24 @@
+{
+  "name": "@hoie/database-darwin-arm64",
+  "version": "0.1.4",
+  "description": "The native module of @hoie/database for macOS on Apple silicon",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hoiekim/database.git",
+    "directory": "bindings/node/npm/darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "main": "hoie-database.darwin-arm64.node",
+  "files": [
+    "hoie-database.darwin-arm64.node"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}

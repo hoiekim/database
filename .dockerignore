@@ -2,4 +2,6 @@ target
 .git
 .claude
 docs
-clients
+clients/typescript
+clients/python
+bindings

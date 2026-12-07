@@ -61,6 +61,11 @@ pub struct Record {
     pub note: Vec<u8>,
     /// The database was dropped: the name is free.
     pub dropped: bool,
+    /// The roles of the database and what each one's password is known
+    /// by, as the database's own files keep them, when no server has it:
+    /// so that a connection as a role is held to its password before
+    /// anything is read from the archive.
+    pub roles: Vec<(String, Vec<u8>)>,
     /// The server that had it last and kept its file, when no server
     /// has it: that one has it back at once, and is asked first.
     pub last: String,
@@ -76,7 +81,11 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 
 impl Record {
     fn text(&self) -> String {
-        format!("node {}\nloaded {}\nhistory {}\nnote {}\ndropped {}\nlast {}\n", self.node, self.loaded as u8, self.history, hex(&self.note), self.dropped as u8, self.last)
+        let mut text = format!("node {}\nloaded {}\nhistory {}\nnote {}\ndropped {}\nlast {}\n", self.node, self.loaded as u8, self.history, hex(&self.note), self.dropped as u8, self.last);
+        for (role, secret) in &self.roles {
+            text.push_str(&format!("role {role} {}\n", hex(secret)));
+        }
+        text
     }
 
     fn parse(epoch: u64, text: &str) -> Option<Record> {
@@ -92,6 +101,11 @@ impl Record {
                 "dropped" => record.dropped = value == "1",
                 "last" => {
                     record.last = value.to_string();
+                    continue;
+                }
+                "role" => {
+                    let (role, secret) = value.split_once(' ')?;
+                    record.roles.push((role.to_string(), unhex(secret)?));
                     continue;
                 }
                 // What a later build wrote, and this one does not need.
@@ -110,6 +124,15 @@ pub struct Catalog {
 }
 
 static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
+
+/// How many records of a database stay behind its newest. One would do
+/// for reading. The rest are what makes the hard link a decision: a
+/// server that read a record and then took its time (restoring a large
+/// database, say) must find the next name taken if anyone decided
+/// meanwhile, and it does for as long as that record is still there.
+/// Beyond that many decisions behind, its link succeeds on a name that
+/// was freed, and is undone for the record before it being gone.
+const KEPT: u64 = 64;
 
 fn file_name_of(node: &str) -> String {
     node.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
@@ -179,15 +202,36 @@ impl Catalog {
         let _ = std::fs::remove_file(&temporary);
         match linked {
             Ok(()) => {
-                let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
-                // The record before the one replaced is nobody's to read.
-                if after > 1 {
-                    let _ = std::fs::remove_file(dir.join((after - 1).to_string()));
+                // A name is also free when its record was removed for its
+                // age, and whoever links such a name has decided nothing:
+                // the cluster is many records on. The record before it
+                // tells the two apart, since records go oldest first.
+                if after > 0 && !dir.join(after.to_string()).exists() {
+                    let _ = std::fs::remove_file(dir.join((after + 1).to_string()));
+                    return Ok(false);
                 }
+                let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
+                self.prune(&dir, after + 1);
                 Ok(true)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Removes the records of a database that are `KEPT` or more behind
+    /// its `newest`, the oldest first, and stops at the first that will
+    /// not go: so that a record is never there while one before it,
+    /// that was to go, is still there. `swap` rests on that.
+    fn prune(&self, dir: &Path, newest: u64) {
+        let Some(until) = newest.checked_sub(KEPT) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut old: Vec<u64> = entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).filter(|epoch| *epoch <= until).collect();
+        old.sort_unstable();
+        for epoch in old {
+            if std::fs::remove_file(dir.join(epoch.to_string())).is_err() {
+                return;
+            }
         }
     }
 
@@ -273,13 +317,39 @@ impl Activity {
     }
 }
 
+/// The turn to attach or detach one database, given up when dropped.
+struct Turn<'a> {
+    cluster: &'a Cluster,
+    name: String,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        drop(self.held.take());
+        let Some(lock) = self.lock.take() else { return };
+        // Whoever waits for this turn took its lock from the map, under
+        // the map's own lock: with none but the map's and this one, the
+        // name is nobody's business, and its entry goes.
+        let mut turns = self.cluster.turns.lock().unwrap();
+        if Arc::strong_count(&lock) == 2 {
+            turns.remove(&self.name);
+        }
+    }
+}
+
 impl Cluster {
     pub fn open(config: &ClusterConfig) -> io::Result<Cluster> {
         Ok(Cluster { catalog: Catalog::open(&config.dir)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false) })
     }
 
-    fn turn(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.turns.lock().unwrap().entry(name.to_string()).or_default().clone()
+    /// Waits for the turn to attach or detach `name`. An entry is kept
+    /// for a name only while somebody has its turn or waits for it.
+    async fn turn(&self, name: &str) -> Turn<'_> {
+        let lock = self.turns.lock().unwrap().entry(name.to_string()).or_default().clone();
+        let held = lock.clone().lock_owned().await;
+        Turn { cluster: self, name: name.to_string(), lock: Some(lock), held: Some(held) }
     }
 
     /// Notes a use of a database this server has, and returns what
@@ -313,7 +383,16 @@ impl Cluster {
                     }
                     match detach(&state, &name).await {
                         Ok(()) => return,
-                        Err(e) if e.code == ErrorCode::NotFound => return,
+                        // Not here any more, and nobody said so to this
+                        // watch: what it watched is forgotten, so that
+                        // the database is watched anew if it comes back.
+                        Err(e) if e.code == ErrorCode::NotFound => {
+                            let mut uses = cluster.uses.lock().unwrap();
+                            if uses.get(&name).is_some_and(|now| Arc::ptr_eq(now, &watched)) {
+                                uses.remove(&name);
+                            }
+                            return;
+                        }
                         // It stays, and is looked at again.
                         Err(e) => eprintln!("database: cluster: {name:?} was idle and could not be let go: {}", e.message),
                     }
@@ -337,12 +416,30 @@ impl Cluster {
 /// not woken by whoever does not hold its password; a role's password
 /// is in the database itself, and is checked once it is here.
 pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<()> {
-    let name = database.split(database_protocol::message::ROLE_SEPARATOR).next().unwrap_or_default();
-    if name.is_empty() || state.engine.database(name).is_ok() {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    let (name, role) = match database.split_once(database_protocol::message::ROLE_SEPARATOR) {
+        Some((name, role)) => (name, Some(role)),
+        None => (database, None),
+    };
+    // A name that could be no database's, or the name of one that is
+    // here: the greeting is answered as on any server. Nothing is kept
+    // or waited for on the word of a peer that has proved nothing.
+    if name.is_empty() || database_engine::engine::check_database_name(name).is_err() || state.engine.database(name).is_ok() {
         return Ok(());
     }
-    let as_role = name.len() != database.len();
-    attach(state, name, Some((password, as_role)), false).await
+    let (catalog, known) = (cluster.catalog.clone(), name.to_string());
+    let Some(record) = blocking(move || catalog.read(&known)).await?.map_err(io_error)? else { return Ok(()) };
+    // Before a turn is taken, a record written or anything read from
+    // the archive: the password, against what the record holds of it.
+    let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
+    let proved = match role {
+        None => crate::access::matches(Some(&record.note), password),
+        Some(role) => crate::access::matches(record.roles.iter().find(|(name, _)| name == role).map(|(_, secret)| secret.as_slice()), password),
+    };
+    if !admin && !proved {
+        return Err(denied());
+    }
+    attach(state, name, true, false).await
 }
 
 fn denied() -> DbError {
@@ -350,22 +447,26 @@ fn denied() -> DbError {
 }
 
 /// Has the named database on this server, restoring it from the archive
-/// if it is not. With `force`, also when the record gives it to another
+/// if it is not. `greeting` says the asker is a connection that has
+/// shown its password (`admit`), and is told nothing an administrator
+/// would be of a database that is not there. With `force`, also when the record gives it to another
 /// server.
-pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&str, bool)>, force: bool) -> DbResult<()> {
+pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force: bool) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
-    let turn = cluster.turn(name);
-    let _turn = turn.lock().await;
+    if database_engine::engine::check_database_name(name).is_err() {
+        return Err(DbError::not_found(format!("no database {name:?}")));
+    }
+    let _turn = cluster.turn(name).await;
     if state.engine.database(name).is_ok() {
         return Ok(());
     }
     if cluster.stopping.load(Ordering::Relaxed) {
         return Err(DbError::new(ErrorCode::Unavailable, "this server is stopping; reconnect"));
     }
-    let (work, name, password) = (state.clone(), name.to_string(), password.map(|(password, as_role)| (password.to_string(), as_role)));
+    let (work, name) = (state.clone(), name.to_string());
     blocking(move || {
         let state = work;
-        let unknown = || if password.is_some() { denied() } else { DbError::not_found(format!("no database {name:?}")) };
+        let unknown = || if greeting { denied() } else { DbError::not_found(format!("no database {name:?}")) };
         let cluster = state.cluster.as_ref().unwrap();
         // Until the record gives the database to this server.
         let mut record = None;
@@ -392,13 +493,6 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&st
             }
         }
         let Some(record) = record else { return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands; reconnect"))) };
-        // Before anything is read from the archive.
-        if let Some((password, as_role)) = &password {
-            let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
-            if !admin && !as_role && !crate::access::matches(Some(&record.note), password) {
-                return Err(denied());
-            }
-        }
         if record.history.is_empty() {
             // Created, and its server died before it had a history.
             return Err(unknown());
@@ -437,8 +531,10 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, password: Option<(&st
 /// are answered `Unavailable` at their next request, and connect again.
 pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
-    let turn = cluster.turn(name);
-    let _turn = turn.lock().await;
+    if database_engine::engine::check_database_name(name).is_err() {
+        return Err(DbError::not_found(format!("no database {name:?}")));
+    }
+    let _turn = cluster.turn(name).await;
     let (work, name) = (state.clone(), name.to_string());
     blocking(move || let_go(&work, &name, true)).await?
 }
@@ -457,7 +553,10 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     // again, and a request still reading it must find it as it was.
     let read_now = cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
     let keep = record && size <= cluster.warm && !read_now;
-    let gone = db.settle(version).and_then(|()| state.engine.detach_database(name, keep));
+    // What each role's password is known by, for the record: read now,
+    // while the database is here to be read and takes no more changes.
+    let roles: Vec<(String, Vec<u8>)> = db.begin_read().catalog().roles.values().map(|role| (role.name.clone(), role.secret.clone())).collect();
+    let gone = db.settle(version).and_then(|()| state.engine.detach_database(&db, keep));
     let history = match gone {
         Ok(history) => history,
         Err(e) => {
@@ -478,7 +577,7 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     }
     match cluster.catalog.read(name).map_err(io_error)? {
         Some(now) if now.node == cluster.node => {
-            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, last: if keep { cluster.node.clone() } else { String::new() } };
+            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() } };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -547,7 +646,7 @@ pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
         let history = state.engine.history_of(&name).unwrap_or_default();
         let note = state.access.lock().unwrap().note(&name);
         let now = cluster.catalog.newest(&name).map_err(io_error)?;
-        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, last: String::new() };
+        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: Vec::new(), last: String::new() };
         match now {
             Some(now) if !now.dropped && now.node == cluster.node => {
                 if now.history != history || now.note != note || !now.loaded {
@@ -580,7 +679,7 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, last: String::new() };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new() };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
 }
 
@@ -621,7 +720,8 @@ pub(crate) fn set_password_elsewhere(state: &Arc<State>, name: &str, password: &
     if !now.node.is_empty() {
         return Err(elsewhere(name, &now.node));
     }
-    let changed = Record { note: crate::access::secret(password), ..now.clone() };
+    let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
+    let changed = Record { note, ..now.clone() };
     if !cluster.catalog.swap(name, now.epoch, &changed).map_err(io_error)? {
         return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing hands: try again")));
     }
@@ -703,11 +803,64 @@ mod tests {
         assert!(catalog.all().unwrap().is_empty());
         assert!(catalog.swap("shop", 3, &first).unwrap());
         assert_eq!(catalog.all().unwrap().len(), 1);
-        // Nothing is left behind but the newest record and the one before.
-        let files: Vec<String> = std::fs::read_dir(dir.join("db/shop")).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().to_string()).collect();
-        assert_eq!(files.len(), 2, "{files:?}");
         // A name that is no database's is no path.
         assert_eq!(catalog.read("../nodes").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O16: a link decides only while the record it follows is there.
+    // Records go for their age, and a name freed so is nobody's to take:
+    // whoever read a record long ago and links the one after it has
+    // decided nothing, and is told so.
+    #[test]
+    fn a_record_many_decisions_old_is_not_followed() {
+        let (catalog, dir) = catalog();
+        let record = |node: &str| Record { node: node.into(), ..Record::default() };
+        for epoch in 0..4 {
+            assert!(catalog.swap("shop", epoch, &record("a:1")).unwrap());
+        }
+        // A few behind: the name is taken, as ever.
+        assert!(!catalog.swap("shop", 1, &record("late:1")).unwrap());
+        // Far behind: the records it read and the one after are gone.
+        for epoch in 4..(KEPT * 3) {
+            assert!(catalog.swap("shop", epoch, &record("a:1")).unwrap());
+        }
+        let newest = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(newest.epoch, KEPT * 3);
+        for after in [1, 2, 3, KEPT, KEPT * 2 - 1] {
+            assert!(!catalog.swap("shop", after, &record("late:1")).unwrap(), "after record {after}");
+            assert_eq!(catalog.read("shop").unwrap().unwrap(), newest, "and nothing is changed by it");
+        }
+        // What is kept is bounded, and unbroken from the newest back.
+        let mut kept: Vec<u64> = std::fs::read_dir(dir.join("db/shop")).unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ((KEPT * 2 + 1)..=(KEPT * 3)).collect::<Vec<_>>());
+        // The first record after a name was never used has none before it.
+        assert!(catalog.swap("blog", 0, &record("a:1")).unwrap());
+        assert!(!catalog.swap("blog", 0, &record("b:1")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // What a peer can make a server keep by naming databases: nothing. A
+    // turn's entry is there only while it is held or waited for.
+    #[tokio::test]
+    async fn a_turn_leaves_nothing_behind() {
+        let (catalog, dir) = catalog();
+        let cluster = Cluster::open(&ClusterConfig::new(catalog.dir(), "a:1")).unwrap();
+        for n in 0..100 {
+            let _turn = cluster.turn(&format!("name-{n}")).await;
+            assert_eq!(cluster.turns.lock().unwrap().len(), 1);
+        }
+        assert!(cluster.turns.lock().unwrap().is_empty());
+        // Held by one and waited for by another: kept until both are done.
+        let first = cluster.turn("shop").await;
+        let waiting = cluster.turn("shop");
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut waiting).await.is_err());
+        drop(first);
+        assert_eq!(cluster.turns.lock().unwrap().len(), 1);
+        drop(waiting.await);
+        assert!(cluster.turns.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

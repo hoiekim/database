@@ -56,13 +56,15 @@ impl Session {
         // change before the insert's turn comes, words were cut for
         // nothing, and the rows are cut as they are written.
         let catalog = db.begin_read().catalog().clone();
-        let Some(ahead) = tokio::task::block_in_place(|| fts::cut_ahead(&catalog, insert)) else { return Err(request) };
+        let Some(ahead) = in_place(|| fts::cut_ahead(&catalog, insert)) else { return Err(request) };
         drop(catalog);
         // Described only where slow statements are logged at all.
         let described = self.state.config.slow_statement.map(|_| shape(&request, self.state.config.plan));
         let Request::Insert(insert) = *request else { unreachable!("seen above to be an insert") };
         self.read = Read::default();
-        let answer = self.loaded(db, insert, ahead, deadline).await;
+        // Behind a pointer: every request passes through here, and all
+        // but a bulk load's would otherwise be given room for one.
+        let answer = Box::pin(self.loaded(db, insert, ahead, deadline)).await;
         self.slow(started, || described.unwrap_or_default());
         Ok(answer.unwrap_or_else(|e| vec![Response::Error(e)]))
     }
@@ -73,11 +75,10 @@ impl Session {
         let writing = db.clone();
         // The insert and its words come back with the outcome, to be
         // taken apart here and not while the turn is held.
-        let ((result, version, read), _insert, _ahead) = blocking(move || {
+        let ((result, version, read), _insert, _ahead) = in_place(move || {
             let outcome = write(&writing, &insert, &ahead, deadline, wait);
             (outcome, insert, ahead)
-        })
-        .await?;
+        });
         drop(turn);
         self.read = read;
         durable(&db, version).await?;

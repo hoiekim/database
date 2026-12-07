@@ -1,6 +1,6 @@
 """The Python client for the database server.
 
-    from database_client import *
+    from hoie_database_client import *
 
     db = Client.connect("database://shop:secret@database:5454")
     db.create_table_if_not_exists(
@@ -73,11 +73,11 @@ from .builders import (
 )
 from .client import Admin, Client, Db, LockGuard, Row, Rows, Transaction
 from .codec import MAX_FRAME, PROTOCOL_VERSION
-from .conn import DEFAULT_PORT, Config, Tls
+from .conn import DEFAULT_PORT, Config, Connector, Tls, Transport
 from .errors import DbError, ErrorCode
 from .values import Date, Json, Timestamp
 
-__version__ = "0.1.0"
+__version__ = "0.1.4"
 
 __all__ = [
     "ALL",
@@ -89,6 +89,7 @@ __all__ = [
     "CmpOp",
     "ColumnDef",
     "Config",
+    "Connector",
     "DEFAULT_PORT",
     "Date",
     "Db",
@@ -118,6 +119,7 @@ __all__ = [
     "Timestamp",
     "Tls",
     "Transaction",
+    "Transport",
     "TxnKind",
     "Type",
     "Update",

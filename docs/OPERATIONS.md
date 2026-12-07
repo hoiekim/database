@@ -108,15 +108,15 @@ connections in the clear.
 half as large again, so an ordinary build is without it:
 
 ```sh
-cargo build --release -p database-server --features tls
+cargo build --release -p hoie-database --features tls
 docker build --build-arg FEATURES=tls -t database .
 ```
 
 A server built without it, and given a certificate, does not start: it
 says `this server was built without TLS` and how it is built with, and
 does not serve in the clear what it was asked to encrypt. The same
-feature is the Rust client's (`database-client = { features = ["tls"]
-}`), which without it refuses a URL that asks for TLS; the TypeScript
+feature is the Rust client's (`hoie-database-client = { version = "0.1", features =
+["tls"] }`), which without it refuses a URL that asks for TLS; the TypeScript
 and Python clients use their platform's TLS and are always able.
 
 ```sh
@@ -255,7 +255,7 @@ It is a build of its own, as TLS is, and a server on its own has none
 of it:
 
 ```sh
-cargo build --release -p database-server --features cluster        # or tls,cluster
+cargo build --release -p hoie-database --features cluster        # or tls,cluster
 docker build --build-arg FEATURES=tls,cluster -t database:tls-cluster .
 ```
 
@@ -360,11 +360,19 @@ it goes. What it may do there is decided by the greeting, at the
 server, as ever.
 
 **A database is not woken by whoever does not hold its password.** The
-router gives it to a server without knowing who asks; the server
-checks the greeting's password against the hash in the catalog before
-it reads anything from the archive. (A role's password is in the
-database itself, and is checked once it is there: a connection as a
-role wakes the database it names.)
+router gives it to a server without knowing who asks, which costs one
+record in the catalog and nothing else. The server then checks the
+greeting's password before it takes any other step: the database's own
+against the hash in the catalog's record, and a role's against what
+that role's password is known by, which the record holds for as long as
+the database is in the archive. A greeting that fails is refused as on
+any server, with nothing read from the archive and nothing kept for it.
+
+One case is narrower than it need be. If a server died after a
+database's files had gone from it and before the catalog said so, the
+record has no roles in it, or stale ones: a connection as a role is
+then refused until a connection with the database's own password, or
+the administrator's, has woken it.
 
 ### Administering it
 
@@ -541,7 +549,7 @@ whole cluster dump each server, or attach what is asleep first.
   promises the catalog needs is taken from its documentation and was
   not seen. Before trusting a cluster on one, run the tests' own
   check on it: sixteen processes linking the same name, of which one
-  must succeed (`cargo test -p database-server --features cluster
+  must succeed (`cargo test -p hoie-database --features cluster
   a_record_is_replaced`, with `TMPDIR` on the mount).
 - **Against the Kubernetes 1.34 schemas**: `database.yaml` is valid.
 - **Not on a Kubernetes cluster.** The manifests have not been applied
@@ -1229,16 +1237,18 @@ shows how much it is and how much of it is free. The rest comes from
 the C library, which keeps a pool for each thread. Every few seconds
 while requests arrive, and as large requests are answered, the server
 hands memory that is free in either back to the system, all but 4 MB of
-the pages'. With the default cache and one database being loaded, then,
+the pages'; once more after the last request, and then it does not look
+again until the next one. With the default cache and one database being loaded, then,
 the bound is about 56 MB for pages (32 + 4 + 4 + 8 + 8), about 12 MB for
 large requests, 20 to 30 MB that the C library keeps, and a few
 megabytes of code and thread stacks: about 100 MB.
 
-An idle server with nothing cached holds about 4 MB; one built with
-TLS about 5 MB, and about 6 MB once it serves it; each open connection adds 22 kB, or 30 kB under TLS
-(`PERFORMANCE.md`, "What TLS costs"). Under the
-benchmark's load (`bench/`) it holds 45 to 50 MB once the load has
-passed, and at most 81 to 87 MB while four connections load megabyte
+An idle server with nothing cached holds under 4 MB; one built with
+TLS under 5 MB, and 5.3 MB once it serves it; each open connection adds
+12 kB, or 20 kB under TLS (`PERFORMANCE.md`, "Footprint" and "What TLS
+costs"). Under the benchmark's load (`bench/`) it holds 35 to 55 MB
+once the load has passed, and at most 86 to 92 MB while four
+connections load megabyte
 statements into a table with a full-text index (112 to 131 MB before
 pages were kept apart, 150 to 171 MB before large requests shared a
 budget): about 50 MB for pages, 10 to 15 MB of requests and their log

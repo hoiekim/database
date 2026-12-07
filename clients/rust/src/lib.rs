@@ -1,7 +1,7 @@
 //! The client for the database server.
 //!
 //! ```ignore
-//! use database_client::*;
+//! use hoie_database_client::*;
 //!
 //! let db = Client::connect_url("database://shop:secret@database:5454").await?;
 //! db.create_table_if_not_exists(
@@ -32,6 +32,7 @@ mod config;
 mod conn;
 #[cfg(feature = "tls")]
 mod connector;
+mod local;
 mod row;
 mod tls;
 
@@ -39,6 +40,7 @@ pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, RoleR
 #[cfg(feature = "cluster")]
 pub use client::{move_database, Held};
 pub use config::{Config, DEFAULT_PORT};
+pub use local::{Answer, Local, LocalConn};
 pub use row::{FromRow, Row, Rows};
 pub use tls::{Tls, Trust};
 

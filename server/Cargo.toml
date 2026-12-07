@@ -1,24 +1,30 @@
 [package]
-name = "database-server"
-description = "The database server and its command line: serve, dump, restore, check"
+name = "hoie-database"
+description = "A small database with a typed client and no SQL: held in the application's process, or served over TCP by its command line"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/hoiekim/database"
+homepage = "https://github.com/hoiekim/database/tree/main/server#readme"
+readme = "README.md"
+keywords = ["database", "embedded"]
+categories = ["database-implementations", "database"]
+include = ["/src", "/README.md", "/LICENSE"]
 
 [[bin]]
 name = "database"
 path = "src/main.rs"
 
 [lib]
-name = "database_server"
+name = "hoie_database"
 path = "src/lib.rs"
 
 # TLS on the TCP port, and in the commands that reach the server. Off
 # unless asked for: it makes the binary more than half as large again,
 # and a server on a private network has no use for it.
 #
-#   cargo build --release -p database-server --features tls
+#   cargo build --release -p hoie-database --features tls
 [features]
 tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
 # A server that is one of several, and the router in front of them:
@@ -27,13 +33,13 @@ tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
 # servers. Off unless asked for: a server on its own has no use for any
 # of it, and is then the code and the size it was.
 #
-#   cargo build --release -p database-server --features cluster
+#   cargo build --release -p hoie-database --features cluster
 cluster = ["database-engine/cluster", "database-client/cluster"]
 
 [dependencies]
-database-protocol = { path = "../protocol" }
-database-engine = { path = "../engine" }
-database-client = { path = "../client" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
+database-engine = { package = "hoie-database-engine", path = "../engine", version = "0.1.4" }
+database-client = { package = "hoie-database-client", path = "../clients/rust", version = "0.1.4" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

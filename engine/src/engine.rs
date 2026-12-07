@@ -63,6 +63,38 @@ impl Due {
     }
 }
 
+/// How the databases tell the checkpointing thread that one of them may
+/// have a checkpoint to wait for where it had none: its first commit
+/// since the last one, or something its archive refused. Between two
+/// such moments no checkpoint comes due that the thread does not already
+/// wait for, and with none to wait for it sleeps until it is told: a
+/// server nobody writes to wakes for nothing. Theirs and the engine's
+/// both, and holds neither.
+#[derive(Default)]
+struct Stir {
+    /// Whether some database has said so since the thread last looked.
+    said: Mutex<bool>,
+    wake: Condvar,
+    /// How many times the thread has looked at the databases.
+    looks: AtomicU64,
+}
+
+impl Stir {
+    fn say(&self) {
+        *self.said.lock().unwrap() = true;
+        self.wake.notify_one();
+    }
+}
+
+/// How often the checkpointing thread looks at the databases while one
+/// of them has a checkpoint to wait for: what makes one due is then the
+/// passing of time.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
+
+/// How often histories that ended long ago go from the archive: seldom,
+/// since it reads the archive's directory.
+const FORGET_EVERY: Duration = Duration::from_secs(600);
+
 // ------------------------------------------------ giving way to requests
 
 /// A merge that only tidied up, and held up requests while it ran, is
@@ -158,7 +190,7 @@ struct Inner {
     dbs: Mutex<HashMap<String, Arc<Database>>>,
     next_store: AtomicU32,
     stopping: Mutex<bool>,
-    wake: Condvar,
+    stir: Arc<Stir>,
     due: Arc<Due>,
     /// Held while a database is restored from the archive: one at a
     /// time.
@@ -208,15 +240,20 @@ impl Inner {
         options
     }
 
-    /// Takes a database into the engine's care: the merging of its
-    /// full-text segments is left to the engine's thread from here on.
-    /// The thread looks at it once now: segments left due when the
-    /// engine last stopped, with a merge given up on or not yet begun,
-    /// are merged without waiting for a write to make more due.
+    /// Takes a database into the engine's care: its checkpoints and
+    /// the merging of its full-text segments are left to the engine's
+    /// threads from here on. Each looks at it once now: segments left
+    /// due when the engine last stopped, with a merge given up on or
+    /// not yet begun, are merged without waiting for a write to make
+    /// more due, and what the archive refused as the database was
+    /// opened is offered it again in its time.
     fn adopt(&self, db: Arc<Database>) -> Arc<Database> {
         let due = self.due.clone();
         db.merge_beside(Box::new(move || due.say()));
         self.due.say();
+        let stir = self.stir.clone();
+        db.stir_with(Box::new(move || stir.say()));
+        self.stir.say();
         db
     }
 
@@ -333,7 +370,7 @@ impl Engine {
             dbs: Mutex::new(HashMap::new()),
             next_store: AtomicU32::new(1),
             stopping: Mutex::new(false),
-            wake: Condvar::new(),
+            stir: Arc::default(),
             due: Arc::new(Due { paused: AtomicBool::new(paused), ..Due::default() }),
             recovering: Mutex::new(()),
             _lock: lock,
@@ -361,28 +398,44 @@ impl Engine {
         }
         let background = inner.clone();
         // Histories that ended long ago go from the archive when the
-        // engine starts and about every ten minutes after: seldom,
-        // since it reads the archive's directory.
-        let mut looks = 0u32;
+        // engine starts and about every ten minutes after. Without an
+        // archive, or with one that keeps everything, there are none.
+        let forgets = background.options.db.archive.is_some() && !background.options.db.archive_keep.is_zero();
+        let mut forgot: Option<Instant> = None;
+        // Whether some database had a checkpoint to wait for when the
+        // thread last looked.
+        let mut pending = false;
         let checkpointer = std::thread::Builder::new().name("checkpointer".into()).spawn(move || loop {
-            if looks.is_multiple_of(2400) {
+            if forgets && forgot.is_none_or(|at| at.elapsed() >= FORGET_EVERY) {
                 // An archive that cannot be read now is read later.
                 let _ = background.forget_ended_histories();
+                forgot = Some(Instant::now());
             }
-            looks = looks.wrapping_add(1);
             {
-                // Told to stop before it first waited, it would otherwise
-                // sleep through the wake-up it was sent.
-                let stopping = background.stopping.lock().unwrap();
-                if *stopping {
+                // Looked at with what it waits on held: whoever stirs or
+                // stops the thread finds it either before this look or
+                // already waiting, and it sleeps through neither.
+                let mut said = background.stir.said.lock().unwrap();
+                if !*said && !*background.stopping.lock().unwrap() {
+                    let wait = match (pending, forgot) {
+                        (true, _) => Some(LOOK_EVERY),
+                        (false, Some(at)) => Some(FORGET_EVERY.saturating_sub(at.elapsed())),
+                        // Nothing to wait for but being told.
+                        (false, None) => None,
+                    };
+                    said = match wait {
+                        Some(wait) => background.stir.wake.wait_timeout(said, wait).unwrap().0,
+                        None => background.stir.wake.wait(said).unwrap(),
+                    };
+                }
+                if *background.stopping.lock().unwrap() {
                     return;
                 }
-                let (stopping, _) = background.wake.wait_timeout(stopping, Duration::from_millis(250)).unwrap();
-                if *stopping {
-                    return;
-                }
+                *said = false;
             }
+            background.stir.looks.fetch_add(1, Ordering::Relaxed);
             let dbs: Vec<Arc<Database>> = background.databases().values().cloned().collect();
+            pending = false;
             for db in dbs {
                 if db.checkpoint_due() {
                     // A failure marks the database failed; the next
@@ -391,6 +444,7 @@ impl Engine {
                     // database's checkpoints, and goes on to the others.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.checkpoint_when_due()));
                 }
+                pending |= db.checkpoint_pending();
             }
         })?;
         // Merges wait for a database to say that segments are due: an
@@ -492,7 +546,7 @@ impl Engine {
     /// Takes a database off this server and leaves all of it in the
     /// archive, as a history that has not ended: another server, or
     /// this one, restores it from there (`recover_database`) and carries
-    /// it on. Returns the history's name. The caller holds the database
+    /// it on. Returns the history's name. The caller holds `db`
     /// (`Database::hold`), so that nothing is committed between the
     /// checkpoint that hands the last of the log over and the files'
     /// going. Refused, with the database still here, if the archive did
@@ -503,9 +557,15 @@ impl Engine {
     /// to the byte, for as long as no server takes the history up: then
     /// `resume_database` has it back without reading the archive.
     #[cfg(feature = "cluster")]
-    pub fn detach_database(&self, name: &str, keep: bool) -> Result<String> {
+    pub fn detach_database(&self, db: &Arc<Database>, keep: bool) -> Result<String> {
         self.archive()?;
-        let db = self.database(name)?;
+        // The database the caller holds, and no other: the name may have
+        // been given to another since, which was never held, and whose
+        // commits are not this call's to hand over or to remove.
+        let name = db.name();
+        if !self.inner.databases().get(name).is_some_and(|now| Arc::ptr_eq(now, db)) {
+            return Err(Error::Db(DbError::not_found(format!("database {name:?} was dropped or replaced meanwhile"))));
+        }
         if db.has_failed() {
             return Err(Error::db(ErrorCode::Unavailable, format!("database {name:?} has stopped after a disk error, and is not handed over as it is: restart the server")));
         }
@@ -513,7 +573,7 @@ impl Engine {
         let Some((history, _)) = db.archive_progress() else {
             return Err(Error::db(ErrorCode::Internal, format!("database {name:?} has no history in the archive")));
         };
-        self.take(name, &db)?;
+        self.take(name, db)?;
         db.retire();
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
         if keep {
@@ -908,6 +968,14 @@ impl Engine {
         Ok(())
     }
 
+    /// How many times the checkpointing thread has looked at the
+    /// databases: for tests, which hold it to looking only while there
+    /// is something to look for.
+    #[doc(hidden)]
+    pub fn checkpointer_looks(&self) -> u64 {
+        self.inner.stir.looks.load(Ordering::Relaxed)
+    }
+
     /// Pages the shared cache holds, and how many it may.
     pub fn cache_usage(&self) -> (usize, usize) {
         (self.inner.cache.len(), self.inner.cache.capacity())
@@ -916,9 +984,10 @@ impl Engine {
     /// Stops the engine's two threads. A merge under way gives up.
     fn stop_checkpointer(&mut self) {
         *self.inner.stopping.lock().unwrap() = true;
-        self.inner.wake.notify_all();
-        // Told with what it waits on held, so that it is either before
-        // its look at `stopping` or already waiting.
+        // Each told with what it waits on held, so that it is either
+        // before its look at `stopping` or already waiting.
+        drop(self.inner.stir.said.lock().unwrap());
+        self.inner.stir.wake.notify_all();
         drop(self.inner.due.said.lock().unwrap());
         self.inner.due.wake.notify_all();
         for thread in [self.checkpointer.take(), self.merger.take()].into_iter().flatten() {
@@ -1100,6 +1169,54 @@ mod tests {
         engine.pause_merging(true);
         assert!(!db.merge_text_segments(&|| false).unwrap(), "nothing was left due");
         assert!(made() > 4, "{} merges were made", made());
+    }
+
+    // R-O5
+    #[test]
+    fn the_checkpointer_looks_only_while_a_database_has_a_checkpoint_to_wait_for() {
+        // A log of any length is a long one: a checkpoint is due as soon
+        // as something is committed.
+        let mut options = EngineOptions::default();
+        options.db.checkpoint_bytes = 0;
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), options, None).unwrap();
+        let db = engine.create_database("test").unwrap();
+        // Whether the thread has stopped looking: across four of the
+        // intervals at which it looks while it has something to wait
+        // for, it did not look once.
+        let sleeps = || {
+            let started = Instant::now();
+            loop {
+                let looks = engine.checkpointer_looks();
+                std::thread::sleep(4 * LOOK_EVERY);
+                if engine.checkpointer_looks() == looks {
+                    return true;
+                }
+                if started.elapsed() > Duration::from_secs(20) {
+                    return false;
+                }
+            }
+        };
+        assert!(sleeps(), "the checkpointer goes on looking at a database nothing was committed to");
+        let asleep = engine.checkpointer_looks();
+
+        // A commit wakes it, and the checkpoint the commit makes due is
+        // made without anything else being asked of the database.
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        let def = TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]);
+        txn.ddl(&Ddl::CreateTable { def, if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        // (Nothing is asserted of the database between the commit and
+        // the checkpoint: the thread was woken inside the commit, and may
+        // have made the checkpoint before this one runs again.)
+        let started = Instant::now();
+        while db.checkpoint_pending() {
+            assert!(started.elapsed() < Duration::from_secs(20), "a commit did not wake the checkpointer: {}", db.stats());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(engine.checkpointer_looks() > asleep);
+
+        // With that made there is nothing to wait for again.
+        assert!(sleeps(), "the checkpointer goes on looking after the last checkpoint was made");
     }
 
     // R-O2

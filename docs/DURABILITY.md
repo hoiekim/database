@@ -651,5 +651,5 @@ marked "before" are the same script with a binary built from
 
 The tests named above run with the rest (`cargo test`), and the longer
 hunts of `README.md` cover the changed code: `CRASH_SEEDS=2000 cargo
-test -p database-engine --test recovery`, `FAULT_SCRIPTS=20 cargo test
--p database-engine --test faults`.
+test -p hoie-database-engine --test recovery`, `FAULT_SCRIPTS=20 cargo test
+-p hoie-database-engine --test faults`.

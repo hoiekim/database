@@ -17,10 +17,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn a_server_built_without_cluster_is_not_one_of_several() {
     let dir = TempDir::new();
     let shared = TempDir::new();
-    let mut config = database_server::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
+    let mut config = hoie_database::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
     config.archive = Some(shared.path().join("archive"));
-    config.cluster = Some(database_server::ClusterConfig { dir: shared.path().join("cluster"), node: "127.0.0.1:1".into(), idle: Duration::ZERO, warm: 0 });
-    let refused = database_server::Server::start(config).await.err().expect("it does not start").to_string();
+    config.cluster = Some(hoie_database::ClusterConfig { dir: shared.path().join("cluster"), node: "127.0.0.1:1".into(), idle: Duration::ZERO, warm: 0 });
+    let refused = hoie_database::Server::start(config).await.err().expect("it does not start").to_string();
     assert!(refused.contains("built without `cluster`") && refused.contains("--features cluster"), "{refused}");
     assert!(!shared.path().join("cluster").exists(), "nothing of a cluster was made");
 

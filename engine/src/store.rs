@@ -190,6 +190,66 @@ struct Pins {
     counts: BTreeMap<u64, usize>,
 }
 
+/// A reader's hold on a version: see `Store::pin`. Given back with
+/// `Store::unpin`, once.
+#[derive(Debug)]
+pub struct Pin {
+    version: u64,
+    /// The slot that says so, or `NO_SLOT` for a hold kept in the map.
+    slot: u32,
+}
+
+impl Pin {
+    /// The version held. Whoever holds it may read that version and any
+    /// newer one: a page is freed by a version, for every version from
+    /// that one on, and is given out again only once the oldest version
+    /// held has reached it.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+}
+
+/// Where a reader says which version it holds, without a lock: zero, or
+/// one more than the version. Each has a cache line of its own, so that
+/// a thread that reads over and over writes to memory no other thread
+/// reads, but for whoever looks for the oldest hold (`Store::oldest`).
+#[repr(align(64))]
+struct PinSlot(AtomicU64);
+
+/// How many readers hold their version in a slot. One more takes the
+/// lock and is counted in the map, as every reader once was.
+const PIN_SLOTS: usize = 64;
+/// How many slots a reader tries, from its thread's own on, before that.
+const PIN_TRIES: usize = 4;
+const NO_SLOT: u32 = u32::MAX;
+
+/// The slot a thread tries first: threads take turns at the slots, eight
+/// apart, so that a thread with several readers open finds the next few
+/// free.
+fn near_slot() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static NEAR: usize = NEXT.fetch_add(8, Ordering::Relaxed) % PIN_SLOTS;
+    }
+    NEAR.try_with(|near| *near).unwrap_or(0)
+}
+
+/// Counts the times a page number was given out again, by any store of
+/// the process. A thread that keeps pages at hand between queries
+/// (`near.rs`) lets go of them all when this has moved: a number given
+/// out again will name another page.
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a page number has been given out again: see `REUSED`.
+pub(crate) fn reuses() -> u64 {
+    REUSED.load(Ordering::Acquire)
+}
+
+fn next_uid() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// How much a store keeps in memory outside the shared cache.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -211,7 +271,16 @@ pub struct Store {
     cache: Arc<PageCache>,
     mem: RwLock<Mem>,
     alloc: Mutex<Alloc>,
+    /// The readers that hold a version in the map, and the version new
+    /// readers hold: changed only with this lock held.
     pins: Mutex<Pins>,
+    /// `Pins::published` again, for a reader to look at without the lock.
+    published_now: AtomicU64,
+    /// The readers that hold a version without the lock.
+    slots: Box<[PinSlot]>,
+    /// Unlike any other store's of this process, at any time: what a
+    /// thread knows the pages it keeps at hand by.
+    uid: u64,
     /// Held while dirty pages are written out to leave memory: one such
     /// writing at a time, as `Mem::writing` is the set of one.
     writing_out: Mutex<()>,
@@ -524,6 +593,9 @@ impl Store {
                 meta: meta.clone(),
             }),
             pins: Mutex::new(Pins { published: meta.version, counts: BTreeMap::new() }),
+            published_now: AtomicU64::new(meta.version),
+            slots: (0..PIN_SLOTS).map(|_| PinSlot(AtomicU64::new(0))).collect(),
+            uid: next_uid(),
             writing_out: Mutex::new(()),
             limits,
             failed: AtomicBool::new(false),
@@ -538,6 +610,11 @@ impl Store {
 
     pub fn meta(&self) -> Meta {
         self.alloc.lock().unwrap().meta.clone()
+    }
+
+    /// What tells this store from every other the process has had.
+    pub(crate) fn uid(&self) -> u64 {
+        self.uid
     }
 
     /// Reads the data file's bytes as they lie, for a copy of it.
@@ -630,7 +707,11 @@ impl Store {
     fn take_page(&self, lent: bool) -> PageId {
         let mut alloc = self.alloc.lock().unwrap();
         let id = match alloc.free.pop() {
-            Some(id) => id,
+            Some(id) => {
+                // Before anyone can be shown the page it will name.
+                REUSED.fetch_add(1, Ordering::AcqRel);
+                id
+            }
             None => {
                 let id = alloc.next_page;
                 alloc.next_page += 1;
@@ -664,43 +745,75 @@ impl Store {
 
     /// Holds the published version for a reader: pages it can reach are
     /// kept until `unpin`.
-    pub fn pin(&self) -> u64 {
+    ///
+    /// Taken without a lock, by the rule a hazard pointer is: the reader
+    /// writes the version it saw into a slot of its own and looks again.
+    /// If the version is still the published one, whoever looks for the
+    /// oldest hold from now on finds the slot; and whoever looked before
+    /// it was written read the published version before that (`oldest`),
+    /// which was then no newer than this one. If the version has moved
+    /// on, the hold may have been missed: it is made again on the new
+    /// one. Every one of these reads and writes is ordered with the
+    /// others (`SeqCst`): the argument is about which came first.
+    pub fn pin(&self) -> Pin {
+        let first = near_slot();
+        for attempt in 0..PIN_TRIES {
+            let at = (first + attempt) % PIN_SLOTS;
+            let slot = &self.slots[at].0;
+            let mut version = self.published_now.load(Ordering::SeqCst);
+            if slot.compare_exchange(0, version + 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                // Another reader's, of this thread or of one that shares
+                // the slot.
+                continue;
+            }
+            loop {
+                let now = self.published_now.load(Ordering::SeqCst);
+                if now == version {
+                    return Pin { version, slot: at as u32 };
+                }
+                version = now;
+                slot.store(version + 1, Ordering::SeqCst);
+            }
+        }
         let mut pins = self.pins.lock().unwrap();
         let version = pins.published;
         *pins.counts.entry(version).or_insert(0) += 1;
-        version
+        Pin { version, slot: NO_SLOT }
     }
 
-    pub fn unpin(&self, version: u64) {
-        // The oldest version still needed, if this reader was the last
-        // to hold back anything older.
-        let moved_on = {
+    pub fn unpin(&self, pin: Pin) {
+        if pin.slot == NO_SLOT {
             let mut pins = self.pins.lock().unwrap();
-            let oldest = pins.counts.keys().next().copied();
-            if let Some(count) = pins.counts.get_mut(&version) {
+            if let Some(count) = pins.counts.get_mut(&pin.version) {
                 *count -= 1;
                 if *count == 0 {
-                    pins.counts.remove(&version);
+                    pins.counts.remove(&pin.version);
                 }
             }
-            (oldest == Some(version) && !pins.counts.contains_key(&version)).then(|| pins.counts.keys().next().copied().unwrap_or(pins.published).min(pins.published))
-        };
-        // Every reader comes through here, and after a burst of writes
-        // pages wait that only a checkpoint will free: the allocator's
-        // lock is taken only when there is something to give back.
-        if moved_on.is_some_and(|oldest| oldest >= self.release_at.load(Ordering::Acquire)) {
+        } else {
+            self.slots[pin.slot as usize].0.store(0, Ordering::SeqCst);
+        }
+        // Every reader comes through here. Only one that was older than
+        // some page that waits can have been what the page waited for:
+        // the others take no lock and look at no other reader's slot.
+        // (A page that begins to wait just after this look is given back
+        // by the commit that freed it, when that is published: it finds
+        // this reader gone.)
+        let at = self.release_at.load(Ordering::SeqCst);
+        if pin.version < at && at != u64::MAX && self.oldest_needed() >= at {
             self.release();
         }
     }
 
     /// Makes `version` the one new readers see.
     pub fn publish(&self, version: u64) {
-        let oldest = {
+        {
             let mut pins = self.pins.lock().unwrap();
             pins.published = pins.published.max(version);
-            pins.counts.keys().next().copied().unwrap_or(pins.published).min(pins.published)
-        };
-        if oldest >= self.release_at.load(Ordering::Acquire) {
+            self.published_now.store(pins.published, Ordering::SeqCst);
+        }
+        let at = self.release_at.load(Ordering::SeqCst);
+        if at != u64::MAX && self.oldest_needed() >= at {
             self.release();
         }
     }
@@ -712,7 +825,19 @@ impl Store {
     /// The oldest version any reader, present or about to start, can see.
     fn oldest_needed(&self) -> u64 {
         let pins = self.pins.lock().unwrap();
-        pins.counts.keys().next().copied().unwrap_or(pins.published).min(pins.published)
+        // The published version first, and the slots after: a reader
+        // whose slot is written too late to be seen here looks at the
+        // published version after writing it, and so holds this one or
+        // a newer. The lock keeps the published version where it is
+        // meanwhile.
+        let mut oldest = pins.counts.keys().next().copied().unwrap_or(pins.published).min(pins.published);
+        for slot in self.slots.iter() {
+            let held = slot.0.load(Ordering::SeqCst);
+            if held != 0 {
+                oldest = oldest.min(held - 1);
+            }
+        }
+        oldest
     }
 
     /// Returns to the free list every freed page nothing can read any
@@ -769,7 +894,7 @@ impl Store {
     fn note_waiting(&self, alloc: &Alloc) {
         let readers = alloc.wait_readers.keys().next().copied().unwrap_or(u64::MAX);
         let checkpoint = alloc.wait_checkpoint.keys().next().copied().filter(|freed_at| *freed_at <= alloc.durable).unwrap_or(u64::MAX);
-        self.release_at.store(readers.min(checkpoint), Ordering::Release);
+        self.release_at.store(readers.min(checkpoint), Ordering::SeqCst);
     }
 
     // ------------------------------------------------------------ writers
@@ -849,7 +974,10 @@ impl Store {
         self.note_waiting(&alloc);
 
         let take = |alloc: &mut Alloc| match alloc.free.pop() {
-            Some(id) => id,
+            Some(id) => {
+                REUSED.fetch_add(1, Ordering::AcqRel);
+                id
+            }
             None => {
                 let id = alloc.next_page;
                 alloc.next_page += 1;

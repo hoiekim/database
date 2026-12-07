@@ -200,7 +200,7 @@ tag        u8         which request
 | 19 | Prepared | `id varint, statement opt(Request), params list(Value)` | What the statement answers. From version 3; see "Prepared statements" |
 | 20 | BeginWith | `kind u8, lock_wait_ms varint, statement Request` | What the statement answers. From version 3; see "Beginning with a statement" |
 | 21 | Batch | `items list(BatchItem)`, where `BatchItem` is `statement Request, expect opt(varint)` | One result per statement, or one `Error`. From version 3; see "Batches" |
-| 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7, a text. From version 4; see "Explain" |
+| 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7 or later, a text. From version 4; see "Explain" |
 
 In tags 19 to 22, a field of type `Request` is a request as this table
 gives it, without a `timeout_ms` of its own: its `u8` tag, then its
@@ -992,7 +992,8 @@ database's own password is answered `AccessDenied`.
 database, or about every database on an administering connection.
 "Any connection" is any that greeted with a database's own password or
 the administrator's: a role is answered `AccessDenied` to every `Admin`
-request.
+request. `CreateDatabase` and `SetPassword` refuse an empty `password`
+with `InvalidRequest`.
 
 ### Holding a database
 
@@ -1085,9 +1086,12 @@ password, or with the administrator's and that database; to a role
 inside one) and is answered when it is durable.
 
 - **CreateRole** makes a role with no rights. `AlreadyExists` if there
-  is one, unless `if_not_exists`, which then changes nothing.
+  is one, unless `if_not_exists`, which then changes nothing. An empty
+  `password` is `InvalidRequest`.
 - **DropRole** removes a role and its rights. `NotFound` unless
   `if_exists`.
+- **SetRolePassword** changes a role's password. `NotFound` if there is
+  no such role, and `InvalidRequest` when `password` is empty.
 - **Grant** adds rights: on `table`, or without one on every table of
   the database, those made later included. `NotFound` for a role or a
   table that is not there.
@@ -1120,7 +1124,7 @@ the role holds no right on it, the message does not name it.
 | Changes a unique key that another table points at | read on that table |
 | `CreateTable` | schema on every table; and read on each table a foreign key of it points at |
 | Any other schema change | schema on the table |
-| `Describe` | nothing: it lists the tables the role holds any right on |
+| `Describe` | nothing: it lists the tables the role holds any right on, leaving out foreign keys to tables it holds none on |
 | `Lock` | any right but read, on any table |
 
 A table that points at itself needs nothing more for that than the
@@ -1349,9 +1353,11 @@ of its bits, most significant first, so that NaN and the infinities can
 be written. The vectors cover every request and response, every kind of
 value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, and every error code, all of
-version 2. What versions 3 to 6 added has no vectors; "Requests of
-versions 3 and 4, byte by byte" below gives an example of each request,
-and of what version 7 added.
+version 2. What versions 3 to 8 added has no vectors. "Requests of
+versions 3 and 4, byte by byte" below gives an example of each request
+of those versions and of what version 7 added, and "A request of version
+6, byte by byte" one of version 6's. Version 8's three admin requests
+have no example.
 
 A client's tests should at least:
 
@@ -1364,7 +1370,7 @@ The vectors are of one version, and stay so when the crate moves to a
 later one: a later server must still read and write every message of
 this version as the file has it. To change what a version's messages
 are (which a released version never should): change `protocol/`, run
-`PROTOCOL_VECTORS=write cargo test -p database-protocol --test vectors`,
+`PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors`,
 and update this document and the clients until every test passes again.
 
 ## Two messages, byte by byte

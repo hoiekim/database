@@ -2,20 +2,35 @@
 // empty data directory and a free port, stopped and removed afterwards.
 //
 // The binary is `$DATABASE_BIN` if that is set, and otherwise
-// `target/debug/database` of this repository (`cargo build -p
-// database-server --features tls`, since the tests ask TLS of it). With
+// `target/debug/database` of this repository (`cargo build -p hoie-database
+// --features tls`, since the tests ask TLS of it). With
 // neither there, the tests that need a server
 // are skipped; with `DATABASE_BIN` set to something that is not there,
 // they fail, so that CI cannot pass by testing nothing.
+//
+// With `DATABASE_TEST_EMBEDDED` set there is no server: the same tests
+// run against a directory held in this process by the package `@hoie/database`,
+// built in `bindings/node` (`npm ci && npm run native` there), and the
+// tests about what only a server has are skipped.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { Client, type Config, type Tls, config } from "../src/index.js";
 import { REPOSITORY } from "./describe.js";
+
+export const EMBEDDED = Boolean(process.env.DATABASE_TEST_EMBEDDED);
+
+/** What the tests use of the package `@hoie/database`'s `Embedded`. */
+interface Held {
+  database(name: string, settings?: Partial<Config>): Promise<Client>;
+  admin(): Promise<Client>;
+  close(): Promise<void>;
+}
 
 export const ADMIN_PASSWORD = "admin-password";
 export const PASSWORD = "test-password";
@@ -50,6 +65,8 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 export class Server {
   private child!: ChildProcess;
+  /** With `DATABASE_TEST_EMBEDDED`, the directory that stands in for the server. */
+  private here: Held | null = null;
 
   private constructor(
     private readonly path: string,
@@ -65,6 +82,15 @@ export class Server {
   static async start(path: string, tls: "required" | "optional" | null = null): Promise<Server> {
     const server = new Server(path, mkdtempSync(join(tmpdir(), "database-typescript-test-")), await freePort(), tls);
     await server.run();
+    return server;
+  }
+
+  /** No server: the directory of one, held in this process by the package `@hoie/database`. */
+  static async hold(): Promise<Server> {
+    const embedded = join(REPOSITORY, "bindings", "node", "dist", "lib", "index.js");
+    const { open } = (await import(pathToFileURL(embedded).href)) as { open(path: string): Promise<Held> };
+    const server = new Server("", mkdtempSync(join(tmpdir(), "database-typescript-test-")), 0, null);
+    server.here = await open(join(server.dir, "data"));
     return server;
   }
 
@@ -110,11 +136,12 @@ export class Server {
 
   /** A client with the administrator's password, on no database. */
   admin(): Promise<Client> {
-    return Client.connect(this.config());
+    return this.here ? this.here.admin() : Client.connect(this.config());
   }
 
   /** A client on the named database, which is created if it is not there yet. */
   async client(database: string, settings: Partial<Config> = {}): Promise<Client> {
+    if (this.here) return this.here.database(database, settings);
     const admin = await this.admin();
     await admin.admin.createDatabaseIfNotExists(database, PASSWORD);
     admin.close();
@@ -152,7 +179,8 @@ export class Server {
   }
 
   async stop(): Promise<void> {
-    await this.stopProcess();
+    if (this.here) await this.here.close();
+    else await this.stopProcess();
     rmSync(this.dir, { recursive: true, force: true });
   }
 }

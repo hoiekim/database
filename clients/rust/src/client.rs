@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 use crate::conn::{Pool, PooledConn};
+use crate::local::Local;
 use crate::row::{Row, Rows};
 
 fn unexpected(what: &str) -> DbError {
@@ -198,9 +199,19 @@ pub trait Db: Sync {
     /// built on this.
     fn call(&self, request: Request) -> impl Future<Output = DbResult<Response>> + Send;
 
+    /// `call`, for a request that is behind a pointer already. A request
+    /// is some hundreds of bytes whatever it asks, and passes through
+    /// several hands on its way; the statements below are put behind a
+    /// pointer where they are made, and are handed on as that.
+    #[doc(hidden)]
+    fn call_boxed(&self, request: Box<Request>) -> impl Future<Output = DbResult<Response>> + Send {
+        async move { self.call(*request).await }
+    }
+
     /// Runs a query.
     fn query(&self, query: Query) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Query(query)).await?) }
+        let request = Box::new(Request::Query(query));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Runs a query that gives at most one row.
@@ -222,15 +233,18 @@ pub trait Db: Sync {
     /// Inserts rows. The result holds what `returning` asked for and, as
     /// `affected`, how many rows were inserted or updated.
     fn insert(&self, insert: Insert) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Insert(insert)).await?) }
+        let request = Box::new(Request::Insert(insert));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     fn update(&self, update: Update) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Update(update)).await?) }
+        let request = Box::new(Request::Update(update));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     fn delete(&self, delete: Delete) -> impl Future<Output = DbResult<Rows>> + Send {
-        async move { rows(self.call(Request::Delete(delete)).await?) }
+        let request = Box::new(Request::Delete(delete));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Runs a query and says what it made the server read, instead of
@@ -250,8 +264,8 @@ pub trait Db: Sync {
     /// in order: see `Prepared`. The result is what the statement gives
     /// when run as it is: a query's rows, or what a write returns.
     fn execute<V: Into<Value>>(&self, prepared: &Prepared, params: impl IntoIterator<Item = V>) -> impl Future<Output = DbResult<Rows>> + Send {
-        let request = prepared.run(params);
-        async move { rows(self.call(request).await?) }
+        let request = Box::new(prepared.run(params));
+        async move { rows(self.call_boxed(request).await?) }
     }
 
     /// Creates a table. An error if one of that name exists.
@@ -352,13 +366,36 @@ impl Client {
     /// Connects, checking the address and the password with one
     /// connection.
     pub async fn connect(config: Config) -> DbResult<Client> {
-        let client = Client { pool: Arc::new(Pool::new(config)) };
+        let client = Client::lazy(config);
         client.ping().await?;
         Ok(client)
     }
 
+    /// Builds a client without opening a connection. Connections are
+    /// opened on the first request, so a service can start while the
+    /// database is temporarily unreachable.
+    pub fn lazy(config: Config) -> Client {
+        Client { pool: Arc::new(Pool::new(config, None)) }
+    }
+
+    /// A client of a database that is in this process (`Local`), with
+    /// nothing to connect to: `hoie_database::Embedded` makes these.
+    /// Of `config`, what is about statements and transactions holds
+    /// (`statement_timeout`, `lock_wait`, `optimistic_runs`); what says
+    /// where a server is and how many connections to keep is not read.
+    pub fn local(local: Arc<dyn Local>, config: Config) -> Client {
+        Client { pool: Arc::new(Pool::new(config, Some(local))) }
+    }
+
     pub async fn connect_url(url: &str) -> DbResult<Client> {
         Client::connect(Config::from_url(url)?).await
+    }
+
+    /// Parses the URL and builds a client without opening a connection.
+    /// A malformed URL still fails here; network and authentication
+    /// errors wait for the first request.
+    pub fn lazy_url(url: &str) -> DbResult<Client> {
+        Ok(Client::lazy(Config::from_url(url)?))
     }
 
     pub fn config(&self) -> &Config {
@@ -435,7 +472,9 @@ impl Client {
     /// 2 unless set. While more than a third of this client's
     /// transactions conflict on their first run, a second such run would
     /// mostly conflict again, and a transaction that conflicts goes
-    /// straight to the write lock instead.
+    /// straight to the write lock instead; and only one transaction in
+    /// eight is then run beside the others at all, which is enough to
+    /// notice when the conflicts are over.
     ///
     /// The transaction begins on the server with its first statement, not
     /// when `work` is called: the two are sent as one request. What it
@@ -456,8 +495,12 @@ impl Client {
         Fut: Future<Output = Result<T, E>>,
         E: From<DbError>,
     {
+        // Where conflicts are the rule, a run beside the others mostly
+        // conflicts: a second such run is not made, and of the first
+        // runs only enough to notice when that is over.
+        let first = self.pool.first_run();
         for run in 0..self.pool.config.optimistic_runs {
-            if run > 0 && self.pool.contended() {
+            if if run == 0 { first.is_none() } else { self.pool.contended() } {
                 break;
             }
             let tx = self.begin_later(TxnKind::Optimistic).await?;
@@ -465,7 +508,7 @@ impl Client {
                 Ok(value) => match tx.commit().await {
                     Ok(()) => {
                         if run == 0 {
-                            self.pool.note_first_run(false);
+                            self.pool.note_first_run(false, first.unwrap_or(1));
                         }
                         return Ok(value);
                     }
@@ -482,7 +525,7 @@ impl Client {
                 }
             };
             if run == 0 && conflicted {
-                self.pool.note_first_run(true);
+                self.pool.note_first_run(true, 1);
             }
         }
         self.exclusive(work).await
@@ -540,6 +583,72 @@ impl Client {
             Err(e) => {
                 let _ = tx.rollback().await;
                 Err(e)
+            }
+        }
+    }
+
+    /// Runs `work`, once, in a transaction that is the database's only
+    /// writer while it runs, as `exclusive` does, but without first
+    /// waiting for the commits before it to reach the disk: for
+    /// transactions that queue for the same rows.
+    ///
+    /// An `exclusive` transaction shows `work` only what is on disk, so
+    /// each begins by waiting for the sync of the one before it, and a
+    /// queue of them moves at one sync apiece. Here `work` reads the
+    /// newest commit as it stands, which a crash in the next moment may
+    /// still take back, and nothing leaves this call until that cannot
+    /// happen: the value or the error `work` returns is given to the
+    /// caller only once every commit the transaction read is on disk,
+    /// and its own with them. The transactions then follow each other as
+    /// fast as they run and share the syncs.
+    ///
+    /// If that never comes to pass, because the disk fails first, the
+    /// call fails with the disk's error whatever `work` returned: what
+    /// `work` made of a commit that may never have been is nobody's to
+    /// act on.
+    ///
+    /// The price is a rule for `work`: it must do nothing but talk to
+    /// the database through the transaction it is given. Whatever else
+    /// it did with what it read (a message sent, a line written) could
+    /// be about a commit that, after a crash, was never made. What it
+    /// returns is safe to act on, as with any other transaction.
+    ///
+    /// Only a database held in this process (`hoie_database::Embedded`)
+    /// has such transactions. Over a connection to a server this is
+    /// `exclusive`.
+    pub async fn serial<T, E, F, Fut>(&self, work: F) -> Result<T, E>
+    where
+        F: FnOnce(Transaction) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: From<DbError>,
+    {
+        let mut conn = self.pool.acquire().await?;
+        if !conn.conn().begin_serial().await? {
+            drop(conn);
+            return self.exclusive(work).await;
+        }
+        conn.held = true;
+        let tx = Transaction::on(conn, None);
+        match work(tx.clone()).await {
+            Ok(value) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(e) => {
+                // `work`'s error may rest on what it read, so it is the
+                // caller's only once that is on disk, which is what the
+                // rollback waits for. If the wait fails (the disk did,
+                // and the commit `work` read may be one that never was),
+                // the caller is told that and not what `work` made of
+                // the commit. A transaction `work` ended itself has
+                // waited already.
+                if tx.has_ended().await {
+                    return Err(e);
+                }
+                match tx.rollback().await {
+                    Ok(()) => Err(e),
+                    Err(lost) => Err(lost.into()),
+                }
             }
         }
     }
@@ -603,8 +712,21 @@ impl Client {
 
 impl Db for Client {
     async fn call(&self, request: Request) -> DbResult<Response> {
+        self.call_boxed(Box::new(request)).await
+    }
+
+    async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
+        // A database in this process answers a query where it is asked,
+        // on no connection at all.
+        let request = match &self.pool.local {
+            Some(local) => match local.at_once(request, self.pool.config.statement_timeout) {
+                Ok(answer) => return answer,
+                Err(request) => request,
+            },
+            None => request,
+        };
         let mut conn = self.pool.acquire().await?;
-        conn.conn().call(request).await
+        conn.conn().call_boxed(request).await
     }
 }
 
@@ -667,6 +789,12 @@ impl Transaction {
         ok(self.inner.note(result)?)
     }
 
+    /// Whether the transaction was committed or rolled back already,
+    /// through this handle or a clone of it.
+    async fn has_ended(&self) -> bool {
+        self.inner.state.lock().await.conn.is_none()
+    }
+
     /// Whether the server has ended the transaction because a commit
     /// made beside it changed something it had read: it can be run
     /// again. Only an optimistic transaction ever is.
@@ -702,6 +830,10 @@ impl TxInner {
 
 impl Db for Transaction {
     async fn call(&self, request: Request) -> DbResult<Response> {
+        self.call_boxed(Box::new(request)).await
+    }
+
+    async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
         let mut state = self.inner.state.lock().await;
         let TxState { conn, pending } = &mut *state;
         let conn = conn.as_mut().ok_or_else(ended)?;
@@ -713,11 +845,11 @@ impl Db for Transaction {
             // ended (see `Request::BeginWith`).
             Some((kind, lock_wait_ms)) => {
                 conn.held = true;
-                Request::BeginWith { kind, lock_wait_ms, statement: Box::new(request) }
+                Box::new(Request::BeginWith { kind, lock_wait_ms, statement: request })
             }
             None => request,
         };
-        let result = conn.conn().call(request).await;
+        let result = conn.conn().call_boxed(request).await;
         if result.is_err() && begin.is_some() && conn.conn().never_left() {
             // Refused here, before it was sent (it was too large to
             // send): the server has begun nothing. The transaction is
@@ -989,21 +1121,22 @@ impl Admin<'_> {
     pub async fn dump<W: AsyncWrite + Unpin>(&self, databases: &[&str], out: &mut W) -> DbResult<u64> {
         let mut conn = self.client.pool.acquire().await?;
         let request = Request::Admin(AdminRequest::Dump { databases: databases.iter().map(|d| d.to_string()).collect() });
-        conn.conn().send(&request).await?;
+        let wire = conn.conn().wire("a dump")?;
+        wire.send(&request).await?;
         let mut written = 0u64;
         loop {
-            match conn.conn().receive().await? {
+            match wire.receive().await? {
                 Response::Chunk(bytes) => {
                     out.write_all(&bytes).await.map_err(|e| DbError::new(ErrorCode::Io, format!("writing the dump: {e}")))?;
                     written += bytes.len() as u64;
                 }
                 Response::Ok => {
-                    conn.conn().settle();
+                    wire.settle();
                     out.flush().await.map_err(|e| DbError::new(ErrorCode::Io, format!("writing the dump: {e}")))?;
                     return Ok(written);
                 }
                 Response::Error(e) => {
-                    conn.conn().settle();
+                    wire.settle();
                     return Err(e);
                 }
                 _ => return Err(unexpected("dump")),
