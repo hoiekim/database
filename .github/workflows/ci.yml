@@ -52,6 +52,38 @@ jobs:
           cargo test --workspace --locked --features hoie-database/cluster
           cargo test --workspace --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
           cargo clippy --workspace --all-targets --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
+      # An object store in place of the shared directory is a feature
+      # too. First against the stand-in the tests run themselves, which
+      # fails when told to; then against an implementation of the
+      # interface that is somebody else's (moto), told to check every
+      # request's signature against a key it made, and which keeps the
+      # condition a catalog rests on.
+      - name: With objects
+        run: |
+          cargo test -p hoie-database --locked --features objects
+          cargo test -p hoie-database --locked --features tls,cluster,objects
+          cargo clippy --workspace --all-targets --locked --features hoie-database/tls,hoie-database/cluster,hoie-database/objects,database-bench/tls
+      - name: With objects, against an emulator of S3
+        env:
+          DATABASE_TEST_OBJECTS_ENDPOINT: http://127.0.0.1:5555
+          DATABASE_TEST_OBJECTS_BUCKET: database-tests
+          AWS_REGION: us-east-1
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moto"
+          "$RUNNER_TEMP/moto/bin/pip" install --quiet 'moto[s3,server]==5.2.7'
+          # Unsigned for the three requests that make the key, and for
+          # none after.
+          INITIAL_NO_AUTH_ACTION_COUNT=3 "$RUNNER_TEMP/moto/bin/moto_server" -H 127.0.0.1 -p 5555 > "$RUNNER_TEMP/moto.log" 2>&1 &
+          for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:5555/moto-api/ && break; sleep 1; done
+          "$RUNNER_TEMP/moto/bin/python" server/tests/common/store_key.py http://127.0.0.1:5555 > "$RUNNER_TEMP/key.env"
+          set -a && . "$RUNNER_TEMP/key.env" && set +a
+          cargo test -p hoie-database --locked --features cluster,objects --test objects --test cluster
+          # And the store does check: a request signed with another key
+          # is refused, so the tests above were not let through unread.
+          if AWS_SECRET_ACCESS_KEY=not-the-key cargo test -p hoie-database --locked --features cluster,objects --test objects a_store_does_what_is_asked_of_one; then
+            echo "the emulator took a request signed with the wrong key" >&2
+            exit 1
+          fi
 
   # The clients in other languages: each must write the bytes of
   # protocol/fixtures/vectors.json (which the Rust tests above keep true

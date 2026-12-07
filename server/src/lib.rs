@@ -12,6 +12,8 @@ mod access;
 pub mod cluster;
 #[cfg(feature = "cluster")]
 pub mod route;
+#[cfg(feature = "objects")]
+pub mod objects;
 mod embedded;
 mod gate;
 pub mod memory;
@@ -125,13 +127,69 @@ pub struct ServerConfig {
     /// archive, which the cluster's servers share, and a build with the
     /// `cluster` feature.
     pub cluster: Option<ClusterConfig>,
+    /// How the object store is reached, if the archive or the catalog is
+    /// named as one (`s3://<bucket>/<prefix>`). `None`: as the
+    /// environment says.
+    pub objects: Option<ObjectsConfig>,
+}
+
+/// How a store is reached, apart from the bucket: what the environment
+/// says (`ObjectsConfig::from_env`), or what a test says.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ObjectsConfig {
+    /// `http://host:port` or `https://host`, of a store that is not
+    /// Amazon's: the bucket is then the first part of the path. `None`:
+    /// Amazon's, in `region`.
+    pub endpoint: Option<String>,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+    /// With temporary credentials.
+    pub session_token: Option<String>,
+    /// A file of the certificate authorities to trust for `https`, in
+    /// place of the system's.
+    pub ca: Option<PathBuf>,
+}
+
+/// Without the key, which a configuration that is printed must not show.
+impl std::fmt::Debug for ObjectsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectsConfig").field("endpoint", &self.endpoint).field("region", &self.region).field("access_key", &self.access_key).field("ca", &self.ca).finish_non_exhaustive()
+    }
+}
+
+impl ObjectsConfig {
+    /// As the environment says, by the names every tool of the interface
+    /// reads: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+    /// `AWS_SESSION_TOKEN`, `AWS_REGION`; and `DATABASE_OBJECTS_ENDPOINT`
+    /// and `DATABASE_OBJECTS_CA`, which are this server's.
+    pub fn from_env() -> ObjectsConfig {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        ObjectsConfig {
+            endpoint: var("DATABASE_OBJECTS_ENDPOINT"),
+            region: var("AWS_REGION").or_else(|| var("AWS_DEFAULT_REGION")).unwrap_or_else(|| "us-east-1".to_string()),
+            access_key: var("AWS_ACCESS_KEY_ID").unwrap_or_default(),
+            secret_key: var("AWS_SECRET_ACCESS_KEY").unwrap_or_default(),
+            session_token: var("AWS_SESSION_TOKEN"),
+            ca: var("DATABASE_OBJECTS_CA").map(PathBuf::from),
+        }
+    }
+}
+
+/// Refuses a place named as an object store's by a build that has none
+/// in it, where it would otherwise be taken for a directory of that name.
+pub(crate) fn refuse_objects(place: &std::path::Path, variable: &str) -> std::io::Result<()> {
+    if cfg!(not(feature = "objects")) && place.to_str().is_some_and(|place| place.starts_with("s3://")) {
+        return Err(std::io::Error::other(format!("{variable} names an object store, and this server was built without `objects`: build it with `cargo build --release -p hoie-database --features objects`, with `tls` as well for a store reached over https")));
+    }
+    Ok(())
 }
 
 /// What a server is told to be one of a cluster.
 #[derive(Clone, Debug)]
 pub struct ClusterConfig {
     /// The catalog: a directory every server and router of the cluster
-    /// mounts.
+    /// mounts, or `s3://<bucket>/<prefix>` (`ServerConfig::objects`).
     pub dir: PathBuf,
     /// This server's address as the others and the routers reach it:
     /// `host:port`.
@@ -169,6 +227,7 @@ impl ServerConfig {
             archive_keep: Duration::from_secs(7 * 24 * 3600),
             plan: true,
             cluster: None,
+            objects: None,
         }
     }
 }
@@ -218,6 +277,17 @@ impl State {
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
         let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
+        #[cfg_attr(not(feature = "objects"), allow(unused_mut))]
+        let mut options = options;
+        if let Some(archive) = &config.archive {
+            refuse_objects(archive, "DATABASE_ARCHIVE")?;
+            #[cfg(feature = "objects")]
+            if let Some((bucket, prefix)) = objects::location_of(archive) {
+                let store = Arc::new(objects::Objects::open(&config.objects.clone().unwrap_or_else(ObjectsConfig::from_env), &bucket)?);
+                options.archive = Some(prefix.into());
+                options.archive_vfs = Some(Arc::new(objects::ObjectVfs::new(store)));
+            }
+        }
         let dir = config.data_dir.clone();
         // Recovery reads and writes files: keep it off the async threads.
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -240,7 +310,7 @@ impl State {
         #[cfg(feature = "cluster")]
         let cluster = match &config.cluster {
             Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
-            Some(cluster) => Some(cluster::Cluster::open(cluster)?),
+            Some(cluster) => Some(cluster::Cluster::open(cluster, config.objects.as_ref())?),
             None => None,
         };
         #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]

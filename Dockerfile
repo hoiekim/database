@@ -19,7 +19,9 @@ COPY bench bench
 # The server's cargo features, separated by commas. None by default;
 # `docker build --build-arg FEATURES=tls .` builds a server that can
 # serve TLS (docs/OPERATIONS.md, "TLS"), and `FEATURES=tls,cluster` one
-# that can be one of a cluster, and its router ("On Kubernetes").
+# that can be one of a cluster, and its router ("On Kubernetes"); with
+# `objects` as well, one that keeps what a cluster shares in an object
+# store ("In an object store").
 ARG FEATURES=""
 
 # --locked: the dependencies are exactly those of Cargo.lock.
@@ -36,6 +38,13 @@ LABEL org.opencontainers.image.title="database" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
+
+# A server that keeps anything in an object store reaches it over https
+# and checks its certificate against the system's authorities, which
+# this image does not come with. They are added for such a build alone:
+# no other server reads them.
+ARG FEATURES=""
+RUN case ",$FEATURES," in *,objects,*) apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* ;; esac
 
 # Owned by root: the server can read its binary but not change it.
 COPY --from=builder /app/target/release/database /usr/local/bin/database

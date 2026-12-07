@@ -9,6 +9,9 @@
 //! not by address.
 #![allow(dead_code)]
 
+#[cfg(feature = "objects")]
+pub mod store;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 

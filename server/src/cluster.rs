@@ -27,7 +27,10 @@
 //! name fails, and that a file is seen by whoever lists the directory
 //! after it was made. A POSIX file system on the network does both (NFS
 //! from version 3, CephFS). An object store mounted as a file system
-//! does neither.
+//! does neither; spoken to as what it is, it does both in its own words
+//! (a write made only if the key is free, and a listing that shows what
+//! was written), and the catalog is kept in one that way with the
+//! `objects` feature: see `objects.rs`.
 
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -117,10 +120,23 @@ impl Record {
     }
 }
 
-/// The directory a cluster's servers and routers share.
+/// What a cluster's servers and routers share: a directory every one of
+/// them mounts, or a place in an object store (`objects.rs`).
 #[derive(Clone, Debug)]
 pub struct Catalog {
-    dir: PathBuf,
+    shelf: Shelf,
+}
+
+/// Where the catalog's records are kept, and the few things asked of the
+/// place: to list the records of a name, to read one, to remove one, and
+/// to make one only if there is none of its number. The last is the
+/// decision, and is what the place must not get wrong: a hard link in a
+/// directory, a conditional write in an object store.
+#[derive(Clone, Debug)]
+enum Shelf {
+    Dir(PathBuf),
+    #[cfg(feature = "objects")]
+    Objects(Arc<crate::objects::Objects>, String),
 }
 
 static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
@@ -131,27 +147,114 @@ static TEMPORARIES: AtomicU64 = AtomicU64::new(0);
 /// database, say) must find the next name taken if anyone decided
 /// meanwhile, and it does for as long as that record is still there.
 /// Beyond that many decisions behind, its link succeeds on a name that
-/// was freed, and is undone for the record before it being gone.
+/// was freed, and is undone for the newest record being that far on.
 const KEPT: u64 = 64;
 
 fn file_name_of(node: &str) -> String {
     node.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect()
 }
 
+impl Shelf {
+    /// The numbers of the records there are of a database.
+    fn epochs(&self, name: &str) -> io::Result<Vec<u64>> {
+        let names: Vec<String> = match self {
+            Shelf::Dir(dir) => match std::fs::read_dir(dir.join("db").join(name)) {
+                Ok(entries) => entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            },
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => objects.list(&format!("{prefix}db/{name}/"))?.0,
+        };
+        Ok(names.iter().filter_map(|name| name.parse::<u64>().ok()).collect())
+    }
+
+    /// The text of a record, or `None` if there is none of that number.
+    fn text(&self, name: &str, epoch: u64) -> io::Result<Option<String>> {
+        match self {
+            Shelf::Dir(dir) => match std::fs::read_to_string(dir.join("db").join(name).join(epoch.to_string())) {
+                Ok(text) => Ok(Some(text)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            },
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => Ok(objects.get(&format!("{prefix}db/{name}/{epoch}"), None)?.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())),
+        }
+    }
+
+    /// Makes the record of that number, whole, if there is none: false
+    /// if there is one.
+    fn link(&self, name: &str, epoch: u64, text: &str) -> io::Result<bool> {
+        match self {
+            Shelf::Dir(dir) => {
+                let dir = dir.join("db").join(name);
+                std::fs::create_dir_all(&dir)?;
+                let temporary = dir.join(format!(".new-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+                let written = (|| {
+                    let mut file = std::fs::File::create(&temporary)?;
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                })();
+                // The link is the decision: it is made whole or not at
+                // all, and not at all if the name is taken.
+                let linked = written.and_then(|()| std::fs::hard_link(&temporary, dir.join(epoch.to_string())));
+                let _ = std::fs::remove_file(&temporary);
+                match linked {
+                    Ok(()) => {
+                        let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
+                        Ok(true)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => objects.put(&format!("{prefix}db/{name}/{epoch}"), text.as_bytes(), true),
+        }
+    }
+
+    fn unlink(&self, name: &str, epoch: u64) {
+        match self {
+            Shelf::Dir(dir) => drop(std::fs::remove_file(dir.join("db").join(name).join(epoch.to_string()))),
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => drop(objects.delete(&format!("{prefix}db/{name}/{epoch}"))),
+        }
+    }
+
+    /// Every name that has, or had, a record.
+    fn names(&self) -> io::Result<Vec<String>> {
+        match self {
+            Shelf::Dir(dir) => Ok(std::fs::read_dir(dir.join("db"))?.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect()),
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => Ok(objects.list(&format!("{prefix}db/"))?.1),
+        }
+    }
+}
+
 impl Catalog {
+    /// The catalog in a directory.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Catalog> {
         let dir = dir.into();
         std::fs::create_dir_all(dir.join("db"))?;
         std::fs::create_dir_all(dir.join("nodes"))?;
-        Ok(Catalog { dir })
+        Ok(Catalog { shelf: Shelf::Dir(dir) })
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    fn of(&self, name: &str) -> PathBuf {
-        self.dir.join("db").join(name)
+    /// The catalog at `place`: a directory, or `s3://<bucket>/<prefix>`
+    /// in the object store that `objects` says how to reach. A store is
+    /// first seen to refuse a second record of one number, since a
+    /// catalog in one that does not is no catalog.
+    pub fn at(place: &Path, objects: Option<&crate::ObjectsConfig>) -> io::Result<Catalog> {
+        #[cfg(feature = "objects")]
+        if let Some((bucket, prefix)) = crate::objects::location_of(place) {
+            let objects = Arc::new(crate::objects::Objects::open(&objects.cloned().unwrap_or_else(crate::ObjectsConfig::from_env), &bucket)?);
+            let prefix = if prefix.is_empty() { prefix } else { format!("{prefix}/") };
+            objects.check_conditional(&prefix)?;
+            return Ok(Catalog { shelf: Shelf::Objects(objects, prefix) });
+        }
+        let _ = objects;
+        crate::refuse_objects(place, "DATABASE_CLUSTER")?;
+        Catalog::open(place)
     }
 
     /// The newest record of a database, whatever it says: also that the
@@ -162,18 +265,12 @@ impl Catalog {
             return Ok(None);
         }
         // Read again if the newest record went between the listing and
-        // the read: it is removed only once two newer ones exist.
+        // the read: it is removed only once many newer ones exist.
         for _ in 0..8 {
-            let entries = match std::fs::read_dir(self.of(name)) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e),
-            };
-            let Some(epoch) = entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).max() else { return Ok(None) };
-            match std::fs::read_to_string(self.of(name).join(epoch.to_string())) {
-                Ok(text) => return Record::parse(epoch, &text).map(Some).ok_or_else(|| io::Error::other(format!("the cluster's record {epoch} of {name:?} cannot be read"))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+            let Some(epoch) = self.shelf.epochs(name)?.into_iter().max() else { return Ok(None) };
+            match self.shelf.text(name, epoch)? {
+                Some(text) => return Record::parse(epoch, &text).map(Some).ok_or_else(|| io::Error::other(format!("the cluster's record {epoch} of {name:?} cannot be read"))),
+                None => continue,
             }
         }
         Err(io::Error::other(format!("the cluster's records of {name:?} change faster than they can be read")))
@@ -188,59 +285,33 @@ impl Catalog {
     /// first of that name). False, with nothing changed, if a record
     /// after that one exists already: somebody else decided first.
     pub fn swap(&self, name: &str, after: u64, to: &Record) -> io::Result<bool> {
-        let dir = self.of(name);
-        std::fs::create_dir_all(&dir)?;
-        let temporary = dir.join(format!(".new-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
-        let written = (|| {
-            let mut file = std::fs::File::create(&temporary)?;
-            file.write_all(to.text().as_bytes())?;
-            file.sync_all()
-        })();
-        // The link is the decision: it is made whole or not at all, and
-        // not at all if the name is taken.
-        let linked = written.and_then(|()| std::fs::hard_link(&temporary, dir.join((after + 1).to_string())));
-        let _ = std::fs::remove_file(&temporary);
-        match linked {
-            Ok(()) => {
-                // A name is also free when its record was removed for its
-                // age, and whoever links such a name has decided nothing:
-                // the cluster is many records on. A record goes only when
-                // one `KEPT` after it is there, and the newest never goes:
-                // so the newest record tells the two apart, whatever was
-                // read before, also that the name had no record at all.
-                if self.epochs(&dir).into_iter().max().is_some_and(|newest| newest >= after + 1 + KEPT) {
-                    let _ = std::fs::remove_file(dir.join((after + 1).to_string()));
-                    return Ok(false);
-                }
-                let _ = std::fs::File::open(&dir).and_then(|dir| dir.sync_all());
-                self.prune(&dir, after + 1);
-                Ok(true)
+        if !self.shelf.link(name, after + 1, &to.text())? {
+            return Ok(false);
+        }
+        // A name is also free when its record was removed for its age,
+        // and whoever links such a name has decided nothing: the cluster
+        // is many records on. A record goes only when one `KEPT` after
+        // it is there, and the newest never goes: so the newest record
+        // tells the two apart, whatever was read before, also that the
+        // name had no record at all.
+        let epochs = self.shelf.epochs(name)?;
+        if epochs.iter().max().is_some_and(|newest| *newest >= after + 1 + KEPT) {
+            self.shelf.unlink(name, after + 1);
+            return Ok(false);
+        }
+        // What is `KEPT` or more behind the record just made goes.
+        if let Some(until) = (after + 1).checked_sub(KEPT) {
+            for epoch in epochs.into_iter().filter(|epoch| *epoch <= until) {
+                self.shelf.unlink(name, epoch);
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e),
         }
-    }
-
-    /// The numbers of the records there are of a database.
-    fn epochs(&self, dir: &Path) -> Vec<u64> {
-        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-        entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).collect()
-    }
-
-    /// Removes the records of a database that are `KEPT` or more behind
-    /// its `newest`. `swap` rests on that, and on the newest never going.
-    fn prune(&self, dir: &Path, newest: u64) {
-        let Some(until) = newest.checked_sub(KEPT) else { return };
-        for epoch in self.epochs(dir).into_iter().filter(|epoch| *epoch <= until) {
-            let _ = std::fs::remove_file(dir.join(epoch.to_string()));
-        }
+        Ok(true)
     }
 
     /// Every database of the cluster, with where it is.
     pub fn all(&self) -> io::Result<Vec<(String, Record)>> {
         let mut all = Vec::new();
-        for entry in std::fs::read_dir(self.dir.join("db"))?.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+        for name in self.shelf.names()? {
             if let Some(record) = self.read(&name)? {
                 all.push((name, record));
             }
@@ -249,27 +320,65 @@ impl Catalog {
         Ok(all)
     }
 
-    /// Says that a server takes databases, by the address it is reached at.
-    pub fn register(&self, node: &str) -> io::Result<()> {
-        std::fs::write(self.dir.join("nodes").join(file_name_of(node)), node)
+    /// Says that a server takes databases, by the address it is reached
+    /// at, and how many it has: what a router places a database by,
+    /// without reading every database's record to count them.
+    pub fn register(&self, node: &str, held: usize) -> io::Result<()> {
+        let text = format!("{node}\n{held}\n");
+        match &self.shelf {
+            // Whole or not at all: a router that reads it while it is
+            // written again must not find a server missing. A name that
+            // begins with a dot is no server's.
+            Shelf::Dir(dir) => {
+                let (nodes, file) = (dir.join("nodes"), file_name_of(node));
+                let temporary = nodes.join(format!(".new-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+                std::fs::write(&temporary, text)?;
+                std::fs::rename(&temporary, nodes.join(file)).inspect_err(|_| drop(std::fs::remove_file(&temporary)))
+            }
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => objects.put(&format!("{prefix}nodes/{}", file_name_of(node)), text.as_bytes(), false).map(drop),
+        }
     }
 
     pub fn unregister(&self, node: &str) {
-        let _ = std::fs::remove_file(self.dir.join("nodes").join(file_name_of(node)));
+        match &self.shelf {
+            Shelf::Dir(dir) => drop(std::fs::remove_file(dir.join("nodes").join(file_name_of(node)))),
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => drop(objects.delete(&format!("{prefix}nodes/{}", file_name_of(node)))),
+        }
     }
 
-    /// The servers that take databases, in no order that means anything.
-    pub fn nodes(&self) -> io::Result<Vec<String>> {
-        let mut nodes = Vec::new();
-        for entry in std::fs::read_dir(self.dir.join("nodes"))?.flatten() {
-            if let Ok(node) = std::fs::read_to_string(entry.path()) {
-                if !node.is_empty() {
-                    nodes.push(node);
+    /// The servers that take databases, and how many each said it has,
+    /// in the order of their addresses.
+    pub fn loads(&self) -> io::Result<Vec<(String, usize)>> {
+        let texts: Vec<String> = match &self.shelf {
+            Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
+            #[cfg(feature = "objects")]
+            Shelf::Objects(objects, prefix) => {
+                let mut texts = Vec::new();
+                for file in objects.list(&format!("{prefix}nodes/"))?.0 {
+                    if let Some(text) = objects.get(&format!("{prefix}nodes/{file}"), None)? {
+                        texts.push(String::from_utf8_lossy(&text).into_owned());
+                    }
                 }
+                texts
             }
-        }
-        nodes.sort();
-        Ok(nodes)
+        };
+        let mut loads: Vec<(String, usize)> = texts
+            .iter()
+            .filter_map(|text| {
+                let mut lines = text.lines();
+                let node = lines.next().filter(|node| !node.is_empty())?;
+                Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0)))
+            })
+            .collect();
+        loads.sort();
+        Ok(loads)
+    }
+
+    /// The servers that take databases, in the order of their addresses.
+    pub fn nodes(&self) -> io::Result<Vec<String>> {
+        Ok(self.loads()?.into_iter().map(|(node, _)| node).collect())
     }
 }
 
@@ -284,6 +393,11 @@ pub(crate) struct Cluster {
     /// The use made of each database this server has.
     uses: Mutex<HashMap<String, Arc<Activity>>>,
     stopping: AtomicBool,
+    /// Told when this server has one database more or fewer: what it
+    /// says of itself in the catalog is then written again (`begin`).
+    changed: Arc<tokio::sync::Notify>,
+    /// The task that writes it, to be waited for when the server stops.
+    saying: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 fn io_error(e: io::Error) -> DbError {
@@ -341,8 +455,8 @@ impl Drop for Turn<'_> {
 }
 
 impl Cluster {
-    pub fn open(config: &ClusterConfig) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::open(&config.dir)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false) })
+    pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
+        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None) })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
@@ -367,6 +481,7 @@ impl Cluster {
         let activity = Arc::new(Activity { requests: AtomicU64::new(1), busy: AtomicU64::new(0), gone: tokio::sync::watch::channel(false).0 });
         uses.insert(name.to_string(), activity.clone());
         drop(uses);
+        self.changed.notify_one();
         if !self.idle.is_zero() {
             let (state, name, idle, watched) = (Arc::downgrade(state), name.to_string(), self.idle, activity.clone());
             tokio::spawn(async move {
@@ -407,6 +522,7 @@ impl Cluster {
     fn gone(&self, name: &str) {
         if let Some(activity) = self.uses.lock().unwrap().remove(name) {
             activity.gone.send_replace(true);
+            self.changed.notify_one();
         }
     }
 }
@@ -561,7 +677,16 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     // Kept, if it is this server's to keep, not more than it keeps, and
     // read by nobody now: a file that is kept may be opened and written
     // again, and a request still reading it must find it as it was.
-    let read_now = cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    // A request that was just answered is counted until its task has
+    // let go of it, a moment after its client read the answer and may
+    // have asked for this: so a moment is waited before a file is given
+    // up for being read.
+    let reading = || cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    let waited = std::time::Instant::now();
+    while reading() && waited.elapsed() < Duration::from_millis(250) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_now = reading();
     let keep = record && size <= cluster.warm && !read_now;
     // What each role's password is known by, for the record: read now,
     // while the database is here to be read and takes no more changes.
@@ -663,8 +788,21 @@ pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
 /// the record holds so that a role's password is checked before the
 /// database is woken, or said to be elsewhere, for it.
 pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
-    let Some(cluster) = &state.cluster else { return Ok(()) };
-    let Ok(db) = state.engine.database(name) else { return Ok(()) };
+    // Again if another noted the same database meanwhile, with what it
+    // read before this one's change: the record ends as the database is.
+    for _ in 0..64 {
+        if noted(state, name)? {
+            return Ok(());
+        }
+    }
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
+}
+
+/// One try of `note`: false if the record was replaced by another
+/// between its being read and its being written.
+fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
+    let Some(cluster) = &state.cluster else { return Ok(true) };
+    let Ok(db) = state.engine.database(name) else { return Ok(true) };
     cluster.activity(state, name);
     let history = state.engine.history_of(name).unwrap_or_default();
     let note = state.access.lock().unwrap().note(name);
@@ -689,7 +827,7 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     match now {
         Some(now) if !now.dropped && now.node == cluster.node => {
             if now.history != history || now.note != note || now.roles != roles || !now.loaded {
-                cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?;
+                return cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error);
             }
         }
         Some(now) if !now.dropped => {
@@ -704,7 +842,7 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The roles of a database and what each one's password is known by,
@@ -792,7 +930,26 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     }
     note_local(state)?;
-    cluster.catalog.register(&cluster.node).map_err(io_error)
+    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len()).map_err(io_error)?;
+    // From here on, how many it has is said again whenever that changes:
+    // by one task, so that what is written last is what is true last.
+    let (changed, state) = (cluster.changed.clone(), Arc::downgrade(state));
+    let saying = tokio::spawn(async move {
+        loop {
+            // A change that came while the last was written is kept for
+            // this wait, which then ends at once.
+            changed.notified().await;
+            let Some(held) = state.upgrade() else { return };
+            let Some(cluster) = &held.cluster else { return };
+            if cluster.stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            let (catalog, node, has) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len());
+            let _ = blocking(move || catalog.register(&node, has)).await;
+        }
+    });
+    *cluster.saying.lock().unwrap() = Some(saying);
+    Ok(())
 }
 
 /// When the server stops: it takes no more databases, and lets go of
@@ -801,7 +958,17 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
 pub(crate) async fn end(state: &Arc<State>) {
     let Some(cluster) = &state.cluster else { return };
     cluster.stopping.store(true, Ordering::Relaxed);
-    cluster.catalog.unregister(&cluster.node);
+    // Nothing more is said of this server from here on: the task that
+    // says how many databases it has is woken to see that it stops, and
+    // waited for, since what it was writing would otherwise be written
+    // after the server took itself off, and leave it listed for good.
+    cluster.changed.notify_one();
+    let saying = cluster.saying.lock().unwrap().take();
+    if let Some(saying) = saying {
+        let _ = saying.await;
+    }
+    let (catalog, node) = (cluster.catalog.clone(), cluster.node.clone());
+    let _ = blocking(move || catalog.unregister(&node)).await;
     for name in state.engine.names() {
         if let Err(e) = detach(state, &name).await {
             eprintln!("database: cluster: {name:?} stays with this server, which could not let it go: {}", e.message);
@@ -887,8 +1054,8 @@ mod tests {
     // turn's entry is there only while it is held or waited for.
     #[tokio::test]
     async fn a_turn_leaves_nothing_behind() {
-        let (catalog, dir) = catalog();
-        let cluster = Cluster::open(&ClusterConfig::new(catalog.dir(), "a:1")).unwrap();
+        let (_, dir) = catalog();
+        let cluster = Cluster::open(&ClusterConfig::new(&dir, "a:1"), None).unwrap();
         for n in 0..100 {
             let _turn = cluster.turn(&format!("name-{n}")).await;
             assert_eq!(cluster.turns.lock().unwrap().len(), 1);
@@ -909,9 +1076,12 @@ mod tests {
     #[test]
     fn servers_are_listed_by_the_address_they_gave() {
         let (catalog, dir) = catalog();
-        catalog.register("database-1.nodes:5454").unwrap();
-        catalog.register("[::1]:5454").unwrap();
+        catalog.register("database-1.nodes:5454", 0).unwrap();
+        catalog.register("[::1]:5454", 3).unwrap();
         assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
+        assert_eq!(catalog.loads().unwrap(), [("[::1]:5454".to_string(), 3), ("database-1.nodes:5454".to_string(), 0)]);
+        catalog.register("[::1]:5454", 4).unwrap();
+        assert_eq!(catalog.loads().unwrap()[0].1, 4);
         catalog.unregister("[::1]:5454");
         assert_eq!(catalog.nodes().unwrap(), ["database-1.nodes:5454"]);
         let _ = std::fs::remove_dir_all(&dir);

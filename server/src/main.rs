@@ -52,7 +52,9 @@
 //! | `DATABASE_ARCHIVE_SECONDS` | `60` | with an archive: the longest a commit waits before its log file is copied there |
 //! | `DATABASE_ARCHIVE_DAYS` | `7` | with an archive: how far back it restores to; what is older is removed from it. `0` keeps everything |
 //! | `DATABASE_PLAN` | `on` | `off` reads the whole table for every query that names no way in, instead of choosing one |
-//! | `DATABASE_CLUSTER` | (none) | a directory the servers of a cluster share: makes this server one of them (the `cluster` feature) |
+//! | `DATABASE_CLUSTER` | (none) | a directory the servers of a cluster share, or `s3://<bucket>/<prefix>`: makes this server one of them (the `cluster` feature) |
+//! | `DATABASE_OBJECTS_ENDPOINT` | (Amazon's) | with `DATABASE_ARCHIVE` or `DATABASE_CLUSTER` as `s3://<bucket>/<prefix>` (the `objects` feature): the store, if not Amazon's S3. The key and the region are `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` |
+//! | `DATABASE_OBJECTS_CA` | (the system's) | the certificate authorities to trust for an `https` store |
 //! | `DATABASE_NODE` | (none) | with a cluster: this server's address as the others reach it, `host:port` |
 //! | `DATABASE_IDLE_SECONDS` | `300` | with a cluster: how long a database may have no request before it is let go to the archive; `0` never |
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
@@ -444,7 +446,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         #[cfg(feature = "cluster")]
         "where" => {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
-            let catalog = hoie_database::cluster::Catalog::open(cluster).map_err(|e| e.to_string())?;
+            let catalog = hoie_database::cluster::Catalog::at(std::path::Path::new(&cluster), None).map_err(|e| e.to_string())?;
             for (name, record) in catalog.all().map_err(|e| e.to_string())? {
                 match (record.node.is_empty(), record.loaded) {
                     (true, _) => println!("{name}\tin the archive"),

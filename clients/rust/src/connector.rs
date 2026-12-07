@@ -51,6 +51,30 @@ fn system_bundle() -> DbResult<PathBuf> {
         .ok_or_else(|| invalid("this system keeps its certificate authorities in none of the usual files: name the file in SSL_CERT_FILE, or give the server's authority with tls_ca"))
 }
 
+/// What a client of anything else trusts under TLS, with this crate's
+/// library and the authorities it reads: those in `ca`, or the system's.
+/// For the server's own use, where it is the client of an object store.
+#[doc(hidden)]
+pub fn authorities(ca: Option<&Path>) -> DbResult<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    match ca {
+        Some(path) => {
+            for certificate in certificates(path)? {
+                roots.add(certificate).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+            }
+        }
+        None => {
+            let path = system_bundle()?;
+            roots.add_parsable_certificates(certificates(&path)?);
+            if roots.is_empty() {
+                return Err(invalid(format!("{} holds no usable certificate authority", path.display())));
+            }
+        }
+    }
+    let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider())).with_protocol_versions(&[&rustls::version::TLS13]).map_err(invalid)?;
+    Ok(builder.with_root_certificates(roots).with_no_client_auth())
+}
+
 /// Takes a certificate for the server's if it is, byte for byte, the one
 /// it was given, and the server proves it holds that certificate's key.
 #[derive(Debug)]

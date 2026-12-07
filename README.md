@@ -52,7 +52,7 @@ db.transaction(|tx| async move {
 ## What it does
 
 - **What an ordinary web application asks of Postgres**, written down as
-  97 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
+  98 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
   cite it. Tables with defaults, checks and foreign keys; unique,
   partial, expression and multi-valued indexes; joins, subqueries and
   aggregates; upserts and compare-and-swap; JSON; exact decimals; trees;
@@ -94,6 +94,11 @@ db.transaction(|tx| async move {
   (`docs/OPERATIONS.md`, "A cluster"). It is not a second copy of a
   database in use: a server that is killed keeps its databases until
   it is back.
+- **An object store in place of a shared disk, in a build that asks for
+  it** (`--features objects`): the archive, and a cluster's catalog,
+  kept in S3 or what speaks as it does, so that a cluster's servers
+  share nothing but the network (`docs/OPERATIONS.md`, "In an object
+  store"). It adds no dependency.
 - **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
   when idle and 12 kB more for each open connection; a page cache with
   a fixed budget; no thread that wakes while nothing is asked of it.
@@ -260,6 +265,7 @@ cargo build --release -p hoie-database --features tls,cluster   # and able to be
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
 cargo test --workspace --features hoie-database/tls,hoie-database/cluster,database-bench/tls   # and as a cluster
+cargo test -p hoie-database --features tls,cluster,objects   # and with what a cluster shares kept in an object store
 DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
 CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
@@ -285,6 +291,8 @@ The tests, by what they prove:
 | `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a database not woken by a role without its password, nor by a name no database could have; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole |
 | `server/tests/moving.rs` | a database moved between two servers that share nothing: a held database takes no write by any way one comes, and reads go on; a database moves with its rows, counters, roles and password; writers that load a database through its move lose nothing they were told was committed and find nothing they were not; a move that fails leaves both servers as they were; a moved database is still in the archive of the server it left |
 | `server/tests/moving_tls.rs` | one certificate for every server and every database's name; `database move` between two servers that require TLS; the router sending a TLS connection on by the name it asks for, without ending it |
+| `server/tests/objects.rs` | an object store in place of a shared directory (`--features objects`), against a stand-in the tests run and can make fail, or a real store the environment names: what is asked of a store, and one writer of many taking a key that is free; a file of the archive an object once it has its name and nothing before, in one part and in several, and read back as written; a store that is busy asked again, one that made a write and lost the answer not taken for another's, and one that knows nothing of conditions refused; a server's archive kept in a store, checked whole, restored to a moment and after a drop. Built with `cluster` as well, `cluster.rs` keeps the archive and the catalog of every one of its clusters in a store |
+| `server/tests/no_objects.rs` | a server built without the feature does not take a place in an object store for a directory: it does not start, and says how it is built with |
 | `server/tests/no_cluster.rs` | a server built without the feature does not start as one of a cluster, and answers the requests of one by saying so |
 | `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see. A copy of the data file's header damaged at rest loses nothing; a panic inside a commit, or at any operation of a checkpoint, stops the database and a restart holds every commit |
 | `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age. With `cluster`: a database let go is whole in the archive and in the file its server kept, and is the one that was held, never another that took its name meanwhile |

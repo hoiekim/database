@@ -269,13 +269,19 @@ impl Archive {
             // written is taken away again, as well as that can be done.
             // The next try is made at another checkpoint and so under
             // another name, and would leave its own beside this one.
+            drop(file);
             if matches!(e, Error::Corrupt(_)) {
-                drop(file);
                 let _ = self.vfs.remove(&writing);
+            } else {
+                self.vfs.abandon(&writing);
             }
             return Err(e);
         }
-        file.sync()?;
+        if let Err(e) = file.sync() {
+            drop(file);
+            self.vfs.abandon(&writing);
+            return Err(e.into());
+        }
         drop(file);
         self.vfs.rename(&writing, &dir.join(name))?;
         // The directory itself is an entry of the archive's.
