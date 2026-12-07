@@ -157,6 +157,12 @@ jobs:
           # first version released after it was built.
           released=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
             "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$VERSION")
+          # There or not there, and nothing else: an answer that is neither
+          # would pass for "not out", and the image be added after all.
+          case "$released" in
+            200|404) ;;
+            *) echo "::error::Docker Hub answered $released for tag $VERSION" >&2; exit 1 ;;
+          esac
           for suffix in "" "-tls" "-cluster"; do
             if [ "$suffix" = "-cluster" ] && [ "$released" = 200 ]; then
               continue
@@ -694,6 +700,12 @@ jobs:
           # later commit (see `plan`).
           released=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
             "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$VERSION")
+          # There or not there, and nothing else: an answer that is neither
+          # would pass for "not out", and the image be added after all.
+          case "$released" in
+            200|404) ;;
+            *) echo "::error::Docker Hub answered $released for tag $VERSION" >&2; exit 1 ;;
+          esac
           for suffix in "-cluster" "-tls" ""; do
             if [ "$suffix" = "-cluster" ] && [ "$released" = 200 ]; then
               echo "database:$VERSION is out, and was before there was a -cluster image: none is added to it"
