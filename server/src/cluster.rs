@@ -326,7 +326,15 @@ impl Catalog {
     pub fn register(&self, node: &str, held: usize) -> io::Result<()> {
         let text = format!("{node}\n{held}\n");
         match &self.shelf {
-            Shelf::Dir(dir) => std::fs::write(dir.join("nodes").join(file_name_of(node)), text),
+            // Whole or not at all: a router that reads it while it is
+            // written again must not find a server missing. A name that
+            // begins with a dot is no server's.
+            Shelf::Dir(dir) => {
+                let (nodes, file) = (dir.join("nodes"), file_name_of(node));
+                let temporary = nodes.join(format!(".new-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+                std::fs::write(&temporary, text)?;
+                std::fs::rename(&temporary, nodes.join(file)).inspect_err(|_| drop(std::fs::remove_file(&temporary)))
+            }
             #[cfg(feature = "objects")]
             Shelf::Objects(objects, prefix) => objects.put(&format!("{prefix}nodes/{}", file_name_of(node)), text.as_bytes(), false).map(drop),
         }
@@ -344,7 +352,7 @@ impl Catalog {
     /// in the order of their addresses.
     pub fn loads(&self) -> io::Result<Vec<(String, usize)>> {
         let texts: Vec<String> = match &self.shelf {
-            Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
+            Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
             #[cfg(feature = "objects")]
             Shelf::Objects(objects, prefix) => {
                 let mut texts = Vec::new();
