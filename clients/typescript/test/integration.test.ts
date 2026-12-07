@@ -951,7 +951,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     }
   });
 
-  test("a client whose database is gone from the server finds the one that is there next", async () => {
+  test("a client whose database is gone from the server finds the one that is there next", { skip: serverAlone }, async () => {
     // What a database moved to another server looks like to a client
     // that goes by its name: the server it was on answers `Unavailable`,
     // and the next connection leads to where the database now is.
