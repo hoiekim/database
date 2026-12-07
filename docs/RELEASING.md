@@ -14,9 +14,9 @@ its jobs; this file is the procedure around them.
 | `python` | PyPI | `hoie-database-client` | `clients/python/pyproject.toml` |
 | `embedded-node` | npm | `@hoie/database`, and `@hoie/database-<platform>` for `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-x64` and `darwin-arm64` | `bindings/node/package.json` |
 | `embedded-python` | PyPI | `hoie-database` | `bindings/python/pyproject.toml` |
-| `docker` | Docker Hub | `database:<version>` and `database:<version>-tls` | `Cargo.toml` (`workspace.package.version`) |
+| `docker` | Docker Hub | `database:<version>`, `database:<version>-tls` and `database:<version>-cluster` | `Cargo.toml` (`workspace.package.version`) |
 
-All twelve registry packages and both Docker images move together, on one
+All twelve registry packages and the three Docker images move together, on one
 version. A version has three parts: npm takes no fourth. A prerelease such as
 `0.1.1-1` sorts before `0.1.1`, so a range such as `^0.1.1` never picks it,
 and npm drops build metadata such as `0.1.1+1`, which then collides with
@@ -29,7 +29,10 @@ and npm drops build metadata such as `0.1.1+1`, which then collides with
 `:<version>-tls` and `:<version>-cluster` once per version. The `-cluster`
 image is built with `tls,cluster,objects`: one image for a cluster's
 servers and routers, whether what they share is a directory or an object
-store. Both workflows stamp
+store. It begins with the first version released after it was added: a
+version already out, as `0.1.4` was, is not given one from a later commit,
+and `:<version>` is pushed last so that a version is out only when all
+three of its images are. Both workflows stamp
 each image with OCI `org.opencontainers.image.version` and
 `org.opencontainers.image.revision` labels.
 
@@ -96,7 +99,7 @@ curl -s -A "database release check" https://crates.io/api/v1/crates/hoie-databas
 curl -s -H "Accept: application/vnd.pypi.integrity.v1+json" \
   https://pypi.org/integrity/hoie-database/Y/<file>/provenance | jq '.attestation_bundles[0].publisher'
 
-# Docker Hub, for Y and Y-tls: both tags exist and carry matching OCI labels
+# Docker Hub, for Y, Y-tls and Y-cluster: each tag exists and carries matching OCI labels
 curl -s https://hub.docker.com/v2/repositories/<user>/database/tags/Y | jq .name
 docker pull <user>/database:Y && docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' <user>/database:Y
 ```

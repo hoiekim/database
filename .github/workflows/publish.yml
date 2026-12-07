@@ -150,7 +150,17 @@ jobs:
             exit 1
           fi
           d=false
+          # A version's images are of one commit. `<version>` is the last
+          # of them to be pushed (`docker-publish`), so once it is up the
+          # version is out, and an image that did not exist then is not
+          # added to it from a later commit: `-cluster` begins with the
+          # first version released after it was built.
+          released=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
+            "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$VERSION")
           for suffix in "" "-tls" "-cluster"; do
+            if [ "$suffix" = "-cluster" ] && [ "$released" = 200 ]; then
+              continue
+            fi
             tag="${VERSION}${suffix}"
             code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
               "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$tag")
@@ -678,7 +688,17 @@ jobs:
           VERSION: ${{ needs.plan.outputs.rust-version }}
           REVISION: ${{ github.sha }}
         run: |
-          for suffix in "" "-tls" "-cluster"; do
+          # `<version>` last: while it is not up, the version is not out,
+          # and a run that failed part of the way is taken up again whole.
+          # Once it is up, `-cluster` is not added to the version from a
+          # later commit (see `plan`).
+          released=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
+            "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$VERSION")
+          for suffix in "-cluster" "-tls" ""; do
+            if [ "$suffix" = "-cluster" ] && [ "$released" = 200 ]; then
+              echo "database:$VERSION is out, and was before there was a -cluster image: none is added to it"
+              continue
+            fi
             tag="${VERSION}${suffix}"
             code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
               "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$tag")

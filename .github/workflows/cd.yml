@@ -17,7 +17,7 @@ on:
 # request, has a group of its own and can neither cancel nor hold up a
 # deploy.
 #
-# A run in progress is never cancelled, so its two images and its deploy
+# A run in progress is never cancelled, so its three images and its deploy
 # go together. A run that arrives meanwhile waits, and a newer one
 # replaces it while it waits; whichever starts deploys the tip of main as
 # it is then (the `tip` job), so a run replaced, or one woken by a `ci`
