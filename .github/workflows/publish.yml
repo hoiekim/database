@@ -19,8 +19,9 @@ name: publish
 #                     ...) (bindings/node)
 #   embedded-python   hoie-database on PyPI, the same for Python: a wheel
 #                     for each platform, and the source (bindings/python)
-#   docker            database:<version> and database:<version>-tls on
-#                     Docker Hub (same version as Cargo.toml)
+#   docker            database:<version>, database:<version>-tls and
+#                     database:<version>-cluster on Docker Hub (same
+#                     version as Cargo.toml)
 #
 # After an upload, the run tags the commit `<package>-v<version>`
 # (`typescript-v0.1.1`), as the record of what was published from where. A
@@ -149,7 +150,7 @@ jobs:
             exit 1
           fi
           d=false
-          for suffix in "" "-tls"; do
+          for suffix in "" "-tls" "-cluster"; do
             tag="${VERSION}${suffix}"
             code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
               "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$tag")
@@ -576,6 +577,8 @@ jobs:
             suffix: ""
           - features: tls
             suffix: -tls
+          - features: tls,cluster,objects
+            suffix: -cluster
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -606,7 +609,9 @@ jobs:
           test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img")" = "$REVISION"
           test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$img")" = "Apache-2.0"
           tls_args=()
-          if [ "$SUFFIX" = "-tls" ]; then
+          # The cluster's image serves TLS too, and is first a server on
+          # its own: it is tried as the TLS image is.
+          if [ "$SUFFIX" = "-tls" ] || [ "$SUFFIX" = "-cluster" ]; then
             tls_args=(
               -v "$PWD/protocol/fixtures/tls:/tls:ro"
               -e DATABASE_TLS_CERT=/tls/server.pem
@@ -629,6 +634,17 @@ jobs:
             kill -TERM "$pid"
             wait "$pid"
           '
+          # And it is the build it says it is: a command of a cluster's is
+          # there to be told what it lacks, where another build says it
+          # was built without; and the authorities an object store's
+          # certificate is checked against are in the image.
+          if [ "$SUFFIX" = "-cluster" ]; then
+            said=$(docker run --rm -e DATABASE_ADMIN_PASSWORD=verify-release "$img" database where 2>&1 || true)
+            echo "$said" | grep -q "DATABASE_CLUSTER is not set"
+            docker run --rm "$img" test -s /etc/ssl/certs/ca-certificates.crt
+            said=$(docker run --rm -e DATABASE_ADMIN_PASSWORD=verify-release -e DATABASE_ARCHIVE=s3://bucket/archive "$img" database serve 2>&1 || true)
+            echo "$said" | grep -q "AWS_ACCESS_KEY_ID"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: docker-image${{ matrix.suffix }}
@@ -662,7 +678,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.rust-version }}
           REVISION: ${{ github.sha }}
         run: |
-          for suffix in "" "-tls"; do
+          for suffix in "" "-tls" "-cluster"; do
             tag="${VERSION}${suffix}"
             code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" \
               "https://hub.docker.com/v2/repositories/$DOCKER_HUB_USERNAME/database/tags/$tag")

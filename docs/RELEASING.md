@@ -23,9 +23,13 @@ and npm drops build metadata such as `0.1.1+1`, which then collides with
 `0.1.1`.
 
 `.github/workflows/cd.yml` continues to push the floating `:latest`,
-`:latest-tls`, `:sha-<7>` and `:sha-<7>-tls` tags on every push to `main`
-after `ci` passes; `publish.yml` publishes the immutable semver tags
-`:<version>` and `:<version>-tls` once per version, and both workflows stamp
+`:latest-tls`, `:latest-cluster`, `:sha-<7>`, `:sha-<7>-tls` and
+`:sha-<7>-cluster` tags on every push to `main` after `ci` passes;
+`publish.yml` publishes the immutable semver tags `:<version>`,
+`:<version>-tls` and `:<version>-cluster` once per version. The `-cluster`
+image is built with `tls,cluster,objects`: one image for a cluster's
+servers and routers, whether what they share is a directory or an object
+store. Both workflows stamp
 each image with OCI `org.opencontainers.image.version` and
 `org.opencontainers.image.revision` labels.
 
