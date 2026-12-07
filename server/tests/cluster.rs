@@ -330,7 +330,8 @@ async fn a_database_is_resumed_from_the_file_its_server_kept_only_while_that_is_
         direct[0].admin().detach(name).await?;
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(!kept(&nodes[0], "big-a") && kept(&nodes[0], "big-c"), "about 25 MB each, and 64 kept");
+    assert!(kept(&nodes[0], "big-c"), "the last let go is kept");
+    assert!(!kept(&nodes[0], "big-a"), "about 25 MB each, and 64 kept");
     for name in ["big-a", "big-b", "big-c"] {
         assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
     }

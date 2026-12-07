@@ -667,7 +667,16 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     // Kept, if it is this server's to keep, not more than it keeps, and
     // read by nobody now: a file that is kept may be opened and written
     // again, and a request still reading it must find it as it was.
-    let read_now = cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    // A request that was just answered is counted until its task has
+    // let go of it, a moment after its client read the answer and may
+    // have asked for this: so a moment is waited before a file is given
+    // up for being read.
+    let reading = || cluster.uses.lock().unwrap().get(name).is_some_and(|activity| activity.busy.load(Ordering::Relaxed) > 0);
+    let waited = std::time::Instant::now();
+    while reading() && waited.elapsed() < Duration::from_millis(250) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_now = reading();
     let keep = record && size <= cluster.warm && !read_now;
     // What each role's password is known by, for the record: read now,
     // while the database is here to be read and takes no more changes.
@@ -1026,7 +1035,7 @@ mod tests {
     // turn's entry is there only while it is held or waited for.
     #[tokio::test]
     async fn a_turn_leaves_nothing_behind() {
-        let (catalog, dir) = catalog();
+        let (_, dir) = catalog();
         let cluster = Cluster::open(&ClusterConfig::new(&dir, "a:1"), None).unwrap();
         for n in 0..100 {
             let _turn = cluster.turn(&format!("name-{n}")).await;
