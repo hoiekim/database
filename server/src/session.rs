@@ -477,7 +477,9 @@ where
                 // this server's to have.
                 #[cfg(feature = "cluster")]
                 if session.state.cluster.is_some() {
-                    admitted = crate::cluster::admit(&session.state, &database, &password).await;
+                    // Behind a pointer, as whatever a rare request holds while it
+                    // waits: a connection's task keeps room for none of it.
+                    admitted = Box::pin(crate::cluster::admit(&session.state, &database, &password)).await;
                 }
                 match std::mem::replace(&mut admitted, Ok(())) {
                     Ok(()) => session.greet(version, database, &password),
@@ -2227,7 +2229,7 @@ impl Session {
                 // The commits made just before the hold may still be on
                 // their way to the disk: the answer waits for them, so
                 // that a dump begun after it holds them all.
-                if let Err(e) = durable(&As::new(db, None), version).await {
+                if let Err(e) = Box::pin(durable(&As::new(db, None), version)).await {
                     self.holding = None;
                     return Err(e);
                 }
@@ -2238,7 +2240,7 @@ impl Session {
                 if state.cluster.is_none() {
                     return Err(DbError::invalid("this server is not one of a cluster: it was started without DATABASE_CLUSTER"));
                 }
-                crate::cluster::attach(&state, &name, false, force).await?;
+                Box::pin(crate::cluster::attach(&state, &name, false, force)).await?;
                 Ok(vec![Response::Ok])
             }
             #[cfg(feature = "cluster")]
@@ -2249,7 +2251,7 @@ impl Session {
                 if state.engine.database(&name).is_err() {
                     return Err(DbError::not_found(format!("this server does not have a database {name:?}")));
                 }
-                crate::cluster::detach(&state, &name).await?;
+                Box::pin(crate::cluster::detach(&state, &name)).await?;
                 Ok(vec![Response::Ok])
             }
             #[cfg(not(feature = "cluster"))]
