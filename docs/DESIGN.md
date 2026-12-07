@@ -1583,11 +1583,86 @@ database that is busy stays where it woke until its server stops or
 it is let go by hand. That is crude, and it is what can be had
 without the servers reporting to each other.
 
+The count is each server's own word: the file a server says it is
+there with also says how many databases it has, written again when
+that changes, and a router reads those files. It first counted for
+itself, by reading every database's record at each placement, which
+grew with the cluster and, in an object store, was most of what a wake
+cost. A server says what it has only once it has it, so a router also
+counts what it gave each server in the last ten seconds
+(`Recent`): several databases woken in a row do not all go to the
+server that had fewest when the first was.
+
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing: that is replication, and with it a
 cluster could let a dead server's databases go to another at once.
 Pages read from the archive as they are needed, which would make
 waking a large database cheap. Load-aware placement.
+
+## What servers share, in an object store (`server/src/objects.rs`)
+
+The archive and the catalog are what a cluster's servers share, and
+both were written for a directory: across machines, a file system on
+the network, which somebody has to run. The `objects` feature keeps
+either in an object store instead, named `s3://<bucket>/<prefix>`.
+Like `tls` and `cluster` it is off unless asked for, and a build
+without it has none of its code; unlike them it is the server's alone,
+and the engine learns one thing from it, that the archive's file
+system may be another than the data directory's
+(`EngineOptions::archive_vfs`).
+
+**The archive did not change.** It was already written through the
+engine's `Vfs`, and uses little of one: files written from front to
+back under a name that ends `--writing`, synced, and renamed; files
+read; names listed and removed. `ObjectVfs` is that much of a file
+system and no more, and says so of anything else it is asked. A file
+being written is an upload nobody can see, sent in parts of 8 MiB as
+they fill, and the rename completes it under the file's own name: so
+"whole or not at all" is the store's own promise and costs no copy. A
+file is opened by reading its first 8 MiB, which says its length and
+is most files whole; a base is then read in pieces that size. The
+names are the archive's, so a history in a bucket is the directory it
+would have been, and the commands that read an archive read it.
+
+**The catalog needed one thing said in another way.** Its protocol is
+a compare-and-swap made of "create this name only if nobody has". In a
+directory that is a hard link; in a store it is a `PUT` with
+`If-None-Match: *`. The records, their numbering, how old ones go and
+how a stale writer is told are the same code over either (`Shelf`).
+Two things are the store's own:
+
+- A store that does not know the condition ignores it, writes, and
+  answers as if all were well. Nothing in an answer tells that store
+  from one that keeps the condition, and on it two servers would each
+  be told a database was theirs. So before a catalog is used the store
+  is asked to break the rule and must refuse
+  (`Objects::check_conditional`); a server or router that is not
+  refused does not start.
+- A request can be answered by nobody: the write made, the connection
+  lost. Asked again, the store says the key is taken, which is true
+  and was this writer's doing. A link in a directory has the same
+  question and the file system's client answers it; here the writer
+  reads the object back when, and only when, its request went out more
+  than once, and has won if what is there is what it sent. A record
+  names its server, so two servers never send the same one. Two
+  routers may, giving one database to one server, and then both are
+  right.
+
+**The interface is spoken here, not by a library.** What is needed of
+it is a dozen requests, a signature (HMAC over SHA-256, which the
+server already has for passwords), and enough of HTTP/1.1 and of the
+XML of a listing to read the answers: under a thousand lines, against a
+dependency tree larger than the rest of the server. The signing is
+checked against the examples the interface's documentation works out
+by hand, to the last digit. Over `https` the socket is `rustls`, which
+the `tls` feature has already brought.
+
+**What is not there.** Credentials that renew themselves: a key is
+read from the environment once. Any store but those that speak this
+interface. And a wake that does not move the database's bytes twice:
+a database taken up from the archive is a new history, whose base is
+written back, which a directory hides and a store does not
+(`docs/PERFORMANCE.md`, "In an object store").
 
 ## Moving a database between two servers (`client.rs`)
 

@@ -35,6 +35,9 @@ tls = ["dep:rustls", "dep:tokio-rustls", "database-client/tls"]
 #
 #   cargo build --release -p hoie-database --features cluster
 cluster = ["database-engine/cluster", "database-client/cluster"]
+# The archive and a cluster's catalog in an object store (S3 and what
+# speaks as it does) in place of a directory. Over https with `tls`.
+objects = []
 
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }

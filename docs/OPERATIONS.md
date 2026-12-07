@@ -294,8 +294,8 @@ database detach <name>               let a database go from this server
 
 | Variable | Default | |
 |---|---|---|
-| `DATABASE_CLUSTER` | (none) | the **catalog**: a directory every server and router of the cluster mounts. Setting it makes a server one of the cluster |
-| `DATABASE_ARCHIVE` | (required) | the archive, which the cluster's servers share: it is where every database is kept |
+| `DATABASE_CLUSTER` | (none) | the **catalog**: a directory every server and router of the cluster mounts, or a place in an object store ("In an object store"). Setting it makes a server one of the cluster |
+| `DATABASE_ARCHIVE` | (required) | the archive, which the cluster's servers share: it is where every database is kept. A directory, or a place in an object store |
 | `DATABASE_NODE` | (required) | this server's address as the routers and the other servers reach it, `host:port` |
 | `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
 | `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
@@ -309,7 +309,7 @@ The archive and the catalog are on storage that every server and
 router mounts and writes: a file system on the network. The catalog
 holds one small record for each database (the server it is on, the
 history in the archive that holds it, its password's hash) and a file
-for each server.
+for each server, which says how many databases it has.
 
 A record is never changed, only replaced by the next, and the next is
 made by a hard link, which the file system refuses if another was
@@ -325,6 +325,72 @@ Nothing here expires and nothing is locked, so no clock and no timeout
 decides who has a database. A server that dies in the middle of
 anything leaves a record that says what it was doing, and finishes or
 undoes it when it is back.
+
+### In an object store
+
+A file system on the network is one more thing to run, and in most
+places the least convenient one. A build with the `objects` feature
+keeps the archive, the catalog, or both in an object store instead:
+S3, or anything that speaks as it does. The servers and routers then
+share nothing but the network.
+
+```sh
+cargo build --release -p hoie-database --features tls,cluster,objects
+
+DATABASE_ARCHIVE=s3://my-bucket/archive
+DATABASE_CLUSTER=s3://my-bucket/cluster
+AWS_REGION=eu-west-1
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+```
+
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_ARCHIVE`, `DATABASE_CLUSTER` | | `s3://<bucket>/<prefix>` names a place in a bucket; anything else is a directory, as before. One may be a directory and the other not |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | (required) | the key requests are signed with. `AWS_SESSION_TOKEN` as well, for a temporary one |
+| `AWS_REGION` | `us-east-1` | the bucket's region |
+| `DATABASE_OBJECTS_ENDPOINT` | (Amazon's) | `http://host:port` or `https://host` of a store that is not Amazon's: MinIO, Ceph's gateway, R2, a cloud's S3-compatible endpoint |
+| `DATABASE_OBJECTS_CA` | (the system's) | a file of the certificate authorities to trust for an `https` endpoint |
+
+`https` needs the `tls` feature as well; without it only an `http`
+endpoint is reached, which is for a store on the cluster's own network.
+A build without `objects` given an `s3://` place does not start, and
+says how it is built with.
+
+The archive in a store is the archive: the same files under the same
+names, and every command of "Restoring to a moment" works on it. A
+single server with no cluster may keep its archive in one too.
+
+The catalog asks one thing of the store that not every store does: a
+write that is made only if the key is free (`If-None-Match: *` on a
+`PUT`), of which one succeeds when several are made at once. Amazon's
+S3 does it, and so do current versions of the stores named above. A
+store that does not know the condition writes over what is there and
+says it did, which would let two servers each have a database. So a
+server or a router **tries the store before it uses it**, and does not
+start on one that fails: it writes an object, asks to write it again
+only if it is not there, and expects to be refused.
+
+What is different from a directory:
+
+- **Each step is a request, and costs what a request costs.** Waking a
+  database from the archive is about 25 requests and the database's
+  bytes, read once and written once; from the file its server kept, 17
+  requests and no bytes; a connection to a database that is awake, 2.
+  `docs/PERFORMANCE.md`, "In an object store", has the counts. With a
+  store that answers in 20 ms, a database that was let go and kept is
+  back in about a third of a second, where a directory has it back in
+  ten milliseconds.
+- **The key is the environment's, and is not renewed.** A temporary key
+  that expires stops the archive until the server is started with
+  another. Credentials that a platform hands out and renews by itself
+  (an instance's role, a Kubernetes service account's) are not read.
+- **The bucket's own rules still apply.** A lifecycle rule that removes
+  objects by age removes parts of the archive without the server's
+  knowing: the archive already lets go of what is older than
+  `DATABASE_ARCHIVE_DAYS`, and nothing else should. One rule is worth
+  having: abort incomplete multipart uploads after a day, for what a
+  server killed in the middle of writing a base left behind.
 
 ### The router, and how a client connects
 
@@ -473,6 +539,19 @@ copy kept current, which this server does not have (`REQUIREMENTS.md`,
 volume, the routers behind a Service, the servers as a StatefulSet
 with a small volume each, and an autoscaler for their number.
 
+`deploy/kubernetes/objects/` is the same cluster with the archive and
+the catalog in an object store: no shared volume, and so no storage
+class that many nodes can write, which is the part of the first that a
+cluster most often lacks. It takes the bucket and the key from a
+ConfigMap and a Secret it names, and an image built with
+`FEATURES=tls,cluster,objects`:
+
+```sh
+kubectl create secret generic database-objects \
+  --from-literal=AWS_ACCESS_KEY_ID=... --from-literal=AWS_SECRET_ACCESS_KEY=...
+kubectl apply -k deploy/kubernetes/objects
+```
+
 ```sh
 docker build --build-arg FEATURES=tls,cluster -t registry.example.com/database:tls-cluster .
 docker push registry.example.com/database:tls-cluster
@@ -554,6 +633,18 @@ whole cluster dump each server, or attach what is asleep first.
   check on it: sixteen processes linking the same name, of which one
   must succeed (`cargo test -p hoie-database --features cluster
   a_record_is_replaced`, with `TMPDIR` on the mount).
+- **In an object store**, by the same tests built with `objects`,
+  which then keep the archive and the catalog in one: all of the
+  above, and the archive of a single server. Against a stand-in for a
+  store that the tests run in their own process, which can be made to
+  fail as a store does (busy, an answer lost after the write was made,
+  no knowledge of conditions); against an emulator of S3 (moto 5), on
+  this machine; and against MinIO, which checks every request's
+  signature, by the continuous build. The signatures are also checked
+  against the four the interface's documentation works out by hand.
+  **Not against Amazon's S3**, and not over `https`: no account and no
+  network to one from where this was written. The times of "In an
+  object store" are counts of requests for that reason, not seconds.
 - **Against the Kubernetes 1.34 schemas**: `database.yaml` is valid.
 - **Not on a Kubernetes cluster.** The manifests have not been applied
   to one: where this was written, a cluster's node could not start a

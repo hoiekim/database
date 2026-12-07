@@ -32,6 +32,9 @@ mod config;
 mod conn;
 #[cfg(feature = "tls")]
 mod connector;
+#[cfg(feature = "tls")]
+#[doc(hidden)]
+pub use connector::authorities;
 mod local;
 mod row;
 mod tls;

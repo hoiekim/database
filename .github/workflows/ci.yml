@@ -52,6 +52,27 @@ jobs:
           cargo test --workspace --locked --features hoie-database/cluster
           cargo test --workspace --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
           cargo clippy --workspace --all-targets --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
+      # An object store in place of the shared directory is a feature
+      # too. First against the stand-in the tests run themselves, which
+      # fails when told to; then against a store that checks every
+      # request's signature and keeps the condition a catalog rests on.
+      - name: With objects
+        run: |
+          cargo test -p hoie-database --locked --features objects
+          cargo test -p hoie-database --locked --features tls,cluster,objects
+          cargo clippy --workspace --all-targets --locked --features hoie-database/tls,hoie-database/cluster,hoie-database/objects,database-bench/tls
+      - name: With objects, against MinIO
+        env:
+          DATABASE_TEST_OBJECTS_ENDPOINT: http://127.0.0.1:9000
+          DATABASE_TEST_OBJECTS_BUCKET: database-tests
+          AWS_ACCESS_KEY_ID: database-tests
+          AWS_SECRET_ACCESS_KEY: database-tests-secret
+          AWS_REGION: us-east-1
+        run: |
+          docker run -d --name minio -p 9000:9000 -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" quay.io/minio/minio server /data
+          for _ in $(seq 60); do curl -sf http://127.0.0.1:9000/minio/health/live && break; sleep 1; done
+          curl -sf http://127.0.0.1:9000/minio/health/live
+          cargo test -p hoie-database --locked --features cluster,objects --test objects --test cluster
 
   # The clients in other languages: each must write the bytes of
   # protocol/fixtures/vectors.json (which the Rust tests above keep true

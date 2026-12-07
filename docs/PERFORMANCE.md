@@ -1821,6 +1821,66 @@ of its own whose base is written at its first checkpoint: twice the
 database's size in writes. Both would be saved by reading pages from
 the archive as they are asked for, which the engine does not do.
 
+### In an object store
+
+With `objects`, the archive and the catalog are in an object store,
+and each step that read or wrote the shared directory is a request.
+What a store takes to answer one is the store's and the network's:
+tens of milliseconds for Amazon's S3 from within its region, by its
+own account, and not measured here, where there was none to reach. So
+this counts requests, which are the same wherever it runs, against the
+stand-in store of the tests (`what_a_cluster_costs`, built with
+`cluster,objects`):
+
+| | Requests of the store | And the database's bytes |
+|---|---:|---|
+| A database created, connected to, and answered | 33 | its first base written |
+| A connection to a database that is awake | 2 | none |
+| A request to a database that is awake | 0 | none |
+| A database let go | 10 or 11 | the last of its log written |
+| Woken from the file its server kept | 17 | none, at any size |
+| Woken from the archive, 1 MB | 25 | read once, written once |
+| Woken from the archive, 98 MB | 55 | read once, written once, 8 MB a request |
+
+A wake's requests are made one after another, so its time is their
+number times what the store takes. At 20 ms a request, a database
+woken from its kept file is back in about a third of a second, and a
+small one from the archive in half a second: where a directory has
+them back in 9 and 14 ms. That is the price of servers that share
+nothing, and it is paid only by the connection that wakes a database:
+a database that is awake asks the store for nothing as it serves, and
+its log goes to the archive at checkpoints as it does to a directory.
+
+Placing a database used to read every database's record, to count
+what each server had: unnoticed in a directory, and with a store 46
+requests of the 74 a wake then made in a cluster of 23 databases, more
+with every database. Each server now says how many it has, in its own
+record, and a router reads those: the count above does not grow with
+the cluster.
+
+Against the stand-in, in the same process, with nothing to wait for
+but the hashing of what is sent: 19 ms to wake 1 MB from the archive
+and 1.0 s to wake 98 MB, against 14 ms and 461 ms with a directory.
+The second is the cost of signing: every body sent is hashed with
+SHA-256, by code that is written for size and does about 250 MB a
+second.
+
+The builds, by `cargo build --release --locked -p hoie-database`:
+
+| Features | Server binary |
+|---|---:|
+| none | 3,207,872 B |
+| `objects` | 3,301,048 B |
+| `cluster` | 3,569,800 B |
+| `cluster,objects` | 3,673,640 B |
+| `tls,cluster` | 5,371,608 B |
+| `tls,cluster,objects` | 5,492,504 B |
+
+A build without the feature is 1.2 kB larger than before it existed:
+the words it refuses an `s3://` place with. The feature is about 93 kB
+without TLS and 121 kB with: the requests, their signing, and reading
+the answers. It adds no dependency.
+
 ### Against what a serverless database is asked for
 
 Targets taken from what providers publish, and what was measured

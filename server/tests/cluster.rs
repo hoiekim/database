@@ -27,30 +27,75 @@ fn free_port() -> u16 {
 }
 
 /// What the servers of one cluster share: the archive and the catalog.
-struct Shared(TempDir, u64);
+///
+/// A directory. Built with `objects`, the tests of this file keep both
+/// in an object store instead (`common/store.rs`), and prove the same of
+/// a cluster whose servers share nothing but that.
+struct Shared {
+    #[cfg_attr(feature = "objects", allow(dead_code))]
+    dir: TempDir,
+    warm: u64,
+    #[cfg(feature = "objects")]
+    store: common::store::Store,
+}
 
 impl Shared {
     fn new() -> Shared {
-        let dir = TempDir::new();
-        std::fs::create_dir_all(dir.path().join("archive")).unwrap();
-        Shared(dir, 0)
+        Shared::keeping(0)
     }
 
     /// One whose servers keep the files of what they let go, up to `warm` bytes.
     fn keeping(warm: u64) -> Shared {
-        Shared(Shared::new().0, warm)
+        let dir = TempDir::new();
+        std::fs::create_dir_all(dir.path().join("archive")).unwrap();
+        Shared {
+            dir,
+            warm,
+            #[cfg(feature = "objects")]
+            store: common::store::Store::new(),
+        }
     }
 
+    #[cfg(not(feature = "objects"))]
     fn archive(&self) -> std::path::PathBuf {
-        self.0.path().join("archive")
+        self.dir.path().join("archive")
     }
 
+    #[cfg(not(feature = "objects"))]
     fn cluster(&self) -> std::path::PathBuf {
-        self.0.path().join("cluster")
+        self.dir.path().join("cluster")
+    }
+
+    #[cfg(feature = "objects")]
+    fn archive(&self) -> std::path::PathBuf {
+        self.store.place("archive")
+    }
+
+    #[cfg(feature = "objects")]
+    fn cluster(&self) -> std::path::PathBuf {
+        self.store.place("cluster")
+    }
+
+    /// How the store is reached, where there is one.
+    fn objects(&self) -> Option<hoie_database::ObjectsConfig> {
+        #[cfg(feature = "objects")]
+        return Some(self.store.config.clone());
+        #[cfg(not(feature = "objects"))]
+        None
+    }
+
+    /// Requests the stand-in store has answered, where that is what the
+    /// cluster shares: what a step asks of a store, whatever the store
+    /// then takes to answer.
+    fn asked(&self) -> Option<u64> {
+        #[cfg(feature = "objects")]
+        return self.store.faults.as_ref().map(|faults| faults.requests.load(Ordering::Relaxed));
+        #[cfg(not(feature = "objects"))]
+        None
     }
 
     fn catalog(&self) -> Catalog {
-        Catalog::open(self.cluster()).unwrap()
+        Catalog::at(&self.cluster(), self.objects().as_ref()).unwrap()
     }
 
     /// A server of the cluster, on a directory of its own.
@@ -59,8 +104,9 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm) = (self.archive(), self.cluster(), self.1);
+        let (archive, cluster, warm, objects) = (self.archive(), self.cluster(), self.warm, self.objects());
         TestServer::start_with(dir, move |config| {
+            config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
             config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle, warm });
@@ -69,7 +115,7 @@ impl Shared {
     }
 
     async fn router(&self) -> Router {
-        Router::start(RouterConfig::new(self.cluster())).await.unwrap()
+        Router::start(RouterConfig { objects: self.objects(), ..RouterConfig::new(self.cluster()) }).await.unwrap()
     }
 }
 
@@ -511,7 +557,11 @@ struct Process {
 
 impl Process {
     async fn start(shared: &Shared, dir: &Path, port: u16) -> Process {
-        let child = Command::new(env!("CARGO_BIN_EXE_database"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_database"));
+        if let Some(objects) = shared.objects() {
+            command.env("DATABASE_OBJECTS_ENDPOINT", objects.endpoint.unwrap_or_default()).env("AWS_REGION", objects.region).env("AWS_ACCESS_KEY_ID", objects.access_key).env("AWS_SECRET_ACCESS_KEY", objects.secret_key);
+        }
+        let child = command
             .arg("serve")
             .env("DATABASE_DATA", dir)
             .env("DATABASE_LISTEN", format!("127.0.0.1:{port}"))
@@ -632,8 +682,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     println!("servers keep {warm} MB of what they let go");
     let shared = Shared::new();
     let node = |port: u16| {
-        let (archive, cluster) = (shared.archive(), shared.cluster());
+        let (archive, cluster, objects) = (shared.archive(), shared.cluster(), shared.objects());
         TestServer::start_with(TempDir::new(), move |config| {
+            config.objects = objects;
             config.sync = true;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
@@ -647,6 +698,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     let holder_of = |name: &str| catalog.read(name).unwrap().unwrap().node;
 
     // A database made, and reached: by its first connection, and answered.
+    let before = shared.asked();
     let mut made = Vec::new();
     for n in 0..20 {
         let name = format!("made-{n}");
@@ -656,6 +708,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
         made.push(ms(from));
     }
     show("a database created, connected to and answered", made);
+    if let (Some(before), Some(now)) = (before, shared.asked()) {
+        println!("  requests of the store: {:.1} each", (now - before) as f64 / 20.0);
+    }
 
     // A request through the router, and to the server itself.
     administrator.admin().create_database("hop", PASSWORD).await?;
@@ -692,26 +747,36 @@ async fn what_a_cluster_costs() -> DbResult<()> {
         }
         drop(db);
         let (mut let_go, mut woken, mut again) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut to_let_go, mut to_wake, mut to_connect) = (0, 0, 0);
         for _ in 0..5 {
+            let before = shared.asked().unwrap_or(0);
             let holder = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", holder_of(&name))).await?;
             let from = Instant::now();
             holder.admin().detach(&name).await?;
             let_go.push(ms(from));
+            let gone = shared.asked().unwrap_or(0);
             let from = Instant::now();
             let db = Client::connect_url(&url(&router, &name)).await?;
             assert!(db.get("events", [rows]).await?.is_some());
             woken.push(ms(from));
+            let awake = shared.asked().unwrap_or(0);
             // And once more, awake: what a connection costs by itself.
             let from = Instant::now();
             let db = Client::connect_url(&url(&router, &name)).await?;
             assert!(db.get("events", [rows]).await?.is_some());
             again.push(ms(from));
+            to_let_go += gone - before;
+            to_wake += awake - gone;
+            to_connect += shared.asked().unwrap_or(0) - awake;
         }
         let on_disk = nodes.iter().filter_map(|node| std::fs::metadata(node.dir.path().join(format!("{name}.db"))).ok()).map(|meta| meta.len()).max().unwrap_or(0);
         println!("{megabytes} MB of rows ({:.0} MB data file):", on_disk as f64 / 1_048_576.0);
         show("  let go", let_go);
         show("  asleep: connected to and a row read", woken);
         show("  awake: connected to and a row read", again);
+        if shared.asked().is_some() {
+            println!("  requests of the store: {} to let go, {} to wake, {} to connect awake", to_let_go / 5, to_wake / 5, to_connect / 5);
+        }
     }
     Ok(())
 }

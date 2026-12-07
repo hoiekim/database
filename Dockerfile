@@ -19,7 +19,9 @@ COPY bench bench
 # The server's cargo features, separated by commas. None by default;
 # `docker build --build-arg FEATURES=tls .` builds a server that can
 # serve TLS (docs/OPERATIONS.md, "TLS"), and `FEATURES=tls,cluster` one
-# that can be one of a cluster, and its router ("On Kubernetes").
+# that can be one of a cluster, and its router ("On Kubernetes"); with
+# `objects` as well, one that keeps what a cluster shares in an object
+# store ("In an object store").
 ARG FEATURES=""
 
 # --locked: the dependencies are exactly those of Cargo.lock.

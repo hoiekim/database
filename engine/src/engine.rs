@@ -18,7 +18,7 @@ use crate::wal;
 use crate::error::{Error, Result};
 use crate::vfs::{DiskVfs, Vfs};
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EngineOptions {
     /// Memory for cached pages, shared by all databases.
     pub cache_bytes: usize,
@@ -30,11 +30,26 @@ pub struct EngineOptions {
     /// A directory to keep the log in beyond its checkpoints, on the
     /// engine's own file system: see `archive.rs`.
     pub archive: Option<PathBuf>,
+    /// Where `archive` is, if not on the engine's own file system: a
+    /// store that is spoken to as one, as far as the archive speaks.
+    pub archive_vfs: Option<Arc<dyn Vfs>>,
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineOptions")
+            .field("cache_bytes", &self.cache_bytes)
+            .field("db", &self.db)
+            .field("merging_paused", &self.merging_paused)
+            .field("archive", &self.archive)
+            .field("archive_vfs", &self.archive_vfs.is_some())
+            .finish()
+    }
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { cache_bytes: 32 * 1024 * 1024, db: Options::default(), merging_paused: false, archive: None }
+        EngineOptions { cache_bytes: 32 * 1024 * 1024, db: Options::default(), merging_paused: false, archive: None, archive_vfs: None }
     }
 }
 
@@ -358,8 +373,9 @@ impl Engine {
         if let Some(archive) = &options.archive {
             // An archive that is not there now is no reason not to
             // start: the log is kept in the data directory until it is.
-            let _ = vfs.create_dir_all(archive);
-            options.db.archive = Some(Arc::new(Archive::new(vfs.clone(), archive)));
+            let within = options.archive_vfs.clone().unwrap_or_else(|| vfs.clone());
+            let _ = within.create_dir_all(archive);
+            options.db.archive = Some(Arc::new(Archive::new(within, archive)));
         }
         let paused = options.merging_paused;
         let inner = Arc::new(Inner {

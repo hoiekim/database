@@ -1,0 +1,84 @@
+# kubectl apply -k deploy/kubernetes/objects
+#
+# The cluster of the directory above, with the archive and the catalog
+# in an object store in place of a volume every node mounts: see
+# docs/OPERATIONS.md, "In an object store". It needs an image built with
+# FEATURES=tls,cluster,objects, the bucket named below, and a Secret
+# `database-objects` with AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+#
+# This file was written against kustomize's rules and has not been
+# rendered by it: read what `kubectl kustomize deploy/kubernetes/objects`
+# prints before applying it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../
+configMapGenerator:
+  - name: database-objects
+    literals:
+      - DATABASE_ARCHIVE=s3://my-bucket/archive
+      - DATABASE_CLUSTER=s3://my-bucket/cluster
+      - AWS_REGION=us-east-1
+      # For a store that is not Amazon's:
+      # - DATABASE_OBJECTS_ENDPOINT=http://minio.storage.svc:9000
+images:
+  - name: database
+    newTag: tls-cluster-objects
+patches:
+  # No volume is shared.
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: database-shared
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: database-router
+      spec:
+        template:
+          spec:
+            containers:
+              - name: router
+                env:
+                  - name: DATABASE_CLUSTER
+                    $patch: delete
+                envFrom:
+                  - configMapRef:
+                      name: database-objects
+                  - secretRef:
+                      name: database-objects
+                volumeMounts:
+                  - mountPath: /shared
+                    $patch: delete
+            volumes:
+              - name: shared
+                $patch: delete
+  - patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: database
+      spec:
+        template:
+          spec:
+            containers:
+              - name: database
+                env:
+                  - name: DATABASE_ARCHIVE
+                    $patch: delete
+                  - name: DATABASE_CLUSTER
+                    $patch: delete
+                envFrom:
+                  - configMapRef:
+                      name: database-objects
+                  - secretRef:
+                      name: database-objects
+                volumeMounts:
+                  - mountPath: /shared
+                    $patch: delete
+            volumes:
+              - name: shared
+                $patch: delete

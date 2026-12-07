@@ -39,11 +39,14 @@ pub struct RouterConfig {
     /// How long a server has to take a connection before the next is
     /// tried, where another may be.
     pub connect_timeout: Duration,
+    /// How the object store is reached, if the catalog is in one.
+    /// `None`: as the environment says.
+    pub objects: Option<crate::ObjectsConfig>,
 }
 
 impl RouterConfig {
     pub fn new(cluster: impl Into<PathBuf>) -> RouterConfig {
-        RouterConfig { listen: SocketAddr::from(([127, 0, 0, 1], 0)), cluster: cluster.into(), connect_timeout: Duration::from_secs(3) }
+        RouterConfig { listen: SocketAddr::from(([127, 0, 0, 1], 0)), cluster: cluster.into(), connect_timeout: Duration::from_secs(3), objects: None }
     }
 }
 
@@ -160,32 +163,55 @@ async fn opening(stream: &mut TcpStream) -> io::Result<Opening> {
 /// one that has the fewest; one that was given to a server in `not`
 /// (it did not answer) and has not been taken up there is given to
 /// another.
-fn placed(catalog: &Catalog, name: &str, not: &[String]) -> io::Result<Option<String>> {
+fn placed(catalog: &Catalog, name: &str, not: &[String], recent: &Recent) -> io::Result<Option<String>> {
     for _ in 0..16 {
         let Some(now) = catalog.read(name)? else { return Ok(None) };
         if !now.node.is_empty() && (now.loaded || !not.contains(&now.node)) {
             return Ok(Some(now.node));
         }
-        let nodes: Vec<String> = catalog.nodes()?.into_iter().filter(|node| !not.contains(node)).collect();
-        if nodes.is_empty() {
+        let loads: Vec<(String, usize)> = catalog.loads()?.into_iter().filter(|(node, _)| !not.contains(node)).collect();
+        if loads.is_empty() {
             return Ok(None);
         }
-        let mut held = vec![0usize; nodes.len()];
-        for (_, record) in catalog.all()? {
-            if let Some(at) = nodes.iter().position(|node| *node == record.node) {
-                held[at] += 1;
-            }
-        }
+        let nodes: Vec<String> = loads.iter().map(|(node, _)| node.clone()).collect();
         // The server that had it last may have kept its file, and has
-        // it back at once; otherwise the one with the fewest.
-        let chosen = nodes.iter().position(|node| *node == now.last).unwrap_or_else(|| (0..nodes.len()).min_by_key(|at| held[*at]).expect("there is a server"));
+        // it back at once; otherwise the one with the fewest: as many
+        // as each said it has, and as many as this router gave it just
+        // now, which it may not have said yet.
+        let chosen = nodes.iter().position(|node| *node == now.last).unwrap_or_else(|| {
+            let given = recent.given();
+            (0..nodes.len()).min_by_key(|at| loads[*at].1 + given.iter().filter(|node| **node == nodes[*at]).count()).expect("there is a server")
+        });
         let given = Record { epoch: 0, node: nodes[chosen].clone(), loaded: false, ..now.clone() };
         if catalog.swap(name, now.epoch, &given)? {
+            recent.give(&given.node);
             return Ok(Some(given.node));
         }
         // Somebody else placed it meanwhile: read what they decided.
     }
     Ok(None)
+}
+
+/// The servers this router gave a database to in the last while. A
+/// server says how many databases it has once it has them, and several
+/// placed in a row would otherwise all go to the one that had fewest.
+#[derive(Default)]
+struct Recent(std::sync::Mutex<Vec<(std::time::Instant, String)>>);
+
+impl Recent {
+    /// How long a placement is counted for: longer than a server takes
+    /// to say it has what it was given, where it was restored at all.
+    const FOR: Duration = Duration::from_secs(10);
+
+    fn give(&self, node: &str) {
+        self.0.lock().unwrap().push((std::time::Instant::now(), node.to_string()));
+    }
+
+    fn given(&self) -> Vec<String> {
+        let mut recent = self.0.lock().unwrap();
+        recent.retain(|(at, _)| at.elapsed() < Recent::FOR);
+        recent.iter().map(|(_, node)| node.clone()).collect()
+    }
 }
 
 async fn refuse(stream: &mut TcpStream, plain: bool, why: &str) {
@@ -199,14 +225,14 @@ async fn refuse(stream: &mut TcpStream, plain: bool, why: &str) {
     }
 }
 
-async fn route(mut client: TcpStream, catalog: Arc<Catalog>, patience: Duration) {
+async fn route(mut client: TcpStream, catalog: Arc<Catalog>, recent: Arc<Recent>, patience: Duration) {
     let Ok(Ok(opening)) = tokio::time::timeout(PATIENCE, opening(&mut client)).await else { return };
     let mut tried: Vec<String> = Vec::new();
     let server = loop {
         let target = match &opening.database {
             Some(name) => {
-                let (catalog, name, not) = (catalog.clone(), name.clone(), tried.clone());
-                match tokio::task::spawn_blocking(move || placed(&catalog, &name, &not)).await {
+                let (catalog, name, not, recent) = (catalog.clone(), name.clone(), tried.clone(), recent.clone());
+                match tokio::task::spawn_blocking(move || placed(&catalog, &name, &not, &recent)).await {
                     Ok(Ok(Some(node))) => Some(node),
                     Ok(Ok(None)) => None,
                     _ => return refuse(&mut client, opening.plain, "the cluster's catalog cannot be read").await,
@@ -249,11 +275,12 @@ async fn route(mut client: TcpStream, catalog: Arc<Catalog>, patience: Duration)
 
 impl Router {
     pub async fn start(config: RouterConfig) -> io::Result<Router> {
-        let catalog = Arc::new(Catalog::open(&config.cluster)?);
+        let catalog = Arc::new(Catalog::at(&config.cluster, config.objects.as_ref())?);
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
         let (stop, mut stopping) = watch::channel(false);
         let patience = config.connect_timeout;
+        let recent = Arc::new(Recent::default());
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -265,7 +292,7 @@ impl Router {
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                tokio::spawn(route(stream, catalog.clone(), patience));
+                tokio::spawn(route(stream, catalog.clone(), recent.clone(), patience));
             }
         });
         Ok(Router { addr, stop, task: Some(task) })
