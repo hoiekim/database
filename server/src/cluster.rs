@@ -204,9 +204,11 @@ impl Catalog {
             Ok(()) => {
                 // A name is also free when its record was removed for its
                 // age, and whoever links such a name has decided nothing:
-                // the cluster is many records on. The record before it
-                // tells the two apart, since records go oldest first.
-                if after > 0 && !dir.join(after.to_string()).exists() {
+                // the cluster is many records on. A record goes only when
+                // one `KEPT` after it is there, and the newest never goes:
+                // so the newest record tells the two apart, whatever was
+                // read before, also that the name had no record at all.
+                if self.epochs(&dir).into_iter().max().is_some_and(|newest| newest >= after + 1 + KEPT) {
                     let _ = std::fs::remove_file(dir.join((after + 1).to_string()));
                     return Ok(false);
                 }
@@ -219,19 +221,18 @@ impl Catalog {
         }
     }
 
+    /// The numbers of the records there are of a database.
+    fn epochs(&self, dir: &Path) -> Vec<u64> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).collect()
+    }
+
     /// Removes the records of a database that are `KEPT` or more behind
-    /// its `newest`, the oldest first, and stops at the first that will
-    /// not go: so that a record is never there while one before it,
-    /// that was to go, is still there. `swap` rests on that.
+    /// its `newest`. `swap` rests on that, and on the newest never going.
     fn prune(&self, dir: &Path, newest: u64) {
         let Some(until) = newest.checked_sub(KEPT) else { return };
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut old: Vec<u64> = entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u64>().ok()).filter(|epoch| *epoch <= until).collect();
-        old.sort_unstable();
-        for epoch in old {
-            if std::fs::remove_file(dir.join(epoch.to_string())).is_err() {
-                return;
-            }
+        for epoch in self.epochs(dir).into_iter().filter(|epoch| *epoch <= until) {
+            let _ = std::fs::remove_file(dir.join(epoch.to_string()));
         }
     }
 
@@ -413,8 +414,8 @@ impl Cluster {
 /// Before a greeting is answered: has the database it names here, if it
 /// is this server's to have. `password` is checked against the
 /// cluster's record before anything is restored, so that a database is
-/// not woken by whoever does not hold its password; a role's password
-/// is in the database itself, and is checked once it is here.
+/// not woken by whoever does not hold its password: the database's own,
+/// or a role's, which the record holds as the database does.
 pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
     let (name, role) = match database.split_once(database_protocol::message::ROLE_SEPARATOR) {
@@ -509,8 +510,17 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         let loaded = Record { epoch: record.epoch + 1, loaded: true, history, ..record.clone() };
         if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
             // Taken away meanwhile, which only force does: the copy made
-            // here was written to by nobody.
-            let _ = state.engine.drop_database(&name);
+            // here was written to by nobody. One restored from the
+            // archive has a history of its own, which ends with it. One
+            // resumed carries on the history the record names, which is
+            // the database's still, wherever it is now: only the files go.
+            if warm {
+                if let Ok(db) = state.engine.database(&name) {
+                    let _ = state.engine.abandon_database(&db);
+                }
+            } else {
+                let _ = state.engine.drop_database(&name);
+            }
             let _ = state.access.lock().unwrap().remove(&name);
             return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} was given to another server meanwhile; reconnect")));
         }
@@ -555,7 +565,7 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     let keep = record && size <= cluster.warm && !read_now;
     // What each role's password is known by, for the record: read now,
     // while the database is here to be read and takes no more changes.
-    let roles: Vec<(String, Vec<u8>)> = db.begin_read().catalog().roles.values().map(|role| (role.name.clone(), role.secret.clone())).collect();
+    let roles = roles_of(&db);
     let gone = db.settle(version).and_then(|()| state.engine.detach_database(&db, keep));
     let history = match gone {
         Ok(history) => history,
@@ -640,35 +650,67 @@ fn make_room(state: &Arc<State>, spare: &str) {
 /// restore over it) has the new one noted. A name that another server
 /// holds is an error, and the newcomer here is removed.
 pub(crate) fn note_local(state: &Arc<State>) -> DbResult<()> {
-    let Some(cluster) = &state.cluster else { return Ok(()) };
+    if state.cluster.is_none() {
+        return Ok(());
+    }
     for name in state.engine.names() {
-        cluster.activity(state, &name);
-        let history = state.engine.history_of(&name).unwrap_or_default();
-        let note = state.access.lock().unwrap().note(&name);
-        let now = cluster.catalog.newest(&name).map_err(io_error)?;
-        let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: Vec::new(), last: String::new() };
-        match now {
-            Some(now) if !now.dropped && now.node == cluster.node => {
-                if now.history != history || now.note != note || !now.loaded {
-                    cluster.catalog.swap(&name, now.epoch, &mine).map_err(io_error)?;
-                }
+        note(state, &name)?;
+    }
+    Ok(())
+}
+
+/// `note_local` of one database; also after its roles changed, which
+/// the record holds so that a role's password is checked before the
+/// database is woken, or said to be elsewhere, for it.
+pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let Some(cluster) = &state.cluster else { return Ok(()) };
+    let Ok(db) = state.engine.database(name) else { return Ok(()) };
+    cluster.activity(state, name);
+    let history = state.engine.history_of(name).unwrap_or_default();
+    let note = state.access.lock().unwrap().note(name);
+    let roles = roles_of(&db);
+    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new() };
+    // The one here is not the cluster's: it goes. If it carries on the
+    // history the cluster's record names (this server was away while
+    // the database was taken from it, and nobody has restored it
+    // since), that history is the database's still and is not ended:
+    // what was committed here goes to it, and the files go.
+    let remove = |named: Option<&Record>| {
+        if named.is_some_and(|named| !history.is_empty() && named.history == history) {
+            if state.engine.detach_database(&db, false).is_err() {
+                let _ = state.engine.abandon_database(&db);
             }
-            Some(now) if !now.dropped => {
-                let _ = state.engine.drop_database(&name);
-                let _ = state.access.lock().unwrap().remove(&name);
-                return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}, {}: the one made here was removed", if now.node.is_empty() { "in its archive".to_string() } else { format!("at {}", now.node) })));
+        } else {
+            let _ = state.engine.drop_database(name);
+        }
+        let _ = state.access.lock().unwrap().remove(name);
+    };
+    match now {
+        Some(now) if !now.dropped && now.node == cluster.node => {
+            if now.history != history || now.note != note || now.roles != roles || !now.loaded {
+                cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?;
             }
-            other => {
-                let after = other.map_or(0, |dropped| dropped.epoch);
-                if !cluster.catalog.swap(&name, after, &mine).map_err(io_error)? {
-                    let _ = state.engine.drop_database(&name);
-                    let _ = state.access.lock().unwrap().remove(&name);
-                    return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}: the one made here was removed")));
-                }
+        }
+        Some(now) if !now.dropped => {
+            remove(Some(&now));
+            return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}, {}: the one made here was removed", if now.node.is_empty() { "in its archive".to_string() } else { format!("at {}", now.node) })));
+        }
+        other => {
+            let after = other.map_or(0, |dropped| dropped.epoch);
+            if !cluster.catalog.swap(name, after, &mine).map_err(io_error)? {
+                remove(cluster.catalog.read(name).ok().flatten().as_ref());
+                return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}: the one made here was removed")));
             }
         }
     }
     Ok(())
+}
+
+/// The roles of a database and what each one's password is known by,
+/// as a record holds them.
+fn roles_of(db: &Arc<database_engine::db::Database>) -> Vec<(String, Vec<u8>)> {
+    db.begin_read().catalog().roles.values().map(|role| (role.name.clone(), role.secret.clone())).collect()
 }
 
 /// Takes a name for a database about to be created here. `Ok(false)`:
@@ -827,7 +869,7 @@ mod tests {
         }
         let newest = catalog.read("shop").unwrap().unwrap();
         assert_eq!(newest.epoch, KEPT * 3);
-        for after in [1, 2, 3, KEPT, KEPT * 2 - 1] {
+        for after in [0, 1, 2, 3, KEPT, KEPT * 2 - 1] {
             assert!(!catalog.swap("shop", after, &record("late:1")).unwrap(), "after record {after}");
             assert_eq!(catalog.read("shop").unwrap().unwrap(), newest, "and nothing is changed by it");
         }

@@ -2305,6 +2305,13 @@ impl Session {
         });
         drop(turn);
         durable(&db, version?).await?;
+        // The cluster's record holds the roles too: a role's password is
+        // checked against it on a server that does not have the database.
+        #[cfg(feature = "cluster")]
+        if self.state.cluster.is_some() {
+            let (state, name) = (self.state.clone(), db.name().to_string());
+            in_place(move || crate::cluster::note(&state, &name))?;
+        }
         Ok(vec![Response::Ok])
     }
 

@@ -592,6 +592,19 @@ impl Engine {
         Ok(history)
     }
 
+    /// Removes from this server a database it holds a copy of that is
+    /// not its to have, and that nobody wrote to: the files go, and the
+    /// archive is not touched. Unlike `drop_database`, the history is
+    /// not ended, as it is still the database's, on whichever server
+    /// has it now.
+    #[cfg(feature = "cluster")]
+    pub fn abandon_database(&self, db: &Arc<Database>) -> Result<()> {
+        let name = db.name();
+        self.take(name, db)?;
+        db.retire();
+        Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
+    }
+
     /// Has back a database this server let go of and kept the file of
     /// (`detach_database`), as it was then. The caller knows that no
     /// server has had it since. False if no file was kept.

@@ -1566,4 +1566,31 @@ mod let_go {
         verify(&still, &model);
         assert!(engine.kept().unwrap().is_empty());
     }
+    // R-O18: a copy resumed from the kept file and then found to be
+    // another server's goes without a word to the archive. Its history
+    // is the database's still: ended, it would be deleted with its days.
+    #[test]
+    fn a_resumed_copy_that_is_given_up_does_not_end_the_history_it_shares() {
+        let vfs = MemVfs::new();
+        let engine = start(&vfs);
+        let db = create(&engine);
+        let (mut model, mut made) = (Model::new(), Vec::new());
+        workload(&db, 7, 20, &mut model, &mut made, &mut || {});
+        let version = db.hold(Duration::from_secs(1)).unwrap();
+        db.settle(version).unwrap();
+        let history = engine.detach_database(&db, true).unwrap();
+        assert!(engine.resume_database("test").unwrap());
+        let resumed = engine.database("test").unwrap();
+        engine.abandon_database(&resumed).unwrap();
+        assert_eq!(archive_of(&vfs).ended(&history).unwrap(), None);
+        assert!(engine.database("test").is_err() && engine.kept().unwrap().is_empty());
+        // Whoever has it now restores all of it from that history.
+        engine.recover_database(&history, Moment::End, "test", false).unwrap();
+        verify(&engine.database("test").unwrap(), &model);
+        // Where `drop_database` ends the history of what it drops.
+        let restored = engine.history_of("test").unwrap();
+        engine.drop_database("test").unwrap();
+        assert!(archive_of(&vfs).ended(&restored).unwrap().is_some());
+        assert_eq!(archive_of(&vfs).ended(&history).unwrap(), None);
+    }
 }

@@ -1507,16 +1507,19 @@ what the winner wrote and does as it says.
 The link decides only while the record it follows is still there, and
 records cannot be kept for ever: a database that sleeps and wakes all
 day makes hundreds. So the last 64 are kept (`KEPT`), where one would
-do for reading, and older ones go oldest first, a removal that fails
-ending the round, so that no record is there while an older one is. A
-server that read a record, took its time over a large restore and then
-links the next, finds the name taken if anyone decided meanwhile, up
-to 64 decisions later. Further behind than that the name it links was
-freed, and the link succeeds; it then finds the record it read gone,
-removes what it linked and reports that it lost. A reader is never
-misled meanwhile, since the name is far below the newest. Removing
-after one newer record, as this first did, let such a link stand: two
-servers could each believe the database theirs.
+do for reading: a record goes once one 64 after it is there, and the
+newest never goes. A server that read a record, took its time over a
+large restore and then links the next, finds the name taken if anyone
+decided meanwhile, up to 64 decisions later. Further behind than that
+the name it links was freed, and the link succeeds; it then finds the
+newest record 64 or more after its own, which is so only of a name
+that was freed, removes what it linked and reports that it lost. That
+holds whatever it read before, also that the database had no record at
+all, where a look for the record before its own would have nothing to
+look for. A reader is never misled meanwhile, since the name is far
+below the newest. Removing after one newer record, as this first did,
+let such a link stand: two servers could each believe the database
+theirs.
 
 Nothing is leased and nothing times out, on purpose. A lease lets
 another server take over when its holder is silent, and is exactly as
@@ -1553,9 +1556,12 @@ with one in the clear. The server checks the greeting's password
 against the record (`admit`) before it does anything a peer could make
 it pay for: before the name has an entry in any table, before a turn
 is waited for, before a record is written and before the archive is
-read. So what the record holds while a database is in the archive is
-all that proves a connection: the hash of the database's password, and
-each role's, read from the database as it is let go. A name that could
+read. So what the record holds is all that proves a connection to a
+server that does not have the database: the hash of the database's
+password, and each role's, written to the record when a role is
+changed and again as the database is let go (`note`). A server that
+has it not, and is not to, then answers a role as it does the owner:
+`Unavailable`, to connect again through the router. A name that could
 be no database's is not looked up at all. What a connection without a
 password can cost is the router's one record, which gives the database
 to a server that then does nothing.

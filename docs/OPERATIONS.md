@@ -364,15 +364,18 @@ router gives it to a server without knowing who asks, which costs one
 record in the catalog and nothing else. The server then checks the
 greeting's password before it takes any other step: the database's own
 against the hash in the catalog's record, and a role's against what
-that role's password is known by, which the record holds for as long as
-the database is in the archive. A greeting that fails is refused as on
-any server, with nothing read from the archive and nothing kept for it.
+that role's password is known by, which the record holds too: it is
+written there when a role is made, changed or dropped, and again when
+the database goes to the archive. A greeting that fails is refused as
+on any server, with nothing read from the archive and nothing kept for
+it; one that holds, for a database another server has, is answered
+`Unavailable` whether it is the owner's or a role's.
 
-One case is narrower than it need be. If a server died after a
-database's files had gone from it and before the catalog said so, the
-record has no roles in it, or stale ones: a connection as a role is
-then refused until a connection with the database's own password, or
-the administrator's, has woken it.
+One case is narrower than it need be. If a server died between a
+change of roles and the record of it, the record has the roles as they
+were before: a connection as a role made or changed just then is
+refused until a connection with the database's own password, or the
+administrator's, has woken it.
 
 ### Administering it
 

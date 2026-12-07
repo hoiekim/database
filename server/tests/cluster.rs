@@ -432,6 +432,25 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     shop.insert(Insert::into("events").set("id", 1)).await?;
     let holder = nodes.iter().position(|node| has_files(node, "shop")).unwrap();
 
+    // A role made, and its password changed, while a server has the
+    // database: the server that does not have it knows the role by the
+    // cluster's record, and sends it on as it does the database's owner.
+    shop.roles().create("reporting", "first-password").await?;
+    shop.roles().set_password("reporting", "role-password").await?;
+    assert_eq!(catalog.read("shop").unwrap().unwrap().roles.len(), 1);
+    let elsewhere = at(&nodes[1 - holder]);
+    for (password, role, code) in [(PASSWORD, "", ErrorCode::Unavailable), ("role-password", "?role=reporting", ErrorCode::Unavailable), ("first-password", "?role=reporting", ErrorCode::AccessDenied), ("role-password", "?role=nobody", ErrorCode::AccessDenied)] {
+        let refused = Client::connect_url(&format!("database://shop:{password}@{elsewhere}{role}")).await;
+        assert_eq!(refused.err().map(|e| e.code), Some(code), "{password:?} {role:?}");
+    }
+    // Nor does a changed password of the database forget them.
+    direct[holder].admin().set_password("shop", "between").await?;
+    direct[holder].admin().set_password("shop", PASSWORD).await?;
+    assert_eq!(catalog.read("shop").unwrap().unwrap().roles.len(), 1);
+    shop.roles().drop("reporting").await?;
+    assert!(catalog.read("shop").unwrap().unwrap().roles.is_empty());
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+
     // Let go by hand, and asked for by hand on the other server.
     assert_eq!(direct[1 - holder].admin().detach("shop").await.unwrap_err().code, ErrorCode::NotFound);
     direct[holder].admin().detach("shop").await?;
