@@ -1752,27 +1752,36 @@ one.
 
 ### A server on its own: nothing that can be measured
 
-A build without the feature has none of its code. Against the commit
-before any of it (`606b296`):
+A build without the feature has none of its code. Against `main` as it
+stood when this was merged into (`9c8ea1f`), each built by
+`cargo build --release --locked -p hoie-database` and its features:
 
-| | before | without `cluster` | with `cluster` |
+| | `main` | without `cluster` | with `cluster` |
 |---|---:|---:|---:|
-| Server binary | 4,010,944 B | 4,022,968 B | 4,343,312 B |
-| With TLS | | 6,286,248 B | 6,774,368 B |
-| Memory when idle | 4.0 to 4.3 MB | 4.3 MB | 4.6 MB |
+| Server binary | 3,198,912 B | 3,206,672 B | 3,525,016 B |
+| With TLS | 4,947,128 B | 4,959,736 B | 5,321,848 B |
+| Memory when idle | 3.8 MB | 3.8 MB | 3.8 MB |
+| CPU for a session lookup, 1 connection | 24.5 µs | 24.5 µs | 24.5 µs |
+| The same, 16 connections | 15.7 µs | 15.2 µs | 15.8 µs |
+| CPU for a durable insert, 1 connection | 65 µs | 55 µs | 60 µs |
+| The same, 16 connections | 60 µs | 62 µs | 58 µs |
+| CPU for a transfer of five statements | 235 µs | 222 µs | 218 µs |
 
-The 12 kB a build without the feature gained is what it needs to say
+The 7.8 kB a build without the feature gained is what it needs to say
 no: the three requests of protocol version 9 read and refused by name,
 the settings read so that a server asked to be one of a cluster does
-not start as something else, and the pool's rule for a connection
-answered `Unavailable`. The workloads of `bench/`, run in turn on the
-three, differ by less than their own runs do (two or three runs each:
-no workload's ranges are apart), so nothing is claimed either way
-below about five percent.
+not start as something else, the pool's rule for a connection answered
+`Unavailable`, and the restore that keeps tables with no rows. The CPU
+figures are the middle of three runs of `bench/` on each, taken in
+turn; on every workload the three builds' ranges overlap, so no
+difference is claimed in either direction. The memory is what `bench/`
+reads before its first request.
 
-A build with the feature, run as a server on its own, is 320 kB
-larger and holds 0.3 MB more. What it does more for each request is
-nothing, and for each writer one read of a flag.
+A build with the feature, run as a server on its own, is 326 kB
+larger. What it does more for each request is nothing, and for each
+writer one read of a flag. A connection's task is the size it was
+(`a_connection_s_task_stays_small`): what a cluster awaits is behind a
+pointer.
 
 ### A cluster
 
@@ -1781,12 +1790,12 @@ servers and a router in one process, rows of a kilobyte.
 
 | | |
 |---|---:|
-| A database created, connected to, and its first request answered | 6 ms |
-| A row by its key, to the server itself | 62 µs |
-| The same through the router | 70 µs |
+| A database created, connected to, and its first request answered | 7 ms |
+| A row by its key, to the server itself | 50 µs |
+| The same through the router | 59 µs |
 | A connection to a database that is awake, and a row read | 0.7 ms |
 
-The router costs each request **about 8 µs**, an eighth of the
+The router costs each request **about 9 µs**, a sixth of the
 shortest request there is: one more pass through the loopback and one
 copy. Between pods it is one more hop of the cluster's network, which
 this does not measure.
@@ -1795,19 +1804,19 @@ Waking a database, from the connection to the first row:
 
 | Data file | from the file its server kept | from the archive |
 |---:|---:|---:|
-| 1 MB | 5.6 ms | 14 ms |
-| 98 MB | 5.2 ms | 371 ms |
-| 980 MB | 5.3 ms | 3,383 ms |
+| 1 MB | 9 ms | 14 ms |
+| 98 MB | 9 ms | 461 ms |
+| 980 MB | 7 ms | 3,650 ms |
 
-And letting one go: 4 ms where the file is kept, whatever its size;
-where it is not, 4 ms for a megabyte, 53 ms for a hundred, 0.6 s for
-a gigabyte, which is the checkpoint that hands the archive the last
+And letting one go: 6 to 14 ms where the file is kept, whatever its
+size; where it is not, 4 ms for a megabyte, 59 ms for a hundred, 0.6 s
+for a gigabyte, which is the checkpoint that hands the archive the last
 of its log.
 
 From the kept file the cost is three records written to the catalog,
 a rename and the opening of the file: it does not grow with the
 database. From the archive the file is copied and checked page by
-page, at about 300 MB a second here, and then carries on as a history
+page, at about 250 MB a second here, and then carries on as a history
 of its own whose base is written at its first checkpoint: twice the
 database's size in writes. Both would be saved by reading pages from
 the archive as they are asked for, which the engine does not do.
@@ -1820,20 +1829,20 @@ of theirs.
 
 | | Reference | Target | Here |
 |---|---|---|---|
-| Provisioning | Neon, about 1 s | ≤ 1 s | **6 ms**, to the first request answered |
-| Cold start | Neon, about 500 ms | ≤ 500 ms | **5 ms** from a kept file, at any size measured. From the archive: 14 ms at 1 MB, 371 ms at 98 MB, **3.4 s at 980 MB** |
+| Provisioning | Neon, about 1 s | ≤ 1 s | **7 ms**, to the first request answered |
+| Cold start | Neon, about 500 ms | ≤ 500 ms | **7 to 9 ms** from a kept file, at any size measured. From the archive: 14 ms at 1 MB, 461 ms at 98 MB, **3.7 s at 980 MB** |
 | Resume | Aurora, about 15 s | ≤ 500 ms | the same thing here as a cold start: the row above |
 | Idle compute, for a database | none charged | none | **none**: a database asleep is on no server. Its file may be kept on a volume |
-| Idle compute, for the cluster | none allocated | none | **not none**: one server (4.6 MB, no CPU when nothing happens) and one router are what listens |
+| Idle compute, for the cluster | none allocated | none | **not none**: one server (3.8 MB, no CPU when nothing happens) and one router are what listens |
 | Noticing that capacity is needed | Neon, 5 s | ≤ 1 s | for a database to be on a server at all, **no delay**: the connection is the signal. For more servers, **15 s or more**, which is Kubernetes' |
 | Capacity set by hand, for a database | none | none | **none**: a name and a password |
 | Scaling done by hand | none | none | **none** between the limits the autoscaler is given |
 
 Where the target is not met, and why:
 
-- **A cold start from the archive, above about 130 MB.** It copies
-  the database, and at the 300 MB a second measured here half a
-  second is 130 MB. Three things bring a large database under the
+- **A cold start from the archive, above about 100 MB.** It copies
+  the database, and at the rate measured here half a second is about
+  a hundred megabytes. Three things bring a large database under the
   target, in rising cost. A server that kept the file is asked first,
   which is the case this was built for and covers a database that
   sleeps and wakes on a cluster whose servers stay. `DATABASE_WARM_MB`
@@ -1868,35 +1877,6 @@ of the three. What can be said without running them is what they do
 that this does not: each keeps several copies of a database and
 loses none of it, nor any time, when a server dies. A cluster here
 keeps one copy of what is newest, and waits for its server.
-
-### One server, beside Postgres, on the day of these measurements
-
-One run of `bench/`, both servers on this machine:
-
-| Workload | this | Postgres 16 | this ÷ Postgres |
-|---|---:|---:|---:|
-| Bulk load | 18.3 | 12.7 | 1.44× |
-| Session lookup (1 connection) | 15,213 | 13,359 | 1.14× |
-| Session lookup (16) | 97,137 | 82,124 | 1.18× |
-| Durable insert (1) | 4,032 | 3,738 | 1.08× |
-| Durable insert (16) | 23,775 | 23,222 | 1.02× |
-| Durable upsert (8) | 14,282 | 14,713 | 0.97× |
-| Unlogged upsert (8) | 55,216 | 52,802 | 1.05× |
-| Mailbox page | 12,616 | 12,011 | 1.05× |
-| Flag update by key | 7,939 | 3,671 | 2.16× |
-| Transfer transaction | 6,861 | 5,806 | 1.18× |
-| Count over 5,000 rows | 457 | 194 | 2.36× |
-| Full-text search | 6,926 | 1,357 | 5.10× |
-| Transfer, one account | 1,301 | 1,292 | 1.01× |
-| Transfer as one request | 14,178 | 10,730 | 1.32× |
-| Same, one account | 13,048 | 2,347 | 5.56× |
-
-Memory idle 4.3 MB against 46.3; at most 89.8 MB against 158.5; CPU
-for the run 61 s against 136; data on disk 929 MB against 1,152. It
-is one run on a machine shared with other work, where the same
-workload moves by a tenth between runs: the ratios near one say
-"level", and are not a lead. The table at the top of this document
-is from a quieter machine and remains the one to quote.
 
 ## Running it
 

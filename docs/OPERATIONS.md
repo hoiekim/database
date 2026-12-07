@@ -406,7 +406,7 @@ one is moved off a busy server by hand.
   which waits for it. On the server that let it go and kept its file,
   that is a few milliseconds whatever its size. On another server it
   is read from the archive, which takes in proportion to its size:
-  measured here, 14 ms for a megabyte, 0.4 s for a hundred, 3.4 s for
+  measured here, 14 ms for a megabyte, 0.5 s for a hundred, 3.7 s for
   a gigabyte (`PERFORMANCE.md`, "What a cluster costs"). The router
   asks the server that kept it first. Give `connect_timeout` room for
   the largest database that may wake elsewhere, or set
