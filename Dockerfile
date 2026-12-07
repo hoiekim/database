@@ -39,6 +39,13 @@ LABEL org.opencontainers.image.title="database" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 
+# A server that keeps anything in an object store reaches it over https
+# and checks its certificate against the system's authorities, which
+# this image does not come with. They are added for such a build alone:
+# no other server reads them.
+ARG FEATURES=""
+RUN case ",$FEATURES," in *,objects,*) apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* ;; esac
+
 # Owned by root: the server can read its binary but not change it.
 COPY --from=builder /app/target/release/database /usr/local/bin/database
 COPY LICENSE /usr/share/doc/database/LICENSE

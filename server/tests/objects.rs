@@ -179,6 +179,72 @@ fn a_store_that_fails_is_not_taken_at_its_word() {
     faults.silent.store(0, Ordering::Relaxed);
     assert!(!objects.put(&at("record/2"), b"mine", true).unwrap());
 
+    // The same of a connection just made, which no earlier request
+    // had opened: the answer lost is the first there would have been.
+    let fresh = open(&store);
+    faults.silent.store(1, Ordering::Relaxed);
+    assert!(fresh.put(&at("record/3"), b"mine", true).unwrap(), "the record is this writer's");
+    // Asked twice and refused, with another's record there: read back,
+    // it is not what this writer sent, and so not this writer's.
+    objects.put(&at("record/4"), b"another's", false).unwrap();
+    for client in [&objects, &open(&store)] {
+        faults.dropped.store(1, Ordering::Relaxed);
+        assert!(!client.put(&at("record/4"), b"mine", true).unwrap(), "another's record is not taken for this writer's");
+        assert_eq!(faults.dropped.load(Ordering::Relaxed), 0, "the request was sent twice");
+    }
+    assert_eq!(objects.get(&at("record/4"), None).unwrap().as_deref(), Some(&b"another's"[..]));
+    // A store that never answers is given up on, and said to be so.
+    faults.dropped.store(1000, Ordering::Relaxed);
+    assert!(open(&store).put(&at("record/5"), b"mine", true).is_err());
+    faults.dropped.store(0, Ordering::Relaxed);
+
+    // A store that gives all of an object where some bytes were asked
+    // for: the bytes asked for are found in it, or the read fails.
+    let bytes: Vec<u8> = (0..50_000u32).flat_map(|n| n.to_le_bytes()).collect();
+    objects.put(&at("whole"), &bytes, false).unwrap();
+    faults.no_ranges.store(true, Ordering::Relaxed);
+    assert_eq!(objects.get(&at("whole"), Some((7, 4102))).unwrap().as_deref(), Some(&bytes[7..=4102]));
+    assert_eq!(objects.get(&at("whole"), Some((199_990, 199_999))).unwrap().as_deref(), Some(&bytes[199_990..]));
+    assert!(objects.get(&at("whole"), Some((200_000, 200_010))).is_err());
+    let vfs = ObjectVfs::new(objects.clone());
+    let file = vfs.open(Path::new(&at("whole")), false).unwrap();
+    let mut read = [0u8; 100];
+    assert_eq!(file.read_at(&mut read, 150_000).unwrap(), 100);
+    assert_eq!(read[..], bytes[150_000..150_100]);
+    faults.no_ranges.store(false, Ordering::Relaxed);
+
+    // A file that could not be written is given up at the store too,
+    // by whichever of its writer and the archive notices: no upload is
+    // left open, and nothing is kept for it here.
+    let dir = Path::new(&store.prefix).join("uploads");
+    let part = vec![7u8; 8 << 20];
+    let file = vfs.open(&dir.join("failed--writing"), true).unwrap();
+    file.write_at(&part, 0).unwrap();
+    assert_eq!(faults.uploads.load(Ordering::Relaxed), 1);
+    // Busy for exactly as long as one request is asked again.
+    faults.busy.store(5, Ordering::Relaxed);
+    assert!(file.write_at(&part, 8 << 20).unwrap_err().to_string().contains("503"));
+    assert_eq!(faults.busy.load(Ordering::Relaxed), 0);
+    assert_eq!(faults.uploads.load(Ordering::Relaxed), 0, "given up when a write failed");
+    assert!(file.write_at(&part, 16 << 20).is_err() && vfs.rename(&dir.join("failed--writing"), &dir.join("failed")).is_err());
+    let file = vfs.open(&dir.join("left--writing"), true).unwrap();
+    file.write_at(&part, 0).unwrap();
+    drop(file);
+    assert_eq!(faults.uploads.load(Ordering::Relaxed), 1);
+    vfs.abandon(&dir.join("left--writing"));
+    assert_eq!(faults.uploads.load(Ordering::Relaxed), 0, "given up when its writer said so");
+    // And one begun again under its name gives up the one before.
+    let first = vfs.open(&dir.join("again--writing"), true).unwrap();
+    first.write_at(&part, 0).unwrap();
+    drop(first);
+    let second = vfs.open(&dir.join("again--writing"), true).unwrap();
+    assert_eq!(faults.uploads.load(Ordering::Relaxed), 0);
+    second.write_at(b"whole", 0).unwrap();
+    drop(second);
+    vfs.rename(&dir.join("again--writing"), &dir.join("again")).unwrap();
+    assert_eq!(objects.get(&format!("{}/uploads/again", store.prefix), None).unwrap().as_deref(), Some(&b"whole"[..]));
+    assert!(!vfs.exists(&dir.join("failed")) && !vfs.exists(&dir.join("left")));
+
     // A catalog is not kept where two could each be told they were first.
     objects.check_conditional(&at("cluster/")).expect("a store that keeps conditions takes a catalog");
     faults.unconditional.store(true, Ordering::Relaxed);

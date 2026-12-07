@@ -31,8 +31,18 @@ pub struct Faults {
     /// The next this-many writes are made, and the connection closed
     /// without an answer.
     pub silent: AtomicUsize,
+    /// The next this-many requests are not done, and the connection is
+    /// closed without an answer.
+    pub dropped: AtomicUsize,
     /// A write that is to be made only if the key is free is made anyway.
     pub unconditional: AtomicBool,
+    /// A read of some bytes of an object is answered with all of it.
+    pub no_ranges: AtomicBool,
+    /// How long a write of what a server says of itself takes, in
+    /// milliseconds.
+    pub slow_nodes: AtomicU64,
+    /// Uploads begun and neither completed nor given up.
+    pub uploads: AtomicUsize,
     /// Requests answered, ever.
     pub requests: AtomicU64,
 }
@@ -180,6 +190,9 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
             }
             continue;
         }
+        if faults.dropped.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
+            return;
+        }
         if faults.busy.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
             if !failure(&mut stream, "503 Service Unavailable", "SlowDown", head) {
                 return;
@@ -190,6 +203,10 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
         let query: HashMap<String, String> = query.split('&').filter(|pair| !pair.is_empty()).map(|pair| pair.split_once('=').unwrap_or((pair, ""))).map(|(name, value)| (decode(name), decode(value))).collect();
         // The bucket is the first part of the path.
         let key = decode(path.trim_start_matches('/').split_once('/').map_or("", |(_, key)| key));
+        let slow = faults.slow_nodes.load(Ordering::Relaxed);
+        if slow > 0 && method == "PUT" && key.contains("/nodes/") {
+            std::thread::sleep(std::time::Duration::from_millis(slow));
+        }
         let mut held = held.lock().unwrap();
         let sent = match (method.as_str(), key.is_empty()) {
             ("GET", true) => {
@@ -223,7 +240,7 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
             }
             ("GET" | "HEAD", false) => match held.objects.get(&key) {
                 None => failure(&mut stream, "404 Not Found", "NoSuchKey", head),
-                Some(bytes) => match headers.get("range").and_then(|range| range.strip_prefix("bytes=")).and_then(|range| range.split_once('-')) {
+                Some(bytes) => match headers.get("range").filter(|_| !faults.no_ranges.load(Ordering::Relaxed)).and_then(|range| range.strip_prefix("bytes=")).and_then(|range| range.split_once('-')) {
                     Some((first, last)) => {
                         let first: usize = first.parse().unwrap_or(0);
                         let last: usize = last.parse::<usize>().unwrap_or(usize::MAX).min(bytes.len().saturating_sub(1));
@@ -287,6 +304,7 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
             }
             _ => failure(&mut stream, "400 Bad Request", "InvalidRequest", head),
         };
+        faults.uploads.store(held.uploads.len(), Ordering::Relaxed);
         drop(held);
         if !sent {
             return;

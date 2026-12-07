@@ -640,11 +640,13 @@ whole cluster dump each server, or attach what is asleep first.
   fail as a store does (busy, an answer lost after the write was made,
   no knowledge of conditions); and against an emulator of S3 that is
   somebody else's (moto 5), on this machine and by the continuous
-  build. The signatures are checked against the four the interface's
-  documentation works out by hand, and **by no store**: the emulator
-  does not check them, and MinIO, which would, no longer publishes an
-  image to run. **Not against Amazon's S3**, and not over `https`: no
-  account and no network to one from where this was written. The times of "In an
+  build, told to check every request's signature against a key it
+  made: it takes the tests' requests and refuses the same signed with
+  another key. The signatures are also checked against the four the
+  interface's documentation works out by hand. **Not against Amazon's
+  S3**, nor against a store built to be one (MinIO no longer publishes
+  an image to run), and not over `https`: no account and no network to
+  one from where this was written. The times of "In an
   object store" are counts of requests for that reason, not seconds.
 - **Against the Kubernetes 1.34 schemas**: `database.yaml` is valid.
 - **Not on a Kubernetes cluster.** The manifests have not been applied

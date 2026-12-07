@@ -48,6 +48,11 @@ pub trait Vfs: Send + Sync {
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     /// Gives a file another name, replacing any file of that name.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Told that the writer of a file opened to be created has given it
+    /// up, and will not write it further or name it. Nothing, on a disk:
+    /// the file lies there until it is written again. For a file system
+    /// that keeps something for a file while it is written.
+    fn abandon(&self, _path: &Path) {}
 }
 
 pub fn read_exact_at(file: &dyn File, buf: &mut [u8], offset: u64) -> io::Result<()> {

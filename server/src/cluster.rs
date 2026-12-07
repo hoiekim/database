@@ -396,6 +396,8 @@ pub(crate) struct Cluster {
     /// Told when this server has one database more or fewer: what it
     /// says of itself in the catalog is then written again (`begin`).
     changed: Arc<tokio::sync::Notify>,
+    /// The task that writes it, to be waited for when the server stops.
+    saying: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 fn io_error(e: io::Error) -> DbError {
@@ -454,7 +456,7 @@ impl Drop for Turn<'_> {
 
 impl Cluster {
     pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()) })
+        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None) })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
@@ -932,7 +934,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
     // From here on, how many it has is said again whenever that changes:
     // by one task, so that what is written last is what is true last.
     let (changed, state) = (cluster.changed.clone(), Arc::downgrade(state));
-    tokio::spawn(async move {
+    let saying = tokio::spawn(async move {
         loop {
             // A change that came while the last was written is kept for
             // this wait, which then ends at once.
@@ -946,6 +948,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
             let _ = blocking(move || catalog.register(&node, has)).await;
         }
     });
+    *cluster.saying.lock().unwrap() = Some(saying);
     Ok(())
 }
 
@@ -955,14 +958,22 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
 pub(crate) async fn end(state: &Arc<State>) {
     let Some(cluster) = &state.cluster else { return };
     cluster.stopping.store(true, Ordering::Relaxed);
-    cluster.catalog.unregister(&cluster.node);
+    // Nothing more is said of this server from here on: the task that
+    // says how many databases it has is woken to see that it stops, and
+    // waited for, since what it was writing would otherwise be written
+    // after the server took itself off, and leave it listed for good.
+    cluster.changed.notify_one();
+    let saying = cluster.saying.lock().unwrap().take();
+    if let Some(saying) = saying {
+        let _ = saying.await;
+    }
+    let (catalog, node) = (cluster.catalog.clone(), cluster.node.clone());
+    let _ = blocking(move || catalog.unregister(&node)).await;
     for name in state.engine.names() {
         if let Err(e) = detach(state, &name).await {
             eprintln!("database: cluster: {name:?} stays with this server, which could not let it go: {}", e.message);
         }
     }
-    // Once more, after whatever was being said of it as it stopped.
-    cluster.catalog.unregister(&cluster.node);
 }
 
 #[cfg(test)]

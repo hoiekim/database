@@ -204,7 +204,9 @@ impl Recent {
     const FOR: Duration = Duration::from_secs(10);
 
     fn give(&self, node: &str) {
-        self.0.lock().unwrap().push((std::time::Instant::now(), node.to_string()));
+        let mut recent = self.0.lock().unwrap();
+        recent.retain(|(at, _)| at.elapsed() < Recent::FOR);
+        recent.push((std::time::Instant::now(), node.to_string()));
     }
 
     fn given(&self) -> Vec<String> {
@@ -348,6 +350,20 @@ mod tests {
         hello.extend_from_slice(&(body.len() as u16).to_be_bytes());
         hello.extend_from_slice(&body);
         hello
+    }
+
+    // What a router remembers of its own placements is bounded by time,
+    // also when it is never asked what it remembers.
+    #[test]
+    fn placements_are_forgotten_as_they_age() {
+        let recent = Recent::default();
+        let Some(long_ago) = std::time::Instant::now().checked_sub(Recent::FOR * 2) else { return };
+        for _ in 0..1000 {
+            recent.0.lock().unwrap().push((long_ago, "a:1".to_string()));
+        }
+        recent.give("b:1");
+        assert_eq!(recent.0.lock().unwrap().len(), 1);
+        assert_eq!(recent.given(), ["b:1"]);
     }
 
     #[test]

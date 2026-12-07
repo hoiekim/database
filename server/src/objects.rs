@@ -289,10 +289,20 @@ impl Objects {
                 if rest.is_empty() || rest.contains('/') {
                     return Err(invalid(format!("DATABASE_OBJECTS_ENDPOINT is {endpoint:?}: it is a host, and a port if not the usual one, and nothing after")));
                 }
+                // An IPv6 address holds colons of its own, and takes
+                // brackets, with or without a port after them.
                 let (host, port) = match rest.rsplit_once(':') {
-                    Some((host, port)) if !host.ends_with(']') || !port.is_empty() => (host.to_string(), port.parse().map_err(|_| invalid(format!("DATABASE_OBJECTS_ENDPOINT is {endpoint:?}: {port:?} is not a port")))?),
-                    _ => (rest.to_string(), if secure { 443 } else { 80 }),
+                    Some((host, port)) if !host.is_empty() && (!host.contains(':') || host.ends_with(']')) => (host, Some(port)),
+                    _ => (rest, None),
                 };
+                let port = match port {
+                    Some(port) => port.parse().map_err(|_| invalid(format!("DATABASE_OBJECTS_ENDPOINT is {endpoint:?}: {port:?} is not a port")))?,
+                    None => if secure { 443 } else { 80 },
+                };
+                let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host).to_string();
+                if host.is_empty() {
+                    return Err(invalid(format!("DATABASE_OBJECTS_ENDPOINT is {endpoint:?}: it names no host")));
+                }
                 (secure, host, port, true)
             }
         };
@@ -330,10 +340,13 @@ impl Objects {
     }
 
     fn host_header(&self) -> String {
+        // An IPv6 address is written in brackets here, and without them
+        // where it is connected to.
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         if self.port == if self.secure { 443 } else { 80 } {
-            self.host.clone()
+            host
         } else {
-            format!("{}:{}", self.host, self.port)
+            format!("{host}:{}", self.port)
         }
     }
 
@@ -491,8 +504,19 @@ impl Objects {
                 Some(answered) => answered,
                 None => {
                     let mut stream = self.connect()?;
-                    let answered = self.exchange(&mut stream, &bytes, head)?.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the object store closed the connection without an answer"))?;
-                    (stream, answered)
+                    match self.exchange(&mut stream, &bytes, head)? {
+                        Some(answered) => (stream, answered),
+                        // A connection just made, and closed without an
+                        // answer: the request may have been done all the
+                        // same. Asked again, a few times.
+                        None if attempt < RETRIES => {
+                            again = true;
+                            std::thread::sleep(wait);
+                            wait *= 3;
+                            continue;
+                        }
+                        None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the object store closed the connection without an answer")),
+                    }
                 }
             };
             if keep {
@@ -522,9 +546,18 @@ impl Objects {
             request = request.header("range", format!("bytes={first}-{last}"));
         }
         let answer = self.ask(request)?;
-        match answer.status {
-            200 | 206 => Ok(Some(answer.body)),
-            404 => Ok(None),
+        match (answer.status, range) {
+            (206, _) | (200, None) => Ok(Some(answer.body)),
+            // The whole of it, from a store that gives no ranges: the
+            // bytes asked for are within, or the answer is not one.
+            (200, Some((first, last))) => {
+                let (first, end) = (usize::try_from(first).unwrap_or(usize::MAX), usize::try_from(last).unwrap_or(usize::MAX).saturating_add(1).min(answer.body.len()));
+                match answer.body.get(first..end) {
+                    Some(bytes) if !bytes.is_empty() => Ok(Some(bytes.to_vec())),
+                    _ => Err(io::Error::other(format!("the object store gave all {} bytes of {key} where bytes {first} to {last} were asked for", answer.body.len()))),
+                }
+            }
+            (404, _) => Ok(None),
             _ => Err(answer.error(&format!("a read of {key}"))),
         }
     }
@@ -567,12 +600,15 @@ impl Objects {
     /// false, with nothing written, if one has.
     pub fn put(&self, key: &str, body: &[u8], new: bool) -> io::Result<bool> {
         let mut wait = Duration::from_millis(20);
+        // Whether any try of this write went out more than once.
+        let mut again = false;
         for attempt in 0.. {
             let mut request = Request::new("PUT", key).body(body);
             if new {
                 request = request.header("if-none-match", "*");
             }
-            let (answer, again) = self.ask_again(request)?;
+            let (answer, sent_again) = self.ask_again(request)?;
+            again |= sent_again;
             match answer.status {
                 200 | 201 | 204 => return Ok(true),
                 // Sent twice, the first may be what took the key: then the
@@ -724,6 +760,7 @@ struct Uploading {
     len: u64,
     upload: Option<String>,
     parts: Vec<String>,
+    /// It is an object, or it was given up: nothing more is sent.
     done: bool,
 }
 
@@ -732,6 +769,9 @@ impl Upload {
     /// part, and completes it.
     fn finish(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        if state.done {
+            return Err(unsupported("a file that could not be written whole is not given its name"));
+        }
         match state.upload.clone() {
             None => {
                 self.objects.put(&self.key, &state.pending, false)?;
@@ -752,22 +792,12 @@ impl Upload {
     }
 }
 
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let state = self.state.get_mut().unwrap();
-        if let (false, Some(upload)) = (state.done, &state.upload) {
-            self.objects.abort_upload(&self.key, upload);
-        }
-    }
-}
-
-impl File for Upload {
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
-        Err(unsupported("a file is not read while it is written"))
-    }
-
-    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+impl Upload {
+    fn write(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
+        if state.done {
+            return Err(unsupported("a file that was given up, or has its name already, is not written further"));
+        }
         if offset != state.len {
             return Err(unsupported("a file is written from its beginning to its end, in order"));
         }
@@ -790,6 +820,41 @@ impl File for Upload {
         Ok(())
     }
 
+    /// Gives it up: what was sent of it is taken back, as well as that
+    /// can be done, and what was not is let go of.
+    fn abandon(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.done {
+            state.done = true;
+            state.pending = Vec::new();
+            if let Some(upload) = state.upload.take() {
+                self.objects.abort_upload(&self.key, &upload);
+            }
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.abandon();
+    }
+}
+
+impl File for Upload {
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> io::Result<usize> {
+        Err(unsupported("a file is not read while it is written"))
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        let written = self.write(buf, offset);
+        // A file the store would not take is not written further: its
+        // writer begins again, under this name or another. A write this
+        // refused itself, for where it was to go, sent nothing.
+        if written.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Unsupported) {
+            self.abandon();
+        }
+        written
+    }
     /// Nothing: it is an object, and durable, once it has its name.
     fn sync(&self) -> io::Result<()> {
         Ok(())
@@ -861,7 +926,10 @@ impl Vfs for ObjectVfs {
         if create {
             let Some(key) = key.strip_suffix(WRITING) else { return Err(unsupported("a file is written under a name that ends in --writing, and is an object once it is renamed")) };
             let upload = Arc::new(Upload { objects: self.objects.clone(), key: key.to_string(), state: Mutex::new(Uploading::default()) });
-            self.writing.lock().unwrap().insert(path.to_path_buf(), upload.clone());
+            // Whatever was being written under the name is given up, which
+            // speaks to the store: after the lock is let go.
+            let displaced = self.writing.lock().unwrap().insert(path.to_path_buf(), upload.clone());
+            drop(displaced);
             return Ok(upload);
         }
         // Its length, and with it the bytes a reader begins with: a
@@ -876,7 +944,9 @@ impl Vfs for ObjectVfs {
     fn remove(&self, path: &Path) -> io::Result<()> {
         // A file that was being written is an upload given up: the last
         // of it goes when its writer lets go of it.
-        if self.writing.lock().unwrap().remove(path).is_some() {
+        let writing = self.writing.lock().unwrap().remove(path);
+        if let Some(upload) = writing {
+            upload.abandon();
             return Ok(());
         }
         self.objects.delete(&key_of(path)?)
@@ -908,8 +978,17 @@ impl Vfs for ObjectVfs {
         Ok(())
     }
 
+    /// A file whose writer gave up: its upload is given up with it.
+    fn abandon(&self, path: &Path) {
+        let writing = self.writing.lock().unwrap().remove(path);
+        if let Some(upload) = writing {
+            upload.abandon();
+        }
+    }
+
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let Some(upload) = self.writing.lock().unwrap().remove(from) else { return Err(unsupported("only a file that was just written is given another name")) };
+        let writing = self.writing.lock().unwrap().remove(from);
+        let Some(upload) = writing else { return Err(unsupported("only a file that was just written is given another name")) };
         if upload.key != key_of(to)? {
             return Err(unsupported("a file written under a name is given that name without --writing, and no other"));
         }
@@ -973,6 +1052,22 @@ mod tests {
         assert_eq!(location("s3://bucket"), Some(("bucket".into(), String::new())));
         assert_eq!(location("/var/lib/archive"), None);
         assert_eq!(location_of(Path::new("s3://bucket/archive")), Some(("bucket".into(), "archive".into())));
+    }
+
+    #[test]
+    fn a_store_is_reached_at_an_address_of_any_kind() {
+        let config = |endpoint: &str| ObjectsConfig { endpoint: Some(endpoint.into()), access_key: "key".into(), secret_key: "secret".into(), ..ObjectsConfig::default() };
+        let at = |endpoint: &str| Objects::open(&config(endpoint), "bucket").map(|objects| (objects.host.clone(), objects.port, objects.host_header()));
+        assert_eq!(at("http://minio.storage.svc:9000").unwrap(), ("minio.storage.svc".into(), 9000, "minio.storage.svc:9000".into()));
+        assert_eq!(at("http://store/").unwrap(), ("store".into(), 80, "store".into()));
+        assert_eq!(at("http://127.0.0.1:9000").unwrap(), ("127.0.0.1".into(), 9000, "127.0.0.1:9000".into()));
+        // An IPv6 address: in brackets where it is written, not where it
+        // is connected to.
+        assert_eq!(at("http://[::1]:9000").unwrap(), ("::1".into(), 9000, "[::1]:9000".into()));
+        assert_eq!(at("http://[::1]").unwrap(), ("::1".into(), 80, "[::1]".into()));
+        for wrong in ["store:9000", "http://", "http://store/path", "http://store:port", "http://[]:9000"] {
+            assert!(at(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

@@ -624,6 +624,36 @@ impl Process {
     }
 }
 
+// R-O18: a server that stops is not listed afterwards, whatever it was
+// saying of itself as it stopped: a router would otherwise give
+// databases to a server that is not there, for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_stops_takes_itself_off_the_list() -> DbResult<()> {
+    let shared = Shared::new();
+    let catalog = shared.catalog();
+    // In a store, what a server says of itself takes its time to write.
+    #[cfg(feature = "objects")]
+    if let Some(faults) = &shared.store.faults {
+        faults.slow_nodes.store(200, Ordering::Relaxed);
+    }
+    for _ in 0..3 {
+        let node = shared.node(Duration::ZERO).await;
+        assert_eq!(catalog.nodes().unwrap(), [at(&node)]);
+        let direct = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", at(&node))).await?;
+        direct.admin().create_database_if_not_exists("shop", PASSWORD).await?;
+        direct.admin().attach("shop", false).await?;
+        // Let go a moment before it stops: the count it then writes is
+        // still on its way when it takes itself off.
+        direct.admin().detach("shop").await?;
+        drop(direct);
+        node.stop().await;
+        assert_eq!(catalog.nodes().unwrap(), Vec::<String>::new());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(catalog.nodes().unwrap(), Vec::<String>::new(), "nor is it written back afterwards");
+    }
+    Ok(())
+}
+
 // R-O19: a server that is killed keeps its databases, and has them when
 // it is back; nothing takes them from it but an administrator who says
 // so, and then what it had is set aside whole, not served and not lost.
