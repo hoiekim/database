@@ -1,0 +1,17 @@
+# kubectl apply -k deploy/kubernetes
+#
+# Copy this directory, or name it as a base of your own, to set what a
+# cluster sets: the namespace, the image's name in your registry, the
+# number of servers.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - database.yaml
+# namespace: shards
+# images:
+#   - name: database
+#     newName: registry.example.com/database
+#     newTag: tls-cluster
+# replicas:
+#   - name: database
+#     count: 4

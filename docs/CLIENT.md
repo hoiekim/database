@@ -32,6 +32,16 @@ and `Client::lazy_url` (in TypeScript and Python, `Client.lazy`) parse and
 hold the configuration without opening a connection; the first request
 connects.
 
+The pool looks after its connections by itself. One that sat idle is
+tried before it is used, so a server restart is not seen; and one that
+was answered `Unavailable` is not kept, since the database it was
+opened on is no longer there to be used through it: dropped, restored
+over, or moved to another server. That request fails, and the next has
+a new connection to the same host, which in a cluster is the router,
+and leads to wherever the database now is (`OPERATIONS.md`, "A
+cluster"). A write that fails with `Unavailable` was not made, and
+can be made again.
+
 An application on the server's own host can connect through the
 server's Unix domain socket instead of TCP, which saves every request
 its trip through the network stack (a little on Linux, a good deal on
@@ -861,6 +871,29 @@ dropped or the process dies. It occupies one pooled connection.
 | `to_tsvector` / `@@` / `ts_rank` / `ts_headline` | a full-text index, `search`, `Expr::Rank`, `Func::Headline` |
 | a stored function | a Rust function that returns an `Expr` |
 
+## Several servers
+
+A client is given one host and talks to one server. In a cluster
+(`OPERATIONS.md`, "A cluster") that host is the cluster's router, and
+nothing in the client knows there is more than one server behind it.
+Under TLS the router has to be told which database a connection is
+for before it can read the greeting, and reads it from the name the
+client asks the server to prove: give `tls_name=db-<database>.<the
+cluster's domain>` beside `tls_ca`.
+
+A database that nobody was using is restored on a server by its first
+connection, which waits for that: `connect_timeout` should allow for
+it. No query and no transaction reaches two databases, on one server
+or on two.
+
+With the client's `cluster` feature: `move_database(&source,
+&destination, name)` moves a database between two servers that share
+nothing, given a client on each with its administrator's password,
+and is what `database move` runs; `admin().hold(name)` is its first
+step by itself; `admin().attach(name, force)` and
+`admin().detach(name)` ask a server of a cluster to have a database
+or to let it go.
+
 ## Not here
 
 Things Postgres has that this does not, so that nobody goes looking:
@@ -869,4 +902,5 @@ common matches); collations (text orders by bytes); `UNION`; window
 functions other than `with_total`; adding a foreign key or a check to a
 table that exists (declare them at creation); changing a column's type;
 cancelling another connection's statement (each request has its own
-deadline, `statement_timeout`).
+deadline, `statement_timeout`); a query, a join or a transaction over
+two databases, whether or not one server has both.

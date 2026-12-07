@@ -1487,3 +1487,110 @@ fn a_data_file_found_damaged_is_read_again_in_its_own_time_and_gets_its_base_onc
     assert!(!db.checkpoint_due(), "nothing is refused any more, and nothing was committed");
     restores_what_it_held(&vfs, db);
 }
+
+/// What a server that is one of several asks of the engine: to let a
+/// database go with all of it in the archive, and to have it back from
+/// there or from the file it kept.
+#[cfg(feature = "cluster")]
+mod let_go {
+    use super::*;
+    use std::time::Duration;
+
+    // R-O18: a database let go is whole in its archive, as a history that
+    // has not ended, and restored from it holds every commit; kept, its
+    // file is the database and carries the same history on.
+    #[test]
+    fn a_database_let_go_is_whole_in_the_archive_and_in_the_file_that_was_kept() {
+        for keep in [false, true] {
+            let vfs = MemVfs::new();
+            let engine = start(&vfs);
+            let db = create(&engine);
+            let (mut model, mut made) = (Model::new(), Vec::new());
+            workload(&db, 3, 20, &mut model, &mut made, &mut || {});
+            let version = db.hold(Duration::from_secs(1)).unwrap();
+            db.settle(version).unwrap();
+            let history = engine.detach_database(&db, keep).unwrap();
+            assert!(engine.database("test").is_err());
+            assert_eq!(engine.kept().unwrap(), if keep { vec!["test".to_string()] } else { Vec::new() });
+            if keep {
+                assert!(engine.resume_database("test").unwrap());
+                let back = engine.database("test").unwrap();
+                verify(&back, &model);
+                assert_eq!(engine.history_of("test").as_deref(), Some(history.as_str()), "the same history, carried on");
+                // It takes commits, and they reach the archive as that history's.
+                workload(&back, 4, 5, &mut model, &mut made, &mut || {});
+                back.checkpoint().unwrap();
+                verify(&restore(&engine, Moment::End, "then"), &model);
+                assert!(!engine.resume_database("test").is_ok_and(|resumed| resumed), "there is no file to resume twice");
+            } else {
+                assert!(!engine.resume_database("test").unwrap());
+                engine.recover_database(&history, Moment::End, "test", false).unwrap();
+                verify(&engine.database("test").unwrap(), &model);
+            }
+            // A start does not take a kept file for a database.
+            let version = engine.database("test").unwrap().hold(Duration::from_secs(1)).unwrap();
+            engine.database("test").unwrap().settle(version).unwrap();
+            let again = engine.database("test").unwrap();
+            engine.detach_database(&again, true).unwrap();
+            drop((db, again));
+            engine.close().unwrap();
+            let engine = start(&vfs);
+            assert!(!engine.names().contains(&"test".to_string()));
+            assert_eq!(engine.kept().unwrap(), ["test"]);
+            engine.forget_kept("test").unwrap();
+            assert!(engine.kept().unwrap().is_empty());
+        }
+    }
+
+    // R-O18, and what a wait is owed: the database let go is the one that
+    // was held, never another that has its name by now.
+    #[test]
+    fn letting_go_does_not_touch_a_database_that_took_the_name_meanwhile() {
+        let vfs = MemVfs::new();
+        let engine = start(&vfs);
+        let held = create(&engine);
+        let version = held.hold(Duration::from_secs(1)).unwrap();
+        held.settle(version).unwrap();
+        // Dropped, and made again under the name, while its holder waited.
+        engine.drop_database("test").unwrap();
+        let new = create(&engine);
+        let (mut model, mut made) = (Model::new(), Vec::new());
+        workload(&new, 5, 10, &mut model, &mut made, &mut || {});
+        for keep in [false, true] {
+            assert!(engine.detach_database(&held, keep).is_err());
+        }
+        let still = engine.database("test").unwrap();
+        assert!(Arc::ptr_eq(&still, &new));
+        verify(&still, &model);
+        workload(&still, 6, 3, &mut model, &mut made, &mut || {});
+        verify(&still, &model);
+        assert!(engine.kept().unwrap().is_empty());
+    }
+    // R-O18: a copy resumed from the kept file and then found to be
+    // another server's goes without a word to the archive. Its history
+    // is the database's still: ended, it would be deleted with its days.
+    #[test]
+    fn a_resumed_copy_that_is_given_up_does_not_end_the_history_it_shares() {
+        let vfs = MemVfs::new();
+        let engine = start(&vfs);
+        let db = create(&engine);
+        let (mut model, mut made) = (Model::new(), Vec::new());
+        workload(&db, 7, 20, &mut model, &mut made, &mut || {});
+        let version = db.hold(Duration::from_secs(1)).unwrap();
+        db.settle(version).unwrap();
+        let history = engine.detach_database(&db, true).unwrap();
+        assert!(engine.resume_database("test").unwrap());
+        let resumed = engine.database("test").unwrap();
+        engine.abandon_database(&resumed).unwrap();
+        assert_eq!(archive_of(&vfs).ended(&history).unwrap(), None);
+        assert!(engine.database("test").is_err() && engine.kept().unwrap().is_empty());
+        // Whoever has it now restores all of it from that history.
+        engine.recover_database(&history, Moment::End, "test", false).unwrap();
+        verify(&engine.database("test").unwrap(), &model);
+        // Where `drop_database` ends the history of what it drops.
+        let restored = engine.history_of("test").unwrap();
+        engine.drop_database("test").unwrap();
+        assert!(archive_of(&vfs).ended(&restored).unwrap().is_some());
+        assert_eq!(archive_of(&vfs).ended(&history).unwrap(), None);
+    }
+}

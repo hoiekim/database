@@ -148,6 +148,39 @@ async fn a_restore_replaces_only_when_asked_and_only_from_a_whole_dump() -> DbRe
     Ok(())
 }
 
+// R-O1: a database that holds tables and no rows, and roles with rights
+// on them, is restored with both. Found by a database moved between
+// servers the moment its schema was made: it arrived with no tables.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_of_empty_tables_is_restored_with_them() -> DbResult<()> {
+    let (server, db) = fresh().await;
+    db.create_table(TableDef::new("orders").column(ColumnDef::new("id", Type::Int).auto_increment()).column(ColumnDef::new("item", Type::Text)).primary_key(["id"]).index(IndexDef::new("orders_item").on(["item"]))).await?;
+    db.create_table(TableDef::new("lines").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
+    db.roles().create("reporting", "role-password").await?;
+    db.roles().grant("reporting", Rights::READ, "orders").await?;
+    let defined = db.describe().await?;
+    assert_eq!(defined.len(), 2);
+    let admin = server.admin().await;
+    let mut dump = Vec::new();
+    admin.admin().dump(&[], &mut dump).await?;
+
+    let other = TestServer::start().await;
+    other.admin().await.admin().restore(&mut dump.as_slice(), false).await?;
+    let restored = Client::connect_url(&other.url("test")).await?;
+    assert_eq!(restored.describe().await?, defined);
+    let id: i64 = restored.insert(Insert::into("orders").set("item", "tea").returning(["id"])).await?.one()?.get("id")?;
+    assert_eq!(id, 1);
+    assert_eq!(column::<String>(&restored.query(Query::table("orders").index("orders_item", KeyRange::eq(["tea"]))).await?, "item"), ["tea"]);
+    let reporting = Client::connect_url(&format!("database://test:role-password@127.0.0.1:{}?role=reporting", other.port)).await?;
+    assert_eq!(reporting.query(Query::table("orders")).await?.len(), 1);
+    assert_eq!(reporting.query(Query::table("lines")).await.unwrap_err().code, ErrorCode::AccessDenied);
+    // And it is there after a restart, which reads it from the files.
+    let port_dir = other.restart_dir().await;
+    let again = TestServer::start_with(port_dir, |_| {}).await;
+    assert_eq!(Client::connect_url(&again.url("test")).await?.describe().await?, defined);
+    Ok(())
+}
+
 // R-O2: each database has its own password and its own tables.
 #[tokio::test(flavor = "multi_thread")]
 async fn databases_are_separate_and_guarded() -> DbResult<()> {

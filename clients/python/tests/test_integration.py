@@ -856,6 +856,30 @@ class Restarts(unittest.TestCase):
             conn.last_used -= 60
         self.assertEqual(db.query(Query.table("t")).column(), [1])
 
+    def test_a_client_whose_database_is_gone_from_the_server_finds_the_one_that_is_there_next(self) -> None:
+        # What a database moved to another server looks like to a client
+        # that goes by its name: the server it was on answers
+        # ``Unavailable``, and the next connection leads to where the
+        # database now is.
+        own = Server()
+        self.addCleanup(own.stop)
+        db = own.client("moved", pool_size=1)
+        self.addCleanup(db.close)
+        admin = own.admin()
+        self.addCleanup(admin.close)
+        table = TableDef("t").column(ColumnDef("id", Type.INT)).primary_key(["id"])
+        db.create_table(table)
+        db.insert(Insert.into("t").set("id", 1))
+        admin.admin.drop_database("moved")
+        admin.admin.create_database("moved", PASSWORD)
+        # The connection it had is told so once, and is not kept.
+        with self.assertRaises(DbError) as caught:
+            db.query(Query.table("t"))
+        self.assertEqual(caught.exception.code, ErrorCode.UNAVAILABLE)
+        db.create_table(table)
+        db.insert(Insert.into("t").set("id", 2))
+        self.assertEqual(db.query(Query.table("t")).column(), [2])
+
 
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class OverTls(unittest.TestCase):

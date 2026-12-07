@@ -311,6 +311,9 @@ impl<'e> Restore<'e> {
                         loading.txn.raw()?.set_serial(&def.name, column, *next)?;
                     }
                 }
+                // Tables that had no rows, and roles, changed the catalog
+                // and wrote no page: they are part of the database too.
+                loading.txn.raw()?.keep = true;
                 loading.txn.commit()?;
                 self.done.push((loading.name, loading.temp, loading.note));
             }

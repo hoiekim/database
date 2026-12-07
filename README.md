@@ -52,7 +52,7 @@ db.transaction(|tx| async move {
 ## What it does
 
 - **What an ordinary web application asks of Postgres**, written down as
-  92 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
+  97 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
   cite it. Tables with defaults, checks and foreign keys; unique,
   partial, expression and multi-valued indexes; joins, subqueries and
   aggregates; upserts and compare-and-swap; JSON; exact decimals; trees;
@@ -83,6 +83,17 @@ db.transaction(|tx| async move {
   The same for Node and Python, under the TypeScript and Python clients,
   is `@hoie/database` on [npm](https://www.npmjs.com/package/@hoie/database)
   and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
+- **A cluster, in a build that asks for it** (`--features cluster`):
+  several servers behind one address, and databases that are on a
+  server only while they are used. One that nobody uses is in the
+  archive and costs no server anything; its first connection has it
+  restored on the server with the fewest; a server that stops hands
+  over all it has, so servers are added and taken away while
+  applications run, and no acknowledged commit is lost on the way.
+  The three clients connect as they do to one server
+  (`docs/OPERATIONS.md`, "A cluster"). It is not a second copy of a
+  database in use: a server that is killed keeps its databases until
+  it is back.
 - **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
   when idle and 12 kB more for each open connection; a page cache with
   a fixed budget; no thread that wakes while nothing is asked of it.
@@ -94,8 +105,9 @@ db.transaction(|tx| async move {
 
 SQL, a cost-based planner (a query that names no index gets one by
 rule, with no statistics; nothing is reordered), stored functions,
-views, replication, parallel writers, regular expressions,
-collations. `docs/CLIENT.md` ends with the
+views, replication, a database spread over several servers (in a
+cluster each database is on one, whole), parallel writers, regular
+expressions, collations. `docs/CLIENT.md` ends with the
 full list and what to do instead.
 
 ## Compared with Postgres
@@ -227,6 +239,7 @@ server/     the server and the `database` command; `Embedded`, the same
 bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
                              (`@hoie/database`, `hoie-database`); frames/, what both share
 bench/      the benchmark above
+deploy/     kubernetes/       a cluster on Kubernetes: servers, routers, the volume they share
 docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
             PROTOCOL.md       the wire protocol, byte for byte
@@ -243,8 +256,10 @@ docs/       REQUIREMENTS.md   what the database has to do
 ```sh
 cargo build --release          # target/release/database
 cargo build --release -p hoie-database --features tls   # the same, able to serve TLS: 1.7 MB larger
+cargo build --release -p hoie-database --features tls,cluster   # and able to be one of a cluster, or its router
 cargo test                     # everything: minutes to build, seconds to run
 cargo test --workspace --features hoie-database/tls,database-bench/tls   # and with TLS
+cargo test --workspace --features hoie-database/tls,hoie-database/cluster,database-bench/tls   # and as a cluster
 DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --test acid   # a server's tests, with no server: the directory held in the test's process
 CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
@@ -267,8 +282,12 @@ The tests, by what they prove:
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, passwords, restarts |
+| `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a database not woken by a role without its password, nor by a name no database could have; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole |
+| `server/tests/moving.rs` | a database moved between two servers that share nothing: a held database takes no write by any way one comes, and reads go on; a database moves with its rows, counters, roles and password; writers that load a database through its move lose nothing they were told was committed and find nothing they were not; a move that fails leaves both servers as they were; a moved database is still in the archive of the server it left |
+| `server/tests/moving_tls.rs` | one certificate for every server and every database's name; `database move` between two servers that require TLS; the router sending a TLS connection on by the name it asks for, without ending it |
+| `server/tests/no_cluster.rs` | a server built without the feature does not start as one of a cluster, and answers the requests of one by saying so |
 | `engine/tests/faults.rs` | a scripted workload, killed before every operation it makes on the disk, with the power cut each way that differs, and again inside the recoveries; the disk full from each operation on; each operation failing once, a sync by losing what it covered; a disk that lies about its syncs. Nothing acknowledged is lost, and what a lying disk lost is seen as far as checksums can see. A copy of the data file's header damaged at rest loses nothing; a panic inside a commit, or at any operation of a checkpoint, stops the database and a restart holds every commit |
-| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age |
+| `engine/tests/archive.rs` | the log kept in an archive, on the simulated disk: the server killed before every operation it makes on the data directory or the archive, the power cut three ways each time; the archive unreachable, full, and failing at each of its operations once; a restore cut before each of its own. Every acknowledged commit is in the archive or in a log file still kept, and a restore to a commit or a time holds exactly the commits made up to it. The archive lets go of what is older than it keeps, and is whole after a kill in the middle of that. No base is taken of a data file with a damaged page, a base that holds one is not restored from, and while none can be taken nothing is removed for its age. With `cluster`: a database let go is whole in the archive and in the file its server kept, and is the one that was held, never another that took its name meanwhile |
 | `engine/tests/faults_archived.rs` | `faults.rs` again, whole, with an archive on the disk that fails |
 | `server/tests/archive.rs` | a server process that archives, killed with `SIGKILL` under load four times, then restored to moments in the middle of the load; an archive taken away under a running server and given back; a dropped database restored; a page of a data file damaged where it lies, of which no base is taken and which the archive restores whole |
 | `engine/tests/recovery.rs` | a random workload on a simulated disk that loses power at any write, keeping, dropping or tearing each unsynced write, with transactions open beside the writer; after every cut the database equals a model of what was committed and no page is lost |

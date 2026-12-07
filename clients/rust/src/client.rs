@@ -1083,6 +1083,38 @@ impl Admin<'_> {
         }
     }
 
+    /// Holds the named database for a move to another server: once this
+    /// returns it takes no write, and a dump taken from then on holds
+    /// every commit it ever acknowledged. Reads go on. The hold lasts as
+    /// long as the guard: dropped, or lost with its connection or with
+    /// the server, the database takes writes again. See `move_database`.
+    #[cfg(feature = "cluster")]
+    pub async fn hold(&self, name: &str) -> DbResult<Held> {
+        let mut conn = self.client.pool.acquire().await?;
+        // Closed when the guard goes, never used again by another.
+        conn.held = true;
+        ok(conn.conn().call(Request::Admin(AdminRequest::Hold { name: name.into() })).await?)?;
+        Ok(Held { conn, name: name.to_string() })
+    }
+
+    /// Asks a server of a cluster to have the named database, restoring
+    /// it from the cluster's archive if no server has it. With `force`,
+    /// also when another server has it: for a server that is gone for
+    /// good, at the price of what it committed since its last log file
+    /// reached the archive.
+    #[cfg(feature = "cluster")]
+    pub async fn attach(&self, name: &str, force: bool) -> DbResult<()> {
+        ok(self.call(AdminRequest::Attach { name: name.into(), force }).await?)
+    }
+
+    /// Asks a server of a cluster to let the named database go: all of
+    /// it is then in the cluster's archive, and the next connection to
+    /// it has it restored on whichever server is given it.
+    #[cfg(feature = "cluster")]
+    pub async fn detach(&self, name: &str) -> DbResult<()> {
+        ok(self.call(AdminRequest::Detach { name: name.into() }).await?)
+    }
+
     /// Writes a dump of the named databases, or of all of them when none
     /// is named, to `out`. The dump is each database as of one moment,
     /// taken without stopping writers. Returns the bytes written.
@@ -1132,5 +1164,100 @@ impl Admin<'_> {
         let result = conn.conn().call(Request::Admin(AdminRequest::RestoreEnd)).await;
         conn.held = false;
         ok(result?)
+    }
+}
+
+/// A database held for a move: see `Admin::hold`.
+#[cfg(feature = "cluster")]
+pub struct Held {
+    conn: PooledConn,
+    name: String,
+}
+
+#[cfg(feature = "cluster")]
+impl Held {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Drops the held database, on the connection that holds it. If the
+    /// hold was lost meanwhile (the server restarted, the connection
+    /// broke), so was the connection, and nothing is dropped: a database
+    /// that took writes since it was copied is never removed by this.
+    pub async fn drop_database(mut self) -> DbResult<()> {
+        ok(self.conn.conn().call(Request::Admin(AdminRequest::DropDatabase { name: self.name.clone(), if_exists: false })).await?)
+    }
+
+    /// Lets go of the database, which takes writes again. Dropping the
+    /// guard does the same: either closes its connection.
+    pub fn release(self) {}
+}
+
+/// Moves a database from one server to another, with everything it
+/// holds: tables, rows, counters, roles and its password. `source` and
+/// `destination` are clients with each server's administrator's
+/// password. Returns the bytes copied.
+///
+/// The database takes no write from the moment the move begins: a write
+/// is answered `Unavailable`, and reads go on. It is then copied as it
+/// stands, and dropped from the source only once the destination holds
+/// all of it. So every commit acknowledged before the move is at the
+/// destination after it, and none was acknowledged during it. A move
+/// that fails leaves the database on the source, taking writes again,
+/// and nothing at the destination.
+///
+/// The one outcome that is not one of those two: the connection to the
+/// source is lost while it is asked to drop the database. Whether it
+/// did is then not known here, and the error says so and what to look
+/// at. The copy at the destination is left alone.
+#[cfg(feature = "cluster")]
+pub async fn move_database(source: &Client, destination: &Client, name: &str) -> DbResult<u64> {
+    if destination.admin().list_databases().await?.iter().any(|there| there == name) {
+        return Err(DbError::new(ErrorCode::AlreadyExists, format!("the destination already has a database {name:?}: nothing was moved")));
+    }
+    let held = source.admin().hold(name).await?;
+    let (mut into, from) = tokio::io::duplex(1 << 20);
+    let dump = async {
+        let dumped = source.admin().dump(&[name], &mut into).await;
+        // The end of the stream, which the restore waits for.
+        drop(into);
+        dumped
+    };
+    let restore = async {
+        let mut from = from;
+        // When this ends early, `from` goes with it, and the dump stops
+        // at its next write instead of waiting for a reader.
+        destination.admin().restore(&mut from, false).await
+    };
+    let (dumped, restored) = tokio::join!(dump, restore);
+    // A restore that failed stopped the dump too: its reason is the one.
+    let bytes = match (restored, dumped) {
+        (Err(e), _) => return Err(DbError::new(e.code, format!("database {name:?} was not moved: the destination did not take it: {}", e.message))),
+        (Ok(()), Err(e)) => {
+            // The restore ended on a stream that did: it loaded nothing,
+            // or it would have failed. Nothing is left to chance.
+            let _ = destination.admin().drop_database_if_exists(name).await;
+            return Err(DbError::new(e.code, format!("database {name:?} was not moved: the source did not give it whole: {}", e.message)));
+        }
+        (Ok(()), Ok(bytes)) => bytes,
+    };
+    match held.drop_database().await {
+        Ok(()) => Ok(bytes),
+        Err(e) if e.code == ErrorCode::Connection => Err(DbError::new(
+            ErrorCode::Connection,
+            format!(
+                "database {name:?} was copied to the destination, and the connection to the source was lost as it was asked to drop it: {}. Look at the source (`database list`). If it no longer has {name:?}, the move is done. If it has, it takes writes again and is the one to keep: drop the copy at the destination",
+                e.message
+            ),
+        )),
+        Err(e) => {
+            // The source refused, and keeps the database: the copy goes.
+            let cleaned = destination.admin().drop_database(name).await;
+            let copy = match cleaned {
+                Ok(()) => "the copy at the destination was removed".to_string(),
+                Err(cleaning) => format!("the copy at the destination could not be removed ({}): drop it there", cleaning.message),
+            };
+            Err(DbError::new(e.code, format!("database {name:?} was not moved: the source would not drop it ({}); it takes writes again, and {copy}", e.message)))
+        }
     }
 }

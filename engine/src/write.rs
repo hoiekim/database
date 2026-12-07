@@ -59,6 +59,10 @@ pub struct Tx {
     pub deadline: Option<Instant>,
     /// False while the log is being replayed: nothing is recorded twice.
     pub logging: bool,
+    /// Commit though no page was written and nothing is in the log: what
+    /// changed is in the catalog alone, and was not logged. A restore
+    /// that made tables and had no rows for them is such a transaction.
+    pub keep: bool,
     /// What its statements draw: random ids and counters' numbers.
     pub tape: Tape,
     /// The values the statement being run was given for its parameters.
@@ -240,7 +244,7 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {

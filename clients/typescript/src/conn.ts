@@ -316,6 +316,14 @@ export class Conn {
    * answer was read.
    */
   broken = false;
+  /**
+   * Set when the server answered `Unavailable`: the database this
+   * connection was opened on was dropped, replaced or moved to another
+   * server, or takes no requests for now. The connection is not kept for
+   * another request: the next one opens its own, which finds the
+   * database where it now is.
+   */
+  gone = false;
   lastUsed = Date.now();
 
   private readonly chunks: Buffer[] = [];
@@ -499,7 +507,10 @@ export class Conn {
         return { ...merged, more: false };
       }
       this.settle();
-      if (response.kind === "error") throw response.error;
+      if (response.kind === "error") {
+        if (response.error.code === ErrorCode.Unavailable) this.gone = true;
+        throw response.error;
+      }
       return response;
     }
   }
@@ -532,7 +543,7 @@ export class Lease {
   release(): void {
     if (this.released) return;
     this.released = true;
-    this.pool.giveBack(this.conn, !this.conn.broken && !this.held, this.generation);
+    this.pool.giveBack(this.conn, !this.conn.broken && !this.conn.gone && !this.held, this.generation);
   }
 }
 

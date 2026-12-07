@@ -186,15 +186,20 @@ async fn a_connection_does_not_outlive_its_database() -> DbResult<()> {
     old.create_table(TableDef::new("t").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
     let tx = old.begin().await?;
     tx.insert(Insert::into("t").set("id", 1)).await?;
+    // A second connection, open and idle beside the transaction's.
+    old.ping().await?;
 
     admin.admin().drop_database("shop").await?;
     admin.admin().create_database("shop", "another-password").await?;
 
     assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::Unavailable);
-    assert_eq!(old.query(Query::table("t")).await.unwrap_err().code, ErrorCode::Unavailable);
     let mut sink = Vec::new();
     assert_eq!(old.admin().dump(&[], &mut sink).await.unwrap_err().code, ErrorCode::Unavailable);
     assert!(sink.is_empty());
+    assert_eq!(old.query(Query::table("t")).await.unwrap_err().code, ErrorCode::Unavailable);
+    // Told so, the client lets go of the connection, and the next one it
+    // opens is to a database that has another password.
+    assert_eq!(old.query(Query::table("t")).await.unwrap_err().code, ErrorCode::AccessDenied);
     // The new database is empty and takes its own password.
     let new = Client::connect_url(&format!("database://shop:another-password@127.0.0.1:{}", server.port)).await?;
     assert!(new.describe().await?.is_empty());

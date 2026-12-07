@@ -26,6 +26,17 @@ database recover <name> [--to <moment>] [--as <name>] [--replace]
                                      restore a database from the archive as it stood at a moment
 ```
 
+In a build with the `cluster` feature (see "A cluster"), also:
+
+```text
+database move <name> --to <host[:port]>
+                                     move a database to another server
+database route                       run a cluster's router
+database attach <name> [--force]     have a database of the cluster on this server
+database detach <name>               let one go from this server, to the cluster's archive
+database where                       every database of the cluster, and where it is
+```
+
 ## The server
 
 `database serve` reads its settings from the environment:
@@ -237,6 +248,320 @@ network and do not publish the port beyond loopback. For anything else,
 see "TLS": mount the certificate and its key into the container and
 name them in `DATABASE_TLS_CERT` and `DATABASE_TLS_KEY`.
 
+## A cluster
+
+Several servers that share one archive, and a router in front of them.
+It is a build of its own, as TLS is, and a server on its own has none
+of it:
+
+```sh
+cargo build --release -p hoie-database --features cluster        # or tls,cluster
+docker build --build-arg FEATURES=tls,cluster -t database:tls-cluster .
+```
+
+**A database is on one server at a time, or on none.** It has its one
+writer, its log and its files, as on a single server, and nothing spans
+two databases. What a cluster adds is that the server is not fixed:
+
+- A database **nobody is using is on no server**. All of it is in the
+  archive, and it costs no memory, no processor and no connection
+  anywhere.
+- The **first connection to it wakes it**: a server has it back, from
+  the file it kept if it was the one that let it go, and otherwise
+  from the archive, and serves it. The client waits for that and
+  notices nothing else.
+- After `DATABASE_IDLE_SECONDS` (300) without a request it **goes
+  back** to the archive. Connections do not keep it: an application
+  that holds a pool open and asks nothing lets its database sleep.
+- A **server that stops lets go** of every database it has, and the
+  others take them up as they are asked for. So servers are added and
+  taken away at will, and a new image is rolled out without any
+  database waiting for its server to come back.
+
+What a cluster does **not** add is a second copy of a database that is
+in use. Its newest commits are on the disk of the server that has it
+until their log file reaches the archive, at most
+`DATABASE_ARCHIVE_SECONDS` (60) later. "When a server dies", below, says
+what follows from that.
+
+```text
+database serve      with DATABASE_CLUSTER: a server of the cluster
+database route      the router: the one address clients connect to
+database where      every database of the cluster, and the server that has it
+database attach <name> [--force]     have a database on this server
+database detach <name>               let a database go from this server
+```
+
+| Variable | Default | |
+|---|---|---|
+| `DATABASE_CLUSTER` | (none) | the **catalog**: a directory every server and router of the cluster mounts. Setting it makes a server one of the cluster |
+| `DATABASE_ARCHIVE` | (required) | the archive, which the cluster's servers share: it is where every database is kept |
+| `DATABASE_NODE` | (required) | this server's address as the routers and the other servers reach it, `host:port` |
+| `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
+| `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
+
+A server built without the feature and given `DATABASE_CLUSTER` does
+not start, and says how it is built with.
+
+### The shared directory
+
+The archive and the catalog are on storage that every server and
+router mounts and writes: a file system on the network. The catalog
+holds one small record for each database (the server it is on, the
+history in the archive that holds it, its password's hash) and a file
+for each server.
+
+A record is never changed, only replaced by the next, and the next is
+made by a hard link, which the file system refuses if another was
+first. That is all the coordination there is: two servers cannot both
+take a database, and two routers cannot place it differently. It asks
+two things of the file system: that a hard link to a name that exists
+fails, and that a file is seen by whoever lists its directory after it
+was made. NFS (from version 3), CephFS and their like do both. A
+bucket mounted as a file system (s3fs, gcsfuse) does neither, and must
+not be used.
+
+Nothing here expires and nothing is locked, so no clock and no timeout
+decides who has a database. A server that dies in the middle of
+anything leaves a record that says what it was doing, and finishes or
+undoes it when it is back.
+
+### The router, and how a client connects
+
+`database route` listens on `DATABASE_LISTEN` and needs only
+`DATABASE_CLUSTER`. It reads the first bytes of each connection for the
+database it is for, finds in the catalog the server that has it (or
+gives it to the server with the fewest, if none has), connects there,
+and from then on copies bytes each way.
+
+- **In the clear**, the database is the one the greeting names. The
+  URL is a single server's: `database://shop:<password>@<router>:5454`.
+- **Under TLS**, the database is in the name the client asks the
+  server to prove, which TLS sends before anything is encrypted:
+  `db-<database>.<anything>`. The client names it with `tls_name`:
+
+  ```text
+  database://shop:<password>@database.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem&tls_name=db-shop.shards.svc.cluster.local
+  ```
+
+  The servers' certificate is for `*.<the rest of that name>`, so one
+  certificate serves every database. The router **ends no TLS**: the
+  client proves the server itself, through the router, and the router
+  holds no key and reads no password and no row. A name that is not a
+  database's (`database.shards...`, or none) is a connection for no
+  database in particular, and goes to any server: that is how an
+  administrator's connection reaches the cluster.
+
+The three clients connect so as they are: none knows of a cluster. A
+router keeps nothing of its own, so any number run side by side behind
+one address, and one that dies takes its connections with it and
+nothing else. What the name in a TLS connection decides is only where
+it goes. What it may do there is decided by the greeting, at the
+server, as ever.
+
+**A database is not woken by whoever does not hold its password.** The
+router gives it to a server without knowing who asks, which costs one
+record in the catalog and nothing else. The server then checks the
+greeting's password before it takes any other step: the database's own
+against the hash in the catalog's record, and a role's against what
+that role's password is known by, which the record holds too: it is
+written there when a role is made, changed or dropped, and again when
+the database goes to the archive. A greeting that fails is refused as
+on any server, with nothing read from the archive and nothing kept for
+it; one that holds, for a database another server has, is answered
+`Unavailable` whether it is the owner's or a role's.
+
+One case is narrower than it need be. If a server died between a
+change of roles and the record of it, the record has the roles as they
+were before: a connection as a role made or changed just then is
+refused until a connection with the database's own password, or the
+administrator's, has woken it.
+
+### Administering it
+
+Every command of a single server is run beside any server of the
+cluster, or through the router with the administrator's password, and
+means the cluster:
+
+```sh
+database create shop            # on the server asked; the name is taken for the whole cluster
+database list                   # every database of the cluster
+database where                  # and where each is
+database drop shop              # on the server that has it, or from the archive if none has
+database password shop
+```
+
+`dump`, `check`, `stats`, `checkpoint`, `base` and the commands about
+roles are about the databases the server asked has at that moment.
+A `restore`, and a `recover --as`, enter what they make in the catalog,
+and are refused a name the cluster already has. `database move`, from
+a server on its own to a server of the cluster, is how a database is
+brought in.
+
+`database detach shop` lets a database go from the server that has it:
+its connections are told `Unavailable` at their next request, connect
+again, and it wakes on the server with the fewest. That is also how
+one is moved off a busy server by hand.
+
+### What an application sees
+
+- **A database that was asleep** is woken by its first connection,
+  which waits for it. On the server that let it go and kept its file,
+  that is a few milliseconds whatever its size. On another server it
+  is read from the archive, which takes in proportion to its size:
+  measured here, 14 ms for a megabyte, 0.5 s for a hundred, 3.7 s for
+  a gigabyte (`PERFORMANCE.md`, "What a cluster costs"). The router
+  asks the server that kept it first. Give `connect_timeout` room for
+  the largest database that may wake elsewhere, or set
+  `DATABASE_IDLE_SECONDS` to `0` for a cluster whose databases should
+  never sleep.
+- **A database that goes to sleep closes its connections.** The three
+  clients try a connection that has sat idle before they use it (after
+  20 seconds, in each), find it closed and open another, which wakes
+  the database: the application sees a slower request and no error.
+  That is why `DATABASE_IDLE_SECONDS` should not be set under 30: a
+  connection idle for less than its client's check is used as it is,
+  and that one request fails with `Connection`.
+- **A database let go while it was in use** (its server stopped, or
+  `detach`): a request under way is answered; then its connections
+  are closed, or answered `Unavailable`, and the three clients open
+  new ones by themselves, which find or wake it elsewhere. A request
+  that failed so was not carried out, unless it failed with
+  `Connection` after it was sent, which says nothing either way, as
+  on one server. Nothing that was acknowledged is lost: a database is
+  handed to the archive whole, and takes no write while it is.
+- **A server that died**: connections fail until it is back (below).
+
+### When a server dies
+
+- **Stopped in good order** (`SIGTERM`: a new image, a scaling down, a
+  drained node): it lets its databases go and the others take them up.
+  Nothing waits for it and nothing is left on its volume.
+- **Killed, or its node lost**: its databases stay its own. Their
+  newest commits are on its volume and nowhere else, so no other
+  server takes them. When the server is back on its volume it replays
+  its log and has every commit it acknowledged. Until then its
+  databases cannot be reached: the router answers that their server
+  does not answer. The other servers and their databases are not
+  touched.
+- **Gone for good**, with its volume: an administrator gives its
+  databases to another server, each as the archive has it.
+
+  ```sh
+  database attach shop --force
+  ```
+
+  What the lost server committed in its last `DATABASE_ARCHIVE_SECONDS`
+  is not in it, and the server logs that it was taken by force. This
+  is never done by itself.
+- **Back after its databases were taken by force**: it does not serve
+  the copies it has. It hands each to the archive, as a history of its
+  own with every commit that server made, removes its files, and says
+  in its log under which name it is to be had
+  (`database recover <history> --as <name>`). So a forced takeover
+  that turns out to have been hasty has lost nothing: both lines of
+  the database exist, and a person decides between them.
+
+Nothing here should be read as high availability. A database that
+must stay up through the loss of the server that has it needs a second
+copy kept current, which this server does not have (`REQUIREMENTS.md`,
+"What is left out").
+
+### On Kubernetes
+
+`deploy/kubernetes/database.yaml` is a cluster: a claim for the shared
+volume, the routers behind a Service, the servers as a StatefulSet
+with a small volume each, and an autoscaler for their number.
+
+```sh
+docker build --build-arg FEATURES=tls,cluster -t registry.example.com/database:tls-cluster .
+docker push registry.example.com/database:tls-cluster
+
+# A certificate for every database's name in the namespace, from an
+# authority of your own ("TLS"):
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -subj "/CN=database" -keyout tls.key -out tls.csr
+printf "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:*.shards.svc.cluster.local\n" > tls.ext
+openssl x509 -req -in tls.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 825 -extfile tls.ext -out tls.pem
+
+kubectl create namespace shards
+kubectl -n shards create secret tls database-tls --cert=tls.pem --key=tls.key
+kubectl -n shards create secret generic database-admin \
+  --from-literal=password="$(head -c 32 /dev/urandom | base64 | tr -d '/+=')"
+kubectl -n shards apply -f deploy/kubernetes/database.yaml
+
+kubectl -n shards exec -i database-0 -c database -- sh -c \
+  'IFS= read -r DATABASE_PASSWORD && export DATABASE_PASSWORD && database create shop' <<< "$SHOP_PASSWORD"
+```
+
+An application in the cluster then connects with
+
+```text
+database://shop:<password>@database.shards.svc.cluster.local:5454?tls_ca=/etc/database/ca.pem&tls_name=db-shop.shards.svc.cluster.local
+```
+
+in any of the three clients (the Rust one with its `tls` feature).
+What the manifest decides, and what it leaves to you:
+
+- **The shared volume must be `ReadWriteMany`**, of a class that is a
+  real file system ("The shared directory"). The manifest names none:
+  set `storageClassName` on the `database-shared` claim. It holds
+  every database of the cluster and their history, so it is the thing
+  to size, to back up and to keep.
+- **Each server's own volume** holds the databases it has at the
+  moment, and up to `DATABASE_WARM_MB` of those it let go, kept to be
+  had back at once. It matters when a server is killed: what it had
+  not yet handed to the archive is there. Size it for the databases
+  one server may have awake at once, plus what it keeps.
+- **Servers** start at two and are scaled between one and eight by
+  processor use. Take the autoscaler out to set the number yourself
+  (`kubectl scale statefulset database`). Scaling down stops the
+  highest-numbered server, which lets its databases go first.
+- **Routers** are two, and stateless.
+- **TLS, and nothing in the clear**, at the servers. The routers pass
+  it through.
+- **A minute's grace becomes two** for a server that stops: it hands
+  every database it has to the archive, a checkpoint each.
+- **Not set here:** a NetworkPolicy; the storage classes; a way for
+  clients outside the cluster to reach the router (a LoadBalancer or
+  an Ingress that passes TCP through, with a DNS name under which
+  `db-<name>` resolves or is given as `tls_name`).
+
+**Backup** is the shared volume: it holds every database, awake or
+asleep, up to the last log file handed over, and `database recover`
+restores any of them to any moment the archive keeps ("Restoring to a
+moment"), run beside any server. `database dump` on a server writes
+the databases that server has at that moment, so for a dump of the
+whole cluster dump each server, or attach what is asleep first.
+
+### What of this was run, and where
+
+- **Against real servers and a real router**, by the tests
+  (`README.md` lists them): a database let go when it has had no
+  request, with its client still connected, and woken by a
+  connection, in the clear and under TLS; not woken by a wrong
+  password; had back from the file its server kept, and from the
+  archive when another server had it since; databases spread over servers; two servers asked for one
+  database at once, and two creating one name at once; writers that
+  carry on through servers stopping under them, with every
+  acknowledged commit accounted for; a server killed, back, taken from
+  by force, and back again; the commands; the catalog's records under
+  contention.
+- **On one machine's file system.** The shared directory in those
+  tests is a local directory. That a network file system keeps the two
+  promises the catalog needs is taken from its documentation and was
+  not seen. Before trusting a cluster on one, run the tests' own
+  check on it: sixteen processes linking the same name, of which one
+  must succeed (`cargo test -p hoie-database --features cluster
+  a_record_is_replaced`, with `TMPDIR` on the mount).
+- **Against the Kubernetes 1.34 schemas**: `database.yaml` is valid.
+- **Not on a Kubernetes cluster.** The manifests have not been applied
+  to one: where this was written, a cluster's node could not start a
+  container. That a pod returns to its volume, that the autoscaler
+  scales a StatefulSet as written, that a `ReadWriteMany` claim binds
+  and is writable by the user the pods run as, is taken from
+  Kubernetes' documentation.
+
 ## Roles
 
 A database's own password may do anything in it. Where that is more
@@ -386,6 +711,65 @@ docker exec drill database list
 docker exec drill database check
 docker rm -f drill
 ```
+
+## Moving a database to another server
+
+```sh
+database move shop --to db2.example.com
+```
+
+run beside the server that has `shop`, moves it to the server at
+`db2.example.com`: its tables, rows, counters, roles and password. When
+the command returns, the other server has the database and this one
+does not. It is for two servers that share nothing, and how a database
+is brought into a cluster; within a cluster a database changes servers
+through the archive they share ("A cluster"). The command is in a
+build with the `cluster` feature, and both servers must be such
+builds.
+
+- **The database takes no writes while it is moved.** From the first
+  moment of the move, every write to it is answered `Unavailable`, "is
+  being moved to another server", and reads go on. It is then dumped as
+  it stands and restored at the other server, and dropped here only
+  once the other server has all of it. So every commit this server
+  acknowledged is at the other one, and none was acknowledged in
+  between: nothing is copied while it changes, and there is nothing to
+  catch up on. How long writes are refused is how long a dump and a
+  restore of the database take.
+- **A writer that is in the middle of a transaction is waited for**, as
+  long as a write would wait for it (30 seconds). If it does not end by
+  then, the move fails with `LockTimeout`, having changed nothing.
+- **A move that fails leaves everything as it was.** The database is
+  here, taking writes again, and the other server has nothing of it:
+  a restore changes nothing unless it has the whole dump. That covers
+  a destination that has a database of that name already (it is never
+  replaced), one that cannot be reached, a connection lost half way,
+  and this server or the command killed at any point before the drop:
+  what holds the database is the command's connection, and the server
+  lets go when that closes.
+- **The one case to look at by hand** is a connection lost at the last
+  step, as this server is asked to drop the database. The command then
+  cannot tell whether it did, says so, and removes nothing. `database
+  list` here answers it: if `shop` is gone, the move is done. If it is
+  still here, it takes writes again and is the one to keep: drop the
+  copy at the other server.
+- **Clients are not moved.** A connection that was open to the database
+  here is answered `Unavailable` at its next request, and the three
+  clients then open a new one, to the host they were given. Point that
+  host at the other server (a name in DNS) once the command has
+  returned. Until then this server refuses them with
+  `AccessDenied`, as it does for any database it does not have.
+- **The other server is reached as this one is**: on the port of
+  `DATABASE_LISTEN` unless `--to` names one, with
+  `DATABASE_ADMIN_PASSWORD` (or `DATABASE_TO_ADMIN_PASSWORD`, where the
+  two servers' differ), and, where `DATABASE_TLS_CERT` is set, under
+  TLS, taking for the other server whoever shows exactly that
+  certificate. Two servers that hand each other databases share one
+  certificate. The Unix domain socket is used for this server only.
+- **With an archive**, this server hands the database's log to its
+  archive before it drops it, as for any drop: the database as it was
+  here stays restorable from this server's archive for as long as the
+  archive keeps it. At the other server it begins a history of its own.
 
 ## Restoring to a moment
 

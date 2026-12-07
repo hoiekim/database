@@ -342,6 +342,12 @@ class Conn:
         #: requests: after an I/O error, a timeout, or a caller that went
         #: away before the answer was read.
         self.broken = False
+        #: Set when the server answered ``Unavailable``: the database this
+        #: connection was opened on was dropped, replaced or moved to
+        #: another server, or takes no requests for now. The connection
+        #: is not kept for another request: the next one opens its own,
+        #: which finds the database where it now is.
+        self.gone = False
         self.last_used = time.monotonic()
         self.sock: Union[socket.socket, _Answered]
         self.sock = _Answered(connector()) if connector is not None else _open(config, context)
@@ -435,6 +441,8 @@ class Conn:
                 return ast.Response(codec.R_ROWS, rows)
             self.settle()
             if response.kind == codec.R_ERROR:
+                if response.value.code == ErrorCode.UNAVAILABLE:
+                    self.gone = True
                 raise response.value
             return response
 
@@ -460,7 +468,7 @@ class Lease:
     def release(self) -> None:
         conn, self.conn = self.conn, None
         if conn is not None:
-            self._pool._release(conn, not conn.broken and not self.held, self._generation)
+            self._pool._release(conn, not conn.broken and not conn.gone and not self.held, self._generation)
 
     def __enter__(self) -> Conn:
         assert self.conn is not None

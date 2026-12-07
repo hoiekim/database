@@ -8,6 +8,10 @@
 //! is rolled back if the connection ends first.
 
 mod access;
+#[cfg(feature = "cluster")]
+pub mod cluster;
+#[cfg(feature = "cluster")]
+pub mod route;
 mod embedded;
 mod gate;
 pub mod memory;
@@ -116,6 +120,35 @@ pub struct ServerConfig {
     /// Whether a query that names no way in has one chosen for it. Where
     /// not, such a query reads its whole table.
     pub plan: bool,
+    /// Makes the server one of a cluster: its databases come to it when
+    /// they are asked for and leave it when they are not. It needs an
+    /// archive, which the cluster's servers share, and a build with the
+    /// `cluster` feature.
+    pub cluster: Option<ClusterConfig>,
+}
+
+/// What a server is told to be one of a cluster.
+#[derive(Clone, Debug)]
+pub struct ClusterConfig {
+    /// The catalog: a directory every server and router of the cluster
+    /// mounts.
+    pub dir: PathBuf,
+    /// This server's address as the others and the routers reach it:
+    /// `host:port`.
+    pub node: String,
+    /// How long a database may have no connection before it is let go
+    /// to the archive. Zero: never by itself.
+    pub idle: Duration,
+    /// How many bytes of databases this server has let go it keeps the
+    /// files of, to have them back without reading the archive if it is
+    /// the next to be asked for them. Zero: none.
+    pub warm: u64,
+}
+
+impl ClusterConfig {
+    pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
+        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30 }
+    }
 }
 
 impl ServerConfig {
@@ -135,6 +168,7 @@ impl ServerConfig {
             archive_every: Duration::from_secs(60),
             archive_keep: Duration::from_secs(7 * 24 * 3600),
             plan: true,
+            cluster: None,
         }
     }
 }
@@ -146,6 +180,9 @@ pub(crate) struct State {
     /// The certificate for TLS, if the server was given one.
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<tls::Tls>>,
+    /// This server's part in a cluster, if it is one of several.
+    #[cfg(feature = "cluster")]
+    pub cluster: Option<cluster::Cluster>,
     /// Named locks: the database and name, and the connection holding it.
     pub locks: Mutex<HashMap<(String, String), u64>>,
     pub lock_freed: Notify,
@@ -196,11 +233,25 @@ impl State {
                 "this server was built without TLS and will not serve in the clear what it was asked to encrypt: build it with `cargo build --release -p hoie-database --features tls`, or start it without a certificate",
             ));
         }
-        #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+        #[cfg(not(feature = "cluster"))]
+        if config.cluster.is_some() {
+            return Err(std::io::Error::other("this server was built without `cluster` and cannot be one of several: build it with `cargo build --release -p hoie-database --features cluster`, or start it without DATABASE_CLUSTER"));
+        }
+        #[cfg(feature = "cluster")]
+        let cluster = match &config.cluster {
+            Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
+            Some(cluster) => Some(cluster::Cluster::open(cluster)?),
+            None => None,
+        };
+        #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]
         let mut state = State::of(engine, access, config);
         #[cfg(feature = "tls")]
         {
             state.tls = tls;
+        }
+        #[cfg(feature = "cluster")]
+        {
+            state.cluster = cluster;
         }
         Ok(Arc::new(state))
     }
@@ -215,6 +266,8 @@ impl State {
             config,
             #[cfg(feature = "tls")]
             tls: None,
+            #[cfg(feature = "cluster")]
+            cluster: None,
             locks: Mutex::new(HashMap::new()),
             lock_freed: Notify::new(),
             open: Arc::default(),
@@ -456,6 +509,13 @@ impl Server {
             return Err(std::io::Error::other("this system has no Unix domain sockets"));
         }
         let socket = config.socket.clone();
+        // Before the first connection: what is in the directory is this
+        // server's by the cluster's record, or is made so, or is not served.
+        #[cfg(feature = "cluster")]
+        if state.cluster.is_some() {
+            let beginning = state.clone();
+            tokio::task::spawn_blocking(move || cluster::begin(&beginning)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.message))?;
+        }
         let (stop, stopping) = watch::channel(false);
         let mut tasks = vec![tidy(&state, &stopping)];
         let (accept_state, accept_stopping) = (state.clone(), stopping.clone());
@@ -536,6 +596,9 @@ impl Server {
             let closed = self.state.open.closed.notified();
             let _ = tokio::time::timeout(Duration::from_millis(50), closed).await;
         }
+        // One of a cluster lets its databases go, for the others to take up.
+        #[cfg(feature = "cluster")]
+        cluster::end(&self.state).await;
         let state = self.state.clone();
         let _ = tokio::task::spawn_blocking(move || state.engine.checkpoint_all()).await;
     }

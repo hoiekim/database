@@ -72,7 +72,7 @@ impl Embedded {
     /// the socket, TLS) and the administrator's password is not read:
     /// nothing listens, and whoever holds this is the administrator.
     pub async fn open_with(config: ServerConfig) -> std::io::Result<Embedded> {
-        let config = ServerConfig { tls: None, socket: None, ..config };
+        let config = ServerConfig { tls: None, socket: None, cluster: None, ..config };
         let state = State::open(config).await?;
         let (stop, stopping) = watch::channel(false);
         let tidy = crate::tidy(&state, &stopping);

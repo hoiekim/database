@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 8.
+  (see "Versions"). A server answers versions 2 to 9.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -155,12 +155,12 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 8, whatever the client said;
+Hello: version u32, server str        the server's own version, 9, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 8
+`ProtocolMismatch` if the client's version is below 2 or above 9
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), or if the greeting came
 in the clear to a server that requires TLS (see "TLS"), `InvalidRequest`
@@ -213,8 +213,10 @@ A server that does not know a request's tag answers `InvalidRequest`.
 A statement (tags 9 to 14), a `Begin`, and tags 19 to 22 need a
 connection that named a database: on a connection that named none they
 are `InvalidRequest`. After the database has been dropped, or replaced
-by a restore, they answer `Unavailable` on every connection that was
-open before: the client reconnects.
+by a restore, or moved to another server, they answer `Unavailable` on
+every connection that was open before: the client reconnects. A pool
+does not keep a connection that was answered `Unavailable` (see "Broken
+connections").
 
 ### Schema changes
 
@@ -505,7 +507,7 @@ errors the name of what was broken and its table.
 | 15 | Connection | The connection broke. A client does not receive this one: clients raise it themselves, for a connection that failed |
 | 16 | Io | The disk failed under the server |
 | 17 | Corrupt | The server found its own files damaged |
-| 18 | Unavailable | The server cannot take the request now; the database was dropped or replaced |
+| 18 | Unavailable | The server cannot take the request now; the database was dropped or replaced, or is being moved to another server and takes no writes |
 | 19 | Internal | A bug in the server |
 | 20 | Arithmetic | Arithmetic that has no answer: division by zero, overflow |
 | 21 | OutOfRange | A number too large for its column |
@@ -982,6 +984,9 @@ database's own password is answered `AccessDenied`.
 | 18 | Base | `databases list(str)` | `Text`: a line for each base written. From version 8 |
 | 19 | Archive | `history str, commits bool` | `Text`: a report. From version 8 |
 | 20 | Recover | `from str, to Moment, target str, replace bool, password str` | `Text`: what was restored. From version 8 |
+| 21 | Hold | `name str` | `Ok`. From version 9 (see "Holding a database") |
+| 22 | Attach | `name str, force bool` | `Ok`. From version 9 (see "A cluster") |
+| 23 | Detach | `name str` | `Ok`. From version 9 |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -989,6 +994,70 @@ database, or about every database on an administering connection.
 the administrator's: a role is answered `AccessDenied` to every `Admin`
 request. `CreateDatabase` and `SetPassword` refuse an empty `password`
 with `InvalidRequest`.
+
+### Holding a database
+
+`Hold` is how a database is moved to another server with no commit
+lost (`OPERATIONS.md`, "Moving a database to another server"). Once it
+is answered `Ok`:
+
+- **The database takes no write.** Every request that would write to
+  it, on any connection, is answered `Unavailable`: a statement, a
+  `Begin` that takes the write lock, the commit of a transaction that
+  ran beside the writers, a schema change, a change of roles. Reads,
+  `Checkpoint`, `Check`, `Stats` and `Dump` are answered as ever.
+- **Every commit it ever acknowledged is on disk and visible**, those
+  that were on their way to the disk when the request came included: a
+  `Dump` sent after the answer holds them all, and there will be no
+  more.
+
+The hold belongs to the connection that asked. It ends when that
+connection closes, for whatever reason, and the database then takes
+writes again. There is no request that ends it: a client lets go by
+closing the connection. A `DropDatabase` of the held database, sent on
+the connection that holds it, is how a move ends: sent there, it cannot
+drop a database that was let go of meanwhile, since the connection it
+would have to arrive on is gone with the hold.
+
+The request waits for the transaction that holds the write lock, as a
+write would, and is answered `LockTimeout` if that does not end within
+the server's `lock_wait`. A database that is already held is
+`Unavailable`; one that does not exist, `NotFound`. A connection holds
+one database at a time. A hold is kept in memory only: a server that
+restarts holds nothing, and its connections are gone too.
+
+### A cluster
+
+`Attach` and `Detach` are for a server that is one of a cluster
+(`OPERATIONS.md`, "A cluster"); any other answers `InvalidRequest`.
+
+- `Attach` has the named database on the server asked, restored from
+  the archive the cluster shares if it is not there. `Ok` once it is.
+  If the cluster's record gives it to another server: `Unavailable`,
+  naming that server, unless `force`, which takes it as the archive
+  has it. `NotFound` if the cluster has no such database.
+- `Detach` lets the named database go from the server asked: it takes
+  no write from then, all of it is handed to the archive, and its
+  files are removed. `Ok` once the cluster's record says no server
+  has it. `NotFound` if the server does not have it. Connections to
+  it are answered `Unavailable` from then on.
+
+A cluster needs nothing else of the protocol. A greeting for a
+database that the server asked does not have, and that the cluster's
+record gives to it or to nobody, is answered once the server has
+restored it; one for a database that another server has is answered
+`Unavailable`, and the client connects again through the router.
+`ListDatabases`, `CreateDatabase`, `DropDatabase` and `SetPassword`
+mean the cluster's databases, wherever they are.
+
+The router (`database route`) is not a party to the protocol. It
+reads one frame, the greeting, to learn the database, and sends it on
+unchanged; or under TLS reads the `server_name` of the client's first
+message, `db-<database>.<domain>`, and sends that on unchanged. If no
+server can be reached for a connection that greeted in the clear, the
+router itself answers the greeting with an `Unavailable` error; under
+TLS it closes the connection.
+
 
 ### Roles
 
@@ -1136,7 +1205,14 @@ A pool that keeps connections for reuse should also:
   transaction or a named lock that was not ended in the ordinary way;
 - before trusting a connection that has sat idle (the Rust client: 20
   seconds) with a real request, send a `Ping`, and open a new one if it
-  fails: a server restart closes idle connections.
+  fails: a server restart closes idle connections;
+- close a connection that was answered `Unavailable`, once its
+  transaction, if it has one, is ended, and open a new one for the
+  next request. The connection itself is in order, but the database it
+  was opened on is no longer there to be used through it: dropped,
+  replaced, or moved to another server, where a new connection to the
+  same name finds it (`OPERATIONS.md`, "On Kubernetes"). The three
+  clients here do.
 
 ## Limits
 
@@ -1171,9 +1247,10 @@ takes nothing away:
 | 6 | The admin requests about roles, 12 to 17 (see "Roles") |
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
+| 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
 
-**What the server does today.** It speaks versions 2 to 8. It answers a
-`Hello` that names a version in that range with its own, 8, and refuses
+**What the server does today.** It speaks versions 2 to 9. It answers a
+`Hello` that names a version in that range with its own, 9, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
 the client greeted with, with two differences: to a client that greeted
@@ -1189,8 +1266,9 @@ those after it:
   sends 2, whatever versions exist by then; one that sends `Prepared`
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
-  roles 6, one that sends `Whole` or reads `way` 7, and one that sends `Base`,
-  `Archive` or `Recover` 8.
+  roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
+  `Archive` or `Recover` 8, and one that sends `Hold`, `Attach` or
+  `Detach` 9.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1234,6 +1312,13 @@ takes version 7, or is served by a server set to choose for no query.
 
 **Version 8** adds three admin requests, about the archive of the log,
 and changes nothing a client of an earlier version sends or reads.
+
+**Version 9** adds three admin requests, `Hold`, `Attach` and
+`Detach`, and changes nothing a client of an earlier version sends or
+reads. A server built without its `cluster` feature reads all three
+and answers each `InvalidRequest`, saying so. What such a client may now
+be told is not new to it: `Unavailable`, which every version has, for a
+write to a database that is being moved.
 
 **What a client does with what it does not know:**
 

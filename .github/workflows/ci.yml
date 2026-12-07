@@ -44,6 +44,14 @@ jobs:
         run: |
           cargo test --workspace --locked --features hoie-database/tls,database-bench/tls
           cargo clippy --workspace --all-targets --locked --features hoie-database/tls,database-bench/tls
+      # A cluster is a feature the steps above leave off too: they prove
+      # that a server on its own has none of it. These prove it with,
+      # and with both, which is how a cluster is run.
+      - name: With cluster
+        run: |
+          cargo test --workspace --locked --features hoie-database/cluster
+          cargo test --workspace --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
+          cargo clippy --workspace --all-targets --locked --features hoie-database/tls,hoie-database/cluster,database-bench/tls
 
   # The clients in other languages: each must write the bytes of
   # protocol/fixtures/vectors.json (which the Rust tests above keep true

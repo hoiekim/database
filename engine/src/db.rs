@@ -171,6 +171,12 @@ pub struct Database {
     /// more is accepted: what is on disk is still consistent, and a
     /// restart recovers it.
     failed: AtomicBool,
+    /// Set while the database is held for a move to another server: no
+    /// write begins and none commits. Reads, checkpoints and the archive
+    /// go on. It is in memory alone: a restart lets go of it, as it ends
+    /// the connection that held it.
+    #[cfg(feature = "cluster")]
+    held: AtomicBool,
     /// Set when the database is dropped or replaced: see `retire`.
     retired: AtomicBool,
     options: Options,
@@ -513,6 +519,8 @@ impl Database {
             waiters: Mutex::new(Waiters { list: Vec::new(), syncing: false }),
             checkpointing: Mutex::new(()),
             failed: AtomicBool::new(false),
+            #[cfg(feature = "cluster")]
+            held: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             options,
             last_commit: Mutex::new(Instant::now()),
@@ -570,6 +578,62 @@ impl Database {
 
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Holds the database for a move to another server: from when this
+    /// returns no write begins and no transaction commits, until
+    /// `release`. It waits up to `wait` for the writer there is to end,
+    /// and returns the newest committed version, which is the last there
+    /// will be: once that is on disk, a dump holds every commit the
+    /// database ever acknowledged. One holder at a time.
+    #[cfg(feature = "cluster")]
+    pub fn hold(self: &Arc<Self>, wait: Duration) -> Result<u64> {
+        self.check_failed()?;
+        let _guard = self.lock_writes(wait)?;
+        self.check_failed()?;
+        if self.held.swap(true, Ordering::Relaxed) {
+            return Err(Error::db(ErrorCode::Unavailable, format!("database {:?} is already held for a move", self.name)));
+        }
+        Ok(self.latest.lock().unwrap().version)
+    }
+
+    /// Lets go of `hold`: writes are taken again.
+    #[cfg(feature = "cluster")]
+    pub fn release(&self) {
+        self.held.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "cluster")]
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// Asked by a writer that has the write lock, which `hold` took to
+    /// set this: so a writer that passes commits before the hold returns
+    /// or not at all.
+    #[cfg(feature = "cluster")]
+    fn check_held(&self) -> Result<()> {
+        if self.held.load(Ordering::Relaxed) {
+            return Err(Error::db(ErrorCode::Unavailable, format!("database {:?} is being moved to another server and takes no writes: it takes them again if the move is given up, and is gone from this server once the move is done; reconnect", self.name)));
+        }
+        Ok(())
+    }
+
+    /// Without the feature nothing holds a database, and this is nothing.
+    #[cfg(not(feature = "cluster"))]
+    #[inline(always)]
+    fn check_held(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Makes everything committed up to `version` durable and visible,
+    /// on this thread: for a holder, whose dump or hand-over must hold
+    /// the commits that were on their way to the disk when it took hold.
+    #[cfg(feature = "cluster")]
+    pub fn settle(&self, version: u64) -> Result<()> {
+        let synced = self.fatal(self.wal.sync_to(version))?;
+        self.publish_up_to(synced);
+        Ok(())
     }
 
     /// Whether the database was dropped or replaced: its name is then
@@ -791,6 +855,7 @@ impl Database {
         self.check_failed()?;
         let guard = self.lock_writes(wait)?;
         self.check_failed()?;
+        self.check_held()?;
         let base = self.latest.lock().unwrap().clone();
         if interactive {
             let synced = self.fatal(self.wal.sync_to(base.version))?;
@@ -1796,6 +1861,7 @@ impl WriteTxn {
         }
         self.db.check_failed()?;
         let guard = self.db.lock_writes(wait)?;
+        self.db.check_held()?;
         if self.db.latest.lock().unwrap().version != self.base {
             return Ok(false);
         }
@@ -1892,7 +1958,7 @@ impl WriteTxn {
         self.db.check_failed()?;
         let tx = self.tx.take().expect("present until the transaction ends");
         let db = self.db.clone();
-        if tx.writer.is_clean() && tx.log.buf.is_empty() {
+        if tx.writer.is_clean() && tx.log.buf.is_empty() && !tx.keep {
             // Nothing was written: nothing to make durable.
             return Ok(None);
         }

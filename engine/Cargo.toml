@@ -10,6 +10,13 @@ keywords = ["database", "storage"]
 categories = ["database-implementations"]
 include = ["/src", "/LICENSE"]
 
+# What a server that is one of several needs of a database, and one on
+# its own does not: holding it so that it takes no write, and letting it
+# go from this server with its history left open in the archive. Off
+# unless asked for, so that a server on its own is the code it was.
+[features]
+cluster = []
+
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
 crc32fast.workspace = true

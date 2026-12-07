@@ -22,8 +22,9 @@ use crate::value::Value;
 /// `Expr::Param`; version 4: `Explain`; version 5: see
 /// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
-/// `Admin::Archive`, `Admin::Recover`).
-pub const PROTOCOL_VERSION: u32 = 8;
+/// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
+/// `Admin::Attach`, `Admin::Detach`).
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// From this version a client may send the requests that make, change
 /// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting
@@ -253,6 +254,23 @@ pub enum Admin {
     /// `replace` is given. `password` is the database's if it has none
     /// yet; a database that is replaced keeps its own.
     Recover { from: String, to: Moment, target: String, replace: bool, password: String },
+    /// Holds the named database for a move to another server: once this
+    /// is answered the database takes no write, and every commit it
+    /// ever acknowledged is on disk and in any dump taken from then on.
+    /// The hold is this connection's: it ends when the connection
+    /// closes, and the database then takes writes again, unless the
+    /// connection dropped it meanwhile.
+    Hold { name: String },
+    /// To a server that is one of a cluster: have the named database
+    /// here, restored from the archive the cluster shares if it is not.
+    /// With `force`, also when the cluster's record says another server
+    /// has it: for a server that is gone for good, at the price of the
+    /// commits its archive was not yet handed.
+    Attach { name: String, force: bool },
+    /// To a server that is one of a cluster: let the named database go
+    /// from here, with all of it in the archive, for whichever server
+    /// is next asked for it.
+    Detach { name: String },
 }
 
 /// A moment of a database's history: what `Admin::Recover` restores.
@@ -645,6 +663,19 @@ fn put_admin(w: &mut Writer, admin: &Admin) {
             w.bool(*replace);
             w.str(password);
         }
+        Admin::Hold { name } => {
+            w.u8(21);
+            w.str(name);
+        }
+        Admin::Attach { name, force } => {
+            w.u8(22);
+            w.str(name);
+            w.bool(*force);
+        }
+        Admin::Detach { name } => {
+            w.u8(23);
+            w.str(name);
+        }
     }
 }
 
@@ -687,6 +718,9 @@ fn get_admin(r: &mut Reader) -> DbResult<Admin> {
             };
             Admin::Recover { from, to, target: r.str()?, replace: r.bool()?, password: r.str()? }
         }
+        21 => Admin::Hold { name: r.str()? },
+        22 => Admin::Attach { name: r.str()?, force: r.bool()? },
+        23 => Admin::Detach { name: r.str()? },
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown admin request")),
     })
 }
@@ -983,6 +1017,9 @@ mod tests {
             Request::Admin(Admin::Recover { from: "shop".into(), to: Moment::End, target: "shop".into(), replace: true, password: String::new() }),
             Request::Admin(Admin::Recover { from: "shop".into(), to: Moment::Time(-1_700_000_000_000_000), target: "then".into(), replace: false, password: "pw".into() }),
             Request::Admin(Admin::Recover { from: "shop".into(), to: Moment::Position { generation: 12, offset: 4096 }, target: "then".into(), replace: false, password: "pw".into() }),
+            Request::Admin(Admin::Hold { name: "shop".into() }),
+            Request::Admin(Admin::Attach { name: "shop".into(), force: true }),
+            Request::Admin(Admin::Detach { name: "shop".into() }),
             Request::Prepared { id: 7, statement: Some(Arc::new(Request::Query(Query::table("t").key([param(0)]).filter(col("a").lt(param(1)))))), params: vec![Value::Int(1), Value::Text("x".into())] },
             Request::Prepared { id: u64::MAX, statement: None, params: Vec::new() },
             Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 30_000, statement: Box::new(Request::Query(sample_query())) },

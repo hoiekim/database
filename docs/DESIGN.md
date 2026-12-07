@@ -17,6 +17,7 @@ server/     the network server and the `database` command; and the server
             without a network, for an application to hold (`Embedded`)
 bindings/   `Embedded` for Node and for Python, under the clients of those languages
 bench/      the same workloads against this and against Postgres
+deploy/     kubernetes/: a cluster of servers and its routers
 ```
 
 An application holds a `Client`. A request is a Rust value (`Query`, `Insert`,
@@ -1412,6 +1413,206 @@ they were dumped: each record's checksum is verified, but unique keys,
 foreign keys and checks are not tested again. Only when the whole stream
 has been read and verified are the databases renamed into place. A stream that is cut short or
 damaged leaves the server as it was.
+
+## A cluster (`server/src/cluster.rs`, `server/src/route.rs`)
+
+Several servers, and databases that are on one of them at a time or on
+none. The server was built as one process on one directory, and a
+server on its own stays exactly that: everything here is behind a cargo
+feature, `cluster`, in the engine, the client and the server, and a
+build without it has none of the code, not a branch of it
+(`engine/Cargo.toml`). What follows is what the feature adds.
+
+**A database is whole, and on one server.** One table's rows divided
+among servers by key was not built. A query over two keys would read
+two servers, and a transaction would either span them, which takes a
+commit protocol between them and a failure of its own, or be limited
+to rows that happen to live together. Everything this server promises
+rests on one writer and one log per database, and a database that is
+on one server keeps all of it. So a cluster is many databases, each
+small enough for one server, and the question it answers is not how to
+split a database but **which server has it now**.
+
+**The archive is where a database lives; a server is where it is
+used.** The archive already held what restores a database: a copy of
+its data file and the log since (`archive.rs`), and already let several
+servers keep theirs in one directory. A cluster's servers share it.
+Letting a database go is then a checkpoint that hands the archive the
+last of its log, and removing the files (`Engine::detach_database`);
+taking one up is `recover_database` to the archive's end. No new
+storage format, no new copy path, and the proofs of the archive
+(`engine/tests/archive.rs`) are the proofs of this. What it costs is
+that waking a database reads all of it, and that it carries on as a new
+history with a base of its own, written at its first checkpoint: time
+and bytes in proportion to its size, where a design with pages fetched
+on demand would pay for what is touched. It was chosen for being
+already proved; `PERFORMANCE.md` has what it costs.
+
+**Letting go holds the database first** (`Database::hold`): a flag
+every writer looks at once it has the write lock, set by a holder that
+has it. A writer that got the lock first has written its record before
+the hold returns; one that gets it after finds the flag and writes
+nothing. Then everything committed is made durable, then the
+checkpoint hands it over, then the files go. Without the hold a commit
+could land between the checkpoint and the removal, acknowledged and
+gone. The same hold is what `database move` rests on, between two
+servers that share nothing.
+
+**A server keeps the file of what it lets go** (`detach_database`
+with `keep`, `resume_database`). Reading a database back from the
+archive costs in proportion to its size, and the commonest waking is
+of a database that slept a while on a cluster whose servers did not
+change. So the data file is not removed but renamed to a name that is
+no database's, with its emptied log file. It is then, to the byte,
+what the archive holds as that history. If the next server asked for
+the database is the one that kept it, and the cluster's record still
+names that history, nothing was committed anywhere since: the file is
+renamed back and opened as after a stop in good order, and the
+database carries on as the same history, with no base copied either
+way. If the record names another history, some server had it
+meanwhile, and the file is removed unread. The record is what decides,
+never the file's presence or age. What is kept is bounded
+(`DATABASE_WARM_MB`), the oldest going first; and the record says
+which server kept the file (`last`), so that the router asks it first.
+
+**Idle is no request, not no connection.** An application's pool keeps
+connections for as long as it runs, so a database judged by its
+connections never sleeps. Each connection counts its requests into
+one counter of its database; when a database comes to a server, one
+task is started for it, which sleeps `DATABASE_IDLE_SECONDS`, looks at
+the counter, and lets the database go if it has not moved. A database
+that is used costs one atomic add a request and one look every five
+minutes; a server with no database has no task at all. When a
+database goes, its connections are closed by the server rather than
+left to be told at their next request: a closed connection is found
+by the check every client makes of one that has sat idle, before it
+sends anything, so the application sees a slow request where it would
+have seen a failed one; and a connection that held a named lock gives
+it up there and then, where left open it would hold on one server a
+lock that the database's next server knows nothing of.
+
+**The catalog is files, and its one operation is a hard link.** Who
+has a database must be decided once, by servers and routers that can
+all die at any moment. The usual answer is a consensus store, which is
+a second system to run, or the cluster manager's API, which is a
+client library in a workspace that counts its dependencies
+(`Cargo.toml`). The cluster already depends on a shared file system
+for the archive, so the catalog is on it too. A database's state is a
+file `<name>/<epoch>`; the next state is written beside it under
+another name and linked to `<epoch + 1>`, and `link` fails if that
+exists. That is a compare-and-swap with a full record as its value,
+and it is the whole protocol (`Catalog::swap`). Whoever loses reads
+what the winner wrote and does as it says.
+
+The link decides only while the record it follows is still there, and
+records cannot be kept for ever: a database that sleeps and wakes all
+day makes hundreds. So the last 64 are kept (`KEPT`), where one would
+do for reading: a record goes once one 64 after it is there, and the
+newest never goes. A server that read a record, took its time over a
+large restore and then links the next, finds the name taken if anyone
+decided meanwhile, up to 64 decisions later. Further behind than that
+the name it links was freed, and the link succeeds; it then finds the
+newest record 64 or more after its own, which is so only of a name
+that was freed, removes what it linked and reports that it lost. That
+holds whatever it read before, also that the database had no record at
+all, where a look for the record before its own would have nothing to
+look for. A reader is never misled meanwhile, since the name is far
+below the newest. Removing after one newer record, as this first did,
+let such a link stand: two servers could each believe the database
+theirs.
+
+Nothing is leased and nothing times out, on purpose. A lease lets
+another server take over when its holder is silent, and is exactly as
+safe as the clocks and the silence are what they seem. Here a record
+names its server until that server, or an administrator, says
+otherwise. The price is that a dead server's databases wait for it.
+That price is paid anyway: their last commits are on its disk.
+
+**A record says whether its server has taken the database up**
+(`loaded`). A router gives a database to a server by writing a record,
+before that server has heard of it; the server restores it when the
+greeting arrives. Until `loaded` is set the database is still all in
+the archive, so a router whose chosen server does not answer may give
+it to another, and nothing is lost. Once it is set, only that server
+knows the database's last commits, and nobody else may have it.
+
+**The router reads a connection's first bytes and nothing else.** It
+has to know the database before it can choose a server, and under TLS
+the greeting that names it is encrypted. Ending TLS at the router
+would put the servers' key in it, show it every password, and encrypt
+everything twice. But TLS itself sends one name in the clear before
+anything else: the one the client asks the server to prove. So the
+database goes there, `db-<name>.<the cluster's domain>`, which the
+three clients already let an application set (`tls_name`), and which a
+wildcard certificate covers for every database. The router parses that
+one field (`named_in`), and from then on is `copy_bidirectional`. It
+adds a hop to every request, which `PERFORMANCE.md` measures; a
+redirect that sent the client on to the server directly would save it,
+and would put knowledge of the cluster into three clients.
+
+**Who may wake a database** is decided at the server, not the router:
+the router cannot read a password under TLS and should not be trusted
+with one in the clear. The server checks the greeting's password
+against the record (`admit`) before it does anything a peer could make
+it pay for: before the name has an entry in any table, before a turn
+is waited for, before a record is written and before the archive is
+read. So what the record holds is all that proves a connection to a
+server that does not have the database: the hash of the database's
+password, and each role's, written to the record when a role is
+changed and again as the database is let go (`note`). A server that
+has it not, and is not to, then answers a role as it does the owner:
+`Unavailable`, to connect again through the router. A name that could
+be no database's is not looked up at all. What a connection without a
+password can cost is the router's one record, which gives the database
+to a server that then does nothing.
+
+**A server that comes back checks what it has against the catalog**
+(`cluster::begin`). A database the record gives to it is its own. One
+the cluster has no record of is entered, which is how a single server
+becomes the first of a cluster. One the record gives to another server
+was taken by force while this one was away: its copy holds commits the
+other line does not, so it is neither served nor thrown away. It is
+handed to the archive as its own history and its files removed. Both
+lines then exist, and which to keep is a person's decision.
+
+**Scaling is stopping and starting servers.** A server that stops
+lets go of everything, so no database is tied to a server that is
+going; a server that starts has nothing, and is the one with the
+fewest. The router places by count, with no measure of load: a
+database that is busy stays where it woke until its server stops or
+it is let go by hand. That is crude, and it is what can be had
+without the servers reporting to each other.
+
+**What is not there.** A second copy of a database in use, and so any
+takeover that loses nothing: that is replication, and with it a
+cluster could let a dead server's databases go to another at once.
+Pages read from the archive as they are needed, which would make
+waking a large database cheap. Load-aware placement.
+
+## Moving a database between two servers (`client.rs`)
+
+`database move` is for servers that share nothing. It holds the
+database at the source (`Admin::Hold`), pipes a dump into a restore at
+the destination, and has the source drop it.
+
+**The hold is a connection's.** It is kept in the session and let go
+when the session ends (`Holding`). So every failure is safe without a
+step to undo it: the command killed, the network cut, the source
+restarted, all end the connection, and the database takes writes
+again on the server that still has it. And the drop that ends a move
+is sent on that same connection (`Held::drop_database`), so it cannot
+arrive after the hold was lost: a database that has taken a write
+since it was copied is never the one dropped.
+
+**The order** (`move_database`): the destination is asked whether it
+has the name; the source is held; the restore builds the database
+aside and names it only when the stream has ended whole; the source
+drops. A failure before the drop leaves the source, let go of, and
+nothing at the destination. One outcome is not settled by the command:
+the connection lost while the source is asked to drop. The request may
+be in the server or nowhere, and asking afterwards does not decide it,
+since a drop under way would still show the database. So the command
+removes nothing and says what to look at.
 
 ## Limits worth knowing
 

@@ -1742,6 +1742,142 @@ build is 3,200,752, so 1.7 MB larger where it was 2.1; it holds 4.5 MB when
 idle and 5.3 MB once it serves a certificate; and an open connection
 costs it 11.6 kB in the clear and 19.5 kB under TLS, still 8 kB more.
 
+## What a cluster costs
+
+A cluster is a build of its own (`--features cluster`), and two
+questions follow: what a server on its own pays for the feature's
+existing, and what a cluster pays for being one. Both measured on one
+4-core machine, commits synced to disk, the shared directory a local
+one.
+
+### A server on its own: nothing that can be measured
+
+A build without the feature has none of its code. Against `main` as it
+stood when this was merged into (`9c8ea1f`), each built by
+`cargo build --release --locked -p hoie-database` and its features:
+
+| | `main` | without `cluster` | with `cluster` |
+|---|---:|---:|---:|
+| Server binary | 3,198,912 B | 3,206,672 B | 3,525,016 B |
+| With TLS | 4,947,128 B | 4,959,736 B | 5,321,848 B |
+| Memory when idle | 3.8 MB | 3.8 MB | 3.8 MB |
+| CPU for a session lookup, 1 connection | 24.5 µs | 24.5 µs | 24.5 µs |
+| The same, 16 connections | 15.7 µs | 15.2 µs | 15.8 µs |
+| CPU for a durable insert, 1 connection | 65 µs | 55 µs | 60 µs |
+| The same, 16 connections | 60 µs | 62 µs | 58 µs |
+| CPU for a transfer of five statements | 235 µs | 222 µs | 218 µs |
+
+The 7.8 kB a build without the feature gained is what it needs to say
+no: the three requests of protocol version 9 read and refused by name,
+the settings read so that a server asked to be one of a cluster does
+not start as something else, the pool's rule for a connection answered
+`Unavailable`, and the restore that keeps tables with no rows. The CPU
+figures are the middle of three runs of `bench/` on each, taken in
+turn; on every workload the three builds' ranges overlap, so no
+difference is claimed in either direction. The memory is what `bench/`
+reads before its first request.
+
+A build with the feature, run as a server on its own, is 326 kB
+larger. What it does more for each request is nothing, and for each
+writer one read of a flag. A connection's task is the size it was
+(`a_connection_s_task_stays_small`): what a cluster awaits is behind a
+pointer.
+
+### A cluster
+
+`what_a_cluster_costs` in `server/tests/cluster.rs` makes these: two
+servers and a router in one process, rows of a kilobyte.
+
+| | |
+|---|---:|
+| A database created, connected to, and its first request answered | 7 ms |
+| A row by its key, to the server itself | 50 µs |
+| The same through the router | 59 µs |
+| A connection to a database that is awake, and a row read | 0.7 ms |
+
+The router costs each request **about 9 µs**, a sixth of the
+shortest request there is: one more pass through the loopback and one
+copy. Between pods it is one more hop of the cluster's network, which
+this does not measure.
+
+Waking a database, from the connection to the first row:
+
+| Data file | from the file its server kept | from the archive |
+|---:|---:|---:|
+| 1 MB | 9 ms | 14 ms |
+| 98 MB | 9 ms | 461 ms |
+| 980 MB | 7 ms | 3,650 ms |
+
+And letting one go: 6 to 14 ms where the file is kept, whatever its
+size; where it is not, 4 ms for a megabyte, 59 ms for a hundred, 0.6 s
+for a gigabyte, which is the checkpoint that hands the archive the last
+of its log.
+
+From the kept file the cost is three records written to the catalog,
+a rename and the opening of the file: it does not grow with the
+database. From the archive the file is copied and checked page by
+page, at about 250 MB a second here, and then carries on as a history
+of its own whose base is written at its first checkpoint: twice the
+database's size in writes. Both would be saved by reading pages from
+the archive as they are asked for, which the engine does not do.
+
+### Against what a serverless database is asked for
+
+Targets taken from what providers publish, and what was measured
+here. The provider figures were not measured, and are not guarantees
+of theirs.
+
+| | Reference | Target | Here |
+|---|---|---|---|
+| Provisioning | Neon, about 1 s | ≤ 1 s | **7 ms**, to the first request answered |
+| Cold start | Neon, about 500 ms | ≤ 500 ms | **7 to 9 ms** from a kept file, at any size measured. From the archive: 14 ms at 1 MB, 461 ms at 98 MB, **3.7 s at 980 MB** |
+| Resume | Aurora, about 15 s | ≤ 500 ms | the same thing here as a cold start: the row above |
+| Idle compute, for a database | none charged | none | **none**: a database asleep is on no server. Its file may be kept on a volume |
+| Idle compute, for the cluster | none allocated | none | **not none**: one server (3.8 MB, no CPU when nothing happens) and one router are what listens |
+| Noticing that capacity is needed | Neon, 5 s | ≤ 1 s | for a database to be on a server at all, **no delay**: the connection is the signal. For more servers, **15 s or more**, which is Kubernetes' |
+| Capacity set by hand, for a database | none | none | **none**: a name and a password |
+| Scaling done by hand | none | none | **none** between the limits the autoscaler is given |
+
+Where the target is not met, and why:
+
+- **A cold start from the archive, above about 100 MB.** It copies
+  the database, and at the rate measured here half a second is about
+  a hundred megabytes. Three things bring a large database under the
+  target, in rising cost. A server that kept the file is asked first,
+  which is the case this was built for and covers a database that
+  sleeps and wakes on a cluster whose servers stay. `DATABASE_WARM_MB`
+  raised to the volume's size makes that the rule. And pages fetched
+  on demand, with the file filled in behind, would make any wake cost
+  what its first query touches: that is a change to how the engine
+  finds a page, not to the cluster, and is not made here.
+- **The cluster's own floor is not zero.** A provider's is not
+  either: something of theirs holds the socket a sleeping database's
+  client connects to. Theirs is shared among customers and not
+  billed; here it is one router and one server of a few megabytes,
+  which do nothing while nothing happens.
+- **More servers within a second.** Two things stand in the way, and
+  neither is this server's. Kubernetes' autoscaler looks every 15
+  seconds at figures its metrics server gathers every 15, so a rise
+  is acted on after 15 to 30 seconds whatever is asked of it; and a
+  server it then starts is a pod to schedule and a volume to attach
+  before it is a process. A controller of our own that watched load
+  each second would still wait for the pod. What can be had at once
+  is had: a database's share of its server is not allotted, so a
+  database that needs more of the cores its server has takes them
+  with no step to notice or to grant. What it cannot have is more
+  than one server's worth: a database has one writer.
+
+**Not compared here:** CockroachDB and rqlite, which this cluster is
+meant to be measured against for speed and for footprint. Neither
+could be run where this was written. `bench/` has an rqlite target
+(`--only rqlite`); a CockroachDB target does not exist yet, and
+would be the Postgres one with its schema adjusted. Aurora DSQL
+cannot be run anywhere but in AWS. So nothing is claimed against any
+of the three. What can be said without running them is what they do
+that this does not: each keeps several copies of a database and
+loses none of it, nor any time, when a server dies. A cluster here
+keeps one copy of what is newest, and waits for its server.
+
 ## Running it
 
 ```sh

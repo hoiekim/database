@@ -597,6 +597,21 @@ not a repair. What it would take, without a standby:
   makes the first choice: a commit waits for its standby for as long as
   it takes.
 
+**A cluster does not close it either, and moves it.** In a cluster
+(`OPERATIONS.md`, "A cluster") every line of this comparison holds for
+each server as for one on its own. What changes is where the interval
+shows. A database that is let go, by a server that stops or for being
+idle, is handed to the archive whole, with no write taken meanwhile:
+nothing is lost by a database changing servers, and
+`server/tests/cluster.rs` loads one through servers stopping under it
+to show so. A server that is killed still holds its databases' last
+commits on its own disk and nowhere else, up to
+`DATABASE_ARCHIVE_SECONDS` of them. So the cluster does not give its
+databases to another server by itself, which would lose them; it
+waits, and an administrator who will not wait says so by name
+(`attach --force`). What a synchronous standby buys Postgres here is
+that nobody has to choose.
+
 Smaller things this comparison found and did not change:
 
 - **The password file is not checked.** `ACCESS` holds each database's
