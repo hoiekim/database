@@ -40,9 +40,9 @@ cluster = ["database-engine/cluster", "database-client/cluster"]
 objects = []
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
-database-engine = { package = "hoie-database-engine", path = "../engine", version = "0.1.4" }
-database-client = { package = "hoie-database-client", path = "../clients/rust", version = "0.1.4" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.5" }
+database-engine = { package = "hoie-database-engine", path = "../engine", version = "0.1.5" }
+database-client = { package = "hoie-database-client", path = "../clients/rust", version = "0.1.5" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
