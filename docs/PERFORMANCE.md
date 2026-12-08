@@ -1927,16 +1927,150 @@ Where the target is not met, and why:
   with no step to notice or to grant. What it cannot have is more
   than one server's worth: a database has one writer.
 
-**Not compared here:** CockroachDB and rqlite, which this cluster is
-meant to be measured against for speed and for footprint. Neither
-could be run where this was written. `bench/` has an rqlite target
-(`--only rqlite`); a CockroachDB target does not exist yet, and
-would be the Postgres one with its schema adjusted. Aurora DSQL
-cannot be run anywhere but in AWS. So nothing is claimed against any
-of the three. What can be said without running them is what they do
-that this does not: each keeps several copies of a database and
-loses none of it, nor any time, when a server dies. A cluster here
-keeps one copy of what is newest, and waits for its server.
+### Against Aurora DSQL, by what AWS publishes
+
+Aurora DSQL runs nowhere but in AWS and was not run. This is what AWS
+says of it, read in December 2026, beside what was measured here. AWS
+states what it does and what its limits are, and gives no time for
+either of the two things a time was wanted for.
+
+| | Aurora DSQL, as AWS states it | Here |
+|---|---|---|
+| Provisioning | "in a few minutes" in the announcement of its release; "in seconds" in a later post of AWS's about another product; its SDK examples wait up to five minutes | 7 ms, to the first request answered |
+| Cold start, and resume | not stated | 7 to 9 ms from a kept file; from the archive 14 ms at 1 MB and 461 ms at 98 MB |
+| Idle compute, for a database | none charged: "an idle cluster automatically scales to zero"; storage is charged apart | none |
+| Idle compute, for the cluster | none that a customer sees | not none: one server and one router |
+| Noticing that capacity is needed | not stated | no delay for a database; 15 s or more for a server |
+| Capacity set by hand | none | none for a database |
+| Scaling done by hand | none | none between the autoscaler's limits |
+
+So the two rows with a time in them cannot be compared: AWS's two
+statements on provisioning do not agree with each other, and it
+states no cold start. The row that is lost is the one above: what
+listens for a sleeping database there is AWS's, shared among its
+customers and charged to none; here it is a router and a server that
+the operator runs. What AWS does state, and this has no like of, are
+limits: 3,000 rows and 10 MiB changed in a transaction, five minutes
+for a transaction, sixty for a connection, and 10,000 connections to a
+cluster unless more are asked for.
+
+Sources: `aws.amazon.com/rds/aurora/dsql/pricing/`,
+`docs.aws.amazon.com/aurora-dsql/latest/userguide/CHAP_quotas.html`,
+`aws.amazon.com/blogs/aws/amazon-aurora-dsql-is-now-generally-available/`,
+`aws.amazon.com/blogs/aws/announcing-amazon-aurora-postgresql-serverless-database-creation-in-seconds/`,
+`docs.aws.amazon.com/aurora-dsql/latest/userguide/single-region-aws-cli.html`.
+
+### Against rqlite, for what it takes
+
+rqlite 10.8.1, a single node, at the settings it ships with, against
+this server as the one server of a cluster behind its router: the six
+workloads the SQLite family runs (`FAMILY`). Median of three runs
+taken in turn, the least and most in brackets, on a 4-vCPU Intel Xeon
+at 2.30 GHz (a Firecracker VM), 15.7 GB of memory, ext4 on a virtio
+disk, Linux 6.18. Commits synced.
+
+```sh
+target/release/bench --only cluster,rqlite --cluster-binary target/release/database-cluster \
+  --workload "<each of the six FAMILY names>"
+```
+
+| | server | router | both | rqlite | rqlite / both |
+|---|---:|---:|---:|---:|---:|
+| Memory when idle | 2.6 MB (2.5–2.8) | 1.6 MB | 4.2 MB | 26.8 MB (26.6–27.3) | 6.4× |
+| Memory after the run | 11.9 MB (11.8–12.1) | 2.1 MB | 14.0 MB | 55.7 MB (51.4–60.8) | 4.0× |
+| Most memory held | 14.7 MB (14.6–14.9) | 4.9 MB | at most 19.6 MB | 66.5 MB (65.1–70.2) | at least 3.4× |
+| CPU for the whole run | 5.4 s (5.0–5.5) | 4.1 s (4.0–4.3) | 9.5 s | 20.5 s (19.0–23.9) | 2.2× |
+| Data on disk | 6.3 MB | | 6.3 MB | 10.4 MB (9.6–10.6) | 1.7× |
+| Log on disk | 0.0 MB | | 0.0 MB | 193.7 MB (171.2–222.6) | |
+| Binary | 3,584,832 B, both roles | | | 36,634,168 B | 10.2× |
+
+The router's memory was read from `/proc` five times a second beside
+the benchmark, which measures the server alone; its most is resident
+memory, which counts pages it shares with the server, so the sum is
+an upper bound. rqlite's log is its Raft log.
+
+| Workload | cluster | rqlite | cluster / rqlite |
+|---|---:|---:|---:|
+| Session lookup, 1 connection | 11,067 /s (11,029–13,407) | 4,720 /s (3,502–6,370) | 2.3 |
+| Session lookup, 16 connections | 69,495 /s (63,402–94,908) | 21,104 /s (20,390–21,123) | 3.3 |
+| Durable insert, 1 connection | 4,436 /s (3,992–4,539) | 1,296 /s (1,214–1,533) | 3.4 |
+| Durable insert, 16 connections | 24,782 /s (24,295–25,357) | 9,607 /s (8,610–11,097) | 2.6 |
+| Transfer, 8 connections | 4,959 /s (4,329–6,092) | 4,711 /s (4,575–5,742) | no difference: the ranges overlap |
+| Transfer, all into one account | 1,529 /s (1,332–1,541) | 4,715 /s (4,103–5,674) | **0.32** |
+
+The last row is rqlite's. The two transfers are not the same work, as
+the rqlite target says of itself: rqlite has no transaction that
+spans requests, so its transfer is one request of three statements,
+and this server's is a transaction of five that a client holds open.
+Contention then costs rqlite nothing and costs this a factor of
+three. Sent whole, as one request, the same transfer is 15,416 a
+second here, which rqlite's is nearer to; that was not run in this
+comparison.
+
+### Against CockroachDB, for speed
+
+CockroachDB 26.4.2, `cockroach start-single-node --insecure`, at the
+settings it ships with: its Raft log synced, 128 MiB of cache,
+serializable isolation. The same machine and the same three runs;
+`--only cockroach` is the Postgres target's statements sent to it.
+
+```sh
+target/release/bench --only cluster,cockroach --cluster-binary target/release/database-cluster
+target/release/bench --only ours,cockroach
+```
+
+| Workload | cluster | CockroachDB | cluster / CockroachDB | server on its own / CockroachDB |
+|---|---:|---:|---:|---:|
+| Session lookup, 1 connection | 11,598 /s (10,097–11,631) | 1,197 /s (1,132–1,301) | 9.7 | 14.9 |
+| Session lookup, 16 connections | 79,316 /s (56,036–84,485) | 6,280 /s (5,162–6,670) | 12.6 | 16.8 |
+| Durable insert, 1 connection | 4,229 /s (3,782–4,505) | 981 /s (977–1,014) | 4.3 | 5.7 |
+| Durable insert, 16 connections | 27,320 /s (25,149–28,179) | 5,822 /s (5,417–6,255) | 4.7 | 4.7 |
+| Rate-limit upsert, durable | 18,180 /s (15,281–18,293) | 2,938 /s (2,649–3,243) | 6.2 | 5.7 |
+| Mailbox page | 14,702 /s (13,199–14,962) | 1,183 /s (1,169–1,210) | 12.4 | 14.0 |
+| Flag update by key | 9,377 /s (6,309–10,235) | 2,324 /s (2,301–2,339) | 4.0 | 4.8 |
+| Transfer transaction | 5,977 /s (5,849–6,112) | 1,319 /s (1,309–1,487) | 4.5 | 5.1 |
+| Count unread of 5,000 | 485 /s (480–488) | 37.0 /s (35.8–37.2) | 13.1 | 12.0 |
+| Transfer, all into one account | 1,429 /s (1,356–1,581) | 351 /s (305–356) | 4.1 | 7.3 |
+
+The last column is from the second command, where CockroachDB's own
+figures differ a little from those shown.
+
+Four workloads were not run on CockroachDB, and are not counted for
+or against it: the unlogged upsert (it has no unlogged tables, and
+makes an ordinary one where asked); full-text search (`setweight():
+unimplemented: this function is not yet supported`), so its mails
+were loaded without a search index and its bulk load is not timed;
+and the two transfers sent whole (`multiple mutations of the same
+table "accounts" are not supported unless they all use INSERT without
+ON CONFLICT`), whose setting to allow them was left as shipped. No
+transfer had to be tried again for a conflict in any run.
+
+| Whole run | cluster server | router | CockroachDB |
+|---|---:|---:|---:|
+| Memory when idle | 2.7 MB (2.6–2.8) | 1.7 MB | 399.9 MB (399.0–419.6) |
+| Memory after the run | 49.2 MB (48.9–50.0) | 3.1 MB | 2,420.7 MB (2,411.1–2,677.8) |
+| Most memory held | 88.4 MB (87.0–88.9) | 5.1 MB | 2,976.5 MB (2,936.7–2,990.7) |
+| CPU for the whole run | 53.1 s (52.5–54.3) | 7.3 s (7.1–7.7) | 235.8 s (231.3–236.4) |
+| Data files on disk | 947.4 MB (928.6–956.6) | | 1,238.4 MB (1,234.1–1,241.4) |
+| Log files on disk | 0.0 MB | | 378.3 MB (377.3–378.3) |
+| Binary | 3,584,832 B | | 355,408,456 B, and 16 MB of libraries |
+
+**The disk is CockroachDB's.** 1,024 MB of its data files is an empty
+file a new store sets aside against a full disk. What it holds is
+about 214 MB and 378 MB of log, 0.6 GB against 0.95 GB here. Some of
+that is its mails having no search index where these have one, and
+how much was not measured. Its CPU for the run covers ten workloads
+and a load without that index, against sixteen and the indexed load.
+
+**What this does not say.** One CockroachDB node was set against one
+server behind one router. CockroachDB is made to be several nodes
+that each hold a copy and agree on every write, and here it carried
+what that takes without the use of it; a cluster of this server keeps
+one copy of a database and waits for its server if that dies. So
+this is the cost of a request to each as a single node on one
+machine, where client, router and both servers shared four cores.
+Nothing here measures either with several nodes: not replication,
+not what a node's death costs, not how either spreads load.
 
 ## Running it
 

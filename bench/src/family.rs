@@ -239,7 +239,7 @@ impl Remote {
 }
 
 /// The program named by the variable `var`, or `name` on the `PATH`.
-fn find(var: &str, name: &str) -> Option<PathBuf> {
+pub fn find(var: &str, name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os(var) {
         return Some(PathBuf::from(path));
     }
