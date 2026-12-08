@@ -285,6 +285,39 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(outcome.passed)
         self.assertEqual(sorted(c.scope for c in outcome.checks if not c.passed), ["first", "w1"])
 
+    def test_rqlite_suite_runs_the_cluster_beside_rqlite(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+        cfg = {
+            "ours_target": "database, through a cluster's router",
+            "ref_target": "rqlite",
+            "footprint": {"max_idle_memory_mb": 12.0, "max_peak_memory_mb": 32.0, "max_disk_data_mb": 10.0, "max_cpu_ratio": 0.45},
+            "workloads": {"w1": {"min_ops_ratio": 1.6}, "contended": {"min_ops_ratio": 0.22}},
+        }
+        ours = make_report("database, through a cluster's router", {"w1": (11_000, 28.0), "contended": (1500, 240.0)}, idle_mb=2.6, peak_mb=14.7, disk_mb=6.3, cpu_s=5.4)
+        theirs = make_report("rqlite", {"w1": (4700, 270.0), "contended": (4700, 300.0)}, idle_mb=26.8, peak_mb=66.5, disk_mb=10.4, cpu_s=20.5)
+
+        def runner(only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append((only, list(workloads)))
+            return {"reports": [ours, theirs]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("rqlite", cfg, Path(tmp), runner, retries=2)
+        self.assertTrue(outcome.passed, [c for c in outcome.checks if not c.passed])
+        self.assertEqual(calls, [("cluster,rqlite", ["w1", "contended"])])
+
+        # A server that has come to hold what rqlite holds is caught,
+        # whatever its speed.
+        heavy = make_report("database, through a cluster's router", {"w1": (11_000, 28.0), "contended": (1500, 240.0)}, idle_mb=27.0, peak_mb=70.0, disk_mb=6.3, cpu_s=5.4)
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("rqlite", cfg, Path(tmp), lambda *_: {"reports": [heavy, theirs]}, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(sorted(c.metric for c in outcome.checks if not c.passed), ["Idle memory", "Peak memory"])
+
+        # Without rqlite there is nothing to compare with, and it says so.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "BENCH_RQLITED"):
+                guard.run_suite("rqlite", cfg, Path(tmp), lambda *_: {"reports": [ours]}, retries=0)
+
     def test_cluster_suite_names_the_build_it_lacks(self) -> None:
         cfg = {"ours_target": "database, through a cluster's router", "ref_target": "database", "workloads": {"w1": {"min_ops_ratio": 0.5}}}
 
@@ -478,9 +511,15 @@ class GuardTests(unittest.TestCase):
         self.assertIn(first_match.group(1), thresholds["cluster"]["workloads"])
         for wl_name in thresholds["cluster"]["workloads"]:
             self.assertIn(wl_name, cluster_names, f"unsupported workload under cluster: {wl_name}")
+        # The rqlite suite: the SQLite family's workloads, of the cluster.
+        self.assertGreater(len(thresholds["rqlite"]["workloads"]), 0)
+        for wl_name in thresholds["rqlite"]["workloads"]:
+            self.assertIn(wl_name, family_names, f"non-FAMILY workload under rqlite: {wl_name}")
+        self.assertEqual(thresholds["rqlite"]["ref_target"], "rqlite")
         cluster_target = re.search(r'const CLUSTER:\s*&str\s*=\s*"([^"]+)"', main_rs)
         self.assertIsNotNone(cluster_target)
         self.assertEqual(thresholds["cluster"]["ours_target"], cluster_target.group(1))
+        self.assertEqual(thresholds["rqlite"]["ours_target"], cluster_target.group(1))
 
 
 if __name__ == "__main__":
