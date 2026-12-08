@@ -2130,8 +2130,13 @@ embedded-vs-SQLite and server-vs-Postgres comparisons against
 ceilings), running two targeted confirmation passes on any breach and
 judging by the median of all three runs so neither a single VM blip nor a
 single lucky retry decides the result. `.github/workflows/bench.yml` runs
-this guard on pull requests that touch the engine, server, protocol, Rust
-client, or benchmark, and weekly on `main`.
+this guard on the pull request of a release (one that raises the
+workspace's version), on a pull request labelled `bench`, and each night
+on `main`. On any other pull request it is skipped: the half hour it
+takes, and a shared machine's noise, are not spent on every change, and
+what a change costs is found by the night's run or by the release's,
+not by the change's own. A change to `bench/thresholds.json`, or one
+whose cost is in question, is labelled `bench` to be measured itself.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with
@@ -2168,7 +2173,7 @@ against its 26.8, 22 MB at most against its 66.5, 8 MB of data
 against its 10.4), its CPU for the run against rqlite's (0.28 of
 it at most, and a ceiling on each workload of several connections), and its speed on each workload against rqlite's: floors
 of seven tenths of what was measured, 1.6 to 2.3 times rqlite on
-lookups and inserts, level on the transfer, and 0.21 on the contended
+lookups and inserts, 0.7 on the transfer, where the two are level, and 0.21 on the contended
 transfer, which rqlite wins and is held to no worse. Each floor is
 set from the lower of two measurements, the one made by hand and the
 suite's first run on the continuous build's machine, which found

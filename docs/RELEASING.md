@@ -77,6 +77,14 @@ cargo publish --dry-run --locked -p hoie-database-protocol -p hoie-database-clie
 The last is what the workflow's `rust-test` job runs before anything is
 uploaded.
 
+The pull request is also the one the benchmark regression guard runs on
+(`.github/workflows/bench.yml`): it sees the version raised in
+`Cargo.toml` and measures what is about to be released against
+`bench/thresholds.json`, which it does on no other pull request unless
+that one is labelled `bench`. A breach there is of something merged
+since the last release; the nightly runs on `main` say which night it
+came in.
+
 ## After the merge
 
 The run on the merge commit starts with `plan`, which prints each group's
