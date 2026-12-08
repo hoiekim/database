@@ -22,10 +22,6 @@ use hoie_database::cluster::Catalog;
 use hoie_database::route::{Router, RouterConfig};
 use hoie_database::ClusterConfig;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 /// What the servers of one cluster share: the archive and the catalog.
 ///
 /// A directory. Built with `objects`, the tests of this file keep both

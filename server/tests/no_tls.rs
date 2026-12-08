@@ -28,7 +28,7 @@ async fn a_server_built_without_tls_does_not_start_with_a_certificate() {
 
     // The command, given the same in its environment, likewise: it
     // leaves no server listening.
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let output = Command::new(env!("CARGO_BIN_EXE_database"))
         .arg("serve")
         .env("DATABASE_DATA", dir.path())
