@@ -106,7 +106,7 @@ impl Embedded {
         let (next, gave_up) = (AtomicU64::new(0), AtomicU64::new(0));
         // Every worker has its connection before the clock starts.
         let ready = Barrier::new(workers + 1);
-        let (mut latencies, seconds) = std::thread::scope(|scope| {
+        let (latencies, seconds) = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
@@ -140,11 +140,74 @@ impl Embedded {
             let latencies: Vec<Duration> = handles.into_iter().flat_map(|h| h.join().expect("a worker")).collect();
             (latencies, started.elapsed().as_secs_f64())
         });
-        latencies.sort();
-        let done = latencies.len();
-        let at = |part: usize| latencies.get(done * part / 100).copied().unwrap_or_default();
-        (Timing { ops: done as u64, seconds, p50: at(50), p99: at(99), cpu: None }, gave_up.into_inner())
+        (Timing::of(latencies.len() as u64, seconds, latencies), gave_up.into_inner())
     }
+}
+
+/// The users and the documents of `documents::DOCUMENTS`. A table with
+/// rowids: one keyed by its primary key keeps each document's whole
+/// text in the key's tree, which SQLite advises against for large rows.
+const DOCUMENTS_SCHEMA: &str = "
+CREATE TABLE users (user_id BLOB PRIMARY KEY, username TEXT NOT NULL UNIQUE, disabled INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE TABLE documents (id BLOB PRIMARY KEY, owner BLOB NOT NULL REFERENCES users ON DELETE CASCADE, revision INTEGER NOT NULL, snapshot TEXT NOT NULL, saved INTEGER NOT NULL DEFAULT (unixepoch()));
+";
+
+/// Runs `documents::DOCUMENTS` on a file of its own in `dir`, from
+/// `documents::WORKERS` threads through one write connection, as the
+/// other writes are run with `Writers::Shared`: a statement is a
+/// transaction of a hundred inserts. Each document's text is checked to
+/// be JSON (`json()`), as the event's detail is, and the server's JSON is.
+pub fn documents(dir: &Path) -> rusqlite::Result<Timing> {
+    use crate::documents::{document_id, of_statement, owner, snapshot, stored, STATEMENTS, WORKERS};
+    let db = Embedded { path: dir.join("documents.db") };
+    let mut conn = db.open()?;
+    conn.execute_batch(DOCUMENTS_SCHEMA)?;
+    let tx = conn.transaction()?;
+    for u in 0..USERS {
+        tx.execute("INSERT INTO users (user_id, username) VALUES (?1, ?2)", params![user_id(u).0.to_vec(), format!("user{u}")])?;
+    }
+    tx.commit()?;
+    let shared = Mutex::new(conn);
+    let next = AtomicU64::new(0);
+    let ready = Barrier::new(WORKERS + 1);
+    let (latencies, seconds) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                scope.spawn(|| -> rusqlite::Result<Vec<Duration>> {
+                    ready.wait();
+                    let mut latencies = Vec::new();
+                    loop {
+                        let s = next.fetch_add(1, Ordering::Relaxed);
+                        if s >= STATEMENTS {
+                            return Ok(latencies);
+                        }
+                        let at = Instant::now();
+                        let rows: Vec<(Vec<u8>, Vec<u8>, i64, String)> = of_statement(s).map(|n| (document_id(n).0.to_vec(), user_id(owner(n)).0.to_vec(), 1 + n % 9, snapshot(n).to_string())).collect();
+                        let mut conn = shared.lock().unwrap();
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        {
+                            let mut insert = tx.prepare_cached("INSERT INTO documents (id, owner, revision, snapshot) VALUES (?1, ?2, ?3, json(?4)) ON CONFLICT DO NOTHING")?;
+                            for (id, owner, revision, snapshot) in &rows {
+                                insert.execute(params![id, owner, revision, snapshot])?;
+                            }
+                        }
+                        tx.commit()?;
+                        drop(conn);
+                        latencies.push(at.elapsed());
+                    }
+                })
+            })
+            .collect();
+        ready.wait();
+        let started = Instant::now();
+        let latencies: rusqlite::Result<Vec<Duration>> = handles.into_iter().map(|h| h.join().expect("a worker")).collect::<rusqlite::Result<Vec<_>>>().map(|all| all.into_iter().flatten().collect());
+        (latencies, started.elapsed().as_secs_f64())
+    });
+    let mut timing = Timing::of(STATEMENTS, seconds, latencies?);
+    let count: i64 = shared.lock().unwrap().query_row("SELECT count(*) FROM documents", [], |row| row.get(0))?;
+    assert_eq!(count, stored(), "the documents, each once");
+    timing.moved = Some(crate::documents::moved());
+    Ok(timing)
 }
 
 /// One operation of workload `index`, picked as every target picks it.

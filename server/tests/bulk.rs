@@ -1,10 +1,14 @@
-//! Large statements: their texts cut into words before their turn to
-//! write, and the memory they may hold while in flight.
+//! Large statements: their texts cut into words and their JSON put in
+//! order before their turn to write, and the memory they may hold while
+//! in flight.
 
 mod common;
 use common::*;
 
 use std::time::Duration;
+
+use hoie_database::{Embedded, ServerConfig};
+use serde_json::json;
 
 fn notes() -> TableDef {
     TableDef::new("notes")
@@ -74,6 +78,62 @@ async fn words_cut_ahead_are_those_of_the_row_as_written() -> DbResult<()> {
     let report = server.admin().await.admin().check().await?;
     assert!(!report.is_empty());
     Ok(())
+}
+
+/// A document written with its keys out of the order they are stored
+/// in, at more than one depth.
+fn document(n: i64) -> Json {
+    json!({"text": format!("text {n} {}", padding()), "id": n, "marks": [{"to": 2, "from": 1}], "attrs": {"zz": n % 3, "a": null}})
+}
+
+fn documents(name: &str) -> TableDef {
+    TableDef::new(name).column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("doc", Type::Json)).primary_key(["id"])
+}
+
+/// The documents of a table, in the order of its rows, as text.
+async fn stored(db: &Client, name: &str) -> DbResult<Vec<String>> {
+    db.query(Query::table(name)).await?.iter().map(|row| Ok(row.get::<Json>("doc")?.to_string())).collect()
+}
+
+// A large statement of JSON documents takes the way of a bulk load
+// (`session/load.rs`), over the network and in the application's own
+// process alike: its documents are stored as small statements store
+// them, a row passed over keeps its own, and a document nested too deep
+// is refused as it always is, the statement leaving nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_of_a_bulk_load_are_stored_as_those_of_small_statements() -> DbResult<()> {
+    let (_server, served) = fresh().await;
+    let dir = TempDir::new();
+    let here = Embedded::open_with(ServerConfig { sync: false, ..ServerConfig::new(dir.path(), "") }).await.expect("the directory opens");
+    let embedded = here.database("test").await?;
+    for db in [&served, &embedded] {
+        db.create_table(documents("one_by_one")).await?;
+        db.create_table(documents("at_once")).await?;
+        db.insert(Insert::into("at_once").set("id", 7).set("doc", json!({"kept": true}))).await?;
+        for n in 0..300 {
+            db.insert(Insert::into("one_by_one").set("id", n).set("doc", document(n))).await?;
+        }
+        let mut insert = Insert::into("at_once").columns(["id", "doc"]).on_conflict_do_nothing();
+        for n in 0..300 {
+            insert = insert.values([val(n), val(document(n))]);
+        }
+        assert_eq!(db.insert(insert).await?.affected(), 299);
+        let mut expected = stored(db, "one_by_one").await?;
+        expected[7] = json!({"kept": true}).to_string();
+        assert_eq!(stored(db, "at_once").await?, expected);
+        assert!(expected[0].starts_with(r#"{"id":0,"text":"#), "{}", expected[0]);
+
+        let mut insert = Insert::into("at_once").columns(["id", "doc"]);
+        for n in 1000..1300 {
+            insert = insert.values([val(n), val(document(n))]);
+        }
+        let nested = (0..101).fold(json!("x"), |inner, _| json!([inner]));
+        insert = insert.values([val(2000), val(nested)]);
+        assert_eq!(db.insert(insert).await.unwrap_err().code, ErrorCode::OutOfRange);
+        assert_eq!(db.query(Query::table("at_once")).await?.len(), 300);
+    }
+    drop(embedded);
+    here.close().await
 }
 
 // The memory for large requests in flight is a budget that a request

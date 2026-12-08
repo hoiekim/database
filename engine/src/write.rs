@@ -195,6 +195,75 @@ pub fn entry_keys(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> R
 /// The primary key of a row of `values`, each of its column's type: as
 /// `encode_prefix` makes it, without copying a value that the key's type
 /// takes as it is.
+/// The rows of an insert, and how each row's values are had.
+enum Given<'a> {
+    /// The insert's own list of rows: each value evaluated.
+    Listed(&'a [Vec<Expr>]),
+    /// A list of rows that is the insert's owner's to take apart: each
+    /// value evaluated, but for JSON given as it is, which is taken.
+    Taken(&'a mut [Vec<Expr>]),
+    /// The rows of the insert's query, each taken as it is.
+    Queried(Vec<Vec<Value>>),
+}
+
+impl Given<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Given::Listed(rows) => rows.len(),
+            Given::Taken(rows) => rows.len(),
+            Given::Queried(rows) => rows.len(),
+        }
+    }
+
+    /// The values row `n` gives, in the insert's order of columns. Each
+    /// row is asked for once.
+    fn row(&mut self, ctx: &Ctx, n: usize) -> Result<Vec<Value>> {
+        match self {
+            Given::Listed(rows) => rows[n].iter().map(|e| eval(ctx, &Scope::default(), e)).collect(),
+            Given::Taken(rows) => rows[n]
+                .iter_mut()
+                .map(|e| match e {
+                    Expr::Value(value @ Value::Json(_)) => Ok(std::mem::replace(value, Value::Null)),
+                    e => eval(ctx, &Scope::default(), e),
+                })
+                .collect(),
+            Given::Queried(rows) => Ok(std::mem::take(&mut rows[n])),
+        }
+    }
+
+    /// Puts back into row `n` of a list being taken apart the JSON taken
+    /// from it, once the row is done with: from `values`, the row's
+    /// values by column, where they still are, or else from `stored`, the
+    /// row made of them. Let go of here, a row's documents took about as
+    /// long as storing them, while every other writer waited; let go of
+    /// with the insert, they are let go of after the turn to write.
+    fn give_back(&mut self, n: usize, targets: &[usize], values: &mut [Value], mut stored: Option<&mut Row>) {
+        let Given::Taken(rows) = self else { return };
+        for (e, &i) in rows[n].iter_mut().zip(targets) {
+            if !matches!(e, Expr::Value(Value::Null)) {
+                continue;
+            }
+            let value = match &mut values[i] {
+                json @ Value::Json(_) => Some(std::mem::replace(json, Value::Null)),
+                _ => stored.as_deref_mut().and_then(|row| row.take_made(i)),
+            };
+            if let Some(json @ Value::Json(_)) = value {
+                *e = Expr::Value(json);
+            }
+        }
+    }
+
+    /// Row `n` as the insert lists it, if it lists its rows. Texts are
+    /// never taken from it.
+    fn listed(&self, n: usize) -> Option<&[Expr]> {
+        match self {
+            Given::Listed(rows) => rows.get(n).map(Vec::as_slice),
+            Given::Taken(rows) => rows.get(n).map(Vec::as_slice),
+            Given::Queried(_) => None,
+        }
+    }
+}
+
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(48);
     for (i, (ty, desc)) in table.pk.iter().zip(pk_parts(table)) {
@@ -342,7 +411,8 @@ impl Tx {
     /// the column's type, and breaks no constraint.
     pub fn apply_insert(&mut self, name: &str, values: &[Value]) -> Result<Vec<u8>> {
         let stored = Row::from_values(values);
-        self.apply_insert_row(name, values, &stored, None)
+        let pk = pk_of(&*self.table(name)?, values)?;
+        self.apply_insert_row(name, values, pk, &stored, None)
     }
 
     /// Who merges the full-text segments this transaction leaves due.
@@ -354,12 +424,13 @@ impl Tx {
         }
     }
 
-    /// `apply_insert` for a row already made of its values. `ahead` holds
-    /// what was cut of the row's texts before the transaction began, if
-    /// anything was.
-    fn apply_insert_row(&mut self, name: &str, values: &[Value], stored: &Row, ahead: Option<fts::RowAhead>) -> Result<Vec<u8>> {
+    /// `apply_insert` for a row already made of its values, and its
+    /// primary key. `stored` is what the log records of the row: the
+    /// values it was made of, which `values` may no longer hold where it
+    /// took them (`Row::from_values_taking`). `ahead` holds what was cut
+    /// of the row's texts before the transaction began, if anything was.
+    fn apply_insert_row(&mut self, name: &str, values: &[Value], pk: Vec<u8>, stored: &Row, ahead: Option<fts::RowAhead>) -> Result<Vec<u8>> {
         let table = self.table(name)?;
-        let pk = pk_of(&table, values)?;
         let (entries, words) = {
             let ctx = self.ctx();
             let entries: Vec<Vec<Entry>> = (0..table.indexes.len()).map(|i| index_entries(&ctx, &table, i, stored, &pk)).collect::<Result<_>>()?;
@@ -395,8 +466,11 @@ impl Tx {
             self.log.u8(OP_INSERT);
             self.log.u32(table.id);
             self.log.varint(values.len() as u64);
-            for value in values {
-                codec::put_value(&mut self.log, value);
+            // Each column's bytes are its value's, as `codec::put_value`
+            // writes it: copied, and not made again.
+            debug_assert_eq!(stored.stored(), values.len());
+            for i in 0..values.len() {
+                self.log.buf.extend_from_slice(stored.raw_col(i).expect("a row has a column for each of its values"));
             }
         }
         let serial_cols: Vec<usize> = (0..table.cols.len()).filter(|i| table.cols[*i].def.auto_increment).collect();
@@ -914,6 +988,33 @@ impl Tx {
     /// the transaction began: see `fts::cut_ahead`. `ahead` must have
     /// been made from this very insert.
     pub fn insert_ahead(&mut self, ins: &Insert, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
+        match &ins.source {
+            InsertSource::Values(rows) => self.insert_rows(ins, Given::Listed(rows), ahead),
+            InsertSource::Query(q) => {
+                let rows = exec::query(&self.ctx(), q, &Scope::default())?.rows;
+                self.insert_rows(ins, Given::Queried(rows), ahead)
+            }
+        }
+    }
+
+    /// `insert_ahead`, for an insert that is the caller's to take apart:
+    /// the JSON values its rows give as they are, by far the costliest
+    /// values to copy, are moved into the rows stored and not copied, and
+    /// put back in their stored form once each row is done with, for the
+    /// insert's owner to let go of when it likes (after its turn to
+    /// write). Should the insert fail, some may be left NULL: the insert
+    /// is not for running again.
+    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
+        let InsertSource::Values(rows) = &mut ins.source else { return self.insert_ahead(ins, ahead) };
+        let mut rows = std::mem::take(rows);
+        let outcome = self.insert_rows(ins, Given::Taken(&mut rows), ahead);
+        ins.source = InsertSource::Values(rows);
+        outcome
+    }
+
+    /// `insert_ahead`, with the insert's rows as `given` holds them: the
+    /// insert's own source is not read.
+    fn insert_rows(&mut self, ins: &Insert, mut given: Given, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
         // An insert that turns into an update changes a row there is, by
         // what that row holds; one that returns the row shows what the
         // table gave it. Each takes the right for what it does.
@@ -934,17 +1035,12 @@ impl Tx {
             }
             targets.push(i);
         }
-        // The rows to insert, as expressions or as another query's rows.
-        let from_query: Option<Vec<Vec<Value>>> = match &ins.source {
-            InsertSource::Values(_) => None,
-            InsertSource::Query(q) => Some(exec::query(&self.ctx(), q, &Scope::default())?.rows),
-        };
-        let count = match (&ins.source, &from_query) {
-            (InsertSource::Values(rows), _) => rows.len(),
-            (_, Some(rows)) => rows.len(),
-            _ => 0,
-        };
+        let count = given.len();
         let returning = returned(&table, &ins.returning);
+        // Whether a row's values are read once the row is made of them:
+        // by an upsert's update, and by what the insert returns. Where
+        // not, the row takes the costly ones instead of a copy of each.
+        let keep_values = matches!(ins.on_conflict, OnConflict::DoUpdate { .. }) || !returning.is_empty();
         let columns: Vec<String> = returning.iter().map(|s| s.name.clone()).collect();
         let mut out = Vec::new();
         let mut affected = 0;
@@ -954,20 +1050,13 @@ impl Tx {
             }
             // Re-read the table: each row changes its counters and roots.
             let table = self.table(&ins.table)?;
-            let given: Vec<Value> = match (&ins.source, &from_query) {
-                (InsertSource::Values(rows), _) => {
-                    let ctx = self.ctx();
-                    rows[n].iter().map(|e| eval(&ctx, &Scope::default(), e)).collect::<Result<_>>()?
-                }
-                (_, Some(rows)) => rows[n].clone(),
-                _ => unreachable!(),
-            };
-            if given.len() != targets.len() {
-                return Err(invalid(format!("a row of {} values for {} columns", given.len(), targets.len())));
+            let row_given = given.row(&self.ctx(), n)?;
+            if row_given.len() != targets.len() {
+                return Err(invalid(format!("a row of {} values for {} columns", row_given.len(), targets.len())));
             }
             let mut values = vec![Value::Null; table.cols.len()];
             let mut set = vec![false; table.cols.len()];
-            for (i, value) in targets.iter().zip(given) {
+            for (i, value) in targets.iter().zip(row_given) {
                 values[*i] = Self::fit_column(&table, *i, value)?;
                 set[*i] = true;
             }
@@ -987,91 +1076,103 @@ impl Tx {
             // The row as it would be stored, made when something needs
             // it: an upsert that finds its row checks the values alone
             // where the table has no checks, and stores something else.
+            // Made once: unless the values are kept, it takes some.
             let mut proposed = None;
-            let made = |proposed: &mut Option<Row>| -> Row { proposed.take().unwrap_or_else(|| Row::from_values(&values)) };
-            // NOT NULL as `check_row` checks it: a value is NULL exactly
-            // where its stored bytes are.
-            Self::check_not_null(&table, None, |i| values[i].is_null())?;
-            if !table.checks.is_empty() {
-                let row = made(&mut proposed);
-                self.check_checks(&table, &row, None)?;
-                proposed = Some(row);
-            }
-            let pk = pk_of(&table, &values)?;
-
-            // Which unique key, if any, the row would break. The row
-            // that holds its primary key is kept: an upsert reads it.
-            let mut held = fetch(&self.ctx(), &table, &pk)?;
-            let conflict = if held.is_some() {
-                Some((PRIMARY, pk.clone()))
-            } else {
-                let row = made(&mut proposed);
-                let conflict = self.find_conflict(&table, &row, &pk, None)?;
-                proposed = Some(row);
-                conflict
+            let made = |proposed: &mut Option<Row>, values: &mut Vec<Value>| -> Row {
+                proposed.take().unwrap_or_else(|| if keep_values { Row::from_values(values) } else { Row::from_values_taking(values) })
             };
-            let existing = match (&ins.on_conflict, conflict) {
-                (_, None) => None,
-                (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, index)),
-                (OnConflict::DoNothing { target: None }, Some(_)) => continue,
-                (OnConflict::DoNothing { target: Some(target) }, Some((index, _))) | (OnConflict::DoUpdate { target, .. }, Some((index, _))) if *target != index => {
-                    // It breaks another key. Does it break the named one
-                    // too? That one decides.
-                    let row = made(&mut proposed);
-                    let named = self.conflict_on(&table, &row, &pk, target)?;
+            // Done with the row, stored or not, what was taken of the
+            // insert goes back to it (`Given::give_back`).
+            'row: {
+                // NOT NULL as `check_row` checks it: a value is NULL exactly
+                // where its stored bytes are.
+                Self::check_not_null(&table, None, |i| values[i].is_null())?;
+                // Before the row is made, which may take a key's value. Of
+                // values fitted to their columns, as these are, it fails for
+                // none.
+                let pk = pk_of(&table, &values)?;
+                if !table.checks.is_empty() {
+                    let row = made(&mut proposed, &mut values);
+                    self.check_checks(&table, &row, None)?;
                     proposed = Some(row);
-                    match (named, &ins.on_conflict) {
-                        (None, _) => return Err(Self::unique_error(&table, index)),
-                        (Some(_), OnConflict::DoNothing { .. }) => continue,
-                        (Some(holder), _) => Some(holder),
-                    }
                 }
-                (OnConflict::DoNothing { .. }, Some(_)) => continue,
-                (OnConflict::DoUpdate { .. }, Some((_, holder))) => Some(holder),
-            };
 
-            // The row as written, and as it was before if it was there.
-            let (stored, old) = match existing {
-                None => {
-                    let proposed = made(&mut proposed);
-                    self.check_parents(&table, &proposed, None)?;
-                    self.apply_insert_row(&ins.table, &values, &proposed, ahead.and_then(|ahead| ahead.row(ins, n)))?;
-                    (proposed, None)
-                }
-                Some(holder) => {
-                    let OnConflict::DoUpdate { set, filter, .. } = &ins.on_conflict else { unreachable!() };
-                    let current = match held.take() {
-                        Some(row) if holder == pk => row,
-                        _ => fetch(&self.ctx(), &table, &holder)?.ok_or_else(|| {
-                            Error::corrupt("a unique index points at a row that is not there")
-                        })?,
-                    };
-                    let changes = {
-                        let ctx = self.ctx();
-                        let frame = [Frame { alias: &table.name, table: &table, row: Some(&current) }];
-                        let scope = Scope { frames: &frame, excluded: Some(&values), ..Scope::default() };
-                        if let Some(filter) = filter {
-                            if !holds(&ctx, &scope, filter)? {
-                                continue;
-                            }
+                // Which unique key, if any, the row would break. The row
+                // that holds its primary key is kept: an upsert reads it.
+                let mut held = fetch(&self.ctx(), &table, &pk)?;
+                let conflict = if held.is_some() {
+                    Some((PRIMARY, pk.clone()))
+                } else {
+                    let row = made(&mut proposed, &mut values);
+                    let conflict = self.find_conflict(&table, &row, &pk, None)?;
+                    proposed = Some(row);
+                    conflict
+                };
+                let existing = match (&ins.on_conflict, conflict) {
+                    (_, None) => None,
+                    (OnConflict::Error, Some((index, _))) => return Err(Self::unique_error(&table, index)),
+                    (OnConflict::DoNothing { target: None }, Some(_)) => break 'row,
+                    (OnConflict::DoNothing { target: Some(target) }, Some((index, _))) | (OnConflict::DoUpdate { target, .. }, Some((index, _))) if *target != index => {
+                        // It breaks another key. Does it break the named one
+                        // too? That one decides.
+                        let row = made(&mut proposed, &mut values);
+                        let named = self.conflict_on(&table, &row, &pk, target)?;
+                        proposed = Some(row);
+                        match (named, &ins.on_conflict) {
+                            (None, _) => return Err(Self::unique_error(&table, index)),
+                            (Some(_), OnConflict::DoNothing { .. }) => break 'row,
+                            (Some(holder), _) => Some(holder),
                         }
-                        let mut assignments = Assignments::new();
-                        set.iter().map(|a| Ok((table.col(&a.column)?, assignments.eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
-                    };
-                    let new = self.update_row(&ins.table, &holder, changes, Some(&current))?;
-                    (new, Some(current))
+                    }
+                    (OnConflict::DoNothing { .. }, Some(_)) => break 'row,
+                    (OnConflict::DoUpdate { .. }, Some((_, holder))) => Some(holder),
+                };
+
+                // The row as written, and as it was before if it was there.
+                let (stored, old) = match existing {
+                    None => {
+                        let proposed = made(&mut proposed, &mut values);
+                        self.check_parents(&table, &proposed, None)?;
+                        self.apply_insert_row(&ins.table, &values, pk, &proposed, ahead.zip(given.listed(n)).and_then(|(ahead, row)| ahead.row(row, n)))?;
+                        (proposed, None)
+                    }
+                    Some(holder) => {
+                        let OnConflict::DoUpdate { set, filter, .. } = &ins.on_conflict else { unreachable!() };
+                        let current = match held.take() {
+                            Some(row) if holder == pk => row,
+                            _ => fetch(&self.ctx(), &table, &holder)?.ok_or_else(|| {
+                                Error::corrupt("a unique index points at a row that is not there")
+                            })?,
+                        };
+                        let changes = {
+                            let ctx = self.ctx();
+                            let frame = [Frame { alias: &table.name, table: &table, row: Some(&current) }];
+                            let scope = Scope { frames: &frame, excluded: Some(&values), ..Scope::default() };
+                            if let Some(filter) = filter {
+                                if !holds(&ctx, &scope, filter)? {
+                                    break 'row;
+                                }
+                            }
+                            let mut assignments = Assignments::new();
+                            set.iter().map(|a| Ok((table.col(&a.column)?, assignments.eval(&ctx, &scope, &a.value)?))).collect::<Result<Vec<_>>>()?
+                        };
+                        let new = self.update_row(&ins.table, &holder, changes, Some(&current))?;
+                        (new, Some(current))
+                    }
+                };
+                affected += 1;
+                if !returning.is_empty() {
+                    // Read from the row as it was made, not from the tree
+                    // again. The table is read anew: its large values moved.
+                    let table = self.table(&ins.table)?;
+                    let ctx = self.ctx();
+                    let frame = [Frame { alias: &table.name, table: &table, row: Some(&stored) }];
+                    let scope = Scope { frames: &frame, old: old.as_ref(), excluded: Some(&values), ..Scope::default() };
+                    out.push(returning.iter().map(|s| eval(&ctx, &scope, &s.expr)).collect::<Result<Vec<_>>>()?);
                 }
-            };
-            affected += 1;
-            if !returning.is_empty() {
-                // Read from the row as it was made, not from the tree
-                // again. The table is read anew: its large values moved.
-                let table = self.table(&ins.table)?;
-                let ctx = self.ctx();
-                let frame = [Frame { alias: &table.name, table: &table, row: Some(&stored) }];
-                let scope = Scope { frames: &frame, old: old.as_ref(), excluded: Some(&values), ..Scope::default() };
-                out.push(returning.iter().map(|s| eval(&ctx, &scope, &s.expr)).collect::<Result<Vec<_>>>()?);
+                proposed = Some(stored);
             }
+            given.give_back(n, &targets, &mut values, proposed.as_mut());
         }
         Ok(RowSet { columns, rows: out, affected, total: None })
     }

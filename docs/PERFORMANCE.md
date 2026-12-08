@@ -64,6 +64,18 @@ Four cores:
 | Data files on disk after a checkpoint | 904-980 MB | 1,153-1,177 MB |
 | Log files on disk after a checkpoint | 0 MB | 1,024 MB |
 
+The bulk insert of JSON documents keeps its log for restoring to a
+moment, on servers of its own, and was measured apart: three runs of
+each, on a 4-core Linux machine, in rows a second ("Bulk inserts of
+large JSON documents", below):
+
+| Workload | this, rows a second | median | Postgres 16, rows a second | median | this ÷ Postgres, of medians |
+|---|---:|---:|---:|---:|---:|
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 7,141-8,868 (3) | 8,086 | 7,898-8,133 (3) | 8,080 | 1.00× |
+
+Its 99th percentile was 101.7 ms here and 89.0 ms on Postgres (1.14×),
+for 21.2 ms of the server's CPU a statement against 25.2 (0.84×).
+
 One CPU and 256 MB:
 
 | Workload | this, per second | median | Postgres 16, per second | median | this ÷ Postgres, of medians |
@@ -785,7 +797,9 @@ durable insert on 1 and 16, and the two transfers. The data and the row
 picks are those of the other targets (20 users, 20,000 sessions, 1,000
 accounts; the same `mix`, `token` and `user_id`). The other workloads
 are not run against them: the mails and their search were not set up
-three more ways.
+three more ways. The bulk insert of JSON documents is run against
+embedded SQLite too, on a file of its own, and not against rqlite or
+libSQL's server ("Bulk inserts of large JSON documents").
 
 How each is run, and what that does to a comparison:
 
@@ -1014,6 +1028,18 @@ What to read these with:
   part is 2.
 - **SQLite's files are smaller**: 4.0 MB against 6.2 MB for these
   tables, after a checkpoint.
+
+The bulk insert of JSON documents was measured apart, three runs of
+each, with this database's log archived ("Bulk inserts of large JSON
+documents", below). In statements of a hundred documents a second:
+
+| Workload | this, server | this, embedded | | SQLite, one write connection | | embedded ÷ SQLite |
+|---|---:|---:|---|---:|---|---:|
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 80.9 | 129.3 | 122.9-143.9 | 122.4 | 115.7-138.2 | 1.06× |
+
+The ranges overlap: the two are level. At the 99th percentile a
+statement took 54.5 ms here and 44.0 ms in SQLite (1.24×), at the
+median 29.3 and 32.4 ms.
 
 The other workloads have no SQLite beside them (see the top of this
 section), and the embedded database runs them all. Two runs of every
@@ -1306,8 +1332,9 @@ background work when nothing changes" is what R-O5 asks. The thread
 that makes checkpoints looked at every database four times a second
 for as long as the server ran: 80 of the 89 context switches of twenty
 idle seconds. It now waits to be told by a database that a checkpoint
-may come due (its first commit since the last one, or something its
-archive refused), and looks four times a second only while one is
+may come due (its first commit since the last one, its log grown past
+the size a checkpoint is made at, or something its archive refused),
+and looks four times a second only while one is
 pending (`engine.rs`, and `DESIGN.md`, "Checkpoints and recovery"). And
 the task that hands freed memory back to the system looked every five
 seconds whether a request had come. It now looks once after the last
@@ -1686,6 +1713,178 @@ A base is read from the data file as a checkpoint left it, while
 commits go on; no checkpoint of that database is made meanwhile, so its
 log and the pages waiting for a checkpoint grow for as long as the copy
 takes. That was not measured on a large database.
+
+## Bulk inserts of large JSON documents
+
+An editor that saves each document whole, as a snapshot, writes rows
+of several kilobytes of JSON, a hundred at a time, into a table with a
+foreign key, and skips those it saved before. The benchmark runs that
+as "bulk insert: 250 statements of 100 JSON documents of 8 kB, a
+foreign key, on conflict do nothing, the log archived (4 connections)"
+(`bench/src/documents.rs`). The documents are about 9 kB of JSON text
+each, blocks of text with their marks and attributes. Each belongs to
+a user by a foreign key, and a tenth of each statement's documents
+were in the statement before, so the skip is taken and not only
+checked for. Each target that restores to a moment keeps the log it
+does so from: this server with an archive (`DATABASE_ARCHIVE`), and Postgres with
+`archive_mode=on` and a command that copies each segment and syncs it,
+as this server's archive does. SQLite has no such log. Every target
+runs it on a server or a file of its own, started for this workload
+alone. Each statement is timed from before its documents are made
+until it is answered. Beside rows a second, the benchmark reports the
+megabytes of JSON a second, the 50th, 95th and 99th percentile and
+the longest statement, and the CPU for a statement. The guard holds
+the workload in both of its suites, with a ceiling on the 99th
+percentile beside its floor on the rate (`bench/thresholds.json`).
+
+Three runs of each on a 4-core Linux machine; medians, and the range
+of rows a second. Each run of the tree as it is ran all four targets
+one after another. "Before" is the tree as it was before the changes
+below, its two targets run three times the same hour with the same
+benchmark:
+
+| | rows a second | MB/s of JSON | p50 | p95 | p99 | longest | CPU a statement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| this, server, before | 5,093 (4,979-5,176) | 43.7 | 77.3 ms | 99.7 ms | 108.0 ms | 120.3 ms | 27.4 ms |
+| this, server | 8,086 (7,141-8,868) | 69.3 | 46.7 ms | 78.8 ms | 101.7 ms | 116.1 ms | 21.2 ms |
+| Postgres 16 | 8,080 (7,898-8,133) | 69.3 | 47.5 ms | 75.2 ms | 89.0 ms | 97.4 ms | 25.2 ms |
+| this, embedded, before | 5,332 (5,297-5,718) | 45.7 | 73.5 ms | 92.2 ms | 96.1 ms | 99.2 ms | 22.8 ms |
+| this, embedded | 12,926 (12,291-14,393) | 110.8 | 29.3 ms | 47.1 ms | 54.5 ms | 60.5 ms | 17.0 ms |
+| SQLite, one write connection | 12,241 (11,568-13,825) | 105.0 | 32.4 ms | 38.7 ms | 44.0 ms | 51.7 ms | 10.3 ms |
+
+| Ratio of medians | rows a second | p99 | CPU a statement |
+|---|---:|---:|---:|
+| this, server ÷ Postgres, before | 0.64× | 1.29× | 1.10× |
+| this, server ÷ Postgres | 1.00× | 1.14× | 0.84× |
+| this, embedded ÷ SQLite, before | 0.44× | 2.08× | 2.15× |
+| this, embedded ÷ SQLite | 1.06× | 1.24× | 1.65× |
+
+The ratios before are against the runs of Postgres and SQLite made the
+same hour as those of the tree before: 8,011 and 12,166 rows a second,
+83.7 and 46.2 ms at the 99th percentile, 24.8 and 10.6 ms of CPU a
+statement. A server's CPU is its own; an embedded target's is the
+benchmark's process, the client that makes the documents included.
+
+So this server is level with Postgres in rows a second, at a sixth
+less CPU, and its 99th percentile is a seventh longer. Held in the
+application's process it is level with SQLite in rows a second and a
+little quicker at the median, and behind it at the 99th percentile by
+a quarter, for two thirds more CPU.
+
+### What was in the way, and what changed
+
+Found with `perf` over every thread of each process, and with the
+steps of a statement, of a commit and of a checkpoint timed one by one
+in a run of their own:
+
+- **The benchmark's own documents.** It made each document with
+  `serde_json`'s `json!`, which copies every value it is given that is
+  not written out in it: each document's blocks were made, then
+  copied whole. Made without the copies (the same documents, checked
+  byte for byte), a document takes 35 µs and not 65, which on the four
+  cores every target shares was 3 ms of a statement. All the figures
+  above, before and after, are of the cheaper way.
+- **A commit wrote pages out with the turn held.** When more than
+  1,024 changed pages wait in memory, a commit writes them to the data
+  file. It did so before it let go of the write lock, and the thousand
+  pages took 3 ms on average, as long as the rest of a large commit,
+  while the next writer waited. It now writes them once it has let go.
+  A page freed meanwhile is not given out again until the write is
+  over, and a panic there stops the database as one inside a commit
+  does.
+- **Documents were copied, and put in order, inside the turn.** A
+  statement's rows were made of copies of its values, and each copied
+  document was put in the order its keys are stored in (by length,
+  then bytes) with the turn held. The route a large insert takes
+  (`server/src/session/load.rs`), which already cut its texts into
+  words before taking the turn, now also puts each document in stored
+  order before it; the turn moves each document into its row instead
+  of copying it, and gives it back in stored form to whatever the
+  statement then reads; and the statement is let go of after the turn.
+  Checking a document's depth and its order is one walk now, and it
+  rebuilds only an object whose keys are out of order.
+- **A document was written twice to be stored once.** It was printed
+  as text, and the text was then copied in behind its length. It is
+  now written where it goes and its length put before it, in about
+  half the time.
+- **Checkpoints came late, and large.** One is due when the log passes
+  8 MB, but the thread that makes them was told only of the first
+  commit after the last checkpoint, and otherwise looked four times a
+  second. This workload writes over 100 MB of log a second, so its
+  checkpoints began at 24 to 37 MB of log. The writes of each, its
+  pages to the data file and its log to the archive, slowed the syncs
+  of the commits beside them: a commit's sync took 1.5 ms at the median
+  and 43 to 66 ms about every half second, and each of those held up
+  the four statements then waiting. The commit that takes the log past
+  the size now tells that thread at once: checkpoints begin at 9 MB of
+  log, and each takes about 40 ms where one took 140.
+
+What each brought, in three runs of each (medians):
+
+| | this, server: rows a second | p99 | this, embedded: rows a second | p99 |
+|---|---:|---:|---:|---:|
+| Before | 5,093 | 108.0 ms | 5,332 | 96.1 ms |
+| With the pages, the documents and their writing changed (the second, third and fourth above) | 8,286 | 102.8 ms | 12,774 | 83.7 ms |
+| And with checkpoints made when due (the last) | 8,086 | 101.7 ms | 12,926 | 54.5 ms |
+
+The checkpoints made when due took the embedded database's 99th
+percentile from 83.7 to 54.5 ms and its 95th from 66.6 to 47.1, and did
+not move the server's, for the reason below.
+
+### What is left
+
+- **The server's 99th percentile**, a seventh above Postgres's. Timed
+  inside the server, the steps of a statement once it was decoded (the
+  work before its turn, the wait for the turn, the turn, the sync) took
+  16 ms on average, of a median statement of 33 ms in that run.
+  Decoding the request, which parses its 800 kB of JSON, took 5 ms at
+  the median and 28 ms at the 99th percentile, for the same work each
+  time; the slow decodes fell inside checkpoints no more often than
+  the rest. Decoding a large request on a thread the runtime has moved
+  its other tasks off (`in_place`) changed neither the decodes nor the
+  99th percentile. What is left looks
+  like the four cores, shared by the benchmark's client, the server's
+  connections and its checkpoints, as Postgres shares them with a
+  process for each connection; it was not looked into further.
+- **CPU for a statement.** Held in the application's process this
+  database spends two thirds more CPU on a statement than SQLite,
+  client included. A profile of that run (`perf`, 1,999 samples a
+  second) puts the database's own part at about 9 ms a statement:
+  2.2 ms putting the documents in stored order before the turn, since
+  their keys come in the order the editor wrote them and each object
+  is made again; 4.7 ms in the turn, of which 1.4 ms writes the
+  documents into their rows and 0.9 ms copies them again to fit each
+  row and its blob; and 1.6 ms letting go of the statement after its
+  turn. Checkpoints and
+  the pages written out between them add 1.7 ms. The benchmark's
+  client makes the documents, 3.5 ms a statement, and for SQLite also
+  prints them, about 2.5 ms; SQLite then keeps the text it is given
+  once `json()` has checked it. What would take most of the rest: a
+  document's stored bytes written before the turn, as its words are
+  cut before it, so that the turn only copies them, which changes what
+  the engine is handed for a row; a row fitted without copying the
+  values it moves out of it; and an object put in order without
+  making its map again, which `serde_json`'s map does not offer.
+
+### What it cost
+
+Nothing was added that a server can be without, so there is nothing
+here to turn off: this is the write path doing less. A commit compares
+the log's size before and after its record with the size a checkpoint
+is made at, and tells the checkpointing thread once in each log file.
+A large insert that has no text to cut into words is looked over for
+JSON documents, which decides whether it takes the route above. The
+`database` binary is 3,225,352 bytes, 16,576 more than before (0.5%),
+and an idle server holds what it held: 3.85 MB, against 3.86 MB, the
+medians of nine starts of each. Interleaved runs of each tree found
+nothing else that moved by more than its runs differ: durable inserts
+from one connection and from sixteen, through the server (five runs of
+each, 1.17× and 1.19× of Postgres now, 1.19× and 1.08× before, at
+60 µs of the server's CPU an insert both ways) and held in the process
+(five runs: 5,008 and 27,621 a second, against 5,066 and 27,591), the
+transfers, the bulk load of the mails (three runs: 23.1 statements a
+second, against 22.5, at 83 ms of CPU a statement both ways), the
+count and the search.
 
 ## What TLS costs
 
@@ -2126,7 +2325,8 @@ For automated checks, `--json <path>` writes the run's figures as JSON
 alongside the Markdown table, and repeatable `--workload <exact name>`
 selects workloads without comma ambiguity. `bench/guard.py` runs the
 embedded-vs-SQLite and server-vs-Postgres comparisons against
-`bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, and memory/disk
+`bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, ratios of the
+99th percentile where a workload's tail is held, and memory/disk
 ceilings), running two targeted confirmation passes on any breach and
 judging by the median of all three runs so neither a single VM blip nor a
 single lucky retry decides the result. `.github/workflows/bench.yml` runs

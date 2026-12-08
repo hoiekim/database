@@ -901,18 +901,27 @@ impl Store {
 
     /// Writes dirty pages to the file when there are too many, so they
     /// can leave memory. They become durable with the next checkpoint.
+    /// A commit calls this once it has let go of the write lock: the
+    /// thousand pages it writes at a time took 3 ms on average, as long as
+    /// the rest of a large commit, and the next writer waited for them.
     ///
     /// A dirty page may be freed meanwhile, by a commit made before and
     /// a reader that lets go now. Its number is not given out again until
-    /// the write is over (see `release`): else a fork, which writes its
-    /// pages to the file without the write lock, could be given it and
-    /// write it first, and this write would then replace the fork's page
-    /// with one that is no longer anybody's.
-    fn flush_dirty_if_many(&self) -> Result<()> {
-        if self.mem.read().unwrap().dirty.len() <= self.limits.max_dirty {
+    /// the write is over (see `release`): else a writer beside this one
+    /// (a fork, or the next writer), which may write its pages to the
+    /// file before it commits, could be given it and write it first, and
+    /// this write would then replace that writer's page with one that is
+    /// no longer anybody's.
+    pub fn flush_dirty_if_many(&self) -> Result<()> {
+        let many = || self.mem.read().unwrap().dirty.len() > self.limits.max_dirty;
+        if !many() {
             return Ok(());
         }
         let _one = self.writing_out.lock().unwrap();
+        // Or they were written out by whoever had this before.
+        if !many() {
+            return Ok(());
+        }
         let pages: Vec<(PageId, Page)> = {
             let mut mem = self.mem.write().unwrap();
             let pages: Vec<(PageId, Page)> = mem.dirty.iter().map(|(id, page)| (*id, page.clone())).collect();
@@ -1300,7 +1309,9 @@ impl Writer {
     }
 
     /// Makes the transaction's pages part of the committed state as
-    /// `version`. The caller publishes the version when it is durable.
+    /// `version`. The caller publishes the version when it is durable,
+    /// and has the pages written out if too many are left in memory
+    /// (`Store::flush_dirty_if_many`).
     pub fn commit(mut self, version: u64) -> Result<()> {
         for id in std::mem::take(&mut self.frozen_freed) {
             if self.private.remove(&id).is_some() | self.spilled.remove(&id) {
@@ -1340,7 +1351,7 @@ impl Writer {
             self.store.note_waiting(&alloc);
         }
         self.spilled.clear();
-        self.store.flush_dirty_if_many()
+        Ok(())
     }
 
     /// Forgets everything the transaction wrote.
@@ -1645,11 +1656,12 @@ mod tests {
         writer.commit(2).unwrap();
         store.publish(2);
         // The next commit leaves two pages dirty, one more than may wait,
-        // and writes them out.
+        // and they are written out.
         let mut writer = Writer::new(store.clone());
         writer.alloc(page_of(0xCC)).unwrap();
         writer.commit(3).unwrap();
         store.publish(3);
+        store.flush_dirty_if_many().unwrap();
 
         let (writer, id) = fork.lock().unwrap().take().expect("the dirty pages were written out");
         let page = writer.page(id).unwrap();

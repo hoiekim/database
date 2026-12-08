@@ -146,14 +146,21 @@ the medians:
 | Session lookup (16 connections) | 1.03× |
 | Durable insert (16 connections) | 1.00× |
 | Unlogged upsert (8 connections) | 1.00× |
+| Bulk insert of JSON documents, the log archived (4 connections) | 1.00× |
 | Durable insert (1 connection) | 0.93× |
+
+The bulk insert of JSON documents was measured apart, in three runs of
+each on servers that archive their log: rows of 9 kB of JSON, a
+hundred to a statement, with a foreign key and `ON CONFLICT DO
+NOTHING`. Its 99th percentile is 1.14× Postgres's.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
-loads in bulk. On point lookups, durable writes and transactions it is
-level with Postgres or a little ahead: runs differ by a tenth on those,
-so a ratio between 0.9× and 1.1× says level and not which is ahead. A
-lone durable insert, the one row under 1×, is the disk's sync on both.
+loads in bulk. On point lookups, durable writes, transactions and the
+bulk insert of JSON documents it is level with Postgres or a little
+ahead: runs differ by a tenth on those, so a ratio between 0.9× and
+1.1× says level and not which is ahead. A lone durable insert, the one
+row under 1×, is the disk's sync on both.
 Three things its design pays for, each measured and explained in the
 file below:
 
@@ -180,11 +187,11 @@ lost, and this server's archive is up to a minute behind.
 
 ## Compared with SQLite
 
-The same benchmark runs six of its workloads against SQLite embedded in
+The same benchmark runs seven of its workloads against SQLite embedded in
 the benchmark's process (WAL, `synchronous=FULL`), beside this database
 held in the same process (`Embedded`) and beside this server. Medians
 of five runs (three of SQLite) on the 4-core machine, operations a
-second:
+second; the last row, measured apart, of three runs of each:
 
 | Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
 |---|---:|---:|---:|---:|
@@ -195,21 +202,23 @@ second:
 | Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
 | The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
 | The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
+| Bulk insert, 100 JSON documents a statement (4) | 129 | 122 | 1.06× | 81 |
 
 A server cannot be level with a library on a lookup: of the 42 µs one
 takes through the server, 2 are the engine's and the rest the way
 there and back. Held in the application's process it is ahead of
-SQLite on four of the six, most where several threads read or commit
+SQLite on four of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
-disk's sync on both. It is behind on transactions that queue for one
-row, where each waits for the disk's sync of the one before it, as
-SQLite's do, and costs more beside that sync. `serial` transactions,
-which tell their caller nothing before it is on disk but let the code
-inside read the newest commit, share those syncs.
+disk's sync on both, and on the bulk insert of JSON documents, where
+its 99th percentile is 1.24× SQLite's. It is behind on transactions
+that queue for one row, where each waits for the disk's sync of the
+one before it, as SQLite's do, and costs more beside that sync.
+`serial` transactions, which tell their caller nothing before it is on
+disk but let the code inside read the newest commit, share those syncs.
 `docs/PERFORMANCE.md`, "The SQLite family", has what was measured and
 why.
 
-What each takes besides time, on the same six workloads:
+What each takes besides time, on the first six workloads:
 
 | | this, embedded | SQLite | this, server | Postgres 16 |
 |---|---:|---:|---:|---:|

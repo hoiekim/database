@@ -296,13 +296,18 @@ whether a checkpoint has come due for it: its log grown long, five
 seconds gone by since its last commit, or, with an archive, its commits'
 time to be copied there. A database with nothing committed since its
 last checkpoint has none to wait for. When that is all of them the
-thread waits to be told otherwise, and a database tells it at two
-moments: its first commit since a checkpoint, and when its archive
-refuses something that is to be offered again. Between those nothing
-comes due that the thread is not already looking for, so a server
-nobody writes to wakes for nothing (R-O5). It did not always: the
-thread used to look every quarter second whatever had happened, which
-was four wake-ups a second for as long as the server ran. Where the
+thread waits to be told otherwise, and a database tells it at three
+moments: its first commit since a checkpoint, the commit that takes its
+log past 8 MiB, and when its archive refuses something that is to be
+offered again. The second is so that a log written fast is checkpointed
+at that size and not at what it reaches by the thread's next look: a
+bulk insert wrote four times as much in a quarter second, and the
+checkpoint's writes, all at once, held up the syncs of the commits
+beside them. Between those nothing comes due that the thread is not
+already looking for, so a server nobody writes to wakes for nothing
+(R-O5). It did not always: the thread used to look every quarter
+second whatever had happened, which was four wake-ups a second for as
+long as the server ran. Where the
 archive forgets histories that ended long ago, the thread also wakes
 once in ten minutes to look for them.
 

@@ -399,6 +399,25 @@ impl Row {
         row
     }
 
+    /// `from_values`, moving into the row the values that would be
+    /// costly to make again from its bytes, JSON and lists, instead of
+    /// copying them: each is left NULL in `values`.
+    pub fn from_values_taking(values: &mut [Value]) -> Row {
+        let row = Row::build(values.len(), |i, out| codec::put_value(out, &values[i]));
+        for (i, value) in values.iter_mut().enumerate() {
+            if matches!(value, Value::Json(_) | Value::List(_)) {
+                let _ = row.made()[i].set(std::mem::replace(value, Value::Null));
+            }
+        }
+        row
+    }
+
+    /// The value of column `i` the row was given or has made, taken
+    /// from it: the row makes it again if it is asked for it.
+    pub fn take_made(&mut self, i: usize) -> Option<Value> {
+        self.made.get_mut()?.get_mut(i)?.take()
+    }
+
     /// A row of `n` columns, each written by `column` in the stored
     /// encoding: a value's, or bytes copied from another stored row.
     pub fn build(n: usize, mut column: impl FnMut(usize, &mut Writer)) -> Row {

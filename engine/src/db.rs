@@ -189,9 +189,10 @@ pub struct Database {
     merger: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Set by whoever makes this database's checkpoints when they are
     /// due, and called when one may have become due where none could
-    /// before: the first commit since a checkpoint, and something the
-    /// archive refused. Between those there is nothing to look for, and
-    /// whoever looks may sleep.
+    /// before, or has become due at once: the first commit since a
+    /// checkpoint, the commit that takes the log past the size one is
+    /// made at, and something the archive refused. Between those there
+    /// is nothing to look for, and whoever looks may sleep.
     stirrer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Held while segments are merged beside the writers: one merge at
     /// a time, and none once the database is retired.
@@ -1738,10 +1739,11 @@ impl WriteTxn {
         self.run(deadline, |tx| tx.insert(ins))
     }
 
-    /// `insert`, for an insert whose texts were cut into words before
-    /// the transaction began: see `fts::cut_ahead`.
-    pub fn insert_ahead(&mut self, ins: &Insert, ahead: Option<&crate::fts::Ahead>, deadline: Option<Instant>) -> Result<RowSet> {
-        self.run(deadline, |tx| tx.insert_ahead(ins, ahead))
+    /// `insert`, for an insert that is the caller's to take apart, and
+    /// whose texts may have been cut into words before the transaction
+    /// began (`fts::cut_ahead`): see `Tx::insert_taking`.
+    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: Option<&crate::fts::Ahead>, deadline: Option<Instant>) -> Result<RowSet> {
+        self.run(deadline, |tx| tx.insert_taking(ins, ahead))
     }
 
     pub fn update(&mut self, upd: &Update, deadline: Option<Instant>) -> Result<RowSet> {
@@ -1970,10 +1972,13 @@ impl WriteTxn {
             // builds on: an error between them stops the database
             // (`fatal`), and so does a panic.
             let _critical = Critical::new(&db, "a commit");
+            let mut grew_past = false;
             if log.buf.is_empty() {
                 db.wal.skip(version);
             } else {
+                let before = db.wal.size();
                 db.fatal(db.wal.append(version, &log.buf))?;
+                grew_past = before <= db.options.checkpoint_bytes && db.wal.size() > db.options.checkpoint_bytes;
             }
             db.fatal(writer.commit(version))?;
             let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
@@ -1986,6 +1991,14 @@ impl WriteTxn {
                 // The first since a checkpoint: from now on one will
                 // be due, in time.
                 db.stir();
+            } else if grew_past {
+                // The log has just grown past the size a checkpoint is
+                // made at: one is due now, and not when whoever makes
+                // them next looks, a quarter of a second on. A bulk load
+                // wrote four times that size in the while, and the
+                // checkpoint's writes, four times as many at once, held
+                // up the syncs of the commits beside them.
+                db.stir();
             }
         }
         // A commit that put nothing in the log, with nothing before it
@@ -1996,6 +2009,14 @@ impl WriteTxn {
         }
         // The next writer may start while this commit reaches the disk.
         self.guard.take();
+        // And while the pages it left in memory are written out to the
+        // data file, if too many are. A panic there leaves pages marked
+        // as being written that never will be, and their numbers never
+        // given out again: the database stops, as at a panic above.
+        {
+            let _critical = Critical::new(&db, "writing committed pages out");
+            db.fatal(db.store.flush_dirty_if_many())?;
+        }
         // And whoever merges beside the writers, if it left segments due.
         if left_due {
             if let Some(wake) = db.merger.get() {
@@ -2140,5 +2161,201 @@ mod tests {
         // Filtering never mutates the stored catalog.
         assert_eq!(catalog.table("orders").unwrap().foreign_keys.len(), 3);
         assert_eq!(described(&catalog, None), all);
+    }
+
+    /// Files of a `MemVfs`, but for the data file's: a write to it waits,
+    /// once `held` is set, until `held` is cleared, and says so first.
+    struct Holding {
+        vfs: crate::vfs::MemVfs,
+        held: Arc<(Mutex<bool>, Condvar)>,
+        waiting: std::sync::mpsc::SyncSender<()>,
+    }
+
+    struct HeldFile {
+        file: Arc<dyn crate::vfs::File>,
+        held: Arc<(Mutex<bool>, Condvar)>,
+        waiting: std::sync::mpsc::SyncSender<()>,
+    }
+
+    impl crate::vfs::File for HeldFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            let (held, freed) = &*self.held;
+            let mut held = held.lock().unwrap();
+            if *held {
+                let _ = self.waiting.try_send(());
+                while *held {
+                    held = freed.wait(held).unwrap();
+                }
+            }
+            drop(held);
+            self.file.write_at(buf, offset)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.file.sync()
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.file.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.file.set_len(len)
+        }
+    }
+
+    impl Vfs for Holding {
+        fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn crate::vfs::File>> {
+            let file = self.vfs.open(path, create)?;
+            if path.extension().is_some_and(|e| e == "db") {
+                return Ok(Arc::new(HeldFile { file, held: self.held.clone(), waiting: self.waiting.clone() }));
+            }
+            Ok(file)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.vfs.remove(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.vfs.exists(path)
+        }
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.vfs.list(dir)
+        }
+        fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.vfs.list_dirs(dir)
+        }
+        fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.remove_dir(dir)
+        }
+        fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.create_dir_all(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.sync_dir(dir)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.vfs.rename(from, to)
+        }
+    }
+
+    #[test]
+    fn a_commit_lets_the_next_writer_start_before_it_writes_its_pages_out() {
+        let held = Arc::new((Mutex::new(false), Condvar::new()));
+        let (waiting, writing) = std::sync::mpsc::sync_channel(1);
+        let vfs = Arc::new(Holding { vfs: crate::vfs::MemVfs::new(), held: held.clone(), waiting });
+        // Every page a commit leaves in memory is one too many, and is
+        // written out; no checkpoint comes meanwhile to write them.
+        let options = Options { limits: Limits { max_dirty: 0, ..Limits::default() }, checkpoint_bytes: u64::MAX, ..Options::default() };
+        let db = Database::create(vfs, Path::new("/data"), "test", Arc::new(PageCache::new(1 << 20)), 1, options).unwrap();
+        let wait = Duration::from_secs(10);
+        let mut txn = db.begin_write(wait, false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+
+        let mut txn = db.begin_write(wait, false).unwrap();
+        txn.insert(&Insert::into("notes").set("id", 1), None).unwrap();
+        *held.0.lock().unwrap() = true;
+        let committing = std::thread::spawn(move || txn.commit());
+        writing.recv_timeout(wait).expect("the commit writes its pages out");
+        // Its pages are not all written, and the write lock is free.
+        let next = db.begin_write(Duration::from_secs(2), false);
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        assert!(next.is_ok(), "the next writer waited for the pages to be written: {:?}", next.err());
+        drop(next);
+        committing.join().unwrap().unwrap();
+        assert_eq!(db.store.dirty_pages(), 0, "the pages were written out");
+    }
+
+    #[test]
+    fn a_commit_that_takes_the_log_past_the_size_of_a_checkpoint_stirs_whoever_makes_them_once() {
+        let options = Options { checkpoint_bytes: 16 * 1024, ..Options::default() };
+        let db = Database::create(Arc::new(crate::vfs::MemVfs::new()), Path::new("/data"), "test", Arc::new(PageCache::new(1 << 20)), 1, options).unwrap();
+        let stirred = Arc::new(AtomicU64::new(0));
+        let counted = stirred.clone();
+        db.stir_with(Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }));
+        let wait = Duration::from_secs(10);
+        let mut txn = db.begin_write(wait, false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let commit = |id: i64, bytes: usize| {
+            let mut txn = db.begin_write(wait, false).unwrap();
+            txn.insert(&Insert::into("notes").set("id", id).set("body", "x".repeat(bytes)), None).unwrap();
+            txn.commit().unwrap();
+            stirred.load(Ordering::Relaxed)
+        };
+        // The first commit since the database began was told of.
+        assert_eq!(stirred.load(Ordering::Relaxed), 1);
+        assert_eq!(commit(1, 100), 1, "a commit that leaves the log short of the size");
+        assert_eq!(commit(2, 20 * 1024), 2, "the commit that takes it past");
+        assert_eq!(commit(3, 100), 2, "a commit to a log past it already");
+        db.checkpoint().unwrap();
+        assert_eq!(commit(4, 100), 3, "the first commit since the checkpoint");
+        assert_eq!(commit(5, 20 * 1024), 4, "past it again, in the next log file");
+    }
+
+    #[test]
+    fn an_insert_taken_apart_stores_what_it_gives_and_gets_its_documents_back_in_their_stored_form() {
+        use database_protocol::expr::{col, excluded, val, Expr};
+        use database_protocol::query::InsertSource;
+        use database_protocol::schema::PRIMARY;
+        use serde_json::json;
+
+        let db = Database::create(Arc::new(crate::vfs::MemVfs::new()), Path::new("/data"), "test", Arc::new(PageCache::new(1 << 20)), 1, Options::default()).unwrap();
+        let wait = Duration::from_secs(10);
+        // A check: each row is made before its conflict is looked for, and
+        // an upsert reads what it was made of.
+        let docs = |name: &str| TableDef::new(name).column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("doc", Type::Json).nullable()).primary_key(["id"]).check("counted", col("id").ge(0));
+        let mut txn = db.begin_write(wait, false).unwrap();
+        for name in ["taken", "read"] {
+            txn.ddl(&Ddl::CreateTable { def: docs(name), if_not_exists: false }, None).unwrap();
+            txn.insert(&Insert::into(name).set("id", 1).set("doc", Value::Json(json!({"there": true}))), None).unwrap();
+        }
+        txn.commit().unwrap();
+
+        // Keys out of their stored order, at more than one depth.
+        let doc = |n: i64| json!({"text": format!("text {n}"), "id": n, "marks": [{"to": 2, "from": 1}]});
+        let stored = |n: i64| json!({"id": n, "text": format!("text {n}"), "marks": [{"to": 2, "from": 1}]}).to_string();
+        let rows = |insert: &Insert, table: &str| {
+            let insert = Insert { table: table.to_string(), ..insert.clone() };
+            (0..4).fold(insert, |insert, n| insert.values([val(n), val(Value::Json(doc(n)))])).values([val(9), val(Value::Null)])
+        };
+        let given_back = |insert: &Insert| {
+            let InsertSource::Values(rows) = &insert.source else { unreachable!() };
+            rows.iter().map(|row| match &row[1] {
+                Expr::Value(Value::Json(json)) => json.to_string(),
+                other => format!("{other:?}"),
+            }).collect::<Vec<_>>()
+        };
+        let all_stored: Vec<String> = (0..4).map(stored).chain(["Value(Null)".to_string()]).collect();
+        let read_back = |name: &str| {
+            let rows = db.begin_read().query(&Query::table(name), None).unwrap().rows;
+            rows.iter().map(|row| match &row[1] { Value::Json(json) => json.to_string(), other => format!("{other:?}") }).collect::<Vec<_>>()
+        };
+        let each = |insert: Insert| {
+            let mut taken = rows(&insert, "taken");
+            let mut txn = db.begin_write(wait, false).unwrap();
+            let by_taking = txn.insert_taking(&mut taken, None, None).unwrap();
+            let by_reading = txn.insert(&rows(&insert, "read"), None).unwrap();
+            txn.commit().unwrap();
+            assert_eq!((by_taking.affected, &by_taking.rows), (by_reading.affected, &by_reading.rows));
+            assert_eq!(read_back("taken"), read_back("read"));
+            // Every document is back where it was, the passed-over one too.
+            assert_eq!(given_back(&taken), all_stored);
+            by_taking
+        };
+
+        // Row 1 is there: it is passed over, and keeps its document.
+        let skipped = each(Insert::into("").columns(["id", "doc"]).on_conflict_do_nothing());
+        assert_eq!(skipped.affected, 4);
+        assert_eq!(read_back("taken"), [stored(0), r#"{"there":true}"#.to_string(), stored(2), stored(3), "Null".to_string()]);
+        // Kept, to be read once the row is made: by what is returned,
+        // and by an upsert's update.
+        let returned = each(Insert::into("").columns(["id", "doc"]).on_conflict_update(PRIMARY).update("doc", excluded("doc")).returning(["doc"]));
+        let returned: Vec<String> = returned.rows.iter().map(|row| match &row[0] { Value::Json(json) => json.to_string(), other => format!("{other:?}") }).collect();
+        assert_eq!(returned, [stored(0), stored(1), stored(2), stored(3), "Null".to_string()]);
+        assert_eq!(read_back("taken")[1], stored(1));
     }
 }

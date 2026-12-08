@@ -262,7 +262,14 @@ pub fn put_value(w: &mut Writer, v: &Value) {
         }
         Value::Json(j) => {
             w.u8(TAG_JSON);
-            w.str(&j.to_string());
+            // Written where it goes and then moved behind its length,
+            // which is known only once it is written. As text made by
+            // `Display` and copied in, a document took about twice as long.
+            let at = w.buf.len();
+            serde_json::to_writer(&mut w.buf, j).expect("JSON is written to memory without fail");
+            let mut length = Writer::new();
+            length.varint((w.buf.len() - at) as u64);
+            w.buf.splice(at..at, length.buf);
         }
         Value::List(items) => {
             w.u8(TAG_LIST);
@@ -1106,5 +1113,26 @@ mod tests {
         let mut cut = expected.clone();
         cut.truncate(cut.len() - 2);
         assert!(read(&cut).is_err());
+    }
+
+    #[test]
+    fn a_document_is_written_as_its_text_behind_the_length_of_it_whatever_that_length() {
+        // `{"t":""}` is 8 bytes: these lengths cross from one byte of
+        // length to two, and from two to three.
+        for long in [0, 119, 120, 121, 16_375, 16_376, 16_377, 70_000] {
+            let doc = serde_json::json!({ "t": "é".repeat(long / 2) + &"x".repeat(long % 2) });
+            let mut w = Writer::new();
+            w.u8(TAG_TRUE);
+            put_value(&mut w, &Value::Json(doc.clone()));
+            let mut want = Writer::new();
+            want.u8(TAG_TRUE);
+            want.u8(TAG_JSON);
+            want.str(&doc.to_string());
+            assert_eq!(w.buf, want.buf, "a text of {} bytes", doc.to_string().len());
+            let mut r = Reader::new(&w.buf);
+            assert_eq!(get_value(&mut r).unwrap(), Value::Bool(true));
+            assert_eq!(get_value(&mut r).unwrap(), Value::Json(doc));
+            assert_eq!(r.remaining(), 0);
+        }
     }
 }

@@ -2,7 +2,8 @@
 """Benchmark regression guard comparing database against SQLite and Postgres.
 
 Runs `database-bench` with `--json`, evaluates ops/s ratios (`ours / ref`),
-CPU us/op ratios (`ours / ref`), and memory/disk footprint ceilings against
+CPU us/op ratios (`ours / ref`), 99th-percentile latency ratios
+(`ours / ref`), and memory/disk footprint ceilings against
 `bench/thresholds.json`, and writes a Markdown report for
 `$GITHUB_STEP_SUMMARY`.
 
@@ -101,6 +102,7 @@ def evaluate_workloads(
         ours_cpu_vals: list[float] = []
         ref_cpu_vals: list[float] = []
         cpu_ratios: list[float] = []
+        p99_ratios: list[float] = []
         sample_error = False
 
         for idx, (ours, ref) in enumerate(samples):
@@ -130,6 +132,11 @@ def evaluate_workloads(
                 ref_cpu_vals.append(float(ref_cpu))
                 cpu_ratios.append(float(ours_cpu) / float(ref_cpu))
 
+            ours_p99 = ours.get("p99_us")
+            ref_p99 = ref.get("p99_us")
+            if isinstance(ours_p99, (int, float)) and isinstance(ref_p99, (int, float)) and ours_p99 > 0 and ref_p99 > 0:
+                p99_ratios.append(float(ours_p99) / float(ref_p99))
+
         if sample_error:
             continue
 
@@ -141,6 +148,9 @@ def evaluate_workloads(
         cpu_ratio: float | None = statistics.median(cpu_ratios) if has_all_cpu else None
         ours_cpu_med: float | None = statistics.median(ours_cpu_vals) if has_all_cpu else None
         ref_cpu_med: float | None = statistics.median(ref_cpu_vals) if has_all_cpu else None
+        # The 99th percentile of each one's operations: how long the
+        # slowest of them take, ours over the reference's.
+        p99_ratio: float | None = statistics.median(p99_ratios) if len(p99_ratios) == sample_count else None
 
         workload_passed = True
 
@@ -182,6 +192,27 @@ def evaluate_workloads(
                     )
                 )
 
+        max_p99_ratio = spec.get("max_p99_ratio")
+        if max_p99_ratio is not None:
+            if p99_ratio is None:
+                errors.append(f"{suite}: missing or non-positive p99_us for '{name}'")
+                workload_passed = False
+            else:
+                ok = p99_ratio <= float(max_p99_ratio)
+                workload_passed = workload_passed and ok
+                checks.append(
+                    CheckResult(
+                        suite=suite,
+                        scope=name,
+                        metric="p99_ratio",
+                        actual=p99_ratio,
+                        limit=float(max_p99_ratio),
+                        comparator="<=",
+                        passed=ok,
+                        samples=sample_count,
+                    )
+                )
+
         rows.append(
             {
                 "name": name,
@@ -193,6 +224,8 @@ def evaluate_workloads(
                 "ref_cpu_us": ref_cpu_med,
                 "cpu_ratio": cpu_ratio,
                 "max_cpu_ratio": float(max_cpu_ratio) if max_cpu_ratio is not None else None,
+                "p99_ratio": p99_ratio,
+                "max_p99_ratio": float(max_p99_ratio) if max_p99_ratio is not None else None,
                 "passed": workload_passed,
                 "samples": sample_count,
             }
@@ -514,8 +547,8 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
                 lines.append(f"- **ERROR:** {err}")
             lines.append("")
 
-        lines.append("| Workload | ours ops/s | ref ops/s | ops ratio (floor) | ours CPU/op | ref CPU/op | CPU ratio (ceiling) | Status |")
-        lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+        lines.append("| Workload | ours ops/s | ref ops/s | ops ratio (floor) | ours CPU/op | ref CPU/op | CPU ratio (ceiling) | p99 ratio (ceiling) | Status |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
         for row in outcome.workload_rows:
             ops_cell = format_ratio(row["ops_ratio"])
             if row["min_ops_ratio"] is not None:
@@ -525,9 +558,14 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
                 cpu_cell = f"{row['cpu_ratio']:.2f}x"
                 if row["max_cpu_ratio"] is not None:
                     cpu_cell += f" (<= {row['max_cpu_ratio']:.2f}x)"
+            p99_cell = "-"
+            if row.get("p99_ratio") is not None:
+                p99_cell = f"{row['p99_ratio']:.2f}x"
+                if row.get("max_p99_ratio") is not None:
+                    p99_cell += f" (<= {row['max_p99_ratio']:.2f}x)"
             status = format_status(row["passed"], row["samples"])
             lines.append(
-                f"| {row['name']} | {format_rate(row['ours_ops'])} | {format_rate(row['ref_ops'])} | {ops_cell} | {format_us(row['ours_cpu_us'])} | {format_us(row['ref_cpu_us'])} | {cpu_cell} | {status} |"
+                f"| {row['name']} | {format_rate(row['ours_ops'])} | {format_rate(row['ref_ops'])} | {ops_cell} | {format_us(row['ours_cpu_us'])} | {format_us(row['ref_cpu_us'])} | {cpu_cell} | {p99_cell} | {status} |"
             )
 
         lines.append("")
@@ -580,6 +618,9 @@ def suggest_thresholds(outcomes: list[SuiteOutcome], config: dict[str, Any]) -> 
             existing = suite_cfg["workloads"].get(row["name"], {})
             if existing.get("max_cpu_ratio") is not None and row["cpu_ratio"] is not None:
                 entry["max_cpu_ratio"] = round(row["cpu_ratio"] * 1.25, 2)
+            # Tails move more from run to run than rates do.
+            if existing.get("max_p99_ratio") is not None and row.get("p99_ratio") is not None:
+                entry["max_p99_ratio"] = round(row["p99_ratio"] * 1.5, 2)
             wls[row["name"]] = entry
 
         suggested[outcome.suite] = {

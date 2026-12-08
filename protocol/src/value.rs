@@ -235,9 +235,9 @@ impl Value {
             (Value::Text(s), Type::Date) => {
                 Value::Date(time::parse_date(&s).ok_or_else(|| DbError::type_mismatch(format!("not a date: {s:?}")))?)
             }
-            (Value::Json(j), Type::Json) => {
-                check_json_depth(&j)?;
-                Value::Json(normalize_json(j))
+            (Value::Json(mut j), Type::Json) => {
+                store_json(&mut j)?;
+                Value::Json(j)
             }
             (Value::List(items), Type::List(of)) => {
                 Value::List(items.into_iter().map(|v| v.coerce(of)).collect::<DbResult<_>>()?)
@@ -301,9 +301,13 @@ fn json_depth(v: &Json, limit: usize) -> usize {
 
 pub fn check_json_depth(v: &Json) -> DbResult<()> {
     if json_depth(v, MAX_JSON_DEPTH + 1) > MAX_JSON_DEPTH {
-        return Err(DbError::new(ErrorCode::OutOfRange, format!("JSON nested more than {MAX_JSON_DEPTH} levels deep")));
+        return Err(too_deep());
     }
     Ok(())
+}
+
+fn too_deep() -> DbError {
+    DbError::new(ErrorCode::OutOfRange, format!("JSON nested more than {MAX_JSON_DEPTH} levels deep"))
 }
 
 fn json_rank(v: &Json) -> u8 {
@@ -353,19 +357,38 @@ pub fn compare_json(a: &Json, b: &Json) -> Ordering {
     }
 }
 
-/// JSON as it is stored: object keys ordered by length, then by bytes, at
-/// every depth, and no key twice. This is the order Postgres' `jsonb`
-/// returns, so that responses built from stored JSON do not change.
-pub fn normalize_json(v: Json) -> Json {
-    match v {
-        Json::Array(items) => Json::Array(items.into_iter().map(normalize_json).collect()),
-        Json::Object(map) => {
-            let mut entries: Vec<(String, Json)> = map.into_iter().map(|(k, v)| (k, normalize_json(v))).collect();
-            entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
-            Json::Object(entries.into_iter().collect())
-        }
-        other => other,
+/// Puts JSON, where it lies, in the form it is stored in: object keys
+/// ordered by length, then by bytes, at every depth, and no key twice.
+/// This is the order Postgres' `jsonb` returns, so that responses built
+/// from stored JSON do not change. Refused, as `check_json_depth` refuses
+/// it, if it nests too deep: checked on the same walk of the value, which
+/// took as long again on a walk of its own.
+///
+/// Only an object whose keys are out of order is made again; one in
+/// order is left as it is, so a value stored once costs a look at its
+/// keys the next time, and no copy of anything.
+pub fn store_json(v: &mut Json) -> DbResult<()> {
+    fn stored_order(a: &str, b: &str) -> Ordering {
+        a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
     }
+    /// Fails at an array or object below `levels` more of them.
+    fn walk(v: &mut Json, levels: usize) -> Result<(), ()> {
+        match v {
+            Json::Array(_) | Json::Object(_) if levels == 0 => Err(()),
+            Json::Array(items) => items.iter_mut().try_for_each(|item| walk(item, levels - 1)),
+            Json::Object(map) => {
+                // A map holds no key twice, so in order is strictly so.
+                if !map.keys().zip(map.keys().skip(1)).all(|(a, b)| stored_order(a, b) == Ordering::Less) {
+                    let mut entries: Vec<(String, Json)> = std::mem::take(map).into_iter().collect();
+                    entries.sort_by(|a, b| stored_order(&a.0, &b.0));
+                    *map = entries.into_iter().collect();
+                }
+                map.values_mut().try_for_each(|item| walk(item, levels - 1))
+            }
+            _ => Ok(()),
+        }
+    }
+    walk(v, MAX_JSON_DEPTH).map_err(|()| too_deep())
 }
 
 /// JSON as text the way Postgres prints `jsonb`: a space after each comma
@@ -811,6 +834,10 @@ mod tests {
         assert!(check_json_depth(&nested(MAX_JSON_DEPTH)).is_ok());
         assert!(check_json_depth(&nested(MAX_JSON_DEPTH + 1)).is_err());
         assert!(Value::Json(nested(MAX_JSON_DEPTH)).coerce(&Type::Json).is_ok());
+        assert!(store_json(&mut nested(MAX_JSON_DEPTH)).is_ok());
+        assert_eq!(store_json(&mut nested(MAX_JSON_DEPTH + 1)).unwrap_err().code, ErrorCode::OutOfRange);
+        let mut nested_in_object = json!({ "b": 1, "a": nested(MAX_JSON_DEPTH) });
+        assert!(store_json(&mut nested_in_object).is_err());
         assert_eq!(Value::Json(nested(MAX_JSON_DEPTH + 1)).coerce(&Type::Json).unwrap_err().code, ErrorCode::OutOfRange);
         // The parser keeps the same limit: what is stored can be read.
         let text = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
@@ -844,12 +871,37 @@ mod tests {
         assert_eq!(values, vec![Value::Float(1.5), Value::Int(3), Value::Text("a".into()), Value::Text("b".into()), Value::Null]);
     }
 
+    /// `v` in the form it is stored in.
+    fn stored(mut v: Json) -> Json {
+        store_json(&mut v).unwrap();
+        v
+    }
+
     #[test]
     fn json_is_stored_with_keys_by_length_then_bytes() {
-        let stored = normalize_json(json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "a": [{"k2": 1, "k": 2}]}));
+        let stored = stored(json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "a": [{"k2": 1, "k": 2}]}));
         assert_eq!(stored.to_string(), r#"{"a":[{"k":2,"k2":1}],"b":1,"name":"x","address":{"a":2,"zz":1}}"#);
         assert_eq!(json_text(&json!(["a", "b", {"k": 1}])), r#"["a", "b", {"k": 1}]"#);
         assert_eq!(compare_json(&json!({"a": 1, "b": 2}), &json!({"b": 2, "a": 1})), Ordering::Equal);
+    }
+
+    #[test]
+    fn json_stored_where_it_lies_is_left_alone_where_it_is_in_order() {
+        let mut here = json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "list": [{"k2": 1, "k": 2}, 3], "c": {"b": {"y": 0, "x": 1}, "a": null}});
+        store_json(&mut here).unwrap();
+        assert_eq!(here.to_string(), r#"{"b":1,"c":{"a":null,"b":{"x":1,"y":0}},"list":[{"k":2,"k2":1},3],"name":"x","address":{"a":2,"zz":1}}"#);
+        // In order already, at every depth: no map is made again. A map
+        // made again holds its keys in another place.
+        let key_at = |v: &Json| v["c"]["b"].as_object().unwrap().keys().next().unwrap() as *const String;
+        let (top, inner) = (here.as_object().unwrap().keys().next().unwrap() as *const String, key_at(&here));
+        store_json(&mut here).unwrap();
+        assert_eq!((here.as_object().unwrap().keys().next().unwrap() as *const String, key_at(&here)), (top, inner));
+        // Out of order at one depth only: that map alone is made again.
+        here["c"]["b"] = json!({"y": 0, "x": 1});
+        let top = here.as_object().unwrap().keys().next().unwrap() as *const String;
+        store_json(&mut here).unwrap();
+        assert_eq!(here.as_object().unwrap().keys().next().unwrap() as *const String, top);
+        assert_eq!(here["c"]["b"].to_string(), r#"{"x":1,"y":0}"#);
     }
 
     #[test]
