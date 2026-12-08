@@ -2027,8 +2027,8 @@ hand, on the six workloads the SQLite family runs
 (`--suites rqlite`). What is held is what the cluster's server takes,
 under ceilings that are themselves under what rqlite took (12 MB idle
 against its 26.8, 22 MB at most against its 66.5, 8 MB of data
-against its 10.4), its CPU for the run against rqlite's (0.35 of
-it at most), and its speed on each workload against rqlite's: floors
+against its 10.4), its CPU for the run against rqlite's (0.28 of
+it at most, and a ceiling on each workload of several connections), and its speed on each workload against rqlite's: floors
 of seven tenths of what was measured, 1.6 to 2.3 times rqlite on
 lookups and inserts, level on the transfer, and 0.21 on the contended
 transfer, which rqlite wins and is held to no worse. Each floor is
@@ -2038,6 +2038,14 @@ suite's first run on the continuous build's machine, which found
 2.80, 4.23, 2.65, 3.04, 1.17 and 0.30 in the workloads' order. The
 router's memory is not in it: the benchmark measures one process of
 each.
+
+The CPU ceilings of these two suites stand at 1.15 times what was
+measured, not the 1.25 of the other two: 1.30 of the server on its
+own where the build's machine has measured 1.04 to 1.12, and for
+rqlite 0.13, 0.36, 0.83 and 0.88 of its CPU for an operation where
+that one run measured 0.10, 0.31, 0.72 and 0.76. A ceiling nearer
+than that is within what one run differs from the next there, and
+the rqlite ones rest on that single run.
 
 The router costs a lookup more here than the 9 µs of "What a cluster
 costs": there the router ran inside the test's own process, and here it
