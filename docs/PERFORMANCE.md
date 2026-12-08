@@ -2020,6 +2020,20 @@ and synced and a continuous build's disk is no measure of a disk; it
 catches a wake that has come to cost a different kind of thing, not one
 that is a little slower.
 
+A fourth is of that cluster against rqlite, which it is meant to take
+less than: a single node of rqlite 10.8.1, fetched by the continuous
+build and checked against the hash of the file that was measured by
+hand, on the six workloads the SQLite family runs
+(`--suites rqlite`). What is held is what the cluster's server takes,
+under ceilings that are themselves under what rqlite took (12 MB idle
+against its 26.8, 32 MB at most against its 66.5, 10 MB of data
+against its 10.4), its CPU for the run against rqlite's, and its
+speed on each workload against rqlite's: floors of seven tenths of
+what was measured, 1.6 to 2.4 times rqlite on lookups and inserts,
+level on the transfer, and 0.22 on the contended transfer, which
+rqlite wins and is held to no worse. The router's memory is not in
+it: the benchmark measures one process of each.
+
 The router costs a lookup more here than the 9 µs of "What a cluster
 costs": there the router ran inside the test's own process, and here it
 is a process of its own on the same four cores as the server and the

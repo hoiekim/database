@@ -385,6 +385,19 @@ def run_pair(
             raise RuntimeError(f"{suite}: expected target '{ref_target}' not found in cluster JSON")
         return reports[ours_target], reports[ref_target]
 
+    if suite == "rqlite":
+        # The cluster's build behind its router, and rqlite as a single
+        # node, on the workloads the SQLite family runs. rqlite is a
+        # program of somebody else's, found where BENCH_RQLITED says: a
+        # run without it has nothing to compare with, and fails for it.
+        rq_json = runner("cluster,rqlite", workloads, out_dir / f"{suite}-{tag}.json")
+        reports = index_reports(rq_json)
+        if ours_target not in reports:
+            raise RuntimeError(f"{suite}: expected target '{ours_target}' not found in rqlite JSON (was --cluster-binary built with the cluster feature?)")
+        if ref_target not in reports:
+            raise RuntimeError(f"{suite}: expected target '{ref_target}' not found in rqlite JSON (is rqlited installed, and BENCH_RQLITED set?)")
+        return reports[ours_target], reports[ref_target]
+
     raise ValueError(f"unknown suite: {suite}")
 
 
@@ -584,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binary", type=Path, default=Path("target/release/database"))
     parser.add_argument("--thresholds", type=Path, default=Path("bench/thresholds.json"))
     parser.add_argument("--cluster-binary", type=Path, default=None, help="The server built with --features cluster, for the cluster suite")
-    parser.add_argument("--suites", default="sqlite,postgres", help="Comma-separated suites to run (sqlite,postgres,cluster)")
+    parser.add_argument("--suites", default="sqlite,postgres", help="Comma-separated suites to run (sqlite,postgres,cluster,rqlite)")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--summary", type=Path, default=None, help="Path to write Markdown summary (e.g. $GITHUB_STEP_SUMMARY)")
     parser.add_argument("--retries", type=int, default=2, help="Confirmation passes on breach (default 2 => median of 3)")
@@ -611,8 +624,9 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = Path(cleanup_dir.name)
 
     try:
-        if "cluster" in suites and args.cluster_binary is None:
-            print("error: the cluster suite needs --cluster-binary, a server built with --features cluster", file=sys.stderr)
+        needs_cluster = [s for s in suites if s in ("cluster", "rqlite")]
+        if needs_cluster and args.cluster_binary is None:
+            print(f"error: the {needs_cluster[0]} suite needs --cluster-binary, a server built with --features cluster", file=sys.stderr)
             return 2
         runner = make_subprocess_runner(args.bench, args.binary, args.cluster_binary)
         outcomes: list[SuiteOutcome] = []

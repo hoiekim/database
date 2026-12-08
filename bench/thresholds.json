@@ -122,5 +122,35 @@
         "min_ops_ratio": 0.004
       }
     }
+  },
+  "rqlite": {
+    "ours_target": "database, through a cluster's router",
+    "ref_target": "rqlite",
+    "footprint": {
+      "max_idle_memory_mb": 12.0,
+      "max_peak_memory_mb": 32.0,
+      "max_disk_data_mb": 10.0,
+      "max_cpu_ratio": 0.45
+    },
+    "workloads": {
+      "session lookup with user (1 connection)": {
+        "min_ops_ratio": 1.6
+      },
+      "session lookup with user (16 connections)": {
+        "min_ops_ratio": 2.3
+      },
+      "durable insert (1 connection)": {
+        "min_ops_ratio": 2.4
+      },
+      "durable insert (16 connections)": {
+        "min_ops_ratio": 1.8
+      },
+      "transfer transaction: 2 reads, 3 writes (8 connections)": {
+        "min_ops_ratio": 0.7
+      },
+      "transfer transaction, all into one account (8 connections)": {
+        "min_ops_ratio": 0.22
+      }
+    }
   }
 }

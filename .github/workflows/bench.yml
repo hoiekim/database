@@ -1,7 +1,8 @@
 name: bench
 
 # Runs the benchmark regression guard against embedded SQLite and Postgres 16,
-# and of this server as one of a cluster against itself on its own,
+# of this server as one of a cluster against itself on its own, and of
+# that cluster against rqlite for what each takes,
 # on pull requests that touch the database engine, server, protocol, Rust
 # client, or benchmark harness, on a weekly schedule on main, and on demand.
 #
@@ -58,6 +59,22 @@ jobs:
             sudo apt-get install -y --no-install-recommends postgresql-16
           fi
           sudo systemctl stop postgresql 2>/dev/null || true
+      # rqlite, to set the cluster beside: one release, named, and
+      # checked to be the file that was measured against by hand.
+      - name: Fetch rqlite
+        shell: bash
+        env:
+          RQLITE_VERSION: v10.8.1
+          RQLITE_SHA256: 74071c12c41e7cbb83c844fcbcd2f1adde578bbb9549be0cf18c0a3616e8b4ea
+        run: |
+          mkdir -p "$RUNNER_TEMP/rqlite"
+          archive="$RUNNER_TEMP/rqlite/rqlite.tar.gz"
+          curl -sSfL --retry 3 -o "$archive" "https://github.com/rqlite/rqlite/releases/download/${RQLITE_VERSION}/rqlite-${RQLITE_VERSION}-linux-amd64.tar.gz"
+          echo "${RQLITE_SHA256}  ${archive}" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP/rqlite"
+          rqlited="$RUNNER_TEMP/rqlite/rqlite-${RQLITE_VERSION}-linux-amd64/rqlited"
+          test -x "$rqlited"
+          echo "BENCH_RQLITED=$rqlited" >> "$GITHUB_ENV"
       - name: Test guard script
         shell: bash
         run: python3 -m unittest discover -s bench -p 'test_*.py' -v
@@ -80,7 +97,7 @@ jobs:
           python3 bench/guard.py \
             --binary target/release/database \
             --cluster-binary target/release/database-cluster \
-            --suites sqlite,postgres,cluster \
+            --suites sqlite,postgres,cluster,rqlite \
             --bench target/release/bench \
             --thresholds bench/thresholds.json \
             --out-dir "$RUNNER_TEMP/bench-guard" \
