@@ -18,6 +18,6 @@ include = ["/src", "/LICENSE"]
 cluster = []
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.4" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.5" }
 crc32fast.workspace = true
 serde_json.workspace = true
