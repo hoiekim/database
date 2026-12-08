@@ -2,9 +2,14 @@ name: bench
 
 # Runs the benchmark regression guard against embedded SQLite and Postgres 16,
 # of this server as one of a cluster against itself on its own, and of
-# that cluster against rqlite for what each takes,
-# on pull requests that touch the database engine, server, protocol, Rust
-# client, or benchmark harness, on a weekly schedule on main, and on demand.
+# that cluster against rqlite for what each takes.
+#
+# It runs on the pull request of a release, which is one that raises the
+# workspace's version in Cargo.toml (docs/RELEASING.md); on a pull request
+# labelled `bench`, for a change to the thresholds or one whose cost is in
+# question; each night on main; and on demand. On any other pull request
+# the guard is skipped, which a required check counts as passed: what such
+# a change costs is found by the night's run, or by the release's.
 #
 # Ratios (`this / SQLite`, `this / Postgres`, `through a cluster's router /
 # on its own`) and footprint ceilings live in
@@ -15,17 +20,9 @@ name: bench
 # thresholds without failing the job.
 on:
   pull_request:
-    paths:
-      - engine/**
-      - server/**
-      - protocol/**
-      - clients/rust/**
-      - bench/**
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/bench.yml
+    types: [opened, synchronize, reopened, labeled]
   schedule:
-    - cron: "0 9 * * 1"
+    - cron: "17 9 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -44,7 +41,49 @@ permissions:
   contents: read
 
 jobs:
+  # Whether this run is one the guard is for.
+  wanted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      guard: ${{ steps.decide.outputs.guard }}
+    steps:
+      # A pull request is checked out as its merge into the branch it is
+      # for, whose first parent is that branch: two commits are enough to
+      # read the version on both sides.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Decide
+        id: decide
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          LABELLED: ${{ contains(github.event.pull_request.labels.*.name, 'bench') }}
+        run: |
+          why=""
+          if [ "$EVENT" != pull_request ]; then
+            why="it was asked for ($EVENT)"
+          elif [ "$LABELLED" = true ]; then
+            why="the pull request is labelled bench"
+          else
+            before=$(bench/workspace_version.sh HEAD^1)
+            after=$(bench/workspace_version.sh HEAD)
+            if [ "$before" != "$after" ]; then
+              why="the pull request is a release: $before to $after"
+            fi
+          fi
+          if [ -n "$why" ]; then
+            echo "guard=true" >> "$GITHUB_OUTPUT"
+            echo "The guard runs: $why." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "guard=false" >> "$GITHUB_OUTPUT"
+            echo "The guard is skipped: this pull request raises no version and is not labelled \`bench\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   guard:
+    needs: wanted
+    if: needs.wanted.outputs.guard == 'true'
     # Pin Ubuntu 24.04 so Postgres 16 stays fixed alongside the calibrated
     # thresholds rather than shifting silently when ubuntu-latest moves.
     runs-on: ubuntu-24.04
