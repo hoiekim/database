@@ -1579,6 +1579,12 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
         }
     }
     let disk = disk_bytes(&server.dir);
+    // CockroachDB sets aside a file of nothing in a new store, to delete
+    // when its disk is full: counted with its data, since the disk is
+    // taken, and said, since it is no data.
+    if let Ok(ballast) = std::fs::metadata(server.dir.join("auxiliary").join("EMERGENCY_BALLAST")) {
+        cost.notes.push(format!("{name}: {} of its data files is the ballast it sets aside in a new store, and holds no data", mb(ballast.len())));
+    }
     drop(target);
     drop(server);
     Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request, notes: cost.notes }
