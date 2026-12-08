@@ -2137,6 +2137,9 @@ takes, and a shared machine's noise, are not spent on every change, and
 what a change costs is found by the night's run or by the release's,
 not by the change's own. A change to `bench/thresholds.json`, or one
 whose cost is in question, is labelled `bench` to be measured itself.
+A night's run that does not pass says so to a Discord channel, if the
+repository has that channel's webhook as the secret
+`DISCORD_WEBHOOK_URL`.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with

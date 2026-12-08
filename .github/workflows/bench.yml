@@ -11,6 +11,11 @@ name: bench
 # the guard is skipped, which a required check counts as passed: what such
 # a change costs is found by the night's run, or by the release's.
 #
+# Nobody is looking at the night's run, so one that does not pass says so
+# to a Discord channel, where the repository has the secret
+# DISCORD_WEBHOOK_URL (a channel's webhook); without it the run only
+# fails, as before.
+#
 # Ratios (`this / SQLite`, `this / Postgres`, `through a cluster's router /
 # on its own`) and footprint ceilings live in
 # `bench/thresholds.json`; any breached workload is run two more times and
@@ -150,3 +155,35 @@ jobs:
           path: ${{ runner.temp }}/bench-guard
           if-no-files-found: ignore
           retention-days: 14
+
+  # The night's run has nobody at its pull request to see it fail.
+  alarm:
+    needs: [wanted, guard]
+    # Whatever kept the guard from passing: a breach, a build that broke,
+    # a run that timed out or was cancelled, or `wanted` failing before it.
+    if: always() && github.event_name == 'schedule' && needs.guard.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Tell Discord
+        shell: bash
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RESULT: ${{ needs.guard.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::notice::No alarm is sent: the secret DISCORD_WEBHOOK_URL is not set"
+            exit 0
+          fi
+          message="The nightly benchmark guard of $REPOSITORY did not pass ($RESULT) at ${COMMIT:0:7}: $RUN_URL"
+          # The webhook's address is the secret: curl is not to print it.
+          status=$(jq -n --arg content "$message" '{content: $content}' \
+            | curl -s -o /dev/null -w '%{http_code}' --max-time 30 --retry 3 \
+                -H 'Content-Type: application/json' --data-binary @- "$DISCORD_WEBHOOK_URL")
+          case "$status" in
+            2??) echo "Discord answered $status" ;;
+            *) echo "::error::Discord answered $status"; exit 1 ;;
+          esac
