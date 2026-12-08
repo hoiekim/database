@@ -45,15 +45,30 @@ export function binary(): string | null {
   return existsSync(built) ? built : null;
 }
 
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const port = (probe.address() as net.AddressInfo).port;
-      probe.close(() => resolve(port));
+const FIRST_PORT = 20_000;
+const PORTS = 10_000;
+let given = 0;
+
+/**
+ * A port for a server, which is told its port before it starts. Not one the
+ * system gives when asked for any (port 0): those it also gives to every
+ * connection a client makes, so one asked for and given up could be taken
+ * again before the server bound it. These are below the range the system
+ * gives from (32768 up on Linux, 49152 up on macOS), each is given once in a
+ * process, and a process begins where its number puts it.
+ */
+async function freePort(): Promise<number> {
+  for (let tried = 0; tried < PORTS; tried++) {
+    const port = FIRST_PORT + ((process.pid * 7919 + given++) % PORTS);
+    // Something else on this machine may hold it.
+    const free = await new Promise<boolean>((resolve) => {
+      const probe = net.createServer();
+      probe.once("error", () => resolve(false));
+      probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)));
     });
-  });
+    if (free) return port;
+  }
+  throw new Error(`no port between ${FIRST_PORT} and ${FIRST_PORT + PORTS} is free`);
 }
 
 /** A file of `protocol/fixtures/tls`: the test authority `ca.pem`, the server's `server.pem` and `server.key` signed by it, and a stranger's. */

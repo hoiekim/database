@@ -57,6 +57,33 @@ def fixture(name: str) -> str:
     return str(REPOSITORY / "protocol" / "fixtures" / "tls" / name)
 
 
+_FIRST_PORT = 20_000
+_PORTS = 10_000
+_given = 0
+
+
+def free_port() -> int:
+    """A port for a server, which is told its port before it starts. Not
+    one the system gives when asked for any (port 0): those it also gives
+    to every connection a client makes, so one asked for and given up
+    could be taken again before the server bound it. These are below the
+    range the system gives from (32768 up on Linux, 49152 up on macOS),
+    each is given once in a process, and a process begins where its
+    number puts it."""
+    global _given
+    for _ in range(_PORTS):
+        port = _FIRST_PORT + (os.getpid() * 7919 + _given) % _PORTS
+        _given += 1
+        # Something else on this machine may hold it.
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError(f"no port between {_FIRST_PORT} and {_FIRST_PORT + _PORTS} is free")
+
+
 class Server:
     def __init__(self, tls: Optional[str] = None) -> None:
         """With ``tls``, ``"required"`` or ``"optional"``, the server
@@ -68,9 +95,7 @@ class Server:
             raise unittest.SkipTest("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
         self.path = path
         self.dir = tempfile.mkdtemp(prefix="database-python-test-")
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            self.port = probe.getsockname()[1]
+        self.port = free_port()
         self.log = open(os.path.join(self.dir, "server.log"), "ab")
         self._start()
 

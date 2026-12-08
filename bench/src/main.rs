@@ -205,8 +205,25 @@ impl Drop for Server {
     }
 }
 
+/// A port for a server that is told its port before it starts. Not one
+/// the system gives when asked for any (`bind` to port 0): those it also
+/// gives to every connection the benchmark makes, so one asked for and
+/// given up could be taken again before the server bound it. These are
+/// below the range the system gives from (32768 up on Linux, 49152 up
+/// on macOS), each is given once, and a run begins where its process's
+/// number puts it. The same as `free_port` of `server/tests/common`.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 10_000;
+    static GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for _ in 0..PORTS {
+        let port = (FIRST + (std::process::id().wrapping_mul(7919).wrapping_add(GIVEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed))) % PORTS) as u16;
+        // Something else on this machine may hold it.
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port between {FIRST} and {} is free", FIRST + PORTS);
 }
 
 /// `BENCH_KEEP=1` leaves this server's data where it is when the run
