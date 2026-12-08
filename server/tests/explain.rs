@@ -67,7 +67,7 @@ impl Drop for Process {
 /// new database named `test`. The server's log is gathered to be read
 /// once it has stopped.
 async fn logged(dir: &TempDir, slow: Option<&str>) -> (Process, std::thread::JoinHandle<Vec<String>>, Client) {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_database"));
     command.arg("serve").env("DATABASE_DATA", dir.path()).env("DATABASE_LISTEN", format!("127.0.0.1:{port}")).env("DATABASE_ADMIN_PASSWORD", ADMIN_PASSWORD).env_remove("DATABASE_SLOW_MS").stderr(Stdio::piped());
     if let Some(slow) = slow {

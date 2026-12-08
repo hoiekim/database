@@ -26,8 +26,7 @@ struct Process {
 impl Process {
     /// Starts the server binary on `dir` and waits until it answers.
     async fn start(dir: &TempDir, cache_mb: u32) -> Process {
-        // A port nobody holds: ask the system for one, then give it up.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_database"))
             .arg("serve")
             .env("DATABASE_DATA", dir.path())

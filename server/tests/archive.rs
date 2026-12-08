@@ -24,7 +24,7 @@ impl Process {
     /// Starts the server binary on `dir`, keeping its log in `archive`,
     /// and waits until it answers.
     async fn start(dir: &Path, archive: &Path) -> Process {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let port = free_port();
         let child = Command::new(env!("CARGO_BIN_EXE_database"))
             .arg("serve")
             .env("DATABASE_DATA", dir)

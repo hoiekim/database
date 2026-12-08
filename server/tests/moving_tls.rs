@@ -71,7 +71,7 @@ async fn one_certificate_serves_every_shard_and_every_database_by_name() -> DbRe
 
 /// A server of a cluster, with the certificate the cluster shares.
 async fn node(shared: &std::path::Path) -> TestServer {
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = free_port();
     let shared = shared.to_path_buf();
     TestServer::start_with(TempDir::new(), move |config| {
         config.listen = ([127, 0, 0, 1], port).into();

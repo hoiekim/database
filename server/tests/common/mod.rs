@@ -24,6 +24,33 @@ static ALLOCATOR: hoie_database::memory::Allocator = hoie_database::memory::Allo
 pub const ADMIN_PASSWORD: &str = "admin-password";
 pub const PASSWORD: &str = "test-password";
 
+/// A port for a server that has to be told its port before it starts:
+/// one of a cluster, whose address is in its settings, or one started
+/// as a process of its own.
+///
+/// Not one the system gives out when asked for any (`bind` to port 0).
+/// Those it also gives to every connection a client makes and to every
+/// other server the tests start, so a port asked for and given up could
+/// be someone else's by the time the server bound it, and the server
+/// then did not start ("Address already in use"). These are below the
+/// range the system gives from (32768 up on Linux, 49152 up on macOS):
+/// nothing takes one unasked. Each is given once in a process, and a
+/// process begins where its number puts it, so that two test binaries
+/// running at once do not walk the same ports.
+pub fn free_port() -> u16 {
+    const FIRST: u32 = 20_000;
+    const PORTS: u32 = 10_000;
+    static GIVEN: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..PORTS {
+        let port = (FIRST + (std::process::id().wrapping_mul(7919).wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed))) % PORTS) as u16;
+        // Something else on this machine may hold it.
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port between {FIRST} and {} is free", FIRST + PORTS);
+}
+
 /// A directory under the system's temporary one, removed when dropped.
 pub struct TempDir(PathBuf);
 
