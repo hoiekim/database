@@ -834,7 +834,9 @@ before.
 
 The embedded SQLite and rqlite targets have been run from this
 repository, on Linux (rqlite 10.7.4). The Linux results recorded below
-are embedded SQLite's; rqlite's are recorded only on macOS. The libSQL target has not: it was
+are embedded SQLite's; rqlite's are recorded in this section only on
+macOS, and on Linux (rqlite 10.8.1) under "Against rqlite, for what it
+takes". The libSQL target has not: it was
 written from the program the comparison was first made with, and only
 its requests have been tested, not their answers from a real `sqld`.
 
@@ -2003,9 +2005,11 @@ the rqlite target says of itself: rqlite has no transaction that
 spans requests, so its transfer is one request of three statements,
 and this server's is a transaction of five that a client holds open.
 Contention then costs rqlite nothing and costs this a factor of
-three. Sent whole, as one request, the same transfer is 15,416 a
-second here, which rqlite's is nearer to; that was not run in this
-comparison.
+three. Sent whole, as one request, the same contended transfer is
+what rqlite's is nearer to. That was not run in this comparison:
+"Where it stands" records it for a server on its own, on that
+section's machine, at a median of 16,242 a second over six runs
+(12,504 to 18,917).
 
 ### Against CockroachDB, for speed
 

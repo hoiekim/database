@@ -571,9 +571,10 @@ async fn start_cockroach() -> Option<(Server, Pg)> {
         // A benchmark's node reports nothing about itself to its makers.
         .env("COCKROACH_SKIP_ENABLING_DIAGNOSTIC_REPORTING", "true")
         .stdout(Stdio::null())
-        // BENCH_SERVER_LOG=file keeps what the server says.
+        // BENCH_SERVER_LOG=file keeps what the server says, after what
+        // a target before this one said.
         .stderr(match std::env::var_os("BENCH_SERVER_LOG") {
-            Some(path) => Stdio::from(std::fs::File::create(path).expect("the server's log file")),
+            Some(path) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(path).expect("the server's log file")),
             None => Stdio::null(),
         })
         .spawn();
@@ -1526,7 +1527,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
         timings.push(Some(with_cpu(|| server_cpu(pid), run_workload(&target, index)).await));
     }
     let mut cost = cost(&server, pid, peak);
-    cost.notes.extend(left_out_notes(name, &left_out, mails));
+    cost.notes.extend(left_out_notes(name, &left_out, mails, selected));
     if let Target::Pg(pg) = &target {
         let retried = pg.retried.load(Ordering::Relaxed);
         if retried > 0 {
@@ -1592,7 +1593,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
 
 /// What is said under the figures of what a target was not asked: each
 /// workload that was chosen and left out, and the load if it was run.
-fn left_out_notes(name: &str, left_out: &LeftOut, mails: bool) -> Vec<String> {
+fn left_out_notes(name: &str, left_out: &LeftOut, mails: bool, selected: impl Fn(&str) -> bool) -> Vec<String> {
     let mut notes: Vec<String> = left_out.workloads.iter().filter(|(index, _)| selected(WORKLOADS[*index].0)).map(|(index, why)| format!("{name}: \"{}\" was not run: {why}", WORKLOADS[*index].0)).collect();
     notes.extend(left_out.load.iter().filter(|_| mails).map(|why| format!("{name}: {why}")));
     notes
@@ -2230,12 +2231,14 @@ mod tests {
     #[test]
     fn what_was_left_out_is_said_only_of_what_was_chosen() {
         let left_out = LeftOut { workloads: vec![(SEARCH, "it refused".to_string())], load: Some("its mails were loaded with no text indexed".to_string()) };
-        // No `--workload` is given under test, so every workload is chosen.
-        let notes = left_out_notes("CockroachDB", &left_out, true);
+        let notes = left_out_notes("CockroachDB", &left_out, true, |_| true);
         assert_eq!(notes, [format!("CockroachDB: \"{}\" was not run: it refused", WORKLOADS[SEARCH].0), "CockroachDB: its mails were loaded with no text indexed".to_string()]);
+        // A workload that was not chosen is not spoken of.
+        let other = WORKLOADS[0].0;
+        assert_eq!(left_out_notes("CockroachDB", &left_out, true, |name| name == other), ["CockroachDB: its mails were loaded with no text indexed".to_string()]);
         // The load is not spoken of where no mails were loaded.
-        assert_eq!(left_out_notes("CockroachDB", &left_out, false).len(), 1);
-        assert!(left_out_notes("Postgres 16", &LeftOut::default(), true).is_empty());
+        assert_eq!(left_out_notes("CockroachDB", &left_out, false, |_| true).len(), 1);
+        assert!(left_out_notes("Postgres 16", &LeftOut::default(), true, |_| true).is_empty());
     }
 
     // CockroachDB's store: its log is Pebble's numbered files, and the
