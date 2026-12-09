@@ -2744,8 +2744,13 @@ insert on one connection, which is two to five of the 10 ms ticks the
 kernel counts CPU in, and both limits of the server's durable insert on
 one connection, whose rate on the continuous build's disk is about
 13,500 a second or about 5,000, from one run to the next, whichever
-build it is. A workload the base's thresholds do not name is new, and
-is not measured against it. A change to what a
+build it is. Two are wider, for a round in four that lands far from the
+others in either build: the full-text search (0.5 and 2.0), which fell
+to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
+it finds its index merged or not, and the CPU of the transfer all into
+one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
+A workload the base's thresholds do not name is new, and is not
+measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
 means to change it renames it.
 
