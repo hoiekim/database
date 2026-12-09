@@ -700,6 +700,26 @@ fn own_memory(what: &str) -> Option<u64> {
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
+/// Waits until a server has gone quiet: until it uses at most a
+/// fiftieth of a CPU over half a second (one 10 ms tick, as `/proc`
+/// counts CPU time), or for a minute at most. Before a workload on one CPU
+/// (`limits::OneCpu`): what the server still does from before would
+/// take that CPU from it, and be counted with it. After the mails are
+/// loaded this server checkpoints and merges its search index, and the
+/// session lookup on one connection, which comes next, was counted 22 to
+/// 65 µs of CPU a lookup on the continuous build, against 6.5 µs alone.
+async fn quiet(root: u32) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let before = server_cpu(root);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if cpu_between(before, server_cpu(root)).is_none_or(|used| used < 0.015) {
+            return;
+        }
+    }
+    eprintln!("the server was still busy after a minute: the workload runs beside it");
+}
+
 /// Runs a workload and notes the CPU that `cpu` counts across it, where
 /// it can be counted.
 async fn with_cpu<F: std::future::Future<Output = Timing>>(cpu: impl Fn() -> Option<f64>, workload: F) -> Timing {
@@ -1579,7 +1599,14 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
             continue;
         }
         eprintln!("{name}: {workload}");
+        let alone = if sized(index).0 == 1 {
+            quiet(pid).await;
+            limits().one_cpu()
+        } else {
+            None
+        };
         timings.push(Some(with_cpu(|| server_cpu(pid), run_workload(&target, index)).await));
+        drop(alone);
     }
     let mut cost = cost(&server, pid, peak);
     cost.notes.extend(left_out_notes(name, &left_out, mails, selected));
@@ -1863,11 +1890,21 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
             continue;
         }
         eprintln!("{name}: {workload}");
+        // Held by the benchmark itself, a member has no connection to
+        // put on one CPU with it.
+        let alone = match pid {
+            Some(pid) if sized(index).0 == 1 => {
+                quiet(pid).await;
+                limits().one_cpu()
+            }
+            _ => None,
+        };
         let before = pid.map_or_else(own_cpu, server_cpu);
         let (mut timing, note) = run_family_workload(family, index).await;
         if let Some(timing) = &mut timing {
             timing.cpu = cpu_between(before, pid.map_or_else(own_cpu, server_cpu));
         }
+        drop(alone);
         timings[index] = timing;
         notes.extend(note);
     }
