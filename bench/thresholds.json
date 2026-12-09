@@ -182,6 +182,10 @@
       }
     },
     "postgres": {
+      "session lookup with user (1 connection)": {
+        "min_ops_ratio": null,
+        "max_cpu_ratio": null
+      },
       "durable insert (1 connection)": {
         "min_ops_ratio": null,
         "max_cpu_ratio": null
