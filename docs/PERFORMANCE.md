@@ -74,7 +74,9 @@ large JSON documents", below):
 | bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 7,141-8,868 (3) | 8,086 | 7,898-8,133 (3) | 8,080 | 1.00× |
 
 Its 99th percentile was 101.7 ms here and 89.0 ms on Postgres (1.14×),
-for 21.2 ms of the server's CPU a statement against 25.2 (0.84×).
+for 21.2 ms of the server's CPU a statement against 25.2 (0.84×). On
+the continuous build's machine the guard measured 0.99× the rate,
+with the 99th percentile 1.60× Postgres's.
 
 One CPU and 256 MB:
 
@@ -1031,15 +1033,20 @@ What to read these with:
 
 The bulk insert of JSON documents was measured apart, three runs of
 each, with this database's log archived ("Bulk inserts of large JSON
-documents", below). In statements of a hundred documents a second:
+documents", below), and the two held in the process each in a
+benchmark of its own, as the guard runs them: run one after the other
+in one process, SQLite ran after this database and a fifth slower
+than on its own. In statements of a hundred documents a second:
 
 | Workload | this, server | this, embedded | | SQLite, one write connection | | embedded ÷ SQLite |
 |---|---:|---:|---|---:|---|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 80.9 | 129.3 | 122.9-143.9 | 122.4 | 115.7-138.2 | 1.06× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 80.9 | 120.0 | 113.9-125.7 | 149.6 | 148.2-160.3 | 0.80× |
 
-The ranges overlap: the two are level. At the 99th percentile a
-statement took 54.5 ms here and 44.0 ms in SQLite (1.24×), at the
-median 29.3 and 32.4 ms.
+SQLite is ahead here, by a quarter. At the 99th percentile a
+statement took 52.1 ms here and 41.4 ms in SQLite (1.26×), at the
+median 33.0 and 25.7 ms. On the continuous build's machine it is
+further ahead: 0.62× there, with the 99th percentile 2.63× SQLite's
+("What is left", below).
 
 The other workloads have no SQLite beside them (see the top of this
 section), and the embedded database runs them all. Two runs of every
@@ -1738,10 +1745,13 @@ the workload in both of its suites, with a ceiling on the 99th
 percentile beside its floor on the rate (`bench/thresholds.json`).
 
 Three runs of each on a 4-core Linux machine; medians, and the range
-of rows a second. Each run of the tree as it is ran all four targets
-one after another. "Before" is the tree as it was before the changes
-below, its two targets run three times the same hour with the same
-benchmark:
+of rows a second. The server and Postgres are of runs of all four
+targets one after another; this database held in the process and
+SQLite each ran in a benchmark of its own, as the guard runs them,
+since in one process SQLite ran after this database and a fifth
+slower than on its own. "Before" is the tree as it was before the
+changes below, its two targets run three times the same hour with the
+same benchmark:
 
 | | rows a second | MB/s of JSON | p50 | p95 | p99 | longest | CPU a statement |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -1749,27 +1759,34 @@ benchmark:
 | this, server | 8,086 (7,141-8,868) | 69.3 | 46.7 ms | 78.8 ms | 101.7 ms | 116.1 ms | 21.2 ms |
 | Postgres 16 | 8,080 (7,898-8,133) | 69.3 | 47.5 ms | 75.2 ms | 89.0 ms | 97.4 ms | 25.2 ms |
 | this, embedded, before | 5,332 (5,297-5,718) | 45.7 | 73.5 ms | 92.2 ms | 96.1 ms | 99.2 ms | 22.8 ms |
-| this, embedded | 12,926 (12,291-14,393) | 110.8 | 29.3 ms | 47.1 ms | 54.5 ms | 60.5 ms | 17.0 ms |
-| SQLite, one write connection | 12,241 (11,568-13,825) | 105.0 | 32.4 ms | 38.7 ms | 44.0 ms | 51.7 ms | 10.3 ms |
+| this, embedded | 12,002 (11,388-12,572) | 102.9 | 33.0 ms | 43.3 ms | 52.1 ms | 56.6 ms | 19.1 ms |
+| SQLite, one write connection | 14,955 (14,823-16,027) | 128.2 | 25.7 ms | 33.9 ms | 41.4 ms | 43.7 ms | 11.6 ms |
 
 | Ratio of medians | rows a second | p99 | CPU a statement |
 |---|---:|---:|---:|
 | this, server ÷ Postgres, before | 0.64× | 1.29× | 1.10× |
 | this, server ÷ Postgres | 1.00× | 1.14× | 0.84× |
-| this, embedded ÷ SQLite, before | 0.44× | 2.08× | 2.15× |
-| this, embedded ÷ SQLite | 1.06× | 1.24× | 1.65× |
+| this, embedded ÷ SQLite, before | 0.36× | 2.32× | 1.97× |
+| this, embedded ÷ SQLite | 0.80× | 1.26× | 1.65× |
 
-The ratios before are against the runs of Postgres and SQLite made the
-same hour as those of the tree before: 8,011 and 12,166 rows a second,
-83.7 and 46.2 ms at the 99th percentile, 24.8 and 10.6 ms of CPU a
-statement. A server's CPU is its own; an embedded target's is the
-benchmark's process, the client that makes the documents included.
+The server's ratio before is against the runs of Postgres made the
+same hour as those of the tree before: 8,011 rows a second, 83.7 ms at
+the 99th percentile, 24.8 ms of CPU a statement. The embedded
+database's, before and now, is against SQLite's runs of its own above.
+A server's CPU is its own; an embedded target's is the benchmark's
+process, the client that makes the documents included.
 
 So this server is level with Postgres in rows a second, at a sixth
 less CPU, and its 99th percentile is a seventh longer. Held in the
-application's process it is level with SQLite in rows a second and a
-little quicker at the median, and behind it at the 99th percentile by
-a quarter, for two thirds more CPU.
+application's process it does four fifths of SQLite's rows a second,
+with a 99th percentile a quarter longer, for two thirds more CPU.
+
+On the continuous build's machine (`.github/workflows/bench.yml`, a
+hosted runner of 4 cores) the guard measured the server at 0.99×
+Postgres's rate, with its 99th percentile 1.60× Postgres's, and this
+database held in the process at 0.62× SQLite's: 112 statements a
+second against 204, the 99th percentile 2.63× SQLite's (94 against
+40 ms), for 1.50× its CPU.
 
 ### What was in the way, and what changed
 
@@ -1829,10 +1846,40 @@ What each brought, in three runs of each (medians):
 
 The checkpoints made when due took the embedded database's 99th
 percentile from 83.7 to 54.5 ms and its 95th from 66.6 to 47.1, and did
-not move the server's, for the reason below.
+not move the server's, for the reason below. These are of runs of all
+four targets, the embedded database second; run on its own on another
+day, it did the 12,002 rows a second above.
 
 ### What is left
 
+- **Held in the process, on the continuous build's machine**, at 0.62×
+  SQLite's rate and 2.63× its 99th percentile. There its median
+  statement took 24 ms against SQLite's 17, and its 95th percentile
+  82 ms against 40: what it loses is in its slowest tenth of
+  statements. Its CPU for a statement is 1.5× SQLite's there, less
+  than on the 4-core machine above, where it does four fifths of
+  SQLite's rate; so what holds it back there is more than the
+  processor. The 4-core machine's disk syncs 850 kB, a statement's
+  log, in about a millisecond, and the database writes 1.5× SQLite's
+  bytes for the same documents: 345 MB to the data file, 229 MB to
+  the log and 37 MB to the archive in a run, where SQLite wrote
+  506 MB in all. What that machine's slow statements wait for was not
+  found: it cannot be profiled from outside a run of the guard.
+- **The C library's merging of small blocks, inside the turn**, on
+  the 4-core machine. Timed by step there, a statement held the turn
+  for 8 ms, 6 of them inserting its rows, and the run was those turns
+  end to end. A third of the insert was glibc merging blocks of 160
+  bytes or less: it sets those a thread frees aside, unmerged, and
+  merges them all when their pool is next asked for a kilobyte or
+  more, and the previous statement's documents, freed after its turn,
+  were merged by the next turn's first row. With those bins off
+  (`GLIBC_TUNABLES=glibc.malloc.mxfast=0`), the database held in the
+  process did 15,700 rows a second against SQLite's 14,600 in the same
+  benchmark. It was not made a setting: on the continuous build's
+  machine this workload did not move with it (111 statements a second
+  against 112), and the rest of what is held in the process lost a
+  tenth (durable inserts from sixteen connections, 88,500 a second
+  against 102,000; 12% on the 4-core machine).
 - **The server's 99th percentile**, a seventh above Postgres's. Timed
   inside the server, the steps of a statement once it was decoded (the
   work before its turn, the wait for the turn, the turn, the sync) took
