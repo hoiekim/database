@@ -75,11 +75,10 @@ large JSON documents", below):
 
 Its 99th percentile was 86.9 ms here and 89.0 ms on Postgres (0.98×),
 for 19.9 ms of the server's CPU a statement against 26.4 (0.75×). On
-the continuous build's machine the guard measured 1.42× the rate, with
-the 99th percentile 0.55× Postgres's, before the last change below
-("On a slower disk"); with this machine's disk held to 100 MB of
-writes a second, it is at 1.24× the rate since, and 0.48× the 99th
-percentile.
+the continuous build's machine the guard's last run measured 1.52×
+the rate, with the 99th percentile 0.87× Postgres's; with this
+machine's disk held to 100 MB of writes a second, 1.24× and 0.48×
+("On a slower disk", below).
 
 One CPU and 256 MB:
 
@@ -1048,11 +1047,11 @@ than on its own. In statements of a hundred documents a second:
 This database is ahead here, by a third. At the 99th percentile a
 statement took 51.1 ms here and 49.2 ms in SQLite (1.04×), at the
 median 19.0 and 28.2 ms. On the continuous build's machine the guard
-measured 1.39× SQLite's rate, with the 99th percentile 1.15×
-SQLite's, before the last change to it ("On a slower disk", under
+measured 1.09× SQLite's rate in its last run, with the 99th
+percentile 1.33× SQLite's: behind it there ("On a slower disk", under
 "Bulk inserts of large JSON documents" below). With this machine's
-disk held to 100 MB of writes a second, the 99th percentile was 1.66×
-SQLite's before that change, and is 0.97× since, at 1.47× its rate.
+disk held to 100 MB of writes a second, the 99th percentile is 0.97×
+SQLite's, at 1.47× its rate.
 
 The other workloads have no SQLite beside them (see the top of this
 section), and the embedded database runs them all. Two runs of every
@@ -2093,6 +2092,24 @@ held in the process before it and after, alternated, did 16,794 and
 16,555 rows a second, with the 99th percentile at 53.3 and 53.9 ms.
 The other workloads that write (the bulk load of the mails, durable
 inserts, the transfers) moved by less than their runs differ.
+
+On the continuous build's machine, after it, one run of the guard
+measured the server at 1.52× Postgres's rate (9,267 rows a second
+against 6,096), its 99th percentile 0.87× Postgres's (76.0 ms against
+87.6), for 0.62× its CPU; and the database held in the process at
+1.09× SQLite's rate (16,135 against 14,812), its 99th percentile 1.33×
+SQLite's (42.5 ms against 32.1), for 1.55× its CPU. That runner's disk
+was fast: SQLite's 99th percentile there was 32.1 ms, where on the
+runner of the run before it was 89.9 to 373.9. What is left of the
+tail held in the process, on such a disk, is not the disk's.
+
+The guard now holds the workload to a floor of 1.00× on rows a second
+in both suites, so that a change that lets either rival pass it fails;
+and to ceilings on the 99th percentile and on CPU a statement a
+quarter above the highest of the ratios measured on the 4-core machine
+and the continuous build's: 1.65× and 2.00× SQLite's, 1.25× and 0.95×
+Postgres's. They were floors of 0.75×, and ceilings of 1.85× and
+2.70×, 1.70× and 1.10×.
 
 Left as it is: the log is grown ahead of its records a megabyte at a
 time by writing zeros, which end it for a reader (`wal.rs`): 59 of the
