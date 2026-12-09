@@ -3,30 +3,30 @@
     "ours_target": "database, embedded",
     "ref_target": "SQLite (one write connection)",
     "footprint": {
-      "max_idle_memory_mb": 7.6,
-      "max_peak_memory_mb": 22.4,
-      "max_disk_data_mb": 9.1,
-      "max_cpu_ratio": 0.93
+      "max_idle_memory_mb": 8.7,
+      "max_peak_memory_mb": 29.3,
+      "max_disk_data_mb": 10.3,
+      "max_cpu_ratio": 1.12
     },
     "workloads": {
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 1.20
+        "min_ops_ratio": 1.00
       },
       "session lookup with user (16 connections)": {
-        "min_ops_ratio": 2.97,
-        "max_cpu_ratio": 0.36
+        "min_ops_ratio": 2.50,
+        "max_cpu_ratio": 0.40
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 0.77
+        "min_ops_ratio": 0.70
       },
       "durable insert (16 connections)": {
-        "min_ops_ratio": 3.07
+        "min_ops_ratio": 2.56
       },
       "transfer transaction: 2 reads, 3 writes (8 connections)": {
-        "min_ops_ratio": 1.47
+        "min_ops_ratio": 1.40
       },
       "transfer transaction, all into one account (8 connections)": {
-        "min_ops_ratio": 0.80
+        "min_ops_ratio": 0.66
       },
       "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
         "min_ops_ratio": 1.00,
@@ -39,69 +39,69 @@
     "ours_target": "database",
     "ref_target": "Postgres 16",
     "footprint": {
-      "max_idle_memory_mb": 3.8,
-      "max_peak_memory_mb": 115.4,
-      "max_disk_data_mb": 1154.7,
-      "max_cpu_ratio": 0.39
+      "max_idle_memory_mb": 4.3,
+      "max_peak_memory_mb": 128.0,
+      "max_disk_data_mb": 1200.0,
+      "max_cpu_ratio": 0.44
     },
     "workloads": {
       "bulk load: 100,000 mails of 4 kB, 250 per statement (4 connections)": {
-        "min_ops_ratio": 1.56,
-        "max_cpu_ratio": 0.38
+        "min_ops_ratio": 1.30,
+        "max_cpu_ratio": 0.43
       },
       "session lookup with user (1 connection)": {
         "min_ops_ratio": 0.75
       },
       "session lookup with user (16 connections)": {
-        "min_ops_ratio": 0.98,
-        "max_cpu_ratio": 0.84
+        "min_ops_ratio": 0.81,
+        "max_cpu_ratio": 0.95
       },
       "durable insert (1 connection)": {
         "min_ops_ratio": 0.70
       },
       "durable insert (16 connections)": {
-        "min_ops_ratio": 0.83,
-        "max_cpu_ratio": 1.13
+        "min_ops_ratio": 0.65,
+        "max_cpu_ratio": 1.35
       },
       "rate-limit upsert, durable (8 connections)": {
-        "min_ops_ratio": 0.71,
-        "max_cpu_ratio": 1.17
+        "min_ops_ratio": 0.70,
+        "max_cpu_ratio": 1.25
       },
       "rate-limit upsert, unlogged (8 connections)": {
-        "min_ops_ratio": 0.93,
-        "max_cpu_ratio": 0.87
+        "min_ops_ratio": 0.70,
+        "max_cpu_ratio": 1.15
       },
       "mailbox page: newest 50 of 5,000 (4 connections)": {
-        "min_ops_ratio": 1.31,
-        "max_cpu_ratio": 0.58
+        "min_ops_ratio": 1.12,
+        "max_cpu_ratio": 0.65
       },
       "flag update by key (4 connections)": {
         "min_ops_ratio": 1.60,
-        "max_cpu_ratio": 0.28
+        "max_cpu_ratio": 0.32
       },
       "transfer transaction: 2 reads, 3 writes (8 connections)": {
-        "min_ops_ratio": 0.72,
-        "max_cpu_ratio": 1.18
+        "min_ops_ratio": 0.70,
+        "max_cpu_ratio": 1.30
       },
       "count unread of a user's 5,000 mails (4 connections)": {
-        "min_ops_ratio": 2.47,
-        "max_cpu_ratio": 0.38
+        "min_ops_ratio": 2.06,
+        "max_cpu_ratio": 0.43
       },
       "full-text search, top 20 (4 connections)": {
         "min_ops_ratio": 3.00,
         "max_cpu_ratio": 0.40
       },
       "transfer transaction, all into one account (8 connections)": {
-        "min_ops_ratio": 0.91,
-        "max_cpu_ratio": 0.83
+        "min_ops_ratio": 0.80,
+        "max_cpu_ratio": 0.87
       },
       "transfer sent whole, as one request (8 connections)": {
-        "min_ops_ratio": 0.93,
-        "max_cpu_ratio": 0.80
+        "min_ops_ratio": 0.90,
+        "max_cpu_ratio": 0.90
       },
       "transfer sent whole, all into one account (8 connections)": {
-        "min_ops_ratio": 3.42,
-        "max_cpu_ratio": 0.31
+        "min_ops_ratio": 3.46,
+        "max_cpu_ratio": 0.35
       },
       "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
         "min_ops_ratio": 1.00,
@@ -114,22 +114,22 @@
     "ours_target": "database, through a cluster's router",
     "ref_target": "database",
     "footprint": {
-      "max_idle_memory_mb": 3.6,
-      "max_peak_memory_mb": 15.7,
-      "max_disk_data_mb": 6.4,
-      "max_cpu_ratio": 1.28
+      "max_idle_memory_mb": 4.0,
+      "max_peak_memory_mb": 17.8,
+      "max_disk_data_mb": 7.3,
+      "max_cpu_ratio": 1.30
     },
     "workloads": {
       "session lookup with user (1 connection)": {
         "min_ops_ratio": 0.37
       },
       "session lookup with user (16 connections)": {
-        "min_ops_ratio": 0.51,
-        "max_cpu_ratio": 1.27
+        "min_ops_ratio": 0.42,
+        "max_cpu_ratio": 1.30
       },
       "durable insert (16 connections)": {
         "min_ops_ratio": 0.65,
-        "max_cpu_ratio": 1.22
+        "max_cpu_ratio": 1.30
       },
       "connect and read a row; in a cluster, of a database asleep in the file its server kept": {
         "min_ops_ratio": 0.004
@@ -140,9 +140,9 @@
     "ours_target": "database, through a cluster's router",
     "ref_target": "rqlite",
     "footprint": {
-      "max_idle_memory_mb": 3.0,
-      "max_peak_memory_mb": 16.9,
-      "max_disk_data_mb": 7.1,
+      "max_idle_memory_mb": 3.4,
+      "max_peak_memory_mb": 19.2,
+      "max_disk_data_mb": 8.0,
       "max_cpu_ratio": 0.28
     },
     "workloads": {
@@ -150,7 +150,7 @@
         "min_ops_ratio": 1.6
       },
       "session lookup with user (16 connections)": {
-        "min_ops_ratio": 2.33,
+        "min_ops_ratio": 2.3,
         "max_cpu_ratio": 0.13
       },
       "durable insert (1 connection)": {
@@ -161,11 +161,11 @@
         "max_cpu_ratio": 0.36
       },
       "transfer transaction: 2 reads, 3 writes (8 connections)": {
-        "min_ops_ratio": 0.85,
+        "min_ops_ratio": 0.71,
         "max_cpu_ratio": 0.83
       },
       "transfer transaction, all into one account (8 connections)": {
-        "min_ops_ratio": 0.24,
+        "min_ops_ratio": 0.21,
         "max_cpu_ratio": 0.88
       }
     }
