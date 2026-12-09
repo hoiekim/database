@@ -2731,8 +2731,14 @@ neither, and each workload is judged by the median of its rounds'
 ratios, this build's over the base's, against the `against_base` floor
 on the rate and ceiling on the CPU an operation in
 `bench/thresholds.json`; one that breaches runs two rounds more, and is
-judged by the median of the five. A workload the base's thresholds do
-not name is new, and is not measured against it. A change to what a
+judged by the median of the five. A limit that cannot be told from the
+noise is null there: the CPU of the embedded engine's lookup and
+insert on one connection, which is two to five of the 10 ms ticks the
+kernel counts CPU in, and both limits of the server's durable insert on
+one connection, whose rate on the continuous build's disk is about
+13,500 a second or about 5,000, from one run to the next, whichever
+build it is. A workload the base's thresholds do not name is new, and
+is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
 means to change it renames it.
 

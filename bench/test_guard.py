@@ -613,6 +613,14 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(rows["w2"]["passed"])
         self.assertEqual(rows["w2"]["min_ops_ratio"], 0.9)
 
+    def test_against_the_base_a_limit_a_workload_sets_to_null_is_not_held(self) -> None:
+        head, base, _ = self.base_runners({"w1": [600] * 5, "w2": [1000] * 5}, {"w1": [1000] * 5, "w2": [1000] * 5}, head_cpu={"w2": [30.0] * 5})
+        limits = {"min_ops_ratio": 0.9, "max_cpu_ratio": 1.2, "postgres": {"w1": {"min_ops_ratio": None}, "w2": {"max_cpu_ratio": None}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", self.sample_config(), limits, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed, outcome.checks)
+        self.assertEqual({(c.scope, c.metric) for c in outcome.checks}, {("w1", "cpu_ratio"), ("w2", "ops_ratio")})
+
     def test_against_the_base_a_build_that_does_not_report_its_target_is_an_error(self) -> None:
         ops = {"w1": [1000] * 3, "w2": [500] * 3}
         head, _, _ = self.base_runners(ops, ops)

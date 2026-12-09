@@ -143,6 +143,11 @@ jobs:
           EVENT: ${{ github.event_name }}
           ASKED: ${{ inputs.base }}
         run: |
+          # A commit asked for may be on no branch: a pull request's, once
+          # it is merged and its branch is gone.
+          if [ -n "$ASKED" ] && ! git cat-file -e "$ASKED^{commit}" 2>/dev/null; then
+            git fetch --no-tags --quiet origin "$ASKED"
+          fi
           base=$(bench/base_commit.sh "$EVENT" "$ASKED")
           if [ -z "$base" ]; then
             echo "Nothing is measured against an earlier build: \`main\` is as it was a day ago." >> "$GITHUB_STEP_SUMMARY"

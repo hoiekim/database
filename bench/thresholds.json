@@ -172,6 +172,20 @@
   },
   "against_base": {
     "min_ops_ratio": 0.80,
-    "max_cpu_ratio": 1.25
+    "max_cpu_ratio": 1.25,
+    "sqlite": {
+      "session lookup with user (1 connection)": {
+        "max_cpu_ratio": null
+      },
+      "durable insert (1 connection)": {
+        "max_cpu_ratio": null
+      }
+    },
+    "postgres": {
+      "durable insert (1 connection)": {
+        "min_ops_ratio": null,
+        "max_cpu_ratio": null
+      }
+    }
   }
 }
