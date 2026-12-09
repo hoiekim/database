@@ -526,6 +526,138 @@ class GuardTests(unittest.TestCase):
         suggested = guard.suggest_thresholds([outcome], cfg)
         self.assertEqual(suggested["cluster"]["workloads"]["first"]["min_ops_ratio"], 0.0049)
 
+    def base_runners(self, head_ops, base_ops, head_cpu=None, base_cpu=None, target="database"):
+        """Two runners, of this build and of the base, that answer each
+        round with its own numbers for each workload, and the calls each
+        took, in the order they came."""
+        calls: list[tuple[str, str, list[str]]] = []
+
+        def make(side, ops, cpu):
+            def runner(only: str, workloads: list[str], _path: Path) -> dict:
+                calls.append((side, only, list(workloads)))
+                n = sum(1 for c in calls if c[0] == side)
+                return {"reports": [make_report(target, {w: (ops[w][n - 1], (cpu or {}).get(w, [10.0] * 9)[n - 1]) for w in workloads})]}
+
+            return runner
+
+        return make("head", head_ops, head_cpu), make("base", base_ops, base_cpu), calls
+
+    def test_against_the_base_each_round_runs_both_builds_in_turn_the_first_alternating(self) -> None:
+        same = {"w1": [1000] * 3, "w2": [500] * 3}
+        head, base, calls = self.base_runners(same, same)
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", self.sample_config(), {"min_ops_ratio": 0.9, "max_cpu_ratio": 1.1}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed, outcome.checks)
+        self.assertEqual([c[0] for c in calls], ["base", "head", "head", "base", "base", "head"])
+        self.assertTrue(all(c[1] == "ours" and c[2] == ["w1", "w2"] for c in calls))
+        self.assertEqual({r["name"]: r["samples"] for r in outcome.workload_rows}, {"w1": 3, "w2": 3})
+        self.assertEqual(outcome.ref_target, "database, built from the base")
+
+    def test_against_the_base_the_embedded_engine_is_what_the_sqlite_suite_measures(self) -> None:
+        same = {"w1": [1000] * 3}
+        head, base, calls = self.base_runners(same, same, target="database, embedded")
+        cfg = {"ours_target": "database, embedded", "ref_target": "SQLite", "workloads": {"w1": {"min_ops_ratio": 1.0}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("sqlite", cfg, {"min_ops_ratio": 0.9}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed)
+        self.assertEqual({c[1] for c in calls}, {"embedded"})
+
+    def test_against_the_base_more_cpu_an_operation_fails_by_the_median_after_more_rounds_of_what_breached(self) -> None:
+        ops = {"w1": [1000] * 5, "w2": [500] * 5}
+        head, base, calls = self.base_runners(ops, ops, head_cpu={"w1": [20.0, 21.0, 9.0, 22.0, 19.0]}, base_cpu={"w1": [10.0] * 5})
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", self.sample_config(), {"min_ops_ratio": 0.9, "max_cpu_ratio": 1.2}, Path(tmp), head, base, "the base", None, rounds=3, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(len(calls), 10)
+        self.assertEqual([c[2] for c in calls[6:]], [["w1"]] * 4)
+        self.assertEqual([c[0] for c in calls[6:]], ["head", "base", "base", "head"])
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertEqual(rows["w1"]["samples"], 5)
+        self.assertAlmostEqual(rows["w1"]["cpu_ratio"], 2.0)
+        self.assertFalse(rows["w1"]["passed"])
+        self.assertTrue(rows["w2"]["passed"])
+
+    def test_against_the_base_one_fast_round_does_not_pass_a_build_slower_in_the_others(self) -> None:
+        head, base, _ = self.base_runners({"w1": [700, 1500, 690, 650, 2000]}, {"w1": [1000] * 5})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
+        self.assertFalse(outcome.passed)
+        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 0.7)
+
+    def test_against_the_base_a_lucky_first_rounds_breach_recovers_by_the_median(self) -> None:
+        head, base, calls = self.base_runners({"w1": [700, 750, 1000, 1000, 1000]}, {"w1": [1000] * 5})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed)
+        self.assertEqual(outcome.workload_rows[0]["samples"], 5)
+
+    def test_against_the_base_a_workload_it_does_not_know_is_not_measured_against_it(self) -> None:
+        ops = {"w1": [1000] * 3}
+        head, base, calls = self.base_runners(ops, ops)
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", self.sample_config(), {"min_ops_ratio": 0.9}, Path(tmp), head, base, "the base", {"w1", "gone"})
+        self.assertTrue(outcome.passed, outcome.errors)
+        self.assertTrue(all(c[2] == ["w1"] for c in calls))
+        self.assertEqual([r["name"] for r in outcome.workload_rows], ["w1"])
+
+    def test_against_the_base_a_workloads_own_limits_stand_before_the_defaults(self) -> None:
+        head, base, _ = self.base_runners({"w1": [600] * 5, "w2": [600] * 5}, {"w1": [1000] * 5, "w2": [1000] * 5})
+        limits = {"min_ops_ratio": 0.9, "postgres": {"w1": {"min_ops_ratio": 0.5}}, "sqlite": {"w2": {"min_ops_ratio": 0.5}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", self.sample_config(), limits, Path(tmp), head, base, "the base", None)
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertTrue(rows["w1"]["passed"])
+        self.assertEqual(rows["w1"]["min_ops_ratio"], 0.5)
+        self.assertFalse(rows["w2"]["passed"])
+        self.assertEqual(rows["w2"]["min_ops_ratio"], 0.9)
+
+    def test_against_the_base_a_build_that_does_not_report_its_target_is_an_error(self) -> None:
+        ops = {"w1": [1000] * 3, "w2": [500] * 3}
+        head, _, _ = self.base_runners(ops, ops)
+        _, base, _ = self.base_runners(ops, ops, target="something else")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "base build"):
+                guard.run_against_base("postgres", self.sample_config(), {}, Path(tmp), head, base, "the base", None)
+
+    def test_the_guard_measures_against_the_base_what_the_bases_thresholds_name_and_summarises_it(self) -> None:
+        from unittest import mock
+
+        cfg = {"postgres": self.sample_config(), "against_base": {"min_ops_ratio": 0.9, "max_cpu_ratio": 1.1}}
+        base_cfg = {"postgres": {**self.sample_config(), "workloads": {"w1": {"min_ops_ratio": 1.0}}}}
+        made: list[tuple[str, str]] = []
+
+        def make_runner(bench: Path, binary: Path, cluster: Path | None = None):
+            made.append((bench.name, binary.name))
+
+            def runner(only: str, workloads: list[str], _path: Path) -> dict:
+                reports = [make_report("database", {w: (2000, 10.0) for w in workloads}, cpu_s=6.0)]
+                if "postgres" in only:
+                    reports.append(make_report("Postgres 16", {w: (1000, 20.0) for w in workloads}, cpu_s=12.0))
+                return {"reports": reports}
+
+            return runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "t.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (root / "base.json").write_text(json.dumps(base_cfg), encoding="utf-8")
+            args = ["--suites", "postgres", "--thresholds", str(root / "t.json"), "--bench", str(root / "bench"), "--binary", str(root / "database"), "--out-dir", str(root / "out")]
+            base = ["--base-bench", str(root / "base-bench"), "--base-binary", str(root / "base-database"), "--base-thresholds", str(root / "base.json"), "--base-label", "the release before"]
+            with mock.patch.object(guard, "make_subprocess_runner", side_effect=make_runner):
+                self.assertEqual(guard.main(args + base), 0)
+                self.assertEqual(guard.main(args + base + ["--mode", "report"]), 0)
+                self.assertEqual(guard.main(args + base[:2]), 2)
+            summary = (root / "out" / "summary.md").read_text(encoding="utf-8")
+        self.assertIn(("base-bench", "base-database"), made)
+        self.assertIn(("bench", "database"), made)
+        self.assertIn("`database` vs `database, built from the release before`", summary)
+        against = summary.split("built from the release before")[1]
+        self.assertIn("| w1 |", against)
+        self.assertNotIn("| w2 |", against)
+        self.assertNotIn("Footprint", against)
+
     def test_thresholds_json_matches_bench_workload_names(self) -> None:
         root = Path(__file__).resolve().parent
         thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))

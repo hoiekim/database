@@ -11,6 +11,12 @@ When an initial run breaches a threshold, only the breached workload(s) (or the
 full suite for a footprint breach) are run `--retries` additional times (default
 2, giving 3 samples total) and judged by the median across all samples so that
 neither a one-off VM blip nor a single lucky retry decides the outcome.
+
+With `--base-binary` and `--base-bench`, built from another commit, this
+build's own targets (embedded, and the server) are also measured against
+themselves as that commit built them, in turn, and judged against the
+`against_base` floors and ceilings: a rival that is slow by a wide margin
+hides a change of ours that a ratio to it does not show.
 """
 
 from __future__ import annotations
@@ -505,6 +511,85 @@ def run_suite(
     )
 
 
+# The suites whose own target is measured against itself built from the
+# base, and what that target is run as, by itself.
+AGAINST_BASE = {"sqlite": "embedded", "postgres": "ours"}
+
+
+def run_against_base(
+    suite: str,
+    config: dict[str, Any],
+    limits: dict[str, Any],
+    out_dir: Path,
+    head: RunnerFn,
+    base: RunnerFn,
+    base_label: str,
+    known: set[str] | None,
+    rounds: int = 3,
+    retries: int = 2,
+) -> SuiteOutcome:
+    """This build's own target of `suite` against the same target built
+    from the base, each run by its own build's benchmark: the two run in
+    turn, `rounds` times, which goes first alternating from round to
+    round so that a machine that slows or speeds over the run favours
+    neither, and each workload is judged by the median of its rounds'
+    ratios, this build's over the base's. A workload that breaches runs
+    `retries` rounds more, and is judged by the median of them all.
+    Workloads the base does not know (`known`, the workloads of its own
+    thresholds) are new, and have nothing to be measured against."""
+    if rounds < 1:
+        raise ValueError(f"rounds must be >= 1, got {rounds}")
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
+    target = config["ours_target"]
+    names = [name for name in config["workloads"] if known is None or name in known]
+    new = [name for name in config["workloads"] if name not in names]
+    defaults = {key: limits[key] for key in ("min_ops_ratio", "max_cpu_ratio") if key in limits}
+    rules = {name: {**defaults, **limits.get(suite, {}).get(name, {})} for name in names}
+    samples: dict[str, list[tuple[dict[str, Any] | None, dict[str, Any] | None]]] = {name: [] for name in names}
+
+    def run_round(n: int, workloads: list[str]) -> None:
+        sides = [("base", base), ("head", head)] if n % 2 else [("head", head), ("base", base)]
+        got: dict[str, dict[str, dict[str, Any]]] = {}
+        for side, runner in sides:
+            payload = runner(AGAINST_BASE[suite], workloads, out_dir / f"{suite}-against-base-{side}-round{n}.json")
+            reports = index_reports(payload)
+            if target not in reports:
+                raise RuntimeError(f"{suite}: expected target '{target}' not found in the {side} build's JSON")
+            got[side] = index_workloads(reports[target])
+        for name in workloads:
+            samples[name].append((got["head"].get(name), got["base"].get(name)))
+
+    errors: list[str] = []
+    rows: list[dict[str, Any]] = []
+    checks: list[CheckResult] = []
+    if names:
+        for n in range(1, rounds + 1):
+            run_round(n, names)
+        rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules)
+        failed = sorted({c.scope for c in checks if not c.passed})
+        if retries > 0 and failed and not errors:
+            print(
+                f"[{suite} against base] {len(failed)} workload(s) breached; running {retries} more round(s) for the median of {rounds + retries}: {', '.join(failed)}",
+                flush=True,
+            )
+            for n in range(rounds + 1, rounds + retries + 1):
+                run_round(n, failed)
+            rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules)
+    for name in new:
+        print(f"[{suite} against base] '{name}' is new: {base_label} has no such workload", flush=True)
+    return SuiteOutcome(
+        suite=f"{suite} against base",
+        ours_target=target,
+        ref_target=f"{target}, built from {base_label}",
+        ours_report={},
+        ref_report={},
+        workload_rows=rows,
+        checks=checks,
+        errors=errors,
+    )
+
+
 def format_rate(value: float) -> str:
     return f"{value:,.1f}" if value < 100 else f"{value:,.0f}"
 
@@ -569,6 +654,8 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
             )
 
         lines.append("")
+        if not outcome.footprint_rows:
+            continue
         lines.append("| Footprint | Actual | Limit | Status |")
         lines.append("|---|---:|---:|---|")
         for row in outcome.footprint_rows:
@@ -643,10 +730,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary", type=Path, default=None, help="Path to write Markdown summary (e.g. $GITHUB_STEP_SUMMARY)")
     parser.add_argument("--retries", type=int, default=2, help="Confirmation passes on breach (default 2 => median of 3)")
     parser.add_argument("--mode", choices=["check", "report"], default="check")
+    parser.add_argument("--base-binary", type=Path, default=None, help="The server built from the commit to measure this build against; with it, the suites' own targets are")
+    parser.add_argument("--base-bench", type=Path, default=None, help="The benchmark built from that commit, which runs its server and has its embedded engine")
+    parser.add_argument("--base-thresholds", type=Path, default=None, help="That commit's thresholds, which name the workloads it has")
+    parser.add_argument("--base-label", default="the base", help="What that commit is, in a few words, for the summary")
+    parser.add_argument("--base-rounds", type=int, default=3, help="Rounds of the two in turn, judged by their median (default 3)")
     args = parser.parse_args(argv)
 
     if args.retries < 0:
         print(f"error: --retries must be >= 0, got {args.retries}", file=sys.stderr)
+        return 2
+    if args.base_rounds < 1:
+        print(f"error: --base-rounds must be >= 1, got {args.base_rounds}", file=sys.stderr)
+        return 2
+    if (args.base_binary is None) != (args.base_bench is None):
+        print("error: --base-binary and --base-bench go together: the base's server and the benchmark built with it", file=sys.stderr)
         return 2
 
     config = json.loads(args.thresholds.read_text(encoding="utf-8"))
@@ -673,12 +771,37 @@ def main(argv: list[str] | None = None) -> int:
         outcomes: list[SuiteOutcome] = []
         for suite in suites:
             outcomes.append(run_suite(suite, config[suite], out_dir, runner, retries=args.retries))
+        rivals = list(outcomes)
+
+        if args.base_binary is not None:
+            base_runner = make_subprocess_runner(args.base_bench, args.base_binary)
+            known: dict[str, set[str] | None] = {suite: None for suite in suites}
+            if args.base_thresholds is not None:
+                base_config = json.loads(args.base_thresholds.read_text(encoding="utf-8"))
+                known = {suite: set(base_config.get(suite, {}).get("workloads", {})) for suite in suites}
+            limits = config.get("against_base", {})
+            for suite in suites:
+                if suite in AGAINST_BASE:
+                    outcomes.append(
+                        run_against_base(
+                            suite,
+                            config[suite],
+                            limits,
+                            out_dir,
+                            make_subprocess_runner(args.bench, args.binary),
+                            base_runner,
+                            args.base_label,
+                            known[suite],
+                            rounds=args.base_rounds,
+                            retries=args.retries,
+                        )
+                    )
 
         summary = format_summary(outcomes, args.mode)
         print("\n" + summary)
 
         if args.mode == "report":
-            suggested = suggest_thresholds(outcomes, config)
+            suggested = suggest_thresholds(rivals, config)
             print("### Suggested calibrated thresholds\n")
             print("```json")
             print(json.dumps(suggested, indent=2))

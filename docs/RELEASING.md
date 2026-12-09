@@ -81,9 +81,9 @@ The pull request is also the one the benchmark regression guard runs on
 (`.github/workflows/bench.yml`): it sees the version raised in
 `Cargo.toml` and measures what is about to be released against
 `bench/thresholds.json`, which it does on no other pull request unless
-that one is labelled `bench`. A breach there is of something merged
-since the last release; the nightly runs on `main` say which night it
-came in.
+that one is labelled `bench`, and against the last release, built from
+its tag beside it. A breach there is of something merged since the last
+release; the nightly runs on `main` say which night it came in.
 
 ## After the merge
 
