@@ -421,6 +421,27 @@ fn segments_are_merged_beside_writers_that_do_not_wait_for_it() {
     verify(&engine.database("test").unwrap(), &model);
 }
 
+#[test]
+fn a_merge_beside_the_writers_writes_out_the_pages_it_leaves_as_a_commit_does() {
+    let vfs = MemVfs::new();
+    let mut options = options();
+    // Every page left in memory is one too many, and no checkpoint
+    // comes meanwhile to write them.
+    options.db.limits.max_dirty = 0;
+    options.db.checkpoint_bytes = u64::MAX;
+    let engine = try_open_with(&vfs, options).unwrap();
+    let db = create(&engine);
+    let mut rng = Rng::new(31);
+    for id in 0..60 {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        txn.insert(&insert_of(id, &random_item(&mut rng, id)), None).unwrap();
+        txn.commit().unwrap();
+    }
+    assert_eq!(db.store().dirty_pages(), 0, "each commit wrote its pages out");
+    assert!(db.merge_text_segments(&|| false).unwrap(), "segments were due");
+    assert_eq!(db.store().dirty_pages(), 0, "the merge wrote its pages out");
+}
+
 /// The rows a search of `items` for a word finds, for owner 0.
 fn found(db: &Arc<Database>, word: &str) -> Vec<i64> {
     let found = db.begin_read().query(&Query::table("items").search("items_search", [0], word).columns(["id"]), None).unwrap();

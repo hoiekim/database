@@ -921,9 +921,10 @@ impl Store {
 
     /// Writes dirty pages to the file when there are too many, so they
     /// can leave memory. They become durable with the next checkpoint.
-    /// A commit calls this once it has let go of the write lock: the
-    /// thousand pages it writes at a time took 3 ms on average, as long as
-    /// the rest of a large commit, and the next writer waited for them.
+    /// A committer calls this once the next writer can go on without it
+    /// (`Database::write_out`): the thousand pages it writes at a time
+    /// took 3 ms on average, as long as the rest of a large commit, and
+    /// the next writer waited for them.
     ///
     /// A dirty page may be freed meanwhile, by a commit made before and
     /// a reader that lets go now. Its number is not given out again until

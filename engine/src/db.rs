@@ -340,7 +340,7 @@ impl Database {
         }
         let uuid = random_uuid();
         // Log files left by an earlier database of this name are not ours.
-        wal::remove_logs(&*vfs, dir, name, |_| true)?;
+        wal::remove_all_logs(&*vfs, dir, name)?;
         // The data file is made under another name and given its own
         // only when it is whole and on disk. A process killed before
         // that leaves a file the next start sweeps away; under its own
@@ -717,6 +717,19 @@ impl Database {
         seen.unwrap_or_else(|_| self.published.lock().unwrap().clone())
     }
 
+    /// Writes the pages commits left in memory out to the data file, if
+    /// more wait there than may (`Store::flush_dirty_if_many`). Whoever
+    /// commits calls this once it has let go of what the next writer
+    /// waits for: the write lock, and the server's turn, which a
+    /// thousand pages written out held for 3 ms. A panic there leaves
+    /// pages marked as being written that never will be, and their
+    /// numbers never given out again: the database stops, as at a panic
+    /// in a commit.
+    pub fn write_out(&self) -> Result<()> {
+        let _critical = Critical::new(self, "writing committed pages out");
+        self.fatal(self.store.flush_dirty_if_many())
+    }
+
     /// The newest committed version, durable or not.
     pub fn latest_version(&self) -> u64 {
         self.latest.lock().unwrap().version
@@ -956,6 +969,7 @@ impl Database {
                 }
                 let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None };
                 let _ = txn.commit_start()?;
+                self.write_out()?;
                 self.merges_beside.fetch_add(1, Ordering::Relaxed);
                 return Ok(true);
             }
@@ -1930,7 +1944,10 @@ impl WriteTxn {
     pub fn commit(self) -> Result<()> {
         let (db, base) = (self.db.clone(), self.base);
         match self.commit_start()? {
-            Some(committed) => committed.wait(),
+            Some(committed) => {
+                db.write_out()?;
+                committed.wait()
+            }
             // It wrote nothing, but what it read and may have answered
             // from must be on disk before its owner is told anything.
             None => {
@@ -1950,6 +1967,10 @@ impl WriteTxn {
     /// Commits as far as the log, and lets the next writer in. The
     /// changes are final, but not yet on disk nor visible: see
     /// `Committed`. `None` if the transaction wrote nothing.
+    ///
+    /// The pages it leaves in memory are not written out here: the
+    /// caller does that (`Database::write_out`) once it has let go of
+    /// whatever the next writer waits for, as `commit` does.
     pub fn commit_start(mut self) -> Result<Option<Committed>> {
         if self.failed {
             return Err(aborted());
@@ -2011,16 +2032,9 @@ impl WriteTxn {
         if db.wal.synced_version() >= version {
             db.publish_up_to(version);
         }
-        // The next writer may start while this commit reaches the disk.
+        // The next writer may start while this commit reaches the disk,
+        // and while the pages it left in memory are written out.
         self.guard.take();
-        // And while the pages it left in memory are written out to the
-        // data file, if too many are. A panic there leaves pages marked
-        // as being written that never will be, and their numbers never
-        // given out again: the database stops, as at a panic above.
-        {
-            let _critical = Critical::new(&db, "writing committed pages out");
-            db.fatal(db.store.flush_dirty_if_many())?;
-        }
         // And whoever merges beside the writers, if it left segments due.
         if left_due {
             if let Some(wake) = db.merger.get() {
@@ -2391,5 +2405,23 @@ mod tests {
         drop(db);
         Database::destroy(&*vfs, dir, "test").unwrap();
         assert_eq!(vfs.list(dir).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_database_made_where_one_of_its_name_left_a_spare_log_file_begins_without_it() {
+        let vfs = Arc::new(crate::vfs::MemVfs::new());
+        let dir = Path::new("/data");
+        let cache = Arc::new(PageCache::new(1 << 20));
+        // What a stop while the earlier database was dropped, or while it
+        // was making its spare, leaves.
+        for left in ["test.wal-spare", "test.wal-spare--zeroing"] {
+            vfs.open(&dir.join(left), true).unwrap().write_at(&[7; 4096], 0).unwrap();
+        }
+        let db = Database::create(vfs.clone(), dir, "test", cache, 1, Options::default()).unwrap();
+        let mut files = vfs.list(dir).unwrap();
+        files.sort();
+        assert_eq!(files, ["test.db", "test.wal-0000000001"]);
+        assert!(vfs.file_len(&wal::wal_path(dir, "test", 1)) < 4096, "the log was begun with the spare left");
+        drop(db);
     }
 }

@@ -108,7 +108,9 @@ Pages are held in three places:
 - **Dirty**: committed, not yet in the data file. The log makes them
   durable; the next checkpoint writes them. When too many wait, the
   committing writer writes those that have waited longest to the file
-  early, until half as many are left, so that they can leave memory.
+  early, until half as many are left, so that they can leave memory:
+  once it has let go of the write lock and of the server's turn, so
+  that the next writer does not wait for it (`Database::write_out`).
   Those that came last are the ones the next statement is likeliest to
   copy again, as it does the leaves of a table filled at random keys:
   written out, each copy was a write, where the checkpoint writes the

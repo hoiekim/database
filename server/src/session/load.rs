@@ -112,7 +112,7 @@ impl Session {
         drop(turn);
         self.read = read;
         self.leftover = Some(Box::new(leftover));
-        durable(&db, version).await?;
+        durable_commit(&db, version).await?;
         result
     }
 }
