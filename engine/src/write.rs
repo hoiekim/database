@@ -31,6 +31,7 @@ use crate::eval::{eval, frame_value, holds, Assignments, Cost, Ctx, Frame, Scope
 use crate::exec::{self, encode_prefix, entry_pk, fetch, for_each_match, index_parts, pk_parts};
 use crate::fts;
 use crate::keys;
+use crate::pack;
 use crate::page::{put_varint, PageId, NO_PAGE};
 use crate::row::{self, Row};
 use crate::store::Writer;
@@ -46,6 +47,15 @@ const OP_CREATE_INDEX: u8 = 8;
 const OP_DROP_INDEX: u8 = 9;
 /// A role as it now is, whole, or that it is no more.
 const OP_ROLE: u8 = 10;
+/// An insert, as `OP_INSERT`, of a row some of whose values the blob tree
+/// keeps packed (`row.rs`): each of those is logged packed, as it is
+/// stored, after `PACKED`.
+const OP_INSERT_PACKED: u8 = 11;
+
+/// In an `OP_INSERT_PACKED`, in place of a value's own bytes: the value's
+/// tag, its length, and its bytes packed (`pack.rs`). No value's bytes
+/// begin with it.
+const PACKED: u8 = 0x80;
 
 /// A writing transaction's working state.
 pub struct Tx {
@@ -196,6 +206,57 @@ pub fn entry_keys(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> R
 /// `encode_prefix` makes it, without copying a value that the key's type
 /// takes as it is.
 /// The rows of an insert, and how each row's values are had.
+/// What was made of an insert before its turn to write, from the insert
+/// alone: its texts cut into words (`fts::cut_ahead`), its documents made
+/// ready to store (`documents_ahead`). Each must have been made from the
+/// very insert it is given with.
+#[derive(Clone, Copy, Default)]
+pub struct Ahead<'a> {
+    pub words: Option<&'a fts::Ahead>,
+    pub documents: Option<&'a Documents>,
+}
+
+/// The large JSON documents an insert gives as they are, made ready to
+/// store (`row::Ready`): by row, and by place among the row's values.
+pub struct Documents {
+    rows: Vec<Vec<Option<row::Ready>>>,
+}
+
+impl Documents {
+    fn get(&self, n: usize, place: usize) -> Option<&row::Ready> {
+        self.rows.get(n)?.get(place)?.as_ref()
+    }
+}
+
+/// Puts each JSON document `ins` gives as it is into its stored order,
+/// which storing it would otherwise do, and makes the large ones ready to
+/// store: their bytes made and packed. `None` if none is large. Done
+/// before the insert's turn to write, by whoever has the insert, it
+/// leaves the turn to copy what took it most of its time to make. A
+/// document nested deeper than may be stored is left for storing to
+/// refuse.
+pub fn documents_ahead(ins: &mut Insert) -> Option<Documents> {
+    let InsertSource::Values(rows) = &mut ins.source else { return None };
+    let mut any = false;
+    let rows = rows
+        .iter_mut()
+        .map(|row| {
+            row.iter_mut()
+                .map(|e| match e {
+                    Expr::Value(value @ Value::Json(_)) => {
+                        let Value::Json(json) = value else { unreachable!() };
+                        let ready = database_protocol::value::store_json(json).ok().and_then(|()| row::Ready::of(value));
+                        any |= ready.is_some();
+                        ready
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    any.then_some(Documents { rows })
+}
+
 enum Given<'a> {
     /// The insert's own list of rows: each value evaluated.
     Listed(&'a [Vec<Expr>]),
@@ -412,7 +473,7 @@ impl Tx {
     pub fn apply_insert(&mut self, name: &str, values: &[Value]) -> Result<Vec<u8>> {
         let stored = Row::from_values(values);
         let pk = pk_of(&*self.table(name)?, values)?;
-        self.apply_insert_row(name, values, pk, &stored, None)
+        self.apply_insert_row(name, values, pk, &stored, None, &[])
     }
 
     /// Who merges the full-text segments this transaction leaves due.
@@ -429,7 +490,7 @@ impl Tx {
     /// values it was made of, which `values` may no longer hold where it
     /// took them (`Row::from_values_taking`). `ahead` holds what was cut
     /// of the row's texts before the transaction began, if anything was.
-    fn apply_insert_row(&mut self, name: &str, values: &[Value], pk: Vec<u8>, stored: &Row, ahead: Option<fts::RowAhead>) -> Result<Vec<u8>> {
+    fn apply_insert_row(&mut self, name: &str, values: &[Value], pk: Vec<u8>, stored: &Row, ahead: Option<fts::RowAhead>, ready: &[Option<&row::Ready>]) -> Result<Vec<u8>> {
         let table = self.table(name)?;
         let (entries, words) = {
             let ctx = self.ctx();
@@ -443,8 +504,8 @@ impl Tx {
             (entries, words)
         };
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
-        let moved = row::fitted(&mut self.writer, stored, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i))?;
-        let (root, existed) = btree::put(&mut self.writer, table.root, &pk, moved.as_deref().unwrap_or(stored.raw()))?;
+        let moved = row::fitted(&mut self.writer, stored, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i), ready)?;
+        let (root, existed) = btree::put(&mut self.writer, table.root, &pk, moved.raw.as_deref().unwrap_or(stored.raw()))?;
         if existed {
             return Err(Error::corrupt(format!("a row of table {name:?} was inserted over another")));
         }
@@ -463,14 +524,27 @@ impl Tx {
             }
         }
         if self.logging && !table.volatile {
-            self.log.u8(OP_INSERT);
+            self.log.u8(if moved.packed.is_empty() { OP_INSERT } else { OP_INSERT_PACKED });
             self.log.u32(table.id);
             self.log.varint(values.len() as u64);
             // Each column's bytes are its value's, as `codec::put_value`
-            // writes it: copied, and not made again.
+            // writes it: copied, and not made again. A value packed to be
+            // stored is logged packed: the log holds it once more, and
+            // the archive once more again.
             debug_assert_eq!(stored.stored(), values.len());
+            let mut packed = moved.packed.iter().peekable();
             for i in 0..values.len() {
-                self.log.buf.extend_from_slice(stored.raw_col(i).expect("a row has a column for each of its values"));
+                let raw = stored.raw_col(i).expect("a row has a column for each of its values");
+                match packed.next_if(|(at, _)| *at == i) {
+                    Some((_, bytes)) => {
+                        let (tag, payload) = row::blob_payload(raw).expect("a packed value is of a kind the blob tree holds");
+                        self.log.u8(PACKED);
+                        self.log.u8(tag);
+                        self.log.varint(payload.len() as u64);
+                        self.log.bytes(bytes);
+                    }
+                    None => self.log.buf.extend_from_slice(raw),
+                }
             }
         }
         let serial_cols: Vec<usize> = (0..table.cols.len()).filter(|i| table.cols[*i].def.auto_increment).collect();
@@ -551,11 +625,11 @@ impl Tx {
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
         for (i, _) in changes {
             if let Some(b) = old.blob(*i) {
-                blobs = blob::free(&mut self.writer, blobs, b.id, b.len)?;
+                blobs = blob::free(&mut self.writer, blobs, b.id, b.stored())?;
             }
         }
-        let moved = row::fitted(&mut self.writer, new, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i))?;
-        let root = btree::put(&mut self.writer, table.root, pk, moved.as_deref().unwrap_or(new.raw()))?.0;
+        let moved = row::fitted(&mut self.writer, new, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i), &[])?;
+        let root = btree::put(&mut self.writer, table.root, pk, moved.raw.as_deref().unwrap_or(new.raw()))?.0;
         let mut index_roots = table.index_roots.clone();
         for ((i, before), after) in touched.iter().zip(&before).zip(&after) {
             for entry in before {
@@ -633,7 +707,7 @@ impl Tx {
         }
         let mut blobs = table.blobs;
         for b in old.blobs() {
-            blobs = blob::free(&mut self.writer, blobs, b.id, b.len)?;
+            blobs = blob::free(&mut self.writer, blobs, b.id, b.stored())?;
         }
         let root = btree::delete(&mut self.writer, table.root, pk)?.0;
         if self.logging && !table.volatile {
@@ -981,13 +1055,12 @@ impl Tx {
     // ------------------------------------------------------- statements
 
     pub fn insert(&mut self, ins: &Insert) -> Result<RowSet> {
-        self.insert_ahead(ins, None)
+        self.insert_ahead(ins, Ahead::default())
     }
 
-    /// `insert`, for an insert whose texts were cut into words before
-    /// the transaction began: see `fts::cut_ahead`. `ahead` must have
-    /// been made from this very insert.
-    pub fn insert_ahead(&mut self, ins: &Insert, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
+    /// `insert`, for an insert of which some was made before the
+    /// transaction began: see `Ahead`.
+    pub fn insert_ahead(&mut self, ins: &Insert, ahead: Ahead) -> Result<RowSet> {
         match &ins.source {
             InsertSource::Values(rows) => self.insert_rows(ins, Given::Listed(rows), ahead),
             InsertSource::Query(q) => {
@@ -1004,7 +1077,7 @@ impl Tx {
     /// insert's owner to let go of when it likes (after its turn to
     /// write). Should the insert fail, some may be left NULL: the insert
     /// is not for running again.
-    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
+    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: Ahead) -> Result<RowSet> {
         let InsertSource::Values(rows) = &mut ins.source else { return self.insert_ahead(ins, ahead) };
         let mut rows = std::mem::take(rows);
         let outcome = self.insert_rows(ins, Given::Taken(&mut rows), ahead);
@@ -1014,7 +1087,7 @@ impl Tx {
 
     /// `insert_ahead`, with the insert's rows as `given` holds them: the
     /// insert's own source is not read.
-    fn insert_rows(&mut self, ins: &Insert, mut given: Given, ahead: Option<&fts::Ahead>) -> Result<RowSet> {
+    fn insert_rows(&mut self, ins: &Insert, mut given: Given, ahead: Ahead) -> Result<RowSet> {
         // An insert that turns into an update changes a row there is, by
         // what that row holds; one that returns the row shows what the
         // table gave it. Each takes the right for what it does.
@@ -1073,13 +1146,24 @@ impl Tx {
                     Value::Null
                 };
             }
+            // What was made ready of the documents the row gives, by the
+            // column each is the value of.
+            let mut ready: Vec<Option<&row::Ready>> = Vec::new();
+            if let Some(documents) = ahead.documents.filter(|_| given.listed(n).is_some()) {
+                ready = vec![None; table.cols.len()];
+                for (place, &i) in targets.iter().enumerate() {
+                    if matches!(values[i], Value::Json(_)) {
+                        ready[i] = documents.get(n, place);
+                    }
+                }
+            }
             // The row as it would be stored, made when something needs
             // it: an upsert that finds its row checks the values alone
             // where the table has no checks, and stores something else.
             // Made once: unless the values are kept, it takes some.
             let mut proposed = None;
             let made = |proposed: &mut Option<Row>, values: &mut Vec<Value>| -> Row {
-                proposed.take().unwrap_or_else(|| if keep_values { Row::from_values(values) } else { Row::from_values_taking(values) })
+                proposed.take().unwrap_or_else(|| Row::from_values_ready(values, &ready, !keep_values))
             };
             // Done with the row, stored or not, what was taken of the
             // insert goes back to it (`Given::give_back`).
@@ -1133,7 +1217,7 @@ impl Tx {
                     None => {
                         let proposed = made(&mut proposed, &mut values);
                         self.check_parents(&table, &proposed, None)?;
-                        self.apply_insert_row(&ins.table, &values, pk, &proposed, ahead.zip(given.listed(n)).and_then(|(ahead, row)| ahead.row(row, n)))?;
+                        self.apply_insert_row(&ins.table, &values, pk, &proposed, ahead.words.zip(given.listed(n)).and_then(|(words, row)| words.row(row, n)), &ready)?;
                         (proposed, None)
                     }
                     Some(holder) => {
@@ -1699,6 +1783,18 @@ impl Tx {
 
     // ----------------------------------------------------------- replay
 
+    /// A value an `OP_INSERT_PACKED` logged packed, from its `PACKED` on:
+    /// what `codec::get_value` reads of it unpacked.
+    fn unpacked(r: &mut Reader) -> Result<Value> {
+        let bad = |e: DbError| Error::corrupt(format!("a log record is damaged: {}", e.message));
+        r.u8().map_err(bad)?;
+        let tag = r.u8().map_err(bad)?;
+        let len = r.varint().map_err(bad)?;
+        let packed = r.bytes().map_err(bad)?;
+        let payload = usize::try_from(len).ok().and_then(|len| pack::unpack(packed, len)).ok_or_else(|| Error::corrupt("a value packed in a log record does not unpack to its length"))?;
+        codec::get_value(&mut Reader::new(&row::column_of(tag, &payload))).map_err(bad)
+    }
+
     /// Applies one transaction's log record. The record was written by
     /// this code from changes that had passed every check, so nothing is
     /// checked again.
@@ -1708,10 +1804,16 @@ impl Tx {
         let table_name = |tx: &Tx, id: u32| tx.catalog.table_by_id(id).map(|t| t.name.clone()).ok_or_else(|| Error::corrupt(format!("the log names table {id}, which does not exist")));
         while !r.is_empty() {
             match r.u8().map_err(bad)? {
-                OP_INSERT => {
+                op @ (OP_INSERT | OP_INSERT_PACKED) => {
                     let name = table_name(self, r.u32().map_err(bad)?)?;
                     let n = r.count().map_err(bad)?;
-                    let values = (0..n).map(|_| codec::get_value(&mut r)).collect::<std::result::Result<Vec<_>, _>>().map_err(bad)?;
+                    let mut values = Vec::with_capacity(n.min(1024));
+                    for _ in 0..n {
+                        values.push(match r.peek() {
+                            Some(PACKED) if op == OP_INSERT_PACKED => Self::unpacked(&mut r)?,
+                            _ => codec::get_value(&mut r).map_err(bad)?,
+                        });
+                    }
                     self.apply_insert(&name, &values)?;
                 }
                 OP_UPDATE => {

@@ -2,26 +2,31 @@
 //!
 //! Much of what such an insert costs needs nothing but the insert:
 //! cutting its texts into words, where its table has a full-text index,
-//! and putting its JSON documents into their stored order. Done under
-//! the database's one turn to write, as every other part of the insert
-//! must be, each kept every other writer waiting: cutting for a tenth of
-//! a second per megabyte, ordering documents for about as long again as
-//! storing them. So both are done here first, on the connection's own
-//! thread, beside whoever has the turn; several connections that load at
-//! once then work on as many cores, and take turns only to store rows.
-//! The turn takes the documents into the rows it stores rather than copy
-//! them, and the insert is let go of only once the turn is over.
+//! and putting its JSON documents into their stored order, and the large
+//! ones into the bytes they are stored as, packed. Done under the
+//! database's one turn to write, as every other part of the insert must
+//! be, each kept every other writer waiting: cutting for a tenth of a
+//! second per megabyte, ordering documents for about as long again as
+//! storing them, and making and packing a statement of a hundred
+//! documents of 8 kB for 5.6 ms of the 8.6 its turn took. So all of it
+//! is done here first, on the connection's own thread, beside whoever
+//! has the turn; several connections that load at once then work on as
+//! many cores, and take turns only to store rows. The turn takes the
+//! documents into the rows it stores rather than copy them, and the
+//! insert is let go of only once the turn is over.
 //!
 //! The words are used for a row only if the row's text, when it is
 //! written, is the text they were cut from (`fts::RowAhead`): what was
-//! cut ahead can save work, never decide what is stored. Ordering a
-//! document ahead decides nothing either: a document is stored in that
-//! order whenever it is stored, and is stored nowhere else.
+//! cut ahead can save work, never decide what is stored. Making a
+//! document ready ahead decides nothing either: a document is stored in
+//! that order, as those bytes, whenever it is stored, and is stored
+//! nowhere else; its bytes are taken only for the column it is the value
+//! of, and its packed bytes only for a column of those very bytes.
 
 use database_engine::fts;
+use database_engine::write::{documents_ahead, Ahead, Documents};
 use database_protocol::expr::Expr;
 use database_protocol::query::Insert;
-use database_protocol::value::store_json;
 
 use super::*;
 
@@ -31,21 +36,9 @@ fn gives_json(insert: &Insert) -> bool {
     rows.iter().flatten().any(|e| matches!(e, Expr::Value(Value::Json(_))))
 }
 
-/// Puts each JSON document `insert` gives as it is into its stored
-/// form, which storing it would otherwise do. A document nested deeper
-/// than may be stored is left for storing to refuse.
-fn order_json(insert: &mut Insert) {
-    let InsertSource::Values(rows) = &mut insert.source else { return };
-    for e in rows.iter_mut().flatten() {
-        if let Expr::Value(Value::Json(json)) = e {
-            let _ = store_json(json);
-        }
-    }
-}
-
 /// The statement, with its turn held: begun, run and committed as far as
 /// the log. Returns as `lone_write` does.
-fn write(db: &As, insert: &mut Insert, ahead: Option<&fts::Ahead>, deadline: Option<Instant>, wait: Duration) -> (DbResult<Vec<Response>>, u64, Read) {
+fn write(db: &As, insert: &mut Insert, ahead: Ahead, deadline: Option<Instant>, wait: Duration) -> (DbResult<Vec<Response>>, u64, Read) {
     let mut txn = match begin_write(db, wait, false) {
         Ok(txn) => txn,
         Err(e) => return (Err(e), 0, Read::default()),
@@ -90,24 +83,24 @@ impl Session {
         // Described only where slow statements are logged at all.
         let described = self.state.config.slow_statement.map(|_| shape(&request, self.state.config.plan));
         let Request::Insert(mut insert) = *request else { unreachable!("seen above to be an insert") };
-        in_place(|| order_json(&mut insert));
+        let documents = in_place(|| documents_ahead(&mut insert));
         self.read = Read::default();
         // Behind a pointer: every request passes through here, and all
         // but a bulk load's would otherwise be given room for one.
-        let answer = Box::pin(self.loaded(db, insert, ahead, deadline)).await;
+        let answer = Box::pin(self.loaded(db, insert, ahead, documents, deadline)).await;
         self.slow(started, || described.unwrap_or_default());
         Ok(answer.unwrap_or_else(|e| vec![Response::Error(e)]))
     }
 
-    async fn loaded(&mut self, db: As, mut insert: Insert, ahead: Option<fts::Ahead>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+    async fn loaded(&mut self, db: As, mut insert: Insert, words: Option<fts::Ahead>, documents: Option<Documents>, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let wait = self.state.config.lock_wait;
         let turn = self.turn(wait).await?;
         let writing = db.clone();
-        // The insert and its words come back with the outcome, to be
-        // taken apart here and not while the turn is held.
+        // The insert and what was made of it come back with the outcome,
+        // to be taken apart here and not while the turn is held.
         let ((result, version, read), _insert, _ahead) = in_place(move || {
-            let outcome = write(&writing, &mut insert, ahead.as_ref(), deadline, wait);
-            (outcome, insert, ahead)
+            let outcome = write(&writing, &mut insert, Ahead { words: words.as_ref(), documents: documents.as_ref() }, deadline, wait);
+            (outcome, insert, (words, documents))
         });
         drop(turn);
         self.read = read;

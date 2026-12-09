@@ -546,8 +546,10 @@ A `Value` is a `u8` tag and its body:
   with scale `s`.
 - **json** travels as text. What a `json` column returns is the stored
   form, in which object keys are ordered by length, then by bytes, and
-  no key appears twice. A JSON number that is not an integer of 64 bits
-  is a double.
+  no key appears twice (of a key written twice, the last value). The
+  server puts JSON it is sent in that form as it parses it, so a JSON
+  value it returns without storing it is in that form too. A JSON
+  number that is not an integer of 64 bits is a double.
 - A **timestamp** has the range of a signed 64-bit count of
   microseconds, about 292,000 years either side of 1970; a **date**, of
   a signed 32-bit count of days. Both go beyond what most languages'

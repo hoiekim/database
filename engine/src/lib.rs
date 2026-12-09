@@ -14,6 +14,7 @@ pub mod exec;
 pub mod fts;
 pub mod keys;
 mod near;
+pub mod pack;
 pub mod page;
 pub mod plan;
 pub mod row;

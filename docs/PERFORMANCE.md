@@ -1852,8 +1852,9 @@ day, it did the 12,002 rows a second above.
 
 ### What is left
 
-- **Held in the process, on the continuous build's machine**, at 0.62×
-  SQLite's rate and 2.63× its 99th percentile. There its median
+- **Held in the process, on the continuous build's machine**, before
+  the packing below, at 0.62× SQLite's rate and 2.63× its 99th
+  percentile. There its median
   statement took 24 ms against SQLite's 17, and its 95th percentile
   82 ms against 40: what it loses is in its slowest tenth of
   statements. Its CPU for a statement is 1.5× SQLite's there, less
@@ -1911,7 +1912,8 @@ day, it did the 12,002 rows a second above.
   cut before it, so that the turn only copies them, which changes what
   the engine is handed for a row; a row fitted without copying the
   values it moves out of it; and an object put in order without
-  making its map again, which `serde_json`'s map does not offer.
+  making its map again, which `serde_json`'s map does not offer. The
+  first is done, and the last for documents the server parses, below.
 
 ### What it cost
 
@@ -1932,6 +1934,72 @@ each, 1.17× and 1.19× of Postgres now, 1.19× and 1.08× before, at
 transfers, the bulk load of the mails (three runs: 23.1 statements a
 second, against 22.5, at 83 ms of CPU a statement both ways), the
 count and the search.
+
+### Documents packed, and made before their turn
+
+What was left above, taken further:
+
+- **Bytes.** The database wrote half as much again as SQLite for the
+  same documents, and on a disk limited to 200 MB a second (Linux's
+  `blkio` throttle, on the 4-core machine) it lost to SQLite by what
+  the extra bytes took to write. A large document is now kept packed
+  (`docs/DESIGN.md`, "Rows"), and logged packed, so the log and the
+  archive shrink with the data file: the disk counts 366 to 369 MB
+  written in a run, where it counted 776 before and counts 506 for
+  SQLite (two runs of each). The documents pack to about two fifths.
+- **Packing costs time, and the turn is where every writer waits.**
+  Packed in the turn, the database held in the process did about
+  10,000 rows a second where it did 12,000 without packing. So the
+  route a large insert takes (`server/src/session/load.rs`) now also
+  writes each document as it is stored, and packs it, on the
+  connection's own thread before the turn (`write::documents_ahead`).
+  The turn takes those bytes for a row only where the row's value is
+  the document they were made of (`row::Ready`): what was made ahead
+  saves work, and decides nothing. Timed inside the server, making
+  and packing a statement's documents had taken 5.6 ms of the 8.6 its
+  turn took.
+- **Parsed, then put in order.** Through the server, each document
+  was parsed into `serde_json`'s value as it arrived and then put in
+  stored order, which made every object whose keys were out of order
+  a second time. Each object's entries are now sorted before its map
+  is made, and its depth checked on the same walk
+  (`value::parse_stored_json`). A hundred of the benchmark's documents
+  take 3.9 ms to parse so, against 5.5 ms to parse, check and order
+  them (one thread, the server's allocator); in the server, the work
+  before a statement's turn went from 8.2 to 5.5 ms. JSON the server
+  parses is in stored order whether it is stored or not
+  (`docs/PROTOCOL.md`). The database held in the process is handed
+  its documents as values, in the order they were made, and still
+  puts each in order before the turn.
+
+Three rounds of the four targets on the 4-core machine, the disk not
+throttled, each round the server and Postgres in one benchmark and
+the two held in the process each in one of its own; medians, and the
+range of rows a second:
+
+| | rows a second | MB/s of JSON | p50 | p95 | p99 | longest | CPU a statement |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| this, server | 8,788 (7,958-9,083) | 75.3 | 41.9 ms | 76.1 ms | 91.4 ms | 115.7 ms | 21.4 ms |
+| Postgres 16 | 8,068 (7,801-8,257) | 69.2 | 48.8 ms | 67.6 ms | 88.8 ms | 96.2 ms | 26.5 ms |
+| this, embedded | 18,310 (17,196-18,608) | 157.0 | 19.8 ms | 35.3 ms | 48.9 ms | 57.3 ms | 16.8 ms |
+| SQLite, one write connection | 13,344 (12,911-14,029) | 114.4 | 29.7 ms | 37.0 ms | 54.0 ms | 57.4 ms | 11.7 ms |
+
+| Ratio of medians | rows a second | p99 | CPU a statement |
+|---|---:|---:|---:|
+| this, server ÷ Postgres | 1.09× | 1.03× | 0.81× |
+| this, embedded ÷ SQLite | 1.37× | 0.91× | 1.44× |
+
+Held in the process, the database is now ahead of SQLite in rows a
+second and at the 99th percentile on this machine. The server is a
+tenth ahead of Postgres in rows a second, and level with it at the
+99th percentile.
+
+What it cost: `serde_core`, the traits `serde_json` is built on, is
+named as a dependency of the protocol's crate, and was in every build
+already. The `database` binary is 3,255,392 bytes, 34,136 more than
+before (1.1%), and an idle server holds 4.69 MB against 4.58 MB, the
+medians of five starts of each, which differ from start to start by
+more than that (4.46 to 4.78 MB).
 
 ## What TLS costs
 

@@ -676,3 +676,48 @@ fn a_dump_restores_to_the_same_rows() {
     }
     assert_eq!(engine.names(), ["test"]);
 }
+
+#[test]
+fn documents_are_logged_packed_and_come_back_whole_from_the_log() {
+    use database_protocol::message::Ddl;
+    use database_protocol::schema::{ColumnDef, TableDef};
+    use database_protocol::value::Type;
+    use hoie_database_engine::db::Options;
+    use serde_json::json;
+
+    // No checkpoint comes: what is committed is in the log alone.
+    let options = || EngineOptions { db: Options { checkpoint_bytes: u64::MAX, ..options().db }, ..options() };
+    let vfs = MemVfs::new();
+    let engine = try_open_with(&vfs, options()).unwrap();
+    let db = engine.create_database("docs").unwrap();
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    txn.ddl(&Ddl::CreateTable { def: TableDef::new("docs").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("doc", Type::Json)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+    txn.commit().unwrap();
+
+    // Documents of about 10 kB, as an editor saves them.
+    let mut rng = Rng::new(3);
+    let mut text = || (0..30).map(|_| format!("term{}", rng.below(2_000))).collect::<Vec<_>>().join(" ");
+    let docs: Vec<serde_json::Value> = (0..20).map(|n| json!({"title": format!("notes {n}"), "blocks": (0..40).map(|b| json!({"type": "paragraph", "id": format!("blk-{b}"), "text": text()})).collect::<Vec<_>>()})).collect();
+    let (_, before) = db.log_position();
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    for (n, doc) in docs.iter().enumerate() {
+        txn.insert(&Insert::into("docs").set("id", n as i64).set("doc", Value::Json(doc.clone())), None).unwrap();
+    }
+    txn.commit().unwrap();
+    let (_, after) = db.log_position();
+    let given: usize = docs.iter().map(|doc| doc.to_string().len()).sum();
+    assert!((after - before) as usize * 2 < given, "{} bytes of log for {given} bytes of documents", after - before);
+
+    // The process dies: the documents are read again from the log.
+    let image = vfs.snapshot();
+    drop(db);
+    drop(engine);
+    let recovered = try_open_with(&image, options()).unwrap();
+    let db = recovered.database("docs").unwrap();
+    let rows = db.begin_read().query(&Query::table("docs"), None).unwrap().rows;
+    assert_eq!(rows.len(), docs.len());
+    for (n, (row, doc)) in rows.iter().zip(&docs).enumerate() {
+        assert_eq!(row[1], Value::Json(doc.clone()), "document {n}");
+    }
+    db.check().unwrap();
+}

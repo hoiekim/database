@@ -1424,8 +1424,12 @@ impl Database {
                 let row = Row::parse(value.to_vec())?;
                 for i in 0..row.stored() {
                     let Some(b) = row.blob(i) else { continue };
-                    if blob_bytes.insert(b.id, b.len).is_some() {
+                    if blob_bytes.insert(b.id, b.stored()).is_some() {
                         return Err(Error::corrupt(format!("large value {} of table {:?} belongs to two rows", b.id, table.name)));
+                    }
+                    // A packed value unpacks to its length, and is a value.
+                    if b.packed.is_some() {
+                        row.value(pages, table.blobs, i)?;
                     }
                     // The start a row keeps of a value is the value's.
                     if let Some((start, _)) = row.kept_start(i) {
@@ -1740,9 +1744,9 @@ impl WriteTxn {
     }
 
     /// `insert`, for an insert that is the caller's to take apart, and
-    /// whose texts may have been cut into words before the transaction
-    /// began (`fts::cut_ahead`): see `Tx::insert_taking`.
-    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: Option<&crate::fts::Ahead>, deadline: Option<Instant>) -> Result<RowSet> {
+    /// of which some may have been made before the transaction began
+    /// (`write::Ahead`): see `Tx::insert_taking`.
+    pub fn insert_taking(&mut self, ins: &mut Insert, ahead: crate::write::Ahead, deadline: Option<Instant>) -> Result<RowSet> {
         self.run(deadline, |tx| tx.insert_taking(ins, ahead))
     }
 
@@ -2337,7 +2341,7 @@ mod tests {
         let each = |insert: Insert| {
             let mut taken = rows(&insert, "taken");
             let mut txn = db.begin_write(wait, false).unwrap();
-            let by_taking = txn.insert_taking(&mut taken, None, None).unwrap();
+            let by_taking = txn.insert_taking(&mut taken, crate::write::Ahead::default(), None).unwrap();
             let by_reading = txn.insert(&rows(&insert, "read"), None).unwrap();
             txn.commit().unwrap();
             assert_eq!((by_taking.affected, &by_taking.rows), (by_reading.affected, &by_reading.rows));

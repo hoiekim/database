@@ -48,7 +48,7 @@ that is left out.
 | R-T3 | Timestamps to the microsecond, compared and paginated exactly (rows stamped by one statement are found again by equal timestamps) | `Value::Timestamp`, microseconds since the epoch |
 | R-T4 | Calendar dates; date and timestamp text read by the server, an impossible day refused | `Value::Date`; text is parsed when written to a date or timestamp column |
 | R-T5 | Exact decimals for money: `NUMERIC(15,2)` and `(15,6)`, rounded to scale on write, overflow refused, compared exactly (`a.amount = -b.amount`), accepted from floats | `Type::decimal(p, s)`; floats convert through 15 significant digits, as Postgres does |
-| R-T6 | JSON documents stored whole and returned with object keys in Postgres' `jsonb` order (by length, then bytes), so that responses built from them do not change | `Value::Json`, put in that order when stored |
+| R-T6 | JSON documents stored whole and returned with object keys in Postgres' `jsonb` order (by length, then bytes), so that responses built from them do not change | `Value::Json`, put in that order when parsed and when stored |
 | R-T7 | Ordered lists of text or uuids | `Value::List`, `Type::list(..)` |
 | R-T8 | Large text: bodies of many megabytes, whose length, first few hundred characters, and byte or character ranges are read without loading the rest | Large values live outside the row; `octet_length`, `left`, `substr`, `substr_bytes` read only the pages they need |
 | R-T9 | SQL's NULL: three-valued logic under `NOT`, `IS DISTINCT FROM`, unique indexes that allow many NULLs | Expressions evaluate as SQL does; NULL is not a key in a unique index |

@@ -1601,7 +1601,7 @@ mod tests {
             for keep in [1usize, 2, 3, 4, 5, 64, 99, 100, 101, 256, 1_024] {
                 let mut p = MemPages::new();
                 let mut cols = vec![crate::row::encode_value(&Value::Int(1)), crate::row::encode_value(&Value::Text(text.clone()))];
-                crate::row::fit(&mut p, &mut cols, 1_500, &mut NO_PAGE.clone(), &mut 1, &|_| keep).unwrap();
+                crate::row::fit(&mut p, &mut cols, 1_500, &mut NO_PAGE.clone(), &mut 1, &|_| keep, &[]).unwrap();
                 let row = Row::parse(crate::row::assemble(&cols)).unwrap();
                 // What is kept is the text's start, cut after a whole
                 // character: as many bytes as asked, or up to three fewer.
@@ -1635,7 +1635,7 @@ mod tests {
         // kept, have no start to answer from.
         let mut p = MemPages::new();
         let mut cols = vec![crate::row::encode_value(&Value::Text("short".into())), crate::row::encode_value(&Value::Text("y".repeat(9_000)))];
-        crate::row::fit(&mut p, &mut cols, 1_500, &mut NO_PAGE.clone(), &mut 1, &|_| 0).unwrap();
+        crate::row::fit(&mut p, &mut cols, 1_500, &mut NO_PAGE.clone(), &mut 1, &|_| 0, &[]).unwrap();
         let row = Row::parse(crate::row::assemble(&cols)).unwrap();
         for (i, n) in [(0, 1), (1, 1), (2, 0)] {
             assert!(kept_chars(kept_of(&row, i), n).is_none() && kept_ascii(kept_of(&row, i), n).is_none());
@@ -1714,7 +1714,7 @@ mod tests {
         for (n, body) in bodies.iter().enumerate() {
             let mut cols = vec![crate::row::encode_value(&Value::Int(n as i64)), crate::row::encode_value(body), crate::row::encode_value(&Value::Bytes(vec![7; 2_000]))];
             let keep = |i: usize| if n == 3 { 0 } else { table.keep_start(i) };
-            crate::row::fit(&mut p, &mut cols, 1_200, &mut blobs, &mut next_blob, &keep).unwrap();
+            crate::row::fit(&mut p, &mut cols, 1_200, &mut blobs, &mut next_blob, &keep, &[]).unwrap();
             rows.push(Row::parse(crate::row::assemble(&cols)).unwrap());
         }
         table.blobs = blobs;

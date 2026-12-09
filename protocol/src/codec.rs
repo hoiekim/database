@@ -114,6 +114,10 @@ impl<'a> Reader<'a> {
     pub fn position(&self) -> usize {
         self.pos
     }
+    /// The next byte, left to be read.
+    pub fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
     fn take(&mut self, n: usize) -> DbResult<&'a [u8]> {
         if self.remaining() < n {
             return Err(malformed("ends early"));
@@ -322,13 +326,12 @@ pub fn get_value_tagged(r: &mut Reader, tag: u8) -> DbResult<Value> {
     })
 }
 
-/// Parses JSON, refusing what nests deeper than `MAX_JSON_DEPTH`: the
-/// same limit every other way of making a JSON value keeps, so that what
-/// can be stored can always be read back.
+/// Parses JSON into the form it is stored in (`value::store_json`),
+/// refusing what nests deeper than `MAX_JSON_DEPTH`: the same limit every
+/// other way of making a JSON value keeps, so that what can be stored can
+/// always be read back.
 pub fn parse_json(text: &[u8]) -> DbResult<serde_json::Value> {
-    let json: serde_json::Value = serde_json::from_slice(text).map_err(|e| DbError::new(ErrorCode::InvalidRequest, format!("invalid JSON: {e}")))?;
-    crate::value::check_json_depth(&json)?;
-    Ok(json)
+    crate::value::parse_stored_json(text)
 }
 
 pub fn put_type(w: &mut Writer, t: &Type) {

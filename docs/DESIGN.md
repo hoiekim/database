@@ -209,6 +209,18 @@ the length; `left` and `substr_bytes` read only the chunks they need. A
 column added to a table with rows is not written to them: a row shorter
 than the table's column list reads the new column's fill value.
 
+A large JSON document is **packed** where that makes it an eighth
+smaller or more (`pack.rs`): LZ77 as LZ4 does it, each run of four
+bytes or more that occurred in the last 64 kB replaced by how far back
+it was and how long it is. A document's keys repeat, and so do its
+words: the benchmark's documents of 9 kB pack to about two fifths. The
+reference to a packed value has a tag of its own and carries the bytes
+it takes in the tree beside its length, so a row stored before reads
+as it did. A packed value is read whole and unpacked, as a document is
+read whole anyway, to be parsed. A text is never packed: `left`,
+`substr_bytes` and a start kept in the row (below) read only the bytes
+they need of it, which a packed value could not give them.
+
 Reading the start of a large value is still a second descent, of the
 tree of large values, for every row: a page of mails with a preview of
 each body made fifty. A column can ask to **keep the start in the row**
@@ -268,6 +280,11 @@ the disk fails"). A file that never gets a record has no link.
 
 Tables marked `volatile` (Postgres' `UNLOGGED`) are not logged; they are
 emptied on recovery. Their commits need no fsync.
+
+A row inserted with a packed document is logged with the document as
+it was stored, packed, in a record of its own kind that recovery
+unpacks into the same row. The log, and the archive that copies it,
+are then smaller by as much as the data file is.
 
 A log that is kept in an archive (see "The archive") **stamps** its
 records: each begins with a byte no change begins with and the time of
@@ -995,13 +1012,16 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
 - Anything else, and every delete not by key, for what it may cascade
   to, takes the turn itself and runs on a thread of its own.
 - An **insert of more than 8 rows, or of more than 64 KiB**, that is
-  its own transaction, into a table with a full-text index, first has
-  its texts cut into words on the connection's own thread, beside
-  whoever has the turn (`session/load.rs`). An upsert is one of these:
-  its rows that are written as they were sent use the words cut ahead.
-  Several connections that load at once then cut
-  on as many cores, and take turns only to store rows and the words
-  already cut.
+  its own transaction, into a table with a full-text index or of JSON
+  documents, first has its texts cut into words, and its documents put
+  in stored order, written as they are stored and packed, on the
+  connection's own thread, beside whoever has the turn
+  (`session/load.rs`). An upsert is one of these: its rows that are
+  written as they were sent use the words cut ahead. Several
+  connections that load at once then do that work on as many cores,
+  and take turns only to store rows, the words already cut and the
+  documents already made. What was made ahead is used for a row only
+  where the row's value is what it was made of.
 - An **optimistic transaction** is a fork (see "Transactions"): its
   statements run without the turn, and the connection keeps each
   request with a digest of its answer and what it drew. Its commit is a
