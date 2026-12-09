@@ -2705,14 +2705,69 @@ judging by the median of all three runs so neither a single VM blip nor a
 single lucky retry decides the result. `.github/workflows/bench.yml` runs
 this guard on the pull request of a release (one that raises the
 workspace's version), on a pull request labelled `bench`, and each night
-on `main`. On any other pull request it is skipped: the half hour it
-takes, and a shared machine's noise, are not spent on every change, and
-what a change costs is found by the night's run or by the release's,
+on `main`. On any other pull request it is skipped: the ten minutes
+it takes, and a shared machine's noise, are not spent on every change,
+and what a change costs is found by the night's run or by the release's,
 not by the change's own. A change to `bench/thresholds.json`, or one
 whose cost is in question, is labelled `bench` to be measured itself.
 A night's run that does not pass says so to a Discord channel, if the
 repository has that channel's webhook as the secret
 `DISCORD_WEBHOOK_URL`.
+
+Each floor and ceiling against a rival stands within a quarter of the
+worst the continuous build's machine measured in the runs it passed
+(34 of the embedded engine's and the server's suites, 18 of the
+cluster's, 14 of rqlite's): a floor no lower than three quarters of the
+least ratio, a ceiling no higher than 1.25 times the most, and each
+footprint no higher than 1.25 times the most measured. None was moved
+further from what it held before. Three are left wider: Postgres's
+full-text search, whose own rate went from 84 to 2,090 searches a
+second from one run to another; the bulk insert of JSON documents,
+which seven runs are too few to hold closer; and a first connection
+to a cluster, for the reason given with it below. They are not
+closer because the machines the build is given differ: set a tenth past
+the worst of 32 runs, three of them failed in the next two, and the
+server's own CPU for an unlogged upsert took 19 to 28 µs from one run
+to another, Postgres's 24 to 46.
+
+So a ratio to a rival cannot show a change of ours much smaller than
+how much that ratio moves from one machine to the next: the unlogged
+upsert's CPU was 0.44 to 1.15 of Postgres's in runs of code that
+passed, and a ceiling that holds all of them holds a change that takes
+half as much CPU again. Two builds run in turn on one machine move far
+less: in two runs of the comparison below on the continuous build's
+machine, each workload it holds stayed within 0.82 and 1.20 of the
+other build, and within 0.89 and 1.07 where the two were of the same
+source. So the guard also measures the
+embedded engine and the server against themselves as an earlier commit
+built them (`--base-binary` and `--base-bench`), each run by its own
+build's benchmark: the pull request of a release against the release
+before it, any other pull request against the branch it is for, and
+the night's run against `main` as it was a day before, which a night
+after a day of no merges does not repeat (`bench/base_commit.sh`). The
+two run in turn, three rounds, which goes first alternating from round
+to round so that a machine that slows or speeds over the run favours
+neither, and each workload is judged by the median of its rounds'
+ratios, this build's over the base's, against the `against_base` floor
+on the rate and ceiling on the CPU an operation in
+`bench/thresholds.json`; one that breaches runs two rounds more, and is
+judged by the median of the five. A limit that cannot be told from the
+noise is null there: the CPU of the embedded engine's lookup and
+insert on one connection, which is two to five of the 10 ms ticks the
+kernel counts CPU in, and both limits of two of the server's workloads
+on one connection, which run in one of two ways from one run to the
+next, whichever build it is: the durable insert, at about 13,500 a
+second on the continuous build's disk or about 5,000, and the session
+lookup, its middle request taking 13 to 15 µs or 31 to 37 µs. Two are
+wider, for a round in four that lands far from the others in either
+build: the full-text search (0.5 and 2.0), which fell
+to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
+it finds its index merged or not, and the CPU of the transfer all into
+one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
+A workload the base's thresholds do not name is new, and is not
+measured against it. A change to what a
+workload does is measured as a change in how fast it is done: one that
+means to change it renames it.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with
@@ -2723,15 +2778,16 @@ adds to a request, and to a first connection:
 | | on its own | through a cluster's router | ratio | floor |
 |---|---:|---:|---:|---:|
 | Session lookup, 1 connection | 23,219 /s | 13,926 /s | 0.60 | 0.37 |
-| Session lookup, 16 connections | 111,409 /s | 82,226 /s | 0.74 | 0.40 |
+| Session lookup, 16 connections | 111,409 /s | 82,226 /s | 0.74 | 0.42 |
 | Durable insert, 16 connections | 24,181 /s | 23,071 /s | 0.95 | 0.65 |
 | A connection, to the first row read | 0.18 ms | 7.0 ms | 0.03 | 0.004 |
 
 One run of `bench/guard.py --suites cluster` on the 4-core machine of
-"What a cluster costs". The floors are seven tenths of what the
+"What a cluster costs". The floors were seven tenths of what the
 continuous build's own machine measured, where they are enforced and
 where the router costs a lookup more than it does here (0.53 and 0.57
-on one and on sixteen connections). The last row is a connection to a database that
+on one and on sixteen connections); the one on sixteen is now three
+quarters of the least of 18 runs there, 0.57. The last row is a connection to a database that
 is there, against one to a database that was let go a moment before and
 is woken from the file its server kept: the wake the cluster was built
 to make cheap. Its floor is wide, since a wake is three records written
@@ -2744,18 +2800,19 @@ less than: a single node of rqlite 10.8.1, fetched by the continuous
 build and checked against the hash of the file that was measured by
 hand, on the six workloads the SQLite family runs
 (`--suites rqlite`). What is held is what the cluster's server takes,
-under ceilings that are themselves under what rqlite took (12 MB idle
-against its 26.8, 22 MB at most against its 66.5, 8 MB of data
+under ceilings that are themselves under what rqlite took (3.4 MB idle
+against its 26.8, 19.2 MB at most against its 66.5, 8 MB of data
 against its 10.4), its CPU for the run against rqlite's (0.28 of
 it at most, and a ceiling on each workload of several connections), and its speed on each workload against rqlite's: floors
 of seven tenths of what was measured, 1.6 to 2.3 times rqlite on
-lookups and inserts, 0.7 on the transfer, where the two are level, and 0.21 on the contended
+lookups and inserts, 0.71 on the transfer, where the two are level, and 0.21 on the contended
 transfer, which rqlite wins and is held to no worse. Each floor is
 set from the lower of two measurements, the one made by hand and the
 suite's first run on the continuous build's machine, which found
 15.2 MB at most, 6.3 MB of data, 0.24 of rqlite's CPU, and ratios of
-2.80, 4.23, 2.65, 3.04, 1.17 and 0.30 in the workloads' order. The
-router's memory is not in it: the benchmark measures one process of
+2.80, 4.23, 2.65, 3.04, 1.17 and 0.30 in the workloads' order; the
+transfer's was raised since to three quarters of the least of 14 runs
+there, 0.95. The router's memory is not in it: the benchmark measures one process of
 each.
 
 The CPU ceilings of these two suites stand at 1.15 times what was

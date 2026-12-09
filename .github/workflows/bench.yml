@@ -23,6 +23,13 @@ name: bench
 # without letting a single lucky retry mask a real regression. Run with
 # mode=report via workflow_dispatch to print measurements and suggested
 # thresholds without failing the job.
+#
+# A rival's ratio does not show a change of ours that is small beside how
+# far ahead of it we are, or beside how much it varies: the embedded
+# engine and the server are also measured against themselves as an
+# earlier commit built them (bench/base_commit.sh says which), the two in
+# turn on this one machine, and held to the `against_base` floors and
+# ceilings of the same file.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -37,6 +44,10 @@ on:
         options:
           - check
           - report
+      base:
+        description: "A commit, branch or tag to measure this build against, instead of the one bench/base_commit.sh chooses"
+        type: string
+        default: ""
 
 concurrency:
   group: bench-${{ github.ref }}
@@ -92,9 +103,12 @@ jobs:
     # Pin Ubuntu 24.04 so Postgres 16 stays fixed alongside the calibrated
     # thresholds rather than shifting silently when ubuntu-latest moves.
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
+      # Every branch and tag, among which the base is.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install Postgres 16 if needed
         shell: bash
         run: |
@@ -122,6 +136,45 @@ jobs:
       - name: Test guard script
         shell: bash
         run: python3 -m unittest discover -s bench -p 'test_*.py' -v
+      - name: Choose the base
+        id: base
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          ASKED: ${{ inputs.base }}
+        run: |
+          # A commit asked for may be on no branch: a pull request's, once
+          # it is merged and its branch is gone. A branch asked for is
+          # here as the remote's (see bench/base_commit.sh).
+          if [ -n "$ASKED" ] && ! git cat-file -e "$ASKED^{commit}" 2>/dev/null && ! git cat-file -e "refs/remotes/origin/$ASKED^{commit}" 2>/dev/null; then
+            git fetch --no-tags --quiet origin "$ASKED"
+          fi
+          base=$(bench/base_commit.sh "$EVENT" "$ASKED")
+          if [ -z "$base" ]; then
+            echo "Nothing is measured against an earlier build: \`main\` is as it was a day ago." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          commit=$(sed -n 1p <<< "$base")
+          label="$(sed -n 2p <<< "$base") (${commit:0:7})"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "This build is measured against $label as well." >> "$GITHUB_STEP_SUMMARY"
+      # Built first, in a worktree of its own and into the same target
+      # directory, so that what the two have in common is built once and
+      # the binaries left in target/release are this build's.
+      - name: Build the base
+        if: steps.base.outputs.commit != ''
+        shell: bash
+        env:
+          BASE: ${{ steps.base.outputs.commit }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p hoie-database)
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p database-bench --features sqlite)
+          mkdir -p "$RUNNER_TEMP/base-bin"
+          cp target/release/database target/release/bench "$RUNNER_TEMP/base-bin/"
+          git show "$BASE:bench/thresholds.json" > "$RUNNER_TEMP/base-bin/thresholds.json"
       - name: Build release binaries
         shell: bash
         run: |
@@ -136,8 +189,19 @@ jobs:
         shell: bash
         env:
           MODE: ${{ inputs.mode || 'check' }}
+          BASE: ${{ steps.base.outputs.commit }}
+          BASE_LABEL: ${{ steps.base.outputs.label }}
         run: |
           export USER="${USER:-$(id -un)}"
+          against=()
+          if [ -n "$BASE" ]; then
+            against=(
+              --base-binary "$RUNNER_TEMP/base-bin/database"
+              --base-bench "$RUNNER_TEMP/base-bin/bench"
+              --base-thresholds "$RUNNER_TEMP/base-bin/thresholds.json"
+              --base-label "$BASE_LABEL"
+            )
+          fi
           python3 bench/guard.py \
             --binary target/release/database \
             --cluster-binary target/release/database-cluster \
@@ -146,7 +210,8 @@ jobs:
             --thresholds bench/thresholds.json \
             --out-dir "$RUNNER_TEMP/bench-guard" \
             --summary "$GITHUB_STEP_SUMMARY" \
-            --mode "$MODE"
+            --mode "$MODE" \
+            "${against[@]}"
       - name: Upload benchmark results
         if: always()
         uses: actions/upload-artifact@v4
