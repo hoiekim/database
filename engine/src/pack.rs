@@ -22,6 +22,8 @@
 //! end after them. Whoever keeps a packed value keeps its length beside
 //! it, and unpacking checks that it comes to exactly that.
 
+use std::cell::RefCell;
+
 /// The shortest repeat worth its three bytes.
 const MIN_REPEAT: usize = 4;
 /// The farthest back a repeat can begin.
@@ -74,18 +76,54 @@ fn put_literals(out: &mut Vec<u8>, token: u8, literals: &[u8]) {
     out.extend_from_slice(literals);
 }
 
+/// The table of where each four bytes were last seen, kept by a thread
+/// from one value to the next. A table of 64 kB made for each value is
+/// fresh memory whenever the thread's heap has just grown, as it does
+/// while a bulk load starts, and then every page of it is faulted in
+/// twice, read and then written: that took longer than the packing.
+struct Seen {
+    table: Vec<u32>,
+    /// What every place written so far is above. A value's places are
+    /// kept as `base` plus the place plus 1, so a slot left by an
+    /// earlier value is none, and the table is not cleared between
+    /// values.
+    base: u32,
+}
+
+thread_local! {
+    static SEEN: RefCell<Seen> = const { RefCell::new(Seen { table: Vec::new(), base: 0 }) };
+}
+
 /// `data` packed, if that takes `limit` bytes at most: packing stops as
 /// soon as it would take more.
 pub fn pack(data: &[u8], limit: usize) -> Option<Vec<u8>> {
-    // Places are kept one up, in 32 bits, so that 0 is none.
+    // Places are kept in 32 bits.
     if data.len() >= u32::MAX as usize {
         return None;
     }
-    let mut out = Vec::with_capacity(limit.min(data.len()) + 16);
-    // A slot for every place up to 16,384, so that a short value clears
-    // a short table.
+    // A slot for every place up to 16,384, so that a short value uses a
+    // short stretch of the table.
     let bits = (usize::BITS - data.len().leading_zeros()).clamp(8, 14);
-    let mut table = vec![0u32; 1 << bits];
+    SEEN.with_borrow_mut(|seen| {
+        if seen.table.len() < 1 << bits {
+            seen.table.resize(1 << bits, 0);
+        }
+        // This value's places, and the base after them, are to fit in 32
+        // bits: if they would not, the table starts again.
+        if data.len() >= (u32::MAX - seen.base) as usize {
+            seen.table.fill(0);
+            seen.base = 0;
+        }
+        let base = seen.base;
+        seen.base += data.len() as u32 + 1;
+        pack_with(data, limit, &mut seen.table[..1 << bits], bits, base)
+    })
+}
+
+/// `pack`, with a table of `1 << bits` slots whose places are kept above
+/// `base`.
+fn pack_with(data: &[u8], limit: usize, table: &mut [u32], bits: u32, base: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(limit.min(data.len()) + 16);
     let mut anchor = 0;
     let mut at = 0;
     // Past a long stretch with no repeat, places are looked at further
@@ -94,8 +132,9 @@ pub fn pack(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     while at + MIN_REPEAT <= data.len() {
         let word = read_u32(data, at);
         let slot = &mut table[hash(word, bits)];
-        let seen = *slot as usize;
-        *slot = at as u32 + 1;
+        // One up from the place, 0 for none.
+        let seen = slot.saturating_sub(base) as usize;
+        *slot = base + at as u32 + 1;
         if seen > 0 && at - (seen - 1) <= WINDOW && read_u32(data, seen - 1) == word {
             let (mut from, mut start) = (seen - 1, at);
             let mut len = MIN_REPEAT + common(data, from + MIN_REPEAT, at + MIN_REPEAT);
@@ -116,7 +155,7 @@ pub fn pack(data: &[u8], limit: usize) -> Option<Vec<u8>> {
             misses = 0;
             // The repeat's end is where the next one most often begins.
             if at + MIN_REPEAT <= data.len() && at >= 2 {
-                table[hash(read_u32(data, at - 2), bits)] = (at - 2) as u32 + 1;
+                table[hash(read_u32(data, at - 2), bits)] = base + (at - 2) as u32 + 1;
             }
             continue;
         }
@@ -248,6 +287,27 @@ mod tests {
     fn text_made_of_a_vocabulary_packs_to_less_than_half() {
         let data = prose(&mut Rng::new(9), 1000);
         assert!(round_trip(&data).len() * 2 < data.len());
+    }
+
+    #[test]
+    fn a_value_packs_to_the_same_bytes_whatever_the_thread_packed_before_it() {
+        let mut rng = Rng::new(11);
+        let (short, long) = (prose(&mut rng, 1000), prose(&mut rng, 6000));
+        let alone = std::thread::scope(|s| s.spawn(|| round_trip(&short)).join().unwrap());
+        round_trip(&long);
+        assert_eq!(round_trip(&short), alone);
+    }
+
+    #[test]
+    fn a_value_whose_places_would_pass_32_bits_starts_the_table_again() {
+        let mut rng = Rng::new(12);
+        let (first, second) = (prose(&mut rng, 2000), prose(&mut rng, 500));
+        let alone = std::thread::scope(|s| s.spawn(|| round_trip(&second)).join().unwrap());
+        // The second value is the first whose places, and the base after
+        // them, would not fit in 32 bits.
+        SEEN.with_borrow_mut(|seen| seen.base = u32::MAX - (first.len() + 1 + second.len()) as u32);
+        round_trip(&first);
+        assert_eq!(round_trip(&second), alone);
     }
 
     #[test]

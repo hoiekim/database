@@ -2126,6 +2126,40 @@ default limits, a few tens of kilobytes for a database at most. The
 `database` binary is 4,152 bytes larger (0.13%, each built the same
 way).
 
+### A bulk load's first statements
+
+On the 4-core machine, the disk not throttled, the slowest statements
+held in the process were most often the first four, which the four
+connections send together: 45 to 60 ms each, where the median
+statement took about 21. A profile of their first 70 ms (`perf`, the
+benchmark built with frame pointers) was mostly page faults, and most
+of those were in packing. Each document's table of where its four
+bytes were last seen (`pack.rs`), 64 kB, was asked of the C library
+afresh. While a thread's heap grows, as it does while a load starts,
+what the C library hands out is memory the kernel has not yet given a
+page, and it does not clear it; packing reads a slot before it writes
+it, so each page of the table was faulted in twice, first as the
+kernel's shared page of zeros and then as a copy, and replacing the
+page of zeros made the kernel interrupt the process's other cores to
+forget it. A thread now keeps its table from one value to the next,
+and a value's places are kept above those of the values before it, so
+the table is not cleared between them (`pack::Seen`).
+
+Six runs of each, alternated, held in the process; medians:
+
+| | rows a second | the first four statements, their mean | p99 |
+|---|---:|---:|---:|
+| before | 16,889 | 49.6 ms | 51.7 ms |
+| this | 17,509 | 34.6 ms | 41.3 ms |
+
+Through the server, five runs of each: 9,149 rows a second against
+8,391, the 99th percentile 87.7 ms against 95.9. Held in the process
+the slowest statements are now spread over the run, not the first
+four.
+
+What it cost: 64 kB for each thread that has packed a value, kept
+until the thread ends. The `database` binary is 560 bytes larger.
+
 ## What TLS costs
 
 TLS (`OPERATIONS.md`, "TLS") is rustls, built for TLS 1.3 alone with
