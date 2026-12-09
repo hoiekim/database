@@ -213,8 +213,9 @@ SQLite on five of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
 disk's sync on both. On the bulk insert of JSON documents its 99th
 percentile is level with SQLite's, here and on a disk held to 100 MB
-of writes a second (1.04× and 0.97×), and behind it on the continuous
-build's machine (1.33×). It is behind on transactions that queue
+of writes a second (1.04× and 0.97×), and was ahead of it on the
+continuous build's machine in the guard's last run (0.64×, after 2.07×
+in the run before it). It is behind on transactions that queue
 for one row, where each waits for the disk's sync of the one before
 it, as SQLite's do, and costs more beside that sync.
 `serial` transactions, which tell their caller nothing before it is on

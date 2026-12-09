@@ -1048,9 +1048,10 @@ than on its own. In statements of a hundred documents a second:
 This database is ahead here, by a third. At the 99th percentile a
 statement took 51.1 ms here and 49.2 ms in SQLite (1.04×), at the
 median 19.0 and 28.2 ms. On the continuous build's machine the guard
-measured 1.09× SQLite's rate in its last run, with the 99th
-percentile 1.33× SQLite's: behind it there ("On a slower disk", under
-"Bulk inserts of large JSON documents" below). With this machine's
+measured 1.43× SQLite's rate in its last run, with the 99th
+percentile 0.64× SQLite's, after 2.07× in the run before it ("A log
+file let go of, on a disk that discards", under "Bulk inserts of large
+JSON documents" below). With this machine's
 disk held to 100 MB of writes a second, the 99th percentile is 0.97×
 SQLite's, at 1.47× its rate.
 
@@ -2203,6 +2204,16 @@ the lowest rate from 15,958 rows a second to 19,287. Through the
 server, six runs of each: 9,305 rows a second against 8,842, the 99th
 percentile 82.3 ms against 83.4, and the lowest rate 9,169 against
 7,739.
+
+On the continuous build's machine, after it, one run of the guard
+measured the database held in the process at 1.43× SQLite's rate
+(24,965 rows a second against 17,511) and 0.64× its 99th percentile
+(25.6 ms against 40.2), and the server at 1.50× Postgres's rate
+(12,801 against 8,547) and 0.82× its 99th percentile (53.5 ms against
+64.9). It is one run, on a runner whose disk was faster than that of
+the run that failed (SQLite's 99th percentile 40.2 ms there, against
+60.0 to 64.9): it shows the tail held in the process can be ahead of
+SQLite's there, not that it always is.
 
 What it cost: a database keeps one more file in its data directory, as
 long as a log file has been, about 9 MB with the default checkpoint
