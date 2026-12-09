@@ -90,6 +90,17 @@ class BaseCommitTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(done.stdout, "")
 
+    def test_a_branch_asked_for_by_name_that_is_the_remotes_alone_is_its_tip(self) -> None:
+        # As a checkout leaves another branch: under the remote's name.
+        self.git("checkout", "-q", "-b", "other", self.yesterday)
+        other = self.commit("the other's", hours_ago=2)
+        self.git("checkout", "-q", "main")
+        self.git("update-ref", "refs/remotes/origin/other", other)
+        self.git("branch", "-q", "-D", "other")
+        done = self.base("workflow_dispatch", "other")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), [other, "other, as asked"])
+
     def test_one_asked_for_on_another_branch_is_measured_against_where_it_left_main(self) -> None:
         self.git("checkout", "-q", "-b", "change", self.yesterday)
         self.commit("the change", hours_ago=0.5)

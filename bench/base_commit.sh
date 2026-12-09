@@ -22,7 +22,9 @@ here=$(dirname "$0")
 
 say() {
   local commit
-  commit=$(git rev-parse --verify --quiet "$1^{commit}") || { echo "no commit $1" >&2; exit 1; }
+  # A branch asked for by name may be the remote's alone: a checkout
+  # makes a branch of its own of the one it checks out, and no other.
+  commit=$(git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify --quiet "refs/remotes/origin/$1^{commit}") || { echo "no commit $1" >&2; exit 1; }
   if [ "$commit" != "$(git rev-parse HEAD)" ]; then
     echo "$commit"
     echo "$2"

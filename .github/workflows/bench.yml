@@ -144,8 +144,9 @@ jobs:
           ASKED: ${{ inputs.base }}
         run: |
           # A commit asked for may be on no branch: a pull request's, once
-          # it is merged and its branch is gone.
-          if [ -n "$ASKED" ] && ! git cat-file -e "$ASKED^{commit}" 2>/dev/null; then
+          # it is merged and its branch is gone. A branch asked for is
+          # here as the remote's (see bench/base_commit.sh).
+          if [ -n "$ASKED" ] && ! git cat-file -e "$ASKED^{commit}" 2>/dev/null && ! git cat-file -e "refs/remotes/origin/$ASKED^{commit}" 2>/dev/null; then
             git fetch --no-tags --quiet origin "$ASKED"
           fi
           base=$(bench/base_commit.sh "$EVENT" "$ASKED")

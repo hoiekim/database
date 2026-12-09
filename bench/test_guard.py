@@ -719,6 +719,16 @@ class GuardTests(unittest.TestCase):
         self.assertIsNotNone(cluster_target)
         self.assertEqual(thresholds["cluster"]["ours_target"], cluster_target.group(1))
         self.assertEqual(thresholds["rqlite"]["ours_target"], cluster_target.group(1))
+        # Against the base, a workload's own limits are found by its name
+        # among those its suite measures: one by any other name is held
+        # to nothing it says.
+        limit_keys = {"min_ops_ratio", "max_cpu_ratio"}
+        against = thresholds["against_base"]
+        self.assertLessEqual(set(against), limit_keys | set(guard.AGAINST_BASE), "against_base: a key that is neither a limit nor a suite measured against the base")
+        for suite in guard.AGAINST_BASE:
+            for wl_name, limits in against.get(suite, {}).items():
+                self.assertIn(wl_name, thresholds[suite]["workloads"], f"against_base: {suite} measures no workload {wl_name!r}")
+                self.assertLessEqual(set(limits), limit_keys, f"against_base: {suite}: {wl_name}: not a limit")
 
 
 if __name__ == "__main__":
