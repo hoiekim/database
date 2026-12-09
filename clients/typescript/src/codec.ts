@@ -70,7 +70,12 @@ function number<K extends string>(table: Readonly<Record<K, number>>, name: K, w
 // ----------------------------------------------------------------- writer
 
 const utf8 = new TextEncoder();
-const fromUtf8 = new TextDecoder("utf-8", { fatal: true });
+/**
+ * `ignoreBOM`, so that a text beginning with U+FEFF keeps it. Without it
+ * every `decode` drops a leading byte-order mark, which is part of the
+ * value here: the server stores it and the Rust client reads it back.
+ */
+const fromUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export class Writer {
   private buf = new Uint8Array(256);
