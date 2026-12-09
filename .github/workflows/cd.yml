@@ -44,6 +44,7 @@ jobs:
       sha: ${{ steps.tip.outputs.sha }}
       publish: ${{ steps.set-up.outputs.publish }}
       deploy: ${{ steps.set-up.outputs.deploy }}
+      changed: ${{ steps.changed.outputs.changed }}
 
     steps:
       - name: The tip of main, if its tests passed
@@ -70,8 +71,8 @@ jobs:
       # with one set and not the other, the run fails and names the one
       # missing, since that is a mistake in setting it up rather than a
       # choice. Only whether each is set is looked at: no value is printed.
-      # The secrets are in this step's environment alone, in a job that
-      # runs none of the project's code.
+      # Secrets are only passed to steps in this job (which runs none of the
+      # project's code) and to the publishing and deploy jobs that use them.
       - name: What is set up
         id: set-up
         env:
@@ -102,6 +103,180 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
 
+      # Skip rebuilding, pushing, and restarting the database when every
+      # published image already carries a revision with identical server build
+      # inputs. Comparing against the revision stamped on all three published
+      # tags (`latest`, `latest-tls`, `latest-cluster`) handles queued or
+      # collapsed runs where an earlier commit changed server inputs and a
+      # later commit did not. Any missing tag, mismatched revision, truncated
+      # compare, or lookup failure fails open (`changed=true`).
+      - name: Whether server build inputs changed
+        id: changed
+        if: steps.tip.outputs.sha != '' && steps.set-up.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TIP: ${{ steps.tip.outputs.sha }}
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          from typing import Optional
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+          TAGS = ("latest", "latest-tls", "latest-cluster")
+          EXACT_INPUTS = {
+              "Dockerfile",
+              ".dockerignore",
+              "Cargo.toml",
+              "Cargo.lock",
+              "LICENSE",
+              "bench/Cargo.toml",
+              ".github/workflows/cd.yml",
+          }
+          PREFIX_INPUTS = ("protocol/", "engine/", "clients/rust/", "server/")
+          ACCEPT_INDEX = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+          ACCEPT_MANIFEST = ", ".join([
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+          def write_changed(value: bool) -> None:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"changed={'true' if value else 'false'}\n")
+
+          def is_server_input(path: str) -> bool:
+              return path in EXACT_INPUTS or path.startswith(PREFIX_INPUTS)
+
+          def get_json(url: str, headers: dict) -> dict:
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  return json.load(resp)
+
+          def published_revision(user: str, password: str) -> Optional[str]:
+              repo = f"{user.lower()}/database"
+              basic = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+              scope = urllib.parse.quote(f"repository:{repo}:pull", safe="")
+              token = get_json(
+                  f"https://auth.docker.io/token?service=registry.docker.io&scope={scope}",
+                  {"Authorization": f"Basic {basic}"},
+              ).get("token")
+              if not token:
+                  print("Docker Hub token response had no token; proceeding with build")
+                  return None
+
+              revisions = {}
+              for tag in TAGS:
+                  manifest = get_json(
+                      f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}",
+                      {"Authorization": f"Bearer {token}", "Accept": ACCEPT_INDEX},
+                  )
+                  if "manifests" in manifest:
+                      amd64 = [
+                          m for m in manifest["manifests"]
+                          if (m.get("platform") or {}).get("os") == "linux"
+                          and (m.get("platform") or {}).get("architecture") == "amd64"
+                      ]
+                      if len(amd64) != 1 or not amd64[0].get("digest"):
+                          print(f"Tag {tag} has no unique linux/amd64 manifest; proceeding with build")
+                          return None
+                      manifest = get_json(
+                          f"https://registry-1.docker.io/v2/{repo}/manifests/{amd64[0]['digest']}",
+                          {"Authorization": f"Bearer {token}", "Accept": ACCEPT_MANIFEST},
+                      )
+                  cfg_digest = (manifest.get("config") or {}).get("digest")
+                  if not cfg_digest:
+                      print(f"Tag {tag} manifest has no config digest; proceeding with build")
+                      return None
+                  cfg = get_json(
+                      f"https://registry-1.docker.io/v2/{repo}/blobs/{cfg_digest}",
+                      {"Authorization": f"Bearer {token}"},
+                  )
+                  rev = ((cfg.get("config") or {}).get("Labels") or {}).get("org.opencontainers.image.revision", "")
+                  if not SHA_RE.match(rev):
+                      print(f"Tag {tag} carries no valid revision label; proceeding with build")
+                      return None
+                  revisions[tag] = rev
+
+              unique = set(revisions.values())
+              if len(unique) != 1:
+                  summary = ", ".join(f"{t}={r[:7]}" for t, r in revisions.items())
+                  print(f"Published tags disagree ({summary}); proceeding with build")
+                  return None
+              return next(iter(unique))
+
+          def check() -> bool:
+              tip = os.environ["TIP"]
+              repo = os.environ["GITHUB_REPOSITORY"]
+              published = published_revision(
+                  os.environ["DOCKER_HUB_USERNAME"],
+                  os.environ["DOCKER_HUB_ACCESS_TOKEN"],
+              )
+              if not published:
+                  return True
+              if published == tip:
+                  print(f"::notice::Skipping image build and deploy: all three images already carry revision {tip[:7]}")
+                  return False
+
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/compare/{published}...{tip}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  print(f"GitHub compare {published[:7]}...{tip[:7]} failed (exit {proc.returncode}); proceeding with build")
+                  return True
+
+              data = json.loads(proc.stdout)
+              if data.get("status") != "ahead":
+                  print(f"Compare {published[:7]}...{tip[:7]} has status {data.get('status')!r}; proceeding with build")
+                  return True
+
+              files = data.get("files")
+              total_commits = data.get("total_commits", 0)
+              if not isinstance(files, list) or len(files) >= 300 or total_commits >= 250:
+                  print(f"Compare {published[:7]}...{tip[:7]} may be truncated ({total_commits} commits, {len(files) if isinstance(files, list) else 'no'} files); proceeding with build")
+                  return True
+
+              matched = []
+              for entry in files:
+                  for key in ("filename", "previous_filename"):
+                      path = entry.get(key)
+                      if path and is_server_input(path):
+                          matched.append(path)
+              if matched:
+                  sample = ", ".join(matched[:5])
+                  print(f"Server build inputs changed between {published[:7]} and {tip[:7]} ({len(matched)} match(es): {sample})")
+                  return True
+
+              print(f"::notice::Skipping image build and deploy: no server build inputs changed between {published[:7]} and {tip[:7]} ({len(files)} file(s) outside server inputs)")
+              return False
+
+          try:
+              changed = check()
+          except urllib.error.HTTPError as exc:
+              print(f"::warning::Could not inspect published images (HTTP {exc.code}); proceeding with build")
+              changed = True
+          except Exception as exc:
+              print(f"::warning::Could not determine whether server build inputs changed ({type(exc).__name__}); proceeding with build")
+              changed = True
+
+          write_changed(changed)
+          PY
+
   # One image for each way the server is run, side by side: the ordinary
   # build, tagged `latest`; the one that can serve TLS, tagged
   # `latest-tls` (docs/OPERATIONS.md, "TLS"); and the one that can be a
@@ -114,7 +289,7 @@ jobs:
   docker-push:
     name: docker-push${{ matrix.suffix }}
     needs: tip
-    if: needs.tip.outputs.sha != '' && needs.tip.outputs.publish == 'true'
+    if: needs.tip.outputs.sha != '' && needs.tip.outputs.publish == 'true' && needs.tip.outputs.changed == 'true'
     runs-on: ubuntu-latest
     # A run that deploys is never cancelled (`concurrency`), so a build that
     # hangs would hold every later deploy back until it timed out. ci's own
@@ -169,10 +344,11 @@ jobs:
 
   # After every image is pushed: a failed build of any holds the
   # deploy, and the run fails, though the others' tags may already
-  # have moved. Skipped, as `docker-push` is, when nothing is published.
+  # have moved. Skipped, as `docker-push` is, when nothing is published
+  # or no server build input changed since the published images.
   deploy:
     needs: [tip, docker-push]
-    if: needs.tip.outputs.deploy == 'true'
+    if: needs.tip.outputs.deploy == 'true' && needs.docker-push.result == 'success'
     runs-on: ubuntu-latest
     # The longest the step below can take, and a margin: see its comment.
     timeout-minutes: 125

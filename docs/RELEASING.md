@@ -24,8 +24,12 @@ and npm drops build metadata such as `0.1.1+1`, which then collides with
 
 `.github/workflows/cd.yml` continues to push the floating `:latest`,
 `:latest-tls`, `:latest-cluster`, `:sha-<7>`, `:sha-<7>-tls` and
-`:sha-<7>-cluster` tags on every push to `main` after `ci` passes;
-`publish.yml` publishes the immutable semver tags `:<version>`,
+`:sha-<7>-cluster` tags after `ci` passes on `main` whenever a server
+build input (`Dockerfile`, `.dockerignore`, `Cargo.toml`, `Cargo.lock`,
+`LICENSE`, `bench/Cargo.toml`, `protocol/`, `engine/`, `clients/rust/`,
+`server/`, or `.github/workflows/cd.yml`) changed since the revision
+carried by the published images; changes outside those paths skip the
+image push and deploy. `publish.yml` publishes the immutable semver tags `:<version>`,
 `:<version>-tls` and `:<version>-cluster` once per version. The `-cluster`
 image is built with `tls,cluster,objects`: one image for a cluster's
 servers and routers, whether what they share is a directory or an object
