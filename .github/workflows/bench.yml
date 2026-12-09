@@ -159,9 +159,12 @@ jobs:
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "This build is measured against $label as well." >> "$GITHUB_STEP_SUMMARY"
-      # Built first, in a worktree of its own and into the same target
-      # directory, so that what the two have in common is built once and
-      # the binaries left in target/release are this build's.
+      # Built in a worktree and a target directory of its own. Not in this
+      # build's: cargo knows a workspace's own crates by their path within
+      # it, and whether one is built by when its files last changed, so a
+      # base built there after this build was checked out passes for this
+      # build, which is then not built at all, and the base is measured
+      # against itself.
       - name: Build the base
         if: steps.base.outputs.commit != ''
         shell: bash
@@ -169,11 +172,12 @@ jobs:
           BASE: ${{ steps.base.outputs.commit }}
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
-          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
           (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p hoie-database)
           (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p database-bench --features sqlite)
           mkdir -p "$RUNNER_TEMP/base-bin"
-          cp target/release/database target/release/bench "$RUNNER_TEMP/base-bin/"
+          cp "$CARGO_TARGET_DIR/release/database" "$CARGO_TARGET_DIR/release/bench" "$RUNNER_TEMP/base-bin/"
+          rm -rf "$CARGO_TARGET_DIR"
           git show "$BASE:bench/thresholds.json" > "$RUNNER_TEMP/base-bin/thresholds.json"
       - name: Build release binaries
         shell: bash

@@ -2746,11 +2746,11 @@ So a ratio to a rival cannot show a change of ours much smaller than
 how much that ratio moves from one machine to the next: the unlogged
 upsert's CPU was 0.44 to 1.15 of Postgres's in runs of code that
 passed, and a ceiling that holds all of them holds a change that takes
-half as much CPU again. Two builds run in turn on one machine move far
-less: in two runs of the comparison below on the continuous build's
-machine, each workload it holds stayed within 0.82 and 1.20 of the
-other build, and within 0.89 and 1.07 where the two were of the same
-source. So the guard also measures the
+half as much CPU again. One build run in turn with itself on one
+machine moves far less: in two runs of the comparison below on the
+continuous build's machine, each of a build against itself, each
+workload it holds stayed within 0.82 and 1.20 of itself, and within
+0.89 and 1.07 in one of them. So the guard also measures the
 embedded engine and the server against themselves as an earlier commit
 built them (`--base-binary` and `--base-bench`), each run by its own
 build's benchmark: the pull request of a release against the release
