@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Reader, Writer, getValue, putValue } from "../src/codec.js";
+import { ProtocolError, Reader, Writer, getValue, putValue } from "../src/codec.js";
 import { CalendarDate, DbError, Decimal, ErrorCode, Rows, Timestamp, Uuid, configFromUrl, float, fromWire, json, toWire, type Value } from "../src/index.js";
 
 function back(value: Value): unknown {
@@ -167,6 +167,26 @@ test("JSON is written compactly and read parsed", () => {
   const bytes = back(new Uint8Array([0, 255, 7]));
   assert.ok(bytes instanceof Uint8Array && !Buffer.isBuffer(bytes));
   assert.deepEqual([...bytes], [0, 255, 7]);
+});
+
+test("a leading byte-order mark is part of the text", () => {
+  // A TextDecoder drops a leading U+FEFF unless told to keep it, and a
+  // mail body can begin with one.
+  for (const text of ["\uFEFF", "\uFEFFhello", "\uFEFF\uFEFFtwo", "a\uFEFF"]) {
+    assert.equal(back(text), text);
+    assert.equal(back(json(text)), text);
+  }
+  assert.deepEqual(back(["\uFEFF", "\uFEFFa"]), ["\uFEFF", "\uFEFFa"]);
+  assert.deepEqual(back({ "\uFEFFkey": "\uFEFFvalue" }), { "\uFEFFkey": "\uFEFFvalue" });
+  // On the wire: the tag, the length, and the mark's three bytes.
+  const w = new Writer();
+  putValue(w, toWire("\uFEFF"));
+  assert.deepEqual([...w.bytes()], [6, 3, 0xef, 0xbb, 0xbf]);
+  // A JSON text that begins with one is not JSON, here as in the server's
+  // codec: it is read as it came, not with the mark dropped.
+  const bad = new Writer();
+  putValue(bad, { kind: "json", text: '\uFEFF"x"' });
+  assert.throws(() => getValue(new Reader(bad.bytes())), ProtocolError);
 });
 
 test("reads a URL", () => {

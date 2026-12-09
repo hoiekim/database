@@ -248,6 +248,50 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.equal((await db.queryOne(Query.row().select("v", val(1)))).get("v"), 1);
   });
 
+  test("a text that begins with a byte-order mark comes back with it", async () => {
+    // A mail body can begin with U+FEFF. The server keeps it; so must
+    // what reads it back.
+    const [, db] = await fresh();
+    await db.createTable(
+      new TableDef("mails")
+        .column(new ColumnDef("id", Type.Int))
+        .column(new ColumnDef("body", Type.Text))
+        .column(new ColumnDef("doc", Type.Json))
+        .column(new ColumnDef("tags", Type.list(Type.Text)))
+        .primaryKey(["id"]),
+    );
+    const [only, letter, twice] = ["\uFEFF", "\uFEFFDear Ann,", "\uFEFF\uFEFFtwice"] as const;
+    await db.insert(
+      Insert.into("mails")
+        .columns(["id", "body", "doc", "tags"])
+        .values([1, only, json(only), [only]])
+        .values([2, letter, { body: letter }, ["\uFEFFa", "b"]])
+        .values([3, twice, json(twice), []]),
+    );
+
+    const rows = await db.query(
+      Query.table("mails")
+        .select("body", col("body"))
+        .select("doc", col("doc"))
+        .select("tags", col("tags"))
+        .select("bytes", col("body").octetLength())
+        .select("chars", col("body").length()),
+    );
+    assert.deepEqual(rows.column("body"), [only, letter, twice]);
+    // What the server holds, measured there: the mark is three bytes and one character.
+    assert.deepEqual(rows.column("bytes"), [3, 12, 11]);
+    assert.deepEqual(rows.column("chars"), [1, 10, 7]);
+    assert.deepEqual(rows.column("doc"), [only, { body: letter }, twice]);
+    assert.deepEqual(rows.column("tags"), [[only], ["\uFEFFa", "b"], []]);
+
+    // A member of a JSON value read out as text, and a row found by the mark alone.
+    const member = await db.queryOne(Query.table("mails").key([2]).select("v", col("doc").jsonText(["body"])));
+    assert.equal(member.get("v"), letter);
+    assert.equal((await db.get("mails", [1]))?.get("body"), only);
+    const found = await db.query(Query.table("mails").filter(col("body").eq(only)).select("id", col("id")));
+    assert.deepEqual(found.column("id"), [1]);
+  });
+
   test("insert, upsert, update and delete, with returning", async () => {
     const [, db] = await fresh();
     await db.createTable(users());
