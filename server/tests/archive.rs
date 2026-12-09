@@ -265,7 +265,8 @@ async fn commits_go_on_while_the_archive_is_away_and_reach_it_when_it_is_back() 
     }
     let stats = admin.admin().stats().await?;
     assert!(stats.contains("refused") && stats.contains("log files kept"), "{stats}");
-    let logs = || std::fs::read_dir(dir.path()).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().contains("test.wal-")).count();
+    // Numbered: the spare a checkpoint keeps is no log file.
+    let logs = || std::fs::read_dir(dir.path()).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().strip_prefix("test.wal-").is_some_and(|n| n.parse::<u64>().is_ok())).count();
     assert!(logs() >= 4, "the log files the checkpoints passed are kept: {}", logs());
     // Nothing can be restored meanwhile, and nothing is dropped.
     assert!(admin.admin().archive("test", false).await.is_err());

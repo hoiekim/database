@@ -121,7 +121,8 @@ fn cpu_seconds(root: u32) -> f64 {
 /// The bytes of the files under `dir`, as (data, log): the write-ahead
 /// log is counted apart, because Postgres keeps its used segments to
 /// write over again (up to a gigabyte, as it is configured here) while
-/// this server deletes its log at a checkpoint.
+/// this server keeps one file of its log at a checkpoint and deletes the
+/// rest.
 fn disk_bytes(dir: &Path) -> (u64, u64) {
     let (mut data, mut log) = (0, 0);
     if let Ok(entries) = std::fs::read_dir(dir) {

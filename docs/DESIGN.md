@@ -60,6 +60,7 @@ beside two that the whole server keeps:
 ```text
 shop.db             pages of 8 KiB
 shop.wal-0000000007 the log of commits since the last checkpoint
+shop.wal-spare      a log file a checkpoint let go of, as zeros: the next one begun
 ACCESS              every database's password hash (one file for the server); roles are in each database
 LOCK                held while a server has the directory open
 ```
@@ -301,9 +302,11 @@ written as it was before there were any.
 A checkpoint makes the data file current: under the write lock it takes
 the set of dirty pages and starts a new log file (a moment's work); then,
 with writers running again, it writes those pages, syncs, writes one
-meta page, syncs, writes the other, syncs, and deletes the old log, or,
-where the log is kept, copies it to the archive first (see "The
-archive"). One runs when the log passes 8 MiB, when the database has
+meta page, syncs, writes the other, syncs, and lets go of the old log,
+or, where the log is kept, copies it to the archive first (see "The
+archive"). One file let go of is kept, written over with zeros, to
+begin the log again at the next checkpoint; any other is deleted. One
+runs when the log passes 8 MiB, when the database has
 been quiet for five seconds after a write, with an archive once a commit
 has waited `DATABASE_ARCHIVE_SECONDS` to be copied, at a clean stop, and,
 after a wait, when the archive refused a log file or a base, whether or

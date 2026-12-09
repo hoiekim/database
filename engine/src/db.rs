@@ -43,8 +43,8 @@
 //! committed.
 //!
 //! **The archive.** With one configured (`archive.rs`), a checkpoint does
-//! not remove the log files it has passed: it copies each to the archive
-//! first, and removes it once the copy is whole there. A copy that fails
+//! not let go of the log files it has passed: it copies each to the
+//! archive first, and lets go of it once the copy is whole there. A copy that fails
 //! leaves the file where it is, to be tried again by the next
 //! checkpoint, so that every acknowledged commit is in the archive or in
 //! a log file of the data directory. Nothing of this is on a commit's
@@ -567,8 +567,8 @@ impl Database {
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.failed.store(true, Ordering::Relaxed);
-        // A checkpoint already under way ends by deleting log files by
-        // name: it must be done before the name can be given to another
+        // A checkpoint already under way ends by letting go of log files
+        // by name: it must be done before the name can be given to another
         // database. None starts after this, the database having failed.
         drop(held(&self.checkpointing));
         // Likewise a merge beside the writers, which writes pages to the
@@ -1102,7 +1102,7 @@ impl Database {
     /// `stats` and returned, and the next checkpoint tries again.
     fn settle_logs(&self, generation: u64, base: bool) -> Result<Option<String>> {
         let Some(archiving) = &self.archiving else {
-            wal::remove_logs(&*self.vfs, &self.dir, &self.name, |g| g < generation)?;
+            wal::let_go_before(&*self.vfs, &self.dir, &self.name, generation)?;
             return Ok(None);
         };
         let mut progress = held(&archiving.progress);
@@ -1256,7 +1256,7 @@ impl Database {
                 // follows it continues from nothing.
                 Chain::Next(_) => progress.chain = Chain::Broken,
             }
-            self.vfs.remove(&wal::wal_path(&self.dir, &self.name, local))?;
+            wal::let_go(&*self.vfs, &self.dir, &self.name, local)?;
             removed = true;
             locals.remove(0);
         }
@@ -1387,7 +1387,7 @@ impl Database {
             vfs.remove(&path)?;
             vfs.sync_dir(dir)?;
         }
-        wal::remove_logs(vfs, dir, name, |_| true)
+        wal::remove_all_logs(vfs, dir, name)
     }
 
     /// Reads every page and checks that the trees, the indexes and the
@@ -2361,5 +2361,35 @@ mod tests {
         let returned: Vec<String> = returned.rows.iter().map(|row| match &row[0] { Value::Json(json) => json.to_string(), other => format!("{other:?}") }).collect();
         assert_eq!(returned, [stored(0), stored(1), stored(2), stored(3), "Null".to_string()]);
         assert_eq!(read_back("taken")[1], stored(1));
+    }
+
+    #[test]
+    fn a_log_file_a_checkpoint_passes_is_kept_as_the_spare_until_the_database_is_dropped() {
+        let vfs = Arc::new(crate::vfs::MemVfs::new());
+        let dir = Path::new("/data");
+        let cache = Arc::new(PageCache::new(1 << 20));
+        let options = Options { checkpoint_bytes: u64::MAX, ..Options::default() };
+        let db = Database::create(vfs.clone(), dir, "test", cache.clone(), 1, options.clone()).unwrap();
+        let wait = Duration::from_secs(10);
+        let mut txn = db.begin_write(wait, false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let spare = dir.join("test.wal-spare");
+        for round in 0..3i64 {
+            for id in round * 10..round * 10 + 10 {
+                let mut txn = db.begin_write(wait, false).unwrap();
+                txn.insert(&Insert::into("notes").set("id", id).set("body", "x".repeat(1000)), None).unwrap();
+                txn.commit().unwrap();
+            }
+            db.checkpoint().unwrap();
+            assert_eq!(wal::list_logs(&*vfs, dir, "test").unwrap(), [db.log_position().0], "round {round}");
+            assert!(vfs.exists(&spare), "round {round}");
+        }
+        drop(db);
+        let db = Database::open(vfs.clone(), dir, "test", cache, 1, options).unwrap();
+        assert_eq!(db.begin_read().query(&Query::table("notes"), None).unwrap().rows.len(), 30);
+        drop(db);
+        Database::destroy(&*vfs, dir, "test").unwrap();
+        assert_eq!(vfs.list(dir).unwrap(), Vec::<String>::new());
     }
 }

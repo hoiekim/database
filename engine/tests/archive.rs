@@ -175,16 +175,18 @@ fn written(seed: u64, commits: usize) -> (MemVfs, Model, Vec<Made>) {
 
 // R-O8
 #[test]
-fn a_checkpoint_hands_its_log_to_the_archive_before_removing_it() {
+fn a_checkpoint_hands_its_log_to_the_archive_before_letting_it_go() {
     let vfs = MemVfs::new();
     let engine = start(&vfs);
     let db = create(&engine);
     let (mut model, mut made) = (Model::new(), Vec::new());
     workload(&db, 1, 12, &mut model, &mut made, &mut || {});
     db.checkpoint().unwrap();
-    // The data directory keeps the log file being written and no other.
+    // The data directory keeps the log file being written and no other,
+    // and one it let go of as the spare.
     let (current, _) = db.log_position();
     assert_eq!(wal::list_logs(&vfs, Path::new(DIR), "test").unwrap(), [current]);
+    assert!(vfs.exists(&Path::new(DIR).join("test.wal-spare")));
     // The archive has a base from the database's first moment, and every
     // log file from it to the one being written.
     let listing = archive_of(&vfs).list(&history(&vfs)).unwrap();
@@ -208,6 +210,8 @@ fn a_database_is_restored_as_it_stood_at_each_commit_it_made() {
         verify(&then, &made.model);
     }
     verify(&restore(&engine, Moment::End, "then"), &model);
+    let left: Vec<String> = vfs.list(Path::new(DIR)).unwrap().into_iter().filter(|file| file.contains("--")).collect();
+    assert!(left.is_empty(), "the restores left {left:?}");
     // The database itself is as it was, and takes commits.
     let db = engine.database("test").unwrap();
     verify(&db, &model);
@@ -1539,6 +1543,8 @@ mod let_go {
             assert_eq!(engine.kept().unwrap(), ["test"]);
             engine.forget_kept("test").unwrap();
             assert!(engine.kept().unwrap().is_empty());
+            let left: Vec<String> = vfs.list(Path::new(DIR)).unwrap().into_iter().filter(|file| file.starts_with("test")).collect();
+            assert!(left.is_empty(), "left of the database: {left:?}");
         }
     }
 

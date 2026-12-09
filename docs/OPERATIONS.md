@@ -1272,6 +1272,7 @@ costs availability and not commits.
 <data>/ACCESS             each database's salted password hash (roles are in the database's own files)
 <data>/<name>.db          the data, in 8 KiB pages
 <data>/<name>.wal-<n>     commits since the last checkpoint
+<data>/<name>.wal-spare   a log file a checkpoint let go of, as zeros, to begin the next with
 <archive>/<name>.<id>/    with DATABASE_ARCHIVE: one history's bases and log files
 ```
 

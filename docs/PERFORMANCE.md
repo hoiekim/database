@@ -460,8 +460,9 @@ Three things to hold against these figures:
   (6.4 kB a mail in this data), which this server does not keep. That is
   two thirds of its data files.
 - Postgres keeps the log segments it has used, to write over them again:
-  1,024 MB in this run. This server deletes its log at a checkpoint. The
-  table counts data and log apart.
+  1,024 MB in this run. This server keeps one file of its log at a
+  checkpoint, to write over again, and deletes the rest. The table
+  counts data and log apart.
 
 ## The gaps the first run left, and how each was closed
 
@@ -2159,6 +2160,57 @@ four.
 
 What it cost: 64 kB for each thread that has packed a value, kept
 until the thread ends. The `database` binary is 560 bytes larger.
+
+### A log file let go of, on a disk that discards
+
+On the continuous build's machine, after the change above, the guard
+measured the database held in the process at 2.07× SQLite's 99th
+percentile, the median of three runs that measured 2.07×, 6.68× and
+1.03× (124.2, 433.6 and 62.3 ms, against 60.0, 64.9 and 60.2). On the
+4-core machine, past the first four, the slowest statements came
+together: the four connections' statements waited at once, 50 to
+110 ms, for their syncs of the log. Traced (`perf`, the kernel's `ext4`
+and `fdatasync` events), each such wait began as the checkpoint deleted
+the log file it had passed, eight to nine megabytes. That machine's
+disk is mounted with `discard`, so the file system tells the disk of
+each block a file held as it frees it, about 57 ms for such a file, and
+the syncs of the log waited behind it. Deleting the file a megabyte at
+a time was tried, and the waits were more: each piece costs the disk
+nearly what the whole does.
+
+A checkpoint now keeps a log file it lets go of, as Postgres keeps its
+segments: renamed out of the log, written over with zeros a megabyte
+at a time, each sent to the disk as it is written, and synced, it is
+the spare, and the next file the log begins is the spare
+(`wal::let_go`). No block is freed. Its zeros end the log for a reader
+as the zeros a file is grown by do, so the log's format is as it was,
+and that is the log file used again that "Left as it is" above did
+without. Another file let go of while there is a spare, or one longer
+than 64 MB, is deleted as before.
+
+Ten runs of each, alternated, held in the process, on the 4-core
+machine; medians, and the range of rows a second. The disk's work is
+that of the whole run (`/proc/diskstats`), the benchmark's removal of
+its directory at the end among it:
+
+| | rows a second | p50 | p95 | p99 | longest | written to the disk | discards, and the disk's time on them |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| before | 19,048 (15,958-20,637) | 19.7 ms | 31.9 ms | 38.6 ms | 46.1 ms | 341 MB | 217, 156 ms |
+| this | 20,580 (19,287-21,466) | 18.1 ms | 28.8 ms | 36.6 ms | 42.2 ms | 389 MB | 164, 115 ms |
+
+The highest 99th percentile of the ten went from 132.7 ms to 55.1, and
+the lowest rate from 15,958 rows a second to 19,287. Through the
+server, six runs of each: 9,305 rows a second against 8,842, the 99th
+percentile 82.3 ms against 83.4, and the lowest rate 9,169 against
+7,739.
+
+What it cost: a database keeps one more file in its data directory, as
+long as a log file has been, about 9 MB with the default checkpoint
+size and 64 MB at most. The zeros are now written by the checkpoint,
+not by the commit that grows a file, and there are more of them: all
+of each file kept, where a file was grown by about half of it: 48 MB
+more written to the disk in a run, 14%. The `database` binary is 4,232
+bytes larger.
 
 ## What TLS costs
 

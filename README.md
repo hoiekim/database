@@ -69,7 +69,7 @@ db.transaction(|tx| async move {
   runs; `database restore` loads one, and changes nothing unless the
   whole stream is good.
 - **Any moment back.** Given a directory to keep its log in, the server
-  copies each log file there before a checkpoint removes it, and
+  copies each log file there before a checkpoint lets it go, and
   `database recover` rebuilds a database as it stood at a time or at a
   commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
   every file is checksummed, and a copy of a data file is taken for the

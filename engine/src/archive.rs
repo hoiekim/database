@@ -26,8 +26,8 @@
 //!
 //! **A file is in the archive whole or not at all.** Each is written
 //! under another name, synced, and given its own; then the directory is
-//! synced. Only then is the log file it copies removed from the data
-//! directory. A file whose name ends in `--writing` was being written
+//! synced. Only then does the data directory let go of the log file it
+//! copies. A file whose name ends in `--writing` was being written
 //! when the server stopped, and is written again. A file whose sync
 //! failed is not taken for written, whatever the directory then shows:
 //! it is written again from the log file, which is still there.

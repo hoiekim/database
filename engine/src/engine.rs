@@ -601,6 +601,7 @@ impl Engine {
             for generation in wal::list_logs(vfs, dir, name)? {
                 vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
             }
+            wal::remove_spare(vfs, dir, name)?;
             vfs.sync_dir(dir)?;
         } else {
             Database::destroy(vfs, dir, name)?;
@@ -726,7 +727,7 @@ impl Engine {
         }
         crate::wal::remove_logs(vfs, dir, name, |_| true)?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
-        crate::wal::remove_logs(vfs, dir, temp, |_| true)?;
+        crate::wal::remove_all_logs(vfs, dir, temp)?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
         let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
