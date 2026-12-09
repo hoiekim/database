@@ -235,9 +235,9 @@ impl Value {
             (Value::Text(s), Type::Date) => {
                 Value::Date(time::parse_date(&s).ok_or_else(|| DbError::type_mismatch(format!("not a date: {s:?}")))?)
             }
-            (Value::Json(j), Type::Json) => {
-                check_json_depth(&j)?;
-                Value::Json(normalize_json(j))
+            (Value::Json(mut j), Type::Json) => {
+                store_json(&mut j)?;
+                Value::Json(j)
             }
             (Value::List(items), Type::List(of)) => {
                 Value::List(items.into_iter().map(|v| v.coerce(of)).collect::<DbResult<_>>()?)
@@ -301,9 +301,13 @@ fn json_depth(v: &Json, limit: usize) -> usize {
 
 pub fn check_json_depth(v: &Json) -> DbResult<()> {
     if json_depth(v, MAX_JSON_DEPTH + 1) > MAX_JSON_DEPTH {
-        return Err(DbError::new(ErrorCode::OutOfRange, format!("JSON nested more than {MAX_JSON_DEPTH} levels deep")));
+        return Err(too_deep());
     }
     Ok(())
+}
+
+fn too_deep() -> DbError {
+    DbError::new(ErrorCode::OutOfRange, format!("JSON nested more than {MAX_JSON_DEPTH} levels deep"))
 }
 
 fn json_rank(v: &Json) -> u8 {
@@ -353,19 +357,137 @@ pub fn compare_json(a: &Json, b: &Json) -> Ordering {
     }
 }
 
-/// JSON as it is stored: object keys ordered by length, then by bytes, at
-/// every depth, and no key twice. This is the order Postgres' `jsonb`
-/// returns, so that responses built from stored JSON do not change.
-pub fn normalize_json(v: Json) -> Json {
-    match v {
-        Json::Array(items) => Json::Array(items.into_iter().map(normalize_json).collect()),
-        Json::Object(map) => {
-            let mut entries: Vec<(String, Json)> = map.into_iter().map(|(k, v)| (k, normalize_json(v))).collect();
-            entries.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
-            Json::Object(entries.into_iter().collect())
+/// The order object keys are stored in: by length, then by bytes.
+fn stored_order(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
+}
+
+/// Whether keys are in stored order, none of them twice: a key given
+/// twice is not strictly after itself.
+fn in_stored_order<'a>(keys: impl Iterator<Item = &'a String> + Clone) -> bool {
+    keys.clone().zip(keys.skip(1)).all(|(a, b)| stored_order(a, b) == Ordering::Less)
+}
+
+/// Puts JSON, where it lies, in the form it is stored in: object keys
+/// ordered by length, then by bytes, at every depth, and no key twice.
+/// This is the order Postgres' `jsonb` returns, so that responses built
+/// from stored JSON do not change. Refused, as `check_json_depth` refuses
+/// it, if it nests too deep: checked on the same walk of the value, which
+/// took as long again on a walk of its own.
+///
+/// Only an object whose keys are out of order is made again; one in
+/// order is left as it is, so a value stored once costs a look at its
+/// keys the next time, and no copy of anything.
+pub fn store_json(v: &mut Json) -> DbResult<()> {
+    /// Fails at an array or object below `levels` more of them.
+    fn walk(v: &mut Json, levels: usize) -> Result<(), ()> {
+        match v {
+            Json::Array(_) | Json::Object(_) if levels == 0 => Err(()),
+            Json::Array(items) => items.iter_mut().try_for_each(|item| walk(item, levels - 1)),
+            Json::Object(map) => {
+                if !in_stored_order(map.keys()) {
+                    let mut entries: Vec<(String, Json)> = std::mem::take(map).into_iter().collect();
+                    entries.sort_by(|a, b| stored_order(&a.0, &b.0));
+                    *map = entries.into_iter().collect();
+                }
+                map.values_mut().try_for_each(|item| walk(item, levels - 1))
+            }
+            _ => Ok(()),
         }
-        other => other,
     }
+    walk(v, MAX_JSON_DEPTH).map_err(|()| too_deep())
+}
+
+/// Parses JSON text into the form `store_json` puts it in, and refuses
+/// what nests too deep as it does, on the one walk of the text: each
+/// object's entries are put in order before its map is made, and not
+/// made into a map in the order written and then made again. Parsed
+/// and then put in order, a hundred documents of 8 kB took 5.5 ms to
+/// parse; this way they take 3.9. Of a key written twice, the last
+/// value is kept, as `serde_json` keeps it.
+pub(crate) fn parse_stored_json(text: &[u8]) -> DbResult<Json> {
+    use serde_core::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+
+    /// A value at most `levels` arrays and objects deep; one deeper is
+    /// refused, and said to be in `too_deep`.
+    #[derive(Clone, Copy)]
+    struct Stored<'a> {
+        levels: usize,
+        too_deep: &'a std::cell::Cell<bool>,
+    }
+
+    impl Stored<'_> {
+        /// What an array or object at this depth may hold, or an error
+        /// if none may be here at all, empty or not.
+        fn inner<E: Error>(self) -> Result<Self, E> {
+            if self.levels == 0 {
+                self.too_deep.set(true);
+                return Err(E::custom("nested too deep"));
+            }
+            Ok(Stored { levels: self.levels - 1, too_deep: self.too_deep })
+        }
+    }
+
+    impl<'de> DeserializeSeed<'de> for Stored<'_> {
+        type Value = Json;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Stored<'_> {
+        type Value = Json;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+            Ok(Json::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
+            Ok(Json::Number(v.into()))
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
+            Ok(Json::Number(v.into()))
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<Json, E> {
+            Ok(serde_json::Number::from_f64(v).map_or(Json::Null, Json::Number))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+            Ok(Json::String(v.to_owned()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Json, E> {
+            Ok(Json::String(v))
+        }
+        fn visit_unit<E>(self) -> Result<Json, E> {
+            Ok(Json::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+            let inner = self.inner()?;
+            let mut items = Vec::new();
+            while let Some(item) = seq.next_element_seed(inner)? {
+                items.push(item);
+            }
+            Ok(Json::Array(items))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+            let inner = self.inner()?;
+            let mut entries: Vec<(String, Json)> = Vec::new();
+            while let Some(key) = map.next_key()? {
+                entries.push((key, map.next_value_seed(inner)?));
+            }
+            // Sorted stably: of a key written twice, the map made of the
+            // entries keeps the value written last.
+            if !in_stored_order(entries.iter().map(|(key, _)| key)) {
+                entries.sort_by(|a, b| stored_order(&a.0, &b.0));
+            }
+            Ok(Json::Object(entries.into_iter().collect()))
+        }
+    }
+
+    let too_deep_seen = std::cell::Cell::new(false);
+    let mut parser = serde_json::Deserializer::from_slice(text);
+    let parsed = Stored { levels: MAX_JSON_DEPTH, too_deep: &too_deep_seen }.deserialize(&mut parser).and_then(|json| parser.end().map(|()| json));
+    parsed.map_err(|e| if too_deep_seen.get() { too_deep() } else { DbError::new(ErrorCode::InvalidRequest, format!("invalid JSON: {e}")) })
 }
 
 /// JSON as text the way Postgres prints `jsonb`: a space after each comma
@@ -811,12 +933,65 @@ mod tests {
         assert!(check_json_depth(&nested(MAX_JSON_DEPTH)).is_ok());
         assert!(check_json_depth(&nested(MAX_JSON_DEPTH + 1)).is_err());
         assert!(Value::Json(nested(MAX_JSON_DEPTH)).coerce(&Type::Json).is_ok());
+        assert!(store_json(&mut nested(MAX_JSON_DEPTH)).is_ok());
+        assert_eq!(store_json(&mut nested(MAX_JSON_DEPTH + 1)).unwrap_err().code, ErrorCode::OutOfRange);
+        let mut nested_in_object = json!({ "b": 1, "a": nested(MAX_JSON_DEPTH) });
+        assert!(store_json(&mut nested_in_object).is_err());
         assert_eq!(Value::Json(nested(MAX_JSON_DEPTH + 1)).coerce(&Type::Json).unwrap_err().code, ErrorCode::OutOfRange);
         // The parser keeps the same limit: what is stored can be read.
-        let text = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
-        assert!(crate::codec::parse_json(text(MAX_JSON_DEPTH).as_bytes()).is_ok());
-        assert!(crate::codec::parse_json(text(MAX_JSON_DEPTH + 1).as_bytes()).is_err());
-        assert!(crate::codec::parse_json(text(5_000).as_bytes()).is_err());
+        // An empty array or object counts as deep as one that holds
+        // something.
+        let text = |depth: usize, inside: &str| format!("{}{inside}{}", "[".repeat(depth), "]".repeat(depth));
+        for inside in ["1", "{}", "[]", r#"{"a":1}"#] {
+            let depth = if inside == "1" { MAX_JSON_DEPTH } else { MAX_JSON_DEPTH - 1 };
+            assert!(crate::codec::parse_json(text(depth, inside).as_bytes()).is_ok(), "{inside}");
+            assert_eq!(crate::codec::parse_json(text(depth + 1, inside).as_bytes()).unwrap_err().code, ErrorCode::OutOfRange, "{inside}");
+        }
+        assert_eq!(crate::codec::parse_json(text(5_000, "1").as_bytes()).unwrap_err().code, ErrorCode::OutOfRange);
+    }
+
+    /// Random JSON text: objects with keys out of order and some written
+    /// twice, values of every kind, and spaces here and there.
+    fn random_json_text(next: &mut impl FnMut(u64) -> u64, depth: u32) -> String {
+        const KEYS: [&str; 9] = ["a", "b", "k", "aa", "ab", "ba", "zz", "name", "\\u00e9"];
+        const SCALARS: [&str; 10] = ["null", "true", "false", "0", "-7", "18446744073709551615", "1.5e300", "0.1", r#""x""#, r#""tab\there \u00e9""#];
+        let space = |next: &mut dyn FnMut(u64) -> u64| if next(4) == 0 { " " } else { "" };
+        match if depth >= 4 { 0 } else { next(3) } {
+            0 => SCALARS[next(SCALARS.len() as u64) as usize].to_string(),
+            1 => {
+                let items: Vec<String> = (0..next(4)).map(|_| random_json_text(next, depth + 1)).collect();
+                format!("[{}]", items.join(&format!(",{}", space(next))))
+            }
+            _ => {
+                let entries: Vec<String> = (0..next(6)).map(|_| {
+                    let key = KEYS[next(KEYS.len() as u64) as usize];
+                    format!(r#""{key}"{}:{}"#, space(next), random_json_text(next, depth + 1))
+                }).collect();
+                format!("{{{}}}", entries.join(","))
+            }
+        }
+    }
+
+    #[test]
+    fn json_is_parsed_into_the_form_it_is_stored_in() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n.max(1)
+        };
+        for _ in 0..2_000 {
+            let text = random_json_text(&mut next, 0);
+            let parsed = crate::codec::parse_json(text.as_bytes()).unwrap();
+            assert_eq!(parsed.to_string(), stored(serde_json::from_str(&text).unwrap()).to_string(), "{text}");
+        }
+        let parse = |text: &str| crate::codec::parse_json(text.as_bytes()).map(|json| json.to_string());
+        assert_eq!(parse(r#"{"b":1,"a":2,"b":3}"#).unwrap(), r#"{"a":2,"b":3}"#);
+        assert_eq!(parse(r#"{"a":1,"a":2}"#).unwrap(), r#"{"a":2}"#);
+        for wrong in ["{} x", r#"{"a":}"#, "[1,]", "", r#"{"a" 1}"#] {
+            assert_eq!(parse(wrong).unwrap_err().code, ErrorCode::InvalidRequest, "{wrong}");
+        }
     }
 
     #[test]
@@ -844,12 +1019,37 @@ mod tests {
         assert_eq!(values, vec![Value::Float(1.5), Value::Int(3), Value::Text("a".into()), Value::Text("b".into()), Value::Null]);
     }
 
+    /// `v` in the form it is stored in.
+    fn stored(mut v: Json) -> Json {
+        store_json(&mut v).unwrap();
+        v
+    }
+
     #[test]
     fn json_is_stored_with_keys_by_length_then_bytes() {
-        let stored = normalize_json(json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "a": [{"k2": 1, "k": 2}]}));
+        let stored = stored(json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "a": [{"k2": 1, "k": 2}]}));
         assert_eq!(stored.to_string(), r#"{"a":[{"k":2,"k2":1}],"b":1,"name":"x","address":{"a":2,"zz":1}}"#);
         assert_eq!(json_text(&json!(["a", "b", {"k": 1}])), r#"["a", "b", {"k": 1}]"#);
         assert_eq!(compare_json(&json!({"a": 1, "b": 2}), &json!({"b": 2, "a": 1})), Ordering::Equal);
+    }
+
+    #[test]
+    fn json_stored_where_it_lies_is_left_alone_where_it_is_in_order() {
+        let mut here = json!({"name": "x", "b": 1, "address": {"zz": 1, "a": 2}, "list": [{"k2": 1, "k": 2}, 3], "c": {"b": {"y": 0, "x": 1}, "a": null}});
+        store_json(&mut here).unwrap();
+        assert_eq!(here.to_string(), r#"{"b":1,"c":{"a":null,"b":{"x":1,"y":0}},"list":[{"k":2,"k2":1},3],"name":"x","address":{"a":2,"zz":1}}"#);
+        // In order already, at every depth: no map is made again. A map
+        // made again holds its keys in another place.
+        let key_at = |v: &Json| v["c"]["b"].as_object().unwrap().keys().next().unwrap() as *const String;
+        let (top, inner) = (here.as_object().unwrap().keys().next().unwrap() as *const String, key_at(&here));
+        store_json(&mut here).unwrap();
+        assert_eq!((here.as_object().unwrap().keys().next().unwrap() as *const String, key_at(&here)), (top, inner));
+        // Out of order at one depth only: that map alone is made again.
+        here["c"]["b"] = json!({"y": 0, "x": 1});
+        let top = here.as_object().unwrap().keys().next().unwrap() as *const String;
+        store_json(&mut here).unwrap();
+        assert_eq!(here.as_object().unwrap().keys().next().unwrap() as *const String, top);
+        assert_eq!(here["c"]["b"].to_string(), r#"{"x":1,"y":0}"#);
     }
 
     #[test]

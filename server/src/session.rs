@@ -232,6 +232,11 @@ pub(crate) struct Session {
     /// on, which may not have reached the disk when it began, and must
     /// have before its owner is told how the transaction ended.
     rests_on: Option<u64>,
+    /// What the bulk load just answered leaves, to be let go of once its
+    /// answer is sent: letting go of a hundred documents took 4.5 ms of
+    /// a 40 ms statement. Behind a pointer, as every connection has room
+    /// for it.
+    leftover: Option<Box<load::Leftover>>,
     /// The database this connection holds for a move, if it holds one.
     #[cfg(feature = "cluster")]
     holding: Option<Holding>,
@@ -460,6 +465,7 @@ where
         restore: None,
         local: false,
         rests_on: None,
+        leftover: None,
         #[cfg(feature = "cluster")]
         holding: None,
     };
@@ -578,9 +584,15 @@ where
             }
             Err(e) => Ok(vec![Response::Error(e)]),
         };
-        if let Some(share) = share {
-            share.give_back();
-        }
+        // What a bulk load leaves is let go of once its answer is sent,
+        // and the share of memory taken for it given back after that.
+        let share = match share {
+            Some(share) if session.leftover.is_none() => {
+                share.give_back();
+                None
+            }
+            share => share,
+        };
         let Ok(mut responses) = outcome else { break };
         for response in &mut responses {
             as_spoken_by(response, session.version);
@@ -591,6 +603,10 @@ where
         }
         if failed {
             break;
+        }
+        drop(session.leftover.take());
+        if let Some(share) = share {
+            share.give_back();
         }
     }
 }
@@ -1037,6 +1053,19 @@ fn commit_fork_how(
     (outcome, RUN_AGAIN)
 }
 
+/// Waits as `durable` does for what a write's answer rests on, once the
+/// turn has gone on; first writes out the pages commits left in memory,
+/// if too many wait (`Database::write_out`), so that the next writer does
+/// not wait for them. The thread is given up for the writes only when
+/// there are some: each time cost a small write as much CPU
+/// again as the rest of it.
+async fn durable_commit(db: &As, version: u64) -> DbResult<()> {
+    if db.has_pages_to_write_out() {
+        in_place(|| db.write_out()).map_err(|e| e.into_db())?;
+    }
+    durable(db, version).await
+}
+
 /// Waits, without holding a thread, until everything up to `version` is
 /// on disk and visible to readers.
 async fn durable(db: &As, version: u64) -> DbResult<()> {
@@ -1135,6 +1164,7 @@ impl Session {
             holding: None,
             local: true,
             rests_on: None,
+            leftover: None,
         }
     }
 
@@ -1189,6 +1219,7 @@ impl Session {
             Ok(answer) => Ok(answer),
             Err(request) => self.answer(request, deadline).await,
         };
+        drop(self.leftover.take());
         if self.version < PROTOCOL_VERSION {
             for response in answer.iter_mut().flatten() {
                 as_spoken_by(response, self.version);
@@ -1480,7 +1511,7 @@ impl Session {
                     _ => rests_on,
                 };
                 if let Some(version) = version {
-                    durable(&db, version).await?;
+                    durable_commit(&db, version).await?;
                 }
                 committed?;
                 Ok(vec![Response::Ok])
@@ -1669,7 +1700,7 @@ impl Session {
             outcome
         };
         self.read = read;
-        durable(&db, version).await?;
+        durable_commit(&db, version).await?;
         result
     }
 
@@ -1810,7 +1841,7 @@ impl Session {
             outcome
         };
         self.read = read;
-        durable(&db, version).await?;
+        durable_commit(&db, version).await?;
         result
     }
 
@@ -1847,7 +1878,7 @@ impl Session {
             outcome
         };
         self.read = read;
-        durable(&db, version).await?;
+        durable_commit(&db, version).await?;
         result.map(|()| vec![Response::Ok])
     }
 
@@ -2304,7 +2335,7 @@ impl Session {
             Ok::<_, DbError>(txn.commit_start().map_err(|e| e.into_db())?.map_or(base, |committed| committed.version()))
         });
         drop(turn);
-        durable(&db, version?).await?;
+        durable_commit(&db, version?).await?;
         // The cluster's record holds the roles too: a role's password is
         // checked against it on a server that does not have the database.
         #[cfg(feature = "cluster")]
@@ -2449,6 +2480,145 @@ mod tests {
         // instructions, and past it each takes several hundred.
         assert!(task <= 3072, "a connection's task is {task} bytes");
         assert!(call <= 1024, "a call into a local session is {call} bytes");
+    }
+
+    /// A disk whose writes to data files wait while `held` says so.
+    struct HeldPages {
+        vfs: MemVfs,
+        held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    struct HeldFile {
+        file: Arc<dyn File>,
+        held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl File for HeldFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            let (held, free) = &*self.held;
+            drop(free.wait_while(held.lock().unwrap(), |held| *held).unwrap());
+            self.file.write_at(buf, offset)
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            self.file.sync()
+        }
+        fn len(&self) -> std::io::Result<u64> {
+            self.file.len()
+        }
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.file.set_len(len)
+        }
+    }
+
+    impl Vfs for HeldPages {
+        fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn File>> {
+            let file = self.vfs.open(path, create)?;
+            if path.extension().is_some_and(|e| e == "db") {
+                return Ok(Arc::new(HeldFile { file, held: self.held.clone() }));
+            }
+            Ok(file)
+        }
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.vfs.remove(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.vfs.exists(path)
+        }
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.vfs.list(dir)
+        }
+        fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.vfs.list_dirs(dir)
+        }
+        fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.remove_dir(dir)
+        }
+        fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.create_dir_all(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.vfs.sync_dir(dir)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.vfs.rename(from, to)
+        }
+    }
+
+    // A commit that leaves more pages in memory than may writes them out
+    // once its turn has gone on: a write on another connection takes the
+    // turn meanwhile and commits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_next_write_takes_its_turn_while_a_commit_writes_its_pages_out() {
+        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut options = EngineOptions { merging_paused: true, ..EngineOptions::default() };
+        // Every page a commit leaves in memory is one too many, and no
+        // checkpoint comes meanwhile to write them.
+        options.db.limits.max_dirty = 0;
+        options.db.checkpoint_bytes = u64::MAX;
+        let engine = Engine::open_with(Arc::new(HeldPages { vfs: MemVfs::new(), held: held.clone() }), Path::new("/data"), options, None).unwrap();
+        let db = engine.create_database("test").unwrap();
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        let table = TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]);
+        txn.ddl(&Ddl::CreateTable { def: table, if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
+        let insert = |id: i64| Box::new(Request::Insert(Insert::into("notes").set("id", id)));
+        let reaches = |version: u64| {
+            let db = db.clone();
+            async move {
+                for _ in 0..200 {
+                    if db.latest_version() >= version {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let base = db.latest_version();
+        *held.0.lock().unwrap() = true;
+        let mut first = Session::local(state.clone(), "test".to_string(), Some(db.clone()));
+        let one = tokio::spawn(async move { first.local_call(insert(1), Duration::ZERO).await });
+        assert!(reaches(base + 1).await, "the first write commits");
+        let mut second = Session::local(state, "test".to_string(), Some(db.clone()));
+        let two = tokio::spawn(async move { second.local_call(insert(2), Duration::ZERO).await });
+        let went_on = reaches(base + 2).await;
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        assert!(went_on, "the second write waited for the pages of the first");
+        for answer in [one.await.unwrap(), two.await.unwrap()] {
+            assert!(!answer.unwrap().iter().any(|r| matches!(r, Response::Error(_))));
+        }
+        assert_eq!(db.begin_read().query(&Query::table("notes"), None).unwrap().rows.len(), 2);
+        assert_eq!(db.store().dirty_pages(), 0, "the pages were written out");
+    }
+
+    // Letting go of a bulk load's insert, its documents given back to
+    // it, waits for its answer, and no longer: a connection that then
+    // sits idle holds none of it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_holds_nothing_of_a_bulk_load_once_it_is_answered() {
+        let engine = Engine::open_with(Arc::new(MemVfs::new()), Path::new("/data"), EngineOptions { merging_paused: true, ..EngineOptions::default() }, None).unwrap();
+        let db = engine.create_database("test").unwrap();
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        let table = TableDef::new("documents").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("doc", Type::Json)).primary_key(["id"]);
+        txn.ddl(&Ddl::CreateTable { def: table, if_not_exists: false }, None).unwrap();
+        txn.commit().unwrap();
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
+        let mut session = Session::local(state, "test".to_string(), Some(db.clone()));
+        let mut insert = Insert::into("documents").columns(["id", "doc"]);
+        for n in 0..100 {
+            insert = insert.values([Value::Int(n), Value::Json(serde_json::json!({ "n": n, "text": "words ".repeat(200) }))]);
+        }
+        let answer = session.local_call(Box::new(Request::Insert(insert)), Duration::ZERO).await.unwrap();
+        assert!(!answer.iter().any(|r| matches!(r, Response::Error(_))), "{answer:?}");
+        assert_eq!(db.begin_read().query(&Query::table("documents"), None).unwrap().rows.len(), 100);
+        assert!(session.leftover.is_none(), "the connection still holds the load it answered");
     }
 
     #[test]

@@ -175,16 +175,18 @@ fn written(seed: u64, commits: usize) -> (MemVfs, Model, Vec<Made>) {
 
 // R-O8
 #[test]
-fn a_checkpoint_hands_its_log_to_the_archive_before_removing_it() {
+fn a_checkpoint_hands_its_log_to_the_archive_before_letting_it_go() {
     let vfs = MemVfs::new();
     let engine = start(&vfs);
     let db = create(&engine);
     let (mut model, mut made) = (Model::new(), Vec::new());
     workload(&db, 1, 12, &mut model, &mut made, &mut || {});
     db.checkpoint().unwrap();
-    // The data directory keeps the log file being written and no other.
+    // The data directory keeps the log file being written and no other,
+    // and one it let go of as the spare.
     let (current, _) = db.log_position();
     assert_eq!(wal::list_logs(&vfs, Path::new(DIR), "test").unwrap(), [current]);
+    assert!(vfs.exists(&Path::new(DIR).join("test.wal-spare")));
     // The archive has a base from the database's first moment, and every
     // log file from it to the one being written.
     let listing = archive_of(&vfs).list(&history(&vfs)).unwrap();
@@ -208,6 +210,8 @@ fn a_database_is_restored_as_it_stood_at_each_commit_it_made() {
         verify(&then, &made.model);
     }
     verify(&restore(&engine, Moment::End, "then"), &model);
+    let left: Vec<String> = vfs.list(Path::new(DIR)).unwrap().into_iter().filter(|file| file.contains("--")).collect();
+    assert!(left.is_empty(), "the restores left {left:?}");
     // The database itself is as it was, and takes commits.
     let db = engine.database("test").unwrap();
     verify(&db, &model);
@@ -431,6 +435,40 @@ fn a_restore_the_archive_cannot_make_whole_is_refused_and_changes_nothing() {
         assert!(refused.contains("was taken after it"), "{refused}");
         untouched(&pruned, &engine, &model);
     }
+}
+
+// R-O9
+#[test]
+fn a_restore_leaves_no_spare_log_file_of_what_it_built_when_it_fails_nor_of_the_database_it_replaces() {
+    let (vfs, model, _) = written(6, 30);
+    let engine = start(&vfs);
+    let dir = Path::new(DIR);
+    // The build checkpoints what it restored, and so keeps a log file it
+    // passes as its spare; then a write to what it built fails.
+    let (spare, built) = (dir.join("then--restoring-a-moment.wal-spare"), dir.join("then--restoring-a-moment.db"));
+    let kept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = kept.clone();
+    vfs.set_plan(Some(Box::new(move |op: &Op| match &op.kind {
+        OpKind::Rename { to } if *to == spare => {
+            seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            Fault::None
+        }
+        OpKind::Write { .. } if op.path == built && seen.load(std::sync::atomic::Ordering::Relaxed) => Fault::Fail(std::io::ErrorKind::Other),
+        _ => Fault::None,
+    })));
+    let refused = refusal(&engine, Moment::End, "then", false);
+    vfs.set_plan(None);
+    assert!(kept.load(std::sync::atomic::Ordering::Relaxed), "the restore failed before it kept a spare: {refused}");
+    untouched(&vfs, &engine, &model);
+    verify(&restore(&engine, Moment::End, "then"), &model);
+
+    // A database restored over goes with its spare, which is as long as
+    // a log file of its was: the one restored in its place begins its
+    // log as one restored where there was no database does.
+    assert!(vfs.exists(&dir.join("test.wal-spare")));
+    verify(&restore(&engine, Moment::End, "test"), &model);
+    let begun = |name: &str| wal::list_logs(&vfs, dir, name).unwrap().into_iter().map(|generation| vfs.file_len(&wal::wal_path(dir, name, generation))).collect::<Vec<_>>();
+    assert_eq!(begun("test"), begun("then"), "the log of the database restored over begins with its spare");
 }
 
 // R-O9
@@ -1513,7 +1551,12 @@ mod let_go {
             assert!(engine.database("test").is_err());
             assert_eq!(engine.kept().unwrap(), if keep { vec!["test".to_string()] } else { Vec::new() });
             if keep {
+                // A spare that a stop while it was let go of left is not
+                // what its log goes on with when it is had back.
+                vfs.open(&Path::new(DIR).join("test.wal-spare"), true).unwrap().write_at(&[7; 4096], 0).unwrap();
                 assert!(engine.resume_database("test").unwrap());
+                let newest = *wal::list_logs(&vfs, Path::new(DIR), "test").unwrap().last().unwrap();
+                assert!(vfs.file_len(&wal::wal_path(Path::new(DIR), "test", newest)) < 4096, "log file {newest} was begun with the spare left");
                 let back = engine.database("test").unwrap();
                 verify(&back, &model);
                 assert_eq!(engine.history_of("test").as_deref(), Some(history.as_str()), "the same history, carried on");
@@ -1539,6 +1582,8 @@ mod let_go {
             assert_eq!(engine.kept().unwrap(), ["test"]);
             engine.forget_kept("test").unwrap();
             assert!(engine.kept().unwrap().is_empty());
+            let left: Vec<String> = vfs.list(Path::new(DIR)).unwrap().into_iter().filter(|file| file.starts_with("test")).collect();
+            assert!(left.is_empty(), "left of the database: {left:?}");
         }
     }
 

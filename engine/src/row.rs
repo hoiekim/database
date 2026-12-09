@@ -10,6 +10,11 @@
 //! reads it here, and never looks the value up. The start is a copy to
 //! read faster from. Every reader works without one, and a row that has
 //! no room for it is stored without.
+//!
+//! A large JSON document is kept packed (`pack.rs`) where that makes it
+//! an eighth smaller or more, and its reference says so. A document is
+//! read whole, as packing needs; a text, of which `byte_range` reads only
+//! the chunks it needs, is not packed.
 
 use std::cell::OnceCell;
 
@@ -18,6 +23,7 @@ use database_protocol::value::Value;
 
 use crate::blob;
 use crate::btree::{Pages, PagesMut};
+use crate::pack;
 use crate::error::{Error, Result};
 use crate::page::PageId;
 
@@ -29,6 +35,10 @@ pub const TAG_BLOB: u8 = 20;
 /// length, the count of the bytes kept and the bytes.
 pub const TAG_BLOB_START: u8 = 21;
 
+/// A reference to a value the blob tree keeps packed: after its length,
+/// the bytes it takes there.
+pub const TAG_BLOB_PACKED: u8 = 22;
+
 /// A value shorter than this is never moved out of its row: the row
 /// could not shrink by enough to matter.
 const MIN_BLOB: usize = 64;
@@ -38,7 +48,30 @@ pub struct BlobRef {
     /// `TAG_TEXT`, `TAG_BYTES`, `TAG_JSON` or `TAG_LIST`.
     pub tag: u8,
     pub id: u64,
+    /// The value's length.
     pub len: u64,
+    /// The bytes the value takes in the blob tree, if it is kept packed
+    /// there: fewer than its length.
+    pub packed: Option<u64>,
+}
+
+impl BlobRef {
+    /// The bytes the value takes in the blob tree.
+    pub fn stored(&self) -> u64 {
+        self.packed.unwrap_or(self.len)
+    }
+}
+
+/// A large value, read from the blob tree, and unpacked if it was packed.
+fn read_blob<P: Pages + ?Sized>(p: &P, blobs: PageId, blob: BlobRef) -> Result<Vec<u8>> {
+    let stored = blob::read(p, blobs, blob.id, blob.stored())?;
+    if blob.packed.is_none() {
+        return Ok(stored);
+    }
+    usize::try_from(blob.len)
+        .ok()
+        .and_then(|len| pack::unpack(&stored, len))
+        .ok_or_else(|| Error::corrupt(format!("large value {} does not unpack to its length", blob.id)))
 }
 
 fn malformed() -> Error {
@@ -89,13 +122,16 @@ fn skip(raw: &[u8], pos: usize) -> Option<usize> {
             }
             at
         }
-        tag @ (TAG_BLOB | TAG_BLOB_START) => {
+        tag @ (TAG_BLOB | TAG_BLOB_START | TAG_BLOB_PACKED) => {
             let mut end = after + 1;
             crate::page::get_varint(raw, &mut end)?;
             crate::page::get_varint(raw, &mut end)?;
             if tag == TAG_BLOB_START {
                 let (n, at) = count_at(raw, end)?;
                 end = at.checked_add(n)?;
+            }
+            if tag == TAG_BLOB_PACKED {
+                crate::page::get_varint(raw, &mut end)?;
             }
             end
         }
@@ -138,7 +174,7 @@ fn decode(col: &[u8]) -> Result<Value> {
 /// that is parsed (JSON), built of others (a list), or read from the
 /// blob tree. A row keeps such a value once it has made it.
 fn costly(col: &[u8]) -> bool {
-    matches!(col.first(), Some(&(codec::TAG_JSON | codec::TAG_LIST | TAG_BLOB | TAG_BLOB_START)))
+    matches!(col.first(), Some(&(codec::TAG_JSON | codec::TAG_LIST | TAG_BLOB | TAG_BLOB_START | TAG_BLOB_PACKED)))
 }
 
 /// A row of this many columns keeps their places in itself; one of more
@@ -182,15 +218,58 @@ pub fn encode_value(value: &Value) -> Vec<u8> {
     w.buf
 }
 
+/// A document shorter than this is not made ready ahead: it seldom
+/// leaves its row, and is made and packed in the turn if it does.
+const READY_AHEAD: usize = 1024;
+
+/// A large JSON document of an insert, made ready to store before the
+/// insert's turn to write: its stored bytes, and those of them the blob
+/// tree would keep, packed. The turn copies them, and does not make them
+/// again (`write::documents_ahead`).
+pub struct Ready {
+    col: Vec<u8>,
+    /// `None` where packing would not make it an eighth smaller.
+    packed: Option<Vec<u8>>,
+}
+
+impl Ready {
+    /// `value` made ready, if it is a document large enough to be.
+    pub fn of(value: &Value) -> Option<Ready> {
+        if !matches!(value, Value::Json(_)) {
+            return None;
+        }
+        let col = encode_value(value);
+        let (_, payload) = blob_payload(&col)?;
+        if payload.len() < READY_AHEAD {
+            return None;
+        }
+        let packed = pack_payload(payload);
+        Some(Ready { col, packed })
+    }
+}
+
+/// A document's bytes packed, where that makes them an eighth smaller.
+fn pack_payload(payload: &[u8]) -> Option<Vec<u8>> {
+    pack::pack(payload, payload.len() - payload.len() / 8)
+}
+
 /// A reference as it is stored, with as much of the value's start as
-/// `start` holds: none, for the plain form.
+/// `start` holds: none, for the plain form, and always none for a value
+/// kept packed.
 fn encode_blob_ref(blob: BlobRef, start: &[u8]) -> Vec<u8> {
+    debug_assert!(blob.packed.is_none() || start.is_empty(), "a packed value keeps no start");
     let mut w = Writer::with_capacity(24 + start.len());
-    w.u8(if start.is_empty() { TAG_BLOB } else { TAG_BLOB_START });
+    w.u8(match blob.packed {
+        Some(_) => TAG_BLOB_PACKED,
+        None if start.is_empty() => TAG_BLOB,
+        None => TAG_BLOB_START,
+    });
     w.u8(blob.tag);
     w.varint(blob.id);
     w.varint(blob.len);
-    if !start.is_empty() {
+    if let Some(packed) = blob.packed {
+        w.varint(packed);
+    } else if !start.is_empty() {
         w.bytes(start);
     }
     w.buf
@@ -203,11 +282,14 @@ fn encode_blob_ref(blob: BlobRef, start: &[u8]) -> Vec<u8> {
 /// previews asks this of every row.
 fn blob_parts(col: &[u8]) -> Option<(BlobRef, &[u8])> {
     let tag = *col.first()?;
-    if tag != TAG_BLOB && tag != TAG_BLOB_START {
+    if !matches!(tag, TAG_BLOB | TAG_BLOB_START | TAG_BLOB_PACKED) {
         return None;
     }
     let mut pos = 2;
-    let blob = BlobRef { tag: *col.get(1)?, id: crate::page::get_varint(col, &mut pos)?, len: crate::page::get_varint(col, &mut pos)? };
+    let mut blob = BlobRef { tag: *col.get(1)?, id: crate::page::get_varint(col, &mut pos)?, len: crate::page::get_varint(col, &mut pos)?, packed: None };
+    if tag == TAG_BLOB_PACKED {
+        blob.packed = Some(crate::page::get_varint(col, &mut pos)?);
+    }
     let start = if tag == TAG_BLOB_START {
         let (n, at) = count_at(col, pos)?;
         col.get(at..at.checked_add(n)?)?
@@ -241,7 +323,7 @@ fn count_len(n: usize) -> usize {
 
 /// The bytes a value occupies in the blob tree, and its tag, if it is of
 /// a kind that can live there.
-fn blob_payload(col: &[u8]) -> Option<(u8, &[u8])> {
+pub(crate) fn blob_payload(col: &[u8]) -> Option<(u8, &[u8])> {
     let tag = *col.first()?;
     match tag {
         // Text, bytes and JSON are stored as their bytes alone, so the
@@ -256,6 +338,18 @@ fn blob_payload(col: &[u8]) -> Option<(u8, &[u8])> {
     }
 }
 
+/// The stored column of a value the blob tree holds as `payload`: what
+/// `blob_payload` took it from.
+pub(crate) fn column_of(tag: u8, payload: &[u8]) -> Vec<u8> {
+    if tag == codec::TAG_LIST {
+        return payload.to_vec();
+    }
+    let mut w = Writer::with_capacity(payload.len() + 10);
+    w.u8(tag);
+    w.bytes(payload);
+    w.buf
+}
+
 /// Joins columns into a stored row.
 pub fn assemble(cols: &[Vec<u8>]) -> Vec<u8> {
     let mut w = Writer::new();
@@ -266,12 +360,24 @@ pub fn assemble(cols: &[Vec<u8>]) -> Vec<u8> {
     w.buf
 }
 
+/// A row as `fitted` has it stored.
+#[derive(Default)]
+pub struct Fitted {
+    /// Its bytes, if they are not the row's own: some of its values were
+    /// moved to the blob tree.
+    pub raw: Option<Vec<u8>>,
+    /// The values among those kept packed, by column, packed: what the
+    /// log writes of them in their place (`write.rs`).
+    pub packed: Vec<(usize, Vec<u8>)>,
+}
+
 /// The bytes to store for `row` under a budget: the row's own if they
 /// fit, which is the usual case and copies nothing column by column;
 /// otherwise the row with its largest values moved to the blob tree.
 ///
 /// `keep` says, by column, how many bytes of a value's start its column
-/// asks to keep in the row when the value is moved out of it.
+/// asks to keep in the row when the value is moved out of it; `ready`,
+/// by column, what was made ready of a document ahead (see `fit`).
 pub fn fitted<P: PagesMut>(
     p: &mut P,
     row: &Row,
@@ -279,27 +385,34 @@ pub fn fitted<P: PagesMut>(
     blobs: &mut PageId,
     next_blob: &mut u64,
     keep: &dyn Fn(usize) -> usize,
-) -> Result<Option<Vec<u8>>> {
+    ready: &[Option<&Ready>],
+) -> Result<Fitted> {
     if row.columns_len() + 3 <= budget {
-        return Ok(None);
+        return Ok(Fitted::default());
     }
     let mut cols: Vec<Vec<u8>> = (0..row.stored())
         .map(|i| row.raw_col(i).unwrap_or_default().to_vec())
         .collect();
-    fit(p, &mut cols, budget, blobs, next_blob, keep)?;
-    Ok(Some(assemble(&cols)))
+    let packed = fit(p, &mut cols, budget, blobs, next_blob, keep, ready)?;
+    Ok(Fitted { raw: Some(assemble(&cols)), packed })
 }
 
 /// Moves the largest values into the blob tree until the row fits in
 /// `budget` bytes. `blobs` is the tree's root and `next_blob` the next
-/// unused value number; both are updated.
+/// unused value number; both are updated. Returns the values it kept
+/// packed, by column, packed.
+///
+/// A document is packed as it is moved, or was packed ahead: `ready`
+/// holds, by column, what was made ready of a document before the turn
+/// (`Ready`), and its packed bytes are taken for a column whose bytes are
+/// the very bytes they were packed from.
 ///
 /// Which values are moved does not depend on the starts kept of them: a
 /// start is given only the room the row has left once it fits without
 /// any, and is shortened, or left out, where that is not enough. So a
 /// column that keeps a start never pushes another column's value out of
 /// the row.
-pub fn fit<P: PagesMut>(p: &mut P, cols: &mut [Vec<u8>], budget: usize, blobs: &mut PageId, next_blob: &mut u64, keep: &dyn Fn(usize) -> usize) -> Result<()> {
+pub fn fit<P: PagesMut>(p: &mut P, cols: &mut [Vec<u8>], budget: usize, blobs: &mut PageId, next_blob: &mut u64, keep: &dyn Fn(usize) -> usize, ready: &[Option<&Ready>]) -> Result<Vec<(usize, Vec<u8>)>> {
     // The starts the row holds already (of values that stay where they
     // are, when a row is written again) are set aside, to be put back
     // with the new ones as far as there is room.
@@ -310,6 +423,7 @@ pub fn fit<P: PagesMut>(p: &mut P, cols: &mut [Vec<u8>], budget: usize, blobs: &
             *col = encode_blob_ref(blob, &[]);
         }
     }
+    let mut packed = Vec::new();
     let total = loop {
         let total: usize = cols.iter().map(Vec::len).sum::<usize>() + 3;
         if total <= budget {
@@ -323,9 +437,17 @@ pub fn fit<P: PagesMut>(p: &mut P, cols: &mut [Vec<u8>], budget: usize, blobs: &
             ));
         };
         let (tag, payload) = blob_payload(&cols[i]).unwrap();
-        let blob = BlobRef { tag, id: *next_blob, len: payload.len() as u64 };
-        *blobs = blob::write(p, *blobs, blob.id, payload)?;
+        let packs = match ready.get(i).copied().flatten() {
+            Some(ready) if ready.col == cols[i] => ready.packed.clone(),
+            _ if tag == codec::TAG_JSON => pack_payload(payload),
+            _ => None,
+        };
+        let blob = BlobRef { tag, id: *next_blob, len: payload.len() as u64, packed: packs.as_ref().map(|bytes| bytes.len() as u64) };
+        *blobs = blob::write(p, *blobs, blob.id, packs.as_deref().unwrap_or(payload))?;
         *next_blob += 1;
+        if let Some(bytes) = packs {
+            packed.push((i, bytes));
+        }
         if matches!(tag, codec::TAG_TEXT | codec::TAG_BYTES) {
             starts[i] = payload[..start_len(tag, payload, keep(i))].to_vec();
         }
@@ -348,7 +470,8 @@ pub fn fit<P: PagesMut>(p: &mut P, cols: &mut [Vec<u8>], budget: usize, blobs: &
             room -= n + count_len(n);
         }
     }
-    Ok(())
+    packed.sort_unstable_by_key(|(i, _)| *i);
+    Ok(packed)
 }
 
 /// A row read from a table, decoded column by column as each is asked for.
@@ -397,6 +520,39 @@ impl Row {
             }
         }
         row
+    }
+
+    /// `from_values`, moving into the row the values that would be
+    /// costly to make again from its bytes, JSON and lists, instead of
+    /// copying them: each is left NULL in `values`.
+    pub fn from_values_taking(values: &mut [Value]) -> Row {
+        Row::from_values_ready(values, &[], true)
+    }
+
+    /// `from_values`, or with `take` `from_values_taking`, with the bytes
+    /// of the documents in `ready`, by column, copied and not made again:
+    /// each must have been made ready of the value in its column.
+    pub fn from_values_ready(values: &mut [Value], ready: &[Option<&Ready>], take: bool) -> Row {
+        let row = Row::build(values.len(), |i, out| match ready.get(i).copied().flatten() {
+            Some(ready) => {
+                debug_assert_eq!(ready.col, encode_value(&values[i]), "made ready of another value");
+                out.buf.extend_from_slice(&ready.col);
+            }
+            None => codec::put_value(out, &values[i]),
+        });
+        for (i, value) in values.iter_mut().enumerate() {
+            if matches!(value, Value::Json(_) | Value::List(_)) {
+                let made = if take { std::mem::replace(value, Value::Null) } else { value.clone() };
+                let _ = row.made()[i].set(made);
+            }
+        }
+        row
+    }
+
+    /// The value of column `i` the row was given or has made, taken
+    /// from it: the row makes it again if it is asked for it.
+    pub fn take_made(&mut self, i: usize) -> Option<Value> {
+        self.made.get_mut()?.get_mut(i)?.take()
     }
 
     /// A row of `n` columns, each written by `column` in the stored
@@ -487,7 +643,7 @@ impl Row {
         if cell.get().is_none() {
             let value = match decode_blob_ref(col) {
                 Some(blob) => {
-                    let bytes = blob::read(p, blobs, blob.id, blob.len)?;
+                    let bytes = read_blob(p, blobs, blob)?;
                     match blob.tag {
                         codec::TAG_TEXT => Value::Text(String::from_utf8(bytes).map_err(|_| malformed())?),
                         codec::TAG_BYTES => Value::Bytes(bytes),
@@ -528,6 +684,10 @@ impl Row {
             let end = start.saturating_add(n).min(blob.len);
             if end <= kept.len() as u64 {
                 return Ok(Some(kept[(start.min(end)) as usize..end as usize].to_vec()));
+            }
+            if blob.packed.is_some() {
+                let whole = read_blob(p, blobs, blob)?;
+                return Ok(Some(whole[start.min(end) as usize..end as usize].to_vec()));
             }
             return blob::read_range(p, blobs, blob.id, blob.len, start, n).map(Some);
         }
@@ -642,6 +802,12 @@ mod tests {
                 r.varint().ok()?;
                 r.bytes().ok()?;
             }
+            TAG_BLOB_PACKED => {
+                r.u8().ok()?;
+                r.varint().ok()?;
+                r.varint().ok()?;
+                r.varint().ok()?;
+            }
             _ => return None,
         }
         Some(())
@@ -651,11 +817,14 @@ mod tests {
     /// reader: what `blob_parts` must agree with.
     fn blob_parts_by_reader(col: &[u8]) -> Option<(BlobRef, &[u8])> {
         let tag = *col.first()?;
-        if tag != TAG_BLOB && tag != TAG_BLOB_START {
+        if !matches!(tag, TAG_BLOB | TAG_BLOB_START | TAG_BLOB_PACKED) {
             return None;
         }
         let mut r = Reader::new(&col[1..]);
-        let blob = BlobRef { tag: r.u8().ok()?, id: r.varint().ok()?, len: r.varint().ok()? };
+        let mut blob = BlobRef { tag: r.u8().ok()?, id: r.varint().ok()?, len: r.varint().ok()?, packed: None };
+        if tag == TAG_BLOB_PACKED {
+            blob.packed = Some(r.varint().ok()?);
+        }
         let start = if tag == TAG_BLOB_START { r.bytes().ok()? } else { &[] };
         Some((blob, start))
     }
@@ -704,14 +873,17 @@ mod tests {
         let mut rng = Rng::new(11);
         for round in 0..3_000 {
             // Rows of few columns and of many, of every kind of value,
-            // with a reference to a value kept elsewhere now and then.
+            // with a reference to a value kept elsewhere now and then,
+            // packed or not.
             let values: Vec<Value> = (0..rng.below(if round % 10 == 0 { 60 } else { 12 })).map(|_| random_value(&mut rng, 2)).collect();
             let mut cols: Vec<Vec<u8>> = values.iter().map(encode_value).collect();
             let mut references = Vec::new();
             for (i, col) in cols.iter_mut().enumerate() {
                 if rng.chance(8) {
                     let start: Vec<u8> = (0..rng.below(3) * rng.below(200)).map(|_| rng.next() as u8).collect();
-                    *col = encode_blob_ref(BlobRef { tag: codec::TAG_BYTES, id: rng.next() >> rng.below(64), len: rng.next() >> rng.below(64) }, &start);
+                    let packed = (start.is_empty() && rng.chance(2)).then(|| rng.next() >> rng.below(64));
+                    let tag = if packed.is_some() { codec::TAG_JSON } else { codec::TAG_BYTES };
+                    *col = encode_blob_ref(BlobRef { tag, id: rng.next() >> rng.below(64), len: rng.next() >> rng.below(64), packed }, &start);
                     references.push(i);
                 }
             }
@@ -805,7 +977,7 @@ mod tests {
         let all = vec![Value::Int(1), Value::Text(body.clone()), Value::Text("short".into()), big_list.clone(), doc.clone(), Value::Bytes(vec![9; 3_000])];
         let mut cols: Vec<Vec<u8>> = all.iter().map(encode_value).collect();
         let (mut blobs, mut next) = (NO_PAGE, 1u64);
-        fit(&mut p, &mut cols, 1_000, &mut blobs, &mut next, &|_| 0).unwrap();
+        fit(&mut p, &mut cols, 1_000, &mut blobs, &mut next, &|_| 0, &[]).unwrap();
         let raw = assemble(&cols);
         assert!(raw.len() <= 1_000);
 
@@ -822,11 +994,83 @@ mod tests {
         assert!(row.is_text(1) && !row.is_text(5));
     }
 
+    /// A JSON document as an editor saves one: blocks of words from a
+    /// vocabulary, with the keys of each block repeated.
+    fn document(rng: &mut Rng, blocks: usize) -> serde_json::Value {
+        let text = |rng: &mut Rng| (0..30).map(|_| format!("term{}", rng.below(2_000))).collect::<Vec<_>>().join(" ");
+        json!({"title": "notes", "blocks": (0..blocks).map(|b| json!({"type": "paragraph", "id": format!("blk-{b}"), "text": text(rng)})).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_large_document_is_kept_packed_and_read_back_whole() {
+        let mut tree = Tree::new();
+        let doc = document(&mut Rng::new(4), 40);
+        let row = tree.store_values(&[Value::Int(1), Value::Json(doc.clone())], 1_000, &[0, 0]);
+        let blob = row.blob(1).unwrap();
+        assert!(blob.packed.is_some_and(|packed| packed * 2 < blob.len), "{blob:?}");
+        assert_eq!(blob::stored_len(&tree.p, tree.blobs, blob.id).unwrap(), blob.stored(), "the tree holds the packed bytes");
+        assert_eq!(tree.value(&row, 1), Value::Json(doc));
+        // Freed by what it takes in the tree, it leaves nothing there.
+        let blobs = blob::free(&mut tree.p, tree.blobs, blob.id, blob.stored()).unwrap();
+        assert_eq!(blob::stored_len(&tree.p, blobs, blob.id).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_document_that_does_not_pack_and_a_long_text_are_kept_as_they_are() {
+        let mut tree = Tree::new();
+        let mut rng = Rng::new(5);
+        // Letters drawn at random repeat no four of them often enough.
+        let noise: String = (0..3_000).map(|_| char::from(b'a' + rng.below(26) as u8)).collect();
+        let doc = Value::Json(json!({"noise": noise}));
+        // A text that would pack well: it is read in parts, and is not.
+        let text = Value::Text("term1 ".repeat(1_000));
+        let row = tree.store_values(&[doc.clone(), text.clone()], 1_000, &[0, 0]);
+        assert_eq!((row.blob(0).unwrap().packed, row.blob(1).unwrap().packed), (None, None));
+        assert_eq!((tree.value(&row, 0), tree.value(&row, 1)), (doc, text));
+    }
+
+    #[test]
+    fn a_document_made_ready_ahead_is_stored_as_it_would_have_been_and_only_where_it_is_the_value() {
+        let mut rng = Rng::new(7);
+        let (a, b) = (Value::Json(document(&mut rng, 40)), Value::Json(document(&mut rng, 40)));
+        let ready = Ready::of(&a).unwrap();
+        let fitted = |values: &mut [Value], ready: &[Option<&Ready>]| {
+            let mut tree = Tree::new();
+            let row = Row::from_values_ready(values, ready, true);
+            let mut cols: Vec<Vec<u8>> = (0..row.stored()).map(|i| row.raw_col(i).unwrap().to_vec()).collect();
+            let packed = fit(&mut tree.p, &mut cols, 1_000, &mut tree.blobs, &mut tree.next, &|_| 0, ready).unwrap();
+            let row = Row::parse(assemble(&cols)).unwrap();
+            (row.raw().to_vec(), packed, tree.value(&row, 1))
+        };
+        // The row of `a`, made with what was made ready of it and without,
+        // is stored the same: the same bytes, packed the same.
+        let made_ahead = fitted(&mut [Value::Int(1), a.clone()], &[None, Some(&ready)]);
+        let made_now = fitted(&mut [Value::Int(1), a.clone()], &[]);
+        assert_eq!(made_ahead, made_now);
+        assert_eq!(made_ahead.2, a);
+        // What was made ready of `a`, offered for a column that holds `b`
+        // when it is packed, is not taken: `b` is stored as itself.
+        let mut tree = Tree::new();
+        let mut cols = vec![encode_value(&Value::Int(2)), encode_value(&b)];
+        fit(&mut tree.p, &mut cols, 1_000, &mut tree.blobs, &mut tree.next, &|_| 0, &[None, Some(&ready)]).unwrap();
+        assert_eq!(tree.value(&Row::parse(assemble(&cols)).unwrap(), 1), b);
+    }
+
+    #[test]
+    fn a_packed_value_that_does_not_unpack_to_its_length_is_an_error() {
+        let mut tree = Tree::new();
+        let row = tree.store_values(&[Value::Json(document(&mut Rng::new(6), 40))], 1_000, &[0]);
+        let blob = row.blob(0).unwrap();
+        let wrong = BlobRef { len: blob.len + 1, ..blob };
+        let row = Row::parse(assemble(&[encode_blob_ref(wrong, &[])])).unwrap();
+        assert!(matches!(row.value(&tree.p, tree.blobs, 0), Err(Error::Corrupt(_))));
+    }
+
     #[test]
     fn a_row_that_cannot_shrink_is_refused() {
         let mut p = MemPages::new();
         let mut cols: Vec<Vec<u8>> = (0..300).map(|n| encode_value(&Value::Int(n << 40))).collect();
-        assert!(fit(&mut p, &mut cols, 1_000, &mut NO_PAGE.clone(), &mut 1, &|_| 0).is_err());
+        assert!(fit(&mut p, &mut cols, 1_000, &mut NO_PAGE.clone(), &mut 1, &|_| 0, &[]).is_err());
     }
 
     /// A table's blob tree as a test holds it: the pages, the root, the
@@ -845,7 +1089,7 @@ mod tests {
         /// Stores columns as a row of at most `budget` bytes, each
         /// keeping as much of its value's start as `keep` says.
         fn store(&mut self, mut cols: Vec<Vec<u8>>, budget: usize, keep: &[usize]) -> Row {
-            fit(&mut self.p, &mut cols, budget, &mut self.blobs, &mut self.next, &|i| keep[i]).unwrap();
+            fit(&mut self.p, &mut cols, budget, &mut self.blobs, &mut self.next, &|i| keep[i], &[]).unwrap();
             let raw = assemble(&cols);
             assert!(raw.len() <= budget, "{} bytes for a budget of {budget}", raw.len());
             Row::parse(raw).unwrap()
@@ -993,7 +1237,7 @@ mod tests {
         // Every reference was stored so before a column could keep a
         // start, and one still is where a row has no room for it: its tag,
         // the value's own tag, its number and its length.
-        let blob = BlobRef { tag: codec::TAG_TEXT, id: 300, len: 6_000 };
+        let blob = BlobRef { tag: codec::TAG_TEXT, id: 300, len: 6_000, packed: None };
         assert_eq!(encode_blob_ref(blob, &[]), [TAG_BLOB, codec::TAG_TEXT, 0xAC, 0x02, 0xF0, 0x2E]);
 
         let mut tree = Tree::new();
@@ -1014,8 +1258,9 @@ mod tests {
     #[test]
     fn damaged_rows_are_errors() {
         let mut cols: Vec<Vec<u8>> = values().iter().map(encode_value).collect();
-        cols.push(encode_blob_ref(BlobRef { tag: codec::TAG_TEXT, id: 9, len: 5_000 }, b"the start of it"));
-        cols.push(encode_blob_ref(BlobRef { tag: codec::TAG_BYTES, id: 10, len: 300 }, &[]));
+        cols.push(encode_blob_ref(BlobRef { tag: codec::TAG_TEXT, id: 9, len: 5_000, packed: None }, b"the start of it"));
+        cols.push(encode_blob_ref(BlobRef { tag: codec::TAG_BYTES, id: 10, len: 300, packed: None }, &[]));
+        cols.push(encode_blob_ref(BlobRef { tag: codec::TAG_JSON, id: 11, len: 9_000, packed: Some(3_000) }, &[]));
         let raw = assemble(&cols);
         assert_eq!(Row::parse(raw.clone()).unwrap().kept_start(12), Some((&b"the start of it"[..], 5_000)));
         for cut in 0..raw.len() {

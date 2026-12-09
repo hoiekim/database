@@ -24,6 +24,7 @@ def make_report(
     peak_mb: float = 50.0,
     disk_mb: float = 100.0,
     cpu_s: float = 10.0,
+    p99_us: dict[str, float | None] | None = None,
 ) -> dict:
     return {
         "name": name,
@@ -40,7 +41,7 @@ def make_report(
                 "seconds": 10_000 / ops if ops > 0 else 0.0,
                 "ops_per_sec": ops,
                 "p50_us": 50.0,
-                "p99_us": 150.0,
+                "p99_us": (p99_us or {}).get(wl_name, 150.0),
                 "cpu_seconds": (cpu_us * 10_000 / 1e6) if cpu_us is not None else None,
                 "cpu_us_per_op": cpu_us,
             }
@@ -365,6 +366,59 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(outcome.passed)
         self.assertTrue(any("cpu_us_per_op" in e for e in outcome.errors))
 
+    def test_a_tail_above_its_ceiling_fails_by_the_median_and_one_not_reported_is_an_error(self) -> None:
+        cfg = self.sample_config()
+        cfg["workloads"]["w2"]["max_p99_ratio"] = 1.5
+        calls: list[list[str]] = []
+
+        def runner(_only: str, workloads: list[str], _path: Path) -> dict:
+            calls.append(list(workloads))
+            # w2's slowest statements: 3x, then 2x, then a lucky 1.2x of
+            # the reference's 100 ms. The median, 2x, is over 1.5x.
+            ours_p99 = [300_000.0, 200_000.0, 120_000.0][len(calls) - 1]
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=6.0, p99_us={"w2": ours_p99}),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0, p99_us={"w2": 100_000.0}),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", cfg, Path(tmp), runner, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(calls[1:], [["w2"], ["w2"]])
+        rows = {r["name"]: r for r in outcome.workload_rows}
+        self.assertAlmostEqual(rows["w2"]["p99_ratio"], 2.0)
+        self.assertTrue(rows["w1"]["passed"])
+        self.assertIn("2.00x (<= 1.50x)", guard.format_summary([outcome], "check"))
+
+        # Within the ceiling it passes at once.
+        def calm(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=6.0, p99_us={"w2": 140_000.0}),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0, p99_us={"w2": 100_000.0}),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", cfg, Path(tmp), calm, retries=2)
+        self.assertTrue(outcome.passed, outcome.errors)
+
+        # A run that reports no tail is not taken for one within it.
+        def silent(_only: str, _workloads: list[str], _path: Path) -> dict:
+            return {
+                "reports": [
+                    make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)}, cpu_s=6.0, p99_us={"w2": None}),
+                    make_report("Postgres 16", {"w1": (1000, 15.0), "w2": (1000, 40.0)}, cpu_s=10.0),
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_suite("postgres", cfg, Path(tmp), silent, retries=2)
+        self.assertFalse(outcome.passed)
+        self.assertTrue(any("p99_us" in e for e in outcome.errors))
+
     def test_missing_target_raises_error(self) -> None:
         def runner(_only: str, _workloads: list[str], _path: Path) -> dict:
             return {"reports": [make_report("database", {"w1": (1200, 10.0), "w2": (2500, 20.0)})]}
@@ -480,6 +534,11 @@ class GuardTests(unittest.TestCase):
         bulk_match = re.search(r'const BULK_LOAD:\s*&str\s*=\s*"([^"]+)"', main_rs)
         self.assertIsNotNone(bulk_match)
         bulk_load = bulk_match.group(1)
+        # The bulk insert of JSON documents, which each suite's pair runs.
+        documents_rs = (root / "src" / "documents.rs").read_text(encoding="utf-8")
+        documents_match = re.search(r'const DOCUMENTS:\s*&str\s*=\s*"([^"]+)"', documents_rs)
+        self.assertIsNotNone(documents_match)
+        documents = documents_match.group(1)
 
         wl_block = re.search(r'const WORKLOADS:\s*&\[Workload\]\s*=\s*&\[(.*?)\];', main_rs, re.S)
         self.assertIsNotNone(wl_block)
@@ -493,11 +552,11 @@ class GuardTests(unittest.TestCase):
         ours_alone_match = re.search(r'const OURS_ALONE:\s*\[usize;\s*\d+\]\s*=\s*\[([^\]]+)\]', main_rs)
         self.assertIsNotNone(ours_alone_match)
         ours_alone_names = {workloads[int(i.strip())] for i in ours_alone_match.group(1).split(",") if i.strip()}
-        postgres_names = {bulk_load} | (set(workloads) - ours_alone_names)
+        postgres_names = {bulk_load, documents} | (set(workloads) - ours_alone_names)
 
         self.assertGreater(len(thresholds["sqlite"]["workloads"]), 0)
         for wl_name in thresholds["sqlite"]["workloads"]:
-            self.assertIn(wl_name, family_names, f"non-FAMILY workload under sqlite: {wl_name}")
+            self.assertIn(wl_name, family_names | {documents}, f"non-FAMILY workload under sqlite: {wl_name}")
 
         self.assertGreater(len(thresholds["postgres"]["workloads"]), 0)
         for wl_name in thresholds["postgres"]["workloads"]:

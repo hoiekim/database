@@ -69,7 +69,7 @@ db.transaction(|tx| async move {
   runs; `database restore` loads one, and changes nothing unless the
   whole stream is good.
 - **Any moment back.** Given a directory to keep its log in, the server
-  copies each log file there before a checkpoint removes it, and
+  copies each log file there before a checkpoint lets it go, and
   `database recover` rebuilds a database as it stood at a time or at a
   commit (`docs/OPERATIONS.md`, "Restoring to a moment"). Every page of
   every file is checksummed, and a copy of a data file is taken for the
@@ -139,6 +139,7 @@ the medians:
 | Bulk load of 100,000 mails | 1.50× |
 | Mailbox page: newest 50, with a preview of each body | 1.31× |
 | Transaction of several requests, all on one row (8 connections) | 1.24× |
+| Bulk insert of JSON documents, the log archived (4 connections) | 1.19× |
 | Session lookup (1 connection) | 1.14× |
 | Transaction sent whole (8 connections) | 1.14× |
 | Durable upsert (8 connections) | 1.13× |
@@ -147,6 +148,13 @@ the medians:
 | Durable insert (16 connections) | 1.00× |
 | Unlogged upsert (8 connections) | 1.00× |
 | Durable insert (1 connection) | 0.93× |
+
+The bulk insert of JSON documents was measured apart, in three runs of
+each on servers that archive their log: rows of 9 kB of JSON, a
+hundred to a statement, with a foreign key and `ON CONFLICT DO
+NOTHING`. Its 99th percentile is 0.98× Postgres's, 0.82× and 0.19× in
+the guard's last two runs on the continuous build's machine, and 0.48×
+on a disk held to 100 MB of writes a second.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
@@ -180,11 +188,12 @@ lost, and this server's archive is up to a minute behind.
 
 ## Compared with SQLite
 
-The same benchmark runs six of its workloads against SQLite embedded in
+The same benchmark runs seven of its workloads against SQLite embedded in
 the benchmark's process (WAL, `synchronous=FULL`), beside this database
 held in the same process (`Embedded`) and beside this server. Medians
 of five runs (three of SQLite) on the 4-core machine, operations a
-second:
+second; the last row, measured apart, of three runs of each, the two
+held in the process each in a benchmark of its own:
 
 | Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
 |---|---:|---:|---:|---:|
@@ -195,21 +204,26 @@ second:
 | Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
 | The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
 | The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
+| Bulk insert, 100 JSON documents a statement (4) | 190 | 141 | 1.35× | 94 |
 
 A server cannot be level with a library on a lookup: of the 42 µs one
 takes through the server, 2 are the engine's and the rest the way
 there and back. Held in the application's process it is ahead of
-SQLite on four of the six, most where several threads read or commit
+SQLite on five of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
-disk's sync on both. It is behind on transactions that queue for one
-row, where each waits for the disk's sync of the one before it, as
-SQLite's do, and costs more beside that sync. `serial` transactions,
-which tell their caller nothing before it is on disk but let the code
-inside read the newest commit, share those syncs.
+disk's sync on both. On the bulk insert of JSON documents its 99th
+percentile is level with SQLite's, here and on a disk held to 100 MB
+of writes a second (1.04× and 0.97×), and was ahead of it on the
+continuous build's machine in the guard's last two runs (0.64× and
+0.85×, after 2.07× in the run before them). It is behind on transactions that queue
+for one row, where each waits for the disk's sync of the one before
+it, as SQLite's do, and costs more beside that sync.
+`serial` transactions, which tell their caller nothing before it is on
+disk but let the code inside read the newest commit, share those syncs.
 `docs/PERFORMANCE.md`, "The SQLite family", has what was measured and
 why.
 
-What each takes besides time, on the same six workloads:
+What each takes besides time, on the first six workloads:
 
 | | this, embedded | SQLite | this, server | Postgres 16 |
 |---|---:|---:|---:|---:|

@@ -42,6 +42,7 @@
 //! running the workloads (`connections.rs`).
 
 mod connections;
+mod documents;
 mod family;
 mod http;
 mod limits;
@@ -120,7 +121,8 @@ fn cpu_seconds(root: u32) -> f64 {
 /// The bytes of the files under `dir`, as (data, log): the write-ahead
 /// log is counted apart, because Postgres keeps its used segments to
 /// write over again (up to a gigabyte, as it is configured here) while
-/// this server deletes its log at a checkpoint.
+/// this server keeps one file of its log at a checkpoint and deletes the
+/// rest.
 fn disk_bytes(dir: &Path) -> (u64, u64) {
     let (mut data, mut log) = (0, 0);
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -256,10 +258,18 @@ fn bench_dir(name: &str) -> PathBuf {
 }
 
 async fn start_ours(binary: &Path, cache_mb: u32) -> (Server, Client) {
-    let dir = bench_dir("ours");
-    if !keep() {
+    start_ours_in(binary, cache_mb, "ours", false).await
+}
+
+/// `start_ours`, in the directory `bench_dir(name)` says. With `archive`
+/// the data are in its `data` and the archive is its `archive`, and
+/// nothing of it is kept for the next run.
+async fn start_ours_in(binary: &Path, cache_mb: u32, name: &str, archive: bool) -> (Server, Client) {
+    let dir = bench_dir(name);
+    if !keep() || archive {
         let _ = std::fs::remove_dir_all(&dir);
     }
+    let (data, archived) = if archive { (dir.join("data"), Some(dir.join("archive"))) } else { (dir.clone(), None) };
     let socket = through_socket().then(|| dir.with_extension("sock"));
     let tls = tls_files();
     let secured = |mut config: Config| {
@@ -274,7 +284,8 @@ async fn start_ours(binary: &Path, cache_mb: u32) -> (Server, Client) {
     let child = limits()
         .command(cage.as_ref(), binary)
         .arg("serve")
-        .env("DATABASE_DATA", &dir)
+        .env("DATABASE_DATA", &data)
+        .envs(archived.iter().map(|archive| ("DATABASE_ARCHIVE", archive)))
         .env("DATABASE_LISTEN", format!("127.0.0.1:{port}"))
         .env("DATABASE_ADMIN_PASSWORD", "bench-admin")
         .env("DATABASE_CACHE_MB", cache_mb.to_string())
@@ -427,8 +438,7 @@ async fn first_requests(client: &Client, before: &mut dyn FnMut()) -> Timing {
         assert!(db.get("rows", [1]).await.expect("the row").is_some());
         took.push(from.elapsed());
     }
-    took.sort();
-    Timing { ops: took.len() as u64, seconds: took.iter().sum::<Duration>().as_secs_f64(), p50: took[took.len() / 2], p99: took[took.len() - 1], cpu: None }
+    Timing::of(took.len() as u64, took.iter().sum::<Duration>().as_secs_f64(), took)
 }
 
 struct Pg {
@@ -482,9 +492,15 @@ impl PgConn {
 }
 
 async fn start_postgres() -> Option<(Server, Pg)> {
+    start_postgres_in("postgres", false).await
+}
+
+/// `start_postgres`, in the directory `bench_dir(name)` says, with its
+/// log archived to `archive` there if `archive` (see `documents`).
+async fn start_postgres_in(name: &str, archive: bool) -> Option<(Server, Pg)> {
     let bin = ["/usr/lib/postgresql/16/bin", "/usr/lib/postgresql/17/bin", "/opt/homebrew/opt/postgresql@16/bin", "/usr/local/opt/postgresql@16/bin", "/usr/local/bin", "/usr/bin"].iter().map(Path::new).find(|d| d.join("initdb").exists())?;
     let root = std::fs::read_to_string("/proc/self/status").map(|s| s.lines().any(|l| l.starts_with("Uid:") && l.split_whitespace().nth(1) == Some("0"))).unwrap_or(false);
-    let dir = bench_dir("postgres");
+    let dir = bench_dir(name);
     // `limited` is the memory cgroup to run in, for the server itself:
     // what prepares its directory runs under no limit.
     let run = |program: &Path, args: &[&str], limited: Option<Option<&limits::Cage>>| -> Command {
@@ -506,6 +522,10 @@ async fn start_postgres() -> Option<(Server, Pg)> {
         Command::new("chown").arg("postgres").arg(&dir).status().ok()?;
     }
     let data = dir.join("data");
+    let archived = dir.join("archive");
+    if archive {
+        run(Path::new("mkdir"), &[archived.to_str()?], None).status().ok()?;
+    }
     let init = run(&bin.join("initdb"), &["-D", data.to_str()?, "--auth=trust", "--no-sync", "-E", "UTF8", if cfg!(target_os = "macos") { "--locale=C" } else { "--locale=C.UTF-8" }], None).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
     if !init.success() {
         return None;
@@ -524,6 +544,7 @@ async fn start_postgres() -> Option<(Server, Pg)> {
     // On macOS Postgres's default sync leaves the write in the drive's
     // cache, while this server's (F_FULLFSYNC) does not: ask it for the same.
     .args(cfg!(target_os = "macos").then(|| ["-c".to_string(), "wal_sync_method=fsync_writethrough".to_string()]).into_iter().flatten())
+    .args(archive.then(|| ["-c".to_string(), "archive_mode=on".to_string(), "-c".to_string(), format!("archive_command={}", documents::pg_archive_command(&archived))]).into_iter().flatten())
     .stderr(Stdio::null())
     .spawn()
     .ok()?;
@@ -627,11 +648,27 @@ struct Timing {
     ops: u64,
     seconds: f64,
     p50: Duration,
+    p95: Duration,
     p99: Duration,
+    /// The longest operation.
+    max: Duration,
     /// CPU seconds the target used while the workload ran: its server's
     /// processes, or for a target inside the benchmark the benchmark's
     /// own, which then counts the client's work with the database's.
     cpu: Option<f64>,
+    /// For a workload that writes rows in bulk: the rows its operations
+    /// sent, and the bytes of their values.
+    moved: Option<(u64, u64)>,
+}
+
+impl Timing {
+    /// `ops` operations over `seconds`, with the time each that was
+    /// timed took, in any order.
+    fn of(ops: u64, seconds: f64, mut latencies: Vec<Duration>) -> Timing {
+        latencies.sort();
+        let at = |part: usize| latencies.get(latencies.len() * part / 100).or(latencies.last()).copied().unwrap_or_default();
+        Timing { ops, seconds, p50: at(50), p95: at(95), p99: at(99), max: latencies.last().copied().unwrap_or_default(), cpu: None, moved: None }
+    }
 }
 
 /// CPU seconds this process has used, in its own threads alone. Nothing
@@ -685,7 +722,7 @@ const FIRST_REQUEST: &str = "connect and read a row; in a cluster, of a database
 const FIRST_REQUESTS: usize = 30;
 
 fn is_known_workload(name: &str) -> bool {
-    name == BULK_LOAD || name == FIRST_REQUEST || WORKLOADS.iter().any(|(workload, _, _)| *workload == name)
+    name == BULK_LOAD || name == FIRST_REQUEST || name == documents::DOCUMENTS || WORKLOADS.iter().any(|(workload, _, _)| *workload == name)
 }
 
 fn selected_with(exact: &[String], env_filter: Option<&str>, name: &str) -> bool {
@@ -742,9 +779,7 @@ where
     for task in tasks {
         latencies.extend(task.await.unwrap());
     }
-    let seconds = started.elapsed().as_secs_f64();
-    latencies.sort();
-    Timing { ops: total, seconds, p50: latencies[latencies.len() / 2], p99: latencies[latencies.len() * 99 / 100], cpu: None }
+    Timing::of(total, started.elapsed().as_secs_f64(), latencies)
 }
 
 fn scramble(n: u64) -> u64 {
@@ -1478,6 +1513,9 @@ struct Report {
     timings: Vec<Option<Timing>>,
     /// `FIRST_REQUEST`, where it was measured.
     first_request: Option<Timing>,
+    /// `documents::DOCUMENTS`, where it was measured: on a server of its
+    /// own, with its log archived where the target has a way to keep it.
+    documents: Option<Timing>,
     /// What the figures do not say: operations that gave up, a workload
     /// that did not complete, a server killed for its memory.
     notes: Vec<String>,
@@ -1605,7 +1643,7 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
     }
     drop(target);
     drop(server);
-    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request, notes: cost.notes }
+    Report { name: name.to_string(), idle_memory: Some(idle_memory), memory: Some(cost.memory), peak: Some(cost.peak), cpu: Some(cost.cpu), disk, load, timings, first_request, documents: None, notes: cost.notes }
 }
 
 /// What is said under the figures of what a target was not asked: each
@@ -1650,11 +1688,62 @@ async fn run_embedded(name: &str, server: &Server, here: database_server::Embedd
     let disk = disk_bytes(&server.dir);
     drop(target);
     here.close().await.expect("the embedded database: its last checkpoint");
-    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load, timings, first_request: None, notes: vec![INSIDE.to_string()] }
+    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load, timings, first_request: None, documents: None, notes: vec![INSIDE.to_string()] }
 }
 
 /// Said under the figures of a target that runs inside the benchmark.
 const INSIDE: &str = "A target that runs inside the benchmark has no process of its own: its memory and CPU are the benchmark's, client included, and the most memory held is the most since the benchmark started. To compare two such targets, run each alone (`--only embedded`, then `--only sqlite`)";
+
+// ------------------------------------------------- documents, archived
+
+/// Runs `documents::DOCUMENTS` against this server, on one of its own
+/// started with an archive, and says what that server held.
+async fn documents_ours(binary: &Path, report: &mut Report) {
+    let (server, client) = start_ours_in(binary, 32, "ours-documents", true).await;
+    documents::setup_ours(&client).await.unwrap();
+    let pid = server.pid().expect("a server of its own");
+    let peak = limits::Peak::watch(pid);
+    eprintln!("{}: {}", report.name, documents::DOCUMENTS);
+    report.documents = Some(with_cpu(|| server_cpu(pid), documents::run_ours(&client)).await);
+    let cost = cost(&server, pid, peak);
+    report.notes.push(format!("{}: the documents were inserted into a server of its own, started with an archive, which held {} at most", report.name, mb(cost.peak)));
+    report.notes.extend(cost.notes);
+}
+
+/// `documents_ours`, for this database held in the benchmark's process.
+async fn documents_embedded(report: &mut Report) {
+    let dir = bench_dir("embedded-documents");
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = database_server::ServerConfig { cache_bytes: 32 * 1024 * 1024, archive: Some(dir.join("archive")), ..database_server::ServerConfig::new(dir.join("data"), "") };
+    let here = database_server::Embedded::open_with(config).await.expect("the embedded database: its directory");
+    let client = here.database("bench").await.expect("the embedded database");
+    documents::setup_ours(&client).await.unwrap();
+    eprintln!("{}: {}", report.name, documents::DOCUMENTS);
+    report.documents = Some(with_cpu(own_cpu, documents::run_ours(&client)).await);
+    report.notes.push(format!("{}: the documents were inserted into a database of its own, opened with an archive", report.name));
+    drop(client);
+    here.close().await.expect("the embedded database: its last checkpoint");
+    if !keep() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `documents_ours`, for Postgres: a server of its own, with its log
+/// archived (`archive_mode=on`).
+async fn documents_postgres(report: &mut Report) {
+    let Some((server, pg)) = start_postgres_in("postgres-documents", true).await else {
+        report.notes.push(format!("{}: \"{}\" was not run: the server with an archive did not start", report.name, documents::DOCUMENTS));
+        return;
+    };
+    documents::setup_pg(&pg.clients[0]).await;
+    let pid = server.pid().expect("a server of its own");
+    let peak = limits::Peak::watch(pid);
+    eprintln!("{}: {}", report.name, documents::DOCUMENTS);
+    report.documents = Some(with_cpu(|| server_cpu(pid), documents::run_pg(Arc::new(pg))).await);
+    let cost = cost(&server, pid, peak);
+    report.notes.push(format!("{}: the documents were inserted into a server of its own, started with its log archived, which held {} at most", report.name, mb(cost.peak)));
+    report.notes.extend(cost.notes);
+}
 
 // ------------------------------------------------------ the SQLite family
 
@@ -1798,7 +1887,7 @@ async fn run_family(name: &str, server: &Server, family: &Family) -> Report {
         }
     };
     notes.extend(cost.into_iter().flat_map(|c| c.notes));
-    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load: None, timings, first_request: None, notes }
+    Report { name: name.to_string(), idle_memory, memory, peak, cpu, disk, load: None, timings, first_request: None, documents: None, notes }
 }
 
 fn mb(bytes: u64) -> String {
@@ -1856,12 +1945,13 @@ fn print(reports: &[Report]) {
         println!("| {name} | {} |", cells.join(" | "));
     };
     row(BULK_LOAD, &|r| r.load.as_ref());
+    row(documents::DOCUMENTS, &|r| r.documents.as_ref());
     for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
         row(name, &|r| r.timings[index].as_ref());
     }
     row(FIRST_REQUEST, &|r| r.first_request.as_ref());
     // What each operation cost the target in CPU, where that was counted.
-    if reports.iter().any(|r| r.load.iter().chain(r.timings.iter().flatten()).any(|t| t.cpu.is_some())) {
+    if reports.iter().any(|r| r.load.iter().chain(&r.documents).chain(r.timings.iter().flatten()).any(|t| t.cpu.is_some())) {
         println!();
         println!("| CPU per operation | {} |", reports.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(" | "));
         println!("|---|{}", "---:|".repeat(reports.len()));
@@ -1873,8 +1963,19 @@ fn print(reports: &[Report]) {
             println!("| {name} | {} |", cells.join(" | "));
         };
         cpu_row(BULK_LOAD, &|r| r.load.as_ref());
+        cpu_row(documents::DOCUMENTS, &|r| r.documents.as_ref());
         for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
             cpu_row(name, &|r| r.timings[index].as_ref());
+        }
+    }
+    // What a bulk insert moved, and how long its slowest statements took.
+    if reports.iter().any(|r| r.documents.is_some()) {
+        println!();
+        println!("| {} | rows/s | MB/s of JSON | p50 | p95 | p99 | longest |", documents::DOCUMENTS);
+        println!("|---|---:|---:|---:|---:|---:|---:|");
+        for (report, timing) in reports.iter().filter_map(|r| Some((r, r.documents.as_ref()?))) {
+            let (rows, bytes) = timing.moved.unwrap_or_default();
+            println!("| {} | {} | {:.1} | {} | {} | {} | {} |", report.name, rate(rows as f64 / timing.seconds), bytes as f64 / 1_048_576.0 / timing.seconds, micros(timing.p50), micros(timing.p95), micros(timing.p99), micros(timing.max));
         }
     }
     println!();
@@ -1906,9 +2007,13 @@ fn timing_json(name: &str, timing: &Timing) -> serde_json::Value {
         "seconds": timing.seconds,
         "ops_per_sec": ops_per_sec,
         "p50_us": timing.p50.as_secs_f64() * 1e6,
+        "p95_us": timing.p95.as_secs_f64() * 1e6,
         "p99_us": timing.p99.as_secs_f64() * 1e6,
+        "max_us": timing.max.as_secs_f64() * 1e6,
         "cpu_seconds": timing.cpu,
         "cpu_us_per_op": cpu_us_per_op,
+        "rows_per_sec": timing.moved.filter(|_| timing.seconds > 0.0).map(|(rows, _)| rows as f64 / timing.seconds),
+        "mib_per_sec": timing.moved.filter(|_| timing.seconds > 0.0).map(|(_, bytes)| bytes as f64 / 1_048_576.0 / timing.seconds),
     })
 }
 
@@ -1919,6 +2024,9 @@ fn reports_json(reports: &[Report]) -> serde_json::Value {
             let mut workloads = Vec::new();
             if let Some(load) = &report.load {
                 workloads.push(timing_json(BULK_LOAD, load));
+            }
+            if let Some(timing) = &report.documents {
+                workloads.push(timing_json(documents::DOCUMENTS, timing));
             }
             for (index, (name, _, _)) in WORKLOADS.iter().enumerate() {
                 if let Some(timing) = report.timings.get(index).and_then(Option::as_ref) {
@@ -2041,6 +2149,10 @@ async fn bench() {
         return connections::connections(&cli.binary).await;
     }
     let mut reports = Vec::new();
+    if selected(documents::DOCUMENTS) {
+        // Counted once here, and not while any target's CPU is.
+        documents::moved();
+    }
     if wanted("ours") {
         let (server, client) = start_ours(&cli.binary, 32).await;
         // Data kept from an earlier run is used as it is.
@@ -2048,7 +2160,11 @@ async fn bench() {
         if !loaded {
             setup_ours(&client).await.unwrap();
         }
-        reports.push(run("database", server, Target::Ours(client), loaded, Some(&mut || {})).await);
+        let mut report = run("database", server, Target::Ours(client), loaded, Some(&mut || {})).await;
+        if selected(documents::DOCUMENTS) {
+            documents_ours(&cli.binary, &mut report).await;
+        }
+        reports.push(report);
     }
     // Skipped, as a target that is not installed is, where the server
     // that was built cannot be one of a cluster.
@@ -2082,11 +2198,22 @@ async fn bench() {
         let here = database_server::Embedded::open_with(config).await.expect("the embedded database: its directory");
         let client = here.database("bench").await.expect("the embedded database");
         setup_ours(&client).await.unwrap();
-        reports.push(run_embedded("database, embedded", &server, here, Target::Ours(client)).await);
+        let mut report = run_embedded("database, embedded", &server, here, Target::Ours(client)).await;
+        drop(server);
+        if selected(documents::DOCUMENTS) {
+            documents_embedded(&mut report).await;
+        }
+        reports.push(report);
     }
     if wanted("postgres") {
         match start_postgres().await {
-            Some((server, pg)) => reports.push(run("Postgres 16", server, Target::Pg(Arc::new(pg)), false, None).await),
+            Some((server, pg)) => {
+                let mut report = run("Postgres 16", server, Target::Pg(Arc::new(pg)), false, None).await;
+                if selected(documents::DOCUMENTS) {
+                    documents_postgres(&mut report).await;
+                }
+                reports.push(report);
+            }
             None => eprintln!("Postgres is not installed here, or would not start: skipping it"),
         }
     }
@@ -2109,7 +2236,14 @@ async fn bench() {
             eprintln!("SQLite: loading");
             let db = Arc::new(tokio::task::spawn_blocking(move || sqlite::Embedded::create(&dir)).await.unwrap().expect("SQLite: the load"));
             for (name, writers) in [("SQLite (one write connection)", sqlite::Writers::Shared), ("SQLite (a connection each)", sqlite::Writers::Each)] {
-                reports.push(run_family(name, &server, &Family::Embedded(db.clone(), writers)).await);
+                let mut report = run_family(name, &server, &Family::Embedded(db.clone(), writers)).await;
+                if writers == sqlite::Writers::Shared && selected(documents::DOCUMENTS) {
+                    eprintln!("{name}: {}", documents::DOCUMENTS);
+                    let dir = server.dir.clone();
+                    report.documents = Some(with_cpu(own_cpu, async move { tokio::task::spawn_blocking(move || sqlite::documents(&dir)).await.unwrap().expect("SQLite: the documents") }).await);
+                    report.notes.push(format!("{name}: the documents were inserted into a file of their own; SQLite has no log to keep for restoring to a moment, and kept none"));
+                }
+                reports.push(report);
             }
         }
         #[cfg(not(feature = "sqlite"))]
@@ -2145,7 +2279,7 @@ mod tests {
     // used: the table prints `-` for a cell that has none.
     #[tokio::test]
     async fn a_workload_s_cpu_is_left_out_where_it_cannot_be_read() {
-        let ran = || async { Timing { ops: 4, seconds: 1.0, p50: Duration::ZERO, p99: Duration::ZERO, cpu: None } };
+        let ran = || async { Timing::of(4, 1.0, vec![Duration::ZERO; 4]) };
         assert_eq!(with_cpu(|| None, ran()).await.cpu, None);
         // Where it can be read, it is what was used between the reading
         // before the workload and the one after.
@@ -2279,13 +2413,7 @@ mod tests {
     #[test]
     fn reports_json_serializes_timings_and_optional_metrics() {
         let mut timings: Vec<Option<Timing>> = WORKLOADS.iter().map(|_| None).collect();
-        timings[0] = Some(Timing {
-            ops: 20_000,
-            seconds: 2.0,
-            p50: Duration::from_micros(40),
-            p99: Duration::from_micros(120),
-            cpu: Some(0.5),
-        });
+        timings[0] = Some(Timing { cpu: Some(0.5), ..Timing::of(20_000, 2.0, vec![Duration::from_micros(40), Duration::from_micros(120)]) });
         let report = Report {
             name: "database".to_string(),
             idle_memory: Some(4 * 1024 * 1024),
@@ -2293,15 +2421,10 @@ mod tests {
             peak: Some(55 * 1024 * 1024),
             cpu: Some(10.5),
             disk: (1000, 200),
-            load: Some(Timing {
-                ops: 100_000,
-                seconds: 4.0,
-                p50: Duration::from_millis(8),
-                p99: Duration::from_millis(12),
-                cpu: None,
-            }),
+            load: Some(Timing::of(100_000, 4.0, vec![Duration::from_millis(8), Duration::from_millis(12)])),
             timings,
             first_request: None,
+            documents: Some(Timing { moved: Some((25_000, 200 * 1_048_576)), ..Timing::of(250, 10.0, (1..=100).map(Duration::from_millis).collect()) }),
             notes: vec!["note".to_string()],
         };
         let json = reports_json(&[report]);
@@ -2311,12 +2434,30 @@ mod tests {
         assert_eq!(r["disk_data_bytes"], 1000);
         assert_eq!(r["disk_log_bytes"], 200);
         let workloads = r["workloads"].as_array().unwrap();
-        assert_eq!(workloads.len(), 2);
+        assert_eq!(workloads.len(), 3);
         assert_eq!(workloads[0]["name"], BULK_LOAD);
         assert_eq!(workloads[0]["ops_per_sec"], 25_000.0);
         assert!(workloads[0]["cpu_us_per_op"].is_null());
-        assert_eq!(workloads[1]["name"], WORKLOADS[0].0);
-        assert_eq!(workloads[1]["ops_per_sec"], 10_000.0);
-        assert_eq!(workloads[1]["cpu_us_per_op"], 25.0);
+        assert!(workloads[0]["rows_per_sec"].is_null() && workloads[0]["mib_per_sec"].is_null());
+        assert_eq!(workloads[1]["name"], documents::DOCUMENTS);
+        assert_eq!(workloads[1]["ops_per_sec"], 25.0);
+        assert_eq!((workloads[1]["rows_per_sec"].as_f64(), workloads[1]["mib_per_sec"].as_f64()), (Some(2_500.0), Some(20.0)));
+        // Of the hundred statements' times: the 51st, the 96th, the
+        // 100th, and the longest.
+        assert_eq!((workloads[1]["p50_us"].as_f64(), workloads[1]["p95_us"].as_f64(), workloads[1]["p99_us"].as_f64(), workloads[1]["max_us"].as_f64()), (Some(51_000.0), Some(96_000.0), Some(100_000.0), Some(100_000.0)));
+        assert_eq!(workloads[2]["name"], WORKLOADS[0].0);
+        assert_eq!(workloads[2]["ops_per_sec"], 10_000.0);
+        assert_eq!(workloads[2]["cpu_us_per_op"], 25.0);
+    }
+
+    #[test]
+    fn a_timing_s_percentiles_are_of_the_times_it_was_given_in_any_order() {
+        let mut times: Vec<Duration> = (1..=200).map(Duration::from_millis).collect();
+        times.reverse();
+        let timing = Timing::of(200, 1.0, times);
+        assert_eq!((timing.p50, timing.p95, timing.p99, timing.max), (Duration::from_millis(101), Duration::from_millis(191), Duration::from_millis(199), Duration::from_millis(200)));
+        // None timed: zeros, and not a panic.
+        let none = Timing::of(0, 1.0, Vec::new());
+        assert_eq!((none.p50, none.max), (Duration::ZERO, Duration::ZERO));
     }
 }

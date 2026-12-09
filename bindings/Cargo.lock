@@ -221,6 +221,7 @@ dependencies = [
 name = "hoie-database-protocol"
 version = "0.1.5"
 dependencies = [
+ "serde_core",
  "serde_json",
 ]
 

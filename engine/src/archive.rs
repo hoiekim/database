@@ -26,8 +26,8 @@
 //!
 //! **A file is in the archive whole or not at all.** Each is written
 //! under another name, synced, and given its own; then the directory is
-//! synced. Only then is the log file it copies removed from the data
-//! directory. A file whose name ends in `--writing` was being written
+//! synced. Only then does the data directory let go of the log file it
+//! copies. A file whose name ends in `--writing` was being written
 //! when the server stopped, and is written again. A file whose sync
 //! failed is not taken for written, whatever the directory then shows:
 //! it is written again from the log file, which is still there.
@@ -355,6 +355,7 @@ impl Archive {
                 named.check(at, &buf[..n])?;
                 hasher.update(&buf[..n]);
                 out.write_at(&buf[..n], at)?;
+                out.write_back(at, n as u64)?;
                 at += n as u64;
             }
             let base = Base { generation, time, len, crc: hasher.finalize() };
@@ -595,7 +596,11 @@ pub fn time_text(time: i64) -> String {
 }
 
 /// Copies the first `len` bytes of `from` to `to`, showing each piece to
-/// `seen` on its way.
+/// `seen` on its way. Each piece is sent to the disk as it is written
+/// (`File::write_back`): a log file of several megabytes, copied whole
+/// and then synced, was one write that the syncs of the commits being
+/// made meanwhile waited behind, 60 to 140 ms each on a disk of
+/// 100 MB a second.
 fn copy(from: &dyn File, to: &dyn File, len: u64, seen: &mut dyn FnMut(&[u8])) -> Result<()> {
     let mut buf = vec![0u8; CHUNK.min(len as usize)];
     let mut at = 0u64;
@@ -604,6 +609,7 @@ fn copy(from: &dyn File, to: &dyn File, len: u64, seen: &mut dyn FnMut(&[u8])) -
         read_exact_at(from, &mut buf[..n], at)?;
         seen(&buf[..n]);
         to.write_at(&buf[..n], at)?;
+        to.write_back(at, n as u64)?;
         at += n as u64;
     }
     Ok(())
@@ -663,5 +669,54 @@ pub fn horizon(keep: std::time::Duration) -> i64 {
 impl Default for Progress {
     fn default() -> Self {
         Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None, damaged: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::PageCache;
+    use crate::store::{Limits, Store, Writer};
+    use crate::btree::PagesMut;
+    use crate::vfs::noted::{unsent, Noted, Notes, NotingVfs};
+    use crate::vfs::MemVfs;
+
+    #[test]
+    fn a_copied_log_file_is_sent_to_the_disk_a_piece_at_a_time() {
+        let vfs = MemVfs::new();
+        let from = vfs.open(Path::new("/from"), true).unwrap();
+        let len = 3 * CHUNK as u64 + 1000;
+        from.write_at(&vec![7u8; len as usize], 0).unwrap();
+        let notes = Notes::default();
+        let to = Noted::new(vfs.open(Path::new("/to"), true).unwrap(), notes.clone());
+        copy(&*from, &to, len, &mut |_| {}).unwrap();
+        let unsent = unsent(&notes.lock().unwrap());
+        assert!(unsent.most <= CHUNK as u64, "{} bytes written and not sent at once", unsent.most);
+        assert_eq!(unsent.left, 0);
+    }
+
+    #[test]
+    fn a_base_is_sent_to_the_disk_a_piece_at_a_time() {
+        // A data file of a little over two megabytes, checkpointed.
+        let vfs = MemVfs::new();
+        let store = Arc::new(Store::create(vfs.open(Path::new("/d/test.db"), true).unwrap(), Arc::new(PageCache::new(1 << 20)), 1, [7; 16], Limits::default()).unwrap());
+        let mut writer = Writer::new(store.clone());
+        for n in 0..300 {
+            writer.alloc(vec![n as u8; crate::page::PAGE_SIZE]).unwrap();
+        }
+        writer.commit(1).unwrap();
+        store.publish(1);
+        store.write_checkpoint(store.capture(1, b"catalog", 1).unwrap()).unwrap();
+        let named = store.named().unwrap();
+        let len = u64::from(named.meta.next_page) * crate::page::PAGE_SIZE as u64;
+        assert!(len > 2 * CHUNK as u64);
+
+        let notes = Notes::default();
+        let archive = Archive::new(Arc::new(NotingVfs { vfs: MemVfs::new(), notes: notes.clone() }), Path::new("/archive"));
+        archive.put_base("history", 1, 0, len, &|buf, at| store.read_file(buf, at), &named).unwrap();
+        let unsent = unsent(&notes.lock().unwrap());
+        assert!(unsent.most <= CHUNK as u64, "{} bytes written and not sent at once", unsent.most);
+        // Only the trailer is left to the sync.
+        assert_eq!(unsent.at_syncs, [TRAILER_LEN]);
     }
 }

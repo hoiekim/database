@@ -24,7 +24,7 @@
 //! read it: no reader pinned at an older version, and no checkpoint, on
 //! disk or under way, that still names it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -96,6 +96,13 @@ impl Meta {
 #[derive(Default)]
 struct Mem {
     dirty: PageMap<Page>,
+    /// The pages of `dirty` in the order they came to it, the first come
+    /// first, each with when it came (`came`). An entry whose page has
+    /// left since, or came again, is not one any more.
+    dirtied: VecDeque<(PageId, u64)>,
+    /// When each page of `dirty` came to it, counted in pages.
+    came: PageMap<u64>,
+    arrivals: u64,
     flushing: PageMap<Page>,
     /// Dirty pages being written to the file to leave memory (see
     /// `flush_dirty_if_many`). Their numbers are not given out again
@@ -115,6 +122,9 @@ struct MaybeInMem {
 
 /// 65,536 bits: a few hundred pages wait in memory at a time.
 const MAYBE_WORDS: usize = 1024;
+
+/// How much of a checkpoint is written before it is sent to the disk.
+const WRITE_BACK: usize = 1 << 20;
 
 impl MaybeInMem {
     fn new() -> MaybeInMem {
@@ -671,6 +681,15 @@ impl Store {
         Ok(())
     }
 
+    /// Sends what was written to `range` of the file to the disk
+    /// (`File::write_back`). A failure is a write's that failed, and the
+    /// sync after it may not say so: the file is failed as by one.
+    fn write_back(&self, range: std::ops::Range<u64>) -> Result<()> {
+        self.check_failed()?;
+        self.file.write_back(range.start, range.end - range.start).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+        Ok(())
+    }
+
     /// Reads a page from the file, checking it is what was written.
     fn read_disk(&self, id: PageId) -> Result<Page> {
         let mut buf = vec![0u8; PAGE_SIZE];
@@ -870,6 +889,7 @@ impl Store {
         let mut mem = self.mem.write().unwrap();
         for id in &released {
             mem.dirty.remove(id);
+            mem.came.remove(id);
         }
         self.count_mem(&mem, false);
         for id in &released {
@@ -901,21 +921,44 @@ impl Store {
 
     /// Writes dirty pages to the file when there are too many, so they
     /// can leave memory. They become durable with the next checkpoint.
+    /// A committer calls this once the next writer can go on without it
+    /// (`Database::write_out`): the thousand pages it writes at a time
+    /// took 3 ms on average, as long as the rest of a large commit, and
+    /// the next writer waited for them.
     ///
     /// A dirty page may be freed meanwhile, by a commit made before and
     /// a reader that lets go now. Its number is not given out again until
-    /// the write is over (see `release`): else a fork, which writes its
-    /// pages to the file without the write lock, could be given it and
-    /// write it first, and this write would then replace the fork's page
-    /// with one that is no longer anybody's.
-    fn flush_dirty_if_many(&self) -> Result<()> {
-        if self.mem.read().unwrap().dirty.len() <= self.limits.max_dirty {
+    /// the write is over (see `release`): else a writer beside this one
+    /// (a fork, or the next writer), which may write its pages to the
+    /// file before it commits, could be given it and write it first, and
+    /// this write would then replace that writer's page with one that is
+    /// no longer anybody's.
+    pub fn flush_dirty_if_many(&self) -> Result<()> {
+        if !self.too_many_dirty() {
             return Ok(());
         }
         let _one = self.writing_out.lock().unwrap();
+        // Or they were written out by whoever had this before.
+        if !self.too_many_dirty() {
+            return Ok(());
+        }
+        // The pages that have waited longest, until half as many are
+        // left. A page that is changed again is copied, and the copy
+        // takes its place at the back: the leaves of a table with random
+        // keys are copied by statement after statement, and written out
+        // with all the rest they were most of what a bulk load of
+        // documents wrote to the file. They now wait, and the checkpoint
+        // writes each once.
         let pages: Vec<(PageId, Page)> = {
             let mut mem = self.mem.write().unwrap();
-            let pages: Vec<(PageId, Page)> = mem.dirty.iter().map(|(id, page)| (*id, page.clone())).collect();
+            let keep = self.limits.max_dirty / 2;
+            let mut pages = Vec::new();
+            while mem.dirty.len() - pages.len() > keep {
+                let Some((id, at)) = mem.dirtied.pop_front() else { break };
+                if mem.came.get(&id) == Some(&at) {
+                    pages.extend(mem.dirty.get(&id).map(|page| (id, page.clone())));
+                }
+            }
             mem.writing.extend(pages.iter().map(|(id, _)| *id));
             pages
         };
@@ -928,6 +971,7 @@ impl Store {
                 if mem.dirty.get(&id).is_some_and(|current| Arc::ptr_eq(current, &page)) {
                     self.cache.insert(self.id, id, page);
                     mem.dirty.remove(&id);
+                    mem.came.remove(&id);
                 }
             }
         }
@@ -950,6 +994,8 @@ impl Store {
             let mut mem = self.mem.write().unwrap();
             debug_assert!(mem.flushing.is_empty(), "one checkpoint at a time");
             mem.flushing = std::mem::take(&mut mem.dirty);
+            mem.dirtied.clear();
+            mem.came.clear();
         }
         // From here on, a page handed out before this moment may be named
         // by this checkpoint.
@@ -1030,12 +1076,26 @@ impl Store {
             mem.flushing.iter().map(|(id, page)| (*id, page.clone())).collect()
         };
         pages.sort_by_key(|(id, _)| *id);
-        for (id, page) in &pages {
-            self.write_page(*id, page)?;
+        // Sent to the disk a stretch at a time as they are written, and
+        // with them the pages written out since the last checkpoint that
+        // lie in the same stretch (`flush_dirty_if_many`): synced whole,
+        // a checkpoint was one write of all of them, which the syncs of
+        // the log waited behind, up to 94 ms each on a disk of 100 MB a
+        // second.
+        let page = |id: PageId| u64::from(id) * PAGE_SIZE as u64;
+        let (mut sent, mut since) = (0, 0);
+        for (id, bytes) in &pages {
+            self.write_page(*id, bytes)?;
+            since += PAGE_SIZE;
+            if since >= WRITE_BACK {
+                self.write_back(sent..page(*id + 1))?;
+                (sent, since) = (page(*id + 1), 0);
+            }
         }
         for (id, page) in &capture.chain {
             self.write_page(*id, page)?;
         }
+        self.write_back(sent..page(capture.meta.next_page))?;
         self.sync()?;
         // The header, to both of its copies. The first to be written is
         // the one whose turn it is, so a torn write of it leaves the
@@ -1069,6 +1129,12 @@ impl Store {
     }
 
     // -------------------------------------------------------- inspection
+
+    /// Whether more pages wait in memory than may, so that
+    /// `flush_dirty_if_many` writes some out.
+    pub fn too_many_dirty(&self) -> bool {
+        self.mem.read().unwrap().dirty.len() > self.limits.max_dirty
+    }
 
     /// Pages committed and not yet in the data file.
     pub fn dirty_pages(&self) -> usize {
@@ -1300,7 +1366,9 @@ impl Writer {
     }
 
     /// Makes the transaction's pages part of the committed state as
-    /// `version`. The caller publishes the version when it is durable.
+    /// `version`. The caller publishes the version when it is durable,
+    /// and has the pages written out if too many are left in memory
+    /// (`Store::flush_dirty_if_many`).
     pub fn commit(mut self, version: u64) -> Result<()> {
         for id in std::mem::take(&mut self.frozen_freed) {
             if self.private.remove(&id).is_some() | self.spilled.remove(&id) {
@@ -1334,13 +1402,23 @@ impl Writer {
             for (id, page) in self.private.drain() {
                 self.store.maybe.mark(id);
                 mem.dirty.insert(id, page);
+                mem.arrivals += 1;
+                let at = mem.arrivals;
+                mem.came.insert(id, at);
+                mem.dirtied.push_back((id, at));
+            }
+            // Entries that are not any more are let go of once they are
+            // most of the queue.
+            if mem.dirtied.len() > 2 * mem.dirty.len() + 1024 {
+                let Mem { dirtied, came, .. } = &mut *mem;
+                dirtied.retain(|(id, at)| came.get(id) == Some(at));
             }
             self.store.count_mem(&mem, false);
             alloc.free.append(&mut self.recycled);
             self.store.note_waiting(&alloc);
         }
         self.spilled.clear();
-        self.store.flush_dirty_if_many()
+        Ok(())
     }
 
     /// Forgets everything the transaction wrote.
@@ -1645,11 +1723,12 @@ mod tests {
         writer.commit(2).unwrap();
         store.publish(2);
         // The next commit leaves two pages dirty, one more than may wait,
-        // and writes them out.
+        // and they are written out.
         let mut writer = Writer::new(store.clone());
         writer.alloc(page_of(0xCC)).unwrap();
         writer.commit(3).unwrap();
         store.publish(3);
+        store.flush_dirty_if_many().unwrap();
 
         let (writer, id) = fork.lock().unwrap().take().expect("the dirty pages were written out");
         let page = writer.page(id).unwrap();
@@ -1662,5 +1741,131 @@ mod tests {
         };
         assert!(held.is_empty(), "{held:?} are still held back");
         assert!(free.contains(&old), "page {old} is free to be given out again: {free:?}");
+    }
+
+    #[test]
+    fn a_checkpoint_sends_its_pages_to_the_disk_a_stretch_at_a_time_before_its_sync() {
+        use crate::vfs::noted::{unsent, Note, Noted, Notes};
+        let notes = Notes::default();
+        let file = Arc::new(Noted::new(MemVfs::new().open(std::path::Path::new("test.db"), true).unwrap(), notes.clone()));
+        let limits = Limits { max_dirty: 64, max_private: 4096 };
+        let store = Arc::new(Store::create(file, Arc::new(PageCache::new(1 << 20)), 1, [7; 16], limits).unwrap());
+        notes.lock().unwrap().clear();
+        // Pages written out before the checkpoint, which it does not
+        // write again, and three megabytes' worth that it does.
+        let commit = |version: u64, pages: usize| {
+            let mut writer = Writer::new(store.clone());
+            for n in 0..pages {
+                writer.alloc(page_of(n as u8)).unwrap();
+            }
+            writer.commit(version).unwrap();
+            store.publish(version);
+        };
+        commit(1, 100);
+        store.flush_dirty_if_many().unwrap();
+        commit(2, 400);
+        let begun = notes.lock().unwrap().len();
+        store.write_checkpoint(store.capture(2, b"catalog", 1).unwrap()).unwrap();
+
+        let notes = notes.lock().unwrap().clone();
+        let sync = notes.iter().position(|note| *note == Note::Sync).expect("the checkpoint syncs its pages");
+        assert_eq!(unsent(&notes).at_syncs[0], 0, "a page written since the last checkpoint was left to the sync");
+        // The stretches follow each other from the start of the file to
+        // its end, each sent once a megabyte of it has been written.
+        let (mut end, mut written, mut stretches) = (0, 0, 0);
+        for note in &notes[begun..sync] {
+            match *note {
+                Note::Write { len, .. } => {
+                    written += len;
+                    assert!(written <= WRITE_BACK as u64, "{written} bytes written and not sent, after {stretches} stretches");
+                }
+                Note::WriteBack { offset, len } => {
+                    assert_eq!(offset, end, "stretch {stretches} starts where the one before it ended");
+                    (end, written, stretches) = (offset + len, 0, stretches + 1);
+                }
+                Note::Sync => unreachable!(),
+            }
+        }
+        assert_eq!(end, u64::from(store.meta().next_page) * PAGE_SIZE as u64, "the stretches end where the file does");
+        assert!(stretches >= 3, "{stretches} stretches");
+    }
+
+    #[test]
+    fn a_checkpoint_whose_pages_could_not_be_sent_fails_the_file_as_a_failed_write_does() {
+        use crate::vfs::noted::{Noted, Notes};
+        let file = Arc::new(Noted::new(MemVfs::new().open(std::path::Path::new("test.db"), true).unwrap(), Notes::default()));
+        let store = Arc::new(Store::create(file.clone(), Arc::new(PageCache::new(1 << 20)), 1, [7; 16], Limits::default()).unwrap());
+        let mut writer = Writer::new(store.clone());
+        writer.alloc(page_of(1)).unwrap();
+        writer.commit(1).unwrap();
+        store.publish(1);
+        file.fail_write_back.store(true, Ordering::Relaxed);
+        assert!(store.write_checkpoint(store.capture(1, b"catalog", 1).unwrap()).is_err());
+        // The sync after it may succeed and not say so: the file takes
+        // no more writes.
+        file.fail_write_back.store(false, Ordering::Relaxed);
+        let mut writer = Writer::new(store.clone());
+        writer.alloc(page_of(2)).unwrap();
+        let refused = writer.spill_all().unwrap_err();
+        assert!(refused.to_string().contains("an earlier write to the data file failed"), "{refused}");
+    }
+
+    #[test]
+    fn pages_are_written_out_the_longest_waiting_first_and_a_number_given_again_waits_anew() {
+        let vfs = MemVfs::new();
+        let limits = Limits { max_dirty: 4, max_private: 64 };
+        let store = Arc::new(Store::create(vfs.open(std::path::Path::new("test.db"), true).unwrap(), Arc::new(PageCache::new(1 << 20)), 1, [7; 16], limits).unwrap());
+        // A commit of a page, or of freeing one.
+        let commit = |version: u64, free: Option<PageId>| {
+            let mut writer = Writer::new(store.clone());
+            let id = match free {
+                Some(id) => {
+                    writer.free(id);
+                    id
+                }
+                None => writer.alloc(page_of(version as u8)).unwrap(),
+            };
+            writer.commit(version).unwrap();
+            store.publish(version);
+            id
+        };
+        let first = commit(1, None);
+        let p = commit(2, None);
+        let reader = store.pin();
+        commit(3, Some(first));
+        let q = commit(4, None);
+        let r = commit(5, None);
+        // The reader lets go of the first page, and its number is given
+        // to one that has only now come.
+        store.unpin(reader);
+        let again = commit(6, None);
+        assert_eq!(again, first, "the freed page's number is given out again");
+        let s = commit(7, None);
+        // Five wait, one more than may: those that waited longest are
+        // written out, until two are left.
+        store.flush_dirty_if_many().unwrap();
+        let left: std::collections::BTreeSet<PageId> = store.mem.read().unwrap().dirty.keys().copied().collect();
+        assert_eq!(left, [again, s].into(), "{p}, {q} and {r} waited longer");
+    }
+
+    #[test]
+    fn the_order_pages_came_in_is_not_kept_for_pages_that_have_gone() {
+        // Statement after statement copies the same page, and frees the
+        // copy before: one page waits at a time.
+        let vfs = MemVfs::new();
+        let store = Arc::new(Store::create(vfs.open(std::path::Path::new("test.db"), true).unwrap(), Arc::new(PageCache::new(1 << 20)), 1, [7; 16], Limits::default()).unwrap());
+        let mut last = None;
+        for version in 1..=5000 {
+            let mut writer = Writer::new(store.clone());
+            if let Some(id) = last {
+                writer.free(id);
+            }
+            last = Some(writer.alloc(page_of(version as u8)).unwrap());
+            writer.commit(version).unwrap();
+            store.publish(version);
+        }
+        let mem = store.mem.read().unwrap();
+        assert_eq!(mem.dirty.len(), 1);
+        assert!(mem.dirtied.len() <= 2 * mem.dirty.len() + 1025, "{} in the order, for {} pages", mem.dirtied.len(), mem.dirty.len());
     }
 }

@@ -307,9 +307,10 @@ async fn a_clean_restart_keeps_everything() -> DbResult<()> {
     db.close();
 
     let dir = server.restart_dir().await;
-    // A clean stop leaves nothing in the log.
-    let log: u64 = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".wal-")).map(|e| e.metadata().unwrap().len()).sum();
-    assert!(log < 100, "the log is empty after a clean stop ({log} bytes)");
+    // A clean stop leaves nothing in the log: past a file's header, it is
+    // zeros, room for records.
+    let log: usize = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".wal-")).map(|e| std::fs::read(e.path()).unwrap().iter().filter(|byte| **byte != 0).count()).sum();
+    assert!(log < 100, "the log is empty after a clean stop ({log} bytes written to)");
 
     let server = TestServer::start_with(dir, |_| {}).await;
     let db = Client::connect_url(&server.url("test")).await?;

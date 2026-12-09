@@ -291,10 +291,10 @@ pub struct RowAhead<'a> {
 }
 
 impl Ahead {
-    /// What was cut of row `n` of `ins`, the insert this was made from.
-    pub fn row<'a>(&'a self, ins: &'a Insert, n: usize) -> Option<RowAhead<'a>> {
-        let InsertSource::Values(rows) = &ins.source else { return None };
-        Some(RowAhead { cuts: self.rows.get(n)?, values: rows.get(n)? })
+    /// What was cut of row `n` of the insert this was made from, whose
+    /// expressions are `values`.
+    pub fn row<'a>(&'a self, values: &'a [Expr], n: usize) -> Option<RowAhead<'a>> {
+        Some(RowAhead { cuts: self.rows.get(n)?, values })
     }
 
     /// The memory it holds.

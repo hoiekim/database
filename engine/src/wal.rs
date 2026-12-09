@@ -7,7 +7,8 @@
 //!
 //! The log is a sequence of files, one per checkpoint interval, named by a
 //! generation number. A checkpoint starts a new file, and once it is on
-//! disk the older files are deleted.
+//! disk lets go of the older files: one is kept, written over with zeros,
+//! to be the next file begun (`let_go`), and any other is deleted.
 //!
 //! ```text
 //! file    header (36 bytes): magic, generation, the data file's uuid, CRC
@@ -201,13 +202,13 @@ impl Wal {
     /// there is none. The file will say so with its first record.
     #[allow(clippy::too_many_arguments)]
     pub fn create_after(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, uuid: [u8; 16], generation: u64, version: u64, sync: bool, previous: u64) -> Result<Wal> {
-        let file = Self::start_file(&*vfs, dir, name, &uuid, generation)?;
+        let (file, room) = Self::start_file(&*vfs, dir, name, &uuid, generation)?;
         Ok(Wal {
             vfs,
             dir: dir.to_path_buf(),
             name: name.to_string(),
             uuid,
-            tail: Mutex::new(Tail { file, generation, link: previous, offset: HEADER_LEN, allocated: HEADER_LEN, grow: 0, appended: version, last_record: version, stamped: 0 }),
+            tail: Mutex::new(Tail { file, generation, link: previous, offset: HEADER_LEN, allocated: room, grow: 0, appended: version, last_record: version, stamped: 0 }),
             synced: Mutex::new(Synced { version, syncing: false, failed: false }),
             wake: Condvar::new(),
             syncs: AtomicU64::new(0),
@@ -245,16 +246,29 @@ impl Wal {
         (tail.generation, tail.offset)
     }
 
-    fn start_file(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64) -> Result<Arc<dyn File>> {
+    /// Begins the log file `generation`: the spare, if there is one
+    /// (`let_go`), or else a new file. Returns it, and how long it is:
+    /// past the header, the spare is zeros, room records are written
+    /// over.
+    fn start_file(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64) -> Result<(Arc<dyn File>, u64)> {
         let path = wal_path(dir, name, generation);
-        let file = vfs.open(&path, true)?;
-        file.set_len(0)?;
+        let spare = spare_path(dir, name);
+        let (file, room) = if vfs.exists(&spare) {
+            vfs.rename(&spare, &path)?;
+            let file = vfs.open(&path, false)?;
+            let room = file.len()?.max(HEADER_LEN);
+            (file, room)
+        } else {
+            let file = vfs.open(&path, true)?;
+            file.set_len(0)?;
+            (file, HEADER_LEN)
+        };
         file.write_at(&header(generation, uuid), 0)?;
         // The file must exist, under its name, before any commit relies
         // on it.
         file.sync()?;
         vfs.sync_dir(dir)?;
-        Ok(file)
+        Ok((file, room))
     }
 
     pub fn generation(&self) -> u64 {
@@ -411,8 +425,8 @@ impl Wal {
         let result = (|| {
             tail.file.sync()?;
             let generation = tail.generation + 1;
-            let file = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
-            Ok::<_, Error>((generation, file))
+            let (file, room) = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
+            Ok::<_, Error>((generation, file, room))
         })();
         let mut synced = self.synced();
         // A commit's sync of the same file may have failed while this
@@ -421,7 +435,7 @@ impl Wal {
             return Err(failed());
         }
         match result {
-            Ok((generation, file)) => {
+            Ok((generation, file, room)) => {
                 synced.version = synced.version.max(tail.appended);
                 self.wake.notify_all();
                 // A file that holds a record holds a transaction's.
@@ -429,7 +443,7 @@ impl Wal {
                 tail.file = file;
                 tail.generation = generation;
                 tail.offset = HEADER_LEN;
-                tail.allocated = HEADER_LEN;
+                tail.allocated = room;
                 tail.grow = 0;
                 Ok(generation)
             }
@@ -446,6 +460,100 @@ impl Wal {
     pub fn remove_before(&self, generation: u64) -> Result<()> {
         remove_logs(&*self.vfs, &self.dir, &self.name, |g| g < generation)
     }
+}
+
+/// What the spare is named after the database (`let_go`).
+const SPARE: &str = ".wal-spare";
+/// The spare while it is being overwritten.
+const ZEROING: &str = "--zeroing";
+/// The longest file kept as the spare. A file begun with the spare is as
+/// long as it at least, so the spare keeps its length from one file to
+/// the next, and holds that much of the disk between them.
+const SPARE_MOST: u64 = 64 << 20;
+/// How much of the spare is overwritten at a time.
+const ZERO_PIECE: u64 = 1 << 20;
+
+fn spare_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{SPARE}"))
+}
+
+fn zeroing_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{SPARE}{ZEROING}"))
+}
+
+/// Lets go of the log file `generation`, which a checkpoint has passed:
+/// keeps it as the spare if there is none, and otherwise removes it.
+/// The caller syncs the directory after a removal, and holds what makes
+/// it the only one letting go of log files.
+///
+/// A file kept is renamed out of the log, written over with zeros a
+/// megabyte at a time, each sent to the disk as it is written (as the
+/// archive's copies are), synced, and only then renamed to be the spare,
+/// which the next file begun is (`Wal::start_file`). Its zeros are room
+/// the records are written over, as a grown file's are, and end the log
+/// for a reader. It is never read as a log under a log's name: the
+/// rename out is synced before the zeros are written. A file left half
+/// written over by a stop is replaced by the next one renamed out.
+///
+/// Kept rather than removed because where the file system discards what
+/// a file held as it lets go of it (Linux's `discard`), removing a file
+/// of megabytes held up every sync of the log until it was done.
+pub fn let_go(vfs: &dyn Vfs, dir: &Path, name: &str, generation: u64) -> Result<()> {
+    let path = wal_path(dir, name, generation);
+    let (spare, zeroing) = (spare_path(dir, name), zeroing_path(dir, name));
+    let file = vfs.open(&path, false)?;
+    let len = file.len()?;
+    if len > SPARE_MOST || vfs.exists(&spare) {
+        drop(file);
+        return Ok(vfs.remove(&path)?);
+    }
+    vfs.rename(&path, &zeroing)?;
+    vfs.sync_dir(dir)?;
+    let zeros = vec![0u8; ZERO_PIECE as usize];
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(ZERO_PIECE);
+        file.write_at(&zeros[..n as usize], at)?;
+        file.write_back(at, n)?;
+        at += n;
+    }
+    file.sync()?;
+    drop(file);
+    Ok(vfs.rename(&zeroing, &spare)?)
+}
+
+/// Lets go of the log files before `generation` (`let_go`), and syncs
+/// the directory.
+pub fn let_go_before(vfs: &dyn Vfs, dir: &Path, name: &str, generation: u64) -> Result<()> {
+    let old: Vec<u64> = list_logs(vfs, dir, name)?.into_iter().filter(|g| *g < generation).collect();
+    for &g in &old {
+        let_go(vfs, dir, name, g)?;
+    }
+    if !old.is_empty() {
+        vfs.sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Deletes all of `name`'s log files, its spare among them.
+pub fn remove_all_logs(vfs: &dyn Vfs, dir: &Path, name: &str) -> Result<()> {
+    if remove_spare(vfs, dir, name)? {
+        vfs.sync_dir(dir)?;
+    }
+    remove_logs(vfs, dir, name, |_| true)
+}
+
+/// Removes `name`'s spare, and one half made, if it has them. True if
+/// it removed one: the caller syncs the directory.
+pub fn remove_spare(vfs: &dyn Vfs, dir: &Path, name: &str) -> Result<bool> {
+    let mut removed = false;
+    for path in [spare_path(dir, name), zeroing_path(dir, name)] {
+        if vfs.exists(&path) {
+            vfs.remove(&path)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 /// Deletes the log files of `name` whose generation `which` selects.
@@ -685,6 +793,136 @@ mod tests {
                 assert_eq!(r, &vec![i as u8 + 1; 600], "seed {seed}: records come back whole and in order");
             }
         }
+    }
+
+    /// The bytes of the file at `path`.
+    fn bytes_of(vfs: &dyn Vfs, path: &Path) -> Vec<u8> {
+        let file = vfs.open(path, false).unwrap();
+        let mut buf = vec![0u8; file.len().unwrap() as usize];
+        read_exact_at(&*file, &mut buf, 0).unwrap();
+        buf
+    }
+
+    /// Lets go of a file of the log "t" in /d, then has `begin` begin
+    /// file 3, given the log writing file 2 after it, and checks that
+    /// file 3 is the spare, with its records written over its room and
+    /// nothing else written to it.
+    fn begun_with_the_spare(begin: impl FnOnce(Wal, Arc<dyn Vfs>) -> Wal) {
+        use crate::vfs::noted::{Note, NotingVfs};
+        let vfs = Arc::new(NotingVfs { vfs: MemVfs::new(), notes: Default::default() });
+        let dir = Path::new("/d");
+        let wal = Wal::create(vfs.clone(), dir, "t", UUID, 1, 0, true).unwrap();
+        // More than one piece of zeros.
+        for v in 1..=200u64 {
+            wal.append(v, &[v as u8; 7000]).unwrap();
+        }
+        assert_eq!(wal.rotate().unwrap(), 2);
+        let len = bytes_of(&*vfs, &wal_path(dir, "t", 1)).len() as u64;
+        assert!(len > ZERO_PIECE);
+        vfs.notes.lock().unwrap().clear();
+        let_go(&*vfs, dir, "t", 1).unwrap();
+        // The zeros go to the disk a piece at a time as they are written,
+        // and are synced before the file is the spare.
+        let pieces = (0..len).step_by(ZERO_PIECE as usize).flat_map(|at| {
+            let n = (len - at).min(ZERO_PIECE);
+            [Note::Write { offset: at, len: n }, Note::WriteBack { offset: at, len: n }]
+        });
+        assert_eq!(*vfs.notes.lock().unwrap(), pieces.chain([Note::Sync]).collect::<Vec<_>>());
+        assert!(!vfs.exists(&wal_path(dir, "t", 1)));
+        assert_eq!(bytes_of(&*vfs, &spare_path(dir, "t")), vec![0; len as usize]);
+        assert_eq!(list_logs(&*vfs, dir, "t").unwrap(), [2], "the spare is not a log file");
+        wal.append(201, &[1; 700]).unwrap();
+        wal.sync_to(201).unwrap();
+        let wal = begin(wal, vfs.clone());
+        assert_eq!(wal.generation(), 3);
+        assert!(!vfs.exists(&spare_path(dir, "t")));
+        vfs.notes.lock().unwrap().clear();
+        for v in 202..=220u64 {
+            wal.append(v, &[v as u8; 700]).unwrap();
+        }
+        wal.sync_to(220).unwrap();
+        let written: u64 = vfs.notes.lock().unwrap().iter().map(|note| if let Note::Write { len, .. } = note { *len } else { 0 }).sum();
+        assert_eq!(written, wal.size() - HEADER_LEN);
+        assert_eq!(bytes_of(&*vfs, &wal_path(dir, "t", 3)).len() as u64, len);
+        let mut read = Vec::new();
+        let replayed = replay(&*vfs, dir, "t", &UUID, 3, &mut |r| {
+            read.push(r.changes[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read, (202..=220u64).map(|v| v as u8).collect::<Vec<_>>());
+        assert_eq!(replayed.end, End::Clean);
+    }
+
+    #[test]
+    fn a_file_let_go_is_kept_as_zeros_and_the_next_file_is_begun_with_it() {
+        begun_with_the_spare(|wal, _| {
+            wal.rotate().unwrap();
+            wal
+        });
+    }
+
+    #[test]
+    fn a_log_begun_after_a_restart_is_begun_with_the_spare() {
+        begun_with_the_spare(|wal, vfs| {
+            drop(wal);
+            Wal::create_after(vfs, Path::new("/d"), "t", UUID, 3, 201, true, 0).unwrap()
+        });
+    }
+
+    #[test]
+    fn a_spare_is_never_found_under_a_log_files_name_after_a_crash() {
+        let vfs = MemVfs::new();
+        let dir = Path::new("/d");
+        let wal = Wal::create(Arc::new(vfs.clone()), dir, "t", UUID, 1, 0, true).unwrap();
+        for v in 1..=50u64 {
+            wal.append(v, &[v as u8; 700]).unwrap();
+        }
+        wal.rotate().unwrap();
+        let_go(&vfs, dir, "t", 1).unwrap();
+        for seed in 0..100 {
+            let image = vfs.crash_image(seed);
+            assert!(!image.exists(&wal_path(dir, "t", 1)), "seed {seed}");
+            let spare = [spare_path(dir, "t"), zeroing_path(dir, "t")].into_iter().find(|path| image.exists(path)).unwrap();
+            assert!(bytes_of(&image, &spare).iter().all(|byte| *byte == 0), "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn one_file_is_kept_as_the_spare_and_any_other_is_removed() {
+        let vfs = MemVfs::new();
+        let dir = Path::new("/d");
+        let wal = Wal::create(Arc::new(vfs.clone()), dir, "t", UUID, 1, 0, true).unwrap();
+        // Files of different lengths.
+        for generation in 1..=3 {
+            wal.append(generation, &vec![1; 700 * generation as usize]).unwrap();
+            wal.rotate().unwrap();
+        }
+        let first = vfs.file_len(&wal_path(dir, "t", 1));
+        assert_ne!(first, vfs.file_len(&wal_path(dir, "t", 2)));
+        let_go(&vfs, dir, "t", 1).unwrap();
+        let_go(&vfs, dir, "t", 2).unwrap();
+        assert_eq!(list_logs(&vfs, dir, "t").unwrap(), [3, 4]);
+        assert_eq!(vfs.file_len(&spare_path(dir, "t")), first);
+        // Nor is a file longer than a spare is let be.
+        assert!(remove_spare(&vfs, dir, "t").unwrap());
+        vfs.open(&wal_path(dir, "t", 3), false).unwrap().set_len(SPARE_MOST + 1).unwrap();
+        let_go(&vfs, dir, "t", 3).unwrap();
+        assert_eq!(list_logs(&vfs, dir, "t").unwrap(), [4]);
+        assert!(!vfs.exists(&spare_path(dir, "t")));
+    }
+
+    #[test]
+    fn removing_all_of_a_logs_files_removes_its_spare_and_one_half_made() {
+        let vfs = MemVfs::new();
+        let dir = Path::new("/d");
+        let wal = Wal::create(Arc::new(vfs.clone()), dir, "t", UUID, 1, 0, true).unwrap();
+        wal.append(1, &[1; 700]).unwrap();
+        wal.rotate().unwrap();
+        let_go(&vfs, dir, "t", 1).unwrap();
+        vfs.open(&zeroing_path(dir, "t"), true).unwrap().write_at(&[1; 100], 0).unwrap();
+        remove_all_logs(&vfs, dir, "t").unwrap();
+        assert_eq!(vfs.list(dir).unwrap(), Vec::<String>::new());
     }
 
     #[test]

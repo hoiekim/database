@@ -601,6 +601,7 @@ impl Engine {
             for generation in wal::list_logs(vfs, dir, name)? {
                 vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
             }
+            wal::remove_spare(vfs, dir, name)?;
             vfs.sync_dir(dir)?;
         } else {
             Database::destroy(vfs, dir, name)?;
@@ -636,7 +637,7 @@ impl Engine {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
-        wal::remove_logs(vfs, dir, name, |_| true)?;
+        wal::remove_all_logs(vfs, dir, name)?;
         for generation in wal::list_logs(vfs, dir, &kept)? {
             vfs.rename(&wal::wal_path(dir, &kept, generation), &wal::wal_path(dir, name, generation))?;
         }
@@ -724,9 +725,9 @@ impl Engine {
             old.retire();
             self.end_history(&old);
         }
-        crate::wal::remove_logs(vfs, dir, name, |_| true)?;
+        crate::wal::remove_all_logs(vfs, dir, name)?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
-        crate::wal::remove_logs(vfs, dir, temp, |_| true)?;
+        crate::wal::remove_all_logs(vfs, dir, temp)?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
         let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
@@ -835,7 +836,7 @@ impl Engine {
             if vfs.exists(&path) {
                 vfs.remove(&path)?;
             }
-            wal::remove_logs(&**vfs, dir, &temp, |_| true)?;
+            wal::remove_all_logs(&**vfs, dir, &temp)?;
             Ok(vfs.sync_dir(dir)?)
         };
         sweep()?;

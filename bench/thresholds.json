@@ -26,6 +26,11 @@
       },
       "transfer transaction, all into one account (8 connections)": {
         "min_ops_ratio": 0.60
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "min_ops_ratio": 1.00,
+        "max_cpu_ratio": 2.00,
+        "max_p99_ratio": 1.65
       }
     }
   },
@@ -96,6 +101,11 @@
       "transfer sent whole, all into one account (8 connections)": {
         "min_ops_ratio": 2.50,
         "max_cpu_ratio": 0.60
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "min_ops_ratio": 1.00,
+        "max_cpu_ratio": 0.95,
+        "max_p99_ratio": 1.25
       }
     }
   },

@@ -60,6 +60,7 @@ beside two that the whole server keeps:
 ```text
 shop.db             pages of 8 KiB
 shop.wal-0000000007 the log of commits since the last checkpoint
+shop.wal-spare      a log file a checkpoint let go of, as zeros: the next one begun
 ACCESS              every database's password hash (one file for the server); roles are in each database
 LOCK                held while a server has the directory open
 ```
@@ -106,8 +107,14 @@ Pages are held in three places:
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
   durable; the next checkpoint writes them. When too many wait, the
-  committing writer writes them to the file early, so that they can
-  leave memory. A dirty page may be freed while that writing is under
+  committing writer writes those that have waited longest to the file
+  early, until half as many are left, so that they can leave memory:
+  once it has let go of the write lock and of the server's turn, so
+  that the next writer does not wait for it (`Database::write_out`).
+  Those that came last are the ones the next statement is likeliest to
+  copy again, as it does the leaves of a table filled at random keys:
+  written out, each copy was a write, where the checkpoint writes the
+  last of them once. A dirty page may be freed while that writing is under
   way, and nothing can read it any more; its number is still not given
   out until the writing is over. A fork, or the merging of full-text
   segments, writes its own pages to the file without the write lock: one
@@ -209,6 +216,18 @@ the length; `left` and `substr_bytes` read only the chunks they need. A
 column added to a table with rows is not written to them: a row shorter
 than the table's column list reads the new column's fill value.
 
+A large JSON document is **packed** where that makes it an eighth
+smaller or more (`pack.rs`): LZ77 as LZ4 does it, each run of four
+bytes or more that occurred in the last 64 kB replaced by how far back
+it was and how long it is. A document's keys repeat, and so do its
+words: the benchmark's documents of 9 kB pack to about two fifths. The
+reference to a packed value has a tag of its own and carries the bytes
+it takes in the tree beside its length, so a row stored before reads
+as it did. A packed value is read whole and unpacked, as a document is
+read whole anyway, to be parsed. A text is never packed: `left`,
+`substr_bytes` and a start kept in the row (below) read only the bytes
+they need of it, which a packed value could not give them.
+
 Reading the start of a large value is still a second descent, of the
 tree of large values, for every row: a page of mails with a preview of
 each body made fifty. A column can ask to **keep the start in the row**
@@ -269,6 +288,11 @@ the disk fails"). A file that never gets a record has no link.
 Tables marked `volatile` (Postgres' `UNLOGGED`) are not logged; they are
 emptied on recovery. Their commits need no fsync.
 
+A row inserted with a packed document is logged with the document as
+it was stored, packed, in a record of its own kind that recovery
+unpacks into the same row. The log, and the archive that copies it,
+are then smaller by as much as the data file is.
+
 A log that is kept in an archive (see "The archive") **stamps** its
 records: each begins with a byte no change begins with and the time of
 its commit, never earlier than the record before it says, whatever the
@@ -280,14 +304,28 @@ written as it was before there were any.
 A checkpoint makes the data file current: under the write lock it takes
 the set of dirty pages and starts a new log file (a moment's work); then,
 with writers running again, it writes those pages, syncs, writes one
-meta page, syncs, writes the other, syncs, and deletes the old log, or,
-where the log is kept, copies it to the archive first (see "The
-archive"). One runs when the log passes 8 MiB, when the database has
+meta page, syncs, writes the other, syncs, and lets go of the old log,
+or, where the log is kept, copies it to the archive first (see "The
+archive"). One file let go of is kept, written over with zeros, to
+begin the log again at the next checkpoint; any other is deleted. One
+runs when the log passes 8 MiB, when the database has
 been quiet for five seconds after a write, with an archive once a commit
 has waited `DATABASE_ARCHIVE_SECONDS` to be copied, at a clean stop, and,
 after a wait, when the archive refused a log file or a base, whether or
 not anything was committed since. Dirty pages past their limit are
 written out early, without a checkpoint.
+
+**A checkpoint's pages reach the disk as they are written, a megabyte
+at a time.** Each stretch of the data file is sent to the disk once a
+megabyte of it has been written (`File::write_back`: Linux's
+`sync_file_range`, as Postgres's `checkpoint_flush_after`), with any
+pages written out early that lie in it, and the sync after the last
+finds little left. Written whole and then synced, a checkpoint was one
+long write that every commit's sync of the log waited behind: on a disk
+of 100 MB a second, up to 94 ms each. The archive's copies of log files
+and bases are sent the same way. Failing to send is failing to write,
+whatever the sync after it says: the data file takes no more writes, as
+after any failed one, and a copy to the archive fails.
 
 **One thread of the engine makes them, for every database, and sleeps
 when there is none to make.** While some database holds commits that
@@ -296,13 +334,18 @@ whether a checkpoint has come due for it: its log grown long, five
 seconds gone by since its last commit, or, with an archive, its commits'
 time to be copied there. A database with nothing committed since its
 last checkpoint has none to wait for. When that is all of them the
-thread waits to be told otherwise, and a database tells it at two
-moments: its first commit since a checkpoint, and when its archive
-refuses something that is to be offered again. Between those nothing
-comes due that the thread is not already looking for, so a server
-nobody writes to wakes for nothing (R-O5). It did not always: the
-thread used to look every quarter second whatever had happened, which
-was four wake-ups a second for as long as the server ran. Where the
+thread waits to be told otherwise, and a database tells it at three
+moments: its first commit since a checkpoint, the commit that takes its
+log past 8 MiB, and when its archive refuses something that is to be
+offered again. The second is so that a log written fast is checkpointed
+at that size and not at what it reaches by the thread's next look: a
+bulk insert wrote four times as much in a quarter second, and the
+checkpoint's writes, all at once, held up the syncs of the commits
+beside them. Between those nothing comes due that the thread is not
+already looking for, so a server nobody writes to wakes for nothing
+(R-O5). It did not always: the thread used to look every quarter
+second whatever had happened, which was four wake-ups a second for as
+long as the server ran. Where the
 archive forgets histories that ended long ago, the thread also wakes
 once in ten minutes to look for them.
 
@@ -990,13 +1033,16 @@ Postgres took 53, and a durable insert 400 µs against 170. So:
 - Anything else, and every delete not by key, for what it may cascade
   to, takes the turn itself and runs on a thread of its own.
 - An **insert of more than 8 rows, or of more than 64 KiB**, that is
-  its own transaction, into a table with a full-text index, first has
-  its texts cut into words on the connection's own thread, beside
-  whoever has the turn (`session/load.rs`). An upsert is one of these:
-  its rows that are written as they were sent use the words cut ahead.
-  Several connections that load at once then cut
-  on as many cores, and take turns only to store rows and the words
-  already cut.
+  its own transaction, into a table with a full-text index or of JSON
+  documents, first has its texts cut into words, and its documents put
+  in stored order, written as they are stored and packed, on the
+  connection's own thread, beside whoever has the turn
+  (`session/load.rs`). An upsert is one of these: its rows that are
+  written as they were sent use the words cut ahead. Several
+  connections that load at once then do that work on as many cores,
+  and take turns only to store rows, the words already cut and the
+  documents already made. What was made ahead is used for a row only
+  where the row's value is what it was made of.
 - An **optimistic transaction** is a fork (see "Transactions"): its
   statements run without the turn, and the connection keeps each
   request with a digest of its answer and what it drew. Its commit is a
