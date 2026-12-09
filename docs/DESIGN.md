@@ -106,8 +106,12 @@ Pages are held in three places:
   huge memory.
 - **Dirty**: committed, not yet in the data file. The log makes them
   durable; the next checkpoint writes them. When too many wait, the
-  committing writer writes them to the file early, so that they can
-  leave memory. A dirty page may be freed while that writing is under
+  committing writer writes those that have waited longest to the file
+  early, until half as many are left, so that they can leave memory.
+  Those that came last are the ones the next statement is likeliest to
+  copy again, as it does the leaves of a table filled at random keys:
+  written out, each copy was a write, where the checkpoint writes the
+  last of them once. A dirty page may be freed while that writing is under
   way, and nothing can read it any more; its number is still not given
   out until the writing is over. A fork, or the merging of full-text
   segments, writes its own pages to the file without the write lock: one
@@ -305,6 +309,18 @@ has waited `DATABASE_ARCHIVE_SECONDS` to be copied, at a clean stop, and,
 after a wait, when the archive refused a log file or a base, whether or
 not anything was committed since. Dirty pages past their limit are
 written out early, without a checkpoint.
+
+**A checkpoint's pages reach the disk as they are written, a megabyte
+at a time.** Each stretch of the data file is sent to the disk once a
+megabyte of it has been written (`File::write_back`: Linux's
+`sync_file_range`, as Postgres's `checkpoint_flush_after`), with any
+pages written out early that lie in it, and the sync after the last
+finds little left. Written whole and then synced, a checkpoint was one
+long write that every commit's sync of the log waited behind: on a disk
+of 100 MB a second, up to 94 ms each. The archive's copies of log files
+and bases are sent the same way. Failing to send is failing to write,
+whatever the sync after it says: the data file takes no more writes, as
+after any failed one, and a copy to the archive fails.
 
 **One thread of the engine makes them, for every database, and sleeps
 when there is none to make.** While some database holds commits that

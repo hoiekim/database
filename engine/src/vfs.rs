@@ -31,6 +31,16 @@ pub trait File: Send + Sync {
     fn sync(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
+    /// Sends the bytes written at `offset..offset + len` to the disk now,
+    /// and waits for them, without the sync that makes them durable. A
+    /// long copy that does so as it goes reaches the disk as a stream of
+    /// small writes, which another file's sync can pass, rather than as
+    /// one large one, at its sync, which every other sync waits behind.
+    /// Nothing, where a file system has no such thing. An error is the
+    /// disk's: the sync that follows may not say it again.
+    fn write_back(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait Vfs: Send + Sync {
@@ -88,6 +98,178 @@ impl File for DiskFile {
     }
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.0.set_len(len)
+    }
+    #[cfg(target_os = "linux")]
+    fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
+        linux::write_back(&self.0, offset, len)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::ffi::{c_int, c_uint};
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+
+    const SYNC_FILE_RANGE_WAIT_BEFORE: c_uint = 1;
+    const SYNC_FILE_RANGE_WRITE: c_uint = 2;
+    const SYNC_FILE_RANGE_WAIT_AFTER: c_uint = 4;
+
+    extern "C" {
+        fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) -> c_int;
+    }
+
+    pub fn write_back(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+        or_nothing(send(file, offset, len))
+    }
+
+    /// The call itself.
+    pub(super) fn send(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return Ok(());
+        };
+        // SAFETY: the descriptor is the open file's, held for the call;
+        // the kernel reads and writes none of this process's memory.
+        let done = unsafe { sync_file_range(file.as_raw_fd(), offset, len, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER) };
+        if done == 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    /// A kernel or a sandbox without the call, or a file it does not
+    /// apply to: nothing was sent, and the sync sends it all. Any other
+    /// error is the disk's.
+    pub(super) fn or_nothing(sent: io::Result<()>) -> io::Result<()> {
+        match sent {
+            Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::NotSeekable) => Ok(()),
+            sent => sent,
+        }
+    }
+}
+
+/// Files that note what is done to them: for the tests of what is sent
+/// to the disk, and when.
+#[cfg(test)]
+pub(crate) mod noted {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Note {
+        Write { offset: u64, len: u64 },
+        WriteBack { offset: u64, len: u64 },
+        Sync,
+    }
+
+    pub type Notes = Arc<Mutex<Vec<Note>>>;
+
+    pub struct Noted {
+        file: Arc<dyn File>,
+        notes: Notes,
+        /// Every write-back fails, as on a disk that fails a write.
+        pub fail_write_back: AtomicBool,
+    }
+
+    impl Noted {
+        pub fn new(file: Arc<dyn File>, notes: Notes) -> Noted {
+            Noted { file, notes, fail_write_back: AtomicBool::new(false) }
+        }
+    }
+
+    impl File for Noted {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.file.read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.notes.lock().unwrap().push(Note::Write { offset, len: buf.len() as u64 });
+            self.file.write_at(buf, offset)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.notes.lock().unwrap().push(Note::Sync);
+            self.file.sync()
+        }
+        fn len(&self) -> io::Result<u64> {
+            self.file.len()
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.set_len(len)
+        }
+        fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
+            if self.fail_write_back.load(Ordering::Relaxed) {
+                return Err(io::Error::other("the disk failed the write"));
+            }
+            self.notes.lock().unwrap().push(Note::WriteBack { offset, len });
+            Ok(())
+        }
+    }
+
+    /// A `MemVfs` whose files note, all to `notes`.
+    pub struct NotingVfs {
+        pub vfs: MemVfs,
+        pub notes: Notes,
+    }
+
+    impl Vfs for NotingVfs {
+        fn open(&self, path: &Path, create: bool) -> io::Result<Arc<dyn File>> {
+            Ok(Arc::new(Noted::new(self.vfs.open(path, create)?, self.notes.clone())))
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.vfs.remove(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.vfs.exists(path)
+        }
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.vfs.list(dir)
+        }
+        fn list_dirs(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.vfs.list_dirs(dir)
+        }
+        fn remove_dir(&self, dir: &Path) -> io::Result<()> {
+            self.vfs.remove_dir(dir)
+        }
+        fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+            self.vfs.create_dir_all(dir)
+        }
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.vfs.sync_dir(dir)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.vfs.rename(from, to)
+        }
+    }
+
+    /// What the notes of one file say was written and not yet sent to
+    /// the disk: a write is sent by a write-back of all of its bytes, or
+    /// by a sync.
+    #[derive(Debug, Default)]
+    pub struct Unsent {
+        /// The most bytes at any moment.
+        pub most: u64,
+        /// How many bytes at each sync, as it came.
+        pub at_syncs: Vec<u64>,
+        /// How many bytes after the last note.
+        pub left: u64,
+    }
+
+    pub fn unsent(notes: &[Note]) -> Unsent {
+        let mut writes: Vec<(u64, u64)> = Vec::new();
+        let mut unsent = Unsent::default();
+        let bytes = |writes: &[(u64, u64)]| writes.iter().map(|(_, len)| len).sum::<u64>();
+        for note in notes {
+            match *note {
+                Note::Write { offset, len } => writes.push((offset, len)),
+                Note::WriteBack { offset, len } => writes.retain(|(at, n)| *at < offset || at + n > offset + len),
+                Note::Sync => {
+                    unsent.at_syncs.push(bytes(&writes));
+                    writes.clear();
+                }
+            }
+            unsent.most = unsent.most.max(bytes(&writes));
+        }
+        unsent.left = bytes(&writes);
+        unsent
     }
 }
 
@@ -1177,5 +1359,27 @@ mod tests {
         vfs.fail_reads(None);
         read_exact_at(&*before, &mut buf, 0).unwrap();
         assert_eq!(&buf, b"bytes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_back_reaches_the_kernel_and_only_a_file_it_does_not_apply_to_is_let_be() {
+        use std::io::Write;
+        // A file on the disk: its bytes are sent.
+        let path = std::env::temp_dir().join(format!("database-write-back-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&[7u8; 1 << 16]).unwrap();
+        let sent = linux::send(&file, 0, 1 << 16);
+        std::fs::remove_file(&path).unwrap();
+        sent.unwrap();
+        // A pipe: the kernel says the call is not for it, and that is no
+        // failure of the write.
+        let (_, pipe) = std::io::pipe().unwrap();
+        let pipe = std::fs::File::from(std::os::fd::OwnedFd::from(pipe));
+        assert_eq!(linux::send(&pipe, 0, 1).unwrap_err().kind(), io::ErrorKind::NotSeekable);
+        linux::write_back(&pipe, 0, 1).unwrap();
+        // Any other error is the disk's, and its caller's.
+        let error = linux::or_nothing(Err(io::Error::other("the disk failed the write"))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 }

@@ -71,12 +71,15 @@ large JSON documents", below):
 
 | Workload | this, rows a second | median | Postgres 16, rows a second | median | this ÷ Postgres, of medians |
 |---|---:|---:|---:|---:|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 7,141-8,868 (3) | 8,086 | 7,898-8,133 (3) | 8,080 | 1.00× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 9,378-10,056 (3) | 9,415 | 7,634-8,172 (3) | 7,941 | 1.19× |
 
-Its 99th percentile was 101.7 ms here and 89.0 ms on Postgres (1.14×),
-for 21.2 ms of the server's CPU a statement against 25.2 (0.84×). On
-the continuous build's machine the guard measured 0.99× the rate,
-with the 99th percentile 1.60× Postgres's.
+Its 99th percentile was 86.9 ms here and 89.0 ms on Postgres (0.98×),
+for 19.9 ms of the server's CPU a statement against 26.4 (0.75×). On
+the continuous build's machine the guard measured 1.42× the rate, with
+the 99th percentile 0.55× Postgres's, before the last change below
+("On a slower disk"); with this machine's disk held to 100 MB of
+writes a second, it is at 1.24× the rate since, and 0.48× the 99th
+percentile.
 
 One CPU and 256 MB:
 
@@ -1040,13 +1043,16 @@ than on its own. In statements of a hundred documents a second:
 
 | Workload | this, server | this, embedded | | SQLite, one write connection | | embedded ÷ SQLite |
 |---|---:|---:|---|---:|---|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 80.9 | 120.0 | 113.9-125.7 | 149.6 | 148.2-160.3 | 0.80× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 94.2 | 190.4 | 185.5-192.3 | 141.0 | 139.9-155.4 | 1.35× |
 
-SQLite is ahead here, by a quarter. At the 99th percentile a
-statement took 52.1 ms here and 41.4 ms in SQLite (1.26×), at the
-median 33.0 and 25.7 ms. On the continuous build's machine it is
-further ahead: 0.62× there, with the 99th percentile 2.63× SQLite's
-("What is left", below).
+This database is ahead here, by a third. At the 99th percentile a
+statement took 51.1 ms here and 49.2 ms in SQLite (1.04×), at the
+median 19.0 and 28.2 ms. On the continuous build's machine the guard
+measured 1.39× SQLite's rate, with the 99th percentile 1.15×
+SQLite's, before the last change to it ("On a slower disk", under
+"Bulk inserts of large JSON documents" below). With this machine's
+disk held to 100 MB of writes a second, the 99th percentile was 1.66×
+SQLite's before that change, and is 0.97× since, at 1.47× its rate.
 
 The other workloads have no SQLite beside them (see the top of this
 section), and the embedded database runs them all. Two runs of every
@@ -2019,6 +2025,89 @@ already. The `database` binary is 31,688 bytes larger than before
 (1.0%; each built the same way), and an idle server holds 4.69 MB
 against 4.58 MB, the medians of five starts of each, which differ from
 start to start by more than that (4.46 to 4.78 MB).
+
+### On a slower disk: what is written, sent as it goes
+
+On the continuous build's machine, with all of the above, the guard
+measured the database held in the process at 1.39× SQLite's rate and
+1.15× its 99th percentile, the median of three runs that measured
+3.77×, 0.87× and 1.15×; and the server at 1.42× Postgres's rate and
+0.55× its 99th percentile. That machine's disk is slower than the
+4-core machine's. With the 4-core machine's disk held to 100 MB of
+writes a second (`blkio`), the same showed there: the database held in
+the process ran at 1.39× SQLite's rate, with its 99th percentile 1.66×
+SQLite's, 190.5 ms against 114.8. Its slow statements were those whose
+sync of the log waited, 60 to 140 ms, behind writes the disk takes a
+tenth of a second or more over:
+
+- **The archive's copy of a log file**, eight megabytes or more
+  written, and then synced as one.
+- **A checkpoint's pages**, written, and then synced as one.
+- **Pages written out between checkpoints, again and again.** When
+  more pages waited in memory than may, the committing writer wrote
+  all of them to the data file. This load's statements copy the
+  leaves they insert into, which lie anywhere in the table, and the
+  same leaves were copied and written out statement after statement:
+  193 MB written to the data file in a run.
+
+The first two now send what they write to the disk a megabyte at a
+time as they go (`File::write_back`: Linux's `sync_file_range`, as
+Postgres does every `checkpoint_flush_after` bytes), so a sync of the
+log waits behind a megabyte at most, and the sync that ends each finds
+little left to write. The writer now writes out the pages that have
+waited longest, until half as many are left: those just copied, which
+the next statement is likeliest to copy again, wait, and the
+checkpoint writes each once. The data file is written 136 MB in a run.
+
+Ten rounds at 100 MB/s, each round the tree before this change and
+this one held in the process, SQLite, the two through the server, and
+Postgres, each in a benchmark of its own; medians, and the range of
+rows a second:
+
+| At 100 MB/s | rows a second | MB/s of JSON | p50 | p95 | p99 | longest |
+|---|---:|---:|---:|---:|---:|---:|
+| this, embedded, before | 7,321 (7,148-7,474) | 62.8 | 31.7 ms | 151.3 ms | 190.5 ms | 197.0 ms |
+| this, embedded | 7,763 (7,651-7,895) | 66.6 | 38.6 ms | 102.6 ms | 111.7 ms | 138.7 ms |
+| SQLite, one write connection | 5,275 (5,249-5,340) | 45.2 | 89.4 ms | 101.3 ms | 114.8 ms | 173.1 ms |
+| this, server, before | 7,559 (7,043-7,728) | 64.8 | 43.5 ms | 121.3 ms | 159.9 ms | 171.4 ms |
+| this, server | 7,718 (7,152-7,912) | 66.2 | 44.4 ms | 99.4 ms | 117.4 ms | 128.8 ms |
+| Postgres 16 | 6,234 (5,499-6,707) | 53.5 | 52.6 ms | 181.0 ms | 244.7 ms | 269.8 ms |
+
+| Ratio of medians, at 100 MB/s | rows a second | p95 | p99 |
+|---|---:|---:|---:|
+| this, embedded ÷ SQLite, before | 1.39× | 1.49× | 1.66× |
+| this, embedded ÷ SQLite | 1.47× | 1.01× | 0.97× |
+| this, server ÷ Postgres, before | 1.21× | 0.67× | 0.65× |
+| this, server ÷ Postgres | 1.24× | 0.55× | 0.48× |
+
+Held in the process, the 99th percentile went from 1.66× SQLite's to
+0.97×, level with it, and the rate from 1.39× to 1.47×; through the
+server, the 99th percentile went from 0.65× Postgres's to 0.48×. The
+median statement held in the process is longer, 38.6 ms against 31.7,
+and still under half of SQLite's. That fits the disk's work being
+spread over the run now, beside more of the syncs, where it was
+bunched beside a few; it was not looked into further.
+
+Without the limit the change is not seen: ten runs of the database
+held in the process before it and after, alternated, did 16,794 and
+16,555 rows a second, with the 99th percentile at 53.3 and 53.9 ms.
+The other workloads that write (the bulk load of the mails, durable
+inserts, the transfers) moved by less than their runs differ.
+
+Left as it is: the log is grown ahead of its records a megabyte at a
+time by writing zeros, which end it for a reader (`wal.rs`): 59 of the
+134 MB written to the log in a run at the limit. Not writing them
+would take a log file used again, as Postgres uses its segments, where
+the records of before lie past the end; each record would have to say
+which file it is of, a change to the log's format, and it was not
+made.
+
+What it cost: a call to the kernel for each megabyte a checkpoint or a
+copy writes, and, for each page waiting in memory, its place in the
+order they came in, an entry in a queue and one in a map: with the
+default limits, a few tens of kilobytes for a database at most. The
+`database` binary is 4,152 bytes larger (0.13%, each built the same
+way).
 
 ## What TLS costs
 

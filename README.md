@@ -152,8 +152,8 @@ the medians:
 The bulk insert of JSON documents was measured apart, in three runs of
 each on servers that archive their log: rows of 9 kB of JSON, a
 hundred to a statement, with a foreign key and `ON CONFLICT DO
-NOTHING`. Its 99th percentile is 0.98× Postgres's, and 0.96× on the
-continuous build's machine.
+NOTHING`. Its 99th percentile is 0.98× Postgres's, and 0.48× on a
+disk held to 100 MB of writes a second.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
@@ -211,8 +211,8 @@ there and back. Held in the application's process it is ahead of
 SQLite on five of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
 disk's sync on both. On the bulk insert of JSON documents its 99th
-percentile is level with SQLite's, and 0.71× on the continuous
-build's machine. It is behind on transactions that queue
+percentile is level with SQLite's, on a disk held to 100 MB of writes
+a second as well (0.97×). It is behind on transactions that queue
 for one row, where each waits for the disk's sync of the one before
 it, as SQLite's do, and costs more beside that sync.
 `serial` transactions, which tell their caller nothing before it is on
