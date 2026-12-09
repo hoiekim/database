@@ -6,8 +6,7 @@
 //! allocator, left to itself, keeps a pool for every thread and returns
 //! little to the system: after the benchmark in `bench/` the process held
 //! 230 MB with 60 MB in use. Two settings and an occasional trim bring
-//! that to about 90 MB without slowing a request, and a third keeps a
-//! writer from waiting on the allocator's work for an earlier one.
+//! that to about 90 MB without slowing a request.
 //!
 //! - **Fewer pools.** Two per core instead of eight. Fewer still held less
 //!   memory but made threads wait for each other: with two pools in all,
@@ -15,16 +14,6 @@
 //! - **Large blocks straight from the system**, and straight back when
 //!   freed. Fixing the size at which that happens stops the library from
 //!   raising it as large blocks come and go.
-//! - **Small blocks merged as they are freed** (`merge_when_freed`).
-//!   The library sets the smallest blocks a thread frees aside,
-//!   unmerged, and merges them all when their pool is next asked for a
-//!   block of a kilobyte or more. A request that lets go of thousands at
-//!   once, as one that inserts JSON documents does after its turn to
-//!   write, left their merging to its next turn, whose first row of a
-//!   kilobyte did it while every other writer waited: a third of the
-//!   time that turn took. Merged as they are freed, they are merged
-//!   outside it. Of the three, this is the one for any process that
-//!   holds a database, server or not.
 //! - **A trim** every few seconds while requests arrive (`trim`, called by
 //!   the server), which returns free pages inside the pools.
 //! - **Pages apart** (`pages`): the blocks of database pages, which may
@@ -34,9 +23,9 @@
 //!   own, and everything else from the library.
 //!
 //! A setting the operator has made through the C library's own
-//! environment variables, or its tunables, is left alone. This module
-//! is the one place the server calls the C library directly; it does so
-//! only on Linux with glibc, and elsewhere these functions do nothing.
+//! environment variables is left alone. This module is the one place
+//! the server calls the C library directly; it does so only on Linux
+//! with glibc, and elsewhere these functions do nothing.
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod pages;
@@ -45,23 +34,12 @@ mod pages;
 mod glibc {
     use std::ffi::c_int;
 
-    const M_MXFAST: c_int = 1;
     const M_MMAP_THRESHOLD: c_int = -3;
     const M_ARENA_MAX: c_int = -8;
 
     extern "C" {
         fn mallopt(param: c_int, value: c_int) -> c_int;
         fn malloc_trim(pad: usize) -> c_int;
-    }
-
-    pub fn merge_when_freed() {
-        if !std::env::var("GLIBC_TUNABLES").is_ok_and(|tunables| tunables.contains("glibc.malloc.mxfast")) {
-            // SAFETY: `mallopt` only sets allocator parameters; it is
-            // called once, before any other thread exists.
-            unsafe {
-                mallopt(M_MXFAST, 0);
-            }
-        }
     }
 
     pub fn configure() {
@@ -77,7 +55,6 @@ mod glibc {
                 mallopt(M_MMAP_THRESHOLD, 256 * 1024);
             }
         }
-        merge_when_freed();
     }
 
     pub fn trim() {
@@ -93,15 +70,6 @@ mod glibc {
 pub fn configure() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     glibc::configure();
-}
-
-/// Has the allocator merge small blocks as they are freed, and not
-/// under whatever next asks it for a large one: of what `configure`
-/// sets, what a process that holds a database and is not its server
-/// wants. Call once, before starting any thread.
-pub fn merge_when_freed() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    glibc::merge_when_freed();
 }
 
 /// Gives memory that is free but still held back to the system.

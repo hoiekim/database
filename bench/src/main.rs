@@ -2118,13 +2118,6 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 const TARGETS: [&str; 8] = ["ours", "embedded", "cluster", "postgres", "cockroach", "sqlite", "rqlite", "libsql"];
 
 fn main() {
-    // Before any thread is started, the allocator set up as any process
-    // that holds a database should set it up: the database held in this
-    // process is measured as one would hold it, and SQLite beside it in
-    // the same. Not as the server sets its own up: its fewer pools,
-    // which keep a server's memory down, had SQLite here at seven
-    // tenths of its speed in a bulk insert.
-    database_server::memory::merge_when_freed();
     // Before any thread is started: the limits may move this process to
     // other CPUs than the servers', and its threads go where it is.
     if let Err(why) = limits::Limits::init() {
