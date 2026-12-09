@@ -139,11 +139,11 @@ the medians:
 | Bulk load of 100,000 mails | 1.50× |
 | Mailbox page: newest 50, with a preview of each body | 1.31× |
 | Transaction of several requests, all on one row (8 connections) | 1.24× |
+| Bulk insert of JSON documents, the log archived (4 connections) | 1.19× |
 | Session lookup (1 connection) | 1.14× |
 | Transaction sent whole (8 connections) | 1.14× |
 | Durable upsert (8 connections) | 1.13× |
 | Transaction of several requests (8 connections) | 1.12× |
-| Bulk insert of JSON documents, the log archived (4 connections) | 1.09× |
 | Session lookup (16 connections) | 1.03× |
 | Durable insert (16 connections) | 1.00× |
 | Unlogged upsert (8 connections) | 1.00× |
@@ -152,15 +152,15 @@ the medians:
 The bulk insert of JSON documents was measured apart, in three runs of
 each on servers that archive their log: rows of 9 kB of JSON, a
 hundred to a statement, with a foreign key and `ON CONFLICT DO
-NOTHING`. Its 99th percentile is 1.03× Postgres's.
+NOTHING`. Its 99th percentile is 0.98× Postgres's, and 0.96× on the
+continuous build's machine.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
-loads in bulk. On point lookups, durable writes, transactions and the
-bulk insert of JSON documents it is level with Postgres or a little
-ahead: runs differ by a tenth on those, so a ratio between 0.9× and
-1.1× says level and not which is ahead. A lone durable insert, the one
-row under 1×, is the disk's sync on both.
+loads in bulk. On point lookups, durable writes and transactions it is
+level with Postgres or a little ahead: runs differ by a tenth on those,
+so a ratio between 0.9× and 1.1× says level and not which is ahead. A
+lone durable insert, the one row under 1×, is the disk's sync on both.
 Three things its design pays for, each measured and explained in the
 file below:
 
@@ -203,7 +203,7 @@ held in the process each in a benchmark of its own:
 | Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
 | The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
 | The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
-| Bulk insert, 100 JSON documents a statement (4) | 183 | 133 | 1.37× | 88 |
+| Bulk insert, 100 JSON documents a statement (4) | 190 | 141 | 1.35× | 94 |
 
 A server cannot be level with a library on a lookup: of the 42 µs one
 takes through the server, 2 are the engine's and the rest the way
@@ -211,7 +211,8 @@ there and back. Held in the application's process it is ahead of
 SQLite on five of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
 disk's sync on both. On the bulk insert of JSON documents its 99th
-percentile is 0.91× SQLite's. It is behind on transactions that queue
+percentile is level with SQLite's, and 0.71× on the continuous
+build's machine. It is behind on transactions that queue
 for one row, where each waits for the disk's sync of the one before
 it, as SQLite's do, and costs more beside that sync.
 `serial` transactions, which tell their caller nothing before it is on

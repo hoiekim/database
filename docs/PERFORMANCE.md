@@ -1971,6 +1971,24 @@ What was left above, taken further:
   (`docs/PROTOCOL.md`). The database held in the process is handed
   its documents as values, in the order they were made, and still
   puts each in order before the turn.
+- **The statement let go of before its answer.** The server let go of
+  a bulk load's insert, its documents given back to it, before it
+  sent the answer: 4.5 ms of a 40 ms statement, on average. It now
+  lets go of it once the answer is sent (`Session::leftover`), on the
+  same thread, and gives the request's share of memory back after
+  that (`session/budget.rs`). On another thread it took longer: the C
+  library keeps a pool for each thread, and memory freed into
+  another's is freed under its lock. Eight runs of each, alternated:
+  9,944 rows a second against 9,138, the median statement 37.9 ms
+  against 41.3, the 99th percentile 77.0 ms against 91.8. Held in the
+  process there is no answer to send first, and nothing changed.
+
+On the continuous build's machine, before the last of these, the
+guard measured this database held in the process at 22,696 rows a
+second against SQLite's 17,437 (1.30×), its 99th percentile 28.6 ms
+against 40.2 (0.71×); and the server at 12,948 rows a second against
+Postgres's 8,766 (1.48×), its 99th percentile 57.8 ms against 60.5
+(0.96×).
 
 Three rounds of the four targets on the 4-core machine, the disk not
 throttled, each round the server and Postgres in one benchmark and
@@ -1979,27 +1997,28 @@ range of rows a second:
 
 | | rows a second | MB/s of JSON | p50 | p95 | p99 | longest | CPU a statement |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| this, server | 8,788 (7,958-9,083) | 75.3 | 41.9 ms | 76.1 ms | 91.4 ms | 115.7 ms | 21.4 ms |
-| Postgres 16 | 8,068 (7,801-8,257) | 69.2 | 48.8 ms | 67.6 ms | 88.8 ms | 96.2 ms | 26.5 ms |
-| this, embedded | 18,310 (17,196-18,608) | 157.0 | 19.8 ms | 35.3 ms | 48.9 ms | 57.3 ms | 16.8 ms |
-| SQLite, one write connection | 13,344 (12,911-14,029) | 114.4 | 29.7 ms | 37.0 ms | 54.0 ms | 57.4 ms | 11.7 ms |
+| this, server | 9,415 (9,378-10,056) | 80.7 | 39.6 ms | 69.1 ms | 86.9 ms | 98.3 ms | 19.9 ms |
+| Postgres 16 | 7,941 (7,634-8,172) | 68.1 | 48.3 ms | 67.1 ms | 89.0 ms | 99.4 ms | 26.4 ms |
+| this, embedded | 19,039 (18,549-19,230) | 163.2 | 19.0 ms | 37.8 ms | 51.1 ms | 55.5 ms | 16.6 ms |
+| SQLite, one write connection | 14,096 (13,992-15,539) | 120.9 | 28.2 ms | 33.1 ms | 49.2 ms | 55.8 ms | 10.5 ms |
 
 | Ratio of medians | rows a second | p99 | CPU a statement |
 |---|---:|---:|---:|
-| this, server ÷ Postgres | 1.09× | 1.03× | 0.81× |
-| this, embedded ÷ SQLite | 1.37× | 0.91× | 1.44× |
+| this, server ÷ Postgres | 1.19× | 0.98× | 0.75× |
+| this, embedded ÷ SQLite | 1.35× | 1.04× | 1.58× |
 
-Held in the process, the database is now ahead of SQLite in rows a
-second and at the 99th percentile on this machine. The server is a
-tenth ahead of Postgres in rows a second, and level with it at the
-99th percentile.
+Both are ahead in rows a second, the server by a fifth and the
+database held in the process by a third. At the 99th percentile each
+is level with the other on this machine, where the 99th percentiles
+of three runs of one target differ by more than a tenth (SQLite's
+here, 41.7 to 54.1 ms), and ahead of it on the continuous build's.
 
 What it cost: `serde_core`, the traits `serde_json` is built on, is
 named as a dependency of the protocol's crate, and was in every build
-already. The `database` binary is 3,255,392 bytes, 34,136 more than
-before (1.1%), and an idle server holds 4.69 MB against 4.58 MB, the
-medians of five starts of each, which differ from start to start by
-more than that (4.46 to 4.78 MB).
+already. The `database` binary is 31,688 bytes larger than before
+(1.0%; each built the same way), and an idle server holds 4.69 MB
+against 4.58 MB, the medians of five starts of each, which differ from
+start to start by more than that (4.46 to 4.78 MB).
 
 ## What TLS costs
 

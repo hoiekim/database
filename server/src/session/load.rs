@@ -12,8 +12,9 @@
 //! is done here first, on the connection's own thread, beside whoever
 //! has the turn; several connections that load at once then work on as
 //! many cores, and take turns only to store rows. The turn takes the
-//! documents into the rows it stores rather than copy them, and the
-//! insert is let go of only once the turn is over.
+//! documents into the rows it stores rather than copy them, and gives
+//! them back; the insert is let go of only once the statement is
+//! answered (`Session::leftover`).
 //!
 //! The words are used for a row only if the row's text, when it is
 //! written, is the text they were cut from (`fts::RowAhead`): what was
@@ -29,6 +30,11 @@ use database_protocol::expr::Expr;
 use database_protocol::query::Insert;
 
 use super::*;
+
+/// What a bulk load leaves once it is answered: the insert, its
+/// documents given back to it, and what was made of it ahead. Let go of
+/// once the answer is sent, on the thread that made most of it.
+pub(super) type Leftover = (Insert, Option<fts::Ahead>, Option<Documents>);
 
 /// Whether `insert` gives a JSON document as it is, to be stored.
 fn gives_json(insert: &Insert) -> bool {
@@ -97,13 +103,15 @@ impl Session {
         let turn = self.turn(wait).await?;
         let writing = db.clone();
         // The insert and what was made of it come back with the outcome,
-        // to be taken apart here and not while the turn is held.
-        let ((result, version, read), _insert, _ahead) = in_place(move || {
+        // to be let go of once the answer is sent (`Session::leftover`),
+        // not while the turn is held nor before the answer goes.
+        let ((result, version, read), leftover) = in_place(move || {
             let outcome = write(&writing, &mut insert, Ahead { words: words.as_ref(), documents: documents.as_ref() }, deadline, wait);
-            (outcome, insert, (words, documents))
+            (outcome, (insert, words, documents))
         });
         drop(turn);
         self.read = read;
+        self.leftover = Some(Box::new(leftover));
         durable(&db, version).await?;
         result
     }
