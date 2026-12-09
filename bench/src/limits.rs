@@ -16,6 +16,9 @@
 //! run, except the memory limit where no cgroup can be made (a container
 //! without the right to): the run then goes on without it and says so,
 //! and the report's "most memory held" is to be read against the limit.
+//!
+//! With neither, a workload on one connection to a server runs with the
+//! benchmark and the server on one CPU (`OneCpu`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -37,6 +40,10 @@ pub struct Limits {
 }
 
 static LIMITS: OnceLock<Limits> = OnceLock::new();
+
+/// The CPU the workloads on one connection run on, or why they run where
+/// the system puts them: found out the first time one runs.
+static ONE_CPU: OnceLock<Result<usize, String>> = OnceLock::new();
 
 /// The limits this run was asked for.
 pub fn limits() -> &'static Limits {
@@ -149,6 +156,11 @@ impl Limits {
     /// The conditions of the run, a line each, for the report.
     pub fn describe(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.placed().into_iter().collect();
+        match ONE_CPU.get() {
+            Some(Ok(cpu)) => lines.push(format!("Each workload on one connection to a server ran with the server and the benchmark on CPU {cpu}, and nothing else of theirs.")),
+            Some(Err(why)) => lines.push(format!("The workloads on one connection to a server ran wherever the system put the server and the benchmark, from one request to the next: {why}.")),
+            None => {}
+        }
         if let Some(bytes) = self.memory {
             let mb = bytes / 1_048_576;
             lines.push(match self.enforced.get() {
@@ -163,6 +175,73 @@ impl Limits {
     /// The memory limit, in bytes, if one was asked for.
     pub fn memory(&self) -> Option<u64> {
         self.memory
+    }
+
+    /// Puts the benchmark and every process it has started on one CPU,
+    /// the last it may use, until what is returned is dropped: for a
+    /// workload on one connection to a server (see `OneCpu`). Nothing is
+    /// moved where the servers' CPUs were asked for: that placement
+    /// stands.
+    pub fn one_cpu(&self) -> Option<OneCpu> {
+        if self.cpus.is_some() {
+            return None;
+        }
+        let before = allowed_cpus()?;
+        let cpu = match ONE_CPU.get_or_init(|| pick_one(&before)) {
+            Ok(cpu) => *cpu,
+            Err(_) => return None,
+        };
+        move_all(&cpu.to_string());
+        Some(OneCpu { before: cpu_list(&before) })
+    }
+}
+
+/// The benchmark and its servers on one CPU, for a workload on one
+/// connection to a server, until it is dropped.
+///
+/// One connection is one request at a time: the benchmark asks and
+/// waits, the server answers and waits. Across two CPUs each request
+/// and each answer wakes a CPU the other side has left idle, and what
+/// that takes is the machine's, more than either program's. On the
+/// 4-core sandbox a session lookup from this server took 33 to 43 µs
+/// across CPUs and 9 µs on one, and from Postgres 44 µs and 12 µs. On
+/// the continuous build's runners it took 12 to 15 µs in some runs and
+/// 26 to 37 µs in others, Postgres's too, as the threads happened to
+/// land. On one CPU the work alone is measured, the same from run to
+/// run.
+pub struct OneCpu {
+    /// Where they all ran before, as `taskset -c` takes it.
+    before: String,
+}
+
+impl Drop for OneCpu {
+    fn drop(&mut self) {
+        // Every process there is now, those started meanwhile included.
+        move_all(&self.before);
+    }
+}
+
+/// The last of `cpus`, once the benchmark has been seen to move to it:
+/// a system that cannot pin a process is said so once.
+fn pick_one(cpus: &[usize]) -> Result<usize, String> {
+    if !cfg!(target_os = "linux") {
+        return Err("a process is pinned to a CPU on Linux only".into());
+    }
+    let cpu = *cpus.last().ok_or("no CPU to run on")?;
+    let moved = Command::new("taskset").args(["-a", "-cp", &cpu.to_string(), &std::process::id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    if !moved.is_ok_and(|status| status.success()) {
+        let why = "`taskset` (util-linux) is missing or was refused".to_string();
+        eprintln!("limits: the workloads on one connection run where the system puts them: {why}");
+        return Err(why);
+    }
+    Ok(cpu)
+}
+
+/// Moves every thread of the benchmark and of each process it has
+/// started to `cpus`.
+fn move_all(cpus: &str) {
+    for pid in crate::pids_of(std::process::id()) {
+        let _ = Command::new("taskset").args(["-a", "-cp", cpus, &pid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
 }
 
@@ -340,6 +419,45 @@ mod tests {
         assert_eq!(parse_cpu_list(""), None);
         assert_eq!(parse_cpu_list("a-b"), None);
         assert_eq!(cpu_list(&[0, 1, 8]), "0,1,8");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cpus_of(pid: &str) -> Vec<usize> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        parse_cpu_list(status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap()).unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_workload_on_one_connection_puts_everything_on_one_cpu_and_back_after_it() {
+        let limits = Limits { cpus: None, client_cpus: None, memory: None, enforced: OnceLock::new() };
+        let before = allowed_cpus().unwrap();
+        let Some(alone) = limits.one_cpu() else {
+            // No `taskset` here: said in the report, and nothing to see.
+            assert!(matches!(ONE_CPU.get(), Some(Err(_))));
+            return;
+        };
+        let one = vec![*before.last().unwrap()];
+        assert_eq!(cpus_of("self"), one);
+        assert_eq!(cpus_of("thread-self"), one);
+        assert!(limits.describe().iter().any(|line| line.contains(&format!("on CPU {}", one[0]))));
+        // A process started meanwhile runs where it was started, and is
+        // moved back with the rest.
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id().to_string();
+        assert_eq!(cpus_of(&pid), one);
+        drop(alone);
+        assert_eq!(cpus_of("self"), before);
+        assert_eq!(cpus_of("thread-self"), before);
+        assert_eq!(cpus_of(&pid), before);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn where_the_servers_cpus_were_asked_for_nothing_is_moved() {
+        let limits = Limits { cpus: Some("0".into()), client_cpus: None, memory: None, enforced: OnceLock::new() };
+        assert!(limits.one_cpu().is_none());
     }
 
     #[test]

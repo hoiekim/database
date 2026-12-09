@@ -20,6 +20,17 @@ Rust client: this one's, and `tokio-postgres` with prepared statements.
   default 32 MB page cache.
 - **Machine:** 4 cores, with the benchmark client on the same cores as
   the server.
+- **One connection, one CPU.** A workload on one connection to a server
+  runs with the server and the benchmark on one CPU, once the server
+  has gone quiet after what came before (2% of a CPU at most, over half
+  a second); the report says so. One request at a time, across two CPUs,
+  wakes a CPU the other side has left idle with each request and each
+  answer, and that costs more than the work: on the 4-core sandbox a
+  session lookup took 33 to 43 µs across CPUs and 9 µs on one, from
+  Postgres 44 µs and 12 µs, and on the continuous build's runners 12 to
+  15 µs in some runs and 26 to 37 µs in others, for both servers, as the
+  threads happened to land. Figures from one connection further down
+  that were measured before this are of two CPUs.
 - **Runs differ.** On this machine a workload's rate moves by a tenth
   from run to run, and now and then by more. Each figure below is a
   range over several runs, and the ratio is of their medians.
@@ -1531,7 +1542,9 @@ BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench
 - `BENCH_SERVER_CPUS=n` pins each server, with `taskset`, to the first
   `n` CPUs the benchmark may use, and moves the benchmark's own client
   to the others, so that the client's work is not taken out of the
-  server's share. (An ordinary run has both on the same cores.)
+  server's share. (An ordinary run has both on the same cores, and on
+  one CPU for a workload on one connection.) The workloads on one
+  connection then run where it puts them, too.
 - `BENCH_SERVER_MEMORY_MB=m` starts each server in a memory cgroup of
   its own, with that limit and no swap (`memory.max` on cgroup v2,
   `memory.limit_in_bytes` on v1), and removes it afterwards. That is
