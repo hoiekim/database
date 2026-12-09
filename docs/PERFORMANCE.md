@@ -2720,7 +2720,19 @@ worst the continuous build's machine measured in the runs it passed
 cluster's, 14 of rqlite's): a floor no lower than three quarters of the
 least ratio, a ceiling no higher than 1.25 times the most, and each
 footprint no higher than 1.25 times the most measured. None was moved
-further from what it held before. Three are left wider: Postgres's
+further from what it held before. Those on one connection to a server,
+against Postgres, through the cluster's router and against rqlite, are
+of six runs since with the benchmark and the server on one CPU (see
+"The run"), which moved those ratios: across two CPUs the server's CPU
+for a lookup was 1.6 to 3.3 times Postgres's in 36 of 38 runs, and
+four to six times what the same build takes on one, where it is 0.64
+to 0.69 of Postgres's; so each lookup on one connection is held in CPU
+too. A seventh run on one CPU is not among
+them: on its machine two limits that one CPU does not touch failed as
+well (the tail of the bulk insert against SQLite, and rqlite's CPU on
+sixteen connections), so the guard fails there whatever these are.
+There the server took 1.09 of Postgres's rate on one connection and
+0.89 of its CPU, and the router 1.35 of rqlite's rate. Three are left wider: Postgres's
 full-text search, whose own rate went from 84 to 2,090 searches a
 second from one run to another; the bulk insert of JSON documents,
 which seven runs are too few to hold closer; and a first connection
@@ -2781,7 +2793,7 @@ adds to a request, and to a first connection:
 
 | | on its own | through a cluster's router | ratio | floor |
 |---|---:|---:|---:|---:|
-| Session lookup, 1 connection | 23,219 /s | 13,926 /s | 0.60 | 0.37 |
+| Session lookup, 1 connection | 23,219 /s | 13,926 /s | 0.60 | 0.40 |
 | Session lookup, 16 connections | 111,409 /s | 82,226 /s | 0.74 | 0.42 |
 | Durable insert, 16 connections | 24,181 /s | 23,071 /s | 0.95 | 0.65 |
 | A connection, to the first row read | 0.18 ms | 7.0 ms | 0.03 | 0.004 |
@@ -2791,7 +2803,9 @@ One run of `bench/guard.py --suites cluster` on the 4-core machine of
 continuous build's own machine measured, where they are enforced and
 where the router costs a lookup more than it does here (0.53 and 0.57
 on one and on sixteen connections); the one on sixteen is now three
-quarters of the least of 18 runs there, 0.57. The last row is a connection to a database that
+quarters of the least of 18 runs there, 0.57, and the one on one
+three quarters of the least of six runs there with the benchmark and
+both servers on one CPU, 0.54. The last row is a connection to a database that
 is there, against one to a database that was let go a moment before and
 is woken from the file its server kept: the wake the cluster was built
 to make cheap. Its floor is wide, since a wake is three records written
@@ -2807,8 +2821,8 @@ hand, on the six workloads the SQLite family runs
 under ceilings that are themselves under what rqlite took (3.4 MB idle
 against its 26.8, 19.2 MB at most against its 66.5, 8 MB of data
 against its 10.4), its CPU for the run against rqlite's (0.28 of
-it at most, and a ceiling on each workload of several connections), and its speed on each workload against rqlite's: floors
-of seven tenths of what was measured, 1.6 to 2.3 times rqlite on
+it at most, and a ceiling on each lookup and on each workload of several connections), and its speed on each workload against rqlite's: floors
+of 1.77 to 2.3 times rqlite on
 lookups and inserts, 0.71 on the transfer, where the two are level, and 0.21 on the contended
 transfer, which rqlite wins and is held to no worse. Each floor is
 set from the lower of two measurements, the one made by hand and the
@@ -2816,7 +2830,9 @@ suite's first run on the continuous build's machine, which found
 15.2 MB at most, 6.3 MB of data, 0.24 of rqlite's CPU, and ratios of
 2.80, 4.23, 2.65, 3.04, 1.17 and 0.30 in the workloads' order; the
 transfer's was raised since to three quarters of the least of 14 runs
-there, 0.95. The router's memory is not in it: the benchmark measures one process of
+there, 0.95, and the lookup's and the insert's on one connection to
+three quarters of the least of six runs with the benchmark and both
+servers on one CPU, 2.37 and 2.54. The router's memory is not in it: the benchmark measures one process of
 each.
 
 The CPU ceilings of these two suites stand at 1.15 times what was
@@ -2825,7 +2841,10 @@ own where the build's machine has measured 1.04 to 1.12, and for
 rqlite 0.13, 0.36, 0.83 and 0.88 of its CPU for an operation where
 that one run measured 0.10, 0.31, 0.72 and 0.76. A ceiling nearer
 than that is within what one run differs from the next there, and
-the rqlite ones rest on that single run.
+the rqlite ones rest on that single run. Those on a lookup on one
+connection are a quarter above the most of the six runs on one CPU,
+which measured 1.07 to 1.15 of the server on its own and 0.14 to 0.19
+of rqlite's: 1.45 and 0.25.
 
 The router costs a lookup more here than the 9 µs of "What a cluster
 costs": there the router ran inside the test's own process, and here it

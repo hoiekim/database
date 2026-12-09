@@ -50,14 +50,15 @@
         "max_cpu_ratio": 0.43
       },
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 0.75
+        "min_ops_ratio": 0.96,
+        "max_cpu_ratio": 0.87
       },
       "session lookup with user (16 connections)": {
         "min_ops_ratio": 0.81,
         "max_cpu_ratio": 0.95
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 0.70
+        "min_ops_ratio": 0.79
       },
       "durable insert (16 connections)": {
         "min_ops_ratio": 0.65,
@@ -121,7 +122,8 @@
     },
     "workloads": {
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 0.37
+        "min_ops_ratio": 0.40,
+        "max_cpu_ratio": 1.45
       },
       "session lookup with user (16 connections)": {
         "min_ops_ratio": 0.42,
@@ -147,14 +149,15 @@
     },
     "workloads": {
       "session lookup with user (1 connection)": {
-        "min_ops_ratio": 1.6
+        "min_ops_ratio": 1.77,
+        "max_cpu_ratio": 0.25
       },
       "session lookup with user (16 connections)": {
         "min_ops_ratio": 2.3,
         "max_cpu_ratio": 0.13
       },
       "durable insert (1 connection)": {
-        "min_ops_ratio": 1.85
+        "min_ops_ratio": 1.90
       },
       "durable insert (16 connections)": {
         "min_ops_ratio": 1.8,
