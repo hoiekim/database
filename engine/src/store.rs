@@ -934,13 +934,12 @@ impl Store {
     /// this write would then replace that writer's page with one that is
     /// no longer anybody's.
     pub fn flush_dirty_if_many(&self) -> Result<()> {
-        let many = || self.mem.read().unwrap().dirty.len() > self.limits.max_dirty;
-        if !many() {
+        if !self.too_many_dirty() {
             return Ok(());
         }
         let _one = self.writing_out.lock().unwrap();
         // Or they were written out by whoever had this before.
-        if !many() {
+        if !self.too_many_dirty() {
             return Ok(());
         }
         // The pages that have waited longest, until half as many are
@@ -1130,6 +1129,12 @@ impl Store {
     }
 
     // -------------------------------------------------------- inspection
+
+    /// Whether more pages wait in memory than may, so that
+    /// `flush_dirty_if_many` writes some out.
+    pub fn too_many_dirty(&self) -> bool {
+        self.mem.read().unwrap().dirty.len() > self.limits.max_dirty
+    }
 
     /// Pages committed and not yet in the data file.
     pub fn dirty_pages(&self) -> usize {

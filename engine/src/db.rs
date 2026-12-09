@@ -730,6 +730,13 @@ impl Database {
         self.fatal(self.store.flush_dirty_if_many())
     }
 
+    /// Whether `write_out` has pages to write. Most commits leave too
+    /// few: a caller that would give up its thread for the writes asks
+    /// first.
+    pub fn has_pages_to_write_out(&self) -> bool {
+        self.store.too_many_dirty()
+    }
+
     /// The newest committed version, durable or not.
     pub fn latest_version(&self) -> u64 {
         self.latest.lock().unwrap().version

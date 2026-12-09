@@ -1056,9 +1056,13 @@ fn commit_fork_how(
 /// Waits as `durable` does for what a write's answer rests on, once the
 /// turn has gone on; first writes out the pages commits left in memory,
 /// if too many wait (`Database::write_out`), so that the next writer does
-/// not wait for them.
+/// not wait for them. The thread is given up for the writes only when
+/// there are some: each time cost a small write as much CPU
+/// again as the rest of it.
 async fn durable_commit(db: &As, version: u64) -> DbResult<()> {
-    in_place(|| db.write_out()).map_err(|e| e.into_db())?;
+    if db.has_pages_to_write_out() {
+        in_place(|| db.write_out()).map_err(|e| e.into_db())?;
+    }
     durable(db, version).await
 }
 
