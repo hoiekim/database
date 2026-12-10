@@ -56,9 +56,9 @@ TiDB for transactions, and ClickHouse, DuckDB and Spark for analytics.
   (a shuffle).
 - **Reads from followers.** A follower keeps the log and nothing else
   (section 4).
-- **Exclusive transactions across shards** (`db.serial`). They hold a
-  shard's turn between the client's requests, and across shards would
-  hold several.
+- **Exclusive transactions across shards** (`db.exclusive`,
+  `db.begin`). They hold a shard's turn between the client's requests,
+  and across shards would hold several.
 
 ### Who it is for, and the rule for what goes in
 
@@ -109,8 +109,9 @@ under that rule ("Sources"):
 - **Copy, primary, follower:** each shard's log is kept on three
   servers. The primary runs the shard; each follower keeps the log.
 - **Majority:** two of the three copies.
-- **Term:** the number of a shard's record in the catalog, which is
-  higher after every change of the shard's primary.
+- **Term:** a number kept in a shard's record in the catalog, higher
+  for each primary of the shard than for the one before. Every record of
+  the shard's log carries the term of the primary that appended it.
 - **The order:** a log, per sharded database, of the transactions that
   touch more than one shard. One of its records is an **entry**, at a
   **position**.
@@ -133,13 +134,13 @@ Everything below follows from these.
    that here would bring those costs with it.
 2. **Order first, then run.** A transaction across shards is given a
    place in an order before it runs, and every shard it touches runs its
-   part at that place. The shards then agree without a commit protocol:
-   nothing is prepared, and no coordinator's decision has to be kept
-   (section 5).
+   part at that place. Each shard keeps its vote in its own log and sends
+   it to the others, so no coordinator decides the outcome, and none has
+   to survive to tell it (section 5).
 3. **A majority holds every answered commit, and no clock decides who
    has a shard.** A timeout says when to look for a new primary;
-   promises from a majority and the catalog's one operation decide who
-   it is (section 4).
+   promises from a majority decide who it is, and the catalog's one
+   operation records it (section 4).
 4. **The object store holds the pages, and a server holds what is in
    use.** A server's disk is a cache. Moving a shard, taking one up,
    splitting one and reading one that sleeps then cost what is read,
@@ -159,7 +160,7 @@ cluster"), and what of it is kept:
 |---|---|
 | A database is whole and on one server, or on none and all in the archive | A **shard** is, and a database is made of shards (section 1) |
 | The catalog: a record per database, replaced by a write that fails if the record's number exists (a hard link, or `If-None-Match: *` in an object store) | Kept, and it also keeps each shard's term, primary and followers, and the shard map |
-| The router reads the database's name from the first bytes and copies bytes from then on | Kept as it is |
+| The router reads the database's name from the first bytes, gives the database to one server if none has it, and copies bytes from then on | Kept, and still a pipe. It sends a connection for a shard to the shard's primary, as it sends one for a database now, and one for a sharded database's own name to any server, spread across them (section 2) |
 | A database nobody uses goes to the archive and costs no server anything (R-O17) | Kept, for every shard of every database |
 | Taking a database up copies its base and replays its log, in time in proportion to its size | Replaced by pages read as they are needed (section 3) |
 | One copy of the newest commits, on the disk of the server that has the database | Replaced by three copies of the log (section 4) |
@@ -214,10 +215,12 @@ created:
   reference tables.
 - **An `auto_increment` counter dealt from one sequence.** Each shard
   deals numbers by stride: the shard whose low *d* bits are *b* gives
-  *b*, *b* + 2<sup>*d*</sup>, *b* + 2·2<sup>*d*</sup>, and so on. So
-  numbers are unique across the database and rise within each shard,
-  not across shards. When a shard is split, each half deals from its own
-  stride, starting above the highest number the shard had given.
+  *b* + 1, *b* + 1 + 2<sup>*d*</sup>, *b* + 1 + 2·2<sup>*d*</sup>, and so
+  on, the numbers one more than those whose low *d* bits are *b*. So
+  numbers start at 1, as they do now, are unique across the database,
+  and rise within each shard, not across shards. When a shard is split,
+  each half deals from its own stride, starting above the highest number
+  the shard had given.
 
 **Rows written together should share a key.** The database does not
 check this, but an application's speed depends on it. A transaction on
@@ -244,25 +247,39 @@ gives it the map. From then on:
   shard, through the router, which reads the shard's name as it reads a
   database's now. These are: a query whose range fixes the shard key, by
   the primary key or by an index that begins with it; an insert whose
-  rows all fall in one shard; and an update or delete by key. Such a request costs what it costs now
-  (G8).
+  rows all fall in one shard; and an update or delete by key. Such a
+  request costs what it costs now (G8).
 - **Anything else** goes to a **coordinator**, which is any server of
-  the cluster: a connection with the database's own name is sent by the
-  router to any server, as a connection for no database is now. The
-  coordinator sends each shard its part, merges the answers (section 6),
-  and appends to the order what has to be atomic (section 5).
+  the cluster: a connection with the sharded database's own name is
+  sent by the router to any server, spread across them. The coordinator
+  sends each shard its part, merges the answers (section 6), and appends
+  to the order what has to be atomic (section 5).
+
+**The router learns one thing.** Today, when a connection names a
+database, the router gives the database to one server if none has it and
+sends every connection for it there; a connection for no database goes
+to the first server that answers (`placed` and `route` in `route.rs`). A
+shard is routed the same way, to the primary its record names. A
+sharded database's own name, whose record says it is sharded, is not
+given to a server: each connection for it goes to the server the router
+has sent the fewest such connections to lately, counted as it now counts
+the databases it has just placed (`Recent`). It still reads one name,
+ends no TLS and holds no key.
 
 **A shard refuses a request for a key that is not its own**, and says
 which version of the map it has. The client reads the map again and
 sends the request again. A request refused this way was not carried
 out.
 
-**What each of the three clients learns** is the hash, the map, and to
-read the map again when refused. Fan-out, merging and ordering are done
-by the server, so they are written once and not three times. The Rust
-client's own coordinator, for databases an application splits itself
-over embedded or single servers (the analytics study's design C), uses
-the same merge rules, from one module.
+**What each of the three clients learns** is the hash, the map, to read
+the map again when refused, and to carry a transaction that touches
+several shards: its time, from the first shard it touches to each of the
+others (section 5), and each shard's sealed part to a coordinator at
+commit. Fan-out, merging and ordering are done by the server, so they
+are written once and not three times. The Rust client's own coordinator,
+for databases an application splits itself over embedded or single
+servers (the analytics study's design C), uses the same merge rules,
+from one module.
 
 ### 3. Pages in the object store
 
@@ -331,8 +348,9 @@ another server. A follower writes it to its own copy of the log file,
 the same bytes at the same place in a file of the same number, syncs,
 and says how far it has. A commit is published to readers, and
 answered, once it is on a majority: the primary's disk and one
-follower's. Commits share these waits as they share syncs now, so the
-rate stays the same, and each commit waits one round trip more.
+follower's, counted as "Which records count" below says. Commits share
+these waits as they share syncs now, so the rate stays the same, and
+each commit waits one round trip more.
 
 **A follower keeps the log and nothing else.** It has no data file, no
 page cache and no queries. The shard's pages are in the object store
@@ -342,57 +360,81 @@ the object store (which keeps copies of its own) and cached by one
 server. A design of whole copies keeps it three times on disk and in
 three caches (G5).
 
-**A layer waits for the majority.** A checkpoint writes its layer to the
-store only once every commit in it is on a majority. Otherwise a
-primary could store pages that hold a commit the next primary never
-had.
-
-**Terms.** A shard's record in the catalog names its primary and its
-followers, and its number is the shard's term. Every message from a
-primary carries its term, and a copy refuses records of a term older
-than one it has promised.
+**Terms.** A shard's record in the catalog names its primary, its
+followers and its term. The term is a field of the record, not the
+record's own number, which goes up by one with every record as now: a
+candidate that fails leaves no record, and the next one takes a higher
+term. Every record of the log carries the term it was appended in, and
+every message from a primary carries its term. A copy refuses records
+of a term older than one it has promised.
 
 **Taking over.** A follower that hears nothing from the primary for a
 few seconds becomes a candidate:
 
-1. It asks the shard's other copies to promise the next term and to
-   say where their logs end. A copy promises once per term, and keeps
-   the promise on its disk. Once it has promised, it refuses records of
-   older terms.
+1. It takes a term higher than any it has seen, and asks the shard's
+   other copies to promise it and to say where their logs end. A copy
+   promises a term only if it is higher than every term it has promised
+   before, and keeps the promise on its disk. Once it has promised, it
+   refuses records of older terms.
 2. With promises from a majority, itself included, it takes the most
    advanced log among them: by the term of its last record, then by
    position, the rule Raft uses ("Sources"). It copies what it lacks
-   from the copy that has it.
+   from the copy that has it. Without a majority, as when two candidates
+   split the copies between them or a copy does not answer, it waits a
+   while chosen at random and starts again at step 1, with a higher
+   term.
 3. It writes the shard's next record in the catalog, naming itself
-   primary. The record is made only if no record of that number exists,
-   so of two candidates at most one wins.
-4. It opens the shard from the newest layer, replays the log after it,
-   and serves.
+   primary, with its term. The record is made only if no record of that
+   number exists, and only over a record of a lower term: a candidate
+   that finds a higher term there stops. So the catalog names the
+   primary of the newest term.
+4. It sends the other copies what they lack of its log, and each
+   removes whatever of its own differs from it. It then appends a record
+   of its own term that writes nothing.
+5. Once that record is on a majority, it opens the shard from the
+   newest layer, replays the log after it, and serves.
 
-Every answered commit was on a majority, and any two majorities share a
-copy, so the new primary has every answered commit. An old primary that
-is alive but cut off cannot answer another commit, because a majority
-has promised a newer term and refuses its records. When it is back, it
-learns the newer term, removes from its log what no majority took, and
-becomes a follower. None of what it removes was answered, or seen by a
-reader: a commit is published only once a majority has it.
+**Which records count.** A record of the primary's own term counts as
+on a majority once a majority has it. A record of an earlier term, which
+a new primary took over in step 2, counts only once a record of the new
+term after it does, which is what step 4's record is for. A record of an
+earlier term that a majority had could otherwise still be replaced: by
+a later candidate whose last record has a higher term, the case of
+Figure 8 in Raft's paper. Commits are answered and published, and
+layers written, only as this rule counts them.
 
-**No clock decides who has a shard.** A timeout starts a candidate; the
-promises and the catalog decide. A candidate that starts too early,
-against a primary that was only slow, takes a term the old primary
-then cannot write in: the shard moves, and no commit is lost or
-answered twice. This keeps the part of today's rule that matters for
-safety: "no clock and no timeout decides who has a database"
-(`OPERATIONS.md`, "The shared directory"). It gives up the part G4
-cannot live with: that a dead server's databases wait for it
-(`DESIGN.md`, "A cluster": "The price is that a dead server's
-databases wait for it").
+**A layer waits for the majority.** A checkpoint writes its layer to the
+store only once every commit in it counts as on a majority. Otherwise a
+primary could store pages that hold a commit the next primary does not
+have.
+
+Every answered commit counted as on a majority, so any majority that
+promises a later term includes a copy that has it, and the rule of step
+2 then takes a log that has it, as Raft's paper proves. An old primary
+that is alive but cut off cannot answer another commit, because a
+majority has promised a newer term and refuses its records. When it is
+back, it learns the newer term, removes from its log what differs from
+the new primary's, and becomes a follower. None of what it removes was
+answered, or seen by a reader: a commit is published only once it
+counts as on a majority.
+
+**No clock decides who has a shard.** A timeout starts a candidate, and
+the random wait of step 2 keeps two candidates from splitting the copies
+again and again; the promises decide, and the catalog records it. A
+candidate that starts too early, against a primary that was only slow,
+takes a term the old primary then cannot write in: the shard moves, and
+no commit is lost or answered twice. This keeps the part of today's
+rule that matters for safety: "no clock and no timeout decides who has
+a database" (`OPERATIONS.md`, "The shared directory"). It gives up the
+part G4 cannot live with: that a dead server's databases wait for it
+(`DESIGN.md`, "A cluster": "The price is that a dead server's databases
+wait for it").
 
 **What a takeover costs:** the wait before a candidate starts (a few
-seconds), one round of promises, the replay of the log since the newest
-layer (about one checkpoint's worth, since a checkpoint runs once the
-log passes 8 MiB), and reads from
-the object store until the cache is warm. The target is writes again
+seconds), one round of promises, one record written to a majority, the
+replay of the log since the newest layer (about one checkpoint's worth,
+since a checkpoint runs once the log passes 8 MiB), and reads from the
+object store until the cache is warm. The target is writes again
 within 10 s (G4).
 
 **Each shard's three copies are on three servers**, and in three zones
@@ -411,9 +453,11 @@ A transaction that touches one shard commits on that shard as now, and
 waits for nothing in this section. A transaction that touches several is
 first given a place in the **order**, and every shard it touches runs
 its part at that place. Every shard runs the same entries in the same
-order, and runs each the same way wherever it is run, so the shards
-agree on the outcome without a commit protocol. This is how Calvin works
-("Sources"). Calvin asks two things of a database, and this engine
+order, so no two of them are ordered one way on one shard and the other
+way on another, and nothing is locked to prevent it. The shards then
+decide the outcome among themselves, each keeping its vote in its own
+log, and no coordinator decides for them. This follows Calvin
+("Sources"), which asks two things of a database, and this engine
 already has both:
 
 - **Each shard commits one transaction at a time** (the write turn,
@@ -433,69 +477,82 @@ sync. An entry holds:
 - the shards it touches, and for each, the position of the last entry
   that touched that shard, so that a shard sent an entry knows whether
   it missed one before it;
-- a time and a seed, from which every shard takes `now()` and whatever
-  the transaction draws, so that every run of it draws the same;
+- its time, which `now()` reads on every shard as the shard runs its
+  part: for an optimistic transaction, the time fixed when the
+  transaction began ("What a reader can count on"), and for a batch, the
+  time the order gave the entry;
 - each shard's part: a batch's statements for that shard, or an
   optimistic transaction's requests for that shard with their digests
   and what they drew, sealed by the shard where they first ran.
 
 **Running an entry.** The order's server sends each entry, once a
-majority has it, to the primary of each shard it touches. Each shard
-takes its entries in order of position:
+majority has it, to the primary of each shard it touches, as the catalog
+names it, and sends it again to a new primary until the shard has
+recorded the entry's outcome. Each shard takes its entries in order of
+position:
 
 1. **Ready.** When the shard has done every earlier entry, it tells
    the entry's other shards that it is ready. It holds nothing while it
    waits for theirs: its own commits go on.
-2. **Run.** When all are ready, it takes its turn, waits until every
-   commit before it on this shard is on a majority of the shard's
-   copies (those made since step 1 are on their way), and runs its
-   part, writing nothing yet. For a batch, it runs the statements in order;
-   for an optimistic transaction, it runs the requests again and
-   compares each answer's digest with the one recorded. Its **vote** is
-   yes if every statement succeeded, every digest matched and every
-   `expect` it can check alone was met. A statement sent to every shard
-   (below) has its `expect` checked on the sum, so the vote carries the
-   number of rows it affected here.
-3. **Vote.** It sends its vote to the entry's other shards, and waits
-   for theirs, holding its turn.
+2. **Run.** When all are ready, it takes its turn and runs its part.
+   For a batch, it runs the statements in order. For an optimistic
+   transaction, it takes the writes of the transaction's fork as they
+   stand if it still has the fork and nothing the fork read has changed,
+   as a server does now; otherwise it runs the requests again and
+   compares each answer's digest with the one recorded. A new primary
+   always runs them again, since a fork lives in one server's memory.
+   The shard's **vote** is yes if every statement succeeded, every
+   digest matched and every `expect` it can check alone was met. A
+   statement sent to every shard (below) has its `expect` checked on
+   the sum, so the vote carries the number of rows it affected here.
+3. **Vote.** It appends one record that names the entry's position and
+   holds its vote and the part's writes. The writes take effect only
+   when a record of the outcome follows. Once a majority of the shard's
+   copies has the record, and with it every commit before it, the shard
+   sends its vote to the entry's other shards and waits for theirs,
+   holding its turn.
 4. **Decide.** If every vote is yes and every sum is as expected, it
-   commits its part as one record that names the entry's position.
-   Otherwise it appends a small record that names the position and says
-   it did not commit. Either way, the turn passes on.
+   appends a record that the entry committed, and the part's writes take
+   effect. Otherwise it appends a record that the entry did not commit.
+   Either way, the turn passes on.
 
-The coordinator answers the client once every shard's record is on a
-majority of its copies. So a commit is on disk, on every shard it touched, before
-the client hears of it. A shard holds its turn for one exchange of
-votes; waiting for slower shards happens in step 1, where it holds
-nothing.
+The coordinator answers the client once every shard's record of the
+outcome is on a majority of its copies. So a commit is on disk, on every
+shard it touched, before the client hears of it. A shard holds its turn
+for one write to a majority and one exchange of votes; waiting for
+slower shards happens in step 1, where it holds nothing.
 
-**Why every copy votes the same.** A shard's part depends on the shard's
-state and the entry, and on nothing else. The time and the seed come
-from the entry. An optimistic transaction's digests, and the random ids
-and counter values its first run drew, travel in the entry, and are
-compared or given again, not made anew. A batch draws its random ids
-from the entry's seed, and its counter values from the count the
-shard's log holds, so the copy that takes over deals the same ones.
-Step 2 runs the part only on state a majority holds, so the copy that
-takes over after a failure (section 4) has the same state
-and casts the same vote. That is what lets the other shards wait for a
-vote rather than for a server. It is also why a transaction across
-shards is always run again at commit, never attached as it stands: a
-fork lives in one server's memory, and the copy that takes over does
-not have it.
+**Why a vote survives a failure.** A shard sends its vote only once a
+majority of its copies has it, and nothing that writes comes between
+that record and the outcome's in its log, since the shard holds its
+turn. So the copy that takes over after a failure (section 4) has the
+vote, with the part's writes, last in its log, at the place where the
+entry ran. Nothing is run again, and no commit of its own can come
+before the outcome: it holds the turn from the moment it serves, sends
+its vote again, and learns the others', which are in their logs too, or
+the outcome one of them has recorded. A primary that is cut off from its
+copies, once a majority has promised a newer term, cannot get its vote
+onto a majority, so it sends none. No shard decides on a vote cast on
+state that a newer primary has since changed. That is what lets the
+other shards wait for a vote rather than for a server.
 
 **When something fails.**
 
-- **A shard's server dies before it runs the entry:** the others are at
-  step 1, holding nothing, and the entry waits for the shard's new
-  primary.
-- **A shard's server dies after the others voted:** they hold their
-  turns until the new primary runs the entry and votes, which section 4
-  bounds at 10 s. This is the one place where a failure on one server
-  stops writes on another, and only on shards with an entry in flight
-  with it.
-- **A new primary finds the entry already decided** by a shard that has
-  recorded its outcome: it takes that outcome.
+- **A shard's primary dies before it is ready:** the entry's other
+  shards are at step 1, holding nothing, and the entry waits for the
+  shard's new primary.
+- **A shard's primary dies after it is ready:** the other shards may
+  have voted, and then hold their turns until the new primary votes,
+  which section 4 bounds at 10 s. If the new primary's log has the old
+  primary's vote, as it does whenever a majority had it, it sends that
+  vote, as above. If not, no other shard has the vote, and the new
+  primary runs the entry as any primary does. This is the one place
+  where a failure on one server stops writes on another, and only on
+  shards with an entry in flight with it.
+- **A primary is cut off from its copies:** they take over without it
+  (section 4), and once they have promised a newer term it can get no
+  vote onto a majority, so it sends none. The entry is the new
+  primary's, as in the case above.
 - **The order's server dies:** its log has three copies, and a new
   primary carries on from the last entry a majority has. An entry that
   no majority had was never sent.
@@ -529,18 +586,24 @@ optimistic transaction may see its shards at different moments while it
 runs, since each shard's fork begins when the transaction first touches
 that shard. What it was told is checked at one place at commit, so it
 commits only if all of it is true there. Otherwise it fails with
-`Conflict` and the client runs it again, as now. What is not promised is
-order in real time across shards (see "Not goals").
+`Conflict` and the client runs it again, as now. Its clock reads the
+same throughout, on every shard (R-X7): the first shard it touches fixes
+`now()` as the transaction begins, the client sends that time with its
+first request to each other shard, whose fork reads it, and the entry
+carries it to step 2. What is not promised is order in real time across
+shards (see "Not goals").
 
 **What it costs.** A transaction across shards waits for its entry to
 be committed in the order (one sync, shared, plus a follower's), then
-for two exchanges between shards (ready, vote), then for a commit on
-each shard. In one datacenter that is expected to be a few
+for the shards to say they are ready, for each shard's vote to reach a
+majority of its copies, for the exchange of votes, and for the outcome's
+record on each shard. In one datacenter that is expected to be a few
 milliseconds more than a transaction on one shard. Each shard holds its
-turn for one exchange of votes per entry that touches it. How fast a
-shard commits as the share of transactions across shards grows is the
-first thing to measure in phase 2. TPC-C's share, about 11%, is the one
-G3 is set at.
+turn, per entry that touches it, for one write to a majority (a sync and
+a follower's, shared with other commits) and one exchange of votes. How
+fast a shard commits as the share of transactions across shards grows
+is the first thing to measure in phase 2 ("Open questions"). TPC-C's
+share, about 11%, is the one G3 is set at.
 
 ### 6. Reading the whole database
 
@@ -591,9 +654,9 @@ key ranges uses every core of one database as well as data split into
   (section 5). Without it, each shard is read at its newest commit.
 - **Compressed pages** in layers and in the local cache. The study
   measured 8 KiB pages compressed by zstd to about 376 MB from 848 MB,
-  a ratio of about 2.3. That is what brings disk per row near the comparators'
-  (G5). A compression library is a dependency, and would be in a
-  cluster build only ("Open questions").
+  a ratio of about 2.3. That is what brings disk per row near the
+  comparators' (G5). A compression library is a dependency, and would
+  be in a cluster build only ("Open questions").
 
 ### 7. Placement and growth
 
@@ -685,10 +748,11 @@ The names here are to be settled in each phase.
   simulated disk the engine's fault tests use now (`MemVfs`). Messages
   are dropped, delayed and reordered, servers are killed and disks lost,
   each chosen from a seed, as `CRASH_SEEDS` chooses crashes now. Every
-  run checks three things: that no answered commit is lost; that the
+  run checks four things: that no answered commit is lost; that the
   history of reads and writes is serializable, by a checker over what
-  the run read and wrote; and that no two primaries of one shard answer
-  in one term.
+  the run read and wrote; that no two primaries of one shard answer in
+  one term; and that every shard an entry touched recorded the same
+  outcome for it.
 - **Real servers**, killed with `SIGKILL` under load, with every
   answered commit counted afterwards, as `server/tests/cluster.rs` does
   now.
@@ -700,7 +764,7 @@ The names here are to be settled in each phase.
 |---|---|---|---|
 | Code, binary, idle memory | nothing (G9) | the cluster build's; measured in each phase | the same |
 | A commit on one shard | nothing | one round trip to a follower (section 4) | the same |
-| A transaction across shards | | | the order's commit, two exchanges between shards, and a commit on each; each shard's turn held for one exchange of votes (section 5) |
+| A transaction across shards | | | the order's commit, two exchanges between shards, each shard's vote written to a majority, and the outcome's record on each; each shard's turn held for that write and one exchange of votes (section 5) |
 | Disk | nothing | pages once in the object store, a cache on the server, the log on three servers until its layer is written | the same |
 | A server lost | | writes again elsewhere within 10 s | the same; shards with an entry in flight with it wait as long |
 
@@ -782,14 +846,16 @@ What they say now stays true until the phase that changes it:
   servers. Those are the costs decision 1 keeps out, and the source of
   the footprint G5 is set against.
 - **Two-phase commit**, as Citus and TiDB commit across nodes. Each
-  shard would prepare and then wait for a coordinator's decision, and
-  the decision would have to be kept somewhere that survives the
-  coordinator. With one writer per shard, a prepared shard must keep its
-  turn, or bring back row locks, for two rounds and a durable write. If
-  the coordinator dies, a prepared shard waits until the decision can be
-  found.
-  Ordering first holds the turn for one exchange, and needs no
-  coordinator to survive.
+  shard would prepare, keeping its writes in its log as step 3 does, and
+  then wait for a coordinator's decision, which would have to be kept
+  somewhere that survives the coordinator. With one writer per shard, a
+  prepared shard must keep its turn, or bring back row locks, through
+  its own durable write, a round trip to the coordinator and the
+  coordinator's durable write. If the coordinator dies, a prepared shard
+  waits until the decision can be found. Ordering first keeps the
+  shard's durable write, but each shard sends its vote straight to the
+  others: the turn is held for one exchange between shards after it,
+  and no coordinator has to survive.
 - **Everything through the order**, as Calvin itself does, single-shard
   transactions included. That would be simpler, but every transaction
   would pay the order's latency. Here only transactions across shards
@@ -820,6 +886,13 @@ What they say now stays true until the phase that changes it:
   (a subquery, or a join to a table that is not a reference table).
   Calvin has the shards send each other what they read. Should these be
   refused in phase 1?
+- **The turn held for a vote.** A shard holds its turn from step 2 of
+  section 5 to step 4: a write to a majority and an exchange of votes,
+  a millisecond or two in one datacenter. At a high share of
+  transactions across shards that bounds a shard's commit rate. A shard
+  could go on committing transactions that touch nothing the entry's
+  part read or wrote, at the cost of tracking what each part read.
+  Whether to, and from what share on, is for phase 2's measurements.
 - **Votes for entries that touch many shards.** Each shard sending its
   vote to each other one makes *n*² messages. Through the order's server
   it is 2*n*, with one more hop. Which, and from how many shards on?
