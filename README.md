@@ -263,6 +263,7 @@ docs/       REQUIREMENTS.md   what the database has to do
             CLIENT.md         the client's contract, and SQL-to-API
             PROTOCOL.md       the wire protocol, byte for byte
             DESIGN.md         how it works and why
+            SCALING.md        a proposed design: the cluster for big data
             OPERATIONS.md     running it: settings, backup, restore
             PERFORMANCE.md    measurements, their causes, and options
             DURABILITY.md     what a commit survives, beside Postgres, fault by fault
