@@ -195,15 +195,15 @@ one database on one server, as R-O16 and R-O17 say now.
   small tables that are read beside the others and seldom written:
   TPC-C's items, a list of countries, the plans tenants are on. Reading
   it is local to each shard. Writing it changes every shard at one
-  place in the order (section 5).
+  place in the order, with the same values on each (section 5).
 
 **Which shard.** The shard key's value is encoded as keys are now
 (`keys.rs`) and hashed with a fixed hash. Each shard holds the keys
 whose low bits are its number. Each shard has its own number of bits,
 so one shard can be split in two without the others (section 7).
 
-**What a sharded table may not do**, each refused when the table is
-created:
+**What a table of a sharded database may not do**, each refused when
+the table is created:
 
 - **A unique index without the shard key.** With it, two rows that
   agree on the index agree on the shard key, are in one shard, and that
@@ -221,6 +221,12 @@ created:
   and rise within each shard, not across shards. When a shard is split,
   each half deals from its own stride, starting above the highest number
   the shard had given.
+- **An `auto_increment` column in a reference table.** Its numbers would
+  have to be the same on every shard. But a shard's counter also skips
+  the numbers it gave to transactions that did not commit (an insert
+  that failed, a fork that conflicted), and those differ from shard to
+  shard. A reference table's rows take keys the application gives, or
+  random ids, which are the same on every shard (section 5).
 
 **Rows written together should share a key.** The database does not
 check this, but an application's speed depends on it. A transaction on
@@ -481,6 +487,8 @@ sync. An entry holds:
   part: for an optimistic transaction, the time fixed when the
   transaction began ("What a reader can count on"), and for a batch, the
   time the order gave the entry;
+- a seed, from which every shard draws the random values of a write to a
+  reference table, so that each draws the same ones;
 - each shard's part: a batch's statements for that shard, or an
   optimistic transaction's requests for that shard with their digests
   and what they drew, sealed by the shard where they first ran.
@@ -506,11 +514,11 @@ position:
    statement sent to every shard (below) has its `expect` checked on
    the sum, so the vote carries the number of rows it affected here.
 3. **Vote.** It appends one record that names the entry's position and
-   holds its vote and the part's writes. The writes take effect only
-   when a record of the outcome follows. Once a majority of the shard's
-   copies has the record, and with it every commit before it, the shard
-   sends its vote to the entry's other shards and waits for theirs,
-   holding its turn.
+   holds its vote, the part's writes and what the part answers. The
+   writes take effect only when a record of the outcome follows. Once a
+   majority of the shard's copies has the record, and with it every
+   commit before it, the shard sends its vote to the entry's other
+   shards and waits for theirs, holding its turn.
 4. **Decide.** If every vote is yes and every sum is as expected, it
    appends a record that the entry committed, and the part's writes take
    effect. Otherwise it appends a record that the entry did not commit.
@@ -522,19 +530,28 @@ shard it touched, before the client hears of it. A shard holds its turn
 for one write to a majority and one exchange of votes; waiting for
 slower shards happens in step 1, where it holds nothing.
 
+**A reference table stays the same on every shard.** A write to it is
+an entry, run on every shard at the same place and on the same rows,
+and everything it draws is the same on each. Its `now()` is the entry's
+time. Its random ids are drawn from the entry's seed, in the order its
+statements run; in an optimistic transaction they are the ones its
+first run drew, which travel in the entry and are given again on every
+shard. It has no counter (section 1). A write to a sharded table draws
+its random ids on its own shard, as now: no other shard has its rows.
+
 **Why a vote survives a failure.** A shard sends its vote only once a
 majority of its copies has it, and nothing that writes comes between
 that record and the outcome's in its log, since the shard holds its
 turn. So the copy that takes over after a failure (section 4) has the
-vote, with the part's writes, last in its log, at the place where the
-entry ran. Nothing is run again, and no commit of its own can come
-before the outcome: it holds the turn from the moment it serves, sends
-its vote again, and learns the others', which are in their logs too, or
-the outcome one of them has recorded. A primary that is cut off from its
-copies, once a majority has promised a newer term, cannot get its vote
-onto a majority, so it sends none. No shard decides on a vote cast on
-state that a newer primary has since changed. That is what lets the
-other shards wait for a vote rather than for a server.
+vote, with the part's writes and answers, last in its log, at the place
+where the entry ran. Nothing is run again, and no commit of its own can
+come before the outcome: it holds the turn from the moment it serves,
+sends its vote again, and learns the others', which are in their logs
+too, or the outcome one of them has recorded. A primary that is cut off
+from its copies, once a majority has promised a newer term, cannot get
+its vote onto a majority, so it sends none. No shard decides on a vote
+cast on state that a newer primary has since changed. That is what lets
+the other shards wait for a vote rather than for a server.
 
 **When something fails.**
 
