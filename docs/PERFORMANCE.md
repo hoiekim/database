@@ -2648,6 +2648,113 @@ machine, where client, router and both servers shared four cores.
 Nothing here measures either with several nodes: not replication,
 not what a node's death costs, not how either spreads load.
 
+### TPC-C and YCSB, one node each
+
+The cluster's design (`SCALING.md`) is measured by TPC-C and YCSB,
+and its phase 0 is where each stands before any of it is built.
+`bench --tpcc` and `bench --ycsb` run them (`bench/src/tpcc.rs`,
+`bench/src/ycsb.rs`). The design asks for these on three servers
+against CockroachDB and TiDB; what is here is one node of each target
+on one machine, the 4-core machine of "Against rqlite", with client and
+servers on the same cores, commits synced, and each server at the
+settings above: this server's 32 MB page cache, Postgres 16 with
+`shared_buffers=64MB` at read committed. CockroachDB could not be
+fetched to this machine for these runs, and TiDB has no target yet
+(see "What is left" below). Median of three runs taken in turn, the
+least and most in brackets.
+
+```sh
+BENCH_TPCC_WAREHOUSES=4 BENCH_TPCC_SECONDS=60 target/release/bench --tpcc --only ours,cluster,postgres --cluster-binary target/release/database-cluster
+target/release/bench --ycsb --only ours,cluster,postgres --cluster-binary target/release/database-cluster
+```
+
+**TPC-C**, at its standard mix, 4 warehouses (about 200 MB on disk
+each), 16 terminals with no keying or thinking time, for 60 seconds.
+Each transaction is written as an application of each server would
+write it, one request a statement: `Client::transaction` here, and
+`BEGIN` with `FOR UPDATE` on the rows read and then written in
+Postgres. All twelve consistency conditions of the specification held
+after every run on every target.
+
+| | this server | cluster | Postgres 16 | this server / Postgres |
+|---|---:|---:|---:|---:|
+| New-Orders a minute (tpmC) | 37,971 (37,504–39,506) | 29,128 (27,895–30,928) | 58,283 (51,117–58,649) | **0.65** |
+| All five transactions a minute | 84,706 (83,651–88,080) | 64,911 (62,249–68,957) | 130,073 (114,300–130,914) | 0.65 |
+| Cores the server kept busy | 2.10 | 1.60 (1.59–1.64) | 2.63 (2.63–2.66) | |
+| tpmC a busy core | 18,044 (17,869–18,789) | 18,293 (16,987–19,344) | 22,153 (19,235–22,281) | 0.81 |
+| New-Order, median and 99th percentile | 15.7 ms, 48.5 ms | 20.9 ms, 67.5 ms | 9.3 ms, 26.6 ms | |
+| Payment | 4.1 ms, 14.8 ms | 4.4 ms, 20.7 ms | 3.2 ms, 20.2 ms | |
+| Order-Status | 1.2 ms, 3.6 ms | 1.7 ms, 4.3 ms | 1.1 ms, 4.2 ms | |
+| Delivery | 19.4 ms, 50.6 ms | 25.1 ms, 65.8 ms | 12.9 ms, 35.6 ms | |
+| Stock-Level | 2.2 ms, 5.1 ms | 2.5 ms, 5.5 ms | 3.2 ms, 9.8 ms | |
+| Memory when idle | 3.1 MB | 2.5 MB | 46.3 MB | |
+| Most memory held | 101.3 MB (92.3–101.8) | 100.9 MB (95.1–108.3) | 170.6 MB (170.0–170.8) | 0.59 |
+| CPU for the whole run, load included | 140.9 s | 111.6 s | 188.7 s | |
+| Data files on disk | 847.5 MB (811.6–854.8) | 737.3 MB (734.3–760.4) | 762.1 MB (741.3–764.2) | 1.11 |
+| Log files on disk | 17.2 MB | 17.2 MB | 1,008 MB | |
+
+The latencies are of the middle run. The cluster's figures are of its
+server; its router is a process of its own, not counted.
+
+**Where the time goes.** The server keeps 2.1 of the four cores busy
+where Postgres keeps 2.6, and its New-Order takes half again as long:
+the write turn, not the cores, sets the rate. `BENCH_DETAILS=1` shows
+why. Of the optimistic transactions of a 20-second run, 213 committed
+as they stood, 22,856 were run again at their commit, and 2,832
+conflicted. A New-Order and a Payment each read their district's row,
+which the one before them changed, so each commit finds its fork stale
+and runs the transaction's requests again in the turn. A New-Order is
+about 45 of them: the turn is held for all 45. Postgres holds a lock on
+the district's row and lets the rest go in parallel. A busy core does
+0.81 of what one of Postgres's does, so the gap is mostly the turn and
+not the work. It is the cost the design leaves as an open question
+for phase 2 ("The turn held for a vote" in `SCALING.md`), met already
+inside one database, before any transaction spans two.
+
+**YCSB**, 100,000 records of ten fields of 100 bytes, 100,000 requests
+a workload from 16 connections, records chosen by YCSB's Zipfian
+distribution.
+
+| Workload | this server | cluster | Postgres 16 | this server / Postgres |
+|---|---:|---:|---:|---:|
+| A: 50% reads, 50% updates | 37,907 /s (31,534–38,894) | 29,257 /s (26,973–29,816) | 32,712 /s (28,896–34,786) | 1.16 |
+| B: 95% reads | 69,908 /s (67,884–76,449) | 49,492 /s (46,844–49,734) | 69,834 /s (62,481–77,137) | no difference: the ranges overlap |
+| C: reads only | 79,164 /s (78,657–80,843) | 61,680 /s (51,906–64,574) | 67,165 /s (64,887–80,136) | 1.18 |
+| F: 50% read-modify-writes | 18,237 /s (18,039–18,617) | 14,754 /s (13,864–16,121) | 22,253 /s (20,401–22,810) | **0.82** |
+| Load, statements of 100 records | 499 /s (480–509) | 477 /s (468–542) | 1,175 /s (878–1,299) | **0.42** |
+| CPU a request, A, B, C, F | 55, 28, 22, 112 µs | 57, 30, 19, 106 µs | 74, 36, 33, 113 µs | |
+| Memory when idle | 3.0 MB | 2.5 MB | 46.2 MB | |
+| Most memory held | 64.8 MB (63.6–65.6) | 64.7 MB (64.2–67.8) | 125.8 MB (125.5–126.0) | 0.52 |
+| Data files on disk | 261.0 MB (260.6–262.3) | 257.0 MB | 158.3 MB (158.1–158.4) | **1.65** |
+| Log files on disk | 16.9 MB | 16.9 MB | 160.0 MB | |
+
+Reads and updates of one record each are this server's: ahead of
+Postgres or level with it, at three quarters of its CPU a request.
+What loses is what TPC-C loses on: F's read-modify-write is a
+transaction that reads a row a commit beside it may change, and the
+favourite records of a Zipfian draw are changed often. The load of
+100 records a statement, each of ten 100-byte texts, runs at 0.42 of
+Postgres's rate; and the records take 1.65 times the disk, where the
+TPC-C rows take 1.11 times. Neither was looked into further here.
+
+**What is left** of phase 0, for a run on several machines:
+
+- **Three servers**, then six and twelve, of four cores and 16 GB, with
+  machines of their own for the clients, as "How it is measured" in
+  `SCALING.md` asks. Here client and server share four cores.
+- **CockroachDB.** The `cockroach` target runs both workloads unchanged
+  (`--tpcc --only cockroach`), as a single node; its binary could not
+  be fetched here. Against several of its nodes the target needs a way
+  to be pointed at a cluster started apart, which it does not have.
+- **TiDB.** It speaks MySQL's protocol, and the benchmark has no client
+  for it: one is a dependency of the benchmark, added with the run that
+  uses it.
+- **More warehouses.** Four fit in this machine's memory beside the
+  servers. The design's comparisons are of hundreds, where the data no
+  longer fits in a cache and each warehouse is a shard's worth.
+- **Limits in `bench/thresholds.json`**, once runs on those machines
+  have shown how much the figures move.
+
 ## Running it
 
 ```sh
@@ -2663,6 +2770,8 @@ BENCH_CONNECTIONS=1 BENCH_WORKLOADS=upsert ./target/release/bench --only ours
 BENCH_SOCKET=1 ./target/release/bench  # both servers through Unix domain sockets, not TCP
 BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this server under TLS
 ./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
+./target/release/bench --tpcc --only ours,postgres   # TPC-C: BENCH_TPCC_WAREHOUSES (4) and BENCH_TPCC_SECONDS (60)
+./target/release/bench --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```

@@ -136,6 +136,9 @@ pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf
             let before = server_cpu(pid);
             let mix = tpcc::run(&target, connections, warehouses, tpcc::seconds()).await;
             let cpu = cpu_between(before, server_cpu(pid));
+            if let (Target::Ours(db), Some(_)) = (&target, std::env::var_os("BENCH_DETAILS")) {
+                eprintln!("{}: {}", started.name, db.admin().stats().await.expect("the server's counts").trim_end().replace('\n', "; "));
+            }
             eprintln!("{}: checking the consistency conditions", started.name);
             let failed = tpcc::check(&target, warehouses).await;
             let retried = retried(&target);

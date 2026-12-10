@@ -1,10 +1,10 @@
 # A cluster for big data: the design
 
-**Status: proposed, not built.** Nothing in this document describes what
-the code does today: `DESIGN.md` and `OPERATIONS.md` do. Each phase below
-is built in pull requests of its own, measured, and brings those
-documents up to date as it lands ("What changes in the other
-documents").
+**Status: phase 0 built; the rest proposed.** Beyond the benchmark of
+phase 0, nothing in this document describes what the code does today:
+`DESIGN.md` and `OPERATIONS.md` do. Each phase below is built in pull
+requests of its own, measured, and brings those documents up to date
+as it lands ("What changes in the other documents").
 
 ## Goals
 
@@ -831,6 +831,26 @@ without those after it.
 | 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, compressed pages | G6 met; G5's disk |
 | 6 | **Placement and growth** (section 7) and the TypeScript and Python clients | G7 met; G8 in all three clients |
 
+**Phase 0, as built.** `bench --tpcc` runs TPC-C at its standard mix
+and checks its twelve consistency conditions after the run; `bench
+--ycsb` runs YCSB's workloads A, B, C and F. Each has targets for this
+server, the cluster's router in front of it, Postgres and a single
+node of CockroachDB. Their first figures, of all but CockroachDB, whose
+binary could not be fetched where they were measured, are in
+`PERFORMANCE.md` ("TPC-C and YCSB, one node each"). What is left is
+the run the table names: three servers against CockroachDB and TiDB. TiDB speaks MySQL's protocol,
+for which the benchmark has no client; one is added with that run.
+
+What the first figures say for the phases after: at four warehouses
+this server does 0.65 of Postgres's New-Orders, keeping 2.1 of four
+cores busy, because nearly every optimistic transaction of the mix
+reads its district's row, finds at commit that the commit before it
+changed that row, and is run again in the write turn. A shard holds
+its turn the same way. So the turn a shard holds per transaction, not
+only per entry of the order, is what bounds its commit rate under
+TPC-C, and phase 2's first measurement ("The turn held for a vote") is
+of both.
+
 The order puts sharding first because it raises the write rate on its
 own (G2). Copies come after pages, because a follower that keeps only
 the log needs the pages in the object store. Until phase 4 each shard
@@ -851,7 +871,7 @@ What they say now stays true until the phase that changes it:
 | `docs/REQUIREMENTS.md`, "What is left out" | replication; "in a cluster (R-O16) each database is on one server, whole, and no query or transaction spans two" | phase 1 (queries), phase 2 (transactions), phase 4 (replication). New requirements are added with the tests that cite them |
 | `docs/DESIGN.md`, "A cluster" | "A database is whole, and on one server"; "Nothing is leased and nothing times out"; "What is not there" | phases 1, 3 and 4 |
 | `docs/OPERATIONS.md`, "When a server dies" | a killed server's databases wait for it | phase 4 |
-| `docs/PERFORMANCE.md` | the comparisons with CockroachDB, rqlite and Aurora DSQL, one node each | every phase, with its figures |
+| `docs/PERFORMANCE.md` | the comparisons with CockroachDB, rqlite and Aurora DSQL, one node each; TPC-C and YCSB, one node each (phase 0) | every phase, with its figures |
 
 ## Alternatives considered
 
