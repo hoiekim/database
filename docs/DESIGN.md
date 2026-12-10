@@ -1643,7 +1643,10 @@ server that had fewest when the first was.
 takeover that loses nothing: that is replication, and with it a
 cluster could let a dead server's databases go to another at once.
 Pages read from the archive as they are needed, which would make
-waking a large database cheap. Load-aware placement.
+waking a large database cheap. Load-aware placement. `SCALING.md`
+proposes all three, with a database split over several servers and
+transactions across them, for a cluster that holds more than one
+server can; none of it is built.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 
