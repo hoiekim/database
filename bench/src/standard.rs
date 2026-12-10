@@ -65,6 +65,9 @@ struct Footprint {
     peak: u64,
     cpu: f64,
     disk: (u64, u64),
+    /// Of the data, the file of nothing CockroachDB sets aside in a new
+    /// store, to delete when its disk is full.
+    ballast: Option<u64>,
     binary: Option<u64>,
 }
 
@@ -92,7 +95,7 @@ struct Ycsb {
 async fn footprint(started: &Started, pid: u32, idle: u64, peak: limits::Peak, binary: Option<u64>) -> Footprint {
     written(&started.target).await;
     let cost = cost(&started.server, pid, peak);
-    Footprint { idle, after: cost.memory, peak: cost.peak, cpu: cost.cpu, disk: disk_bytes(&started.server.dir), binary }
+    Footprint { idle, after: cost.memory, peak: cost.peak, cpu: cost.cpu, disk: disk_bytes(&started.server.dir), ballast: std::fs::metadata(started.server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok().map(|m| m.len()), binary }
 }
 
 fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<u64> {
@@ -191,7 +194,12 @@ fn footprints<'a>(names: &[&str], footprints: impl Iterator<Item = &'a Footprint
     row(std::iter::once("CPU for the whole run".to_string()).chain(footprints.clone().map(|f| format!("{:.1} s", f.cpu))));
     row(std::iter::once("Data files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.0))));
     row(std::iter::once("Log files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.1))));
-    row(std::iter::once("Binary".to_string()).chain(footprints.map(|f| f.binary.map_or("".to_string(), |b| format!("{b} B")))));
+    row(std::iter::once("Binary".to_string()).chain(footprints.clone().map(|f| f.binary.map_or("".to_string(), |b| format!("{b} B")))));
+    for (name, f) in names.iter().zip(footprints) {
+        if let Some(ballast) = f.ballast {
+            println!("\n{name}: {} of its data files is the ballast it sets aside in a new store, and holds no data", mb(ballast));
+        }
+    }
 }
 
 fn print_tpcc(runs: &[Tpcc], terminals: usize) {

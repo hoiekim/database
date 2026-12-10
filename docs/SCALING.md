@@ -505,9 +505,11 @@ position:
 2. **Run.** When all are ready, it takes its turn and runs its part.
    For a batch, it runs the statements in order. For an optimistic
    transaction, it takes the writes of the transaction's fork as they
-   stand if it still has the fork and nothing the fork read has changed,
-   as a server does now; otherwise it runs the requests again and
-   compares each answer's digest with the one recorded. A new primary
+   stand if it still has the fork and nothing was committed on the
+   shard since the fork began, as a server does now; otherwise it runs
+   the requests again and compares each answer's digest with the one
+   recorded. (Phase 0 found that rule too strict under load: see "Taking
+   a fork that is no longer the newest" in "Open questions".) A new primary
    always runs them again, since a fork lives in one server's memory.
    The shard's **vote** is yes if every statement succeeded, every
    digest matched and every `expect` it can check alone was met. A
@@ -835,21 +837,31 @@ without those after it.
 and checks its twelve consistency conditions after the run; `bench
 --ycsb` runs YCSB's workloads A, B, C and F. Each has targets for this
 server, the cluster's router in front of it, Postgres and a single
-node of CockroachDB. Their first figures, of all but CockroachDB, whose
-binary could not be fetched where they were measured, are in
-`PERFORMANCE.md` ("TPC-C and YCSB, one node each"). What is left is
-the run the table names: three servers against CockroachDB and TiDB. TiDB speaks MySQL's protocol,
-for which the benchmark has no client; one is added with that run.
+node of CockroachDB, and their first figures, one node each on one
+machine, are in `PERFORMANCE.md` ("TPC-C and YCSB, one node each").
+What is left is the run the table names: three servers against
+CockroachDB and TiDB. TiDB speaks MySQL's protocol, for which the
+benchmark has no client; one is added with that run.
 
-What the first figures say for the phases after: at four warehouses
-this server does 0.65 of Postgres's New-Orders, keeping 2.1 of four
-cores busy, because nearly every optimistic transaction of the mix
-reads its district's row, finds at commit that the commit before it
-changed that row, and is run again in the write turn. A shard holds
-its turn the same way. So the turn a shard holds per transaction, not
-only per entry of the order, is what bounds its commit rate under
-TPC-C, and phase 2's first measurement ("The turn held for a vote") is
-of both.
+What the first figures say for the phases after:
+
+- **Against CockroachDB**, one node each, this server does 5.3 times
+  its New-Orders and 8.7 times its New-Orders for each busy core,
+  where G3 asks for 2 on three servers; with memory a 22nd of its at
+  most and a 119th idle, and a binary a 109th, where G5 asks for a
+  quarter, a tenth and a tenth. CockroachDB's rows take 0.37 of the
+  disk, 0.77 with its log: G5's disk is not met, and waits for
+  compressed pages (phase 5).
+- **Against Postgres** it does 0.65 of the New-Orders, because the
+  write turn is held four fifths of the time and half of that runs
+  forks again. A fork is taken as it stands only if nothing at all was
+  committed since it began, and from 16 terminals something always
+  was, though in nine of ten forks nothing it read had changed. A
+  shard runs its own transactions by the same rule, so the turn a shard
+  holds per transaction, not only per entry of the order, bounds its
+  commit rate under TPC-C. "Taking a fork that is no longer the newest"
+  in "Open questions" is how that half could be freed; it is measured
+  in phase 2 with the turn held for a vote.
 
 The order puts sharding first because it raises the write rate on its
 own (G2). Copies come after pages, because a follower that keeps only
@@ -930,6 +942,19 @@ What they say now stays true until the phase that changes it:
   could go on committing transactions that touch nothing the entry's
   part read or wrote, at the cost of tracking what each part read.
   Whether to, and from what share on, is for phase 2's measurements.
+- **Taking a fork that is no longer the newest.** A fork that commits
+  after other commits is run again in the turn, whatever they wrote
+  (section 5, step 2; `DESIGN.md`, "Transactions"). Under TPC-C at 16
+  terminals that is nearly every fork, and the runs again take half the
+  turn while nine in ten find nothing changed (`PERFORMANCE.md`, "TPC-C
+  and YCSB, one node each"). Taking the fork's writes when no commit
+  since it began wrote what it read would free that half. It needs the
+  fork to keep what it read (keys and ranges), the commits since to be
+  known by what they wrote, and the fork's writes to be applied to the
+  newest version rather than taken as its pages: the same tracking of
+  reads as the item above, and wanted inside one database before any
+  transaction spans two. Whether it is worth its cost on a commit
+  without contention is for phase 2 to measure.
 - **Votes for entries that touch many shards.** Each shard sending its
   vote to each other one makes *n*² messages. Through the order's server
   it is 2*n*, with one more hop. Which, and from how many shards on?
