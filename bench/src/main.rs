@@ -39,7 +39,9 @@
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with
 //! itself. `--connections` measures what a connection costs instead of
-//! running the workloads (`connections.rs`).
+//! running the workloads (`connections.rs`). `--tpcc` and `--ycsb` run
+//! those two standard workloads instead (`standard.rs`, `tpcc.rs`,
+//! `ycsb.rs`), on `ours`, `cluster`, `postgres` and `cockroach`.
 
 mod connections;
 mod documents;
@@ -48,6 +50,9 @@ mod http;
 mod limits;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+mod standard;
+mod tpcc;
+mod ycsb;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -2096,6 +2101,9 @@ struct CliArgs {
     /// target: `binary`, if none is named.
     cluster_binary: Option<PathBuf>,
     connections: bool,
+    /// `--tpcc` or `--ycsb`: that workload instead of the others.
+    tpcc: bool,
+    ycsb: bool,
     json: Option<PathBuf>,
     workloads: Vec<String>,
 }
@@ -2105,6 +2113,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut binary = PathBuf::from("target/release/database");
     let mut cluster_binary = None;
     let mut connections = false;
+    let (mut tpcc, mut ycsb) = (false, false);
     let mut json = None;
     let mut workloads = Vec::new();
     let mut i = 0;
@@ -2133,6 +2142,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 connections = true;
                 i += 1;
             }
+            "--tpcc" => {
+                tpcc = true;
+                i += 1;
+            }
+            "--ycsb" => {
+                ycsb = true;
+                i += 1;
+            }
             "--json" => {
                 let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--json expects a file path".to_string())?;
                 json = Some(PathBuf::from(value));
@@ -2149,7 +2166,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(CliArgs { only, binary, cluster_binary, connections, json, workloads })
+    if tpcc && ycsb {
+        return Err("--tpcc and --ycsb are run one at a time".to_string());
+    }
+    Ok(CliArgs { only, binary, cluster_binary, connections, tpcc, ycsb, json, workloads })
 }
 
 /// What `--only` may name.
@@ -2184,6 +2204,10 @@ async fn bench() {
     };
     if cli.connections {
         return connections::connections(&cli.binary).await;
+    }
+    if cli.tpcc || cli.ycsb {
+        let cluster_binary = cli.cluster_binary.clone().unwrap_or_else(|| cli.binary.clone());
+        return standard::standard(cli.tpcc, wanted, cli.binary.clone(), cluster_binary).await;
     }
     let mut reports = Vec::new();
     if selected(documents::DOCUMENTS) {
@@ -2382,6 +2406,11 @@ mod tests {
         let parsed = parse_args(&s(&["--only", "cluster,cockroach"])).unwrap();
         assert_eq!(parsed.only.as_deref(), Some(&["cluster".to_string(), "cockroach".to_string()][..]));
         assert!(parse_args(&s(&["--only", "cockroachdb"])).is_err());
+        // TPC-C and YCSB, one at a time, on the targets named.
+        let parsed = parse_args(&s(&["--tpcc", "--only", "cluster,postgres"])).unwrap();
+        assert!(parsed.tpcc && !parsed.ycsb);
+        assert!(parse_args(&s(&["--ycsb"])).unwrap().ycsb);
+        assert!(parse_args(&s(&["--tpcc", "--ycsb"])).is_err());
     }
 
     #[test]
