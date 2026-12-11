@@ -215,10 +215,19 @@ struct Counts {
     held_for_entries: AtomicU64,
 }
 
-fn transfer(db: &Arc<Database>, from: i64, to: i64) -> Committed {
+/// Adds `by` to the balances of `rows` accounts from `first` on.
+fn change(txn: &mut database_engine::db::WriteTxn, first: i64, rows: usize, by: i64) {
+    for k in 0..rows as i64 {
+        txn.update(&Update::table("accounts").key([(first + k) % ACCOUNTS]).set("balance", col("balance") + by), None).expect("a change");
+    }
+}
+
+/// A transfer on one shard: `rows` accounts, half debited and half
+/// credited.
+fn transfer(db: &Arc<Database>, from: i64, to: i64, rows: usize) -> Committed {
     let mut txn = db.begin_write(WAIT, false).expect("the turn");
-    txn.update(&Update::table("accounts").key([from]).set("balance", col("balance") - 1), None).expect("a debit");
-    txn.update(&Update::table("accounts").key([to]).set("balance", col("balance") + 1), None).expect("a credit");
+    change(&mut txn, from, rows.div_ceil(2), -1);
+    change(&mut txn, to, rows / 2, 1);
     txn.commit_start().expect("a commit").expect("something written")
 }
 
@@ -229,6 +238,9 @@ fn transfer(db: &Arc<Database>, from: i64, to: i64) -> Committed {
 struct Rules {
     group: usize,
     vote_sync: bool,
+    /// Rows each transaction writes (`BENCH_ORDER_WRITES`, 2): across
+    /// shards, half on each.
+    rows: usize,
 }
 
 /// An entry a shard has been sent and has not yet run.
@@ -273,7 +285,7 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
                     Part::Debit(id) => (id, -1),
                     Part::Credit(id) => (id, 1),
                 };
-                txn.update(&Update::table("accounts").key([id]).set("balance", col("balance") + by), None).expect("a part");
+                change(&mut txn, id, if by < 0 { rules.rows.div_ceil(2) } else { rules.rows / 2 }.max(1), by);
                 last = txn.commit_start().expect("the vote").or(last);
             }
             let last = last.expect("something written");
@@ -320,7 +332,7 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
         };
         match message {
             Message::Local { from, to, answer } => {
-                let committed = transfer(&db, from, to);
+                let committed = transfer(&db, from, to, rules.rows);
                 counts.commits.fetch_add(1, Ordering::Relaxed);
                 let _ = sync.send((committed, Then::Client(answer)));
             }
@@ -498,11 +510,12 @@ pub fn order_bench() {
     let clients: usize = setting("BENCH_ORDER_CLIENTS", 512).max(1);
     let seconds: u64 = setting("BENCH_ORDER_SECONDS", 10).max(1);
     let hop = Duration::from_micros(setting("BENCH_ORDER_HOP_US", 0));
-    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0 };
+    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2) };
     let shares: Vec<u32> = std::env::var("BENCH_ORDER_SHARES").unwrap_or_else(|_| "0,1,5,11,25,50".to_string()).split(',').filter_map(|s| s.trim().parse().ok()).filter(|s| *s <= 100).collect();
     let dir = std::env::var("BENCH_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("database-bench-order-{}", std::process::id()));
     println!(
-        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}\n",
+        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}\n",
+        rules.rows,
         hop.as_micros(),
         rules.group,
         if rules.vote_sync { "on disk before they are sent" } else { "sent at once" }
