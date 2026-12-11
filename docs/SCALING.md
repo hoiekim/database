@@ -508,8 +508,8 @@ position:
    stand if it still has the fork and nothing was committed on the
    shard since the fork began, as a server does now; otherwise it runs
    the requests again and compares each answer's digest with the one
-   recorded. (Phase 0 found that rule too strict under load: see "Taking
-   a fork that is no longer the newest" in "Open questions".) A new primary
+   recorded. (What that costs under load, phase 0 measured: see "Writes
+   done twice" in "Open questions".) A new primary
    always runs them again, since a fork lives in one server's memory.
    The shard's **vote** is yes if every statement succeeded, every
    digest matched and every `expect` it can check alone was met. A
@@ -854,14 +854,13 @@ What the first figures say for the phases after:
   compressed pages (phase 5).
 - **Against Postgres** it does 0.65 of the New-Orders, because the
   write turn is held four fifths of the time and half of that runs
-  forks again. A fork is taken as it stands only if nothing at all was
+  forks again: a fork is taken as it stands only if nothing at all was
   committed since it began, and from 16 terminals something always
-  was, though in nine of ten forks nothing it read had changed. A
-  shard runs its own transactions by the same rule, so the turn a shard
-  holds per transaction, not only per entry of the order, bounds its
-  commit rate under TPC-C. "Taking a fork that is no longer the newest"
-  in "Open questions" is how that half could be freed; it is measured
-  in phase 2 with the turn held for a vote.
+  was. Nearly all of that half is the forks' writes done a second time;
+  a prototype that left out their reads instead was slower
+  (`PERFORMANCE.md`). A shard runs its own transactions by the same
+  rule, so under TPC-C a shard's commit rate is its turn's, and the
+  way past it is the one decision 1 takes: more shards, a turn each.
 
 The order puts sharding first because it raises the write rate on its
 own (G2). Copies come after pages, because a follower that keeps only
@@ -942,19 +941,20 @@ What they say now stays true until the phase that changes it:
   could go on committing transactions that touch nothing the entry's
   part read or wrote, at the cost of tracking what each part read.
   Whether to, and from what share on, is for phase 2's measurements.
-- **Taking a fork that is no longer the newest.** A fork that commits
-  after other commits is run again in the turn, whatever they wrote
-  (section 5, step 2; `DESIGN.md`, "Transactions"). Under TPC-C at 16
-  terminals that is nearly every fork, and the runs again take half the
-  turn while nine in ten find nothing changed (`PERFORMANCE.md`, "TPC-C
-  and YCSB, one node each"). Taking the fork's writes when no commit
-  since it began wrote what it read would free that half. It needs the
-  fork to keep what it read (keys and ranges), the commits since to be
-  known by what they wrote, and the fork's writes to be applied to the
-  newest version rather than taken as its pages: the same tracking of
-  reads as the item above, and wanted inside one database before any
-  transaction spans two. Whether it is worth its cost on a commit
-  without contention is for phase 2 to measure.
+- **Writes done twice.** A fork that commits after other commits is
+  run again in the turn, its writes included (section 5, step 2;
+  `DESIGN.md`, "Transactions"). Under TPC-C at 16 terminals that is
+  nearly every fork, and the writes run again are about two fifths of
+  the turn (`PERFORMANCE.md`, "TPC-C and YCSB, one node each"). Leaving
+  out the reads of a run again was tried and does not help: those run
+  took a twentieth of what the writes took, and deciding which to leave
+  out cost more than leaving them out saved. What would help is taking the fork's writes onto the
+  newest version without running them again, as the rows they made
+  rather than as statements. That is cheaper only where it skips work
+  a statement does (finding its row, evaluating, checking), and safe
+  only where nothing a written value came from has changed since: both
+  open, and for phase 2, where an entry's part runs again by the same
+  rule.
 - **Votes for entries that touch many shards.** Each shard sending its
   vote to each other one makes *n*² messages. Through the order's server
   it is 2*n*, with one more hop. Which, and from how many shards on?

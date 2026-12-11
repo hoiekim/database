@@ -2723,16 +2723,24 @@ measured over a minute of the mix: the turn was held for 48 of the 60
 seconds, and running forks again was 26 of those, about 1,360 a second
 at 0.31 ms each. Transactions that began with the turn (the client's
 choice after conflicts) were 1,700 in the minute, too few to matter. So
-the turn is held four fifths of the time, half of it to run again
-transactions whose reads, but for the tenth that conflicted, nothing
-had changed. Postgres holds a lock on the district's row and lets the rest
-run in parallel. Taking a fork as it stands when no commit since it
-began wrote anything it read would free that half: it needs the fork
-to keep what it read, and the writes of the commits since, and to
-apply its own writes to the newest version. That is the same tracking
-of reads the design leaves as an open question for a shard's vote
-("The turn held for a vote" in `SCALING.md`), and it is needed inside
-one database before any transaction spans two.
+the turn is held four fifths of the time, and half of it runs forks
+again, though in nine of ten nothing they had been told had changed.
+Postgres holds a lock on the district's row and lets the rest run in
+parallel.
+
+Reads are not what that half is made of. A prototype left out of each
+run again the queries that read only rows, by primary key, that no
+commit since the fork began had written: 41% of the statements of the
+runs again. Timed over a minute of the mix, the writes run again took
+20.7 s of the turn, the queries still run 1.0 s, and deciding which to
+leave out 2.0 s. On the same machine a day after the runs above, four
+runs each in turn, the prototype did 43,261 New-Orders a minute
+(41,164–44,882) against 47,073 (46,071–47,669) without it: 0.92. It was
+not kept. What runs again is a fork's writes, done once on its own
+pages and once more in the turn, since the turn cannot take pages
+written against an older version onto a newer one. A database has one
+turn; the cluster's design raises the rate with more of them, one to a
+shard (decision 1 in `SCALING.md`).
 
 CockroachDB runs the same statements at a fifth of the rate on
 every core, at 2,077 New-Orders a minute for each it keeps busy: 8.7
