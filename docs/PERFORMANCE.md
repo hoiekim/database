@@ -2648,6 +2648,95 @@ machine, where client, router and both servers shared four cores.
 Nothing here measures either with several nodes: not replication,
 not what a node's death costs, not how either spreads load.
 
+## One user's account list
+
+The mail application asks for a user's accounts on every account list
+and every IMAP `LIST` or `SELECT`: the mail that is neither expunged, a
+draft nor spam, counted once under each address it was sent to, kept
+to the addresses on the user's domains, with for each the mails, the
+unread, the saved and the newest date, newest first. Over the rows
+that is a range of `mails_user_date`, an `each` over four JSON columns,
+and a `group_by`. On the host it runs on (one vCPU shared with the
+applications) it took about a second for a user of 14,914 mails, where
+Postgres had been much faster before the move.
+
+`./target/release/bench --accounts` makes that user (150 addresses of
+the user's own on three domains, 2,000 outside ones, 8% sent, 5% spam,
+1% expunged, bodies of 2 to 60 kB, 1 GB on disk) and runs the
+statement three ways, twenty times each after one run not counted, the
+summary two hundred times: over the rows as the application sends it,
+from a summary index that keeps the same totals (`CLIENT.md`, "Summary
+indexes"), and on Postgres 16 over its rows. The two answers of this
+server are compared and must be the same. A 4-vCPU Xeon at 2.1 GHz,
+32 MB of cache:
+
+| the account list | median | p90 | max | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 114.6 ms | 122.6 ms | 124.5 ms | 114.5 ms |
+| this server, from the summary index | 6.3 ms | 6.8 ms | 8.8 ms | 6.1 ms |
+| Postgres 16, over the rows | 89.4 ms | 93.9 ms | 94.3 ms | 89.5 ms |
+
+With each server on one CPU and the benchmark on the others
+(`BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256`):
+
+| the account list, one CPU | median | p90 | max | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 111.1 ms | 115.1 ms | 116.1 ms | 110.0 ms |
+| this server, from the summary index | 6.0 ms | 6.5 ms | 9.7 ms | 5.8 ms |
+| Postgres 16, over the rows | 89.7 ms | 100.4 ms | 102.0 ms | 89.5 ms |
+
+Over the rows the statement read 14,914 entries and 14,914 rows; from
+the summary, 1,847 entries (the user's groups: its own 150 addresses
+and the outside ones its sent mail went to) and no row. A statement on
+one connection uses one CPU either way, so pinning changes little here:
+what one CPU of the production host gives is a slower CPU shared with
+other work. There the statement over the rows took a median of 1.0 s,
+p90 1.5 s, against about 105 ms on this machine, a factor of about
+9.5; by the same factor the summary read would take about 60 ms there.
+That is an estimate from the ratio, not a measurement on that host.
+
+Where the time over the rows went, taken apart on the same data, the
+statement made shorter a step at a time and timed in the process that
+holds the database (`Embedded`), so with no network in the figures:
+
+| what the statement does | ms |
+|---|---:|
+| reads the entries and the rows, counts them | 15 |
+| and tests three flags | 20 |
+| and makes the address lists out of four JSON columns | 69 |
+| and groups by address | 78 |
+| and counts and finds the newest date, sorted | 93 |
+| and keeps the user's domains (`ilike`) | 105 |
+
+With a page cache of 2 MB in place of 32 the first line was 31 ms and
+the last 127: the work is done per row, half of it parsing JSON, and
+not in reading pages. That is why the summary keeps the totals rather
+than the columns: an index that carried the columns would take away the
+first and third lines and leave a third of the time, still growing
+with the user's mail.
+
+Of the 6 ms that are left, reading and decoding the 1,847 groups is
+about 1 ms; the rest is the filter on the user's domains, six `ilike`
+and `lower` comparisons for each address, most of them outside ones.
+`like` and `ilike` build their pattern (`text::Like::new`, in
+`eval.rs`) again for each value, even where it is a constant: that is
+what to look at next, for every query that uses them.
+
+What keeping it costs a write, durable, one at a time on one connection
+(300 of each):
+
+| a durable write | without the summary index | with it |
+|---|---:|---:|
+| insert a mail | 672 µs | 644 µs |
+| mark one read or unread | 138 µs | 213 µs |
+| the same, one CPU: insert | 531 µs | 588 µs |
+| the same, one CPU: mark read | 110 µs | 180 µs |
+
+An insert is mostly its sync. A change of a flag the summary counts
+takes its group out and back in: two entries read and written, about
+70 µs. Building the index over the 14,914 mails already there took
+180 to 190 ms.
+
 ## Running it
 
 ```sh
@@ -2663,6 +2752,7 @@ BENCH_CONNECTIONS=1 BENCH_WORKLOADS=upsert ./target/release/bench --only ours
 BENCH_SOCKET=1 ./target/release/bench  # both servers through Unix domain sockets, not TCP
 BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this server under TLS
 ./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
+./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```

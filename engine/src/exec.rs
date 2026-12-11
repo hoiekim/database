@@ -274,6 +274,9 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
         }
         Access::Index { index, ranges, reverse } => {
             let i = table.index(index)?;
+            if matches!(table.indexes[i].def.kind, IndexKind::Summary { .. }) {
+                return scan_groups(ctx, table, i, ranges, *reverse, outer, on_hit);
+            }
             if !matches!(table.indexes[i].def.kind, IndexKind::Ordered) {
                 return Err(invalid(format!("index {index:?} is a full-text index: use search")));
             }
@@ -307,6 +310,45 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
         Access::Search { index, prefix, query, match_prefix } => search(ctx, table, outer, index, prefix, query, *match_prefix, on_hit),
         Access::Whole => scan_rows(ctx, table, None, None, false, on_hit),
     }
+}
+
+/// Reads the groups of summary index `i` in ranges of its keys, each as
+/// a row of the index's view: its keys, then its totals.
+fn scan_groups(ctx: &Ctx, table: &Table, i: usize, ranges: &[KeyRange], reverse: bool, outer: &Scope, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    let specs = crate::summary::specs(table, i)?;
+    let mut parts = index_parts(table, i);
+    parts.truncate(table.indexes[i].def.keys.len());
+    for range in ranges {
+        let Some((start, end)) = range_bytes(ctx, outer, range, &parts)? else { continue };
+        // The groups are the part of the tree whose keys begin with
+        // `GROUPS`; the members, after them, are never read here.
+        let within = |bytes: Option<Vec<u8>>, otherwise: u8| {
+            let mut key = vec![if bytes.is_some() { crate::summary::GROUPS } else { otherwise }];
+            key.extend(bytes.unwrap_or_default());
+            key
+        };
+        let (start, end) = (within(start, crate::summary::GROUPS), within(end, crate::summary::GROUPS + 1));
+        let done = walk_range(ctx, table.index_roots[i], Some(&start), Some(&end), reverse, &mut |key, value| {
+            ctx.cost.entry();
+            let values = crate::summary::group_values(value, &specs)?;
+            on_hit(&Hit { pk: key, row: Row::from_values(&values), depth: None, rank: None })
+        })?;
+        if !done {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The table a query's rows are of: the view of a summary index it
+/// names, whose rows are groups, or else its own table.
+pub fn rows_table<'a>(table: &'a Table, access: &Access) -> &'a Table {
+    if let Access::Index { index, .. } = access {
+        if let Some(view) = table.index(index).ok().and_then(|i| table.indexes[i].view.as_deref()) {
+            return view;
+        }
+    }
+    table
 }
 
 /// Reads the rows of a run of primary keys, in key order or backwards.
@@ -610,8 +652,11 @@ fn matches_through(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: Opt
         let scope = Scope { frames: &frame, outer: Some(outer), ..Scope::default() };
         return join_level(ctx, q, 0, &scope, &hit, stopped, f);
     }
+    // What the rows are read as: the table's own, or the groups of a
+    // summary index the query names.
+    let shown = if chosen.is_none() { rows_table(table, &q.access) } else { table };
     let mut on_hit = |hit: &Hit| {
-        let frame = [Frame { alias, table, row: Some(&hit.row) }];
+        let frame = [Frame { alias, table: shown, row: Some(&hit.row) }];
         let scope = Scope { frames: &frame, depth: hit.depth, rank: hit.rank, outer: Some(outer), ..Scope::default() };
         join_level(ctx, q, 0, &scope, hit, stopped, f)?;
         Ok(!stopped.get())
@@ -792,8 +837,9 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     if q.is_aggregate() {
         return aggregate(ctx, q, outer);
     }
-    let (columns, all) = outputs(q, table);
-    let picks = picks(q, table);
+    let shown = rows_table(table, &q.access);
+    let (columns, all) = outputs(q, shown);
+    let picks = picks(q, shown);
     let stopped = Cell::new(false);
     let wanted = q.limit.map(|limit| q.offset.saturating_add(limit));
     let mut total = 0u64;
@@ -810,7 +856,7 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
         // Room for the rows a limit asks for, within reason, at once.
         let mut rows = Vec::with_capacity(q.limit.map_or(0, |limit| limit.min(1024) as usize));
         matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut |scope, hit| {
-            let row = project(ctx, q, scope, table, &all, picks.as_deref(), hit)?;
+            let row = project(ctx, q, scope, shown, &all, picks.as_deref(), hit)?;
             if let Some(seen) = &mut distinct {
                 if !seen.insert(row_key(&row)) {
                     return Ok(true);
@@ -833,7 +879,7 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     let sort = |rows: &mut Vec<(Vec<Value>, Vec<Value>)>| rows.sort_by(|a, b| order_cmp(&a.0, &b.0, &q.order_by));
     matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut |scope, hit| {
-        let row = project(ctx, q, scope, table, &all, picks.as_deref(), hit)?;
+        let row = project(ctx, q, scope, shown, &all, picks.as_deref(), hit)?;
         if let Some(seen) = &mut distinct {
             if !seen.insert(row_key(&row)) {
                 return Ok(true);

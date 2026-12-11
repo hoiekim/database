@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 9.
+  (see "Versions"). A server answers versions 2 to 10.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -836,9 +836,11 @@ IndexDef:
   filter   opt(Expr)                  only rows for which this is true are in the index
   kind     u8 tag:  0 Ordered
                     1 FullText: config u8 (0 simple, 1 english), fields list(TextField)
+                    2 Summary: names list(str), totals list(Total)      from version 10
 
 IndexKey:    expr Expr, desc bool, each bool
 TextField:   expr Expr, weight f64
+Total:       name str, expr Expr      an Agg: count, sum, min or max, not distinct
 ForeignKey:  name str, columns list(str), ref_table str, ref_columns list(str), on_delete u8
 Check:       name str, expr Expr
 ```
@@ -846,6 +848,17 @@ Check:       name str, expr Expr
 - An index key is a column (an `Expr` of tag 2) or any expression over
   the row. With `each`, the expression gives a list and the row is
   indexed once under each distinct item.
+- A summary index (kind 2, from version 10) keeps one entry per
+  distinct value of its keys, with `totals` over the rows under it that
+  pass its `filter` (`CLIENT.md`, "Summary indexes"). `names` names each
+  key, one per key; a query that names the index reads one row per
+  group, whose columns are the keys under those names and then each
+  total under its own. A total is an `Agg` of count (0), sum (1), min
+  (2) or max (3), with or without an argument and a filter, never
+  `distinct`. A summary index cannot be unique, and a name may not repeat
+  among its keys and totals: either is `InvalidRequest`. A server
+  describes a table's summary indexes only to a client that greeted with
+  version 10 or more (see "Versions"); reading one needs nothing new.
 - A column's `flags` byte is, from version 5, what was the bool
   `auto_increment` in versions 2 to 4. A column without `keep_start` has
   `flags` 0 or 1, the same byte in every version. A decoder refuses a
@@ -1250,15 +1263,17 @@ takes nothing away:
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
+| 10 | The index kind `Summary` (2) (see "Definitions") |
 
-**What the server does today.** It speaks versions 2 to 9. It answers a
-`Hello` that names a version in that range with its own, 9, and refuses
+**What the server does today.** It speaks versions 2 to 10. It answers a
+`Hello` that names a version in that range with its own, 10, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
-the client greeted with, with two differences: to a client that greeted
-with less than 5, it describes its tables without `keep_start`; and to
-one that greeted with less than 7, it answers an `Explain` with four
-columns, without `way`.
+the client greeted with, with three differences: to a client that greeted
+with less than 5, it describes its tables without `keep_start`; to one
+that greeted with less than 7, it answers an `Explain` with four
+columns, without `way`; and to one that greeted with less than 10, it
+describes its tables without their summary indexes.
 
 **The rule a client is written to.** It holds for this server and for
 those after it:
@@ -1269,8 +1284,8 @@ those after it:
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
-  `Archive` or `Recover` 8, and one that sends `Hold`, `Attach` or
-  `Detach` 9.
+  `Archive` or `Recover` 8, one that sends `Hold`, `Attach` or
+  `Detach` 9, and one that reads a summary index's definition 10.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1329,6 +1344,13 @@ write to a database that is being moved.
   broken (see "Broken connections"). A server sends a client nothing
   that the client's version does not have, so this is damage, not
   novelty.
+
+**Version 10** changes one thing a client reads: an `IndexDef` may be of
+kind 2, `Summary`. A server describes its tables to a client that said
+less than 10 without their summary indexes, so such a client never
+meets the tag; it can still read a summary index by naming it in a
+query, which is a query of version 2. The server takes a summary index
+in `CreateTable` or `CreateIndex` from a client of any version.
 
 ## The golden vectors
 
@@ -1576,4 +1598,28 @@ e8 07                 timeout_ms: 1000
 01                    table: present
 06 6f 72 64 65 72 73    "orders"
 03                    rights: read (1) and insert (2)
+```
+
+## A request of version 10, byte by byte
+
+A summary index `n` on table `t`, keeping the count of rows per value
+of `k`: `IndexDef::new("n").on(["k"]).summary(["k"], [("c", count())])`.
+
+```text
+e8 07                 timeout_ms: 1000
+0d                    Ddl
+05                    CreateIndex
+01 74                 table: "t"
+01 6e                 name: "n"
+01                    keys: one
+02 00 01 6b             Expr Column, no table, "k"
+00 00                   desc false, each false
+00                    unique: false
+00                    filter: none
+02                    kind: Summary
+01 01 6b                names: ["k"]
+01                      totals: one
+01 63                     name: "c"
+14 00 00 00 00            Expr Agg: count, not distinct, no argument, no filter
+00                    if_not_exists: false
 ```
