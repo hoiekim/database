@@ -245,6 +245,11 @@ struct Rules {
     /// for the turn (`BENCH_ORDER_FIRST`, 0): otherwise each waits its
     /// place.
     first: bool,
+    /// Whether the shards of an entry exchange votes
+    /// (`BENCH_ORDER_VOTES`, 1). Without, each runs its part at its place
+    /// and decides alone, which an entry can do when nothing its part
+    /// checks is on another shard.
+    votes: bool,
 }
 
 /// An entry a shard has been sent and has not yet run.
@@ -266,6 +271,23 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
     let mut set_aside: VecDeque<Message> = VecDeque::new();
     let mut locals: VecDeque<Message> = VecDeque::new();
     loop {
+        // Without votes a shard runs each part at its place, alone: its
+        // part and its outcome in one commit, waiting for nobody.
+        if !rules.votes {
+            if let Some(pending) = entries.pop_front() {
+                let mut txn = db.begin_write(WAIT, false).expect("the turn");
+                let (id, by) = match pending.part {
+                    Part::Debit(id) => (id, -1),
+                    Part::Credit(id) => (id, 1),
+                };
+                change(&mut txn, id, if by < 0 { rules.rows.div_ceil(2) } else { rules.rows / 2 }.max(1), by);
+                txn.insert(&Insert::into("outcomes").set("position", pending.position as i64), None).expect("the outcome");
+                let committed = txn.commit_start().expect("a part").expect("something written");
+                counts.commits.fetch_add(1, Ordering::Relaxed);
+                let _ = sync.send((committed, Then::Outcomes(vec![pending.coordinator])));
+                continue;
+            }
+        }
         // Ready for an entry once every one before it here can run at
         // once: its other shard has said it is ready for it too.
         for pending in entries.iter_mut() {
@@ -556,16 +578,17 @@ pub fn order_bench() {
     let clients: usize = setting("BENCH_ORDER_CLIENTS", 512).max(1);
     let seconds: u64 = setting("BENCH_ORDER_SECONDS", 10).max(1);
     let hop = Duration::from_micros(setting("BENCH_ORDER_HOP_US", 0));
-    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2), first: setting("BENCH_ORDER_FIRST", 0u8) != 0 };
+    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2), first: setting("BENCH_ORDER_FIRST", 0u8) != 0, votes: setting("BENCH_ORDER_VOTES", 1u8) != 0 };
     let shares: Vec<u32> = std::env::var("BENCH_ORDER_SHARES").unwrap_or_else(|_| "0,1,5,11,25,50".to_string()).split(',').filter_map(|s| s.trim().parse().ok()).filter(|s| *s <= 100).collect();
     let dir = std::env::var("BENCH_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("database-bench-order-{}", std::process::id()));
     println!(
-        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}, entries {}\n",
+        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}, entries {}{}\n",
         rules.rows,
         hop.as_micros(),
         rules.group,
         if rules.vote_sync { "on disk before they are sent" } else { "sent at once" },
-        if rules.first { "ahead of waiting commits" } else { "in their place among waiting commits" }
+        if rules.first { "ahead of waiting commits" } else { "in their place among waiting commits" },
+        if rules.votes { "" } else { ", and no votes: each shard decides alone" }
     );
     println!("| Across shards | Transfers a second | Commits a second, each shard | On one shard: median, 99th | Across: median, 99th | Turn held for entries |");
     println!("|---:|---:|---:|---:|---:|---:|");
