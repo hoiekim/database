@@ -488,13 +488,14 @@ fn percentile(times: &mut [Duration], part: usize) -> String {
 }
 
 /// `bench --order`: transfers on `BENCH_ORDER_SHARDS` shards (4) from
-/// `BENCH_ORDER_CLIENTS` clients (32), for `BENCH_ORDER_SECONDS` (10) at
+/// `BENCH_ORDER_CLIENTS` clients (512: enough that the shards, not the
+/// clients waiting for their answers, set the rate), for `BENCH_ORDER_SECONDS` (10) at
 /// each share across shards in `BENCH_ORDER_SHARES` (percent:
 /// 0,1,5,11,25,50), messages between servers taking `BENCH_ORDER_HOP_US`
 /// (0) one way.
 pub fn order_bench() {
     let shards: usize = setting("BENCH_ORDER_SHARDS", 4).max(1);
-    let clients: usize = setting("BENCH_ORDER_CLIENTS", 32).max(1);
+    let clients: usize = setting("BENCH_ORDER_CLIENTS", 512).max(1);
     let seconds: u64 = setting("BENCH_ORDER_SECONDS", 10).max(1);
     let hop = Duration::from_micros(setting("BENCH_ORDER_HOP_US", 0));
     let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0 };
