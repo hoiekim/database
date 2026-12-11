@@ -797,7 +797,7 @@ fn attach(txn: &mut WriteTxn, wait: Duration) -> DbResult<bool> {
 fn replay(txn: &mut WriteTxn, steps: &mut [Step], deadline: Option<Instant>, since: Option<&Written>, counts: &[AtomicU64; 2]) -> DbResult<()> {
     for step in steps {
         if let (Some(since), Request::Query(q), Ok(_), true) = (since, &*step.stmt.request, &step.outcome, step.drawn.is_empty()) {
-            if let Some((table, ranges)) = txn.primary_ranges(q, &step.stmt.params) {
+            if let Some((table, ranges)) = txn.primary_ranges(q, &mut step.stmt.params) {
                 if ranges.iter().all(|(start, end)| !since.touches(table, start.as_deref(), end.as_deref()) && !txn.has_written_in(table, start.as_deref(), end.as_deref())) {
                     counts[0].fetch_add(1, Ordering::Relaxed);
                     continue;

@@ -90,14 +90,17 @@ use crate::write::Tx;
 /// How many commits `Database::written_since` remembers.
 const RECENT: usize = 4096;
 
-/// Primary keys of rows written, by table, sorted.
-pub struct Written(Vec<(u32, Vec<u8>)>);
+/// The primary keys of the rows some commits wrote: for each commit, by
+/// table and key, sorted.
+pub struct Written(Vec<Arc<Vec<(u32, Vec<u8>)>>>);
 
 impl Written {
     /// Whether a key of `table` from `start` up to `end` is among them.
     pub fn touches(&self, table: u32, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
-        let from = self.0.partition_point(|(t, k)| (*t, k.as_slice()) < (table, start.unwrap_or(&[])));
-        self.0[from..].first().is_some_and(|(t, k)| *t == table && end.is_none_or(|end| k.as_slice() < end))
+        self.0.iter().any(|keys| {
+            let from = keys.partition_point(|(t, k)| (*t, k.as_slice()) < (table, start.unwrap_or(&[])));
+            keys[from..].first().is_some_and(|(t, k)| *t == table && end.is_none_or(|end| k.as_slice() < end))
+        })
     }
 }
 
@@ -767,7 +770,7 @@ impl Database {
         if base + 1 < first {
             return None;
         }
-        let mut keys = Vec::new();
+        let mut commits = Vec::new();
         let mut next = base + 1;
         for (version, written) in recent.iter().skip((base + 1 - first) as usize) {
             if *version > upto {
@@ -778,14 +781,12 @@ impl Database {
                 return None;
             }
             next += 1;
-            keys.extend(written.as_ref()?.iter().cloned());
+            commits.push(written.as_ref()?.clone());
         }
         if next != upto + 1 {
             return None;
         }
-        keys.sort_unstable();
-        keys.dedup();
-        Some(Written(keys))
+        Some(Written(commits))
     }
 
     pub fn latest_version(&self) -> u64 {
@@ -1796,11 +1797,11 @@ impl WriteTxn {
 
     /// What `q`, given `params`, reads, where that is ranges of one
     /// table's primary keys alone: see `exec::primary_ranges`.
-    pub fn primary_ranges(&mut self, q: &Query, params: &[Value]) -> Option<(u32, Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>)> {
+    pub fn primary_ranges(&mut self, q: &Query, params: &mut Vec<Value>) -> Option<(u32, Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>)> {
         let tx = self.tx().ok()?;
-        let given = std::mem::replace(&mut tx.params, params.to_vec());
+        std::mem::swap(&mut tx.params, params);
         let ranges = exec::primary_ranges(&tx.ctx(), q);
-        tx.params = given;
+        std::mem::swap(&mut tx.params, params);
         ranges
     }
 
@@ -2093,7 +2094,12 @@ impl WriteTxn {
                 if recent.len() == RECENT {
                     recent.pop_front();
                 }
-                recent.push_back((version, (!opaque).then(|| Arc::new(written))));
+                recent.push_back((version, (!opaque).then(|| {
+                    let mut written = written;
+                    written.sort_unstable();
+                    written.dedup();
+                    Arc::new(written)
+                })));
             }
             *db.last_commit.lock().unwrap() = Instant::now();
             db.commits.fetch_add(1, Ordering::Relaxed);
