@@ -87,6 +87,20 @@ use crate::vfs::Vfs;
 use crate::wal::{self, Wal};
 use crate::write::Tx;
 
+/// How many commits `Database::written_since` remembers.
+const RECENT: usize = 4096;
+
+/// Primary keys of rows written, by table, sorted.
+pub struct Written(Vec<(u32, Vec<u8>)>);
+
+impl Written {
+    /// Whether a key of `table` from `start` up to `end` is among them.
+    pub fn touches(&self, table: u32, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+        let from = self.0.partition_point(|(t, k)| (*t, k.as_slice()) < (table, start.unwrap_or(&[])));
+        self.0[from..].first().is_some_and(|(t, k)| *t == table && end.is_none_or(|end| k.as_slice() < end))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Whether a commit waits for the disk before it is acknowledged.
@@ -154,6 +168,10 @@ pub struct Database {
     /// The newest committed version, durable or not: what the next
     /// writer builds on.
     latest: Mutex<Arc<Snapshot>>,
+    /// What each of the newest commits wrote, by version, oldest first:
+    /// the primary keys of its rows, or `None` for one that did more than
+    /// write rows. At most `RECENT` of them.
+    recent: Mutex<VecDeque<(u64, Option<Arc<Vec<(u32, Vec<u8>)>>>)>>,
     /// The newest durable version: what readers see.
     published: Mutex<Arc<Snapshot>>,
     /// Its number, for a reader to compare, without the lock, with the
@@ -514,6 +532,7 @@ impl Database {
             writing: Mutex::new((false, 0)),
             write_free: Condvar::new(),
             latest: Mutex::new(snapshot.clone()),
+            recent: Mutex::new(VecDeque::new()),
             published_version: AtomicU64::new(snapshot.version),
             published: Mutex::new(snapshot),
             pending: Mutex::new(VecDeque::new()),
@@ -738,6 +757,37 @@ impl Database {
     }
 
     /// The newest committed version, durable or not.
+    /// The primary keys every commit after `base` up to `upto` wrote,
+    /// sorted by table and key. `None` if one of them did more than write
+    /// rows, or is no longer remembered: then what they changed is not
+    /// known.
+    pub fn written_since(&self, base: u64, upto: u64) -> Option<Written> {
+        let recent = self.recent.lock().unwrap();
+        let first = recent.front()?.0;
+        if base + 1 < first {
+            return None;
+        }
+        let mut keys = Vec::new();
+        let mut next = base + 1;
+        for (version, written) in recent.iter().skip((base + 1 - first) as usize) {
+            if *version > upto {
+                break;
+            }
+            // A version made otherwise than by a commit here: unknown.
+            if *version != next {
+                return None;
+            }
+            next += 1;
+            keys.extend(written.as_ref()?.iter().cloned());
+        }
+        if next != upto + 1 {
+            return None;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Some(Written(keys))
+    }
+
     pub fn latest_version(&self) -> u64 {
         self.latest.lock().unwrap().version
     }
@@ -1738,6 +1788,28 @@ impl WriteTxn {
         result
     }
 
+    /// The primary keys written by the commits after `since` up to the
+    /// version this transaction builds on: see `Database::written_since`.
+    pub fn written_since(&self, since: u64) -> Option<Written> {
+        self.db.written_since(since, self.base)
+    }
+
+    /// What `q`, given `params`, reads, where that is ranges of one
+    /// table's primary keys alone: see `exec::primary_ranges`.
+    pub fn primary_ranges(&mut self, q: &Query, params: &[Value]) -> Option<(u32, Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>)> {
+        let tx = self.tx().ok()?;
+        let given = std::mem::replace(&mut tx.params, params.to_vec());
+        let ranges = exec::primary_ranges(&tx.ctx(), q);
+        tx.params = given;
+        ranges
+    }
+
+    /// Whether this transaction has written a row of `table` with a key
+    /// from `start` up to `end`.
+    pub fn has_written_in(&self, table: u32, start: Option<&[u8]>, end: Option<&[u8]>) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.written.iter().any(|(t, k)| *t == table && start.is_none_or(|s| k.as_slice() >= s) && end.is_none_or(|e| k.as_slice() < e)))
+    }
+
     pub fn query(&mut self, q: &Query, deadline: Option<Instant>) -> Result<RowSet> {
         // A failed read changes nothing, but the caller may have acted on
         // an assumption it broke: fail the transaction as a write would.
@@ -1997,7 +2069,7 @@ impl WriteTxn {
             return Ok(None);
         }
         let version = self.base + 1;
-        let Tx { writer, catalog, log, .. } = tx;
+        let Tx { writer, catalog, log, written, opaque, .. } = tx;
         let left_due = writer.left_due();
         {
             // From the record in the log to the version the next writer
@@ -2016,6 +2088,13 @@ impl WriteTxn {
             let snapshot = Arc::new(Snapshot { version, catalog: Arc::new(catalog) });
             db.pending.lock().unwrap().push_back(snapshot.clone());
             *db.latest.lock().unwrap() = snapshot;
+            {
+                let mut recent = db.recent.lock().unwrap();
+                if recent.len() == RECENT {
+                    recent.pop_front();
+                }
+                recent.push_back((version, (!opaque).then(|| Arc::new(written))));
+            }
             *db.last_commit.lock().unwrap() = Instant::now();
             db.commits.fetch_add(1, Ordering::Relaxed);
             if db.commits_since_checkpoint.fetch_add(1, Ordering::Relaxed) == 0 {

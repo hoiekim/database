@@ -263,6 +263,9 @@ pub(crate) struct State {
     /// run again on a newer version and answered the same; or they were
     /// run again and did not, and so failed with a conflict.
     pub forks: [AtomicU64; 3],
+    /// The statements of forks run again: left out, because they read
+    /// only rows that no commit since the fork began had written; and run.
+    pub fork_steps: [AtomicU64; 2],
 }
 
 impl State {
@@ -346,6 +349,7 @@ impl State {
             rest: Arc::default(),
             gates: Mutex::new(HashMap::new()),
             forks: Default::default(),
+            fork_steps: Default::default(),
         }
     }
 }

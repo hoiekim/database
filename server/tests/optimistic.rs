@@ -623,3 +623,89 @@ async fn a_counter_gives_each_number_once_whoever_asks() -> DbResult<()> {
     assert!(db.insert(note("next")).await?.one()?.get::<i64>("n")? > *told.last().unwrap());
     Ok(())
 }
+
+/// How the statements of transactions run again went so far: left out,
+/// because nothing they read had been written since; and run.
+async fn statements_run_again(db: &Client) -> (u64, u64) {
+    let stats = db.admin().stats().await.unwrap();
+    let line = stats
+        .lines()
+        .find(|l| l.starts_with("statements of optimistic transactions run again:"))
+        .unwrap_or_else(|| panic!("no line about statements run again in {stats:?}"));
+    let numbers: Vec<u64> = line
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().unwrap())
+        .collect();
+    (numbers[0], numbers[1])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_again_it_leaves_out_what_read_rows_nobody_wrote_since() -> DbResult<()> {
+    let (_server, db) = fresh().await;
+    counters(&db).await?;
+    let tx = db.begin_optimistic().await?;
+    let a = n(&tx, "a").await?;
+    tx.update(Update::table("counters").key(["a"]).set("n", a + 1))
+        .await?;
+    db.update(Update::table("counters").key(["b"]).set("n", 40))
+        .await?;
+    tx.commit().await?;
+    assert_eq!((n(&db, "a").await?, n(&db, "b").await?), (1, 40));
+    assert_eq!(commits(&db).await, (0, 1, 0));
+    // The read of "a" was left out; the update was run.
+    assert_eq!(statements_run_again(&db).await, (1, 1));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_put_in_a_range_it_read_makes_it_conflict() -> DbResult<()> {
+    let (_server, db) = fresh().await;
+    counters(&db).await?;
+    let names = || Query::table("counters").range(KeyRange::new(Bound::Included(vec![val("c")]), Bound::Excluded(vec![val("d")])));
+    let tx = db.begin_optimistic().await?;
+    assert!(tx.query(names()).await?.is_empty(), "no counter starts with c");
+    tx.insert(Insert::into("counters").set("name", "none-with-c").set("n", 1))
+        .await?;
+    db.insert(Insert::into("counters").set("name", "c1").set("n", 1))
+        .await?;
+    assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::Conflict);
+    assert!(db.get("counters", ["none-with-c"]).await?.is_none());
+    assert_eq!(statements_run_again(&db).await, (0, 1), "the range was read again");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_it_wrote_from_another_is_read_again() -> DbResult<()> {
+    let (_server, db) = fresh().await;
+    counters(&db).await?;
+    // "a" is made from "b", with nothing told of either; then "a" is read.
+    let tx = db.begin_optimistic().await?;
+    let from_b = scalar(Query::table("counters").key(["b"]).columns(["n"]));
+    tx.update(Update::table("counters").key(["a"]).set("n", from_b))
+        .await?;
+    assert_eq!(n(&tx, "a").await?, 0);
+    // "b" changes: run again, the update makes "a" 5, and the read of "a"
+    // (which no commit wrote) would say 5, not the 0 it said.
+    db.update(Update::table("counters").key(["b"]).set("n", 5))
+        .await?;
+    assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(n(&db, "a").await?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn beside_a_change_of_schema_it_is_all_run_again() -> DbResult<()> {
+    let (_server, db) = fresh().await;
+    counters(&db).await?;
+    let tx = db.begin_optimistic().await?;
+    let a = n(&tx, "a").await?;
+    tx.update(Update::table("counters").key(["a"]).set("n", a + 1))
+        .await?;
+    db.create_table(TableDef::new("other").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]))
+        .await?;
+    tx.commit().await?;
+    assert_eq!(n(&db, "a").await?, 1);
+    assert_eq!(statements_run_again(&db).await, (0, 2));
+    Ok(())
+}

@@ -30,11 +30,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hasher;
 use std::io::Write;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use database_engine::db::{Database, ReadTxn, WriteTxn};
+use database_engine::db::{Database, ReadTxn, WriteTxn, Written};
 use database_engine::dump::{self, Restore};
 use database_engine::eval::{Chosen, Drawn, Read};
 use database_protocol::error::{DbError, DbResult, ErrorCode};
@@ -789,8 +789,22 @@ fn attach(txn: &mut WriteTxn, wait: Duration) -> DbResult<bool> {
 /// Runs a fork's requests again in `txn`, which is to stand for it.
 /// Fails with `Conflict` if one answers otherwise than the fork's owner
 /// was told.
-fn replay(txn: &mut WriteTxn, steps: &mut [Step], deadline: Option<Instant>) -> DbResult<()> {
+///
+/// `since` is what the commits after the fork began wrote, where that is
+/// known. A query that reads ranges of primary keys none of them wrote,
+/// nor this run so far, would read what it read before: it is not run
+/// again.
+fn replay(txn: &mut WriteTxn, steps: &mut [Step], deadline: Option<Instant>, since: Option<&Written>, counts: &[AtomicU64; 2]) -> DbResult<()> {
     for step in steps {
+        if let (Some(since), Request::Query(q), Ok(_), true) = (since, &*step.stmt.request, &step.outcome, step.drawn.is_empty()) {
+            if let Some((table, ranges)) = txn.primary_ranges(q, &step.stmt.params) {
+                if ranges.iter().all(|(start, end)| !since.touches(table, start.as_deref(), end.as_deref()) && !txn.has_written_in(table, start.as_deref(), end.as_deref())) {
+                    counts[0].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+        }
+        counts[1].fetch_add(1, Ordering::Relaxed);
         txn.give(&step.drawn);
         let outcome = run_write(txn, &mut step.stmt, deadline);
         txn.take_drawn();
@@ -978,7 +992,7 @@ fn commit_fork(
     fork: Fork,
     deadline: Option<Instant>,
 ) -> (DbResult<()>, u64, Read) {
-    let (outcome, how) = commit_fork_as(db, fork, deadline);
+    let (outcome, how) = commit_fork_as(db, fork, deadline, &state.fork_steps);
     if let Some(how) = how {
         state.forks[how].fetch_add(1, Ordering::Relaxed);
     }
@@ -994,8 +1008,9 @@ fn commit_fork_as(
     db: &As,
     fork: Fork,
     deadline: Option<Instant>,
+    counts: &[AtomicU64; 2],
 ) -> ((DbResult<()>, u64, Read), Option<usize>) {
-    let (outcome, how) = commit_fork_how(db, fork, deadline);
+    let (outcome, how) = commit_fork_how(db, fork, deadline, counts);
     let how = match (&outcome.0, how) {
         (Ok(()), how) => Some(how),
         (Err(e), _) if e.code == ErrorCode::Conflict => Some(IN_CONFLICT),
@@ -1008,6 +1023,7 @@ fn commit_fork_how(
     db: &As,
     fork: Fork,
     deadline: Option<Instant>,
+    counts: &[AtomicU64; 2],
 ) -> ((DbResult<()>, u64, Read), usize) {
     let Fork {
         mut txn,
@@ -1029,7 +1045,7 @@ fn commit_fork_how(
         }
         Ok(false) => {}
     }
-    let now = txn.now();
+    let (now, began) = (txn.now(), txn.base());
     drop(txn);
     let mut again = match begin_write(db, wait, false) {
         Ok(txn) => txn,
@@ -1037,7 +1053,8 @@ fn commit_fork_how(
     };
     again.set_now(now);
     let base = again.base();
-    let replayed = replay(&mut again, &mut steps, deadline);
+    let since = again.written_since(began);
+    let replayed = replay(&mut again, &mut steps, deadline, since.as_ref(), counts);
     // Run again, the commit read what its statements read once more.
     let read = again.take_read();
     let outcome = match replayed {
@@ -1908,6 +1925,7 @@ impl Session {
     ) -> DbResult<(Box<WriteTxn>, Turn)> {
         let db = self.database()?;
         let wait = fork.wait;
+        let state = self.state.clone();
         let turn = self.turn(wait).await?;
         // From here on it shows its owner the newest version, which must
         // be on disk first.
@@ -1917,11 +1935,12 @@ impl Session {
             if attach(&mut txn, wait)? {
                 return Ok(txn);
             }
-            let now = txn.now();
+            let (now, began) = (txn.now(), txn.base());
             drop(txn);
             let mut again = begin_write(&db, wait, true)?;
             again.set_now(now);
-            replay(&mut again, &mut steps, deadline)?;
+            let since = again.written_since(began);
+            replay(&mut again, &mut steps, deadline, since.as_ref(), &state.fork_steps)?;
             // What running it again read was counted when each statement
             // first ran: it is not the next statement's to report.
             again.take_read();
@@ -2201,6 +2220,7 @@ impl Session {
                 }
                 let forks = |how: usize| state.forks[how].load(Ordering::Relaxed);
                 report.push_str(&format!("optimistic transactions: {} committed as they stood, {} run again, {} in conflict\n", forks(AS_IT_STOOD), forks(RUN_AGAIN), forks(IN_CONFLICT)));
+                report.push_str(&format!("statements of optimistic transactions run again: {} left out, nothing they read having been written since; {} run\n", state.fork_steps[0].load(Ordering::Relaxed), state.fork_steps[1].load(Ordering::Relaxed)));
                 report.push_str(&format!("requests: {}\n", state.requests.load(Ordering::Relaxed)));
                 Ok(vec![Response::Text(report)])
             }

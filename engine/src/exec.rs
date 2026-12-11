@@ -204,6 +204,39 @@ fn walk_range(
     Ok(true)
 }
 
+/// What a query reads, where that is no more than ranges of one table's
+/// primary keys: the table's id and each range as the bytes it starts at
+/// and those it ends before. `None` for a query that reads anything else
+/// (an index, a join, a subquery, a search, a tree), or whose bounds
+/// cannot be worked out without a row.
+pub fn primary_ranges(ctx: &Ctx, q: &Query) -> Option<(u32, Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>)> {
+    let Access::Primary { ranges, .. } = &q.access else { return None };
+    if !q.joins.is_empty() || q.unnest.is_some() {
+        return None;
+    }
+    let mut reads_more = false;
+    let mut look = |e: &Expr| e.visit(&mut |e| reads_more |= matches!(e, Expr::Subquery(..)));
+    q.filter.iter().chain(&q.having).chain(&q.group_by).chain(q.order_by.iter().map(|o| &o.expr)).chain(q.select.iter().map(|s| &s.expr)).for_each(&mut look);
+    for range in ranges {
+        for bound in [&range.lower, &range.upper] {
+            if let Bound::Included(exprs) | Bound::Excluded(exprs) = bound {
+                exprs.iter().for_each(&mut look);
+            }
+        }
+    }
+    if reads_more {
+        return None;
+    }
+    let table = ctx.catalog.table(&q.table).ok()?;
+    let mut bytes = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(range) = range_bytes(ctx, &Scope::default(), range, pk_parts(table)).ok()? {
+            bytes.push(range);
+        }
+    }
+    Some((table.id, bytes))
+}
+
 /// Where the primary key starts in an index entry's key.
 pub fn entry_pk<'k>(key: &'k [u8], value: &[u8]) -> Result<&'k [u8]> {
     let mut pos = 0;

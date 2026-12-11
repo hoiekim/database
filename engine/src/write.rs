@@ -88,6 +88,12 @@ pub struct Tx {
     /// rights. `None` for the database's own password, for replaying the
     /// log and for loading a dump: nothing is refused then.
     role: Option<Arc<Role>>,
+    /// The primary keys of the rows it wrote, by table: what a fork that
+    /// commits after it is checked against (see `Database::written_since`).
+    pub written: Vec<(u32, Vec<u8>)>,
+    /// It did something other than write rows (changed the schema, a
+    /// role, a right): what it changed is not in `written`.
+    pub opaque: bool,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -374,7 +380,7 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, written: Vec::new(), opaque: false }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
@@ -506,6 +512,7 @@ impl Tx {
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
         let moved = row::fitted(&mut self.writer, stored, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i), ready)?;
         let (root, existed) = btree::put(&mut self.writer, table.root, &pk, moved.raw.as_deref().unwrap_or(stored.raw()))?;
+        self.written.push((table.id, pk.clone()));
         if existed {
             return Err(Error::corrupt(format!("a row of table {name:?} was inserted over another")));
         }
@@ -630,6 +637,7 @@ impl Tx {
         }
         let moved = row::fitted(&mut self.writer, new, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i), &[])?;
         let root = btree::put(&mut self.writer, table.root, pk, moved.raw.as_deref().unwrap_or(new.raw()))?.0;
+        self.written.push((table.id, pk.to_vec()));
         let mut index_roots = table.index_roots.clone();
         for ((i, before), after) in touched.iter().zip(&before).zip(&after) {
             for entry in before {
@@ -710,6 +718,7 @@ impl Tx {
             blobs = blob::free(&mut self.writer, blobs, b.id, b.stored())?;
         }
         let root = btree::delete(&mut self.writer, table.root, pk)?.0;
+        self.written.push((table.id, pk.to_vec()));
         if self.logging && !table.volatile {
             self.log.u8(OP_DELETE);
             self.log.u32(table.id);
@@ -1375,6 +1384,9 @@ impl Tx {
     // ----------------------------------------------------------- schema
 
     fn log_op(&mut self, op: u8, write: impl FnOnce(&mut Encoder)) {
+        if !matches!(op, OP_INSERT | OP_UPDATE | OP_DELETE | OP_INSERT_PACKED) {
+            self.opaque = true;
+        }
         if self.logging {
             self.log.u8(op);
             write(&mut self.log);
@@ -1384,6 +1396,7 @@ impl Tx {
     /// Runs a schema change as a statement: one the role it runs as must
     /// hold the right to.
     pub fn ddl(&mut self, ddl: &Ddl) -> Result<()> {
+        self.opaque = true;
         if let Some(role) = &self.role {
             match ddl {
                 // A table that is not there yet is no table to hold a
@@ -1517,6 +1530,7 @@ impl Tx {
 
     /// Puts a role in place as a dump holds it.
     pub fn restore_role(&mut self, role: Role) {
+        self.opaque = true;
         let name = role.name.clone();
         self.set_role_entry(&name, Some(role));
     }
@@ -1588,6 +1602,7 @@ impl Tx {
 
     /// Empties a table that need not survive a restart.
     pub fn truncate(&mut self, name: &str) -> Result<()> {
+        self.opaque = true;
         let table = self.table(name)?;
         self.destroy_tree(table.root)?;
         self.destroy_tree(table.blobs)?;
@@ -1602,6 +1617,7 @@ impl Tx {
     }
 
     fn change_meta(&mut self, name: &str, change: impl FnOnce(&mut TableMeta, &Catalog) -> Result<()>) -> Result<()> {
+        self.opaque = true;
         let mut meta = (*self.table(name)?.meta).clone();
         change(&mut meta, &self.catalog)?;
         self.table_mut(name).meta = Arc::new(meta);
@@ -1764,6 +1780,7 @@ impl Tx {
 
     /// Sets where a numbering column goes on from, never backwards.
     pub fn set_serial(&mut self, name: &str, column: &str, next: i64) -> Result<()> {
+        self.opaque = true;
         let i = self.table(name)?.col(column)?;
         let t = self.table_mut(name);
         t.serials[i] = t.serials[i].max(next);
