@@ -241,6 +241,10 @@ struct Rules {
     /// Rows each transaction writes (`BENCH_ORDER_WRITES`, 2): across
     /// shards, half on each.
     rows: usize,
+    /// Whether what concerns entries goes ahead of the commits waiting
+    /// for the turn (`BENCH_ORDER_FIRST`, 0): otherwise each waits its
+    /// place.
+    first: bool,
 }
 
 /// An entry a shard has been sent and has not yet run.
@@ -260,6 +264,7 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
     let mut ready: HashSet<u64> = HashSet::new();
     let mut votes: HashSet<u64> = HashSet::new();
     let mut set_aside: VecDeque<Message> = VecDeque::new();
+    let mut locals: VecDeque<Message> = VecDeque::new();
     loop {
         // Ready for an entry once every one before it here can run at
         // once: its other shard has said it is ready for it too.
@@ -323,12 +328,40 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
             let _ = sync.send((outcome, Then::Outcomes(group.into_iter().map(|p| p.coordinator).collect())));
             continue;
         }
-        let message = match set_aside.pop_front() {
-            Some(message) => message,
-            None => match inbox.recv() {
-                Ok(message) => message,
-                Err(_) => return,
-            },
+        let message = if rules.first {
+            // Whatever has come is looked at now: what is about entries
+            // at once, the commits of this shard alone after.
+            let mut about_entries = false;
+            let waiting: Vec<Message> = set_aside.drain(..).chain(inbox.try_iter()).collect();
+            for message in waiting {
+                match message {
+                    Message::Local { .. } => locals.push_back(message),
+                    other => {
+                        about_entries = true;
+                        if !note(other, &mut entries, &mut ready, &mut votes) {
+                            return;
+                        }
+                    }
+                }
+            }
+            if about_entries {
+                continue;
+            }
+            match locals.pop_front() {
+                Some(message) => message,
+                None => match inbox.recv() {
+                    Ok(message) => message,
+                    Err(_) => return,
+                },
+            }
+        } else {
+            match set_aside.pop_front() {
+                Some(message) => message,
+                None => match inbox.recv() {
+                    Ok(message) => message,
+                    Err(_) => return,
+                },
+            }
         };
         match message {
             Message::Local { from, to, answer } => {
@@ -336,17 +369,30 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
                 counts.commits.fetch_add(1, Ordering::Relaxed);
                 let _ = sync.send((committed, Then::Client(answer)));
             }
-            Message::Entry { position, part, peer, coordinator } => entries.push_back(Pending { position, part, peer, coordinator, announced: false }),
-            Message::Ready { position } => {
-                ready.insert(position);
+            other => {
+                if !note(other, &mut entries, &mut ready, &mut votes) {
+                    return;
+                }
             }
-            Message::Vote { position } => {
-                votes.insert(position);
-            }
-            Message::Stop => return,
         }
         let _ = me;
     }
+}
+
+/// Takes note of a message about entries. False for `Stop`.
+fn note(message: Message, entries: &mut VecDeque<Pending>, ready: &mut HashSet<u64>, votes: &mut HashSet<u64>) -> bool {
+    match message {
+        Message::Entry { position, part, peer, coordinator } => entries.push_back(Pending { position, part, peer, coordinator, announced: false }),
+        Message::Ready { position } => {
+            ready.insert(position);
+        }
+        Message::Vote { position } => {
+            votes.insert(position);
+        }
+        Message::Local { .. } => unreachable!("a commit of this shard's alone is no note"),
+        Message::Stop => return false,
+    }
+    true
 }
 
 /// A transfer across two shards, for the order.
@@ -510,15 +556,16 @@ pub fn order_bench() {
     let clients: usize = setting("BENCH_ORDER_CLIENTS", 512).max(1);
     let seconds: u64 = setting("BENCH_ORDER_SECONDS", 10).max(1);
     let hop = Duration::from_micros(setting("BENCH_ORDER_HOP_US", 0));
-    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2) };
+    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2), first: setting("BENCH_ORDER_FIRST", 0u8) != 0 };
     let shares: Vec<u32> = std::env::var("BENCH_ORDER_SHARES").unwrap_or_else(|_| "0,1,5,11,25,50".to_string()).split(',').filter_map(|s| s.trim().parse().ok()).filter(|s| *s <= 100).collect();
     let dir = std::env::var("BENCH_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("database-bench-order-{}", std::process::id()));
     println!(
-        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}\n",
+        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}, entries {}\n",
         rules.rows,
         hop.as_micros(),
         rules.group,
-        if rules.vote_sync { "on disk before they are sent" } else { "sent at once" }
+        if rules.vote_sync { "on disk before they are sent" } else { "sent at once" },
+        if rules.first { "ahead of waiting commits" } else { "in their place among waiting commits" }
     );
     println!("| Across shards | Transfers a second | Commits a second, each shard | On one shard: median, 99th | Across: median, 99th | Turn held for entries |");
     println!("|---:|---:|---:|---:|---:|---:|");
