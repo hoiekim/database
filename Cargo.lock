@@ -146,6 +146,8 @@ version = "0.1.6"
 dependencies = [
  "hoie-database",
  "hoie-database-client",
+ "hoie-database-engine",
+ "hoie-database-protocol",
  "rusqlite",
  "serde_json",
  "tokio",

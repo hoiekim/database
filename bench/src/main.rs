@@ -48,6 +48,7 @@ mod documents;
 mod family;
 mod http;
 mod limits;
+mod order;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod standard;
@@ -2103,6 +2104,8 @@ struct CliArgs {
     connections: bool,
     /// `--tpcc` or `--ycsb`: that workload instead of the others.
     tpcc: bool,
+    /// `--order`: the model of transfers across shards (`order.rs`).
+    order: bool,
     ycsb: bool,
     json: Option<PathBuf>,
     workloads: Vec<String>,
@@ -2113,7 +2116,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut binary = PathBuf::from("target/release/database");
     let mut cluster_binary = None;
     let mut connections = false;
-    let (mut tpcc, mut ycsb) = (false, false);
+    let (mut tpcc, mut ycsb, mut order) = (false, false, false);
     let mut json = None;
     let mut workloads = Vec::new();
     let mut i = 0;
@@ -2150,6 +2153,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 ycsb = true;
                 i += 1;
             }
+            "--order" => {
+                order = true;
+                i += 1;
+            }
             "--json" => {
                 let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--json expects a file path".to_string())?;
                 json = Some(PathBuf::from(value));
@@ -2169,7 +2176,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if tpcc && ycsb {
         return Err("--tpcc and --ycsb are run one at a time".to_string());
     }
-    Ok(CliArgs { only, binary, cluster_binary, connections, tpcc, ycsb, json, workloads })
+    Ok(CliArgs { only, binary, cluster_binary, connections, tpcc, order, ycsb, json, workloads })
 }
 
 /// What `--only` may name.
@@ -2204,6 +2211,9 @@ async fn bench() {
     };
     if cli.connections {
         return connections::connections(&cli.binary).await;
+    }
+    if cli.order {
+        return tokio::task::spawn_blocking(order::order_bench).await.unwrap();
     }
     if cli.tpcc || cli.ycsb {
         let cluster_binary = cli.cluster_binary.clone().unwrap_or_else(|| cli.binary.clone());
