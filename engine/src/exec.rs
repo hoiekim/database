@@ -476,6 +476,9 @@ fn walk_tree(
     let child_index = match (direction, index) {
         (Direction::Down, Some(name)) => {
             let i = table.index(name)?;
+            if !matches!(table.indexes[i].def.kind, IndexKind::Ordered) {
+                return Err(invalid(format!("index {name:?} is not an ordered index: a tree walk reads an entry per row")));
+            }
             let first = table.indexes[i].def.keys.first();
             if !matches!(first, Some(key) if key.expr == Expr::Column(None, parent.to_string()) && !key.each && !key.desc) {
                 return Err(invalid(format!("the first key of index {name:?} must be the column {parent:?}")));
@@ -688,7 +691,10 @@ fn join_level(ctx: &Ctx, q: &Query, level: usize, scope: &Scope, base: &Hit, sto
     }
     if matches == 0 && join.kind == JoinKind::Left && !stopped.get() {
         let table = table_of(ctx, &inner.table)?;
-        let frame = [Frame { alias: inner.alias.as_deref().unwrap_or(&table.name), table, row: None }];
+        // Padded as the rows it would have given: a summary index's are
+        // its groups.
+        let shown = rows_table(table, &inner.access);
+        let frame = [Frame { alias: inner.alias.as_deref().unwrap_or(&table.name), table: shown, row: None }];
         let padded = Scope { frames: &frame, outer: Some(scope), ..Scope::default() };
         join_level(ctx, q, level + 1, &padded, base, stopped, f)?;
     }

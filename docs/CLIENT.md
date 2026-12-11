@@ -531,7 +531,9 @@ let accounts = db.query(Query::table("mails")
 - Groups are told apart as an index's keys are: a key that is a column
   has the column's type, and an expression key that gives an integer
   for one row and an equal decimal for another makes two groups, where
-  `group_by` would make one.
+  `group_by` would make one. Values that are one key (a decimal 1.50
+  and 1.5, a float -0.0 and 0.0) are one group, which shows the value of
+  the first row counted in it, even after that row has gone.
 - Ties: two groups whose sort keys are equal come in the summary's key
   order, where over rows they come in the order the rows were met. Name
   a second sort key where the order matters.

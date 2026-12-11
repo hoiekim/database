@@ -479,8 +479,6 @@ impl Tx {
 
     // ------------------------------------------------------ row changes
 
-    /// Stores a new row. `values` holds one value per stored column, of
-    /// the column's type, and breaks no constraint.
     /// Takes a row's part out of summary index `i`, whose tree is at
     /// `root`, and counts its new part in: returns where the tree is now.
     fn count_in_summary(&mut self, table: &Table, i: usize, root: PageId, was: Option<&summary::Part>, now: Option<&summary::Part>, pk: &[u8]) -> Result<PageId> {
@@ -495,6 +493,8 @@ impl Tx {
         Ok(space.root)
     }
 
+    /// Stores a new row. `values` holds one value per stored column, of
+    /// the column's type, and breaks no constraint.
     pub fn apply_insert(&mut self, name: &str, values: &[Value]) -> Result<Vec<u8>> {
         let stored = Row::from_values(values);
         let pk = pk_of(&*self.table(name)?, values)?;

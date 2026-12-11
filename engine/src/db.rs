@@ -737,7 +737,6 @@ impl Database {
         self.store.too_many_dirty()
     }
 
-    /// The newest committed version, durable or not.
     /// Whether `index` of `table` is, in the newest version, a summary
     /// index: for `Explain` to say so.
     pub fn is_summary_index(&self, table: &str, index: &str) -> bool {
@@ -745,6 +744,7 @@ impl Database {
         latest.catalog.tables.get(table).and_then(|t| t.index(index).ok().map(|i| matches!(t.indexes[i].def.kind, database_protocol::schema::IndexKind::Summary { .. }))).unwrap_or(false)
     }
 
+    /// The newest committed version, durable or not.
     pub fn latest_version(&self) -> u64 {
         self.latest.lock().unwrap().version
     }

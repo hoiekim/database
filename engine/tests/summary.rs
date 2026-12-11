@@ -411,3 +411,47 @@ fn a_decimal_sum_answers_at_the_scale_of_the_decimals_still_in_it() {
     assert_eq!(format!("{}", total()[0]), "3.5");
     db.check().unwrap();
 }
+
+#[test]
+fn a_minimum_of_integers_and_decimals_is_by_value_and_the_next_best_too() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let def = table().index(IndexDef::new("x").on(["g"]).summary(["g"], [("least", min(call(Func::Coalesce, [col("d"), col("i")])))]));
+    let db = setup(&engine, def);
+    run(&db, |txn| {
+        txn.insert(&Insert::into("t").set("id", 1).set("g", 0).set("i", 10).set("flag", true), None).unwrap();
+        txn.insert(&Insert::into("t").set("id", 2).set("g", 0).set("d", Value::Decimal("1".parse().unwrap())).set("flag", true), None).unwrap();
+        txn.insert(&Insert::into("t").set("id", 3).set("g", 0).set("d", Value::Decimal("2".parse().unwrap())).set("flag", true), None).unwrap();
+    });
+    let least = || format!("{}", db.begin_read().query(&Query::table("t").index("x", KeyRange::all()).columns(["least"]), None).unwrap().rows[0][0]);
+    assert_eq!(least(), "1");
+    run(&db, |txn| {
+        txn.delete(&Delete::from("t").filter(col("id").eq(2)), None).unwrap();
+    });
+    // 2 is less than 10: members sort by value, not by kind.
+    assert_eq!(least(), "2");
+    db.check().unwrap();
+}
+
+#[test]
+fn groups_join_read_backwards_and_are_no_way_to_walk_a_tree() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let db = setup(&engine, table().index(IndexDef::new("by_g").on(["g"]).summary(["g"], [("n", count())])));
+    run(&db, |txn| {
+        for (id, g) in [(1, 1), (2, 1), (3, 3)] {
+            txn.insert(&Insert::into("t").set("id", id).set("g", g).set("flag", true), None).unwrap();
+        }
+    });
+    let txn = db.begin_read();
+    // A left join that finds no group pads with the group's columns.
+    let joined = Query::table("t").alias("a").whole().left_join(Query::table("t").alias("s").index("by_g", KeyRange::eq([col("a.id")]))).select("id", col("a.id")).select("n", col("s.n"));
+    let rows = txn.query(&joined, None).unwrap().rows;
+    assert_eq!(rows, [vec![Value::Int(1), Value::Int(2)], vec![Value::Int(2), Value::Null], vec![Value::Int(3), Value::Int(1)]]);
+    // Backwards, in the keys' order reversed.
+    let back = txn.query(&Query::table("t").index("by_g", KeyRange::all()).reverse().columns(["g"]), None).unwrap().rows;
+    assert_eq!(back, [vec![Value::Int(3)], vec![Value::Int(1)]]);
+    // Its entries are groups, not rows: no tree is walked through it.
+    let e = txn.query(&Query::table("t").descendants([[1]], "g", "by_g"), None).unwrap_err().into_db();
+    assert!(e.message.contains("not an ordered index"), "{}", e.message);
+}
