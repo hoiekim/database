@@ -551,8 +551,9 @@ let accounts = db.query(Query::table("mails")
   and 19 for each sum (989 for three counts and a maximum). Each other
   key takes about its own length from that, being held twice too: a
   uuid 17 bytes, an integer 5 to 10. The account list above, keyed by a
-  uuid user and an address with three counts and a maximum, takes
-  addresses of up to 972 bytes. A member, which holds its group's keys, its value and the
+  uuid user and an address with two counts and a maximum, takes
+  addresses of up to 977 bytes; the benchmark's (`bench/src/accounts.rs`),
+  with a third count, up to 972. A member, which holds its group's keys, its value and the
   row's primary key, is held to the 1,900 bytes of any key, and a write
   that brings a longer one is refused with `KeyTooLong` too.
 - What it costs is on the write: each row written changes the entries

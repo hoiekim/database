@@ -751,28 +751,34 @@ fn the_check_names_the_summary_index_whose_counts_of_scales_are_damaged() {
 }
 
 #[test]
-fn the_account_list_keyed_by_a_uuid_user_takes_addresses_of_972_bytes_and_not_973() {
-    let vfs = MemVfs::new();
-    let engine = open(&vfs);
-    let def = TableDef::new("t")
-        .column(ColumnDef::new("id", Type::Int))
-        .column(ColumnDef::new("user_id", Type::Uuid))
-        .column(ColumnDef::new("address", Type::Text))
-        .column(ColumnDef::new("read", Type::Bool))
-        .column(ColumnDef::new("saved", Type::Bool))
-        .column(ColumnDef::new("date", Type::Timestamp))
-        .primary_key(["id"])
-        .index(IndexDef::new("accounts").on(["user_id", "address"]).summary(
-            ["user_id", "address"],
-            [("count", count()), ("unread", count().filter(col("read").eq(false))), ("saved_count", count().filter(col("saved").eq(true))), ("latest", max(col("date")))],
-        ));
-    let db = setup(&engine, def);
-    let row = |id: i64, n: usize| Insert::into("t").set("id", id).set("user_id", Value::Uuid([7; 16])).set("address", "a".repeat(n)).set("read", false).set("saved", false).set("date", Value::Timestamp(1));
-    run(&db, |txn| {
-        txn.insert(&row(1, 972), None).unwrap();
-    });
-    let mut txn = db.begin_write(WAIT, false).unwrap();
-    let e = txn.insert(&row(2, 973), None).unwrap_err().into_db();
-    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
-    assert!(e.message.contains("lone text key") && e.message.contains("each other key takes about its own length"), "{}", e.message);
+fn the_account_lists_keyed_by_a_uuid_user_take_addresses_of_977_and_972_bytes_and_not_a_byte_more() {
+    // CLIENT.md's account list (two counts and a maximum), and the
+    // benchmark's (`bench/src/accounts.rs`, a third count, `saved_count`).
+    for (saved, longest) in [(false, 977), (true, 972)] {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs);
+        let mut totals = vec![("count", count()), ("unread", count().filter(col("read").eq(false)))];
+        if saved {
+            totals.push(("saved_count", count().filter(col("saved").eq(true))));
+        }
+        totals.push(("latest", max(col("date"))));
+        let def = TableDef::new("t")
+            .column(ColumnDef::new("id", Type::Int))
+            .column(ColumnDef::new("user_id", Type::Uuid))
+            .column(ColumnDef::new("address", Type::Text))
+            .column(ColumnDef::new("read", Type::Bool))
+            .column(ColumnDef::new("saved", Type::Bool))
+            .column(ColumnDef::new("date", Type::Timestamp))
+            .primary_key(["id"])
+            .index(IndexDef::new("accounts").on(["user_id", "address"]).summary(["user_id", "address"], totals));
+        let db = setup(&engine, def);
+        let row = |id: i64, n: usize| Insert::into("t").set("id", id).set("user_id", Value::Uuid([7; 16])).set("address", "a".repeat(n)).set("read", false).set("saved", false).set("date", Value::Timestamp(1));
+        run(&db, |txn| {
+            txn.insert(&row(1, longest), None).unwrap();
+        });
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        let e = txn.insert(&row(2, longest + 1), None).unwrap_err().into_db();
+        assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
+        assert!(e.message.contains("lone text key") && e.message.contains("each other key takes about its own length"), "{}", e.message);
+    }
 }
