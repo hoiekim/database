@@ -330,7 +330,7 @@ fn scan_groups(ctx: &Ctx, table: &Table, i: usize, ranges: &[KeyRange], reverse:
         let (start, end) = (within(start, crate::summary::GROUPS), within(end, crate::summary::GROUPS + 1));
         let done = walk_range(ctx, table.index_roots[i], Some(&start), Some(&end), reverse, &mut |key, value| {
             ctx.cost.entry();
-            let values = crate::summary::group_values(value, &specs)?;
+            let values = crate::summary::group_row(ctx, table, &specs, table.index_roots[i], key, value)?;
             on_hit(&Hit { pk: key, row: Row::from_values(&values), depth: None, rank: None })
         })?;
         if !done {

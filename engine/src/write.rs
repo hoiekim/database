@@ -484,12 +484,7 @@ impl Tx {
     fn count_in_summary(&mut self, table: &Table, i: usize, root: PageId, was: Option<&summary::Part>, now: Option<&summary::Part>, pk: &[u8]) -> Result<PageId> {
         let specs = summary::specs(table, i)?;
         let mut space = summary::InTree { pages: &mut self.writer, root };
-        if let Some(was) = was {
-            summary::remove(&mut space, &specs, was, pk)?;
-        }
-        if let Some(now) = now {
-            summary::add(&mut space, &specs, now, pk)?;
-        }
+        summary::change(&mut space, &table.indexes[i].def.name, &specs, was, now, pk)?;
         Ok(space.root)
     }
 
@@ -649,7 +644,15 @@ impl Tx {
                     // A row that adds the same to the same groups as it
                     // did leaves the index as it is.
                     let was = summary_part(&ctx, &table, *i, old)?;
-                    let now = summary_part(&ctx, &table, *i, new)?;
+                    // Where no column its keys or filter read changed, the
+                    // row is in the groups it was in: only what it gives
+                    // the totals is made again.
+                    let regrouped = table.indexes[*i].group_reads.iter().any(|c| changes.iter().any(|(ch, _)| ch == c));
+                    let now = match &was {
+                        Some(part) if !regrouped => Some(summary::Part { groups: part.groups.clone(), values: summary::values_of(&ctx, &table, *i, &summary::specs(&table, *i)?, new)? }),
+                        None if !regrouped => None,
+                        _ => summary_part(&ctx, &table, *i, new)?,
+                    };
                     let same = match (&was, &now) {
                         (Some(a), Some(b)) => a.same_as(b),
                         (None, None) => true,

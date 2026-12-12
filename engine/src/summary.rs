@@ -16,18 +16,21 @@
 //! The tree has two parts, told apart by the first byte of a key:
 //!
 //! ```text
-//! 00 <group key>                              -> the group: rows, keys, totals
+//! 00 <group key>                              -> the group: rows, keys, counts, sums
 //! 01 <total> <group key> <value key> <pk>     -> a member of a min or a max
 //! ```
 //!
-//! A count and a sum are added to and taken from. A minimum or a maximum
-//! is not something a value can be taken back from, so each keeps a
-//! member per row of the group, ordered by the value (descending for a
-//! maximum): when the row with the best value leaves, the next best is
-//! the group's first member. A read of the groups never passes through
-//! the members, which sort after them.
+//! A count and a sum are added to and taken from, in the group's entry.
+//! A minimum or a maximum is not something a value can be taken back
+//! from, and is not kept in the entry at all: each row of the group has a
+//! member, ordered by its value (descending for a maximum), and the best
+//! is the group's first member, read when the group is. A member holds
+//! the value itself when it is short, so that a read rarely needs the row
+//! it came from. So a group's entry never grows when a row leaves it, and
+//! a write that takes rows away is never refused for the size of what is
+//! left. A read of the groups never passes through the members, which
+//! sort after them.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use database_protocol::codec::{self, Reader, Writer};
@@ -40,7 +43,7 @@ use database_protocol::value::Value;
 use crate::btree::{self, Cursor, PagesMut};
 use crate::catalog::Table;
 use crate::error::{Error, Result};
-use crate::eval::{self, eval, holds, Ctx, Frame, Scope};
+use crate::eval::{eval, holds, Ctx, Frame, Scope};
 use crate::keys;
 use crate::page::PageId;
 
@@ -115,7 +118,7 @@ pub fn specs(table: &Table, i: usize) -> Result<Vec<Spec<'_>>> {
 /// What one row adds to a summary index: the groups it counts in, each
 /// once (a row counts once under each distinct item of an `each` key),
 /// and its value for each total (`None` where it does not count in it).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Part {
     pub groups: Vec<(Vec<u8>, Vec<Value>)>,
     pub values: Vec<Option<Value>>,
@@ -186,10 +189,18 @@ pub fn part_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::
         }
         groups = next;
     }
-    // Two items alike to `same` but not to the key (an integer and a
-    // decimal of equal value) would count the row twice in one group.
+    // Each item is distinct to `same`, which folds what is one key (two
+    // NaNs, -0.0 and 0.0); and `change` takes each group once besides.
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    groups.dedup_by(|a, b| a.0 == b.0);
+    Ok(Some(Part { groups, values: values_of(ctx, table, i, specs, row)? }))
+}
+
+/// What `row` gives each total of index `i`: `None` where it does not
+/// count in it (the total's filter is not true, or its value is NULL).
+pub fn values_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::row::Row) -> Result<Vec<Option<Value>>> {
+    let def = &table.indexes[i].def;
+    let frame = [Frame { alias: &table.name, table, row: Some(row) }];
+    let scope = Scope { frames: &frame, ..Scope::default() };
     let mut values = Vec::with_capacity(specs.len());
     for spec in specs {
         if let Some(filter) = spec.filter {
@@ -225,7 +236,7 @@ pub fn part_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::
         }
         values.push(Some(value));
     }
-    Ok(Some(Part { groups, values }))
+    Ok(values)
 }
 
 // ------------------------------------------------------------ the state
@@ -321,8 +332,10 @@ impl SumState {
 enum TotalState {
     Count(u64),
     Sum(SumState),
-    /// How many values, and the best of them (NULL when none).
-    Best(u64, Value),
+    /// How many values a minimum or maximum has, and their kind (see
+    /// `class`; nothing while there are none). The best is the group's
+    /// first member.
+    Best(u64, Option<u8>),
 }
 
 /// A group as its entry holds it.
@@ -341,7 +354,7 @@ impl State {
             .map(|s| match s.kind {
                 Kind::Count => TotalState::Count(0),
                 Kind::Sum => TotalState::Sum(SumState { n: 0, mantissa: 0, scales: Vec::new() }),
-                Kind::Min | Kind::Max => TotalState::Best(0, Value::Null),
+                Kind::Min | Kind::Max => TotalState::Best(0, None),
             })
             .collect();
         State { rows: 0, keys, totals }
@@ -366,9 +379,9 @@ impl State {
                         w.varint(*n);
                     }
                 }
-                TotalState::Best(n, best) => {
+                TotalState::Best(n, class) => {
                     w.varint(*n);
-                    codec::put_value(&mut w, best);
+                    w.u8(class.unwrap_or(NO_CLASS));
                 }
             }
         }
@@ -395,7 +408,11 @@ impl State {
                     let scales = (0..k).map(|_| Ok((r.u8().map_err(bad)?, r.varint().map_err(bad)?))).collect::<Result<Vec<_>>>()?;
                     TotalState::Sum(SumState { n, mantissa: i128::from_be_bytes(m), scales })
                 }
-                Kind::Min | Kind::Max => TotalState::Best(r.varint().map_err(bad)?, codec::get_value(&mut r).map_err(bad)?),
+                Kind::Min | Kind::Max => {
+                    let n = r.varint().map_err(bad)?;
+                    let class = r.u8().map_err(bad)?;
+                    TotalState::Best(n, (class != NO_CLASS).then_some(class))
+                }
             });
         }
         if !r.is_empty() {
@@ -405,30 +422,21 @@ impl State {
     }
 }
 
-/// The values of a group's row: its keys, then each total.
-pub fn group_values(bytes: &[u8], specs: &[Spec]) -> Result<Vec<Value>> {
-    let state = State::decode(bytes, specs)?;
-    let mut values = state.keys;
-    for total in &state.totals {
-        values.push(match total {
-            TotalState::Count(n) => Value::Int(i64::try_from(*n).map_err(|_| out_of_range())?),
-            TotalState::Sum(sum) => sum.value()?,
-            TotalState::Best(_, best) => best.clone(),
-        });
-    }
-    Ok(values)
-}
+/// The kind a minimum or maximum has while it has no values.
+const NO_CLASS: u8 = 0xFF;
+
+/// The longest value a member holds itself; a longer one is read from
+/// its row.
+const KEPT_IN_MEMBER: usize = 64;
 
 // ------------------------------------------------------------ the tree
 
-/// Where a summary index's entries are kept: its tree, or a map the
-/// consistency check builds the index into from the rows.
+/// Where a summary index's entries are kept: its tree, or, for the
+/// consistency check, what the rows call for, compared with the tree.
 pub trait Space {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
-    /// The first entry whose key starts with `prefix`.
-    fn first_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>>;
 }
 
 /// A summary index's tree, as a writer changes it.
@@ -455,34 +463,6 @@ impl<P: PagesMut> Space for InTree<'_, P> {
         self.root = root;
         Ok(())
     }
-
-    fn first_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut cursor = Cursor::new(&*self.pages, self.root);
-        cursor.seek(prefix)?;
-        Ok(match (cursor.key(), cursor.value()) {
-            (Some(key), Some(value)) if key.starts_with(prefix) => Some(value.to_vec()),
-            _ => None,
-        })
-    }
-}
-
-impl Space for BTreeMap<Vec<u8>, Vec<u8>> {
-    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(BTreeMap::get(self, key).cloned())
-    }
-
-    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.insert(key.to_vec(), value.to_vec());
-        Ok(())
-    }
-
-    fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.remove(key).map(|_| ()).ok_or_else(|| Error::corrupt("a summary index lacks an entry a row put there"))
-    }
-
-    fn first_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.range(prefix.to_vec()..).next().filter(|(k, _)| k.starts_with(prefix)).map(|(_, v)| v.clone()))
-    }
 }
 
 fn group_key(group: &[u8]) -> Vec<u8> {
@@ -501,8 +481,8 @@ fn members_of(t: usize, group: &[u8]) -> Vec<u8> {
     key
 }
 
-/// Numbers that compare by value must sort by value too: an integer is
-/// written as the decimal it equals, as a group key is.
+/// A member's key: numbers that compare by value must sort by value
+/// too, so an integer is written as the decimal it equals.
 fn member_key(t: usize, group: &[u8], kind: Kind, value: &Value, pk: &[u8]) -> Vec<u8> {
     let mut key = members_of(t, group);
     match value {
@@ -513,8 +493,21 @@ fn member_key(t: usize, group: &[u8], kind: Kind, value: &Value, pk: &[u8]) -> V
     key
 }
 
+/// A member's value: where its primary key starts in its key, and the
+/// value itself if it is short.
+fn member_value(key: &[u8], pk: &[u8], value: &Value) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint((key.len() - pk.len()) as u64);
+    let mut kept = Writer::new();
+    codec::put_value(&mut kept, value);
+    if kept.buf.len() <= KEPT_IN_MEMBER {
+        w.buf.extend_from_slice(&kept.buf);
+    }
+    w.buf
+}
+
 /// The kinds a minimum or a maximum may mix: numbers that are exact,
-/// and each other kind by itself.
+/// and each other kind by itself, as their members sort.
 fn class(value: &Value) -> u8 {
     match value {
         Value::Int(_) | Value::Decimal(_) => 0,
@@ -522,103 +515,214 @@ fn class(value: &Value) -> u8 {
     }
 }
 
-fn better(kind: Kind, value: &Value, best: &Value) -> Result<bool> {
-    if class(value) != class(best) {
-        return Err(mismatch(format!("a summary index keeps the minimum or maximum of values of one kind, not of {} and {}", value.type_name(), best.type_name())));
-    }
-    let order = eval::compare(value, best)?.unwrap_or(Ordering::Equal);
-    Ok(match kind {
-        Kind::Min => order == Ordering::Less,
-        _ => order == Ordering::Greater,
-    })
-}
-
-/// Counts `part`, the row `pk`'s, in its groups.
-pub fn add(space: &mut dyn Space, specs: &[Spec], part: &Part, pk: &[u8]) -> Result<()> {
-    for (group, keys) in &part.groups {
+/// Takes `was`, the row `pk`'s part before a write, out of its groups,
+/// and counts `now`, its part after, in: either may be `None`. A group
+/// in both is read and written once, and a member that stays the same
+/// is left as it is. Refused with `KeyTooLong` where a group's entry or
+/// a member would not fit in the tree; never where a row leaves.
+pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Part>, now: Option<&Part>, pk: &[u8]) -> Result<()> {
+    let none: [(Vec<u8>, Vec<Value>); 0] = [];
+    let old = was.map_or(&none[..], |p| &p.groups[..]);
+    let new = now.map_or(&none[..], |p| &p.groups[..]);
+    let mut groups: Vec<&(Vec<u8>, Vec<Value>)> = old.iter().chain(new.iter()).collect();
+    // A group the row was in and is in still is one group.
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    groups.dedup_by(|a, b| a.0 == b.0);
+    for (group, keys) in groups {
+        let leaves = old.iter().any(|(g, _)| g == group);
+        let comes = new.iter().any(|(g, _)| g == group);
         let key = group_key(group);
-        let mut state = match space.get(&key)? {
-            Some(bytes) => State::decode(&bytes, specs)?,
+        let before = space.get(&key)?;
+        let mut state = match &before {
+            Some(bytes) => State::decode(bytes, specs)?,
+            None if leaves => return Err(Error::corrupt("a summary index lacks a group a row is counted in")),
             None => State::new(keys.clone(), specs),
         };
-        state.rows += 1;
-        for (t, (spec, value)) in specs.iter().zip(&part.values).enumerate() {
-            let Some(value) = value else { continue };
+        for (t, spec) in specs.iter().enumerate() {
+            let out = if leaves { was.and_then(|p| p.values[t].as_ref()) } else { None };
+            let into = if comes { now.and_then(|p| p.values[t].as_ref()) } else { None };
             match &mut state.totals[t] {
-                TotalState::Count(n) => *n += 1,
-                TotalState::Sum(sum) => sum.add(value)?,
-                TotalState::Best(n, best) => {
-                    if *n == 0 || better(spec.kind, value, best)? {
-                        *best = value.clone();
+                TotalState::Count(n) => {
+                    if out.is_some() {
+                        *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?;
                     }
-                    *n += 1;
-                    let mut w = Writer::new();
-                    codec::put_value(&mut w, value);
-                    space.put(&member_key(t, group, spec.kind, value, pk), &w.buf)?;
+                    if into.is_some() {
+                        *n += 1;
+                    }
+                }
+                TotalState::Sum(sum) => {
+                    if let Some(value) = out {
+                        sum.remove(value)?;
+                    }
+                    if let Some(value) = into {
+                        sum.add(value)?;
+                    }
+                }
+                TotalState::Best(n, kind) => {
+                    let out_key = out.map(|v| member_key(t, group, spec.kind, v, pk));
+                    let into_key = into.map(|v| member_key(t, group, spec.kind, v, pk));
+                    if let Some(value) = out {
+                        *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?;
+                        if *n == 0 {
+                            *kind = None;
+                        }
+                        if out_key != into_key || into.is_some_and(|v| member_value(into_key.as_ref().unwrap(), pk, v) != member_value(out_key.as_ref().unwrap(), pk, value)) {
+                            space.delete(out_key.as_ref().unwrap())?;
+                        }
+                    }
+                    if let (Some(value), Some(key)) = (into, &into_key) {
+                        let c = class(value);
+                        if kind.is_some_and(|k| k != c) {
+                            return Err(mismatch(format!("index {name:?} keeps the minimum or maximum of values of one kind, and {} is not of the kind it holds", value.type_name())));
+                        }
+                        *kind = Some(c);
+                        *n += 1;
+                        let same = out_key.as_ref() == Some(key) && out.is_some_and(|v| member_value(key, pk, v) == member_value(key, pk, value));
+                        if !same {
+                            space.put(key, &member_value(key, pk, value))?;
+                        }
+                    }
                 }
             }
         }
-        space.put(&key, &state.encode())?;
-    }
-    Ok(())
-}
-
-/// Takes `part`, the row `pk`'s, out of its groups.
-pub fn remove(space: &mut dyn Space, specs: &[Spec], part: &Part, pk: &[u8]) -> Result<()> {
-    for (group, _) in &part.groups {
-        let key = group_key(group);
-        let bytes = space.get(&key)?.ok_or_else(|| Error::corrupt("a summary index lacks a group a row is counted in"))?;
-        let mut state = State::decode(&bytes, specs)?;
-        state.rows = state.rows.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's group counts no rows"))?;
-        for (t, (spec, value)) in specs.iter().zip(&part.values).enumerate() {
-            let Some(value) = value else { continue };
-            match &mut state.totals[t] {
-                TotalState::Count(n) => *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?,
-                TotalState::Sum(sum) => sum.remove(value)?,
-                TotalState::Best(n, best) => {
-                    space.delete(&member_key(t, group, spec.kind, value, pk))?;
-                    *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?;
-                    if *n == 0 {
-                        *best = Value::Null;
-                    } else if eval::compare(value, best)?.unwrap_or(Ordering::Equal) == Ordering::Equal {
-                        // The best was this row's, or the same as it:
-                        // the next best is the first member left.
-                        let first = space.first_under(&members_of(t, group))?.ok_or_else(|| Error::corrupt("a summary index's minimum or maximum has no members"))?;
-                        *best = codec::get_value(&mut Reader::new(&first)).map_err(|_| Error::corrupt("a summary index's member is malformed"))?;
-                    }
-                }
-            }
+        if leaves {
+            state.rows = state.rows.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's group counts no rows"))?;
+        }
+        if comes {
+            state.rows += 1;
         }
         if state.rows == 0 {
             space.delete(&key)?;
-        } else {
-            space.put(&key, &state.encode())?;
+            continue;
         }
+        let bytes = state.encode();
+        if before.as_ref() == Some(&bytes) {
+            continue;
+        }
+        // A group holds its keys twice, in its key and beside it: they
+        // can take about half of what an ordered index's key can. A row
+        // leaving never makes the entry longer, so this refuses only a
+        // write that brings a row in.
+        if key.len() <= btree::MAX_KEY && bytes.len() > btree::max_value(key.len()) {
+            return Err(Error::db(
+                ErrorCode::KeyTooLong,
+                format!("a group of summary index {name:?} takes {} bytes with its keys and totals, where {} fit: its keys can take about half of the {} bytes an ordered index's can", key.len() + bytes.len(), key.len() + btree::max_value(key.len()), btree::MAX_KEY),
+            ));
+        }
+        space.put(&key, &bytes)?;
     }
     Ok(())
 }
 
-/// Whether two entries of the groups' part hold the same group: the
-/// same rows and keys, and totals equal as a query compares them (a
-/// minimum of 3.0 and one of 3.00 are the same minimum).
-pub fn same_group(a: &[u8], b: &[u8], specs: &[Spec]) -> Result<bool> {
-    let (a, b) = (State::decode(a, specs)?, State::decode(b, specs)?);
-    if a.rows != b.rows || a.keys.len() != b.keys.len() || a.keys.iter().zip(&b.keys).any(|(x, y)| keys::encoded(x) != keys::encoded(y)) {
-        return Ok(false);
+/// The values of a group's row, from its entry (`key`, `bytes`) in the
+/// tree at `root`: its keys, then each total, a minimum or a maximum
+/// read from its first member (and that member's row, for a long value).
+pub fn group_row(ctx: &Ctx, table: &Table, specs: &[Spec], root: PageId, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
+    let state = State::decode(bytes, specs)?;
+    let group = &key[1..];
+    let mut values = state.keys;
+    for (t, (spec, total)) in specs.iter().zip(&state.totals).enumerate() {
+        values.push(match total {
+            TotalState::Count(n) => Value::Int(i64::try_from(*n).map_err(|_| out_of_range())?),
+            TotalState::Sum(sum) => sum.value()?,
+            TotalState::Best(0, _) => Value::Null,
+            TotalState::Best(..) => best(ctx, table, spec, root, &members_of(t, group))?,
+        });
     }
-    for (x, y) in a.totals.iter().zip(&b.totals) {
-        let same = match (x, y) {
-            (TotalState::Best(n, p), TotalState::Best(m, q)) => n == m && (p.is_null() && q.is_null() || !p.is_null() && !q.is_null() && eval::compare(p, q)? == Some(Ordering::Equal)),
-            _ => x == y,
-        };
-        if !same {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(values)
 }
 
-/// Whether a key of a summary index's tree is a group's.
-pub fn is_group(key: &[u8]) -> bool {
-    key.first() == Some(&GROUPS)
+/// The value of the first member under `prefix`.
+fn best(ctx: &Ctx, table: &Table, spec: &Spec, root: PageId, prefix: &[u8]) -> Result<Value> {
+    let bad = || Error::corrupt("a summary index's member is malformed");
+    let mut cursor = Cursor::new(ctx.pages, root);
+    cursor.seek(prefix)?;
+    let (Some(key), Some(value)) = (cursor.key(), cursor.value()) else { return Err(Error::corrupt("a summary index's minimum or maximum has no members")) };
+    if !key.starts_with(prefix) {
+        return Err(Error::corrupt("a summary index's minimum or maximum has no members"));
+    }
+    let mut at = 0;
+    let offset = crate::page::get_varint(value, &mut at).ok_or_else(bad)? as usize;
+    if at < value.len() {
+        let mut r = Reader::new(&value[at..]);
+        return codec::get_value(&mut r).map_err(|_| bad());
+    }
+    // Too long to keep: made again from the row it came from.
+    let pk = key.get(offset..).ok_or_else(bad)?;
+    let row = crate::exec::fetch(ctx, table, pk)?.ok_or_else(|| Error::corrupt("a summary index's member names a row that is not there"))?;
+    let frame = [Frame { alias: &table.name, table, row: Some(&row) }];
+    let scope = Scope { frames: &frame, ..Scope::default() };
+    eval(ctx, &scope, spec.arg.ok_or_else(bad)?)
+}
+
+/// What the consistency check builds a summary index into from the rows:
+/// the groups, kept to be compared with the tree's; and each member,
+/// looked up in the tree as it is made and counted, never kept.
+pub struct Checking<'p> {
+    pages: &'p dyn btree::Pages,
+    root: PageId,
+    groups: BTreeMap<Vec<u8>, Vec<u8>>,
+    members: u64,
+}
+
+impl<'p> Checking<'p> {
+    pub fn new(pages: &'p dyn btree::Pages, root: PageId) -> Checking<'p> {
+        Checking { pages, root, groups: BTreeMap::new(), members: 0 }
+    }
+
+    /// Compares the tree's entries with what the rows called for: call
+    /// once the rows have all been counted in, with the tree's entries.
+    pub fn compare(mut self, specs: &[Spec], entries: &mut dyn FnMut(&mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>) -> Result<()> {
+        let mut members = 0u64;
+        let groups = &mut self.groups;
+        entries(&mut |key, value| {
+            if key.first() != Some(&GROUPS) {
+                members += 1;
+                return Ok(());
+            }
+            let want = groups.remove(key).ok_or_else(|| Error::corrupt("a summary index holds a group the rows do not call for"))?;
+            if !same_group(value, &want, specs)? {
+                return Err(Error::corrupt("a summary index holds a group whose totals are not its rows'"));
+            }
+            Ok(())
+        })?;
+        if !groups.is_empty() {
+            return Err(Error::corrupt(format!("a summary index lacks {} groups the rows call for", groups.len())));
+        }
+        if members != self.members {
+            return Err(Error::corrupt(format!("a summary index holds {members} members where the rows call for {}", self.members)));
+        }
+        Ok(())
+    }
+}
+
+impl Space for Checking<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.groups.get(key).cloned())
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if key.first() == Some(&GROUPS) {
+            self.groups.insert(key.to_vec(), value.to_vec());
+            return Ok(());
+        }
+        if btree::get(self.pages, self.root, key)?.as_deref() != Some(value) {
+            return Err(Error::corrupt("a summary index lacks a member a row calls for"));
+        }
+        self.members += 1;
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        // Only counting in is done here: a group goes only when its
+        // last row does.
+        Err(Error::corrupt(format!("the check of a summary index took out an entry of {} bytes", key.len())))
+    }
+}
+
+/// Whether two entries of the groups' part hold the same group: the
+/// same rows, counts, sums and kinds, and keys that are the same key.
+fn same_group(a: &[u8], b: &[u8], specs: &[Spec]) -> Result<bool> {
+    let (a, b) = (State::decode(a, specs)?, State::decode(b, specs)?);
+    Ok(a.rows == b.rows && a.totals == b.totals && a.keys.len() == b.keys.len() && a.keys.iter().zip(&b.keys).all(|(x, y)| keys::encoded(x) == keys::encoded(y)))
 }

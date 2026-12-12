@@ -513,9 +513,12 @@ let accounts = db.query(Query::table("mails")
 - **A read costs its groups, not their rows**: `explain` counts an
   entry per group and no rows, and names the way as
   `"mails" by summary index "mails_accounts"`. The account list of a
-  user with 14,914 mails read 1,847 groups in 6 ms, where the same
-  totals over the rows read 14,914 entries and 14,914 rows in 115 ms
-  (`PERFORMANCE.md`, "One user's account list").
+  user with 14,914 mails read 1,876 groups in 6 ms of the server's
+  time, where the same totals over the rows read 14,914 entries and
+  14,914 rows in about 103 ms (`PERFORMANCE.md`, "One user's account
+  list"). A minimum or a maximum is read from the first of its group's
+  members, a seek each, and from that member's row where the value is
+  longer than 64 bytes: `explain` counts those rows.
 - **Totals** are `count()`, `count(x)` (built as an `Agg` with an
   argument), `sum(x)`, `min(x)` and `max(x)`, each with an optional
   `.filter(..)`. A sum takes integers and decimals: a float in a sum is
@@ -537,11 +540,18 @@ let accounts = db.query(Query::table("mails")
 - Ties: two groups whose sort keys are equal come in the summary's key
   order, where over rows they come in the order the rows were met. Name
   a second sort key where the order matters.
+- **Sizes**: a group's entry holds its keys twice, so a group's keys
+  can take about half of the 1,900 bytes an ordered index's key can;
+  a member, which holds its group's keys, its value and the row's
+  primary key, is held to the 1,900. Past either, the write that brings
+  the row is refused with `KeyTooLong`. A write that takes a row out of
+  a group, a delete or an update, is never refused for size.
 - What it costs is on the write: each row written changes the entries
-  of the groups it counts in, and keeps a member per minimum or maximum
-  so that the next best is at hand when the best leaves. A durable
-  change of a mail's read flag took 213 µs with the account summary and
-  138 µs without; an insert, dominated by the sync, cost the same.
+  of the groups it counts in, and keeps a member per minimum or maximum.
+  A durable change of a mail's read flag, with the account summary,
+  took 169 to 172 µs where it took 125 to 133 µs without, 20 to 35 µs
+  more of the server's CPU; an insert, mostly its sync, 40 to 60 µs
+  more CPU.
 - Nothing chooses a summary index for a query that names no index, and
   an `update` or `delete` cannot find its rows through one: its rows are
   groups. A unique summary index is refused.

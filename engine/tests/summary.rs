@@ -455,3 +455,92 @@ fn groups_join_read_backwards_and_are_no_way_to_walk_a_tree() {
     let e = txn.query(&Query::table("t").descendants([[1]], "g", "by_g"), None).unwrap_err().into_db();
     assert!(e.message.contains("not an ordered index"), "{}", e.message);
 }
+
+fn texts() -> TableDef {
+    TableDef::new("t")
+        .column(ColumnDef::new("id", Type::Int))
+        .column(ColumnDef::new("a", Type::Text).nullable())
+        .column(ColumnDef::new("b", Type::Text).nullable())
+        .column(ColumnDef::new("c", Type::Text).nullable())
+        .primary_key(["id"])
+}
+
+fn row(id: i64, a: Option<String>, b: Option<String>, c: Option<String>) -> Insert {
+    let v = |t: Option<String>| t.map_or(Value::Null, Value::Text);
+    Insert::into("t").set("id", id).set("a", v(a)).set("b", v(b)).set("c", v(c))
+}
+
+fn read_all(db: &Arc<Database>, index: &str) -> Vec<Vec<Value>> {
+    db.begin_read().query(&Query::table("t").index(index, KeyRange::all()), None).unwrap().rows
+}
+
+#[test]
+fn a_long_minimum_is_kept_as_long_as_an_ordered_index_keeps_a_key_and_a_row_leaving_is_never_refused() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let mins = IndexDef::new("mins").summary(Vec::<&str>::new(), [("a", min(col("a"))), ("b", min(col("b"))), ("c", min(col("c")))]);
+    let db = setup(&engine, texts().index(mins).index(IndexDef::new("tops").summary(Vec::<&str>::new(), [("top", max(col("a")))])));
+    let long = |n: usize, ch: &str| Some(ch.repeat(n));
+    // A value of 1,800 bytes: what an ordered index takes as a key.
+    run(&db, |txn| {
+        txn.insert(&row(1, long(1, "a"), long(1, "a"), long(1, "a")), None).unwrap();
+        txn.insert(&row(2, long(700, "x"), long(700, "y"), long(700, "z")), None).unwrap();
+        txn.insert(&row(3, long(1_800, "~"), None, None), None).unwrap();
+    });
+    assert_eq!(read_all(&db, "tops"), [vec![Value::Text("~".repeat(1_800))]]);
+    // The best leaving makes the long ones the best: nothing to refuse.
+    run(&db, |txn| {
+        txn.delete(&Delete::from("t").filter(col("id").eq(1)), None).unwrap();
+    });
+    assert_eq!(read_all(&db, "mins"), [vec![Value::Text("x".repeat(700)), Value::Text("y".repeat(700)), Value::Text("z".repeat(700))]]);
+    run(&db, |txn| {
+        txn.update(&Update::table("t").set("b", Value::Null).set("c", Value::Null).filter(col("id").eq(2)), None).unwrap();
+    });
+    assert_eq!(read_all(&db, "mins"), [vec![Value::Text("x".repeat(700)), Value::Null, Value::Null]]);
+    // Made over rows already there.
+    run(&db, |txn| {
+        txn.insert(&row(4, long(700, "p"), long(700, "q"), long(700, "r")), None).unwrap();
+        txn.ddl(&Ddl::CreateIndex { table: "t".into(), index: IndexDef::new("later").summary(Vec::<&str>::new(), [("a", min(col("a"))), ("b", min(col("b"))), ("c", min(col("c")))]), if_not_exists: false }, None).unwrap();
+    });
+    assert_eq!(read_all(&db, "later"), [vec![Value::Text("p".repeat(700)), Value::Text("q".repeat(700)), Value::Text("r".repeat(700))]]);
+    db.check().unwrap();
+    // Longer than any key: refused as a key is, with nothing kept.
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let e = txn.insert(&row(5, long(2_000, "~"), None, None), None).unwrap_err().into_db();
+    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
+}
+
+#[test]
+fn a_group_whose_keys_do_not_fit_twice_is_refused_as_too_long_a_key() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let db = setup(&engine, texts().index(IndexDef::new("by_a").on(["a"]).summary(["a"], [("n", count())])));
+    run(&db, |txn| {
+        txn.insert(&row(1, Some("k".repeat(900)), None, None), None).unwrap();
+    });
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let e = txn.insert(&row(2, Some("k".repeat(1_100)), None, None), None).unwrap_err().into_db();
+    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
+    assert!(e.message.contains("about half"), "{}", e.message);
+    drop(txn);
+    assert_eq!(read_all(&db, "by_a"), [vec![Value::Text("k".repeat(900)), Value::Int(1)]]);
+    db.check().unwrap();
+}
+
+#[test]
+fn two_nans_in_a_list_are_one_key_and_count_the_row_once() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let def = TableDef::new("t").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("xs", Type::list(Type::Float))).primary_key(["id"]);
+    let db = setup(&engine, def.index(IndexDef::new("by_x").on_each(col("xs")).summary(["x"], [("n", count())])));
+    run(&db, |txn| {
+        txn.insert(&Insert::into("t").set("id", 1).set("xs", Value::List(vec![Value::Float(f64::NAN), Value::Float(f64::NAN), Value::Float(1.0)])), None).unwrap();
+    });
+    let counts: Vec<Value> = read_all(&db, "by_x").into_iter().map(|r| r[1].clone()).collect();
+    assert_eq!(counts, [Value::Int(1), Value::Int(1)]);
+    run(&db, |txn| {
+        txn.delete(&Delete::from("t").filter(col("id").eq(1)), None).unwrap();
+    });
+    assert!(read_all(&db, "by_x").is_empty());
+    db.check().unwrap();
+}

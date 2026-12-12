@@ -1007,10 +1007,12 @@ meanwhile only means that the row is cut again under the turn.
 
 A grouped aggregate over an index range costs what the range holds: the
 mail application's account list, one user's 14,914 mails counted per
-address, read 14,914 entries and 14,914 rows and took 107 ms on a
-developer's machine and about a second on one shared vCPU. Where that
-time went, measured by taking the query apart (one user, 2-60 KB bodies,
-32 MB cache):
+address, read 14,914 entries and 14,914 rows. By the server's own
+measure it took about 103 ms on a developer's machine, and about a
+second on one shared vCPU (`PERFORMANCE.md`, "One user's account
+list"). Where that time went, measured by taking the query apart in
+the process that holds the database (one user, 2-60 KB bodies, 32 MB
+cache):
 
 | what the query does | ms |
 |---|---:|
@@ -1058,11 +1060,25 @@ A read costs the groups in its range, not the rows under them.
   depends on the order it is added in, and taking a value back out does
   not restore it. A decimal sum keeps how many values of each scale it
   holds, so that its scale is the one a query would give.
-- **A minimum or a maximum cannot be taken back** from its value alone.
-  For each, the index also keeps a **member** per row and group, ordered
-  by the value, in a part of its tree that a read of the groups never
-  passes through. When the row holding the best value leaves the group,
-  the next best is the first member: one seek.
+- **A minimum or a maximum cannot be taken back** from its value alone,
+  and is not kept in the group's entry. For each, the index keeps a
+  **member** per row and group, ordered by the value (descending for a
+  maximum), in a part of its tree that a read of the groups never passes
+  through; a read of a group seeks its first member, and that is the
+  best. A member holds the value itself when it is 64 bytes or less, and
+  a longer one is read from the member's row. When a row leaves, its
+  member goes, and the next best is simply first.
+- **Sizes.** A group's entry holds its keys twice (in its key, and
+  beside it as values) and its counts and sums, so its keys can take
+  about half of what an ordered index's key can: past that the write
+  that brings the group's first row is refused with `KeyTooLong`. A
+  member's key is its group's keys, its value and the row's key, held
+  to the 1,900 bytes of any key. Because the entry holds no minimum or
+  maximum, a row leaving never makes it longer: a delete, or an update
+  that takes values away, is never refused for size.
+- **An update that changes no column the keys and filter read** leaves
+  the row in its groups: only its totals are worked out again, and each
+  group's entry is read and written once.
 - **A group with no rows left is removed.** Every group counts its rows,
   whatever totals it has.
 - **Nothing chooses a summary index**, and it is never the way an update
@@ -1071,8 +1087,10 @@ A read costs the groups in its range, not the rows under them.
   changes, and recovery replays them through the same writes that keep
   every index, so a replayed commit moves the summary exactly as it did
   the first time. Creating one is logged as an index is, and replayed
-  by building it from the rows. `check` builds every summary from the
-  rows and compares.
+  by building it from the rows. `check` counts every row in again by
+  the same steps the writes take and compares: it holds the groups'
+  entries it expects, and looks each member up in the tree as it is made
+  and counts it, without holding it.
 - **A group's row is made from its entry**, through a table of the
   index's own (the keys under their names, then the totals), so the
   rest of the pipeline reads it as it reads any row. A summary with no
@@ -1082,12 +1100,16 @@ A read costs the groups in its range, not the rows under them.
   a summary index is one a server from before cannot read, as with
   `keep_start`; a database that has none is stored as it was. A client
   of a protocol version before 10 is described its tables without them.
-- **A shard keeps its own**, as it keeps its other indexes: the totals
-  of groups split across shards merge by the rules of the analytics
-  design (counts and sums add, minima and maxima compare).
+- **For the proposed cluster (`SCALING.md`) and the analytics design**,
+  nothing of this is built yet, and the plan is that a shard would keep
+  its own summary, as it keeps its other indexes, and the totals of a
+  group split across shards would merge by the analytics design's rules
+  (counts and sums add, minima and maxima compare).
 
 What it costs is a write: each row written changes its groups' entries,
-and one member per minimum or maximum, as an index entry would.
+and one member per minimum or maximum, as an index entry would. A
+server that has no summary index pays nothing measurable for the kind
+(`PERFORMANCE.md`, "One user's account list").
 
 ## The server (`server/`)
 

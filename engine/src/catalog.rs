@@ -63,6 +63,9 @@ pub struct Index {
     /// For a summary index, the table its groups are read as: a column
     /// for each key, under its name, then one for each total.
     pub view: Option<Arc<Table>>,
+    /// The columns its keys and filter read: a write that changes none of
+    /// them leaves a row in the groups it was in.
+    pub group_reads: Vec<usize>,
 }
 
 /// A table as defined: what changes only when the schema does.
@@ -414,6 +417,7 @@ impl TableMeta {
         }
         let mut exprs: Vec<&Expr> = def.keys.iter().map(|k| &k.expr).collect();
         exprs.extend(&def.filter);
+        let grouping = exprs.len();
         match &def.kind {
             IndexKind::Ordered => {
                 if def.keys.is_empty() {
@@ -457,11 +461,12 @@ impl TableMeta {
             check_stored_expr("an index", expr, false)?;
         }
         let reads = self.reads(&exprs)?;
+        let group_reads = self.reads(&exprs[..grouping])?;
         let view = match &def.kind {
             IndexKind::Summary { names, totals } => Some(Arc::new(self.summary_view(&def, names, totals))),
             _ => None,
         };
-        self.indexes.push(Index { def, reads, view });
+        self.indexes.push(Index { def, reads, view, group_reads });
         Ok(self.indexes.len() - 1)
     }
 

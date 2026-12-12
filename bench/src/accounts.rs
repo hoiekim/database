@@ -209,12 +209,17 @@ struct Timed {
     max: Duration,
     /// The server's CPU per statement, where it can be read.
     cpu: Option<Duration>,
+    /// The median of the server's own time for the statement, as
+    /// `explain` and the slow log give it: what it took, with no
+    /// network. Only this server says.
+    own: Option<Duration>,
 }
 
 impl Timed {
     fn row(&self, what: &str) -> String {
         let cpu = self.cpu.map_or("-".to_string(), micros);
-        format!("| {what} | {} | {} | {} | {cpu} |", micros(self.median), micros(self.p90), micros(self.max))
+        let own = self.own.map_or("-".to_string(), micros);
+        format!("| {what} | {} | {} | {} | {own} | {cpu} |", micros(self.median), micros(self.p90), micros(self.max))
     }
 }
 
@@ -234,27 +239,54 @@ where
     }
     let cpu = cpu_between(cpu_before, pid.and_then(server_cpu)).map(|s| Duration::from_secs_f64(s / runs as f64));
     times.sort();
-    Timed { median: times[runs / 2], p90: times[runs * 9 / 10], max: times[runs - 1], cpu }
+    Timed { median: times[runs / 2], p90: times[runs * 9 / 10], max: times[runs - 1], cpu, own: None }
+}
+
+/// The median of what the server says a statement took (`explain`).
+async fn own_time(db: &Client, q: Query, runs: usize) -> Duration {
+    let mut took = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        took.push(db.explain(q.clone()).await.unwrap().took);
+    }
+    took.sort();
+    took[runs / 2]
 }
 
 fn values(rows: &Rows) -> Vec<Vec<Value>> {
     rows.iter().map(|r| r.values().to_vec()).collect()
 }
 
-/// Durable writes one at a time, as mail arrives and is read: `n` new
-/// mails, then `n` flags changed.
-async fn writes(db: &Client, first: u64, n: u64) -> (Duration, Duration) {
+/// A write's time as the client sees it, and the server's CPU for it.
+struct Write {
+    wall: Duration,
+    cpu: Option<Duration>,
+}
+
+impl Write {
+    fn cell(&self) -> String {
+        format!("{} ({} CPU)", micros(self.wall), self.cpu.map_or("-".to_string(), micros))
+    }
+}
+
+/// Durable writes one at a time, as mail arrives and is read: `inserts`
+/// new mails from number `first`, then `flips` changes of the read flag
+/// among them, each to what it was not.
+async fn writes(db: &Client, pid: Option<u32>, first: u64, inserts: u64, flips: u64) -> (Write, Write) {
+    let cpu = pid.and_then(server_cpu);
     let started = Instant::now();
-    for k in first..first + n {
+    for k in first..first + inserts {
         db.insert(Insert::into("mails").columns(COLUMNS).values(insert_of(&mail(k), k))).await.unwrap();
     }
-    let inserts = started.elapsed() / n as u32;
+    let per = |d: Option<f64>, n: u64| d.map(|s| Duration::from_secs_f64(s / n as f64));
+    let insert = Write { wall: started.elapsed() / inserts as u32, cpu: per(cpu_between(cpu, pid.and_then(server_cpu)), inserts) };
+    let cpu = pid.and_then(server_cpu);
     let started = Instant::now();
-    for k in first..first + n {
-        let read = k.is_multiple_of(2);
-        db.update(Update::table("mails").set("read", read).key([Value::Uuid(mail(k).id)])).await.unwrap();
+    for j in 0..flips {
+        let k = first + j % inserts;
+        db.update(Update::table("mails").set("read", col("read").not()).key([Value::Uuid(mail(k).id)])).await.unwrap();
     }
-    (inserts, started.elapsed() / n as u32)
+    let flip = Write { wall: started.elapsed() / flips as u32, cpu: per(cpu_between(cpu, pid.and_then(server_cpu)), flips) };
+    (insert, flip)
 }
 
 pub async fn accounts(binary: &std::path::Path) {
@@ -275,15 +307,25 @@ pub async fn accounts(binary: &std::path::Path) {
     }
     let loaded = started.elapsed();
     let rows_way = db.explain(over_rows()).await.unwrap();
-    let before = timed(pid, 20, || async { db.query(over_rows()).await.unwrap(); }).await;
-    let (insert_without, update_without) = writes(&db, n, 300).await;
+    let mut before = timed(pid, 20, || async { db.query(over_rows()).await.unwrap(); }).await;
+    before.own = Some(own_time(&db, over_rows(), 20).await);
+    // What the load or the index's build left to write out is written
+    // first: a checkpoint in the middle of the writes would be counted
+    // to them.
+    db.admin().checkpoint().await.unwrap();
+    let (insert_without, update_without) = writes(&db, pid, n, 500, 2_000).await;
 
     let started = Instant::now();
     db.create_index("mails", summary()).await.unwrap();
     let built = started.elapsed();
     let summary_way = db.explain(from_summary()).await.unwrap();
-    let after = timed(pid, 200, || async { db.query(from_summary()).await.unwrap(); }).await;
-    let (insert_with, update_with) = writes(&db, n + 300, 300).await;
+    let mut after = timed(pid, 200, || async { db.query(from_summary()).await.unwrap(); }).await;
+    after.own = Some(own_time(&db, from_summary(), 200).await);
+    // What the load or the index's build left to write out is written
+    // first: a checkpoint in the middle of the writes would be counted
+    // to them.
+    db.admin().checkpoint().await.unwrap();
+    let (insert_with, update_with) = writes(&db, pid, n + 500, 500, 2_000).await;
     // Groups whose newest mails share a date (a mail to two of the
     // user's addresses) may come in either order: the sort says nothing
     // of them. Apart from that the two must be the same.
@@ -300,8 +342,8 @@ pub async fn accounts(binary: &std::path::Path) {
     let limits = std::env::var("BENCH_SERVER_CPUS").map(|c| format!(", servers on {c} CPU(s)")).unwrap_or_default();
     println!("## One user's account list: {n} mails{limits}\n");
     println!("{} groups; loaded in {:.1} s; the summary index built over the loaded rows in {:.0} ms\n", a.len(), loaded.as_secs_f64(), built.as_secs_f64() * 1e3);
-    println!("| statement | median | p90 | max | server CPU each |");
-    println!("|---|---:|---:|---:|---:|");
+    println!("| statement | median | p90 | max | server's own time (median) | server CPU each |");
+    println!("|---|---:|---:|---:|---:|---:|");
     println!("{}", before.row("this server, over the rows"));
     println!("{}", after.row("this server, from the summary index"));
     if let Some((timed, _)) = &postgres {
@@ -316,8 +358,8 @@ pub async fn accounts(binary: &std::path::Path) {
     println!();
     println!("| a durable write, one connection | without the summary index | with it |");
     println!("|---|---:|---:|");
-    println!("| insert a mail | {} | {} |", micros(insert_without), micros(insert_with));
-    println!("| mark one read or unread | {} | {} |", micros(update_without), micros(update_with));
+    println!("| insert a mail (500) | {} | {} |", insert_without.cell(), insert_with.cell());
+    println!("| mark one read or unread (2,000) | {} | {} |", update_without.cell(), update_with.cell());
 }
 
 // ------------------------------------------------------------ Postgres

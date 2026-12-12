@@ -60,7 +60,7 @@
 //! crash is simply not there: the log's rows are indexed again as they
 //! are replayed, and their segments merged again.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1487,31 +1487,18 @@ impl Database {
                     continue;
                 }
                 if matches!(index.def.kind, database_protocol::schema::IndexKind::Summary { .. }) {
-                    // Built again from the rows, by the same steps the
-                    // writes take, and compared: the groups as a query
-                    // compares their totals, the members byte for byte.
+                    // Counted in again from the rows, by the same steps
+                    // the writes take: the groups kept to be compared,
+                    // each member looked up in the tree as it is made.
                     let specs = crate::summary::specs(table, i)?;
-                    let mut expected: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+                    let mut checking = crate::summary::Checking::new(pages, table.index_roots[i]);
                     for pk in &keys {
                         let row = exec::fetch(&ctx, table, pk)?.ok_or_else(|| Error::corrupt("a row vanished during the check"))?;
                         if let Some(part) = crate::summary::part_of(&ctx, table, i, &specs, &row)? {
-                            crate::summary::add(&mut expected, &specs, &part, pk)?;
+                            crate::summary::change(&mut checking, &index.def.name, &specs, None, Some(&part), pk)?;
                         }
                     }
-                    let mut found: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-                    btree::walk(pages, table.index_roots[i], &mut |id| claim(id, &index.def.name), &mut |key, value| {
-                        found.insert(key.to_vec(), value.to_vec());
-                        Ok(())
-                    })?;
-                    if found.len() != expected.len() || found.keys().ne(expected.keys()) {
-                        return Err(Error::corrupt(format!("summary index {:?} holds {} entries where the rows call for {}, or others", index.def.name, found.len(), expected.len())));
-                    }
-                    for ((key, have), want) in found.iter().zip(expected.values()) {
-                        let same = if crate::summary::is_group(key) { crate::summary::same_group(have, want, &specs)? } else { have == want };
-                        if !same {
-                            return Err(Error::corrupt(format!("summary index {:?} holds a group whose totals are not its rows'", index.def.name)));
-                        }
-                    }
+                    checking.compare(&specs, &mut |found| btree::walk(pages, table.index_roots[i], &mut |id| claim(id, &index.def.name), found))?;
                     continue;
                 }
                 let mut entries = 0u64;
