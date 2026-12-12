@@ -2758,7 +2758,8 @@ the index over the 14,914 mails already there took 158 to 179 ms.
 The kind is in every build. Against `main` before it, on the same
 machine:
 
-- **The binary**: 3,381,632 bytes against 3,261,112, 118 kB (3.7%) more.
+- **The binary**: 3,382,760 bytes against 3,261,112, 121,648 bytes
+  (3.7%) more, the release build of each on this machine.
 - **Memory when idle**: 4.74 to 4.82 MB held, three starts, against
   4.68 to 4.72 MB.
 - **Requests**: the benchmark's workloads that read through indexes and

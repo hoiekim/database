@@ -698,7 +698,7 @@ pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Pa
                 return Err(Error::db(
                     ErrorCode::KeyTooLong,
                     format!(
-                        "a group of summary index {name:?} would take up to {} bytes with its keys and totals, where {} fit: its keys are held twice, beside room for its totals ({} bytes), so a text key can take (2,020 - {}) / 2 bytes",
+                        "a group of summary index {name:?} would take up to {} bytes with its keys and totals, where {} fit: its keys are held twice, beside room for its totals ({} bytes), so a lone text key can take (2,020 - {}) / 2 bytes, and each other key takes about its own length from that",
                         key.len() + most,
                         key.len() + btree::max_value(key.len()),
                         totals_room(specs),

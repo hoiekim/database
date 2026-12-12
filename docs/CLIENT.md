@@ -544,12 +544,15 @@ let accounts = db.query(Query::table("mails")
   index's totals, at the write that would make the group: one that
   would not fit is refused then with `KeyTooLong`, and once made no
   write to it is refused for its size, however many rows or scales
-  come. A summary with no keys always fits. For one text key of n
+  come. A summary with no keys always fits. For a lone text key of n
   bytes (128 or more), a group fits while n <= (2,020 - T) / 2, where T
   is 10 for each count, 37 for each sum and 11 for each minimum or
   maximum: about 1,000 bytes, less 5 for each count, minimum or maximum
-  and 19 for each sum (989 for the account list's three counts and a
-  maximum). A member, which holds its group's keys, its value and the
+  and 19 for each sum (989 for three counts and a maximum). Each other
+  key takes about its own length from that, being held twice too: a
+  uuid 17 bytes, an integer 5 to 10. The account list above, keyed by a
+  uuid user and an address with three counts and a maximum, takes
+  addresses of up to 972 bytes. A member, which holds its group's keys, its value and the
   row's primary key, is held to the 1,900 bytes of any key, and a write
   that brings a longer one is refused with `KeyTooLong` too.
 - What it costs is on the write: each row written changes the entries

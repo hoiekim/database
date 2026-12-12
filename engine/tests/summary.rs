@@ -708,3 +708,71 @@ fn the_check_names_the_summary_index_whose_group_does_not_read() {
     let e = db.check().unwrap_err().to_string();
     assert!(e.contains("summary index \"accounts\"") && e.contains("malformed"), "{e}");
 }
+
+#[test]
+fn the_check_names_the_summary_index_whose_counts_of_scales_are_damaged() {
+    // Each way a count of a scale can be wrong: gone, one too many, or
+    // holding another count.
+    for how in ["taken out", "added", "changed"] {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs);
+        let db = setup(&engine, keyed(totals_of(1, 2, 1)));
+        run(&db, |txn| {
+            for (id, d) in [(1, "1.5"), (2, "2.25"), (3, "3")] {
+                txn.insert(&Insert::into("t").set("id", id).set("k", "a").set("d", Value::Decimal(d.parse().unwrap())), None).unwrap();
+            }
+        });
+        db.check().unwrap();
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        let tx = txn.raw().unwrap();
+        let table = tx.catalog.tables.get("t").unwrap().clone();
+        let i = table.index("by_k").unwrap();
+        let (key, value) = {
+            let mut cursor = hoie_database_engine::btree::Cursor::new(&tx.writer, table.index_roots[i]);
+            cursor.seek(&[0x02]).unwrap();
+            (cursor.key().unwrap().to_vec(), cursor.value().unwrap().to_vec())
+        };
+        assert_eq!(key[0], 0x02, "a count of a scale is there to damage");
+        let root = table.index_roots[i];
+        let root = match how {
+            "taken out" => hoie_database_engine::btree::delete(&mut tx.writer, root, &key).unwrap().0,
+            "added" => {
+                let mut other = key.clone();
+                *other.last_mut().unwrap() = 29;
+                hoie_database_engine::btree::put(&mut tx.writer, root, &other, &value).unwrap().0
+            }
+            _ => hoie_database_engine::btree::put(&mut tx.writer, root, &key, &[value[0] + 1]).unwrap().0,
+        };
+        Arc::make_mut(tx.catalog.tables.get_mut("t").unwrap()).index_roots[i] = root;
+        txn.commit().unwrap();
+        let e = db.check().unwrap_err().to_string();
+        assert!(e.contains("summary index \"by_k\""), "{how}: {e}");
+    }
+}
+
+#[test]
+fn the_account_list_keyed_by_a_uuid_user_takes_addresses_of_972_bytes_and_not_973() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let def = TableDef::new("t")
+        .column(ColumnDef::new("id", Type::Int))
+        .column(ColumnDef::new("user_id", Type::Uuid))
+        .column(ColumnDef::new("address", Type::Text))
+        .column(ColumnDef::new("read", Type::Bool))
+        .column(ColumnDef::new("saved", Type::Bool))
+        .column(ColumnDef::new("date", Type::Timestamp))
+        .primary_key(["id"])
+        .index(IndexDef::new("accounts").on(["user_id", "address"]).summary(
+            ["user_id", "address"],
+            [("count", count()), ("unread", count().filter(col("read").eq(false))), ("saved_count", count().filter(col("saved").eq(true))), ("latest", max(col("date")))],
+        ));
+    let db = setup(&engine, def);
+    let row = |id: i64, n: usize| Insert::into("t").set("id", id).set("user_id", Value::Uuid([7; 16])).set("address", "a".repeat(n)).set("read", false).set("saved", false).set("date", Value::Timestamp(1));
+    run(&db, |txn| {
+        txn.insert(&row(1, 972), None).unwrap();
+    });
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let e = txn.insert(&row(2, 973), None).unwrap_err().into_db();
+    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
+    assert!(e.message.contains("lone text key") && e.message.contains("each other key takes about its own length"), "{}", e.message);
+}

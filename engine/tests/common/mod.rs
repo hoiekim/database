@@ -68,8 +68,18 @@ pub fn items() -> TableDef {
                 ("first", min(col("name"))),
                 ("last", max(col("id"))),
                 ("worded", count().filter(col("body").ne(""))),
+                // Decimals of scale 1 or 2, or an integer, by the row: a
+                // sum that keeps counts of its scales, and comes down to a
+                // smaller scale as the rows of the largest go.
+                ("shares", sum(share())),
             ],
         ))
+}
+
+/// What a row of `items` adds to the `shares` sum.
+pub fn share() -> Expr {
+    let id = || col("id");
+    when((id() % 3).eq(0), id() * Value::Decimal("1.5".parse().unwrap()), when((id() % 3).eq(1), id() * Value::Decimal("0.25".parse().unwrap()), id()))
 }
 
 /// What a row of `items` holds, as the model keeps it.
@@ -176,11 +186,22 @@ pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
         .rows
         .iter()
         .map(|r| {
-            let [Value::Int(owner), Value::Text(tag), Value::Int(n), Value::Int(ids), Value::Text(first), Value::Int(last), Value::Int(worded)] = &r[..] else { panic!("unexpected group {r:?}") };
+            let [Value::Int(owner), Value::Text(tag), Value::Int(n), Value::Int(ids), Value::Text(first), Value::Int(last), Value::Int(worded), _] = &r[..] else { panic!("unexpected group {r:?}") };
             ((*owner, tag.clone()), (*n, *ids, first.clone(), *last, *worded))
         })
         .collect();
     assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "the totals per owner and tag");
+    // The decimal sum, as the grouped query over the rows adds it: the
+    // same value at the same scale.
+    let over_rows = txn
+        .query(
+            &Query::table("items").whole().each("tag", col("tags")).group_by([col("owner"), col("tag")]).select("owner", col("owner")).select("tag", col("tag")).select("shares", sum(share())).order_by(col("owner")).order_by(col("tag")),
+            None,
+        )
+        .unwrap();
+    let kept: Vec<String> = totals.rows.iter().map(|r| format!("{:?} {:?} {}", r[0], r[1], r[7])).collect();
+    let counted: Vec<String> = over_rows.rows.iter().map(|r| format!("{:?} {:?} {}", r[0], r[1], r[2])).collect();
+    assert_eq!(kept, counted, "the decimal sums per owner and tag");
     let by_name = txn.query(&Query::table("items").index("items_name", KeyRange::all()).columns(["name"]), None).unwrap();
     let mut names: Vec<&String> = model.values().map(|i| &i.name).collect();
     names.sort();
