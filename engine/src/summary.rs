@@ -655,6 +655,9 @@ fn best(ctx: &Ctx, table: &Table, spec: &Spec, root: PageId, prefix: &[u8]) -> R
     eval(ctx, &scope, spec.arg.ok_or_else(bad)?)
 }
 
+/// What is called with each entry of a tree, key and value.
+pub type OnEntry<'f> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'f;
+
 /// What the consistency check builds a summary index into from the rows:
 /// the groups, kept to be compared with the tree's; and each member,
 /// looked up in the tree as it is made and counted, never kept.
@@ -672,7 +675,7 @@ impl<'p> Checking<'p> {
 
     /// Compares the tree's entries with what the rows called for: call
     /// once the rows have all been counted in, with the tree's entries.
-    pub fn compare(mut self, specs: &[Spec], entries: &mut dyn FnMut(&mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>) -> Result<()> {
+    pub fn compare(mut self, specs: &[Spec], entries: &mut dyn FnMut(&mut OnEntry) -> Result<()>) -> Result<()> {
         let mut members = 0u64;
         let groups = &mut self.groups;
         entries(&mut |key, value| {
