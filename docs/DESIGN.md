@@ -1069,13 +1069,19 @@ A read costs the groups in its range, not the rows under them.
   a longer one is read from the member's row. When a row leaves, its
   member goes, and the next best is simply first.
 - **Sizes.** A group's entry holds its keys twice (in its key, and
-  beside it as values) and its counts and sums, so its keys can take
-  about half of what an ordered index's key can: past that the write
-  that brings the group's first row is refused with `KeyTooLong`. A
-  member's key is its group's keys, its value and the row's key, held
-  to the 1,900 bytes of any key. Because the entry holds no minimum or
-  maximum, a row leaving never makes it longer: a delete, or an update
-  that takes values away, is never refused for size.
+  beside it as values) and its counts and sums, which grow as rows come
+  (a count is a varint; a decimal sum keeps a count for each scale it
+  holds). Whether a group fits is decided once, by its keys and the
+  index's totals, when the group is made: against the most its entry
+  can ever take, each count at its longest and each sum holding all 31
+  scales. A group that would not fit is refused with `KeyTooLong` at
+  the write that would make it, and once made no write to it is refused
+  for size. So its keys can take about half of what an ordered index's
+  key can, less what its totals may take (about 400 bytes for a sum, 11
+  for a count, a minimum or a maximum). A member's key is its group's
+  keys, its value and the row's key, held to the 1,900 bytes of any
+  key; a row leaving takes its member away and never makes an entry
+  longer.
 - **An update that changes no column the keys and filter read** leaves
   the row in its groups: only its totals are worked out again, and each
   group's entry is read and written once.

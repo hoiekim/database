@@ -146,6 +146,11 @@ fn summary_part(ctx: &Ctx, table: &Table, i: usize, row: &Row) -> Result<Option<
 /// The entries `row` has in index `i` of `table`.
 fn index_entries(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> Result<Vec<Entry>> {
     let def = &table.indexes[i].def;
+    // A summary index has no entry of a row's own (`summary`): its keys
+    // and filter are worked out there, once.
+    if is_summary(table, i) {
+        return Ok(Vec::new());
+    }
     let frame = [Frame { alias: &table.name, table, row: Some(row) }];
     let scope = row_scope(&frame);
     if let Some(filter) = &def.filter {

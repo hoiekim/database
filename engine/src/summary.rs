@@ -422,6 +422,26 @@ impl State {
     }
 }
 
+/// The most a group's entry can take, whatever rows come: each count at
+/// the longest a varint is, and each sum holding decimals of every scale.
+fn most_bytes(state: &State, specs: &[Spec]) -> usize {
+    const VARINT: usize = 10;
+    let mut w = Writer::new();
+    for key in &state.keys {
+        codec::put_value(&mut w, key);
+    }
+    let scales = usize::from(database_protocol::decimal::MAX_SCALE) + 1;
+    let totals: usize = specs
+        .iter()
+        .map(|s| match s.kind {
+            Kind::Count => VARINT,
+            Kind::Sum => VARINT + 16 + 1 + scales * (1 + VARINT),
+            Kind::Min | Kind::Max => VARINT + 1,
+        })
+        .sum();
+    VARINT + VARINT + w.buf.len() + totals
+}
+
 /// The kind a minimum or maximum has while it has no values.
 const NO_CLASS: u8 = 0xFF;
 
@@ -599,15 +619,23 @@ pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Pa
         if before.as_ref() == Some(&bytes) {
             continue;
         }
-        // A group holds its keys twice, in its key and beside it: they
-        // can take about half of what an ordered index's key can. A row
-        // leaving never makes the entry longer, so this refuses only a
-        // write that brings a row in.
-        if key.len() <= btree::MAX_KEY && bytes.len() > btree::max_value(key.len()) {
-            return Err(Error::db(
-                ErrorCode::KeyTooLong,
-                format!("a group of summary index {name:?} takes {} bytes with its keys and totals, where {} fit: its keys can take about half of the {} bytes an ordered index's can", key.len() + bytes.len(), key.len() + btree::max_value(key.len()), btree::MAX_KEY),
-            ));
+        // A group holds its keys twice, in its key and beside it, and its
+        // counts and sums grow as rows come. Whether it fits is decided
+        // once, when it is made, against the most its entry can ever take:
+        // after that no write is refused for its size.
+        if before.is_none() && key.len() <= btree::MAX_KEY {
+            let most = most_bytes(&state, specs);
+            if most > btree::max_value(key.len()) {
+                return Err(Error::db(
+                    ErrorCode::KeyTooLong,
+                    format!(
+                        "a group of summary index {name:?} would take up to {} bytes with its keys and totals, where {} fit: its keys can take about half of the {} bytes an ordered index's can, less what its totals may take",
+                        key.len() + most,
+                        key.len() + btree::max_value(key.len()),
+                        btree::MAX_KEY
+                    ),
+                ));
+            }
         }
         space.put(&key, &bytes)?;
     }
@@ -662,6 +690,7 @@ pub type OnEntry<'f> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'f;
 /// the groups, kept to be compared with the tree's; and each member,
 /// looked up in the tree as it is made and counted, never kept.
 pub struct Checking<'p> {
+    name: &'p str,
     pages: &'p dyn btree::Pages,
     root: PageId,
     groups: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -669,31 +698,33 @@ pub struct Checking<'p> {
 }
 
 impl<'p> Checking<'p> {
-    pub fn new(pages: &'p dyn btree::Pages, root: PageId) -> Checking<'p> {
-        Checking { pages, root, groups: BTreeMap::new(), members: 0 }
+    /// For summary index `name`, whose tree is at `root`.
+    pub fn new(name: &'p str, pages: &'p dyn btree::Pages, root: PageId) -> Checking<'p> {
+        Checking { name, pages, root, groups: BTreeMap::new(), members: 0 }
     }
 
     /// Compares the tree's entries with what the rows called for: call
     /// once the rows have all been counted in, with the tree's entries.
     pub fn compare(mut self, specs: &[Spec], entries: &mut dyn FnMut(&mut OnEntry) -> Result<()>) -> Result<()> {
         let mut members = 0u64;
+        let name = self.name;
         let groups = &mut self.groups;
         entries(&mut |key, value| {
             if key.first() != Some(&GROUPS) {
                 members += 1;
                 return Ok(());
             }
-            let want = groups.remove(key).ok_or_else(|| Error::corrupt("a summary index holds a group the rows do not call for"))?;
+            let want = groups.remove(key).ok_or_else(|| Error::corrupt(format!("summary index {name:?} holds a group the rows do not call for")))?;
             if !same_group(value, &want, specs)? {
-                return Err(Error::corrupt("a summary index holds a group whose totals are not its rows'"));
+                return Err(Error::corrupt(format!("summary index {name:?} holds a group whose totals are not its rows'")));
             }
             Ok(())
         })?;
         if !groups.is_empty() {
-            return Err(Error::corrupt(format!("a summary index lacks {} groups the rows call for", groups.len())));
+            return Err(Error::corrupt(format!("summary index {name:?} lacks {} groups the rows call for", groups.len())));
         }
         if members != self.members {
-            return Err(Error::corrupt(format!("a summary index holds {members} members where the rows call for {}", self.members)));
+            return Err(Error::corrupt(format!("summary index {name:?} holds {members} members where the rows call for {}", self.members)));
         }
         Ok(())
     }
@@ -710,7 +741,7 @@ impl Space for Checking<'_> {
             return Ok(());
         }
         if btree::get(self.pages, self.root, key)?.as_deref() != Some(value) {
-            return Err(Error::corrupt("a summary index lacks a member a row calls for"));
+            return Err(Error::corrupt(format!("summary index {:?} lacks a member a row calls for", self.name)));
         }
         self.members += 1;
         Ok(())
@@ -719,7 +750,7 @@ impl Space for Checking<'_> {
     fn delete(&mut self, key: &[u8]) -> Result<()> {
         // Only counting in is done here: a group goes only when its
         // last row does.
-        Err(Error::corrupt(format!("the check of a summary index took out an entry of {} bytes", key.len())))
+        Err(Error::corrupt(format!("the check of summary index {:?} took out an entry of {} bytes", self.name, key.len())))
     }
 }
 

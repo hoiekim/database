@@ -1491,7 +1491,7 @@ impl Database {
                     // the writes take: the groups kept to be compared,
                     // each member looked up in the tree as it is made.
                     let specs = crate::summary::specs(table, i)?;
-                    let mut checking = crate::summary::Checking::new(pages, table.index_roots[i]);
+                    let mut checking = crate::summary::Checking::new(&index.def.name, pages, table.index_roots[i]);
                     for pk in &keys {
                         let row = exec::fetch(&ctx, table, pk)?.ok_or_else(|| Error::corrupt("a row vanished during the check"))?;
                         if let Some(part) = crate::summary::part_of(&ctx, table, i, &specs, &row)? {

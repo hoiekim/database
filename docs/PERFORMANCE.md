@@ -2745,8 +2745,10 @@ and the server's CPU per write:
 A change of a flag the summary counts leaves the mail in its groups
 (no column of the keys or the filter changed): its totals are worked
 out again from the new row, and each group's entry is read and written
-once. In the process, with syncs off, that took a flip of the read flag
-from 7.2 to 22.0 µs. An earlier version of the benchmark built the index
+once. In the process, with syncs off, a flip of the read flag took 15.4 to
+18.6 µs with the summary against 7.0 to 7.7 without (three rounds),
+having taken 20.6 to 22.1 before the summary's keys and filter were
+worked out once per row image rather than twice. An earlier version of the benchmark built the index
 just before the writes it timed, and counted the checkpoint of that
 build to them: flag changes then seemed to cost 145 µs more. Building
 the index over the 14,914 mails already there took 158 to 179 ms.

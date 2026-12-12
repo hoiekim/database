@@ -25,7 +25,9 @@ use database_protocol::schema::*;
 use database_protocol::value::{Type, Value};
 
 const TEXTS: [&str; 7] = ["", "a", "ab", "b", "é", "zz", "a\0"];
-const DECIMALS: [&str; 6] = ["0", "1.5", "-2.25", "10", "0.001", "7.10"];
+// 10 and 10.0 are one key and two values: a member whose key stays
+// while its value changes.
+const DECIMALS: [&str; 7] = ["0", "1.5", "-2.25", "10", "10.0", "0.001", "7.10"];
 
 fn table() -> TableDef {
     TableDef::new("t")
@@ -543,4 +545,82 @@ fn two_nans_in_a_list_are_one_key_and_count_the_row_once() {
     });
     assert!(read_all(&db, "by_x").is_empty());
     db.check().unwrap();
+}
+
+#[test]
+fn a_group_that_is_made_fits_whatever_rows_and_scales_come_after() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let totals = [("n", count()), ("top", max(col("id"))), ("ids", sum(col("id"))), ("ds", sum(col("d")))];
+    let def = TableDef::new("t")
+        .column(ColumnDef::new("id", Type::Int))
+        .column(ColumnDef::new("k", Type::Text))
+        .column(ColumnDef::new("d", Type::Decimal(None)).nullable())
+        .primary_key(["id"])
+        .index(IndexDef::new("by_k").on(["k"]).summary(["k"], totals));
+    let db = setup(&engine, def);
+    // Keys that fit only while the entry is small are refused at the
+    // group's first row, not at a later one.
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let e = txn.insert(&Insert::into("t").set("id", 0).set("k", "k".repeat(800)), None).unwrap_err().into_db();
+    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
+    assert!(e.message.contains("up to"), "{}", e.message);
+    drop(txn);
+    // Keys that fit take any number of rows, and decimals of every scale.
+    let key = "k".repeat(600);
+    run(&db, |txn| {
+        for id in 1..=20_000 {
+            txn.insert(&Insert::into("t").set("id", id).set("k", key.as_str()).set("d", Value::Decimal("0".parse().unwrap())), None).unwrap();
+        }
+    });
+    run(&db, |txn| {
+        for scale in 0..=30u32 {
+            let d = format!("1.{}", "0".repeat(scale as usize));
+            let d = if scale == 0 { "1".to_string() } else { d };
+            txn.update(&Update::table("t").set("d", Value::Decimal(d.parse().unwrap())).filter(col("id").eq(i64::from(scale) + 1)), None).unwrap();
+        }
+    });
+    let rows = read_all(&db, "by_k");
+    assert_eq!(rows[0][1], Value::Int(20_000));
+    run(&db, |txn| {
+        txn.delete(&Delete::from("t").filter(col("id").gt(10)), None).unwrap();
+    });
+    assert_eq!(read_all(&db, "by_k")[0][1], Value::Int(10));
+    db.check().unwrap();
+}
+
+/// Takes out the first entry of summary index `index` whose key starts
+/// with `first`, behind the writes' back, as damage would.
+fn damage(db: &Arc<Database>, index: &str, first: u8) {
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let tx = txn.raw().unwrap();
+    let table = tx.catalog.tables.get("mails").unwrap().clone();
+    let i = table.index(index).unwrap();
+    let key = {
+        let mut cursor = hoie_database_engine::btree::Cursor::new(&tx.writer, table.index_roots[i]);
+        cursor.seek(&[first]).unwrap();
+        cursor.key().unwrap().to_vec()
+    };
+    let (root, found) = hoie_database_engine::btree::delete(&mut tx.writer, table.index_roots[i], &key).unwrap();
+    assert!(found);
+    Arc::make_mut(tx.catalog.tables.get_mut("mails").unwrap()).index_roots[i] = root;
+    txn.commit().unwrap();
+}
+
+#[test]
+fn the_check_names_the_summary_index_it_finds_damaged() {
+    for (first, what) in [(0x01, "lacks a member"), (0x00, "lacks 1 groups")] {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs);
+        let db = setup(&engine, mails());
+        run(&db, |txn| {
+            for n in 0..20 {
+                txn.insert(&mail(n, 1, &["a@x", "b@x"], n), None).unwrap();
+            }
+        });
+        db.check().unwrap();
+        damage(&db, "accounts", first);
+        let e = db.check().unwrap_err().to_string();
+        assert!(e.contains("summary index \"accounts\"") && e.contains(what), "{e}");
+    }
 }

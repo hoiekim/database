@@ -129,6 +129,12 @@ pub fn verify_indexes(db: &Arc<Database>, model: &Model) {
     db.check().expect("the files are consistent");
 }
 
+/// A group of `items_tag_totals`: owner and tag.
+type TagGroup = (i64, String);
+/// Its totals: rows, the sum of their ids, the least name, the greatest
+/// id, and the rows with a body.
+type TagTotals = (i64, i64, String, i64, i64);
+
 /// Compares what each index of the table gives with the model.
 pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
     let txn = db.begin_read();
@@ -152,7 +158,7 @@ pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
     }
     // The totals per owner and tag, as the rows make them.
     let totals = txn.query(&Query::table("items").index("items_tag_totals", KeyRange::all()), None).unwrap();
-    let mut want: BTreeMap<(i64, String), (i64, i64, String, i64, i64)> = BTreeMap::new();
+    let mut want: BTreeMap<TagGroup, TagTotals> = BTreeMap::new();
     for (id, item) in model {
         let mut tags = item.tags.clone();
         tags.sort();
@@ -166,7 +172,7 @@ pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
             group.4 += i64::from(!item.body.is_empty());
         }
     }
-    let got: Vec<((i64, String), (i64, i64, String, i64, i64))> = totals
+    let got: Vec<(TagGroup, TagTotals)> = totals
         .rows
         .iter()
         .map(|r| {
