@@ -63,7 +63,10 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   or `param(n)`, no transaction that begins with its first statement in
   one request, no batches, and no `explain`. It cannot set `keep_start`
   on a column, and a table that uses `keep_start` is described to it
-  without the setting.
+  without the setting. Nor can it make a summary index (version 10): a
+  table's summary indexes are left out of what `describe()` gives it,
+  and it reads one by naming it in a query, as any index
+  (`docs/CLIENT.md`, "Summary indexes").
 - **Calls block.** A `Client` may be shared between threads; it keeps a
   pool of connections (8 by default, `?pool=n` in the URL). A
   transaction is used by one thread at a time.

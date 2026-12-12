@@ -2648,6 +2648,139 @@ machine, where client, router and both servers shared four cores.
 Nothing here measures either with several nodes: not replication,
 not what a node's death costs, not how either spreads load.
 
+## One user's account list
+
+The mail application asks for a user's accounts on every account list
+and every IMAP `LIST` or `SELECT`: the mail that is neither expunged, a
+draft nor spam, counted once under each address it was sent to, kept
+to the addresses on the user's domains, with for each the mails, the
+unread, the saved and the newest date, newest first. Over the rows
+that is a range of `mails_user_date`, an `each` over four JSON columns,
+and a `group_by`. On the host it runs on (one vCPU shared with the
+applications) the server's slow log gave it a median of 1.0 s for a
+user of 14,914 mails (p90 1.5 s), where Postgres had been much faster
+before the move.
+
+`./target/release/bench --accounts` makes that user (150 addresses of
+the user's own on three domains, 2,000 outside ones, 8% sent, 5% spam,
+1% expunged, bodies of 2 to 60 kB, 1 GB on disk) and runs the
+statement three ways: over the rows as the application sends it, from
+a summary index that keeps the same totals (`CLIENT.md`, "Summary
+indexes"), and on Postgres 16 over its rows; twenty times each after one
+run not counted, the summary two hundred times. The two answers of this
+server are compared and must be the same. Beside the time the client
+sees is the server's own time for the statement, which `explain` and
+the slow log give, and the server's CPU per statement. A 4-vCPU Xeon at
+2.1 GHz, 32 MB of cache, three runs (each figure is the range of the
+three):
+
+| the account list | median | p90 | server's own time | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 101.6-104.4 ms | 104.2-115.3 ms | 102.5-104.0 ms | 95.5-102.5 ms |
+| this server, from the summary index | 6.5-7.0 ms | 7.0-9.5 ms | 6.0-6.2 ms | 6.1-7.0 ms |
+| Postgres 16, over the rows | 72.7-84.4 ms | 83.7-89.5 ms | - | 74.5-82.5 ms |
+
+With each server on one CPU and the benchmark on the others
+(`BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256`), two runs:
+
+| the account list, one CPU | median | p90 | server's own time | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 91.8-104.0 ms | 118.4-123.2 ms | 101.8-104.1 ms | 92.0-104.0 ms |
+| this server, from the summary index | 6.3-6.5 ms | 6.8-7.0 ms | 5.8-6.0 ms | 6.0 ms |
+| Postgres 16, over the rows | 84.9-85.5 ms | 87.1-87.2 ms | - | 81.5-83.0 ms |
+
+Over the rows the statement read 14,914 entries and 14,914 rows; from
+the summary, 1,876 entries (the user's groups: its own 150 addresses
+and the outside ones its sent mail went to) and no row. A statement on
+one connection uses one CPU either way, so pinning changes little here:
+what one CPU of the production host gives is a slower CPU shared with
+other work, which the benchmark cannot make. The production figure is
+the slow log's, the server's own time; against the server's own time
+here, about 103 ms, that host is about 9.7 times slower, and by the same
+factor the summary's 6 ms would be about 60 ms there. That is an
+estimate from the ratio, not a measurement on that host.
+
+Where the time over the rows went, taken apart on the same data, the
+statement made shorter a step at a time and timed in the process that
+holds the database (`Embedded`), so with no network in the figures:
+
+| what the statement does | ms |
+|---|---:|
+| reads the entries and the rows, counts them | 15 |
+| and tests three flags | 20 |
+| and makes the address lists out of four JSON columns | 69 |
+| and groups by address | 78 |
+| and counts and finds the newest date, sorted | 93 |
+| and keeps the user's domains (`ilike`) | 105 |
+
+With a page cache of 2 MB in place of 32 the first line was 31 ms and
+the last 127: the work is done per row, half of it parsing JSON, and
+not in reading pages. That is why the summary keeps the totals rather
+than the columns: an index that carried the columns would take away the
+first and third lines and leave a third of the time, still growing
+with the user's mail.
+
+Of what is left, most is the filter on the user's domains, six `ilike`
+and `lower` comparisons for each address, most of them outside ones:
+taken apart in the process as above, on a first version that kept the
+newest date in the group's entry, reading and decoding the 1,313 groups
+of that data took about 1 ms and the filter about 2.7 ms more. (Each
+group now also seeks its newest date's member.) `like` and `ilike` build their
+pattern (`text::Like::new`, in `eval.rs`) again for each value, even
+where it is a constant: that is what to look at next, for every query
+that uses them.
+
+What keeping it costs a write: durable writes one at a time on one
+connection, after a checkpoint (so that what the load or the index's
+build left to write out is not counted to them), with the client's time
+and the server's CPU per write:
+
+| a durable write, three runs | without the summary index | with it |
+|---|---:|---:|
+| insert a mail (500) | 683-738 µs, CPU 480-520 µs | 741-818 µs, CPU 540-560 µs |
+| change its read flag (2,000) | 125-133 µs, CPU 60 µs | 169-172 µs, CPU 80-95 µs |
+| the same, one CPU (two runs): insert | 677-742 µs, CPU 380-420 µs | 769-885 µs, CPU 480 µs |
+| the same, one CPU: change the read flag | 150-152 µs, CPU 65-70 µs | 171-182 µs, CPU 90-100 µs |
+
+A change of a flag the summary counts leaves the mail in its groups
+(no column of the keys or the filter changed): its totals are worked
+out again from the new row, and each group's entry is read and written
+once. In the process, with syncs off, that took a flip of the read flag
+from 7.2 to 22.0 µs. An earlier version of the benchmark built the index
+just before the writes it timed, and counted the checkpoint of that
+build to them: flag changes then seemed to cost 145 µs more. Building
+the index over the 14,914 mails already there took 158 to 179 ms.
+
+### What it costs a server that has none
+
+The kind is in every build. Against `main` before it, on the same
+machine:
+
+- **The binary**: 3,381,632 bytes against 3,261,112, 118 kB (3.7%) more.
+- **Memory when idle**: 4.74 to 4.82 MB held, three starts, against
+  4.68 to 4.72 MB.
+- **Requests**: the benchmark's workloads that read through indexes and
+  write rows of a table with indexes, on a server with no summary index,
+  three runs of each build interleaved, each server driven by its own
+  build of the benchmark (operations a second; server CPU per
+  operation):
+
+| workload | before | with the kind |
+|---|---:|---:|
+| session lookup, 1 connection | 76,572-77,627/s; 8.0-8.5 µs | 82,033-102,216/s; 5.5-7.5 µs |
+| durable insert, 1 connection | 16,314-17,728/s; 35 µs | 6,388-15,915/s; 35-50 µs |
+| mailbox page, 4 connections | 14,870-15,998/s; 112-118 µs | 15,177-15,561/s; 110-111 µs |
+| flag update by key, 4 connections | 13,337-14,489/s; 102-113 µs | 14,909-16,224/s; 95-105 µs |
+| count unread of 5,000, 4 connections | 453-487/s; 6.4-7.0 ms | 459-482/s; 6.5-6.9 ms |
+
+Every figure is within what the same build varies by from run to run.
+The one that stands out, a run of durable inserts at 6,388 a second,
+waited on the disk: its CPU per insert was 50 µs and its p99 830 µs
+where the others' were 115 to 181 µs. What the kind adds to a request
+that meets no summary index is a test of each index's kind as a row is
+written and as a ranged index is read, and a look for the named index's
+view when a query names one.
+
 ## Running it
 
 ```sh
@@ -2663,6 +2796,7 @@ BENCH_CONNECTIONS=1 BENCH_WORKLOADS=upsert ./target/release/bench --only ours
 BENCH_SOCKET=1 ./target/release/bench  # both servers through Unix domain sockets, not TCP
 BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this server under TLS
 ./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
+./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```

@@ -1003,6 +1003,114 @@ the very text they were cut from, compared whole: a default in place of
 a text not given, an upsert that writes another text, or a table changed
 meanwhile only means that the row is cut again under the turn.
 
+## Summary indexes (`summary.rs`)
+
+A grouped aggregate over an index range costs what the range holds: the
+mail application's account list, one user's 14,914 mails counted per
+address, read 14,914 entries and 14,914 rows. By the server's own
+measure it took about 103 ms on a developer's machine, and about a
+second on one shared vCPU (`PERFORMANCE.md`, "One user's account
+list"). Where that time went, measured by taking the query apart in
+the process that holds the database (one user, 2-60 KB bodies, 32 MB
+cache):
+
+| what the query does | ms |
+|---|---:|
+| reads the entries and the rows, counts them | 15 |
+| and tests three flags | 20 |
+| and makes the address lists out of four JSON columns | 69 |
+| and groups by address | 78 |
+| and counts and finds the newest date, sorted | 93 |
+| and keeps the owner's domains (`ilike`) | 105 |
+
+A page cache of 2 MB in place of 32 added 16 ms: the time is the work
+done per row, half of it parsing JSON. Reading fewer rows (an index
+that carries the columns) would take away the first and third lines and
+leave the grouping, about a third. A faster path per row (the
+specialized scan of the analytics design) leaves out JSON and lists by
+design. Either way the cost still grows with the user's mail, on every
+account list and every IMAP `LIST`.
+
+So the database keeps the answer. A **summary index** is declared as
+an index is, with keys, an optional filter, and totals:
+
+```rust
+IndexDef::new("mails_accounts")
+    .on(["user_id"])
+    .on_each(recipient_addresses())
+    .filter(col("expunged").eq(false).and(col("draft").eq(false)).and(col("is_spam").eq(false)))
+    .summary(["user_id", "address"], [
+        ("count", count()),
+        ("unread", count().filter(col("read").eq(false))),
+        ("latest", max(col("date"))),
+    ])
+```
+
+It holds one entry per group: what
+`Query::table(t).filter(f).each(..).group_by(keys)` would count, kept
+by every write in the same transaction as the rows. A query reads it
+by naming it, as it names any index, and gets one row per group in key
+order, with the keys and the totals as its columns; filter, sort,
+limit, joins and even grouping again apply to those rows as to any.
+A read costs the groups in its range, not the rows under them.
+
+- **Totals** are `count()`, `count(x)`, `sum(x)`, `min(x)` and `max(x)`,
+  each with an optional `.filter(..)`. A count or a sum is added to and
+  taken from. A sum takes integers and decimals only: a sum of floats
+  depends on the order it is added in, and taking a value back out does
+  not restore it. A decimal sum keeps how many values of each scale it
+  holds, so that its scale is the one a query would give.
+- **A minimum or a maximum cannot be taken back** from its value alone,
+  and is not kept in the group's entry. For each, the index keeps a
+  **member** per row and group, ordered by the value (descending for a
+  maximum), in a part of its tree that a read of the groups never passes
+  through; a read of a group seeks its first member, and that is the
+  best. A member holds the value itself when it is 64 bytes or less, and
+  a longer one is read from the member's row. When a row leaves, its
+  member goes, and the next best is simply first.
+- **Sizes.** A group's entry holds its keys twice (in its key, and
+  beside it as values) and its counts and sums, so its keys can take
+  about half of what an ordered index's key can: past that the write
+  that brings the group's first row is refused with `KeyTooLong`. A
+  member's key is its group's keys, its value and the row's key, held
+  to the 1,900 bytes of any key. Because the entry holds no minimum or
+  maximum, a row leaving never makes it longer: a delete, or an update
+  that takes values away, is never refused for size.
+- **An update that changes no column the keys and filter read** leaves
+  the row in its groups: only its totals are worked out again, and each
+  group's entry is read and written once.
+- **A group with no rows left is removed.** Every group counts its rows,
+  whatever totals it has.
+- **Nothing chooses a summary index**, and it is never the way an update
+  or a delete finds its rows: its rows are groups.
+- **Durability comes with the log as it is.** The log holds logical
+  changes, and recovery replays them through the same writes that keep
+  every index, so a replayed commit moves the summary exactly as it did
+  the first time. Creating one is logged as an index is, and replayed
+  by building it from the rows. `check` counts every row in again by
+  the same steps the writes take and compares: it holds the groups'
+  entries it expects, and looks each member up in the tree as it is made
+  and counts it, without holding it.
+- **A group's row is made from its entry**, through a table of the
+  index's own (the keys under their names, then the totals), so the
+  rest of the pipeline reads it as it reads any row. A summary with no
+  keys has one group while the table has rows and none when it has
+  none, where a grouped query with no keys always gives one row.
+- **The kind is new in the files and on the wire.** A catalog that has
+  a summary index is one a server from before cannot read, as with
+  `keep_start`; a database that has none is stored as it was. A client
+  of a protocol version before 10 is described its tables without them.
+- **For the proposed cluster (`SCALING.md`) and the analytics design**,
+  nothing of this is built yet, and the plan is that a shard would keep
+  its own summary, as it keeps its other indexes, and the totals of a
+  group split across shards would merge by the analytics design's rules
+  (counts and sums add, minima and maxima compare).
+
+What it costs is a write: each row written changes its groups' entries,
+and one member per minimum or maximum, as an index entry would. A
+server that has no summary index pays nothing measurable for the kind
+(`PERFORMANCE.md`, "One user's account list").
+
 ## The server (`server/`)
 
 One process serves every database in the data directory. Each connection

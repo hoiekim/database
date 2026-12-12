@@ -187,6 +187,8 @@ db.create_table_if_not_exists(
   row once under each distinct item of the list. `.unique()` forbids two
   rows with the same keys; rows where a key is NULL are exempt, as in SQL.
   `.filter(expr)` indexes only the rows where the expression is true.
+  `.summary(names, totals)` makes the index keep totals per group in
+  place of an entry per row: see "Summary indexes" below.
 - A text written to a `Uuid`, `Timestamp`, `Date` or decimal column is
   parsed, and refused with `TypeMismatch` if it is not one. Any other
   wrong type is refused the same way. A decimal is rounded to the
@@ -377,7 +379,9 @@ let cost = db.explain(Query::table("mails").index("mails_user_date", KeyRange::e
   table, and `explain` then shows the entries read before it was.
 - `rows_read` counts every row read from a table: in key order, through
   an index, and by joins and subqueries. `index_entries` counts the
-  entries read from indexes, and a search's hits.
+  entries read from indexes, and a search's hits. A query that names a
+  summary index reads a group for each entry and no rows, and its way
+  says `by summary index "name"` (see "Summary indexes").
 - A query is healthy when what it reads is close to what it returns (or,
   for an aggregate, to what it has to count). `rows_read` near the size
   of the table means a filter doing an index's work; `index_entries` far
@@ -464,6 +468,96 @@ rows.
 `each("address", list_expr)` repeats a row once per distinct item of a
 list computed from it, with the item as the column `address`: group by it
 to count rows per item.
+
+### Summary indexes
+
+A grouped aggregate over a range reads every row of the range, every
+time. Where an application asks for the same totals often (a user's
+mail counted per address, on every account list), the database can
+keep them instead, as rows change, in a **summary index**:
+
+```rust
+let recipients = col("to_address").json_pluck("address").list_concat(col("cc_address").json_pluck("address"));
+db.create_index("mails", IndexDef::new("mails_accounts")
+    .on(["user_id"])
+    .on_each(recipients)
+    .filter(col("expunged").eq(false).and(col("is_spam").eq(false)))
+    .summary(["user_id", "address"], [
+        ("count", count()),
+        ("unread", count().filter(col("read").eq(false))),
+        ("latest", max(col("date"))),
+    ])).await?;
+
+// One row per address of the user's: user_id, address, count, unread, latest.
+let accounts = db.query(Query::table("mails")
+    .index("mails_accounts", KeyRange::eq([user]))
+    .filter(col("address").like("%@example.com"))
+    .order_by(col("latest").desc())).await?;
+```
+
+- The index keeps one entry per **group**, a distinct value of its keys,
+  holding what this query would give for it:
+  `Query::table(t).whole().filter(<the index's filter>).each(..).group_by(<its keys>)`
+  with the totals selected. An `on_each` key counts a row once under
+  each distinct item of its list, as `each` does. Every write keeps it,
+  in the transaction that changes the rows, so a read sees exactly the
+  rows of its own moment, whichever server or process wrote them.
+- A query reads it by naming it with `index`, as any index, with a
+  range of its keys' leading values. It gives **one row per group**, in
+  the order of the keys, and the columns are the keys under `names`,
+  then each total under its own name. `filter`, `order_by`, `limit`,
+  `select`, joins and even `group_by` apply to those rows as to any
+  table's. With no keys there is one group, of every row, while the
+  table has any: a summary of an empty table has no rows, where a
+  grouped query with no keys gives one.
+- **A read costs its groups, not their rows**: `explain` counts an
+  entry per group and no rows, and names the way as
+  `"mails" by summary index "mails_accounts"`. The account list of a
+  user with 14,914 mails read 1,876 groups in 6 ms of the server's
+  time, where the same totals over the rows read 14,914 entries and
+  14,914 rows in about 103 ms (`PERFORMANCE.md`, "One user's account
+  list"). A minimum or a maximum is read from the first of its group's
+  members, a seek each, and from that member's row where the value is
+  longer than 64 bytes: `explain` counts those rows.
+- **Totals** are `count()`, `count(x)` (built as an `Agg` with an
+  argument), `sum(x)`, `min(x)` and `max(x)`, each with an optional
+  `.filter(..)`. A sum takes integers and decimals: a float in a sum is
+  refused at the write with `TypeMismatch`, because a sum of floats
+  depends on the order it is added in, and the index could not stay
+  exact as rows come and go. A minimum or a maximum takes values of one
+  kind (numbers that are exact count as one), not JSON, lists or NaN.
+  `avg` is a sum and a count, divided; `distinct` is not kept.
+- What a summary index reads (its keys, filter and totals) is held to
+  what any index may read: the row's own columns, no clock, no
+  subquery. An expression that fails on a row (a sum of a float, a
+  JSON function on the wrong kind) fails the write that makes that row.
+- Groups are told apart as an index's keys are: a key that is a column
+  has the column's type, and an expression key that gives an integer
+  for one row and an equal decimal for another makes two groups, where
+  `group_by` would make one. Values that are one key (a decimal 1.50
+  and 1.5, a float -0.0 and 0.0) are one group, which shows the value of
+  the first row counted in it, even after that row has gone.
+- Ties: two groups whose sort keys are equal come in the summary's key
+  order, where over rows they come in the order the rows were met. Name
+  a second sort key where the order matters.
+- **Sizes**: a group's entry holds its keys twice, so a group's keys
+  can take about half of the 1,900 bytes an ordered index's key can;
+  a member, which holds its group's keys, its value and the row's
+  primary key, is held to the 1,900. Past either, the write that brings
+  the row is refused with `KeyTooLong`. A write that takes a row out of
+  a group, a delete or an update, is never refused for size.
+- What it costs is on the write: each row written changes the entries
+  of the groups it counts in, and keeps a member per minimum or maximum.
+  A durable change of a mail's read flag, with the account summary,
+  took 169 to 172 µs where it took 125 to 133 µs without, 20 to 35 µs
+  more of the server's CPU; an insert, mostly its sync, 40 to 60 µs
+  more CPU.
+- Nothing chooses a summary index for a query that names no index, and
+  an `update` or `delete` cannot find its rows through one: its rows are
+  groups. A unique summary index is refused.
+- A summary index is new in protocol version 10. A client of an older
+  version is described the table without it, and can still read it by
+  name; a server from before it refuses a database that has one.
 
 ### Trees
 

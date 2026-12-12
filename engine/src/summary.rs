@@ -1,0 +1,731 @@
+//! Summary indexes: totals per group, kept as rows change.
+//!
+//! A summary index is declared like an ordered index, with keys and an
+//! optional filter, and with totals (`IndexKind::Summary`). Its tree
+//! holds one entry per group, a distinct value of its keys, with what
+//!
+//! ```text
+//! Query::table(t).filter(<the index's filter>).each(..).group_by(<keys>)
+//!     .select(<totals>)
+//! ```
+//!
+//! would give for that group, kept by every write in the transaction
+//! that changes the rows. A query reads it by naming it, and gets one row
+//! per group in key order: the keys, then the totals.
+//!
+//! The tree has two parts, told apart by the first byte of a key:
+//!
+//! ```text
+//! 00 <group key>                              -> the group: rows, keys, counts, sums
+//! 01 <total> <group key> <value key> <pk>     -> a member of a min or a max
+//! ```
+//!
+//! A count and a sum are added to and taken from, in the group's entry.
+//! A minimum or a maximum is not something a value can be taken back
+//! from, and is not kept in the entry at all: each row of the group has a
+//! member, ordered by its value (descending for a maximum), and the best
+//! is the group's first member, read when the group is. A member holds
+//! the value itself when it is short, so that a read rarely needs the row
+//! it came from. So a group's entry never grows when a row leaves it, and
+//! a write that takes rows away is never refused for the size of what is
+//! left. A read of the groups never passes through the members, which
+//! sort after them.
+
+use std::collections::BTreeMap;
+
+use database_protocol::codec::{self, Reader, Writer};
+use database_protocol::decimal::Decimal;
+use database_protocol::error::{DbError, ErrorCode};
+use database_protocol::expr::{AggFunc, Expr};
+use database_protocol::schema::{IndexKind, Total};
+use database_protocol::value::Value;
+
+use crate::btree::{self, Cursor, PagesMut};
+use crate::catalog::Table;
+use crate::error::{Error, Result};
+use crate::eval::{eval, holds, Ctx, Frame, Scope};
+use crate::keys;
+use crate::page::PageId;
+
+/// The first byte of a group's key.
+pub const GROUPS: u8 = 0x00;
+/// The first byte of a member's key.
+const MEMBERS: u8 = 0x01;
+/// The most totals one summary index keeps: a member's key names its
+/// total in one byte.
+pub const MOST_TOTALS: usize = 32;
+
+/// What a total keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
+/// A total, read off its expression.
+#[derive(Clone, Copy, Debug)]
+pub struct Spec<'e> {
+    pub kind: Kind,
+    /// `None` for `count()`, which counts rows.
+    pub arg: Option<&'e Expr>,
+    pub filter: Option<&'e Expr>,
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Db(DbError::invalid(message))
+}
+
+fn mismatch(message: impl Into<String>) -> Error {
+    Error::Db(DbError::type_mismatch(message))
+}
+
+fn out_of_range() -> Error {
+    Error::db(ErrorCode::Arithmetic, "a sum kept by a summary index is out of range")
+}
+
+/// What a total's expression asks to be kept, or why it cannot be.
+pub fn spec(total: &Total) -> Result<Spec<'_>> {
+    let Expr::Agg { func, arg, filter, distinct } = &total.expr else {
+        return Err(invalid(format!("total {:?} of a summary index must be count, sum, min or max", total.name)));
+    };
+    if *distinct {
+        return Err(invalid(format!("total {:?}: a summary index keeps no distinct totals", total.name)));
+    }
+    let kind = match func {
+        AggFunc::Count => Kind::Count,
+        AggFunc::Sum => Kind::Sum,
+        AggFunc::Min => Kind::Min,
+        AggFunc::Max => Kind::Max,
+        AggFunc::Avg => return Err(invalid(format!("total {:?}: keep a sum and a count, and divide", total.name))),
+        _ => return Err(invalid(format!("total {:?} of a summary index must be count, sum, min or max", total.name))),
+    };
+    if kind != Kind::Count && arg.is_none() {
+        return Err(invalid(format!("total {:?} needs a value", total.name)));
+    }
+    Ok(Spec { kind, arg: arg.as_deref(), filter: filter.as_deref() })
+}
+
+/// The totals of index `i`, read off their expressions.
+pub fn specs(table: &Table, i: usize) -> Result<Vec<Spec<'_>>> {
+    let IndexKind::Summary { totals, .. } = &table.indexes[i].def.kind else {
+        return Err(Error::corrupt(format!("index {:?} is not a summary index", table.indexes[i].def.name)));
+    };
+    totals.iter().map(spec).collect()
+}
+
+/// What one row adds to a summary index: the groups it counts in, each
+/// once (a row counts once under each distinct item of an `each` key),
+/// and its value for each total (`None` where it does not count in it).
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub groups: Vec<(Vec<u8>, Vec<Value>)>,
+    pub values: Vec<Option<Value>>,
+}
+
+impl Part {
+    /// Whether the row adds the same to the same groups as `other` does.
+    pub fn same_as(&self, other: &Part) -> bool {
+        let bytes = |values: &[Option<Value>]| {
+            let mut w = Writer::new();
+            for value in values {
+                codec::put_value(&mut w, value.as_ref().unwrap_or(&Value::Null));
+                w.bool(value.is_some());
+            }
+            w.buf
+        };
+        self.groups.len() == other.groups.len()
+            && self.groups.iter().zip(&other.groups).all(|(a, b)| a.0 == b.0)
+            && bytes(&self.values) == bytes(&other.values)
+    }
+}
+
+/// What `row` adds to summary index `i` of `table`: `None` if it is not
+/// counted (its filter is not true, or a list key is NULL).
+pub fn part_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::row::Row) -> Result<Option<Part>> {
+    let def = &table.indexes[i].def;
+    let frame = [Frame { alias: &table.name, table, row: Some(row) }];
+    let scope = Scope { frames: &frame, ..Scope::default() };
+    if let Some(filter) = &def.filter {
+        if !holds(ctx, &scope, filter)? {
+            return Ok(None);
+        }
+    }
+    let parts = crate::exec::index_parts(table, i);
+    let mut groups: Vec<(Vec<u8>, Vec<Value>)> = vec![(Vec::new(), Vec::new())];
+    for (n, key) in def.keys.iter().enumerate() {
+        let value = eval(ctx, &scope, &key.expr)?;
+        let items = if key.each {
+            match value {
+                Value::Null => return Ok(None),
+                Value::List(items) => {
+                    let mut distinct: Vec<Value> = Vec::new();
+                    for item in items {
+                        if !distinct.iter().any(|d| d.same(&item)) {
+                            distinct.push(item);
+                        }
+                    }
+                    distinct
+                }
+                other => return Err(mismatch(format!("index {:?} expects a list, got {}", def.name, other.type_name()))),
+            }
+        } else {
+            vec![value]
+        };
+        let mut next = Vec::with_capacity(groups.len() * items.len());
+        for (bytes, values) in &groups {
+            for item in &items {
+                let item = match &parts[n].0 {
+                    Some(ty) => item.clone().coerce(ty)?,
+                    None => item.clone(),
+                };
+                let mut bytes = bytes.clone();
+                keys::encode(&mut bytes, &item, parts[n].1);
+                let mut values = values.clone();
+                values.push(item);
+                next.push((bytes, values));
+            }
+        }
+        groups = next;
+    }
+    // Each item is distinct to `same`, which folds what is one key (two
+    // NaNs, -0.0 and 0.0); and `change` takes each group once besides.
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(Part { groups, values: values_of(ctx, table, i, specs, row)? }))
+}
+
+/// What `row` gives each total of index `i`: `None` where it does not
+/// count in it (the total's filter is not true, or its value is NULL).
+pub fn values_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::row::Row) -> Result<Vec<Option<Value>>> {
+    let def = &table.indexes[i].def;
+    let frame = [Frame { alias: &table.name, table, row: Some(row) }];
+    let scope = Scope { frames: &frame, ..Scope::default() };
+    let mut values = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if let Some(filter) = spec.filter {
+            if !holds(ctx, &scope, filter)? {
+                values.push(None);
+                continue;
+            }
+        }
+        let value = match spec.arg {
+            None => Value::Bool(true),
+            Some(arg) => eval(ctx, &scope, arg)?,
+        };
+        if value.is_null() {
+            values.push(None);
+            continue;
+        }
+        match spec.kind {
+            Kind::Count => {}
+            Kind::Sum => {
+                if !matches!(value, Value::Int(_) | Value::Decimal(_)) {
+                    return Err(mismatch(format!(
+                        "index {:?} sums integers and decimals, not {}: a sum of floats depends on the order it is added in, and could not be kept exact",
+                        def.name,
+                        value.type_name()
+                    )));
+                }
+            }
+            Kind::Min | Kind::Max => match &value {
+                Value::Json(_) | Value::List(_) => return Err(mismatch(format!("index {:?} keeps no minimum or maximum of {}", def.name, value.type_name()))),
+                Value::Float(f) if f.is_nan() => return Err(mismatch(format!("index {:?} keeps no minimum or maximum of NaN", def.name))),
+                _ => {}
+            },
+        }
+        values.push(Some(value));
+    }
+    Ok(values)
+}
+
+// ------------------------------------------------------------ the state
+
+/// A sum, exactly: the total at the largest scale of the decimals in it,
+/// and how many decimals of each scale it holds, so that the scale it
+/// answers with is the one a query adding the same values would give.
+#[derive(Clone, Debug, PartialEq)]
+struct SumState {
+    n: u64,
+    mantissa: i128,
+    /// Scales of the decimals added, rising, each with how many.
+    scales: Vec<(u8, u64)>,
+}
+
+fn pow10(n: u8) -> Result<i128> {
+    10i128.checked_pow(u32::from(n)).ok_or_else(out_of_range)
+}
+
+impl SumState {
+    fn scale(&self) -> u8 {
+        self.scales.last().map_or(0, |s| s.0)
+    }
+
+    fn parts(value: &Value) -> Result<(i128, Option<u8>)> {
+        match value {
+            Value::Int(n) => Ok((i128::from(*n), None)),
+            Value::Decimal(d) => Ok((d.mantissa(), Some(d.scale()))),
+            other => Err(mismatch(format!("a sum of {}", other.type_name()))),
+        }
+    }
+
+    fn add(&mut self, value: &Value) -> Result<()> {
+        let (m, scale) = Self::parts(value)?;
+        let s = scale.unwrap_or(0);
+        let cur = self.scale();
+        if s > cur {
+            self.mantissa = self.mantissa.checked_mul(pow10(s - cur)?).ok_or_else(out_of_range)?;
+        }
+        let at = cur.max(s);
+        let term = m.checked_mul(pow10(at - s)?).ok_or_else(out_of_range)?;
+        self.mantissa = self.mantissa.checked_add(term).ok_or_else(out_of_range)?;
+        self.n += 1;
+        if let Some(s) = scale {
+            match self.scales.binary_search_by_key(&s, |x| x.0) {
+                Ok(i) => self.scales[i].1 += 1,
+                Err(i) => self.scales.insert(i, (s, 1)),
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, value: &Value) -> Result<()> {
+        let (m, scale) = Self::parts(value)?;
+        let s = scale.unwrap_or(0);
+        let cur = self.scale();
+        if s > cur || self.n == 0 {
+            return Err(Error::corrupt("a summary index's sum lacks a value it is taken from"));
+        }
+        let term = m.checked_mul(pow10(cur - s)?).ok_or_else(out_of_range)?;
+        self.mantissa = self.mantissa.checked_sub(term).ok_or_else(out_of_range)?;
+        self.n -= 1;
+        if let Some(s) = scale {
+            let i = self.scales.binary_search_by_key(&s, |x| x.0).map_err(|_| Error::corrupt("a summary index's sum lacks a value it is taken from"))?;
+            self.scales[i].1 -= 1;
+            if self.scales[i].1 == 0 {
+                self.scales.remove(i);
+            }
+        }
+        let now = self.scale();
+        if now < cur {
+            let by = pow10(cur - now)?;
+            if self.mantissa % by != 0 {
+                return Err(Error::corrupt("a summary index's sum is not what its values add up to"));
+            }
+            self.mantissa /= by;
+        }
+        Ok(())
+    }
+
+    fn value(&self) -> Result<Value> {
+        if self.n == 0 {
+            return Ok(Value::Null);
+        }
+        if self.scales.is_empty() {
+            return i64::try_from(self.mantissa).map(Value::Int).map_err(|_| out_of_range());
+        }
+        Ok(Value::Decimal(Decimal::new(self.mantissa, self.scale())))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TotalState {
+    Count(u64),
+    Sum(SumState),
+    /// How many values a minimum or maximum has, and their kind (see
+    /// `class`; nothing while there are none). The best is the group's
+    /// first member.
+    Best(u64, Option<u8>),
+}
+
+/// A group as its entry holds it.
+#[derive(Clone, Debug, PartialEq)]
+struct State {
+    /// The rows counted in the group: when none are left, it goes.
+    rows: u64,
+    keys: Vec<Value>,
+    totals: Vec<TotalState>,
+}
+
+impl State {
+    fn new(keys: Vec<Value>, specs: &[Spec]) -> State {
+        let totals = specs
+            .iter()
+            .map(|s| match s.kind {
+                Kind::Count => TotalState::Count(0),
+                Kind::Sum => TotalState::Sum(SumState { n: 0, mantissa: 0, scales: Vec::new() }),
+                Kind::Min | Kind::Max => TotalState::Best(0, None),
+            })
+            .collect();
+        State { rows: 0, keys, totals }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(self.rows);
+        w.varint(self.keys.len() as u64);
+        for key in &self.keys {
+            codec::put_value(&mut w, key);
+        }
+        for total in &self.totals {
+            match total {
+                TotalState::Count(n) => w.varint(*n),
+                TotalState::Sum(sum) => {
+                    w.varint(sum.n);
+                    w.buf.extend_from_slice(&sum.mantissa.to_be_bytes());
+                    w.varint(sum.scales.len() as u64);
+                    for (scale, n) in &sum.scales {
+                        w.u8(*scale);
+                        w.varint(*n);
+                    }
+                }
+                TotalState::Best(n, class) => {
+                    w.varint(*n);
+                    w.u8(class.unwrap_or(NO_CLASS));
+                }
+            }
+        }
+        w.buf
+    }
+
+    fn decode(bytes: &[u8], specs: &[Spec]) -> Result<State> {
+        let bad = |_| Error::corrupt("a summary index's group is malformed");
+        let mut r = Reader::new(bytes);
+        let rows = r.varint().map_err(bad)?;
+        let n = r.count().map_err(bad)?;
+        let keys = (0..n).map(|_| codec::get_value(&mut r).map_err(bad)).collect::<Result<Vec<_>>>()?;
+        let mut totals = Vec::with_capacity(specs.len());
+        for spec in specs {
+            totals.push(match spec.kind {
+                Kind::Count => TotalState::Count(r.varint().map_err(bad)?),
+                Kind::Sum => {
+                    let n = r.varint().map_err(bad)?;
+                    let mut m = [0u8; 16];
+                    for b in &mut m {
+                        *b = r.u8().map_err(bad)?;
+                    }
+                    let k = r.count().map_err(bad)?;
+                    let scales = (0..k).map(|_| Ok((r.u8().map_err(bad)?, r.varint().map_err(bad)?))).collect::<Result<Vec<_>>>()?;
+                    TotalState::Sum(SumState { n, mantissa: i128::from_be_bytes(m), scales })
+                }
+                Kind::Min | Kind::Max => {
+                    let n = r.varint().map_err(bad)?;
+                    let class = r.u8().map_err(bad)?;
+                    TotalState::Best(n, (class != NO_CLASS).then_some(class))
+                }
+            });
+        }
+        if !r.is_empty() {
+            return Err(Error::corrupt("a summary index's group is malformed"));
+        }
+        Ok(State { rows, keys, totals })
+    }
+}
+
+/// The kind a minimum or maximum has while it has no values.
+const NO_CLASS: u8 = 0xFF;
+
+/// The longest value a member holds itself; a longer one is read from
+/// its row.
+const KEPT_IN_MEMBER: usize = 64;
+
+// ------------------------------------------------------------ the tree
+
+/// Where a summary index's entries are kept: its tree, or, for the
+/// consistency check, what the rows call for, compared with the tree.
+pub trait Space {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    fn delete(&mut self, key: &[u8]) -> Result<()>;
+}
+
+/// A summary index's tree, as a writer changes it.
+pub struct InTree<'w, P: PagesMut> {
+    pub pages: &'w mut P,
+    pub root: PageId,
+}
+
+impl<P: PagesMut> Space for InTree<'_, P> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        btree::get(&*self.pages, self.root, key)
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.root = btree::put(self.pages, self.root, key, value)?.0;
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        let (root, found) = btree::delete(self.pages, self.root, key)?;
+        if !found {
+            return Err(Error::corrupt("a summary index lacks an entry a row put there"));
+        }
+        self.root = root;
+        Ok(())
+    }
+}
+
+fn group_key(group: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(group.len() + 1);
+    key.push(GROUPS);
+    key.extend_from_slice(group);
+    key
+}
+
+/// The start of the members of total `t` in a group.
+fn members_of(t: usize, group: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(group.len() + 2);
+    key.push(MEMBERS);
+    key.push(t as u8);
+    key.extend_from_slice(group);
+    key
+}
+
+/// A member's key: numbers that compare by value must sort by value
+/// too, so an integer is written as the decimal it equals.
+fn member_key(t: usize, group: &[u8], kind: Kind, value: &Value, pk: &[u8]) -> Vec<u8> {
+    let mut key = members_of(t, group);
+    match value {
+        Value::Int(n) => keys::encode(&mut key, &Value::Decimal((*n).into()), kind == Kind::Max),
+        other => keys::encode(&mut key, other, kind == Kind::Max),
+    }
+    key.extend_from_slice(pk);
+    key
+}
+
+/// A member's value: where its primary key starts in its key, and the
+/// value itself if it is short.
+fn member_value(key: &[u8], pk: &[u8], value: &Value) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint((key.len() - pk.len()) as u64);
+    let mut kept = Writer::new();
+    codec::put_value(&mut kept, value);
+    if kept.buf.len() <= KEPT_IN_MEMBER {
+        w.buf.extend_from_slice(&kept.buf);
+    }
+    w.buf
+}
+
+/// The kinds a minimum or a maximum may mix: numbers that are exact,
+/// and each other kind by itself, as their members sort.
+fn class(value: &Value) -> u8 {
+    match value {
+        Value::Int(_) | Value::Decimal(_) => 0,
+        other => keys::encoded(other)[0],
+    }
+}
+
+/// Takes `was`, the row `pk`'s part before a write, out of its groups,
+/// and counts `now`, its part after, in: either may be `None`. A group
+/// in both is read and written once, and a member that stays the same
+/// is left as it is. Refused with `KeyTooLong` where a group's entry or
+/// a member would not fit in the tree; never where a row leaves.
+pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Part>, now: Option<&Part>, pk: &[u8]) -> Result<()> {
+    let none: [(Vec<u8>, Vec<Value>); 0] = [];
+    let old = was.map_or(&none[..], |p| &p.groups[..]);
+    let new = now.map_or(&none[..], |p| &p.groups[..]);
+    let mut groups: Vec<&(Vec<u8>, Vec<Value>)> = old.iter().chain(new.iter()).collect();
+    // A group the row was in and is in still is one group.
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    groups.dedup_by(|a, b| a.0 == b.0);
+    for (group, keys) in groups {
+        let leaves = old.iter().any(|(g, _)| g == group);
+        let comes = new.iter().any(|(g, _)| g == group);
+        let key = group_key(group);
+        let before = space.get(&key)?;
+        let mut state = match &before {
+            Some(bytes) => State::decode(bytes, specs)?,
+            None if leaves => return Err(Error::corrupt("a summary index lacks a group a row is counted in")),
+            None => State::new(keys.clone(), specs),
+        };
+        for (t, spec) in specs.iter().enumerate() {
+            let out = if leaves { was.and_then(|p| p.values[t].as_ref()) } else { None };
+            let into = if comes { now.and_then(|p| p.values[t].as_ref()) } else { None };
+            match &mut state.totals[t] {
+                TotalState::Count(n) => {
+                    if out.is_some() {
+                        *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?;
+                    }
+                    if into.is_some() {
+                        *n += 1;
+                    }
+                }
+                TotalState::Sum(sum) => {
+                    if let Some(value) = out {
+                        sum.remove(value)?;
+                    }
+                    if let Some(value) = into {
+                        sum.add(value)?;
+                    }
+                }
+                TotalState::Best(n, kind) => {
+                    let out_key = out.map(|v| member_key(t, group, spec.kind, v, pk));
+                    let into_key = into.map(|v| member_key(t, group, spec.kind, v, pk));
+                    if let Some(value) = out {
+                        *n = n.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's count is below its rows"))?;
+                        if *n == 0 {
+                            *kind = None;
+                        }
+                        if out_key != into_key || into.is_some_and(|v| member_value(into_key.as_ref().unwrap(), pk, v) != member_value(out_key.as_ref().unwrap(), pk, value)) {
+                            space.delete(out_key.as_ref().unwrap())?;
+                        }
+                    }
+                    if let (Some(value), Some(key)) = (into, &into_key) {
+                        let c = class(value);
+                        if kind.is_some_and(|k| k != c) {
+                            return Err(mismatch(format!("index {name:?} keeps the minimum or maximum of values of one kind, and {} is not of the kind it holds", value.type_name())));
+                        }
+                        *kind = Some(c);
+                        *n += 1;
+                        let same = out_key.as_ref() == Some(key) && out.is_some_and(|v| member_value(key, pk, v) == member_value(key, pk, value));
+                        if !same {
+                            space.put(key, &member_value(key, pk, value))?;
+                        }
+                    }
+                }
+            }
+        }
+        if leaves {
+            state.rows = state.rows.checked_sub(1).ok_or_else(|| Error::corrupt("a summary index's group counts no rows"))?;
+        }
+        if comes {
+            state.rows += 1;
+        }
+        if state.rows == 0 {
+            space.delete(&key)?;
+            continue;
+        }
+        let bytes = state.encode();
+        if before.as_ref() == Some(&bytes) {
+            continue;
+        }
+        // A group holds its keys twice, in its key and beside it: they
+        // can take about half of what an ordered index's key can. A row
+        // leaving never makes the entry longer, so this refuses only a
+        // write that brings a row in.
+        if key.len() <= btree::MAX_KEY && bytes.len() > btree::max_value(key.len()) {
+            return Err(Error::db(
+                ErrorCode::KeyTooLong,
+                format!("a group of summary index {name:?} takes {} bytes with its keys and totals, where {} fit: its keys can take about half of the {} bytes an ordered index's can", key.len() + bytes.len(), key.len() + btree::max_value(key.len()), btree::MAX_KEY),
+            ));
+        }
+        space.put(&key, &bytes)?;
+    }
+    Ok(())
+}
+
+/// The values of a group's row, from its entry (`key`, `bytes`) in the
+/// tree at `root`: its keys, then each total, a minimum or a maximum
+/// read from its first member (and that member's row, for a long value).
+pub fn group_row(ctx: &Ctx, table: &Table, specs: &[Spec], root: PageId, key: &[u8], bytes: &[u8]) -> Result<Vec<Value>> {
+    let state = State::decode(bytes, specs)?;
+    let group = &key[1..];
+    let mut values = state.keys;
+    for (t, (spec, total)) in specs.iter().zip(&state.totals).enumerate() {
+        values.push(match total {
+            TotalState::Count(n) => Value::Int(i64::try_from(*n).map_err(|_| out_of_range())?),
+            TotalState::Sum(sum) => sum.value()?,
+            TotalState::Best(0, _) => Value::Null,
+            TotalState::Best(..) => best(ctx, table, spec, root, &members_of(t, group))?,
+        });
+    }
+    Ok(values)
+}
+
+/// The value of the first member under `prefix`.
+fn best(ctx: &Ctx, table: &Table, spec: &Spec, root: PageId, prefix: &[u8]) -> Result<Value> {
+    let bad = || Error::corrupt("a summary index's member is malformed");
+    let mut cursor = Cursor::new(ctx.pages, root);
+    cursor.seek(prefix)?;
+    let (Some(key), Some(value)) = (cursor.key(), cursor.value()) else { return Err(Error::corrupt("a summary index's minimum or maximum has no members")) };
+    if !key.starts_with(prefix) {
+        return Err(Error::corrupt("a summary index's minimum or maximum has no members"));
+    }
+    let mut at = 0;
+    let offset = crate::page::get_varint(value, &mut at).ok_or_else(bad)? as usize;
+    if at < value.len() {
+        let mut r = Reader::new(&value[at..]);
+        return codec::get_value(&mut r).map_err(|_| bad());
+    }
+    // Too long to keep: made again from the row it came from.
+    let pk = key.get(offset..).ok_or_else(bad)?;
+    let row = crate::exec::fetch(ctx, table, pk)?.ok_or_else(|| Error::corrupt("a summary index's member names a row that is not there"))?;
+    let frame = [Frame { alias: &table.name, table, row: Some(&row) }];
+    let scope = Scope { frames: &frame, ..Scope::default() };
+    eval(ctx, &scope, spec.arg.ok_or_else(bad)?)
+}
+
+/// What is called with each entry of a tree, key and value.
+pub type OnEntry<'f> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'f;
+
+/// What the consistency check builds a summary index into from the rows:
+/// the groups, kept to be compared with the tree's; and each member,
+/// looked up in the tree as it is made and counted, never kept.
+pub struct Checking<'p> {
+    pages: &'p dyn btree::Pages,
+    root: PageId,
+    groups: BTreeMap<Vec<u8>, Vec<u8>>,
+    members: u64,
+}
+
+impl<'p> Checking<'p> {
+    pub fn new(pages: &'p dyn btree::Pages, root: PageId) -> Checking<'p> {
+        Checking { pages, root, groups: BTreeMap::new(), members: 0 }
+    }
+
+    /// Compares the tree's entries with what the rows called for: call
+    /// once the rows have all been counted in, with the tree's entries.
+    pub fn compare(mut self, specs: &[Spec], entries: &mut dyn FnMut(&mut OnEntry) -> Result<()>) -> Result<()> {
+        let mut members = 0u64;
+        let groups = &mut self.groups;
+        entries(&mut |key, value| {
+            if key.first() != Some(&GROUPS) {
+                members += 1;
+                return Ok(());
+            }
+            let want = groups.remove(key).ok_or_else(|| Error::corrupt("a summary index holds a group the rows do not call for"))?;
+            if !same_group(value, &want, specs)? {
+                return Err(Error::corrupt("a summary index holds a group whose totals are not its rows'"));
+            }
+            Ok(())
+        })?;
+        if !groups.is_empty() {
+            return Err(Error::corrupt(format!("a summary index lacks {} groups the rows call for", groups.len())));
+        }
+        if members != self.members {
+            return Err(Error::corrupt(format!("a summary index holds {members} members where the rows call for {}", self.members)));
+        }
+        Ok(())
+    }
+}
+
+impl Space for Checking<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.groups.get(key).cloned())
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if key.first() == Some(&GROUPS) {
+            self.groups.insert(key.to_vec(), value.to_vec());
+            return Ok(());
+        }
+        if btree::get(self.pages, self.root, key)?.as_deref() != Some(value) {
+            return Err(Error::corrupt("a summary index lacks a member a row calls for"));
+        }
+        self.members += 1;
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &[u8]) -> Result<()> {
+        // Only counting in is done here: a group goes only when its
+        // last row does.
+        Err(Error::corrupt(format!("the check of a summary index took out an entry of {} bytes", key.len())))
+    }
+}
+
+/// Whether two entries of the groups' part hold the same group: the
+/// same rows, counts, sums and kinds, and keys that are the same key.
+fn same_group(a: &[u8], b: &[u8], specs: &[Spec]) -> Result<bool> {
+    let (a, b) = (State::decode(a, specs)?, State::decode(b, specs)?);
+    Ok(a.rows == b.rows && a.totals == b.totals && a.keys.len() == b.keys.len() && a.keys.iter().zip(&b.keys).all(|(x, y)| keys::encoded(x) == keys::encoded(y)))
+}

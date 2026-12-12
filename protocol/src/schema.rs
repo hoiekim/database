@@ -75,6 +75,20 @@ pub enum IndexKind {
     /// index's keys are a prefix every search must give in full (say, the
     /// owner's id), so each owner's words are kept apart.
     FullText { config: TextConfig, fields: Vec<TextField> },
+    /// One entry per distinct value of the keys (a group), holding
+    /// `totals` of the rows under it, kept up to date as rows change. A
+    /// query that names the index reads one row per group, in key order,
+    /// whose columns are the keys, under `names`, then the totals.
+    /// Version 10 and later.
+    Summary { names: Vec<String>, totals: Vec<Total> },
+}
+
+/// A total a summary index keeps for each group: `count()`, `count(x)`,
+/// `sum(x)`, `min(x)` or `max(x)`, each with an optional `.filter(..)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Total {
+    pub name: String,
+    pub expr: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,6 +342,26 @@ impl IndexDef {
     pub fn full_text(mut self, config: TextConfig, fields: impl IntoIterator<Item = (Expr, f64)>) -> IndexDef {
         let fields = fields.into_iter().map(|(expr, weight)| TextField { expr, weight }).collect();
         self.kind = IndexKind::FullText { config, fields };
+        self
+    }
+
+    /// Makes this a summary index: one entry per distinct value of its
+    /// keys, holding `totals` of the rows under it (and passing its
+    /// filter), kept by every write. A query that names it reads one row
+    /// per group, whose columns are the keys under `names`, then each
+    /// total under its own name.
+    ///
+    /// ```ignore
+    /// IndexDef::new("mails_accounts")
+    ///     .on(["user_id"])
+    ///     .on_each(col("to_address").json_pluck("address"))
+    ///     .filter(col("expunged").eq(false))
+    ///     .summary(["user_id", "address"], [("count", count()), ("latest", max(col("date")))])
+    /// ```
+    pub fn summary<S: AsRef<str>, T: AsRef<str>>(mut self, names: impl IntoIterator<Item = S>, totals: impl IntoIterator<Item = (T, Expr)>) -> IndexDef {
+        let names = names.into_iter().map(|n| n.as_ref().to_string()).collect();
+        let totals = totals.into_iter().map(|(name, expr)| Total { name: name.as_ref().to_string(), expr }).collect();
+        self.kind = IndexKind::Summary { names, totals };
         self
     }
 }

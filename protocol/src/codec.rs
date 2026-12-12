@@ -958,6 +958,15 @@ pub fn put_index(w: &mut Writer, i: &IndexDef) {
                 w.u64(field.weight.to_bits());
             }
         }
+        IndexKind::Summary { names, totals } => {
+            w.u8(2);
+            w.strs(names);
+            w.varint(totals.len() as u64);
+            for total in totals {
+                w.str(&total.name);
+                put_expr(w, &total.expr);
+            }
+        }
     }
 }
 
@@ -974,6 +983,12 @@ pub fn get_index(r: &mut Reader) -> DbResult<IndexDef> {
             let n = r.count()?;
             let fields = (0..n).map(|_| Ok(TextField { expr: get_expr(r)?, weight: f64::from_bits(r.u64()?) })).collect::<DbResult<_>>()?;
             IndexKind::FullText { config, fields }
+        }
+        2 => {
+            let names = r.strs()?;
+            let n = r.count()?;
+            let totals = (0..n).map(|_| Ok(Total { name: r.str()?, expr: get_expr(r)? })).collect::<DbResult<_>>()?;
+            IndexKind::Summary { names, totals }
         }
         _ => return Err(malformed("unknown index kind")),
     };
@@ -1071,6 +1086,27 @@ mod tests {
         let column = get_column(&mut r)?;
         r.finish()?;
         Ok(column)
+    }
+
+    #[test]
+    fn a_summary_index_is_written_after_the_kinds_before_it_and_read_back_whole() {
+        let def = IndexDef::new("accounts")
+            .on(["user_id"])
+            .on_each(crate::expr::col("to").json_pluck("address"))
+            .filter(crate::expr::col("expunged").eq(false))
+            .summary(["user_id", "address"], [("count", crate::expr::count()), ("latest", crate::expr::max(crate::expr::col("date")).filter(crate::expr::col("read").eq(false)))]);
+        let mut w = Writer::new();
+        put_index(&mut w, &def);
+        let mut r = Reader::new(&w.buf);
+        assert_eq!(get_index(&mut r).unwrap(), def);
+        r.finish().unwrap();
+        // The kind is the byte after the filter: 2, after ordered (0) and
+        // full text (1); an ordered index is the bytes it always was.
+        let ordered = IndexDef { kind: IndexKind::Ordered, ..def.clone() };
+        let mut o = Writer::new();
+        put_index(&mut o, &ordered);
+        assert_eq!(w.buf[..o.buf.len() - 1], o.buf[..o.buf.len() - 1]);
+        assert_eq!((o.buf[o.buf.len() - 1], w.buf[o.buf.len() - 1]), (0, 2));
     }
 
     #[test]

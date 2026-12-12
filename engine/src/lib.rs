@@ -19,6 +19,7 @@ pub mod page;
 pub mod plan;
 pub mod row;
 pub mod store;
+pub mod summary;
 pub mod text;
 pub mod vfs;
 pub mod wal;

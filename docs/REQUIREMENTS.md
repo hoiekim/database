@@ -98,6 +98,7 @@ that is left out.
 | R-Q22 | Converting between types, failing loudly or giving NULL; a wrong-typed comparison is an error, not an empty result | `cast`, `try_cast`; comparing text with a number is `TypeMismatch` |
 | R-Q23 | A query that names no way in does not read the whole table where its filter is a range of a key: equality on the leading parts of the primary key or of an index, then a range on the next; the same for the query inside a join or a subquery. It answers exactly what it would have, reading every row: the same rows in the same order, or the same error. A way in that is named is read as named, and a query can ask for the whole table | The server chooses by rule when the statement runs (`engine/src/plan.rs`); `Query::whole`; `DATABASE_PLAN=off` |
 | R-Q24 | A sorted page of a table (`order_by`, `limit`) that names no way in is read from an index that is in that order, and the read stops when the page is full, where its rows come out exactly as the sort would leave them | The same choice; rows that tie must come in primary key order |
+| R-Q25 | Totals per group asked for on every page view (a user's mail counted per address) cost the groups, not the rows under them, whichever process wrote the rows: counts, sums, the newest and the oldest, each over the rows a condition keeps, and an item of a list counted as a group of its own. They are what the grouped query over the rows gives | A summary index (`IndexDef::summary`), kept by every write in its transaction and read by naming it |
 
 ## D. Writes
 

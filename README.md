@@ -52,11 +52,13 @@ db.transaction(|tx| async move {
 ## What it does
 
 - **What an ordinary web application asks of Postgres**, written down as
-  98 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
+  99 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
   cite it. Tables with defaults, checks and foreign keys; unique,
   partial, expression and multi-valued indexes; joins, subqueries and
   aggregates; upserts and compare-and-swap; JSON; exact decimals; trees;
-  full-text search with ranking and excerpts.
+  full-text search with ranking and excerpts; totals per group kept by
+  every write, read in the time of the groups and not of their rows
+  (summary indexes).
 - **ACID transactions.** A commit is on disk before the client hears of
   it; a crash at any moment loses no acknowledged commit and keeps no
   part of any other. Readers see a snapshot and never wait; one writer
@@ -285,6 +287,7 @@ DATABASE_TEST_EMBEDDED=1 cargo test -p hoie-database --test scenario_ledger --te
 CRASH_SEEDS=2000 cargo test -p hoie-database-engine --test recovery   # a longer hunt
 PLAN_SEEDS=2000 cargo test --release -p hoie-database-engine --test planner   # the same for the choice of a way in
 FAULT_SCRIPTS=20 cargo test -p hoie-database-engine --test faults     # and another
+SUMMARY_SEEDS=200 cargo test -p hoie-database-engine --test summary   # and one for summary indexes
 ```
 
 The tests, by what they prove:
@@ -297,6 +300,7 @@ The tests, by what they prove:
 | `server/tests/requests.rs` | statements the server keeps and runs with new values; a transaction sent whole as a batch, with conditions; a transaction that begins with its first statement; the Unix socket |
 | `server/tests/explain.rs` | what a query read, by every way in, against what it returned, and which way in it took, named or chosen; slow statements in the server's log |
 | `engine/tests/planner.rs` | a query that names no way in answers the same whether the server chooses one or reads the whole table: generated tables, indexes and statements, each run both ways and compared, rows, order and errors, and for updates and deletes what they leave; then each rule of the choice on its edges |
+| `engine/tests/summary.rs` | a summary index gives what the grouped query over the rows gives, after random inserts, updates that move rows between groups, deletes, rolled-back transactions, an index made over rows already there, and a restart; the newest of a group leaving gives the next newest; what it cannot keep exact is refused. The table every crash and fault test writes (`engine/tests/common`) has one, so each power cut, failed disk and recovery is checked against it too |
 | `server/tests/untuned.rs` | the benchmark's statements written without their way in read what the tuned ones read |
 | `server/tests/embedded.rs` | the database held in the application's own process: a client of the directory does what a client of a server does, on a runtime of several threads or of one; transactions from many tasks, of every kind, lose nothing; what it commits is there when the directory is opened again, by the application or by a server; one process has the directory at a time; a client in another language, handed its connections in place of sockets, is answered in the version of the protocol it greets with. (In `server/src/embedded.rs` itself, on a disk whose syncs a test holds open and fails: a serial transaction's caller hears nothing before the commit it read is on disk, and hears of the disk, not of what the transaction made of that commit, if it never is.) And with `DATABASE_TEST_EMBEDDED=1` the four scenario files, `acid.rs` and `optimistic.rs` run against a directory held this way instead of a server (249 tests) |
 | `server/tests/durability.rs` | a server killed with `SIGKILL` under load, six times over, loses nothing acknowledged; one bit flipped in either copy of a stopped server's header loses nothing either; memory stays bounded with data many times the cache |

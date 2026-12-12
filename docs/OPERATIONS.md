@@ -1368,6 +1368,12 @@ much again for the pages outside it. A transaction that runs beside
 other writers keeps at most about a megabyte of its own before it takes
 the write lock.
 
+`database check` holds, beside the cache, the primary keys of the table
+it is checking, and for a summary index the entries of its groups (each
+its keys and totals), never its members: checking 100,000 rows with a
+summary of a count, a minimum and a maximum took 5.4 MB, as with an
+ordered index on the same table.
+
 The largest single request or result is 256 MiB, and it is held in
 memory while it is handled. A text of tens of megabytes works; a habit
 of selecting many such texts in one query will be felt.

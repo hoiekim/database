@@ -58,6 +58,18 @@ pub fn items() -> TableDef {
         .index(IndexDef::new("items_owner").on(["owner", "id"]))
         .index(IndexDef::new("items_tags").on(["owner"]).on_each(col("tags")))
         .index(IndexDef::new("items_search").on(["owner"]).full_text(TextConfig::Simple, [(col("body"), 1.0)]))
+        // Totals per owner and tag, kept by every write: what crashes and
+        // failed disks must leave as the rows are left.
+        .index(IndexDef::new("items_tag_totals").on(["owner"]).on_each(col("tags")).summary(
+            ["owner", "tag"],
+            [
+                ("n", count()),
+                ("ids", sum(col("id"))),
+                ("first", min(col("name"))),
+                ("last", max(col("id"))),
+                ("worded", count().filter(col("body").ne(""))),
+            ],
+        ))
 }
 
 /// What a row of `items` holds, as the model keeps it.
@@ -138,6 +150,31 @@ pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
         let want: Vec<i64> = model.iter().filter(|(_, i)| i.owner == owner && i.body.split(' ').any(|w| w == "gamma")).map(|(id, _)| *id).collect();
         assert_eq!(ids, want, "search for owner {owner}");
     }
+    // The totals per owner and tag, as the rows make them.
+    let totals = txn.query(&Query::table("items").index("items_tag_totals", KeyRange::all()), None).unwrap();
+    let mut want: BTreeMap<(i64, String), (i64, i64, String, i64, i64)> = BTreeMap::new();
+    for (id, item) in model {
+        let mut tags = item.tags.clone();
+        tags.sort();
+        tags.dedup();
+        for tag in tags {
+            let group = want.entry((item.owner, tag)).or_insert((0, 0, item.name.clone(), *id, 0));
+            group.0 += 1;
+            group.1 += id;
+            group.2 = group.2.clone().min(item.name.clone());
+            group.3 = group.3.max(*id);
+            group.4 += i64::from(!item.body.is_empty());
+        }
+    }
+    let got: Vec<((i64, String), (i64, i64, String, i64, i64))> = totals
+        .rows
+        .iter()
+        .map(|r| {
+            let [Value::Int(owner), Value::Text(tag), Value::Int(n), Value::Int(ids), Value::Text(first), Value::Int(last), Value::Int(worded)] = &r[..] else { panic!("unexpected group {r:?}") };
+            ((*owner, tag.clone()), (*n, *ids, first.clone(), *last, *worded))
+        })
+        .collect();
+    assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "the totals per owner and tag");
     let by_name = txn.query(&Query::table("items").index("items_name", KeyRange::all()).columns(["name"]), None).unwrap();
     let mut names: Vec<&String> = model.values().map(|i| &i.name).collect();
     names.sort();
