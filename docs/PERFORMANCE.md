@@ -18,6 +18,12 @@ Rust client: this one's, and `tokio-postgres` with prepared statements.
 - **Postgres 16** runs with `shared_buffers=64MB`, as a small deployment
   would, and otherwise its defaults. **This server** runs with its
   default 32 MB page cache.
+- **Postgres is vacuumed and analyzed once the data is loaded**
+  (`VACUUM ANALYZE`), as `pgbench` does after its own load, and **its
+  full-text index leads with the user** (`USING gin (user_id,
+  search_vector)`, with `btree_gin`), as this server's does. The tables
+  under "Where it stands" were measured before Postgres was given
+  either, and are to be measured again.
 - **Machine:** 4 cores, with the benchmark client on the same cores as
   the server.
 - **One connection, one CPU.** A workload on one connection to a server

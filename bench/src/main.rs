@@ -12,7 +12,8 @@
 //! `BENCH_DIR` (default: the system's temporary directory), with commits
 //! synced to disk. Postgres is started as a small deployment would run
 //! it (`shared_buffers=64MB`), as the user `postgres` when the benchmark
-//! runs as root. The workloads are hot paths common to web applications:
+//! runs as root, and is vacuumed and analyzed once its tables are loaded
+//! (`vacuum_postgres`). The workloads are hot paths common to web applications:
 //! a session lookup, a durable insert, a rate-limit upsert, a mailbox
 //! page, a flag update, a small transaction, a filtered count, a search.
 //!
@@ -955,7 +956,15 @@ const PG_UNLOGGED: &str = "CREATE UNLOGGED TABLE throttle_volatile (key text PRI
 /// The mails and their indexes: with what the search reads (a weighted
 /// vector of each mail, kept by the server, and an index of them), or
 /// without, for a server that cannot keep it.
-fn pg_mails(search: bool) -> Vec<String> {
+///
+/// Postgres's index of the vectors leads with the user, as this server's
+/// does (`setup_ours`): a search then finds one user's matches in the
+/// index, where an index of every user's mails finds all users' and
+/// leaves the heap to throw away the others. A `uuid` in a GIN index
+/// takes `btree_gin`, an extension that ships with Postgres. CockroachDB
+/// has no such extension and keeps the index of every user's mails: the
+/// form per user was not tried on it.
+fn pg_mails(search: bool, dialect: Dialect) -> Vec<String> {
     let vector = ",\n  search_vector tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', subject), 'A') || setweight(to_tsvector('english', text), 'B')) STORED";
     let mut statements = vec![
         format!(
@@ -966,7 +975,13 @@ fn pg_mails(search: bool) -> Vec<String> {
         "CREATE INDEX mails_user_date ON mails (user_id, date DESC, mail_id)".to_string(),
     ];
     if search {
-        statements.push("CREATE INDEX mails_search ON mails USING gin (search_vector)".to_string());
+        match dialect {
+            Dialect::Postgres => {
+                statements.push("CREATE EXTENSION IF NOT EXISTS btree_gin".to_string());
+                statements.push("CREATE INDEX mails_search ON mails USING gin (user_id, search_vector)".to_string());
+            }
+            Dialect::Cockroach => statements.push("CREATE INDEX mails_search ON mails USING gin (search_vector)".to_string()),
+        }
     }
     statements
 }
@@ -1006,7 +1021,7 @@ async fn create_pg_schema(pg: &Pg) -> LeftOut {
     }
     let mut refused = None;
     if pg.dialect == Dialect::Cockroach {
-        for statement in pg_mails(true) {
+        for statement in pg_mails(true, pg.dialect) {
             if let Err(why) = conn.batch_execute(&statement).await {
                 refused = Some(said(&why));
                 conn.batch_execute("DROP TABLE IF EXISTS mails").await.unwrap();
@@ -1015,7 +1030,7 @@ async fn create_pg_schema(pg: &Pg) -> LeftOut {
         }
     }
     if pg.dialect == Dialect::Postgres || refused.is_some() {
-        for statement in pg_mails(refused.is_none()) {
+        for statement in pg_mails(refused.is_none(), pg.dialect) {
             conn.batch_execute(&statement).await.unwrap();
         }
     }
@@ -1563,6 +1578,23 @@ fn cost(server: &Server, pid: u32, peak: limits::Peak) -> Cost {
     Cost { memory, peak, cpu, notes }
 }
 
+/// Once everything is loaded, and before the first workload, Postgres is
+/// given a `VACUUM ANALYZE`, as `pgbench` gives it after its own load and
+/// as whoever runs it would after a bulk import: its planner then has
+/// the tables' statistics, the rows loaded are marked committed where
+/// they lie (so that the first workload to read one does not write its
+/// page), and its full-text index has no entries left pending. It is not
+/// timed: its CPU is in the whole run's, as this server's checkpoint and
+/// merges after the load are, and in no workload's. CockroachDB has no
+/// `VACUUM`, and gathers its statistics by itself.
+async fn vacuum_postgres(target: &Target) {
+    if let Target::Pg(pg) = target {
+        if pg.dialect == Dialect::Postgres {
+            pg.clients[0].batch_execute("VACUUM ANALYZE").await.unwrap();
+        }
+    }
+}
+
 /// `before_first` is what is done ahead of each connection of
 /// `FIRST_REQUEST`, for a target it is measured of: nothing, or letting
 /// the database go. `None`: not measured of this target.
@@ -1592,6 +1624,9 @@ async fn run(name: &'static str, server: Server, target: Target, loaded: bool, b
             None
         }
     };
+    if !loaded {
+        vacuum_postgres(&target).await;
+    }
     let mut timings = Vec::new();
     for (index, (workload, _, _)) in WORKLOADS.iter().enumerate() {
         if !selected(workload) || (OURS_ALONE.contains(&index) && !matches!(target, Target::Ours(_))) || left_out.workloads.iter().any(|(left, _)| *left == index) {
@@ -2405,15 +2440,20 @@ mod tests {
 
     #[test]
     fn the_mails_are_made_with_the_search_vector_or_without_any_of_it() {
-        let with = pg_mails(true);
-        assert_eq!(with.len(), 3);
-        assert!(with[0].contains("search_vector tsvector GENERATED ALWAYS AS") && with[2].contains("USING gin (search_vector)"));
-        let without = pg_mails(false);
-        assert_eq!(without.len(), 2);
-        assert!(without.iter().all(|statement| !statement.contains("search") && !statement.contains("tsvector")));
-        // The same table and the same other index either way.
-        assert_eq!(with[0].replace(&with[0][with[0].find(",\n  search_vector").unwrap()..with[0].len() - 1], ""), without[0]);
-        assert_eq!(with[1], without[1]);
+        for dialect in [Dialect::Postgres, Dialect::Cockroach] {
+            let with = pg_mails(true, dialect);
+            assert!(with[0].contains("search_vector tsvector GENERATED ALWAYS AS"));
+            let without = pg_mails(false, dialect);
+            assert_eq!(without.len(), 2);
+            assert!(without.iter().all(|statement| !statement.contains("search") && !statement.contains("tsvector") && !statement.contains("btree_gin")));
+            // The same table and the same other index either way.
+            assert_eq!(with[0].replace(&with[0][with[0].find(",\n  search_vector").unwrap()..with[0].len() - 1], ""), without[0]);
+            assert_eq!(with[1], without[1]);
+        }
+        // Postgres's index of the vectors is per user, as this server's
+        // is; CockroachDB's is of every user's mails.
+        assert_eq!(pg_mails(true, Dialect::Postgres)[2..], ["CREATE EXTENSION IF NOT EXISTS btree_gin", "CREATE INDEX mails_search ON mails USING gin (user_id, search_vector)"]);
+        assert_eq!(pg_mails(true, Dialect::Cockroach)[2..], ["CREATE INDEX mails_search ON mails USING gin (search_vector)"]);
     }
 
     #[test]
