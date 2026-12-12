@@ -13,11 +13,12 @@
 //! that changes the rows. A query reads it by naming it, and gets one row
 //! per group in key order: the keys, then the totals.
 //!
-//! The tree has two parts, told apart by the first byte of a key:
+//! The tree has three parts, told apart by the first byte of a key:
 //!
 //! ```text
 //! 00 <group key>                              -> the group: rows, keys, counts, sums
 //! 01 <total> <group key> <value key> <pk>     -> a member of a min or a max
+//! 02 <total> <group key> <scale>              -> how many decimals of that scale a sum holds
 //! ```
 //!
 //! A count and a sum are added to and taken from, in the group's entry.
@@ -51,6 +52,8 @@ use crate::page::PageId;
 pub const GROUPS: u8 = 0x00;
 /// The first byte of a member's key.
 const MEMBERS: u8 = 0x01;
+/// The first byte of the key of a sum's count of decimals of a scale.
+const SCALES: u8 = 0x02;
 /// The most totals one summary index keeps: a member's key names its
 /// total in one byte.
 pub const MOST_TOTALS: usize = 32;
@@ -241,26 +244,42 @@ pub fn values_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate
 
 // ------------------------------------------------------------ the state
 
-/// A sum, exactly: the total at the largest scale of the decimals in it,
-/// and how many decimals of each scale it holds, so that the scale it
-/// answers with is the one a query adding the same values would give.
+/// A sum, exactly: the total at the largest scale of the decimals in it
+/// (`top`), and how many of its values are decimals, so that it answers
+/// as a query adding the same values would: an integer while it holds
+/// no decimal, a decimal at the largest scale it holds otherwise. How
+/// many decimals of each scale it holds is kept apart from the group's
+/// entry, an entry each (`scale_key`), so that the entry has a fixed
+/// most it can take whatever scales come.
 #[derive(Clone, Debug, PartialEq)]
 struct SumState {
     n: u64,
     mantissa: i128,
-    /// Scales of the decimals added, rising, each with how many.
-    scales: Vec<(u8, u64)>,
+    top: u8,
+    decimals: u64,
 }
 
 fn pow10(n: u8) -> Result<i128> {
     10i128.checked_pow(u32::from(n)).ok_or_else(out_of_range)
 }
 
-impl SumState {
-    fn scale(&self) -> u8 {
-        self.scales.last().map_or(0, |s| s.0)
-    }
+fn lacks() -> Error {
+    Error::corrupt("a summary index's sum lacks a value it is taken from")
+}
 
+/// What reading a count kept in an entry gives.
+fn count_in(bytes: &[u8]) -> Result<u64> {
+    let mut at = 0;
+    crate::page::get_varint(bytes, &mut at).filter(|_| at == bytes.len()).ok_or_else(|| Error::corrupt("a summary index's count of a scale is malformed"))
+}
+
+fn count_bytes(n: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::page::put_varint(&mut out, n);
+    out
+}
+
+impl SumState {
     fn parts(value: &Value) -> Result<(i128, Option<u8>)> {
         match value {
             Value::Int(n) => Ok((i128::from(*n), None)),
@@ -269,50 +288,59 @@ impl SumState {
         }
     }
 
-    fn add(&mut self, value: &Value) -> Result<()> {
+    /// Adds `value`, keeping the count of its scale under `scales`.
+    fn add(&mut self, space: &mut dyn Space, scales: &[u8], value: &Value) -> Result<()> {
         let (m, scale) = Self::parts(value)?;
-        let s = scale.unwrap_or(0);
-        let cur = self.scale();
-        if s > cur {
-            self.mantissa = self.mantissa.checked_mul(pow10(s - cur)?).ok_or_else(out_of_range)?;
+        if let Some(s) = scale {
+            let key = scale_key(scales, s);
+            let had = space.get(&key)?.map_or(Ok(0), |b| count_in(&b))?;
+            space.put(&key, &count_bytes(had + 1))?;
+            self.decimals += 1;
         }
-        let at = cur.max(s);
-        let term = m.checked_mul(pow10(at - s)?).ok_or_else(out_of_range)?;
+        let s = scale.unwrap_or(0);
+        if s > self.top {
+            self.mantissa = self.mantissa.checked_mul(pow10(s - self.top)?).ok_or_else(out_of_range)?;
+            self.top = s;
+        }
+        let term = m.checked_mul(pow10(self.top - s)?).ok_or_else(out_of_range)?;
         self.mantissa = self.mantissa.checked_add(term).ok_or_else(out_of_range)?;
         self.n += 1;
-        if let Some(s) = scale {
-            match self.scales.binary_search_by_key(&s, |x| x.0) {
-                Ok(i) => self.scales[i].1 += 1,
-                Err(i) => self.scales.insert(i, (s, 1)),
-            }
-        }
         Ok(())
     }
 
-    fn remove(&mut self, value: &Value) -> Result<()> {
+    /// Takes `value` out; where it was the last decimal of the largest
+    /// scale, the sum comes down to the largest scale left.
+    fn remove(&mut self, space: &mut dyn Space, scales: &[u8], value: &Value) -> Result<()> {
         let (m, scale) = Self::parts(value)?;
         let s = scale.unwrap_or(0);
-        let cur = self.scale();
-        if s > cur || self.n == 0 {
-            return Err(Error::corrupt("a summary index's sum lacks a value it is taken from"));
+        if s > self.top || self.n == 0 {
+            return Err(lacks());
         }
-        let term = m.checked_mul(pow10(cur - s)?).ok_or_else(out_of_range)?;
+        let term = m.checked_mul(pow10(self.top - s)?).ok_or_else(out_of_range)?;
         self.mantissa = self.mantissa.checked_sub(term).ok_or_else(out_of_range)?;
         self.n -= 1;
-        if let Some(s) = scale {
-            let i = self.scales.binary_search_by_key(&s, |x| x.0).map_err(|_| Error::corrupt("a summary index's sum lacks a value it is taken from"))?;
-            self.scales[i].1 -= 1;
-            if self.scales[i].1 == 0 {
-                self.scales.remove(i);
-            }
+        let Some(s) = scale else { return Ok(()) };
+        let key = scale_key(scales, s);
+        let had = count_in(&space.get(&key)?.ok_or_else(lacks)?)?;
+        self.decimals = self.decimals.checked_sub(1).ok_or_else(lacks)?;
+        if had > 1 {
+            return space.put(&key, &count_bytes(had - 1));
         }
-        let now = self.scale();
-        if now < cur {
-            let by = pow10(cur - now)?;
+        space.delete(&key)?;
+        if s < self.top {
+            return Ok(());
+        }
+        let now = match space.last_under(scales)? {
+            Some(key) => *key.last().ok_or_else(lacks)?,
+            None => 0,
+        };
+        if now < self.top {
+            let by = pow10(self.top - now)?;
             if self.mantissa % by != 0 {
                 return Err(Error::corrupt("a summary index's sum is not what its values add up to"));
             }
             self.mantissa /= by;
+            self.top = now;
         }
         Ok(())
     }
@@ -321,10 +349,10 @@ impl SumState {
         if self.n == 0 {
             return Ok(Value::Null);
         }
-        if self.scales.is_empty() {
+        if self.decimals == 0 {
             return i64::try_from(self.mantissa).map(Value::Int).map_err(|_| out_of_range());
         }
-        Ok(Value::Decimal(Decimal::new(self.mantissa, self.scale())))
+        Ok(Value::Decimal(Decimal::new(self.mantissa, self.top)))
     }
 }
 
@@ -353,7 +381,7 @@ impl State {
             .iter()
             .map(|s| match s.kind {
                 Kind::Count => TotalState::Count(0),
-                Kind::Sum => TotalState::Sum(SumState { n: 0, mantissa: 0, scales: Vec::new() }),
+                Kind::Sum => TotalState::Sum(SumState { n: 0, mantissa: 0, top: 0, decimals: 0 }),
                 Kind::Min | Kind::Max => TotalState::Best(0, None),
             })
             .collect();
@@ -373,11 +401,8 @@ impl State {
                 TotalState::Sum(sum) => {
                     w.varint(sum.n);
                     w.buf.extend_from_slice(&sum.mantissa.to_be_bytes());
-                    w.varint(sum.scales.len() as u64);
-                    for (scale, n) in &sum.scales {
-                        w.u8(*scale);
-                        w.varint(*n);
-                    }
+                    w.u8(sum.top);
+                    w.varint(sum.decimals);
                 }
                 TotalState::Best(n, class) => {
                     w.varint(*n);
@@ -404,9 +429,9 @@ impl State {
                     for b in &mut m {
                         *b = r.u8().map_err(bad)?;
                     }
-                    let k = r.count().map_err(bad)?;
-                    let scales = (0..k).map(|_| Ok((r.u8().map_err(bad)?, r.varint().map_err(bad)?))).collect::<Result<Vec<_>>>()?;
-                    TotalState::Sum(SumState { n, mantissa: i128::from_be_bytes(m), scales })
+                    let top = r.u8().map_err(bad)?;
+                    let decimals = r.varint().map_err(bad)?;
+                    TotalState::Sum(SumState { n, mantissa: i128::from_be_bytes(m), top, decimals })
                 }
                 Kind::Min | Kind::Max => {
                     let n = r.varint().map_err(bad)?;
@@ -422,25 +447,40 @@ impl State {
     }
 }
 
-/// The most a group's entry can take, whatever rows come: each count at
-/// the longest a varint is, and each sum holding decimals of every scale.
+/// The longest a varint is: what a count is given room for.
+const VARINT: usize = 10;
+
+/// The most a total can take in a group's entry: a count, its varint; a
+/// sum, its count, its 16 bytes, its scale and its count of decimals; a
+/// minimum or a maximum, its count and its kind.
+const fn most_for(kind: Kind) -> usize {
+    match kind {
+        Kind::Count => VARINT,
+        Kind::Sum => VARINT + 16 + 1 + VARINT,
+        Kind::Min | Kind::Max => VARINT + 1,
+    }
+}
+
+/// The most a group's entry can take, whatever rows come: its count of
+/// rows, its keys, and each total at the most it can take. Its counts
+/// are all that grows, and each is given the longest a varint is.
 fn most_bytes(state: &State, specs: &[Spec]) -> usize {
-    const VARINT: usize = 10;
     let mut w = Writer::new();
+    w.varint(state.keys.len() as u64);
     for key in &state.keys {
         codec::put_value(&mut w, key);
     }
-    let scales = usize::from(database_protocol::decimal::MAX_SCALE) + 1;
-    let totals: usize = specs
-        .iter()
-        .map(|s| match s.kind {
-            Kind::Count => VARINT,
-            Kind::Sum => VARINT + 16 + 1 + scales * (1 + VARINT),
-            Kind::Min | Kind::Max => VARINT + 1,
-        })
-        .sum();
-    VARINT + VARINT + w.buf.len() + totals
+    VARINT + w.buf.len() + totals_room(specs)
 }
+
+/// The most the totals of an index can take in a group's entry.
+fn totals_room(specs: &[Spec]) -> usize {
+    specs.iter().map(|s| most_for(s.kind)).sum()
+}
+
+// A group with no keys always fits, whatever totals the index keeps: so
+// any definition the catalog takes can count rows.
+const _: () = assert!(VARINT + 1 + MOST_TOTALS * most_for(Kind::Sum) <= btree::max_value(1));
 
 /// The kind a minimum or maximum has while it has no values.
 const NO_CLASS: u8 = 0xFF;
@@ -457,6 +497,8 @@ pub trait Space {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
+    /// The key of the last entry whose key starts with `prefix`.
+    fn last_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>>;
 }
 
 /// A summary index's tree, as a writer changes it.
@@ -483,12 +525,38 @@ impl<P: PagesMut> Space for InTree<'_, P> {
         self.root = root;
         Ok(())
     }
+
+    fn last_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut cursor = Cursor::new(&*self.pages, self.root);
+        match keys::successor(prefix) {
+            Some(after) => cursor.seek_back(&after, false)?,
+            None => cursor.last()?,
+        }
+        Ok(cursor.key().filter(|key| key.starts_with(prefix)).map(<[u8]>::to_vec))
+    }
 }
 
 fn group_key(group: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(group.len() + 1);
     key.push(GROUPS);
     key.extend_from_slice(group);
+    key
+}
+
+/// The start of the counts of the scales of sum `t` in a group.
+fn scales_of(t: usize, group: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(group.len() + 2);
+    key.push(SCALES);
+    key.push(t as u8);
+    key.extend_from_slice(group);
+    key
+}
+
+/// The key of the count of decimals of scale `scale`: the last byte,
+/// so that the largest scale held is the last key under the group's.
+fn scale_key(scales: &[u8], scale: u8) -> Vec<u8> {
+    let mut key = scales.to_vec();
+    key.push(scale);
     key
 }
 
@@ -571,11 +639,12 @@ pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Pa
                     }
                 }
                 TotalState::Sum(sum) => {
+                    let scales = scales_of(t, group);
                     if let Some(value) = out {
-                        sum.remove(value)?;
+                        sum.remove(space, &scales, value)?;
                     }
                     if let Some(value) = into {
-                        sum.add(value)?;
+                        sum.add(space, &scales, value)?;
                     }
                 }
                 TotalState::Best(n, kind) => {
@@ -629,10 +698,11 @@ pub fn change(space: &mut dyn Space, name: &str, specs: &[Spec], was: Option<&Pa
                 return Err(Error::db(
                     ErrorCode::KeyTooLong,
                     format!(
-                        "a group of summary index {name:?} would take up to {} bytes with its keys and totals, where {} fit: its keys can take about half of the {} bytes an ordered index's can, less what its totals may take",
+                        "a group of summary index {name:?} would take up to {} bytes with its keys and totals, where {} fit: its keys are held twice, beside room for its totals ({} bytes), so a text key can take (2,020 - {}) / 2 bytes",
                         key.len() + most,
                         key.len() + btree::max_value(key.len()),
-                        btree::MAX_KEY
+                        totals_room(specs),
+                        totals_room(specs)
                     ),
                 ));
             }
@@ -710,18 +780,23 @@ impl<'p> Checking<'p> {
         let name = self.name;
         let groups = &mut self.groups;
         entries(&mut |key, value| {
-            if key.first() != Some(&GROUPS) {
+            if key.first() == Some(&MEMBERS) {
                 members += 1;
                 return Ok(());
             }
-            let want = groups.remove(key).ok_or_else(|| Error::corrupt(format!("summary index {name:?} holds a group the rows do not call for")))?;
-            if !same_group(value, &want, specs)? {
+            let want = groups.remove(key).ok_or_else(|| Error::corrupt(format!("summary index {name:?} holds a group or a count of a scale the rows do not call for")))?;
+            let same = if key.first() == Some(&GROUPS) {
+                same_group(value, &want, specs).map_err(|_| Error::corrupt(format!("summary index {name:?} holds a group that is malformed")))?
+            } else {
+                value == want.as_slice()
+            };
+            if !same {
                 return Err(Error::corrupt(format!("summary index {name:?} holds a group whose totals are not its rows'")));
             }
             Ok(())
         })?;
         if !groups.is_empty() {
-            return Err(Error::corrupt(format!("summary index {name:?} lacks {} groups the rows call for", groups.len())));
+            return Err(Error::corrupt(format!("summary index {name:?} lacks {} groups or counts of scales the rows call for", groups.len())));
         }
         if members != self.members {
             return Err(Error::corrupt(format!("summary index {name:?} holds {members} members where the rows call for {}", self.members)));
@@ -736,7 +811,7 @@ impl Space for Checking<'_> {
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        if key.first() == Some(&GROUPS) {
+        if key.first() != Some(&MEMBERS) {
             self.groups.insert(key.to_vec(), value.to_vec());
             return Ok(());
         }
@@ -751,6 +826,10 @@ impl Space for Checking<'_> {
         // Only counting in is done here: a group goes only when its
         // last row does.
         Err(Error::corrupt(format!("the check of summary index {:?} took out an entry of {} bytes", self.name, key.len())))
+    }
+
+    fn last_under(&self, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.groups.range(prefix.to_vec()..).take_while(|(key, _)| key.starts_with(prefix)).last().map(|(key, _)| key.clone()))
     }
 }
 

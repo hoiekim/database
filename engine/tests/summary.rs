@@ -523,7 +523,7 @@ fn a_group_whose_keys_do_not_fit_twice_is_refused_as_too_long_a_key() {
     let mut txn = db.begin_write(WAIT, false).unwrap();
     let e = txn.insert(&row(2, Some("k".repeat(1_100)), None, None), None).unwrap_err().into_db();
     assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
-    assert!(e.message.contains("about half"), "{}", e.message);
+    assert!(e.message.contains("held twice") && e.message.contains("(2,020 - 10) / 2"), "{}", e.message);
     drop(txn);
     assert_eq!(read_all(&db, "by_a"), [vec![Value::Text("k".repeat(900)), Value::Int(1)]]);
     db.check().unwrap();
@@ -547,45 +547,104 @@ fn two_nans_in_a_list_are_one_key_and_count_the_row_once() {
     db.check().unwrap();
 }
 
-#[test]
-fn a_group_that_is_made_fits_whatever_rows_and_scales_come_after() {
-    let vfs = MemVfs::new();
-    let engine = open(&vfs);
-    let totals = [("n", count()), ("top", max(col("id"))), ("ids", sum(col("id"))), ("ds", sum(col("d")))];
+/// A table of an integer id, a text key and a decimal, with summary index
+/// `by_k` on the key keeping `totals`.
+fn keyed(totals: Vec<(String, Expr)>) -> TableDef {
+    let names: Vec<&str> = if totals.is_empty() { vec![] } else { vec!["k"] };
     let def = TableDef::new("t")
         .column(ColumnDef::new("id", Type::Int))
         .column(ColumnDef::new("k", Type::Text))
         .column(ColumnDef::new("d", Type::Decimal(None)).nullable())
-        .primary_key(["id"])
-        .index(IndexDef::new("by_k").on(["k"]).summary(["k"], totals));
-    let db = setup(&engine, def);
-    // Keys that fit only while the entry is small are refused at the
-    // group's first row, not at a later one.
-    let mut txn = db.begin_write(WAIT, false).unwrap();
-    let e = txn.insert(&Insert::into("t").set("id", 0).set("k", "k".repeat(800)), None).unwrap_err().into_db();
-    assert_eq!(e.code, ErrorCode::KeyTooLong, "{e:?}");
-    assert!(e.message.contains("up to"), "{}", e.message);
-    drop(txn);
-    // Keys that fit take any number of rows, and decimals of every scale.
-    let key = "k".repeat(600);
+        .primary_key(["id"]);
+    def.index(IndexDef::new("by_k").on(["k"]).summary(names, totals))
+}
+
+/// `count` counts, `sums` sums and `bests` maximums, named apart.
+fn totals_of(counts: usize, sums: usize, bests: usize) -> Vec<(String, Expr)> {
+    let mut out: Vec<(String, Expr)> = Vec::new();
+    out.extend((0..counts).map(|n| (format!("c{n}"), count())));
+    out.extend((0..sums).map(|n| (format!("s{n}"), sum(if n % 2 == 0 { col("id") } else { col("d") }))));
+    out.extend((0..bests).map(|n| (format!("b{n}"), max(col("id")))));
+    out
+}
+
+/// The longest text key, of 128 bytes or more, a group of these totals
+/// can be made with, as `docs/CLIENT.md` states it: (2,020 - T) / 2,
+/// where T is 10 for each count, 37 for each sum and 11 for each
+/// minimum or maximum.
+fn longest_key(counts: usize, sums: usize, bests: usize) -> usize {
+    (2_020 - (10 * counts + 37 * sums + 11 * bests)) / 2
+}
+
+#[test]
+fn a_group_is_made_with_keys_up_to_the_stated_room_and_not_a_byte_more() {
+    // The reviewer's table, and the most totals there can be.
+    for (counts, sums, bests) in [(1, 0, 0), (3, 0, 1), (0, 1, 0), (1, 1, 1), (1, 2, 1), (1, 3, 0), (0, 5, 0), (0, 32, 0), (11, 11, 10)] {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs);
+        let db = setup(&engine, keyed(totals_of(counts, sums, bests)));
+        let n = longest_key(counts, sums, bests);
+        let what = format!("{counts} counts, {sums} sums, {bests} maximums: {n} bytes");
+        run(&db, |txn| {
+            txn.insert(&Insert::into("t").set("id", 1).set("k", "k".repeat(n)), None).unwrap_or_else(|e| panic!("{what}: {e}"));
+        });
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        let e = txn.insert(&Insert::into("t").set("id", 2).set("k", "k".repeat(n + 1)), None).unwrap_err().into_db();
+        assert_eq!(e.code, ErrorCode::KeyTooLong, "{what}: {e:?}");
+        assert!(e.message.contains("would take up to"), "{what}: {}", e.message);
+        drop(txn);
+        db.check().unwrap();
+    }
+}
+
+#[test]
+fn a_summary_of_no_keys_counts_rows_whatever_totals_it_keeps() {
+    for (counts, sums, bests) in [(0, 32, 0), (10, 11, 11), (32, 0, 0)] {
+        let vfs = MemVfs::new();
+        let engine = open(&vfs);
+        let def = TableDef::new("t").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("d", Type::Decimal(None)).nullable()).primary_key(["id"]);
+        let db = setup(&engine, def.index(IndexDef::new("all").summary(Vec::<&str>::new(), totals_of(counts, sums, bests))));
+        run(&db, |txn| {
+            for id in 0..31i64 {
+                let d = if id == 0 { "1".to_string() } else { format!("1.{}", "0".repeat(id as usize)) };
+                txn.insert(&Insert::into("t").set("id", id).set("d", Value::Decimal(d.parse().unwrap())), None).unwrap();
+            }
+        });
+        let rows = db.begin_read().query(&Query::table("t").index("all", KeyRange::all()), None).unwrap().rows;
+        assert_eq!(rows.len(), 1, "{counts} {sums} {bests}");
+        db.check().unwrap();
+    }
+}
+
+#[test]
+fn a_group_made_at_its_limit_takes_any_rows_and_scales_after() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    // A count, two sums and a maximum, keyed at the very most they leave.
+    let db = setup(&engine, keyed(totals_of(1, 2, 1)));
+    let key = "k".repeat(longest_key(1, 2, 1));
     run(&db, |txn| {
         for id in 1..=20_000 {
             txn.insert(&Insert::into("t").set("id", id).set("k", key.as_str()).set("d", Value::Decimal("0".parse().unwrap())), None).unwrap();
         }
     });
+    // Decimals of every scale, each brought by an update that moves no row.
     run(&db, |txn| {
-        for scale in 0..=30u32 {
-            let d = format!("1.{}", "0".repeat(scale as usize));
-            let d = if scale == 0 { "1".to_string() } else { d };
-            txn.update(&Update::table("t").set("d", Value::Decimal(d.parse().unwrap())).filter(col("id").eq(i64::from(scale) + 1)), None).unwrap();
+        for scale in 0..=30usize {
+            let d = if scale == 0 { "1".to_string() } else { format!("1.{}", "0".repeat(scale)) };
+            txn.update(&Update::table("t").set("d", Value::Decimal(d.parse().unwrap())).filter(col("id").eq(scale as i64 + 1)), None).unwrap();
         }
     });
     let rows = read_all(&db, "by_k");
     assert_eq!(rows[0][1], Value::Int(20_000));
+    assert_eq!(format!("{}", rows[0][3]), format!("31.{}", "0".repeat(30)));
     run(&db, |txn| {
         txn.delete(&Delete::from("t").filter(col("id").gt(10)), None).unwrap();
     });
-    assert_eq!(read_all(&db, "by_k")[0][1], Value::Int(10));
+    let rows = read_all(&db, "by_k");
+    assert_eq!(rows[0][1], Value::Int(10));
+    // What is left is of scales 0 to 9: the sum comes down to 9.
+    assert_eq!(format!("{}", rows[0][3]), format!("10.{}", "0".repeat(9)));
     db.check().unwrap();
 }
 
@@ -623,4 +682,29 @@ fn the_check_names_the_summary_index_it_finds_damaged() {
         let e = db.check().unwrap_err().to_string();
         assert!(e.contains("summary index \"accounts\"") && e.contains(what), "{e}");
     }
+}
+
+#[test]
+fn the_check_names_the_summary_index_whose_group_does_not_read() {
+    let vfs = MemVfs::new();
+    let engine = open(&vfs);
+    let db = setup(&engine, mails());
+    run(&db, |txn| {
+        txn.insert(&mail(1, 1, &["a@x"], 1), None).unwrap();
+    });
+    // The group's entry made one byte, behind the writes' back.
+    let mut txn = db.begin_write(WAIT, false).unwrap();
+    let tx = txn.raw().unwrap();
+    let table = tx.catalog.tables.get("mails").unwrap().clone();
+    let i = table.index("accounts").unwrap();
+    let key = {
+        let mut cursor = hoie_database_engine::btree::Cursor::new(&tx.writer, table.index_roots[i]);
+        cursor.seek(&[0x00]).unwrap();
+        cursor.key().unwrap().to_vec()
+    };
+    let (root, _) = hoie_database_engine::btree::put(&mut tx.writer, table.index_roots[i], &key, &[0xFF]).unwrap();
+    Arc::make_mut(tx.catalog.tables.get_mut("mails").unwrap()).index_roots[i] = root;
+    txn.commit().unwrap();
+    let e = db.check().unwrap_err().to_string();
+    assert!(e.contains("summary index \"accounts\"") && e.contains("malformed"), "{e}");
 }

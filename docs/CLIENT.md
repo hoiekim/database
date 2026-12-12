@@ -540,16 +540,18 @@ let accounts = db.query(Query::table("mails")
 - Ties: two groups whose sort keys are equal come in the summary's key
   order, where over rows they come in the order the rows were met. Name
   a second sort key where the order matters.
-- **Sizes**: a group's entry holds its keys twice, and room for the
-  most its totals can grow to, so a group's keys can take about half of
-  the 1,900 bytes an ordered index's key can, less up to about 400
-  bytes for each sum and 11 for each count, minimum or maximum. Whether
-  a group fits is decided when the write that would make it comes: a
-  group that would not fit is refused then with `KeyTooLong`, and once
-  made no write to it is refused for its size, however many rows or
-  scales come. A member, which holds its group's keys, its value and
-  the row's primary key, is held to the 1,900 bytes, and a write that
-  brings a longer one is refused with `KeyTooLong` too.
+- **Sizes**: whether a group fits is decided once, by its keys and the
+  index's totals, at the write that would make the group: one that
+  would not fit is refused then with `KeyTooLong`, and once made no
+  write to it is refused for its size, however many rows or scales
+  come. A summary with no keys always fits. For one text key of n
+  bytes (128 or more), a group fits while n <= (2,020 - T) / 2, where T
+  is 10 for each count, 37 for each sum and 11 for each minimum or
+  maximum: about 1,000 bytes, less 5 for each count, minimum or maximum
+  and 19 for each sum (989 for the account list's three counts and a
+  maximum). A member, which holds its group's keys, its value and the
+  row's primary key, is held to the 1,900 bytes of any key, and a write
+  that brings a longer one is refused with `KeyTooLong` too.
 - What it costs is on the write: each row written changes the entries
   of the groups it counts in, and keeps a member per minimum or maximum.
   A durable change of a mail's read flag, with the account summary,

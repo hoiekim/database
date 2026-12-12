@@ -1058,8 +1058,11 @@ A read costs the groups in its range, not the rows under them.
   each with an optional `.filter(..)`. A count or a sum is added to and
   taken from. A sum takes integers and decimals only: a sum of floats
   depends on the order it is added in, and taking a value back out does
-  not restore it. A decimal sum keeps how many values of each scale it
-  holds, so that its scale is the one a query would give.
+  not restore it. A decimal sum answers at the largest scale of the
+  decimals it holds, as a query would, so it keeps how many it holds of
+  each scale, each count in an entry of its own beside the group's
+  (`02 <total> <group> <scale>`): when the last decimal of the largest
+  scale goes, the next largest is the last of those entries.
 - **A minimum or a maximum cannot be taken back** from its value alone,
   and is not kept in the group's entry. For each, the index keeps a
   **member** per row and group, ordered by the value (descending for a
@@ -1068,20 +1071,28 @@ A read costs the groups in its range, not the rows under them.
   best. A member holds the value itself when it is 64 bytes or less, and
   a longer one is read from the member's row. When a row leaves, its
   member goes, and the next best is simply first.
-- **Sizes.** A group's entry holds its keys twice (in its key, and
-  beside it as values) and its counts and sums, which grow as rows come
-  (a count is a varint; a decimal sum keeps a count for each scale it
-  holds). Whether a group fits is decided once, by its keys and the
-  index's totals, when the group is made: against the most its entry
-  can ever take, each count at its longest and each sum holding all 31
-  scales. A group that would not fit is refused with `KeyTooLong` at
-  the write that would make it, and once made no write to it is refused
-  for size. So its keys can take about half of what an ordered index's
-  key can, less what its totals may take (about 400 bytes for a sum, 11
-  for a count, a minimum or a maximum). A member's key is its group's
-  keys, its value and the row's key, held to the 1,900 bytes of any
-  key; a row leaving takes its member away and never makes an entry
-  longer.
+- **Sizes, decided once, by the keys.** A group's entry holds its keys
+  twice (in its key, and beside it as values), its count of rows, and
+  each total: a count's varint; a sum's count, its 16 bytes, its scale
+  and its count of decimals; a minimum's or maximum's count and kind.
+  Only the counts grow as rows come, so the most an entry can take is
+  known when the group is made: each count at the longest a varint is,
+  10 bytes. That is what decides whether a group fits, once, at the
+  write that would make it; a group that would not is refused then with
+  `KeyTooLong`, and once made no write to it is refused for its size.
+  Per total that is at most 10 bytes for a count, 37 for a sum and 11
+  for a minimum or maximum, so the 32 totals an index can keep take at
+  most 1,184, and a group with no keys always fits (a compile-time
+  assertion in `summary.rs` holds it). For one text key of n bytes, 128
+  or more, the group fits while n <= (2,020 - T) / 2, T being those
+  bytes summed over the totals: about 1,000 bytes, less 5 for each
+  count, minimum or maximum and 19 for each sum. That a sum's counts of
+  scales are entries of their own is what keeps this small: kept in the
+  group's entry, the room for all 31 scales a decimal can have would
+  have been 341 bytes a sum, and six sums would have left no room for a
+  group at all. A member's key is its group's keys, its value and the
+  row's key, held to the 1,900 bytes of any key; a row leaving takes its
+  member away and never makes an entry longer.
 - **An update that changes no column the keys and filter read** leaves
   the row in its groups: only its totals are worked out again, and each
   group's entry is read and written once.
