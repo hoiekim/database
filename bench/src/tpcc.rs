@@ -858,6 +858,162 @@ async fn stock_level_ours(db: &Client, w: i64, d: i64, threshold: i64) -> Outcom
     Outcome::Committed
 }
 
+/// Whether this server is sent New-Order, Payment and Delivery as
+/// batches, each one request run once in the turn
+/// (`BENCH_TPCC_BATCH=1`): the shape a transaction across shards takes
+/// without votes (`SCALING.md`).
+pub fn batches() -> bool {
+    std::env::var_os("BENCH_TPCC_BATCH").is_some_and(|v| v != "0")
+}
+
+/// The batch forms of New-Order, Payment and Delivery, each statement
+/// prepared once.
+struct Batches {
+    district: Prepared,
+    warehouse: Prepared,
+    customer: Prepared,
+    order: Prepared,
+    new_order: Prepared,
+    /// For each district: a line's stock taken, and the line written
+    /// with the stock's text for that district.
+    stock: Prepared,
+    line: Vec<Prepared>,
+    pay_warehouse: Prepared,
+    pay_district: Prepared,
+    pay_customer: Prepared,
+    pay_history: Prepared,
+    deliver_order: Prepared,
+    deliver_lines: Prepared,
+    deliver_customer: Prepared,
+    deliver_new_order: Prepared,
+}
+
+fn batch_statements() -> &'static Batches {
+    static BATCHES: std::sync::OnceLock<Batches> = std::sync::OnceLock::new();
+    BATCHES.get_or_init(|| {
+        let p = param;
+        // The order's number, once the district's counter has moved past it.
+        let order_id = || scalar(Query::table("district").key([p(0), p(1)]).select("o", col("d_next_o_id") - 1));
+        // The oldest order of a district not yet delivered.
+        let oldest = || scalar(Query::table("new_order").range(KeyRange::eq([p(0), p(1)])).limit(1).columns(["no_o_id"]));
+        Batches {
+            district: Prepared::new(Update::table("district").key([p(0), p(1)]).set("d_next_o_id", col("d_next_o_id") + 1).returning(["d_tax", "d_next_o_id"])),
+            warehouse: Prepared::new(Query::table("warehouse").key([p(0)]).columns(["w_tax"])),
+            customer: Prepared::new(Query::table("customer").key([p(0), p(1), p(2)]).columns(["c_discount", "c_last", "c_credit"])),
+            order: Prepared::new(Insert::into("orders").columns(["o_w_id", "o_d_id", "o_id", "o_c_id", "o_entry_d", "o_carrier_id", "o_ol_cnt", "o_all_local"]).values([p(0), p(1), order_id(), p(2), now(), val(Value::Null), p(3), p(4)])),
+            new_order: Prepared::new(Insert::into("new_order").columns(["no_w_id", "no_d_id", "no_o_id"]).values([p(0), p(1), order_id()])),
+            // An item that does not exist has no stock: the batch ends
+            // here, with nothing of it kept, as 2.4.2.3 asks.
+            stock: Prepared::new(
+                Update::table("stock")
+                    .key([p(0), p(1)])
+                    .set("s_quantity", when(col("s_quantity").ge(p(2) + 10), col("s_quantity") - p(2), col("s_quantity") - p(2) + 91))
+                    .set("s_ytd", col("s_ytd") + p(2))
+                    .set("s_order_cnt", col("s_order_cnt") + 1)
+                    .set("s_remote_cnt", col("s_remote_cnt") + p(3)),
+            ),
+            line: (1..=DISTRICTS)
+                .map(|d| {
+                    Prepared::new(Insert::into("order_line").columns(["ol_w_id", "ol_d_id", "ol_o_id", "ol_number", "ol_i_id", "ol_supply_w_id", "ol_delivery_d", "ol_quantity", "ol_amount", "ol_dist_info"]).values([
+                        p(0),
+                        p(1),
+                        order_id(),
+                        p(2),
+                        p(3),
+                        p(4),
+                        val(Value::Null),
+                        p(5),
+                        p(5) * scalar(Query::table("item").key([p(3)]).columns(["i_price"])),
+                        scalar(Query::table("stock").key([p(4), p(3)]).columns([format!("s_dist_{d:02}")])),
+                    ]))
+                })
+                .collect(),
+            pay_warehouse: Prepared::new(Update::table("warehouse").key([p(0)]).set("w_ytd", col("w_ytd") + p(1)).returning(["w_name", "w_street_1", "w_street_2", "w_city", "w_state", "w_zip"])),
+            pay_district: Prepared::new(Update::table("district").key([p(0), p(1)]).set("d_ytd", col("d_ytd") + p(2)).returning(["d_name", "d_street_1", "d_street_2", "d_city", "d_state", "d_zip"])),
+            pay_customer: Prepared::new(
+                Update::table("customer")
+                    .key([p(0), p(1), p(2)])
+                    .set("c_balance", col("c_balance") - p(3))
+                    .set("c_ytd_payment", col("c_ytd_payment") + p(3))
+                    .set("c_payment_cnt", col("c_payment_cnt") + 1)
+                    .set("c_data", when(col("c_credit").eq("BC"), concat([p(4), col("c_data")]).left(500), col("c_data")))
+                    .returning(["c_first", "c_middle", "c_last", "c_street_1", "c_street_2", "c_city", "c_state", "c_zip", "c_phone", "c_since", "c_credit", "c_credit_lim", "c_discount", "c_balance"]),
+            ),
+            pay_history: Prepared::new(Insert::into("history").columns(["h_c_id", "h_c_d_id", "h_c_w_id", "h_d_id", "h_w_id", "h_date", "h_amount", "h_data"]).values([
+                p(0),
+                p(1),
+                p(2),
+                p(3),
+                p(4),
+                now(),
+                p(5),
+                concat([scalar(Query::table("warehouse").key([p(4)]).columns(["w_name"])), val("    "), scalar(Query::table("district").key([p(4), p(3)]).columns(["d_name"]))]),
+            ])),
+            deliver_order: Prepared::new(Update::table("orders").key([p(0), p(1), oldest()]).set("o_carrier_id", p(2))),
+            deliver_lines: Prepared::new(Update::table("order_line").range(KeyRange::eq([p(0), p(1), oldest()])).set("ol_delivery_d", now())),
+            deliver_customer: Prepared::new(
+                Update::table("customer")
+                    .key([p(0), p(1), scalar(Query::table("orders").key([p(0), p(1), oldest()]).columns(["o_c_id"]))])
+                    .set("c_balance", col("c_balance") + coalesce([scalar(Query::table("order_line").range(KeyRange::eq([p(0), p(1), oldest()])).select("total", sum(col("ol_amount")))), val(Decimal::new(0, 2))]))
+                    .set("c_delivery_cnt", col("c_delivery_cnt") + 1),
+            ),
+            deliver_new_order: Prepared::new(Delete::from("new_order").key([p(0), p(1), oldest()])),
+        }
+    })
+}
+
+async fn new_order_batch(db: &Client, w: i64, d: i64, c: i64, lines: &[Line]) -> Outcome {
+    let st = batch_statements();
+    let all_local = i64::from(lines.iter().all(|line| line.supply == w));
+    let mut batch = Batch::new().add_prepared(&st.district, [w, d]).expect(1).add_prepared(&st.warehouse, [w]).add_prepared(&st.customer, [w, d, c]);
+    batch = batch.add_prepared(&st.order, [w, d, c, lines.len() as i64, all_local]).add_prepared(&st.new_order, [w, d]);
+    for (n, line) in lines.iter().enumerate() {
+        batch = batch.add_prepared(&st.stock, [line.supply, line.item, line.quantity, i64::from(line.supply != w)]).expect(1);
+        batch = batch.add_prepared(&st.line[d as usize - 1], [w, d, n as i64 + 1, line.item, line.supply, line.quantity]);
+    }
+    match db.batch(batch).await {
+        Ok(_) => Outcome::Committed,
+        Err(e) if e.code == ErrorCode::Unmet => Outcome::RolledBack,
+        Err(e) => panic!("a New-Order: {e}"),
+    }
+}
+
+async fn payment_batch(db: &Client, w: i64, d: i64, c_w: i64, c_d: i64, customer: &Customer, amount: i64) -> Outcome {
+    let st = batch_statements();
+    // The customer of a last name is found first, as a read: names do not
+    // change, so the batch finds the same one.
+    let c = match customer {
+        Customer::Id(c) => *c,
+        Customer::Last(last) => {
+            let ids = db.execute(&ours().c_by_name, [Value::from(c_w), Value::from(c_d), Value::from(last.as_str())]).await.expect("a customer by name").column::<i64>().expect("their numbers");
+            ids[(ids.len() - 1) / 2]
+        }
+    };
+    let data = format!("{c} {c_d} {c_w} {d} {w} {}", Decimal::new(amount as i128, 2));
+    let batch = Batch::new()
+        .add_prepared(&st.pay_warehouse, [Value::from(w), cents(amount)])
+        .expect(1)
+        .add_prepared(&st.pay_district, [Value::from(w), Value::from(d), cents(amount)])
+        .expect(1)
+        .add_prepared(&st.pay_customer, [Value::from(c_w), Value::from(c_d), Value::from(c), cents(amount), Value::from(data)])
+        .expect(1)
+        .add_prepared(&st.pay_history, [Value::from(c), Value::from(c_d), Value::from(c_w), Value::from(d), Value::from(w), cents(amount)]);
+    db.batch(batch).await.unwrap_or_else(|e| panic!("a Payment: {e}"));
+    Outcome::Committed
+}
+
+async fn delivery_batch(db: &Client, w: i64, carrier: i64) -> Outcome {
+    let st = batch_statements();
+    let mut batch = Batch::new();
+    for d in 1..=DISTRICTS {
+        for statement in [&st.deliver_order, &st.deliver_lines, &st.deliver_customer, &st.deliver_new_order] {
+            batch = batch.add_prepared(statement, [w, d, carrier]);
+        }
+    }
+    db.batch(batch).await.unwrap_or_else(|e| panic!("a Delivery: {e}"));
+    Outcome::Committed
+}
+
 // The same in SQL.
 
 const PG_W_TAX: &str = "SELECT w_tax FROM warehouse WHERE w_id = $1";
@@ -1025,7 +1181,7 @@ async fn stock_level_pg(pg: &PgConn, retried: &AtomicU64, w: i64, d: i64, thresh
 
 /// Draws a transaction of `kind` for a terminal of warehouse `w`, with
 /// its inputs as 2.4.1, 2.5.1, 2.6.1, 2.7.1 and 2.8.1 make them, and runs it.
-async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i64, warehouses: i64) -> Outcome {
+async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i64, warehouses: i64, batch: bool) -> Outcome {
     let d = rng.range(1, DISTRICTS);
     match kind {
         0 => {
@@ -1043,6 +1199,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
             // on each other; the unused item, the largest, stays last.
             lines.sort_by_key(|line| (line.item, line.supply));
             match target {
+                Target::Ours(db) if batch => new_order_batch(db, w, d, c, &lines).await,
                 Target::Ours(db) => new_order_ours(db, w, d, c, &lines).await,
                 Target::Pg(pg) => new_order_pg(target.pg(terminal), &pg.retried, w, d, c, &lines).await,
             }
@@ -1052,6 +1209,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
             let customer = customer(rng);
             let amount = rng.range(100, 500_000);
             match target {
+                Target::Ours(db) if batch => payment_batch(db, w, d, c_w, c_d, &customer, amount).await,
                 Target::Ours(db) => payment_ours(db, w, d, c_w, c_d, &customer, amount).await,
                 Target::Pg(pg) => payment_pg(target.pg(terminal), &pg.retried, w, d, c_w, c_d, &customer, amount).await,
             }
@@ -1066,6 +1224,7 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
         3 => {
             let carrier = rng.range(1, 10);
             match target {
+                Target::Ours(db) if batch => delivery_batch(db, w, carrier).await,
                 Target::Ours(db) => delivery_ours(db, w, carrier).await,
                 Target::Pg(pg) => delivery_pg(target.pg(terminal), &pg.retried, w, carrier).await,
             }
@@ -1091,6 +1250,12 @@ pub struct Mix {
 /// Runs the mix from `terminals` terminals for `seconds`, terminal `t`
 /// of warehouse `t % warehouses + 1`.
 pub async fn run(target: &Target, terminals: usize, warehouses: i64, seconds: u64) -> Mix {
+    run_as(target, terminals, warehouses, seconds, batches()).await
+}
+
+/// `run`, with New-Order, Payment and Delivery sent to this server as
+/// batches if `batch`.
+async fn run_as(target: &Target, terminals: usize, warehouses: i64, seconds: u64, batch: bool) -> Mix {
     let rolled_back = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
     let deadline = started + Duration::from_secs(seconds);
@@ -1104,7 +1269,7 @@ pub async fn run(target: &Target, terminals: usize, warehouses: i64, seconds: u6
             while Instant::now() < deadline {
                 let kind = kind(&mut rng);
                 let at = Instant::now();
-                if one(&target, terminal, &mut rng, kind, w, warehouses).await == Outcome::RolledBack {
+                if one(&target, terminal, &mut rng, kind, w, warehouses, batch).await == Outcome::RolledBack {
                     rolled_back.fetch_add(1, Ordering::Relaxed);
                 }
                 latencies[kind].push(at.elapsed());
@@ -1366,9 +1531,12 @@ mod tests {
         let target = Target::Ours(db.clone());
         load(&target, 1).await;
         assert_eq!(check(&target, 1).await, Vec::<String>::new(), "as loaded");
-        let mix = run(&target, 4, 1, 2).await;
-        assert!(mix.latencies.iter().all(|kind| !kind.is_empty()), "every kind ran: {:?}", mix.latencies.iter().map(Vec::len).collect::<Vec<_>>());
-        assert_eq!(check(&target, 1).await, Vec::<String>::new(), "after the mix");
+        for batch in [false, true] {
+            let mix = run_as(&target, 4, 1, 2, batch).await;
+            assert!(mix.latencies.iter().all(|kind| !kind.is_empty()), "every kind ran: {:?}", mix.latencies.iter().map(Vec::len).collect::<Vec<_>>());
+            assert!(mix.rolled_back > 0 || mix.latencies[0].len() < 300, "a New-Order of an unused item is rolled back");
+            assert_eq!(check(&target, 1).await, Vec::<String>::new(), "after the mix, as batches: {batch}");
+        }
         // A district paid without its warehouse, and an order that lost a line.
         db.update(Update::table("district").key([1, 1]).set("d_ytd", col("d_ytd") + Decimal::new(1, 2))).await.unwrap();
         db.delete(Delete::from("order_line").key([1, 1, 1, 1])).await.unwrap();
