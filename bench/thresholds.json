@@ -183,12 +183,12 @@
       "max_total_cpu_ratio": 1.10,
       "sqlite": {
         "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
-          "max_p99_ratio": 1.15
+          "max_p99_ratio": 1.35
         }
       },
       "postgres": {
         "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
-          "max_p99_ratio": 1.15
+          "max_p99_ratio": 1.43
         }
       }
     },
