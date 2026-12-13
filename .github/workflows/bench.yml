@@ -33,8 +33,9 @@ name: bench
 #
 # A rival's ratio also moves with the runner, which a ratio to the base,
 # taken on the same runner, does not. So a rival's limit that breaches
-# while the same figure of the same workload against the base (the total
-# CPU, for a suite's total CPU ratio) is within the runner's band, what
+# while the same figure of the same workload against the base (for a
+# suite's total CPU ratio, the CPU of that suite's own workloads) is
+# within the runner's band, what
 # identical builds differ by on CI (`runner_band`: 0.90 on the rate, 1.10
 # on CPU), is put down to the runner: the summary lists it with that
 # figure and band and the log warns of it, and the run passes. Any other
