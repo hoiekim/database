@@ -4,4 +4,10 @@ target
 docs
 clients/typescript
 clients/python
+clients/go
+clients/java
+clients/csharp
+clients/cpp
+clients/swift
+Package.swift
 bindings

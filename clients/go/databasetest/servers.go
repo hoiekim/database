@@ -1,0 +1,380 @@
+package databasetest
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	database "github.com/hoiekim/database/clients/go"
+)
+
+// The tests here are about what only a server has: they are skipped
+// where there is none.
+
+// connect connects to a URL or a configuration, closing the client when
+// the test ends.
+func (e *env) connect(target any) *database.Client {
+	e.Helper()
+	client, err := open(target)
+	e.must(err)
+	e.Cleanup(func() { client.Close() })
+	return client
+}
+
+// refused is the error of connecting to a URL or a configuration, which
+// must have the code want.
+func (e *env) refused(want database.ErrorCode, target any) *database.DbError {
+	e.Helper()
+	client, err := open(target)
+	if err == nil {
+		client.Close()
+	}
+	return e.code(want, err)
+}
+
+func open(target any) (*database.Client, error) {
+	if url, isURL := target.(string); isURL {
+		return database.Connect(ctx, url)
+	}
+	return database.ConnectConfig(ctx, target.(database.Config))
+}
+
+func (e *env) matches(text, pattern string) {
+	e.Helper()
+	if !regexp.MustCompile(pattern).MatchString(text) {
+		e.Fatalf("%q does not match %q", text, pattern)
+	}
+}
+
+// ------------------------------------------------------------ administration
+
+var administration = []test{
+	{"DatabasesAndPasswords", func(e *env) {
+		s := e.server()
+		admin := s.Admin(e).Admin()
+		names, err := admin.ListDatabases(ctx)
+		e.must(err)
+		if !slices.Contains(names, e.name) {
+			e.Fatalf("%s is not among %v", e.name, names)
+		}
+		other := e.name + "_other"
+		at := "127.0.0.1:" + strconv.Itoa(s.Port)
+		e.must(admin.CreateDatabase(ctx, other, "first"))
+		e.code(database.CodeAlreadyExists, admin.CreateDatabase(ctx, other, "first"))
+		e.must(admin.CreateDatabaseIfNotExists(ctx, other, "ignored"))
+		e.connect(fmt.Sprintf("database://%s:first@%s", other, at))
+		e.must(admin.SetPassword(ctx, other, "s3cr@t/2"))
+		e.refused(database.CodeAccessDenied, fmt.Sprintf("database://%s:first@%s", other, at))
+		e.connect(fmt.Sprintf("database://anything:s3cr%%40t%%2F2@%s/%s?pool=1&name=test", at, other))
+		e.refused(database.CodeAccessDenied, fmt.Sprintf("database://nothing:%s@%s", Password, at))
+		// A database's own password does not administer the server.
+		_, err = e.db.Admin().ListDatabases(ctx)
+		e.code(database.CodeAccessDenied, err)
+		e.code(database.CodeAccessDenied, e.db.Admin().CreateDatabase(ctx, "x", "y"))
+		e.must(admin.DropDatabase(ctx, other))
+		e.must(admin.DropDatabaseIfExists(ctx, other))
+		e.code(database.CodeNotFound, admin.DropDatabase(ctx, other))
+		names, err = admin.ListDatabases(ctx)
+		e.must(err)
+		if slices.Contains(names, other) {
+			e.Fatalf("the dropped %s is among %v", other, names)
+		}
+		unreachable := e.refused(database.CodeConnection, "database://a:b@127.0.0.1:1")
+		e.contains(unreachable.Message, "127.0.0.1:1")
+		// Times longer than a time.Duration holds, which a URL may ask
+		// for, are taken as no limit.
+		far := e.connect(fmt.Sprintf("database://%s@%s/%s?connect_timeout=1e10&statement_timeout=1e10", Password, at, e.name))
+		e.must(far.Ping(ctx))
+	}},
+	{"LazyClientDefersConnectingUntilFirstRequest", func(e *env) {
+		s := e.server()
+		_, err := database.Lazy("not-a-url")
+		e.code(database.CodeInvalidRequest, err)
+
+		unreachable, err := database.Lazy("database://a:b@127.0.0.1:1")
+		e.must(err)
+		e.code(database.CodeConnection, unreachable.Ping(ctx))
+
+		byURL, err := database.Lazy(fmt.Sprintf("database://%s:%s@127.0.0.1:%d", e.name, Password, s.Port))
+		e.must(err)
+		e.Cleanup(func() { byURL.Close() })
+		e.must(byURL.CreateTable(ctx, database.NewTable("items").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")))
+		e.rows(byURL.Insert(ctx, database.InsertInto("items").Set("id", 7)))
+
+		byConfig, err := database.LazyConfig(s.Config(e.name))
+		e.must(err)
+		e.Cleanup(func() { byConfig.Close() })
+		e.same(e.found(byConfig.Get(ctx, "items", 7)).Get("id"), int64(7))
+		byConfig.Close()
+		e.must(byConfig.Ping(ctx))
+	}},
+	{"CheckCheckpointStatsDumpAndRestore", func(e *env) {
+		s := e.server()
+		db := e.db
+		e.must(db.CreateTable(ctx, users()))
+		e.rows(db.Insert(ctx, database.InsertInto("users").Columns("name", "age").Values("ann", 30).Values("bob", 40)))
+		e.must(db.Admin().Checkpoint(ctx))
+		check, err := db.Admin().Check(ctx)
+		e.must(err)
+		e.contains(check, "users")
+		stats, err := db.Admin().Stats(ctx)
+		e.must(err)
+		e.contains(stats, "optimistic transactions")
+
+		var dump bytes.Buffer
+		written, err := db.Admin().Dump(ctx, &dump)
+		e.must(err)
+		e.same(written, int64(dump.Len()))
+		if written == 0 {
+			e.Fatal("the dump is empty")
+		}
+
+		admin := s.Admin(e).Admin()
+		e.rows(db.Delete(ctx, database.DeleteFrom("users").Key(1)))
+		e.code(database.CodeAlreadyExists, admin.Restore(ctx, bytes.NewReader(dump.Bytes()), false))
+		e.must(admin.Restore(ctx, bytes.NewReader(dump.Bytes()), true))
+		// The database was replaced under the old connections: they are
+		// told to reconnect, and a new client reads what the dump held.
+		_, err = db.Query(ctx, database.QueryTable("users"))
+		e.code(database.CodeUnavailable, err)
+		restored := e.connect(s.Config(e.name))
+		e.same(e.rows(restored.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann", "bob"})
+		e.code(database.CodeInvalidRequest, admin.Restore(ctx, bytes.NewReader(dump.Bytes()[:written/2]), true))
+		e.same(e.rows(restored.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann", "bob"})
+	}},
+}
+
+// ------------------------------------------------------------------ roles
+
+// withReader is a test on a database with users and orders, and a role
+// reader that may read users.
+func withReader(name string, run func(e *env, s *Server)) test {
+	return test{name, func(e *env) {
+		s := e.server()
+		e.must(e.db.CreateTable(ctx, users()))
+		e.must(e.db.CreateTable(ctx, orders()))
+		e.rows(e.db.Insert(ctx, database.InsertInto("users").Set("name", "ann")))
+		s.Role(e, "reader-password", "create", e.name, "reader")
+		s.Role(e, "", "grant", e.name, "reader", "read", "users")
+		run(e, s)
+	}}
+}
+
+func roleConfig(e *env, s *Server, role, password string) database.Config {
+	config := s.ConfigWith(e.name, password, false)
+	config.Role = role
+	config.PoolSize = 1
+	return config
+}
+
+var roles = []test{
+	withReader("ARoleDoesWhatItWasGrantedAndNothingElse", func(e *env, s *Server) {
+		// R-A1: the role is named in the greeting's database, which this
+		// client's protocol version has like every other.
+		reader := e.connect(roleConfig(e, s, "reader", "reader-password"))
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name"))).ColumnAt(0), []any{"ann"})
+		byURL := e.connect(fmt.Sprintf("database://%s:reader-password@127.0.0.1:%d?role=reader", e.name, s.Port))
+		e.same(e.rows(byURL.Query(ctx, database.QueryTable("users"))).Len(), 1)
+
+		// R-A2: no statement reads or changes a table without the right,
+		// and the refusal names the role.
+		_, err := reader.Query(ctx, database.QueryTable("orders"))
+		read := e.code(database.CodeAccessDenied, err)
+		e.contains(read.Message, `role "reader"`)
+		e.contains(read.Message, `"orders"`)
+		writes := []func() error{
+			func() error {
+				_, err := reader.Insert(ctx, database.InsertInto("users").Set("name", "bob"))
+				return err
+			},
+			func() error {
+				return update(reader, database.UpdateTable("users").Filter(database.Col("name").Eq("ann")).Set("age", 1))
+			},
+			func() error {
+				_, err := reader.Delete(ctx, database.DeleteFrom("users").Filter(database.Col("name").Eq("ann")))
+				return err
+			},
+			func() error { return reader.DropTable(ctx, "users") },
+		}
+		for _, write := range writes {
+			e.contains(e.code(database.CodeAccessDenied, write()).Message, `role "reader"`)
+		}
+		// The role is still served after a refusal, and nothing was changed.
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name", "age"))).Maps(), []map[string]any{{"name": "ann", "age": int64(0)}})
+
+		// The database's own password does beside the role what it always did.
+		e.rows(e.db.Insert(ctx, database.InsertInto("users").Set("name", "bob")))
+		e.same(e.rows(e.db.Query(ctx, database.QueryTable("orders"))).Len(), 0)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name").OrderBy(database.Col("name")))).ColumnAt(0), []any{"ann", "bob"})
+	}),
+	withReader("ARoleConnectsWithItsOwnPasswordAndNoOther", func(e *env, s *Server) {
+		// R-A1: the password that opens a role's connection is the role's.
+		e.connect(roleConfig(e, s, "reader", "reader-password")).Close()
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "reader", "not-the-password"))
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "reader", Password))
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "nobody", "reader-password"))
+		e.refused(database.CodeAccessDenied, fmt.Sprintf("database://%s:%s@127.0.0.1:%d?role=reader", e.name, Password, s.Port))
+		// The role's password is not the database's.
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "", "reader-password"))
+		// A role that was dropped connects no more.
+		s.Role(e, "", "drop", e.name, "reader")
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "reader", "reader-password"))
+	}),
+	withReader("ARevokeBindsTheNextStatementOfARoleAlreadyConnected", func(e *env, s *Server) {
+		reader := e.connect(roleConfig(e, s, "reader", "reader-password"))
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
+		// R-A4: the revoke is answered when the command returns, and the
+		// read that begins after it goes over the connection made before it.
+		s.Role(e, "", "revoke", e.name, "reader", "read", "users")
+		_, err := reader.Query(ctx, database.QueryTable("users"))
+		e.contains(e.code(database.CodeAccessDenied, err).Message, `role "reader"`)
+		s.Role(e, "", "grant", e.name, "reader", "read")
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("orders"))).Len(), 0)
+	}),
+}
+
+// --------------------------------------------------------------- restarts
+
+var restarts = []test{
+	// What a database moved to another server looks like to a client that
+	// goes by its name: the server it was on answers Unavailable, and the
+	// next connection leads to where the database now is.
+	{"AClientWhoseDatabaseIsGoneFindsTheOneThatIsThereNext", func(e *env) {
+		e.server()
+		own := NewServer(e, "")
+		db := own.Client(e, "moved", func(c *database.Config) { c.PoolSize = 1 })
+		admin := own.Admin(e).Admin()
+		table := database.NewTable("t").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")
+		e.must(db.CreateTable(ctx, table))
+		e.rows(db.Insert(ctx, database.InsertInto("t").Set("id", 1)))
+		e.must(admin.DropDatabase(ctx, "moved"))
+		e.must(admin.CreateDatabase(ctx, "moved", Password))
+		// The connection it had is told so once, and is not kept.
+		_, err := db.Query(ctx, database.QueryTable("t"))
+		e.code(database.CodeUnavailable, err)
+		e.must(db.CreateTable(ctx, table))
+		e.rows(db.Insert(ctx, database.InsertInto("t").Set("id", 2)))
+		e.same(e.rows(db.Query(ctx, database.QueryTable("t"))).ColumnAt(0), ints(2))
+	}},
+}
+
+// -------------------------------------------------------------------- TLS
+
+// TLSURL is a URL of the database test on s, reached at host, with
+// settings as its query.
+func TLSURL(s *Server, host, settings string) string {
+	return fmt.Sprintf("database://test:%s@%s:%d?%s", Password, host, s.Port, settings)
+}
+
+// Escaped is text as one part of a URL's query.
+func Escaped(text string) string {
+	return strings.ReplaceAll(url.QueryEscape(text), "+", "%20")
+}
+
+// overTLS is against a server that serves nothing in the clear, one that
+// serves both, and the shared one, which serves no TLS.
+func overTLS(t *testing.T, h Harness) {
+	shared := h.Server()
+	if shared == nil {
+		t.Skip(ServerAlone)
+	}
+	required := NewServer(t, "required")
+	optional := NewServer(t, "optional")
+	for _, own := range []*Server{required, optional} {
+		own.Client(t, "test").Close()
+	}
+	ca := "tls_ca=" + Escaped(Fixture("ca.pem"))
+	run := func(name string, test func(e *env)) {
+		t.Run(name, func(t *testing.T) { test(&env{T: t, h: h}) })
+	}
+
+	// R-O13: with TLS required, a greeting in the clear is refused whatever
+	// password it carries, and the answer says why.
+	run("AServerThatRequiresTLSRefusesAClientInTheClear", func(e *env) {
+		for _, password := range []string{Password, "not-the-password"} {
+			refused := e.refused(database.CodeAccessDenied, required.ConfigWith("test", password, true))
+			e.contains(refused.Message, "only under TLS")
+		}
+	})
+
+	// R-O13: where TLS is optional, one port serves both, and both see the
+	// same data.
+	run("AServerWhereTLSIsOptionalServesBoth", func(e *env) {
+		secured := e.connect(optional.Config("test"))
+		clear := e.connect(optional.ConfigWith("test", Password, true))
+		e.must(secured.CreateTable(ctx, database.NewTable("notes").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")))
+		e.rows(secured.Insert(ctx, database.InsertInto("notes").Set("id", 1)))
+		e.rows(clear.Insert(ctx, database.InsertInto("notes").Set("id", 2)))
+		e.same(e.rows(secured.Query(ctx, database.QueryTable("notes"))).ColumnAt(0), ints(1, 2))
+		e.same(e.rows(clear.Query(ctx, database.QueryTable("notes"))).ColumnAt(0), ints(1, 2))
+	})
+
+	// R-O12: a server the client cannot verify is not sent a greeting, also
+	// where the server would have served the client in the clear.
+	run("AClientRefusesAServerItCannotVerify", func(e *env) {
+		for _, to := range []*Server{required, optional} {
+			for _, settings := range []string{
+				// Signed by an authority the client was not given.
+				"tls_ca=" + Escaped(Fixture("stranger-ca.pem")),
+				// The system's authorities have not signed it either.
+				"tls=on",
+				// The right authority, for a name the certificate does not carry.
+				ca + "&tls_name=elsewhere.test",
+			} {
+				refused := e.refused(database.CodeConnection, TLSURL(to, "localhost", settings))
+				e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .", to.Port))
+			}
+		}
+		unread := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_ca=%2Fnowhere%2Fca.pem"))
+		e.matches(unread.Message, "TLS cannot be set up: /nowhere/ca.pem: .")
+		empty := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_ca="+Escaped(Fixture("server.key"))))
+		e.matches(empty.Message, `TLS cannot be set up: .*server\.key: .`)
+	})
+
+	// R-O12: a client told to use TLS never talks in the clear instead.
+	run("AClientAskedForTLSDoesNotTalkToAServerThatServesNone", func(e *env) {
+		refused := e.refused(database.CodeConnection, TLSURL(shared, "127.0.0.1", ca))
+		e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at 127.0.0.1:%d failed: .*does not serve TLS", shared.Port))
+		// The same client without the setting is served: it was the TLS.
+		e.must(e.connect(shared.Config("")).Ping(ctx))
+	})
+
+	// R-O12: the server speaks TLS 1.3 and nothing older.
+	run("APeerLimitedToTLS12IsRefused", func(e *env) {
+		pem, err := os.ReadFile(Fixture("ca.pem"))
+		e.must(err)
+		authorities := x509.NewCertPool()
+		authorities.AppendCertsFromPEM(pem)
+		handshake := func(newest uint16) (uint16, error) {
+			dialer := &net.Dialer{Timeout: 10 * time.Second}
+			secured, err := tls.DialWithDialer(dialer, "tcp", "127.0.0.1:"+strconv.Itoa(required.Port), &tls.Config{
+				RootCAs:    authorities,
+				ServerName: "localhost",
+				MaxVersion: newest,
+			})
+			if err != nil {
+				return 0, err
+			}
+			defer secured.Close()
+			return secured.ConnectionState().Version, nil
+		}
+		if _, err := handshake(tls.VersionTLS12); err == nil {
+			e.Fatal("a peer limited to TLS 1.2 was served")
+		}
+		// The same peer without the limit is served: it was the version.
+		version, err := handshake(tls.VersionTLS13)
+		e.must(err)
+		e.same(version, uint16(tls.VersionTLS13))
+	})
+}

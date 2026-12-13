@@ -1,0 +1,316 @@
+// How values, expressions, queries and definitions are written as bytes.
+//
+// This is docs/PROTOCOL.md in code, and the counterpart of the server's
+// protocol/src/codec.rs: integers are little-endian or varints, strings
+// and lists carry their length first, and every choice between kinds is
+// one tag byte. protocol/fixtures/vectors.json holds messages and the
+// bytes they must come out as; tests/vectors.cpp checks this file
+// against it.
+//
+// An application needs none of this: the client writes its requests and
+// reads their answers. It is here for a connection that is not a socket
+// (see Transport in connection.hpp) and for the tests.
+
+#ifndef HOIE_DATABASE_CODEC_HPP
+#define HOIE_DATABASE_CODEC_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+#include "ast.hpp"
+#include "errors.hpp"
+#include "values.hpp"
+
+namespace hoie::database::codec {
+
+/// The version of the protocol this client speaks.
+inline constexpr std::uint32_t PROTOCOL_VERSION = 2;
+/// The largest frame either side accepts.
+inline constexpr std::size_t MAX_FRAME = 256u * 1024u * 1024u;
+/// How deep expressions, queries, lists and list types may nest.
+inline constexpr unsigned MAX_DEPTH = 100;
+
+/// Writes the wire's integers and strings. Every integer is checked
+/// against its field's width before it is written: a number that does not
+/// fit is refused with `std::out_of_range`, never wrapped. Text that is
+/// not UTF-8 is refused with `std::invalid_argument`.
+class Writer {
+public:
+    Bytes buf;
+
+    void u8(std::uint64_t v);
+    void flag(bool v);
+    void u16(std::uint64_t v);
+    void u32(std::uint64_t v);
+    /// An unsigned 64-bit number, seven bits to a byte.
+    void varint(std::uint64_t v);
+    /// A number from a signed field that the wire holds unsigned: a
+    /// negative one is refused.
+    void count(std::int64_t v);
+    /// A signed integer, small in either direction staying short.
+    void zigzag(std::int64_t v);
+    void f64(double v);
+    void raw(const std::uint8_t* data, std::size_t len);
+    void blob(const Bytes& v);
+    void text(std::string_view v);
+    void opt_text(const std::optional<std::string>& v);
+    void texts(const std::vector<std::string>& v);
+
+    /// Counts a level of nesting, refusing more than `MAX_DEPTH` as the
+    /// server does when it reads them.
+    void enter();
+    void leave() noexcept { --depth_; }
+
+private:
+    unsigned depth_ = 0;
+};
+
+/// Reads what a `Writer` writes. Anything that does not read whole is a
+/// `ProtocolError`.
+class Reader {
+public:
+    Reader(const std::uint8_t* data, std::size_t len) : data_(data), len_(len) {}
+    explicit Reader(const Bytes& buf) : Reader(buf.data(), buf.size()) {}
+
+    std::size_t remaining() const noexcept { return len_ - pos_; }
+    std::size_t position() const noexcept { return pos_; }
+    const std::uint8_t* take(std::size_t n);
+    std::uint8_t u8();
+    bool flag();
+    std::uint16_t u16();
+    std::uint32_t u32();
+    std::uint64_t varint();
+    /// A varint that must fit a signed 64-bit field.
+    std::int64_t count64();
+    std::int64_t zigzag();
+    double f64();
+    /// A count of items that each take at least one byte, so a count
+    /// larger than what is left is a lie.
+    std::size_t count();
+    Bytes blob();
+    std::string text();
+    std::optional<std::string> opt_text();
+    std::vector<std::string> texts();
+    void enter();
+    void leave() noexcept { --depth_; }
+    /// Fails if any byte is left over.
+    void finish() const;
+
+private:
+    const std::uint8_t* data_;
+    std::size_t len_;
+    std::size_t pos_ = 0;
+    unsigned depth_ = 0;
+};
+
+// Values, types, expressions, statements and definitions, each both ways.
+void put_value(Writer& w, const Value& v);
+Value get_value(Reader& r);
+void put_type(Writer& w, const Type& t);
+Type get_type(Reader& r);
+void put_expr(Writer& w, const ast::Expr& e);
+ast::ExprPtr get_expr(Reader& r);
+void put_query(Writer& w, const ast::QuerySpec& q);
+ast::QuerySpec get_query(Reader& r);
+void put_insert(Writer& w, const ast::InsertSpec& i);
+ast::InsertSpec get_insert(Reader& r);
+void put_update(Writer& w, const ast::UpdateSpec& u);
+ast::UpdateSpec get_update(Reader& r);
+void put_delete(Writer& w, const ast::DeleteSpec& d);
+ast::DeleteSpec get_delete(Reader& r);
+void put_column(Writer& w, const ast::ColumnSpec& c);
+ast::ColumnSpec get_column(Reader& r);
+void put_index(Writer& w, const ast::IndexSpec& i);
+ast::IndexSpec get_index(Reader& r);
+void put_table(Writer& w, const ast::TableSpec& t);
+ast::TableSpec get_table(Reader& r);
+
+// ------------------------------------------------------------ requests
+
+namespace request {
+struct Hello {
+    std::uint32_t version = PROTOCOL_VERSION;
+    std::string database;
+    std::string password;
+    std::string client;
+};
+struct Ping {};
+struct Begin {
+    TxnKind txn = TxnKind::Exclusive;
+    std::int64_t lock_wait_ms = 0;
+};
+struct Commit {};
+struct Rollback {};
+struct Savepoint {
+    std::string name;
+};
+struct RollbackTo {
+    std::string name;
+};
+struct Release {
+    std::string name;
+};
+struct Query {
+    ast::QuerySpec query;
+};
+struct Insert {
+    ast::InsertSpec insert;
+};
+struct Update {
+    ast::UpdateSpec update;
+};
+struct Delete {
+    ast::DeleteSpec del;
+};
+struct CreateTable {
+    ast::TableSpec table;
+    bool if_not_exists = false;
+};
+struct DropTable {
+    std::string name;
+    bool if_exists = false;
+};
+struct AddColumn {
+    std::string table;
+    ast::ColumnSpec column;
+    bool if_not_exists = false;
+};
+struct DropColumn {
+    std::string table;
+    std::string column;
+    bool if_exists = false;
+};
+struct CreateIndex {
+    std::string table;
+    ast::IndexSpec index;
+    bool if_not_exists = false;
+};
+struct DropIndex {
+    std::string table;
+    std::string index;
+    bool if_exists = false;
+};
+struct Ddl {
+    std::variant<CreateTable, DropTable, AddColumn, DropColumn, CreateIndex, DropIndex> change;
+};
+struct Describe {};
+struct Lock {
+    std::string name;
+    std::int64_t wait_ms = 0;
+};
+struct Unlock {
+    std::string name;
+};
+struct Now {};
+struct CreateDatabase {
+    std::string name;
+    std::string password;
+    bool if_not_exists = false;
+};
+struct DropDatabase {
+    std::string name;
+    bool if_exists = false;
+};
+struct SetPassword {
+    std::string name;
+    std::string password;
+};
+struct ListDatabases {};
+struct Checkpoint {};
+struct Check {};
+struct Stats {};
+struct Dump {
+    std::vector<std::string> databases;
+};
+struct RestoreBegin {
+    bool replace = false;
+};
+struct RestoreChunk {
+    Bytes chunk;
+};
+struct RestoreEnd {};
+struct Admin {
+    std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd> action;
+};
+}  // namespace request
+
+/// One request. Its alternatives are in the order of their tags on the
+/// wire, from 1.
+using Request = std::variant<request::Hello, request::Ping, request::Begin, request::Commit, request::Rollback, request::Savepoint, request::RollbackTo,
+                             request::Release, request::Query, request::Insert, request::Update, request::Delete, request::Ddl, request::Describe,
+                             request::Lock, request::Unlock, request::Now, request::Admin>;
+
+/// A request as the payload of one frame: how long the server may spend on
+/// it, in milliseconds (0 for no limit beyond the server's own), then the
+/// request.
+Bytes encode_request(const Request& request, std::uint64_t timeout_ms);
+
+// ----------------------------------------------------------- responses
+
+/// Rows a statement returned, as the wire carries them.
+struct RowSet {
+    std::vector<std::string> columns;
+    std::vector<std::vector<Value>> rows;
+    /// Rows inserted, updated or deleted by a write; rows returned by a
+    /// read.
+    std::uint64_t affected = 0;
+    /// For a query `with_total`: rows before offset and limit.
+    std::optional<std::uint64_t> total;
+};
+
+namespace response {
+struct Ok {};
+struct Hello {
+    std::uint32_t version = 0;
+    std::string server;
+};
+struct Rows {
+    RowSet rows;
+    /// Whether another frame of the same result follows.
+    bool more = false;
+};
+struct Tables {
+    std::vector<ast::TableSpec> tables;
+};
+struct Flag {
+    bool value = false;
+};
+struct Time {
+    std::int64_t micros = 0;
+};
+struct Names {
+    std::vector<std::string> names;
+};
+struct Text {
+    std::string text;
+};
+struct Chunk {
+    Bytes chunk;
+};
+struct Error {
+    DbError error;
+};
+}  // namespace response
+
+/// One response frame. Its alternatives are in the order of their tags on
+/// the wire, from 1.
+using Response = std::variant<response::Ok, response::Hello, response::Rows, response::Tables, response::Flag, response::Time, response::Names,
+                              response::Text, response::Chunk, response::Error>;
+
+/// Reads the payload of one frame from the server.
+Response decode_response(const std::uint8_t* frame, std::size_t len);
+inline Response decode_response(const Bytes& frame) {
+    return decode_response(frame.data(), frame.size());
+}
+
+/// The error an error response carries, after its tag.
+DbError get_error(Reader& r);
+
+}  // namespace hoie::database::codec
+
+#endif

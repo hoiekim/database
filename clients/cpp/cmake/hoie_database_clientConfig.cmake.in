@@ -1,0 +1,11 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+# A static library built with TLS needs OpenSSL linked beside it.
+if(@HOIE_DATABASE_TLS@)
+    find_dependency(OpenSSL)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/hoie_database_client_targets.cmake")
+check_required_components(hoie_database_client)

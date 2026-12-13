@@ -1,0 +1,293 @@
+// The builders say what the Rust client's builders say.
+//
+// Each request here is written with this client's builders the way
+// protocol/tests/vectors.rs writes it with the Rust ones, and must come
+// out as the same bytes: so `Query::table(..).filter(..).filter(..)`,
+// `KeyRange::within`, `returning` and the rest mean the same in both.
+
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "check.hpp"
+#include "describe.hpp"
+#include "hoie/database/builders.hpp"
+#include "hoie/database/codec.hpp"
+
+using namespace hoie::database;
+namespace rq = hoie::database::codec::request;
+using tjson::Node;
+
+namespace {
+
+const Node& vector_named(const std::string& name) {
+    static const std::map<std::string, const Node*> by_name = [] {
+        std::map<std::string, const Node*> m;
+        for (const Node& v : describe::fixtures()["vectors"].items()) m[v["name"].text()] = &v;
+        return m;
+    }();
+    auto at = by_name.find(name);
+    if (at == by_name.end()) check::fail("no vector named " + name);
+    return *at->second;
+}
+
+void same(const std::string& name, const codec::Request& request) {
+    const std::string full = "request." + name;
+    const Node& v = vector_named(full);
+    CHECK_EQ(tjson::hex(codec::encode_request(request, v["timeout_ms"].unsigned_integer())), v["hex"].text());
+}
+
+void query(const std::string& name, const Query& q) {
+    check::part(name, [&] { same("query." + name, rq::Query{q.spec()}); });
+}
+
+std::string bytes_of(const Expr& e) {
+    codec::Writer w;
+    codec::put_expr(w, *e.node());
+    return tjson::hex(w.buf);
+}
+
+Uuid ones() {
+    Uuid u;
+    u.bytes.fill(1);
+    return u;
+}
+
+Query sample_query() {
+    return Query::table("mails")
+        .alias("m")
+        .index("mails_user_date", KeyRange::within({ones()}, Bound::unbounded(), Bound::excluded({5})))
+        .reverse()
+        .join(Query::table("map").alias("x").key({col("m.user_id"), "INBOX", col("m.mail_id")}))
+        .left_join(Query::table("users").alias("u").key({col("m.user_id")}).limit(1))
+        .each("address", col("to").json_pluck("address"))
+        .filter(col("expunged").eq(false).and_(col("subject").ilike("%hi%")).and_(col("cc").is_null().not_()))
+        .filter(any({col("a").in_list(Value::List{1, 2}), exists(Query::table("t").key({col("m.id")}))}))
+        .group_by({col("user_id")})
+        .having(count().gt(1))
+        .order_by(col("date").desc().nulls_last())
+        .order_by(max(col("date")).filter(col("read").eq(false)))
+        .offset(3)
+        .limit(10)
+        .select("n", count().distinct())
+        .select("score", when(col("x").gt(1), col("x") * 2 + 1, null()).cast(Type::Float))
+        .select("j", col("doc").json_text({"a", 0}))
+        .select("s", scalar(Query::table("t").select("m", max(col("v")))))
+        .distinct()
+        .with_total();
+}
+
+TableDef sample_table() {
+    return TableDef("users")
+        .column(ColumnDef("id", Type::Uuid).default_random_uuid())
+        .column(ColumnDef("email", Type::Text).nullable())
+        .column(ColumnDef("n", Type::Int).auto_increment())
+        .column(ColumnDef("amount", Type::decimal(15, 2)).default_(0))
+        .column(ColumnDef("ratio", Type::Decimal).nullable())
+        .column(ColumnDef("tags", Type::list(Type::Text)).default_(Value::List{}))
+        .column(ColumnDef("grid", Type::list(Type::list(Type::Int))).nullable())
+        .column(ColumnDef("at", Type::Timestamp).default_now())
+        .column(ColumnDef("day", Type::Date).nullable())
+        .column(ColumnDef("flag", Type::Bool).default_(false))
+        .column(ColumnDef("score", Type::Float).default_(1.5))
+        .column(ColumnDef("blob", Type::Bytes).nullable())
+        .column(ColumnDef("doc", Type::Json).nullable())
+        .column(ColumnDef("account", Type::Uuid).nullable())
+        .primary_key({"id"})
+        .unique("users_n", {"n"})
+        .index(IndexDef("users_email").on_expr(col("email").lower()).unique().filter(col("email").is_not_null()))
+        .index(IndexDef("users_tags").on({"id"}).on_each(col("tags")).on_desc("at"))
+        .index(IndexDef("users_text").on({"id"}).full_text(TextConfig::English, {{col("email"), 1.0}, {col("doc").json_text({"bio"}), 0.4}}))
+        .index(IndexDef("users_words").full_text(TextConfig::Simple, {{col("email"), 1.0}}))
+        .foreign_key({"id"}, "accounts", OnDelete::Cascade)
+        .foreign_key({"account"}, "accounts", OnDelete::SetNull)
+        .foreign_key_to({"email"}, "addresses", {"address"}, OnDelete::Restrict)
+        .check("positive", col("n").ge(0))
+        .volatile_();
+}
+
+// What Python's tests check at run time, C++ checks when it compiles: a
+// JSON path is a list, never a string spread into its letters; a key is
+// a list of values; an expression is not a truth value to branch on; a
+// pointer is not a value.
+template <class T, class = void>
+struct JsonTakesText : std::false_type {};
+template <class T>
+struct JsonTakesText<T, std::void_t<decltype(std::declval<const Expr&>().json(std::declval<T>()))>> : std::true_type {};
+template <class T, class = void>
+struct KeyTakes : std::false_type {};
+template <class T>
+struct KeyTakes<T, std::void_t<decltype(std::declval<const Query&>().key(std::declval<T>()))>> : std::true_type {};
+static_assert(!JsonTakesText<const char*>::value && !JsonTakesText<std::string>::value && !JsonTakesText<int>::value);
+static_assert(JsonTakesText<std::vector<Expr>>::value);
+static_assert(!KeyTakes<int>::value && !KeyTakes<const char*>::value && KeyTakes<std::vector<Expr>>::value);
+static_assert(!std::is_constructible_v<bool, Expr>);
+static_assert(!std::is_constructible_v<Value, int*>);
+
+}  // namespace
+
+TEST(queries) {
+    query("table", Query::table("mails"));
+    query("key", Query::table("mails").key({7}));
+    query("keys", Query::table("mails").keys({{1, "a"}, {2, "b"}}));
+    query("range", Query::table("mails").range(KeyRange::new_(Bound::excluded({10}), Bound::unbounded())).limit(50));
+    query("index", Query::table("mails").index("mails_user_date", KeyRange::eq({ones()})).limit(50));
+    query("index_ranges",
+          Query::table("mails").index_ranges("mails_user_date", {KeyRange::eq({1}), KeyRange::is({null()}), KeyRange::all(),
+                                                                 KeyRange::new_(Bound::included({1, 2}), Bound::excluded({3})).nulls()}));
+    query("sample", sample_query());
+    query("row", Query::row().select("taken", exists(Query::table("t").key({1}))).select("at", now()));
+    query("columns", Query::table("mails").alias("m").columns({"m.subject", "date"}));
+    query("ancestors", Query::table("pages").ancestors({{9}}, "parent_id"));
+    query("descendants", Query::table("pages")
+                             .descendants({{1}, {2}}, "parent_id", "pages_parent")
+                             .prune(col("deleted_at").is_null())
+                             .stop_at(col("id").eq(9))
+                             .max_depth(5)
+                             .select("d", depth()));
+    query("search", Query::table("mails").search("mails_search", {1}, "hello world").match_prefix().order_by(rank().desc()));
+    query("order", Query::table("t").order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last()));
+}
+
+TEST(every_expression) {
+    query("every_expression", Query::table("t")
+                                  .select("value", val("x"))
+                                  .select("column", col("a"))
+                                  .select("qualified", col("t.a"))
+                                  .select("excluded", excluded("a"))
+                                  .select("old", old("a"))
+                                  .select("depth", depth())
+                                  .select("rank", rank())
+                                  .select("not", col("a").not_())
+                                  .select("and", all({}))
+                                  .select("or", any({col("a"), col("b"), col("c")}))
+                                  .select("is_null", col("a").is_null())
+                                  .select("is_not_null", col("a").is_not_null())
+                                  .select("in", col("a").in_list(Value::List{"x", "y"}))
+                                  .select("not_in", col("a").not_in_list(list_of(Query::table("u").columns({"a"}))))
+                                  .select("like", col("a").like("a\\%%"))
+                                  .select("not_like", col("a").not_like("_"))
+                                  .select("ilike", col("a").ilike("%A%"))
+                                  .select("neg", -col("a"))
+                                  .select("case", case_({{col("a").gt(1), "many"}, {col("a").eq(1), "one"}}))
+                                  .select("when", when(col("a").is_null(), 0, col("a")))
+                                  .select("cast", col("a").cast(Type::decimal(15, 2)))
+                                  .select("try_cast", col("a").try_cast(Type::list(Type::Uuid)))
+                                  .select("list", list({col("a"), 1}).lt(list({2, 3})))
+                                  .select("count", count())
+                                  .select("count_distinct", count().distinct().filter(col("a").gt(0)))
+                                  .select("scalar", scalar(Query::table("u").key({col("t.a")}).columns({"b"})))
+                                  .select("exists", exists(Query::table("u").key({col("t.a")})))
+                                  .select("between", col("a").between(1, 9))
+                                  .select("span", now() - minutes(5)));
+}
+
+TEST(every_function_and_operator) {
+    std::vector<std::pair<long long, std::string>> functions;
+    for (const auto& [name, number] : describe::fixtures()["tables"]["functions"].members()) functions.emplace_back(number.integer(), name);
+    std::sort(functions.begin(), functions.end());
+    Query every = Query::row();
+    for (const auto& [number, name] : functions) every = every.select(name, call(static_cast<Func>(number), {col("a")}));
+    query("every_function", every);
+
+    every = Query::table("t");
+    for (const auto& [op, name] : COMPARISONS) every = every.select(name, Expr(ast::Expr{ast::Cmp{op, col("a").node(), val(1).node()}}));
+    for (const auto& [op, name] : ARITHMETIC) every = every.select(name, Expr(ast::Expr{ast::Arith{op, col("a").node(), val(2).node()}}));
+    for (const auto& [func, name] : AGGREGATES) every = every.select(name, Expr(ast::Expr{ast::Agg{func, col("a").node(), nullptr, false}}));
+    query("every_operator", every);
+}
+
+TEST(operators_are_the_methods) {
+    Expr a = col("a");
+    CHECK_EQ(bytes_of(a + 1), bytes_of(a.add(1)));
+    CHECK_EQ(bytes_of(a - 1), bytes_of(a.sub(1)));
+    CHECK_EQ(bytes_of(a * 2), bytes_of(a.mul(2)));
+    CHECK_EQ(bytes_of(a / 2), bytes_of(a.div(2)));
+    CHECK_EQ(bytes_of(a % 2), bytes_of(a.mod(2)));
+    CHECK_EQ(bytes_of(!a), bytes_of(a.not_()));
+    CHECK_EQ(bytes_of(-a), bytes_of(a.neg()));
+    CHECK_EQ(bytes_of(1 - a), bytes_of(val(1).sub(a)));
+    CHECK_EQ(bytes_of(seconds(1.5)), bytes_of(val(1'500'000)));
+    CHECK_EQ(bytes_of(seconds(-0.0000005)), bytes_of(val(-1)));
+    CHECK_EQ(bytes_of(days(1)), bytes_of(val(86'400'000'000)));
+    CHECK_EQ(like_escape("50%_\\"), std::string("50\\%\\_\\\\"));
+    CHECK_EQ(bytes_of(col("d").json({"device"})), bytes_of(call(Func::JsonGet, {col("d"), "device"})));
+}
+
+TEST(a_number_past_its_fields_width_is_refused) {
+    auto encode = [](const Query& q) { return codec::encode_request(rq::Query{q.spec()}, 0); };
+    Query walk = Query::table("t").ancestors({{1}}, "parent");
+    CHECK_THROWS(std::out_of_range, encode(walk.max_depth(-1)));
+    CHECK_THROWS(std::out_of_range, encode(walk.max_depth(std::int64_t{1} << 32)));
+    encode(walk.max_depth((std::int64_t{1} << 32) - 1));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a").cast(Type::decimal(300, 2)))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a") + seconds(1e13))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a") + days(110'000'000))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").offset(-1)));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").limit(-1)));
+}
+
+TEST(writes) {
+    check::part("upsert", [] {
+        same("insert.upsert", rq::Insert{Insert::into("t")
+                                             .columns({"a", "b"})
+                                             .values({1, now() + seconds(5)})
+                                             .values({2, nullptr})
+                                             .on_conflict_update(PRIMARY)
+                                             .update("b", excluded("b"))
+                                             .update_excluded({"a"})
+                                             .update_where(col("b").lt(excluded("b")))
+                                             .returning({"a"})
+                                             .returning_expr("old_b", old("b"))
+                                             .spec()});
+    });
+    check::part("set", [] { same("insert.set", rq::Insert{Insert::into("users").set("username", "ann").set("age", 30).returning({"id", "created"}).spec()}); });
+    check::part("from_query", [] {
+        same("insert.from_query", rq::Insert{Insert::into("t").columns({"a"}).from_query(Query::table("s").columns({"a"})).on_conflict_do_nothing().spec()});
+    });
+    check::part("do_nothing_on",
+                [] { same("insert.do_nothing_on", rq::Insert{Insert::into("t").set("a", 1).on_conflict_do_nothing_on("t_a").returning_all().spec()}); });
+    check::part("empty", [] { same("insert.empty", rq::Insert{Insert::into("t").spec()}); });
+    check::part("update rows", [] {
+        same("update.rows", rq::Update{Update::rows(sample_query()).set("hits", col("hits") + 1).returning({"hits"}).returning_expr("was", old("hits")).spec()});
+    });
+    check::part("update key", [] {
+        same("update.key", rq::Update{Update::table("auth_codes")
+                                          .key({Bytes{1, 2, 3}})
+                                          .filter(col("used_at").is_null())
+                                          .set("used_at", now())
+                                          .returning({"m.client_id"})
+                                          .spec()});
+    });
+    check::part("delete index", [] {
+        same("delete.index", rq::Delete{Delete::from("t").index("t_a", KeyRange::eq({1})).filter(col("b").lt(now())).returning({"a"}).spec()});
+    });
+    check::part("delete key", [] { same("delete.key", rq::Delete{Delete::from("access").key({"u", "svc"}).returning_all().spec()}); });
+}
+
+TEST(a_builder_is_not_changed_by_what_is_built_from_it) {
+    Query base = Query::table("t").filter(col("a").eq(1));
+    Query narrowed = base.filter(col("b").eq(2)).limit(1);
+    CHECK(!base.spec().limit.has_value());
+    CHECK(std::holds_alternative<ast::Cmp>(base.spec().filter->node));
+    CHECK(std::holds_alternative<ast::And>(narrowed.spec().filter->node));
+    Insert insert = Insert::into("t").set("a", 1);
+    (void)insert.set("b", 2);
+    CHECK_EQ(insert.spec().columns, std::vector<std::string>{"a"});
+}
+
+TEST(schema) {
+    check::part("create_table", [] { same("ddl.create_table", rq::Ddl{rq::CreateTable{sample_table().spec(), true}}); });
+    check::part("create_table small", [] {
+        same("ddl.create_table.small", rq::Ddl{rq::CreateTable{TableDef("t").column(ColumnDef("a", Type::Int)).primary_key({"a"}).spec(), false}});
+    });
+    check::part("add_column", [] { same("ddl.add_column", rq::Ddl{rq::AddColumn{"t", ColumnDef("c", Type::Json).nullable().spec(), true}}); });
+    check::part("create_index", [] { same("ddl.create_index", rq::Ddl{rq::CreateIndex{"t", IndexDef("i").on({"a"}).spec(), false}}); });
+}
+
+CHECK_MAIN

@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <!-- Each test passes no cancellation token: a test that hangs is ended by its process. -->
+    <NoWarn>$(NoWarn);xUnit1051</NoWarn>
+    <RootNamespace>Hoie.Database.Client.Tests</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageReference Include="xunit.v3" Version="3.2.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Hoie.Database.Client/Hoie.Database.Client.csproj" />
+    <!-- For DATABASE_TEST_EMBEDDED: the database held in the tests' own process. -->
+    <ProjectReference Include="../../../../bindings/csharp/src/Hoie.Database/Hoie.Database.csproj" />
+  </ItemGroup>
+
+</Project>

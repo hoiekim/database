@@ -150,3 +150,156 @@ jobs:
           python -m unittest discover -s tests -t .
       - name: Lint
         run: cargo clippy --manifest-path bindings/Cargo.toml --workspace --all-targets --locked
+
+  # The clients in Go, Java, C#, C++ and Swift, each in a job of its own:
+  # its suites against a real server, as the TypeScript and Python clients'
+  # are above, then against the database held in the test's own process.
+  # Go, C#, C++ and Swift hold it through the library of `bindings/c`, and
+  # Java through its own module, `bindings/java`.
+  go:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the library
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+      - uses: actions/setup-go@v5
+        with:
+          # The oldest the modules take: what is used of a newer one
+          # fails here.
+          go-version: "1.22"
+      - name: Client
+        working-directory: clients/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+      # The client's suite runs here as well, against the module's
+      # directory: `bindings/go` cannot be imported by `clients/go`.
+      - name: In the application's process
+        working-directory: bindings/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+
+  java:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the module
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --locked --manifest-path bindings/Cargo.toml -p hoie-database-java
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # The release the jars are compiled for.
+          java-version: "17"
+          cache: maven
+      - name: Client
+        working-directory: clients/java
+        run: mvn -B install
+      - name: In the application's process
+        run: |
+          (cd bindings/java && mvn -B verify)
+          (cd clients/java && DATABASE_TEST_EMBEDDED=1 mvn -B verify)
+
+  csharp:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the library
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Client
+        run: |
+          dotnet format clients/csharp --verify-no-changes
+          dotnet test clients/csharp
+      - name: In the application's process
+        run: |
+          dotnet format bindings/csharp --verify-no-changes
+          dotnet test bindings/csharp
+          DATABASE_TEST_EMBEDDED=1 dotnet test clients/csharp
+
+  # With GCC and with Clang, warnings as errors; once under the address
+  # and undefined-behaviour sanitizers; and once without TLS, which a
+  # build without OpenSSL has.
+  cpp:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the library
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+      - name: Client, with GCC
+        run: |
+          cmake -S clients/cpp -B clients/cpp/build/gcc -DHOIE_DATABASE_WERROR=ON -DCMAKE_CXX_COMPILER=g++
+          cmake --build clients/cpp/build/gcc -j
+          ctest --test-dir clients/cpp/build/gcc --output-on-failure
+      - name: Client, with Clang
+        run: |
+          cmake -S clients/cpp -B clients/cpp/build/clang -DHOIE_DATABASE_WERROR=ON -DCMAKE_CXX_COMPILER=clang++
+          cmake --build clients/cpp/build/clang -j
+          ctest --test-dir clients/cpp/build/clang --output-on-failure
+      - name: Client, sanitized
+        run: |
+          cmake -S clients/cpp -B clients/cpp/build/asan -DHOIE_DATABASE_WERROR=ON -DHOIE_DATABASE_SANITIZE=ON -DCMAKE_CXX_COMPILER=g++
+          cmake --build clients/cpp/build/asan -j
+          ctest --test-dir clients/cpp/build/asan --output-on-failure
+      - name: Client, without TLS
+        run: |
+          cmake -S clients/cpp -B clients/cpp/build/notls -DHOIE_DATABASE_WERROR=ON -DHOIE_DATABASE_TLS=OFF
+          cmake --build clients/cpp/build/notls -j
+          ctest --test-dir clients/cpp/build/notls --output-on-failure
+      - name: In the application's process
+        run: |
+          cmake -S bindings/cpp -B bindings/cpp/build -DHOIE_DATABASE_WERROR=ON
+          cmake --build bindings/cpp/build -j
+          ctest --test-dir bindings/cpp/build --output-on-failure
+      - name: The library, from C
+        run: |
+          cmake -S bindings/c/tests -B bindings/c/tests/build -DHOIE_DATABASE_SANITIZE=ON -DCMAKE_C_COMPILER=gcc
+          cmake --build bindings/c/tests/build
+          ctest --test-dir bindings/c/tests/build --output-on-failure
+
+  # The runner's own Swift. The package is at the repository's root, where
+  # SwiftPM looks for it; the targets that hold the database in the process
+  # are in it only when DATABASE_TEST_EMBEDDED is set as it is built, so
+  # that a client of the server alone needs no native library.
+  swift:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the library
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+      - name: Client
+        run: |
+          swift --version
+          swift build
+          swift test --filter HoieDatabaseClientTests
+      - name: In the application's process
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+          LD_LIBRARY_PATH: ${{ github.workspace }}/bindings/target/release
+        run: >
+          swift test --scratch-path .build/embedded
+          -Xlinker -L${{ github.workspace }}/bindings/target/release
