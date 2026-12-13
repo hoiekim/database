@@ -90,7 +90,8 @@ its tag beside it. A breach that fails it is of something merged since
 the last release; the nightly runs on `main` say which night it came in.
 A breach of a rival's limit whose figure against the last release is
 within the runner's band, what identical builds differ by on CI, is
-listed as the runner's, and does not fail it
+listed as the runner's, and does not fail it; so is a rate the
+runner's disk stalled too unevenly to measure
 (`docs/PERFORMANCE.md`, "Running it").
 
 ## After the merge
