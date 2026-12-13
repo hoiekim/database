@@ -45,7 +45,7 @@ export class Exit extends Error {
 
 type Descriptor =
   | { kind: "stdio"; fd: number }
-  | { kind: "directory"; node: DirectoryNode; preopen: string | null }
+  | { kind: "directory"; node: DirectoryNode; preopen: string | null; listing?: string[] }
   | { kind: "file"; node: FileNode; position: number; append: boolean };
 
 /** What the module's memory is, as the calls need it. */
@@ -330,12 +330,18 @@ export class Wasi {
       },
 
       fd_readdir: (fd: number, buf: number, len: number, cookie: bigint, used: number) => {
-        const { node } = this.directory(fd);
-        const names = [...node.entries.keys()].sort();
+        const descriptor = this.directory(fd);
+        const { node } = descriptor;
+        // The names as they were when the listing began (cookie 0), so
+        // that one removed while it is read moves no other: an entry
+        // removed since is passed over, and one added is not listed.
+        if (cookie === 0n || descriptor.listing === undefined) descriptor.listing = [...node.entries.keys()].sort();
+        const names = descriptor.listing;
         const out = this.bytes(buf, len);
         let at = 0;
         for (let i = Number(cookie); i < names.length && at < len; i++) {
-          const entry = node.entries.get(names[i]!)!;
+          const entry = node.entries.get(names[i]!);
+          if (entry === undefined) continue;
           const name = new TextEncoder().encode(names[i]!);
           const dirent = new Uint8Array(24 + name.length);
           const view = new DataView(dirent.buffer);

@@ -185,12 +185,18 @@ export class OpfsStore implements Store {
       await store.reserve();
       return { store, entries: [...named.values()].map((slot) => ({ path: slot.path, kept: slot })) };
     } catch (e) {
-      store.close();
+      store.closeNow();
       throw e;
     }
   }
 
   private async load(number: number, handle: SyncAccessHandle): Promise<void> {
+    // Browsers that made these handles' methods asynchronous (Chrome
+    // before 108) could not be written to as the module writes.
+    if (typeof (handle.getSize() as unknown) !== "number") {
+      void handle.close();
+      throw new Error("this browser's access handles to the origin private file system are not synchronous: open the directory with { storage: \"memory\" }");
+    }
     const places = new Uint8Array(2 * HEADER);
     handle.read(places, { at: 0 });
     const first = header(places.subarray(0, HEADER));
@@ -323,8 +329,18 @@ export class OpfsStore implements Store {
     this.free.push(slot);
   }
 
-  /** Lets go of every slot, for another page or worker to take. */
-  close(): void {
+  /**
+   * Lets go of every slot, for another page or worker to take: what
+   * resolves once slots being made are let go of too.
+   */
+  async close(): Promise<void> {
+    this.closeNow();
+    // A slot being made is let go of as soon as it is (`make`).
+    await this.making;
+  }
+
+  /** `close`, without waiting for slots being made. */
+  closeNow(): void {
     this.closed = true;
     for (const slot of this.slots.values()) {
       try {

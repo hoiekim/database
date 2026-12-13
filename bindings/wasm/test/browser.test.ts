@@ -2,7 +2,7 @@
 // the origin private file system or in memory. Run under Node, over a
 // `MessageChannel`, with OPFS on disk (`page.ts`, `opfs.ts`); the clients'
 // suite runs on it too, with DATABASE_TEST_EMBEDDED=wasm-browser. That it
-// runs in a real browser is `browser/run.mjs`.
+// runs in a real browser is `chrome.ts`.
 
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -105,6 +105,19 @@ test("a directory is held against every other page and worker until it is closed
     assert.deepEqual(await balances(await next.database("shop")), []);
   } finally {
     await next.close();
+  }
+});
+
+test("a directory let go of while another page waits for it is opened there", async (t) => {
+  const root = origin(t);
+  for (const withLocks of [locks, null]) {
+    const here = await openIn(root, "data", {}, withLocks);
+    await (await here.database("shop")).ping();
+    // As a page loaded again opens what the page it replaces still holds.
+    const waiting = openIn(root, "data", {}, withLocks, 5000);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await here.close();
+    await (await waiting).close();
   }
 });
 
@@ -219,7 +232,7 @@ test("a slot's header is flushed before the call that wrote it returns, and a fi
   assert.equal([...flushes.values()].reduce((a, b) => a + b, 0), 1);
   file.contents!.sync();
   assert.equal([...flushes.values()].reduce((a, b) => a + b, 0), 2);
-  kept.close();
+  await kept.close();
 });
 
 test("a rename stopped between its two headers leaves the renamed file with the name", async (t) => {
@@ -237,7 +250,7 @@ test("a rename stopped between its two headers leaves the renamed file with the 
   } finally {
     failWrites(null);
   }
-  opened.store.close();
+  await opened.store.close();
 
   opened = await store(root);
   assert.deepEqual(
@@ -245,7 +258,7 @@ test("a rename stopped between its two headers leaves the renamed file with the 
     ["b"],
   );
   assert.equal(text(opened.entries[0]!.kept.contents!), "new");
-  opened.store.close();
+  await opened.store.close();
 });
 
 test("a header half written is passed over for the slot's other", async (t) => {
@@ -254,7 +267,7 @@ test("a header half written is passed over for the slot's other", async (t) => {
   const a = opened.store.create("a", "file");
   a.contents!.write(bytes("kept"), 0);
   opened.store.move(a, "b", null);
-  opened.store.close();
+  await opened.store.close();
   // The last header, "b", is in the slot's first place: spoil a byte of it.
   const slot = readdirSync(root)
     .map((name) => join(root, name))
@@ -273,7 +286,7 @@ test("a header half written is passed over for the slot's other", async (t) => {
     ["a"],
   );
   assert.equal(text(opened.entries[0]!.kept.contents!), "kept");
-  opened.store.close();
+  await opened.store.close();
 });
 
 test("a file removed is read until it is forgotten, and its slot is then free", async (t) => {
@@ -285,11 +298,11 @@ test("a file removed is read until it is forgotten, and its slot is then free", 
   opened.store.remove(a);
   assert.equal(text(a.contents!), "still here");
   opened.store.forget(a);
-  opened.store.close();
+  await opened.store.close();
   opened = await store(root);
   assert.deepEqual(opened.entries, []);
   assert.equal(readdirSync(root).length, slots);
-  opened.store.close();
+  await opened.store.close();
 });
 
 test("a directory that holds files is not renamed, and a path too long is refused", async (t) => {
@@ -306,7 +319,7 @@ test("a directory that holds files is not renamed, and a path too long is refuse
     () => kept.create("p".repeat(LONGEST_PATH + 1), "file"),
     (e: unknown) => e instanceof Refused && e.errno === Errno.NAMETOOLONG,
   );
-  kept.close();
+  await kept.close();
 });
 
 test("free slots are made between calls, and a call with none free is refused", async (t) => {
@@ -323,7 +336,7 @@ test("free slots are made between calls, and a call with none free is refused", 
   // Between calls, enough are made again for as many files again.
   await kept.reserve();
   for (let i = 0; i < made.length; i++) kept.create(`g${i}`, "file");
-  kept.close();
+  await kept.close();
 });
 
 test("the browser's locks are held until let go of, and refused meanwhile", async () => {

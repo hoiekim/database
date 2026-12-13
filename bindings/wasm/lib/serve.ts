@@ -49,7 +49,18 @@ export interface Host {
   root(): Promise<DirectoryHandle>;
   /** The browser's locks, which hold a directory against other pages and workers; `null` where there are none. */
   locks: Locks | null;
+  /**
+   * How long, in milliseconds, a directory held by another page or
+   * worker is waited for before it is refused: a page loaded again is
+   * opened before the page it replaces has let go.
+   */
+  patience?: number;
 }
+
+/** How long a directory held elsewhere is waited for, unless the host says. */
+const PATIENCE_MS = 3000;
+/** How often it is tried again meanwhile. */
+const RETRY_MS = 50;
 
 /** The host of a browser's worker. */
 export const browser: Host = {
@@ -116,12 +127,19 @@ export function serve(port: Port, host: Host = browser): void {
     const making = store?.reserve();
     if (making) await making;
   };
-  /** Lets go of the directory: its slots, and its lock. */
-  const letGo = (): void => {
-    store?.close();
+  /** Lets go of the directory: its slots, and then its lock. */
+  const letGo = async (): Promise<void> => {
+    const kept = store;
+    const lock = release;
     store = null;
-    release?.();
     release = null;
+    // The lock is let go of last: another page or worker that takes it
+    // finds every slot free to take.
+    try {
+      await kept?.close();
+    } finally {
+      lock?.();
+    }
   };
 
   /** Answers `message`; `after.then`, if it sets it, is done once the answer is sent. */
@@ -135,18 +153,36 @@ export function serve(port: Port, host: Host = browser): void {
           tree = new Tree(new MemoryStore());
         } else if (storage === "opfs") {
           const path = names(String(message.path));
+          const until = Date.now() + (host.patience ?? PATIENCE_MS);
+          /** Whether to try again: another holds it, and there is time to wait for it to let go. */
+          const again = async (): Promise<boolean> => {
+            if (Date.now() >= until) return false;
+            await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+            return true;
+          };
           if (host.locks !== null) {
-            release = await hold(host.locks, LOCK + path.join("/"));
-            if (release === null) throw new Unavailable(`${path.join("/")} is in use by another page or worker`);
+            while ((release = await hold(host.locks, LOCK + path.join("/"))) === null) {
+              if (!(await again())) throw new Unavailable(`${path.join("/")} is in use by another page or worker`);
+            }
           }
           try {
             let at = await host.root();
             for (const name of path) at = await at.getDirectoryHandle(name, { create: true });
-            const opened = await OpfsStore.open(at);
+            // Where there are no locks, or a page that let go of the lock
+            // has not yet let go of its handles.
+            let opened: Awaited<ReturnType<typeof OpfsStore.open>>;
+            for (;;) {
+              try {
+                opened = await OpfsStore.open(at);
+                break;
+              } catch (e) {
+                if ((e as { name?: unknown } | null)?.name !== "NoModificationAllowedError" || !(await again())) throw e;
+              }
+            }
             store = opened.store;
             tree = Tree.of(opened.store as Store, opened.entries);
           } catch (e) {
-            letGo();
+            await letGo();
             throw e;
           }
         } else {
@@ -158,7 +194,7 @@ export function serve(port: Port, host: Host = browser): void {
           directory = instance.open();
         } catch (e) {
           instance = null;
-          letGo();
+          await letGo();
           throw e;
         }
         return null;
@@ -198,8 +234,7 @@ export function serve(port: Port, host: Host = browser): void {
         // closed too, and told after the close is answered.
         after.then = () =>
           here.whenNoneOpen(() => {
-            letGo();
-            port.postMessage({ op: "closed" });
+            void letGo().finally(() => port.postMessage({ op: "closed" }));
           });
         return here.close(directory);
       }

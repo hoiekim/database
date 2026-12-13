@@ -25,8 +25,11 @@
   },
   "imports": {
     "#socket": {
+      "browser": {
+        "types": "./dist/src/socket-browser.d.ts",
+        "default": "./dist/src/socket-browser.js"
+      },
       "types": "./dist/src/socket.d.ts",
-      "browser": "./dist/src/socket-browser.js",
       "default": "./dist/src/socket.js"
     }
   },

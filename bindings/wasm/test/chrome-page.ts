@@ -1,7 +1,8 @@
 // What `chrome.ts` has a real browser run: the package as a page uses it,
 // in a worker, on the origin private file system. Each step reports to
-// the server that served it, and the first goes on to the second, as a
-// page loaded again, to read what the first kept.
+// the server that served it and goes on to the next, as a page loaded
+// again: the second reads what the first kept, and leaves without
+// closing; the third opens what the second still held as it left.
 
 import { ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, open } from "../lib/browser.js";
 
@@ -61,10 +62,18 @@ async function first(): Promise<void> {
 
 async function second(): Promise<void> {
   const here = await open("tests/shop-data");
+  const db = await here.database("shop");
+  check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20]), "the rows were not kept from the first loading");
+  check(same(await (await here.admin()).admin.listDatabases(), ["shop"]), "the databases kept were not the one made");
+  // Left without closing.
+  await db.insert(Insert.into("accounts").set("id", 3).set("balance", 30));
+}
+
+async function third(): Promise<void> {
+  const here = await open("tests/shop-data");
   try {
     const db = await here.database("shop");
-    check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20]), "the rows were not kept from the first loading");
-    check(same(await (await here.admin()).admin.listDatabases(), ["shop"]), "the databases kept were not the one made");
+    check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20, 30]), "what the page left unclosed was not kept");
   } finally {
     await here.close();
   }
@@ -77,9 +86,9 @@ addEventListener("unhandledrejection", (event) => void failed(event.reason));
 addEventListener("error", (event) => void failed(event.error ?? event.message));
 
 try {
-  await (step === "1" ? first() : second());
+  await (step === "1" ? first() : step === "2" ? second() : third());
   await report({ step, ok: true });
-  if (step === "1") location.assign("/?step=2");
+  if (step !== "3") location.assign(`/?step=${Number(step) + 1}`);
 } catch (e) {
   await failed(e);
 }

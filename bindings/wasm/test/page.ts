@@ -14,12 +14,17 @@ import { Directory, FakeLocks } from "./opfs.js";
 /** The browser's locks of this process: one site's. */
 export const locks = new FakeLocks();
 
-/** A worker's host whose origin private file system is the directory `root` on disk. */
-export function host(root: string, withLocks: FakeLocks | null = locks): Host {
+/**
+ * A worker's host whose origin private file system is the directory `root`
+ * on disk. A directory held elsewhere is waited for `patience` ms: less
+ * than a browser's, for the tests' refusals to be quick.
+ */
+export function host(root: string, withLocks: FakeLocks | null = locks, patience = 100): Host {
   return {
     module: () => readFile(new URL("../../hoie-database.wasm", import.meta.url)),
     root: async () => new Directory(root),
     locks: withLocks,
+    patience,
   };
 }
 
@@ -27,9 +32,9 @@ export function host(root: string, withLocks: FakeLocks | null = locks): Host {
  * Opens `name` as a page opens a directory, in a worker served in this
  * process whose origin private file system is the directory `root`.
  */
-export function openIn(root: string, name: string, options: Options = {}, withLocks: FakeLocks | null = locks): Promise<Embedded> {
+export function openIn(root: string, name: string, options: Options = {}, withLocks: FakeLocks | null = locks, patience?: number): Promise<Embedded> {
   const { port1, port2 } = new MessageChannel();
-  serve(port1 as unknown as Port, host(root, withLocks));
+  serve(port1 as unknown as Port, host(root, withLocks, patience));
   const peer = port2 as unknown as Peer;
   peer.terminate = () => {
     port1.close();

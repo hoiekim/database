@@ -116,3 +116,21 @@ test("a directory is read a part at a time, from where the last part stopped", (
   }
   assert.deepEqual(read.filter((name) => name !== "." && name !== "..").sort(), [...names].sort());
 });
+
+test("a directory read while its entries are removed lists every entry not removed", () => {
+  const { calls, view, put, open } = wasi();
+  for (const name of ["a", "b", "c", "d"]) assert.equal(typeof open(name, CREAT), "number");
+  const read: string[] = [];
+  let cookie = 0n;
+  const BUF = 4096;
+  for (let tries = 0; tries < 20; tries++) {
+    assert.equal(calls.fd_readdir!(3, BUF, 24 + 1, cookie, 64), ESUCCESS);
+    if (view().getUint32(64, true) === 0) break;
+    const name = new TextDecoder().decode(new Uint8Array(view().buffer, BUF + 24, 1).slice());
+    read.push(name);
+    cookie = view().getBigUint64(BUF, true);
+    // As a removal of the whole directory does: each entry as it is read.
+    assert.equal(calls.path_unlink_file!(3, ...put(name)), ESUCCESS);
+  }
+  assert.deepEqual(read, ["a", "b", "c", "d"]);
+});

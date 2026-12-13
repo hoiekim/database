@@ -67,13 +67,15 @@ server; this one says what differs from that package.
 
 In a page, the package holds a directory in a worker of its own, kept
 in the site's origin private file system (OPFS), and the page's clients
-ask the worker over messages. A bundler that follows the `browser`
-condition (Vite, webpack, esbuild, Rollup with its resolver) picks it
-for `@hoie/database-wasm`; `@hoie/database-wasm/browser` names it in any
-case.
+ask the worker over messages. `@hoie/database-wasm/browser` is the
+package as a page has it. A bundler that follows the `browser` condition
+(Vite, webpack, esbuild, Rollup's node-resolve with `browser: true`)
+picks it for `@hoie/database-wasm` too, but TypeScript does so only with
+`customConditions: ["browser"]`: without it, it reads the types of Node's
+`open`, which takes no options.
 
 ```ts
-import { open, Query } from "@hoie/database-wasm";
+import { open, Query } from "@hoie/database-wasm/browser";
 
 const here = await open("shop-data");       // a directory in the origin private file system: a name, or names with `/` between
 const db = await here.database("shop");     // a `Client`, as under Node
@@ -82,18 +84,26 @@ await here.close();
 ```
 
 - **The worker.** `open` starts `worker.js` of the package, in the form
-  bundlers find and bundle (`new URL("./worker.js", import.meta.url)`),
-  and the worker fetches `hoie-database.wasm` beside the package's
-  files. Where they are served from elsewhere, say where:
-  `open(path, { worker: url, module: url })`. The worker of the package
-  is `@hoie/database-wasm/worker`, and the module
+  webpack and Vite find and bundle (`new URL("./worker.js",
+  import.meta.url)`), and the worker fetches `hoie-database.wasm` beside
+  the package's files. Vite before 8 does not find them in its dev
+  server unless the package is left out of its pre-bundling:
+  `optimizeDeps: { exclude: ["@hoie/database-wasm"] }`. esbuild and
+  Rollup leave the worker out of the bundle: serve `dist/lib/` of the
+  package (the worker imports the files beside it) and
+  `hoie-database.wasm`, and say where, `open(path, { worker: url,
+  module: url })`, as wherever else they are served from. A relative
+  URL is the page's. The worker of the package is
+  `@hoie/database-wasm/worker`, and the module
   `@hoie/database-wasm/hoie-database.wasm`.
 - **Held against the site's other pages.** While it is open, a
   directory is held, by the browser's locks, against every other page,
   tab and worker of the site: opened again, it is refused with
   `Unavailable`, until it is closed and every connection its clients
   lent out is closed too. A page closed without closing it lets go of
-  it, and loses nothing committed.
+  it, and loses nothing committed. A directory held elsewhere is waited
+  for, up to 3 seconds, before it is refused: a page loaded again opens
+  it while the page it replaces is still letting go.
 - **What is kept, and where.** The directory's files are kept in
   slots, files of OPFS named `1.slot`, `2.slot` and on, made ahead so
   that the module can write without waiting: each holds one of the
@@ -110,7 +120,8 @@ await here.close();
   A wait in the module (for a named lock, or a backoff) is spent
   waiting on the worker's thread. The package is tested in Chrome; other
   browsers with OPFS's synchronous access handles in workers have not
-  been tried.
+  been tried, and a browser whose handles are not synchronous (Chrome
+  before 108) is refused, for `{ storage: "memory" }`.
 
 ## Building and testing
 

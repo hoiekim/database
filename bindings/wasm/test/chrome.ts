@@ -1,7 +1,7 @@
 // Runs the package in a real browser: Chrome, headless, on a page served
 // here, which opens a directory in the origin private file system, writes
-// to it, closes it and loads again to read what it kept
-// (`chrome-page.ts`). Chrome is the one on this machine (CHROME, or
+// to it, and loads again to read what it kept, after closing it and
+// after leaving it open (`chrome-page.ts`). Chrome is the one on this machine (CHROME, or
 // google-chrome, chromium on the PATH); with none, this is skipped,
 // unless DATABASE_TEST_BROWSER=1 asks for it to fail.
 //
@@ -93,7 +93,7 @@ async function main(): Promise<number> {
       settle(1);
     } else {
       console.log(`ok - step ${result.step} in Chrome`);
-      if (result.step === "2") settle(0);
+      if (result.step === "3") settle(0);
     }
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -102,7 +102,8 @@ async function main(): Promise<number> {
   const run = spawn(
     browser,
     ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${profile}`, `http://127.0.0.1:${port}/?step=1`],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    // In a process group of its own, to be ended with every process it starts.
+    { stdio: ["ignore", "pipe", "pipe"], detached: true },
   );
   run.stdout.on("data", (chunk) => output.push(String(chunk)));
   run.stderr.on("data", (chunk) => output.push(String(chunk)));
@@ -117,13 +118,20 @@ async function main(): Promise<number> {
   const code = await settled;
   clearTimeout(timer);
   run.removeAllListeners("exit");
-  run.kill();
+  try {
+    process.kill(-run.pid!, "SIGKILL");
+  } catch {
+    // Ended already.
+  }
+  run.stdout.destroy();
+  run.stderr.destroy();
   server.close();
   server.closeAllConnections();
   if (code !== 0) console.error(output.join("").split("\n").slice(-40).join("\n"));
   await new Promise((resolve) => setTimeout(resolve, 500));
-  rmSync(profile, { recursive: true, force: true });
+  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
   return code;
 }
 
-process.exitCode = await main();
+// Ended here, whatever Chrome left behind.
+process.exit(await main());

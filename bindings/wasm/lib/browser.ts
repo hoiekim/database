@@ -39,7 +39,8 @@ export interface Options {
   worker?: string | URL;
   /**
    * Where `hoie-database.wasm` is, for a bundler that does not find it
-   * where the worker looks: beside this package's `package.json`.
+   * where the worker looks: beside this package's `package.json`. A
+   * relative URL is the page's.
    */
   module?: string | URL;
 }
@@ -129,12 +130,18 @@ export async function open(path: string, options: Options = {}): Promise<Embedde
 export async function over(peer: Peer, path: string, options: Options = {}): Promise<Embedded> {
   const remote = new Remote(peer);
   try {
-    await remote.ask({ op: "open", path, storage: options.storage ?? "opfs", module: options.module === undefined ? null : String(options.module) });
+    await remote.ask({ op: "open", path, storage: options.storage ?? "opfs", module: options.module === undefined ? null : moduleUrl(options.module) });
   } catch (e) {
     remote.end(e instanceof Error ? e : new Error(String(e)));
     throw e;
   }
   return new Embedded(remote);
+}
+
+/** `module` as the worker fetches it: a relative URL is the page's, as `worker` is. */
+function moduleUrl(module: string | URL): string {
+  const base = (globalThis as { document?: { baseURI?: string } }).document?.baseURI;
+  return base === undefined ? String(module) : new URL(module, base).href;
 }
 
 // What a page is given of the worker's `Worker`: its constructor, which
