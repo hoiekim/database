@@ -22,7 +22,7 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 cluster = []
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.6" }
+database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.7" }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

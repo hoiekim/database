@@ -2,7 +2,8 @@
 # Prints the commit the benchmark guard measures this checkout against
 # (bench/guard.py, `--base-binary`), and on a second line what that
 # commit is, in a few words. Prints nothing when there is none to
-# measure against: the night's run on a day nothing was merged.
+# measure against: the night's run on a day nothing was merged, before
+# any release, or on the release itself.
 #
 #   bench/base_commit.sh <event> [commit asked for]
 #
@@ -13,7 +14,10 @@
 # - Any other pull request, checked out as its merge: the tip of the
 #   branch it is for, its merge's first parent.
 # - The night's run on `main`, or one asked for there: `main` as it was
-#   a day before, so that each night measures what the day merged.
+#   a day before, so that each night measures what the day merged; and
+#   on a day nothing was merged, the last release (`rust-v<version>`,
+#   the newest such tag `main` holds), so that a quiet night measures
+#   what has come in since it, and has a base to tell the runner by.
 # - One asked for on another branch: where it left `main`.
 set -euo pipefail
 event=$1
@@ -45,9 +49,10 @@ if [ "$event" = pull_request ]; then
 fi
 if [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || [ "$event" = schedule ]; then
   day=$(git rev-list -1 --first-parent --before="24 hours ago" HEAD)
-  if [ -z "$day" ]; then
-    exit 0
+  if [ -n "$day" ] && [ "$day" != "$(git rev-parse HEAD)" ]; then
+    say "$day" "main a day before"
   fi
-  say "$day" "main a day before"
+  release=$(git describe --tags --abbrev=0 --match 'rust-v*' HEAD 2>/dev/null) || exit 0
+  say "$release" "the last release $release"
 fi
 say "$(git merge-base HEAD origin/main)" "where it left main"
