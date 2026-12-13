@@ -89,7 +89,8 @@ db.transaction(|tx| async move {
   and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
   For Go, C#, C++ and Swift it is a C library (`bindings/c`) under each
   language's client, for Java a module of its own, and for Node on any
-  platform a WebAssembly build (`bindings/wasm`).
+  platform and for a browser's page a WebAssembly build
+  (`bindings/wasm`).
 - **A cluster, in a build that asks for it** (`--features cluster`):
   several servers behind one address, and databases that are on a
   server only while they are used. One that nobody uses is in the
@@ -270,7 +271,7 @@ bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
                              (`@hoie/database`, `hoie-database`); frames/, what all share
             c/               the same as a C library, with go/, csharp/, cpp/, swift/ on it
             java/            the same for Java, a module of its own
-            wasm/            the same built for WebAssembly, for Node (`@hoie/database-wasm`)
+            wasm/            the same built for WebAssembly, for Node and browsers (`@hoie/database-wasm`)
 bench/      the benchmark above
 deploy/     kubernetes/       a cluster on Kubernetes: servers, routers, the volume they share
 docs/       REQUIREMENTS.md   what the database has to do
@@ -333,7 +334,7 @@ The tests, by what they prove:
 | in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by `@hoie/database` or `hoie-database`, but for what only a server has |
-| `clients/{go,java,csharp,cpp,swift}` | the same for each of those clients: the golden vectors, the builders, and every kind of request against a real server; and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by the package in `bindings/` of that language. The TypeScript client's suite also runs with `DATABASE_TEST_EMBEDDED=wasm`, against `@hoie/database-wasm`. Each README says how |
+| `clients/{go,java,csharp,cpp,swift}` | the same for each of those clients: the golden vectors, the builders, and every kind of request against a real server; and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by the package in `bindings/` of that language. The TypeScript client's suite also runs with `DATABASE_TEST_EMBEDDED=wasm` and `=wasm-browser`, against `@hoie/database-wasm` under Node's WASI and as a browser's page runs it. Each README says how |
 | `bindings/node/test`, `bindings/python/tests` | the packages `@hoie/database` and `hoie-database`: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |
 
 ## Running

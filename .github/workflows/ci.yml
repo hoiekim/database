@@ -126,6 +126,9 @@ jobs:
   # instead of a server.
   bindings:
     runs-on: ubuntu-latest
+    # A test that hangs (a worker left open, Chrome) fails the job
+    # instead of holding it for hours.
+    timeout-minutes: 45
     env:
       # The clients' suites then run against the packages, and fail if one
       # is missing, instead of being skipped for want of a server.
@@ -145,7 +148,9 @@ jobs:
           cd ../../clients/typescript
           npm test
       # The same, built for WebAssembly: one module for every platform,
-      # run under Node's WASI.
+      # run under Node's WASI, and as a browser's page runs it, on the
+      # package's own WASI in a worker: under Node, then in the runner's
+      # Chrome.
       - name: WebAssembly
         run: |
           rustup target add wasm32-wasip1
@@ -153,8 +158,10 @@ jobs:
           npm ci
           npm run wasm
           npm test
+          DATABASE_TEST_BROWSER=1 npm run test:browser
           cd ../../clients/typescript
           DATABASE_TEST_EMBEDDED=wasm npm test
+          DATABASE_TEST_EMBEDDED=wasm-browser npm test
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"

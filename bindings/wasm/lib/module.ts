@@ -1,9 +1,8 @@
 // The WebAssembly module, `src/lib.rs`, built for WASI: one instance of it
-// for each directory opened, under Node's WASI, with the directory as the
-// one the module sees at `/data`.
-
-import { readFile } from "node:fs/promises";
-import { WASI } from "node:wasi";
+// for each directory opened, with the directory as the one the module sees
+// at `/data`. Under Node, Node's WASI gives it the directory on disk
+// (`index.ts`); in a browser, `wasi.ts` gives it one kept in the browser's
+// storage (`serve.ts`). Nothing here is Node's or a browser's.
 
 import type { Transport } from "@hoie/database-client";
 
@@ -18,8 +17,24 @@ declare namespace WebAssembly {
     readonly exports: Record<string, unknown>;
   }
   type Imports = Record<string, Record<string, unknown>>;
-  function compile(bytes: Uint8Array): Promise<Module>;
+  function compile(bytes: Uint8Array | ArrayBuffer): Promise<Module>;
   function instantiate(module: Module, imports: Imports): Promise<Instance>;
+}
+
+/** The module compiled: made once, for every instance. */
+export type Compiled = WebAssembly.Module;
+
+/** Compiles the bytes of `hoie-database.wasm`. */
+export function compile(bytes: Uint8Array | ArrayBuffer): Promise<Compiled> {
+  return WebAssembly.compile(bytes);
+}
+
+/** A WASI for one instance: Node's (`node:wasi`), or `wasi.ts`. */
+export interface Wasi {
+  /** What the module imports. */
+  imports(): Record<string, Record<string, unknown>>;
+  /** Called with the instance before the module is first called. */
+  initialize(instance: { exports: Record<string, unknown> }): void;
 }
 
 /** The module's functions, as `src/lib.rs` exports them. */
@@ -50,31 +65,15 @@ const PENDING = 3;
 const LONGEST_REST = 10;
 
 /** Where the module sees the directory. */
-const MOUNTED = "/data";
-
-let compiled: Promise<WebAssembly.Module> | null = null;
-
-/** The module, compiled once in a process. */
-function module(): Promise<WebAssembly.Module> {
-  compiled ??= readFile(new URL("../../hoie-database.wasm", import.meta.url)).then(
-    (bytes) => WebAssembly.compile(bytes),
-    (e: NodeJS.ErrnoException) => {
-      compiled = null;
-      if (e.code === "ENOENT") throw new Error("@hoie/database-wasm has no hoie-database.wasm: build it with `npm run wasm`");
-      throw e;
-    },
-  );
-  return compiled;
-}
+export const MOUNTED = "/data";
 
 /** One instance of the module: the directory it holds, and its databases and connections. */
 export class Instance {
   private constructor(private readonly exports: Exports) {}
 
-  /** An instance with `path`, a directory on this machine that is there, as its `/data`. */
-  static async of(path: string): Promise<Instance> {
-    const wasi = new WASI({ version: "preview1", preopens: { [MOUNTED]: path }, returnOnExit: true });
-    const instance = await WebAssembly.instantiate(await module(), wasi.getImportObject() as WebAssembly.Imports);
+  /** An instance of `module`, with what `wasi` has at `MOUNTED` as its directory. */
+  static async of(module: Compiled, wasi: Wasi): Promise<Instance> {
+    const instance = await WebAssembly.instantiate(module, wasi.imports());
     wasi.initialize(instance);
     return new Instance(instance.exports as unknown as Exports);
   }
@@ -135,7 +134,7 @@ export class Instance {
   private waiting = new Map<number, { answered(answer: Uint8Array): void; failed(why: Error): void }>();
   /** How long the module rests before the requests that wait are polled again. */
   private rest = 0;
-  private polling: NodeJS.Timeout | null = null;
+  private polling: ReturnType<typeof setTimeout> | null = null;
 
   /**
    * A connection to the database, in place of a socket. A request is
