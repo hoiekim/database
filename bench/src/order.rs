@@ -168,6 +168,8 @@ impl Network {
 /// What a commit waits for before its answer is given.
 enum Then {
     Client(Sender<()>),
+    /// A vote on disk: send it.
+    Send(Sender<Message>, Message),
     /// The outcomes of entries: each counts down its coordinator.
     Outcomes(Vec<Arc<Coordinator>>),
     /// Votes not waited for: nothing to answer.
@@ -176,7 +178,7 @@ enum Then {
 
 /// Syncs a database's log for the commits handed to it, as many at once
 /// as have come, and answers each.
-fn syncer(db: Arc<Database>) -> Sender<(Committed, Then)> {
+fn syncer(db: Arc<Database>, network: Network) -> Sender<(Committed, Then)> {
     let (send, receive) = channel::<(Committed, Then)>();
     std::thread::spawn(move || {
         while let Ok(first) = receive.recv() {
@@ -198,6 +200,7 @@ fn syncer(db: Arc<Database>) -> Sender<(Committed, Then)> {
                             }
                         }
                     }
+                    Then::Send(to, message) => network.send(&to, message),
                     Then::Nothing => {}
                 }
             }
@@ -250,6 +253,12 @@ struct Rules {
     /// and decides alone, which an entry can do when nothing its part
     /// checks is on another shard.
     votes: bool,
+    /// Whether a shard holds its turn from running its part until the
+    /// votes are in (`BENCH_ORDER_HOLD`, 1). Without, it runs its part,
+    /// sends its vote and lets the turn go: the rows its part reads and
+    /// writes are set aside, its commits that touch them wait, and when
+    /// the votes are in it takes the turn again to make the part's writes.
+    hold: bool,
 }
 
 /// An entry a shard has been sent and has not yet run.
@@ -264,7 +273,7 @@ struct Pending {
 /// The turn of shard `me`: its jobs, one after another.
 #[allow(clippy::too_many_arguments)]
 fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Sender<Message>>, network: Network, counts: Arc<Counts>, rules: Rules) {
-    let sync = syncer(db.clone());
+    let sync = syncer(db.clone(), network.clone());
     let mut entries: VecDeque<Pending> = VecDeque::new();
     let mut ready: HashSet<u64> = HashSet::new();
     let mut votes: HashSet<u64> = HashSet::new();
@@ -401,6 +410,130 @@ fn turn(me: usize, db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Send
     }
 }
 
+/// The accounts a part changes.
+fn part_rows(part: Part, rows: usize) -> (i64, usize, i64) {
+    match part {
+        Part::Debit(id) => (id, rows.div_ceil(2).max(1), -1),
+        Part::Credit(id) => (id, (rows / 2).max(1), 1),
+    }
+}
+
+fn accounts(first: i64, n: usize) -> impl Iterator<Item = i64> {
+    (0..n as i64).map(move |k| (first + k) % ACCOUNTS)
+}
+
+/// The turn of a shard that lets it go while the votes of its entries
+/// are awaited (`Rules::hold` false).
+fn turn_unheld(db: Arc<Database>, inbox: Receiver<Message>, shards: Vec<Sender<Message>>, network: Network, counts: Arc<Counts>, rules: Rules) {
+    let sync = syncer(db.clone(), network.clone());
+    let mut entries: VecDeque<Pending> = VecDeque::new();
+    // Parts run and voted on, waiting for the other shard's vote.
+    let mut voted: Vec<Pending> = Vec::new();
+    let mut votes: HashSet<u64> = HashSet::new();
+    let mut set_aside: HashSet<i64> = HashSet::new();
+    let mut locals: VecDeque<Message> = VecDeque::new();
+    let mut waiting_locals: VecDeque<Message> = VecDeque::new();
+    loop {
+        let mut worked = false;
+        // Entries whose rows nothing set aside touches are run and voted
+        // on, in order: the first that cannot be waits, and those after it.
+        while let Some(pending) = entries.front() {
+            let (first, n, by) = part_rows(pending.part, rules.rows);
+            if accounts(first, n).any(|a| set_aside.contains(&a)) {
+                break;
+            }
+            let pending = entries.pop_front().unwrap();
+            let held = Instant::now();
+            let mut txn = db.begin_write(WAIT, false).expect("the turn");
+            change(&mut txn, first, n, by);
+            // The part's writes are set aside, not made: here they are
+            // dropped, and made again when the votes are in.
+            drop(txn);
+            let mut txn = db.begin_write(WAIT, false).expect("the turn");
+            txn.insert(&Insert::into("outcomes").set("position", -(pending.position as i64)), None).expect("the vote");
+            let vote = txn.commit_start().expect("the vote").expect("something written");
+            counts.held_for_entries.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let message = Message::Vote { position: pending.position };
+            if rules.vote_sync {
+                let _ = sync.send((vote, Then::Send(shards[pending.peer].clone(), message)));
+            } else {
+                network.send(&shards[pending.peer], message);
+                let _ = sync.send((vote, Then::Nothing));
+            }
+            set_aside.extend(accounts(first, n));
+            voted.push(pending);
+            worked = true;
+        }
+        // Parts whose other vote has come: their writes made.
+        let mut i = 0;
+        while i < voted.len() {
+            if !votes.remove(&voted[i].position) {
+                i += 1;
+                continue;
+            }
+            let pending = voted.swap_remove(i);
+            let (first, n, by) = part_rows(pending.part, rules.rows);
+            let held = Instant::now();
+            let mut txn = db.begin_write(WAIT, false).expect("the turn");
+            change(&mut txn, first, n, by);
+            txn.insert(&Insert::into("outcomes").set("position", pending.position as i64), None).expect("the outcome");
+            let outcome = txn.commit_start().expect("the outcome").expect("something written");
+            counts.held_for_entries.fetch_add(held.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            counts.commits.fetch_add(1, Ordering::Relaxed);
+            let _ = sync.send((outcome, Then::Outcomes(vec![pending.coordinator])));
+            for account in accounts(first, n) {
+                set_aside.remove(&account);
+            }
+            // What waited for those rows is tried again first.
+            while let Some(local) = waiting_locals.pop_back() {
+                locals.push_front(local);
+            }
+            worked = true;
+        }
+        // What has come is looked at: entries and votes at once.
+        for message in inbox.try_iter() {
+            match message {
+                Message::Local { .. } => locals.push_back(message),
+                Message::Entry { position, part, peer, coordinator } => entries.push_back(Pending { position, part, peer, coordinator, announced: true }),
+                Message::Vote { position } => {
+                    votes.insert(position);
+                }
+                Message::Ready { .. } => {}
+                Message::Stop => return,
+            }
+            worked = true;
+        }
+        if worked {
+            continue;
+        }
+        let message = match locals.pop_front() {
+            Some(message) => message,
+            None => match inbox.recv() {
+                Ok(message) => message,
+                Err(_) => return,
+            },
+        };
+        match message {
+            Message::Local { from, to, answer } => {
+                let touches = accounts(from, rules.rows.div_ceil(2)).chain(accounts(to, rules.rows / 2)).any(|a| set_aside.contains(&a));
+                if touches {
+                    waiting_locals.push_back(Message::Local { from, to, answer });
+                } else {
+                    let committed = transfer(&db, from, to, rules.rows);
+                    counts.commits.fetch_add(1, Ordering::Relaxed);
+                    let _ = sync.send((committed, Then::Client(answer)));
+                }
+            }
+            Message::Entry { position, part, peer, coordinator } => entries.push_back(Pending { position, part, peer, coordinator, announced: true }),
+            Message::Vote { position } => {
+                votes.insert(position);
+            }
+            Message::Ready { .. } => {}
+            Message::Stop => return,
+        }
+    }
+}
+
 /// Takes note of a message about entries. False for `Stop`.
 fn note(message: Message, entries: &mut VecDeque<Pending>, ready: &mut HashSet<u64>, votes: &mut HashSet<u64>) -> bool {
     match message {
@@ -501,7 +634,7 @@ fn one_run(dir: &Path, shards: usize, clients: usize, share: u32, seconds: u64, 
     let mut turns = Vec::new();
     for (s, receiver) in receivers.into_iter().enumerate() {
         let (db, inboxes, network, counts) = (dbs[s].clone(), inboxes.clone(), network.clone(), counts[s].clone());
-        turns.push(std::thread::spawn(move || turn(s, db, receiver, inboxes, network, counts, rules)));
+        turns.push(std::thread::spawn(move || if rules.hold || !rules.votes { turn(s, db, receiver, inboxes, network, counts, rules) } else { turn_unheld(db, receiver, inboxes, network, counts, rules) }));
     }
     let (to_order, order_inbox) = channel();
     order(order_db, order_inbox, inboxes.clone(), network.clone());
@@ -578,17 +711,18 @@ pub fn order_bench() {
     let clients: usize = setting("BENCH_ORDER_CLIENTS", 512).max(1);
     let seconds: u64 = setting("BENCH_ORDER_SECONDS", 10).max(1);
     let hop = Duration::from_micros(setting("BENCH_ORDER_HOP_US", 0));
-    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2), first: setting("BENCH_ORDER_FIRST", 0u8) != 0, votes: setting("BENCH_ORDER_VOTES", 1u8) != 0 };
+    let rules = Rules { group: setting("BENCH_ORDER_GROUP", 1usize).max(1), vote_sync: setting("BENCH_ORDER_VOTE_SYNC", 1u8) != 0, rows: setting("BENCH_ORDER_WRITES", 2usize).max(2), first: setting("BENCH_ORDER_FIRST", 0u8) != 0, votes: setting("BENCH_ORDER_VOTES", 1u8) != 0, hold: setting("BENCH_ORDER_HOLD", 1u8) != 0 };
     let shares: Vec<u32> = std::env::var("BENCH_ORDER_SHARES").unwrap_or_else(|_| "0,1,5,11,25,50".to_string()).split(',').filter_map(|s| s.trim().parse().ok()).filter(|s| *s <= 100).collect();
     let dir = std::env::var("BENCH_DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir()).join(format!("database-bench-order-{}", std::process::id()));
     println!(
-        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}, entries {}{}\n",
+        "\n## Transfers across shards, through the order: {shards} shards, {clients} clients, {} rows written a transfer, {seconds} s each, {} µs a hop, up to {} entries a hold of the turn, votes {}, entries {}{}{}\n",
         rules.rows,
         hop.as_micros(),
         rules.group,
         if rules.vote_sync { "on disk before they are sent" } else { "sent at once" },
         if rules.first { "ahead of waiting commits" } else { "in their place among waiting commits" },
-        if rules.votes { "" } else { ", and no votes: each shard decides alone" }
+        if rules.votes { "" } else { ", and no votes: each shard decides alone" },
+        if rules.hold { "" } else { ", the turn let go while votes are awaited" }
     );
     println!("| Across shards | Transfers a second | Commits a second, each shard | On one shard: median, 99th | Across: median, 99th | Turn held for entries |");
     println!("|---:|---:|---:|---:|---:|---:|");
