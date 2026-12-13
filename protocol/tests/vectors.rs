@@ -547,7 +547,7 @@ fn every_value() -> Vec<Value> {
     for d in [0, -1, 20_517, i32::MAX, i32::MIN] {
         values.push(Value::Date(d));
     }
-    for j in [json!(null), json!(true), json!(12), json!(-2.5), json!("text"), json!([]), json!({}), json!({"a": [1, 2.5, null, {"b": "c"}], "é": "ü\n\"\\"})] {
+    for j in [hoie_database_protocol::json!(null), hoie_database_protocol::json!(true), hoie_database_protocol::json!(12), hoie_database_protocol::json!(-2.5), hoie_database_protocol::json!("text"), hoie_database_protocol::json!([]), hoie_database_protocol::json!({}), hoie_database_protocol::json!({"a": [1, 2.5, null, {"b": "c"}], "é": "ü\n\"\\"})] {
         values.push(Value::Json(j));
     }
     values.push(Value::List(Vec::new()));

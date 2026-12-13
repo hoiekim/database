@@ -6,7 +6,7 @@ use common::*;
 
 use std::time::Duration;
 
-use serde_json::json;
+use hoie_database::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // R-T5, R-Q4: a bound on a decimal key is compared by its value, not

@@ -487,7 +487,7 @@ where
         // may then take it that nothing of the connections is left, the
         // hold on the data directory included.
         let _serving = serving;
-        session::serve(reader, writer, state, id, stopping, None).await;
+        session::serve(Box::new(reader), Box::new(writer), state, id, stopping, None).await;
     });
 }
 
@@ -525,15 +525,15 @@ fn connect_tls(state: &Arc<State>, stopping: &watch::Receiver<bool>, tls: &Arc<t
             Ok(Some(tls::Begins::Handshake(stream))) => {
                 let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_PATIENCE, tls.acceptor().accept(stream)).await else { return };
                 let (reader, writer) = tokio::io::split(stream);
-                session::serve(reader, writer, state, id, stopping, None).await;
+                session::serve(Box::new(reader), Box::new(writer), state, id, stopping, None).await;
             }
             Ok(Some(tls::Begins::Plain(stream))) => {
                 let (reader, writer) = stream.into_split();
-                session::serve(reader, writer, state, id, stopping, refusal).await;
+                session::serve(Box::new(reader), Box::new(writer), state, id, stopping, refusal).await;
             }
             Ok(Some(tls::Begins::PlainRead(stream))) => {
                 let (reader, writer) = tokio::io::split(stream);
-                session::serve(reader, writer, state, id, stopping, refusal).await;
+                session::serve(Box::new(reader), Box::new(writer), state, id, stopping, refusal).await;
             }
             // It closed, or it has had its time.
             Ok(None) | Err(_) => {}

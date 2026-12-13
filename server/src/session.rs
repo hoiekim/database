@@ -440,15 +440,21 @@ fn as_spoken_by(response: &mut Response, version: u32) {
     }
 }
 
+/// The half of a connection a session reads from, whatever carries it.
+pub(crate) type Incoming = Box<dyn AsyncRead + Unpin + Send>;
+/// The half of a connection a session writes to.
+pub(crate) type Outgoing = Box<dyn AsyncWrite + Unpin + Send>;
+
 /// Serves one connection, over whatever carries it: the two halves of a
 /// TCP stream, of a TLS session over one, or of a Unix domain socket's.
 /// With a `refusal`, the connection is one the server does not serve as
 /// it came: its greeting is read and answered with that, and it is closed.
-pub(crate) async fn serve<R, W>(reader: R, mut writer: W, state: Arc<State>, id: u64, mut stopping: watch::Receiver<bool>, refusal: Option<DbError>)
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+///
+/// The halves come behind pointers, so that serving a session is compiled
+/// once and not once for each way a connection is carried, which in a
+/// default build is 18 kB of the binary. Reading and writing through a pointer is a call
+/// to a function not known ahead, against a call into the kernel.
+pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<State>, id: u64, mut stopping: watch::Receiver<bool>, refusal: Option<DbError>) {
     // A small request arrives whole: its length and its body are then
     // one read from the socket, not two.
     let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
@@ -2481,7 +2487,7 @@ mod tests {
         let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
         let (reader, writer) = tokio::io::duplex(64);
         let (_stop, stopping) = watch::channel(false);
-        let task = serve(reader, writer, state.clone(), 1, stopping, None);
+        let task = serve(Box::new(reader), Box::new(writer), state.clone(), 1, stopping, None);
         let mut session = Session::local(state, String::new(), None);
         let call = session.local_call(Box::new(Request::Ping), Duration::ZERO);
         let (task, call) = (std::mem::size_of_val(&task), std::mem::size_of_val(&call));
@@ -2625,7 +2631,7 @@ mod tests {
         let mut session = Session::local(state, "test".to_string(), Some(db.clone()));
         let mut insert = Insert::into("documents").columns(["id", "doc"]);
         for n in 0..100 {
-            insert = insert.values([Value::Int(n), Value::Json(serde_json::json!({ "n": n, "text": "words ".repeat(200) }))]);
+            insert = insert.values([Value::Int(n), Value::Json(database_protocol::json!({ "n": n, "text": "words ".repeat(200) }))]);
         }
         let answer = session.local_call(Box::new(Request::Insert(insert)), Duration::ZERO).await.unwrap();
         assert!(!answer.iter().any(|r| matches!(r, Response::Error(_))), "{answer:?}");

@@ -1229,7 +1229,7 @@ How each figure was taken:
 |---|---:|---:|---:|---:|
 | What is installed | one binary, 3.2 MB | nothing | nothing | 48 MB, the server's binary 10.5 of them |
 | What it adds to a program that keeps one table | 0.4 MB, and the server | 2.4 MB | 2.0 MB | |
-| As a library by itself | | 3.0 MB for Node, 2.9 MB for Python | 1.5 MB, this system's `libsqlite3` | |
+| As a library by itself | | 3.1 MB for Node, 3.0 MB for Python | 1.5 MB, this system's `libsqlite3` | |
 | The smallest database on disk | 32 kB | 32 kB | 8 kB | 40 MB, an empty cluster |
 | Threads when idle | 7 | 2, beside the application's | none | 6 processes |
 | Context switches a second when idle | 0 | 0 | 0 | 9 to 10 |
@@ -1254,8 +1254,9 @@ How to read the rows:
   either, and says nothing of the engine it calls.
 - **As a library by itself**: the native module that `@hoie/database`
   and `hoie-database` carry for Node and for Python is this database
-  with its runtime, 3.0 and 2.9 MB (they were 3.5 and 3.4 before they
-  were built as the server is). SQLite as this system installs it is a
+  with its runtime, 3.1 and 3.0 MB (they were 3.5 and 3.4 before they
+  were built as the server is, and 3.2 and 3.1 before JSON was the
+  protocol's own). SQLite as this system installs it is a
   shared library of 1.5 MB; as `rusqlite` bundles it, with full-text
   search, JSON and R-trees compiled in, it is the 2.0 MB above.
 - **Memory when idle** for the two embedded columns is the
@@ -1519,6 +1520,145 @@ above what it was (88.6 MB and 88.1) and a wider range. And the files'
 size is the bulk load's free pages, which differ run by run ("The bulk
 load").
 
+### JSON of its own, and generic code compiled once
+
+Three changes, measured against the tree before them (`main` at
+d30adb3), each built as the server is built (`cargo build --release -p
+hoie-database --bin database`) on the same machine: four cores of an
+Intel Xeon at 2.1 GHz and 15 GB of memory, a container in a cloud.
+
+**JSON is the protocol's own** (`protocol/src/json.rs`). Of
+`serde_json` the database used a value for the `json` column, compact
+text, and a parser that put each object's keys in stored order through
+the traits `serde_json` is built on (`serde_core`). The library brought
+the rest with it: those traits, written to turn any Rust type into any
+format, its own map, and its own ways of writing and reading numbers.
+The value, the text and the parser are now in the protocol's crate, in
+1,325 lines with their tests. A float's shortest digits come from
+`zmij`, the library `serde_json` wrote them with, which does that and
+nothing else. The text is the same byte for byte: the tests hold the
+writer and the parser to `serde_json`'s on 200,000 random floats,
+20,000 random strings and a list of texts at the edges, and the
+protocol's vectors are unchanged. An object is its entries in a vector,
+found by a scan up to sixteen of them and by a binary search past
+sixteen when they are in stored order, as every stored object is;
+`serde_json`'s map kept a hash table beside the vector. `serde_json`
+stays for the tests and the benchmark, and is in no build of the server
+or of a client.
+
+**A sort of rows is compiled once** (`exec::sort_rows`), and so is the
+sort of an object's keys when two objects are compared
+(`value::compare_json`). Each was a closure written twice, compiled
+twice: about 15 kB.
+
+**Serving a connection is compiled once** (`session::serve`). It was
+generic over the two halves of a connection, and compiled for each kind
+of connection a build has (a TCP stream, a Unix socket, the embedded
+database's pipe, and with TLS its stream and what it lets through
+plain): 18 kB of the default build. The halves now come behind
+pointers, so reading and writing are calls to functions not known
+ahead; each is beside a call into the kernel, or the copy of a
+request.
+
+| The `database` binary, bytes | before | now | |
+|---|---:|---:|---:|
+| default | 3,382,760 | 3,242,024 | -140,736 (-4.2%) |
+| `--features tls` | 5,144,592 | 4,950,280 | -194,312 (-3.8%) |
+| `--features tls,cluster,objects` | 5,696,384 | 5,498,104 | -198,280 (-3.5%) |
+| The native module for Node | 3,204,408 | 3,079,720 | -124,688 (-3.9%) |
+| The native module for Python | 3,116,712 | 2,991,712 | -125,000 (-4.0%) |
+
+Of the default build's 141 kB, JSON is about 103 kB, the sorts 15 and
+serving 18. A build with TLS drops more; what the rest is was not
+taken apart.
+
+JSON's own costs, one thread, the best of 200 rounds in each of five
+runs of each tree, alternated, in microseconds: the median of the five
+and their range. The documents are a hundred of 8 kB, 826 kB in all,
+shaped as the benchmark's (blocks of text, ids, counts, floats, flags,
+nested objects); the floats are an array of 100,000.
+
+| | before | | now | | |
+|---|---:|---|---:|---|---:|
+| Parse a hundred documents into stored order | 5,855 | 5,785-5,931 | 5,105 | 4,985-5,214 | 0.87× |
+| Write them into a frame | 3,450 | 3,435-3,488 | 2,218 | 2,210-2,223 | 0.64× |
+| Copy them | 2,308 | 2,270-2,345 | 1,125 | 1,111-1,152 | 0.49× |
+| Make their text (`json_text`) | 3,327 | 3,307-3,336 | 1,262 | 1,254-1,273 | 0.38× |
+| Put them in stored order (`store_json`) | 2,459 | 2,451-2,511 | 1,233 | 1,219-1,245 | 0.50× |
+| Compare each with the next | 18 | 18 | 18 | 16-19 | 1.0× |
+| Read four keys deep in each | 12 | 11-12 | 3 | 3 | 0.26× |
+| Write 100,000 floats into a frame | 5,121 | 5,101-5,175 | 4,478 | 4,449-4,563 | 0.87× |
+| Parse them | 3,207 | 3,179-3,244 | 2,913 | 2,891-2,952 | 0.91× |
+
+A number that is not a whole one is read with the exact fast path for
+the common case (at most nineteen digits, read as an integer no larger
+than 2^53, and a power of ten up to 22), and otherwise by the standard library's
+parser; both give the nearest float, as `serde_json` with
+`float_roundtrip` did.
+
+What a server and a request cost, before and now:
+
+| | before | now |
+|---|---:|---:|
+| Server memory when idle, nothing connected (`Pss`, seven starts of each, alternated) | 2,071-2,179 kB, median 2,136 | 2,079-2,187 kB, median 2,116 |
+| As the benchmark reads it, its client connected (three runs) | 3.48-3.65 MB | 3.49-3.56 MB |
+| The embedded database's, with the benchmark's own (three runs) | 7.07-7.12 MB | 6.76-7.08 MB |
+| Instructions for a session lookup through the server | 28,722-28,771 | 28,026-28,059 |
+| for a durable insert through the server | 46,136-46,342 | 44,092-44,573 |
+| for an embedded session lookup | 22,702-22,719 | 22,104-22,127 |
+| for an embedded durable insert | 43,910-44,007 | 41,388-41,390 |
+
+The instructions are counted under `valgrind --tool=callgrind` from one
+connection (`BENCH_CONNECTIONS=1`), as the difference between the
+workload run once and three times over, divided by the requests
+between; the server's are of the server's process alone, the embedded
+ones of the whole benchmark. Two runs of each. Neither workload carries
+JSON; where its fewer instructions come from was not taken apart.
+
+The benchmark, `--only ours` and then `--only embedded`, three runs of
+each tree, alternated, at the workloads' usual length: operations a
+second (rows for the bulk insert), the median and the range.
+
+| Workload | server, before | | now | | | embedded, before | | now | | |
+|---|---:|---|---:|---|---:|---:|---|---:|---|---:|
+| bulk load, statements | 21.5 | 21.5-21.7 | 22.0 | 21.1-22.4 | 1.02× | 23.2 | 22.0-23.5 | 23.5 | 23.0-23.6 | 1.01× |
+| bulk insert of JSON documents, rows | 9,670 | 9,544-10,116 | 12,252 | 11,607-12,381 | 1.27× | 21,718 | 20,812-22,803 | 27,924 | 26,348-28,649 | 1.29× |
+| session lookup with user (1 connection) | 61,964 | 61,226-63,704 | 63,460 | 38,120-68,260 | 1.02× | 263,840 | 247,897-272,380 | 283,594 | 263,861-284,501 | 1.07× |
+| session lookup with user (16 connections) | 96,639 | 93,762-100,399 | 101,573 | 71,453-105,358 | 1.05× | 805,079 | 731,786-903,318 | 891,451 | 782,355-930,242 | 1.11× |
+| durable insert (1 connection) | 16,921 | 10,181-17,981 | 16,678 | 11,615-18,066 | 0.99× | 20,105 | 11,044-21,598 | 21,223 | 20,370-24,772 | 1.06× |
+| durable insert (16 connections) | 43,473 | 37,612-46,264 | 46,868 | 32,144-46,979 | 1.08× | 51,398 | 51,293-52,812 | 51,525 | 44,480-55,488 | 1.00× |
+| rate-limit upsert, durable (8 connections) | 31,700 | 31,397-32,228 | 33,114 | 28,124-34,176 | 1.04× | 43,130 | 41,633-43,783 | 45,391 | 43,422-47,162 | 1.05× |
+| rate-limit upsert, unlogged (8 connections) | 57,960 | 57,284-59,993 | 59,093 | 52,826-60,587 | 1.02× | 93,622 | 84,715-97,820 | 95,722 | 93,481-99,067 | 1.02× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 16,091 | 15,000-16,719 | 16,275 | 15,948-16,343 | 1.01× | 49,103 | 48,100-50,953 | 41,726 | 40,709-42,986 | 0.85× |
+| flag update by key (4 connections) | 18,468 | 17,802-19,262 | 17,637 | 16,510-18,306 | 0.96× | 21,160 | 20,773-21,897 | 22,901 | 22,206-25,843 | 1.08× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 10,523 | 10,516-10,756 | 10,866 | 8,368-11,456 | 1.03× | 20,394 | 15,276-21,521 | 20,104 | 17,851-20,326 | 0.99× |
+| count unread of a user's 5,000 mails (4 connections) | 498 | 493-498 | 502 | 487-505 | 1.01× | 638 | 623-643 | 619 | 614-634 | 0.97× |
+| full-text search, top 20 (4 connections) | 6,605 | 6,135-7,162 | 7,173 | 6,846-7,336 | 1.09× | 4,858 | 4,699-4,937 | 5,140 | 4,621-5,471 | 1.06× |
+| transfer transaction, all into one account (8 connections) | 3,193 | 2,687-3,234 | 3,070 | 2,889-3,359 | 0.96× | 6,804 | 6,604-7,256 | 7,917 | 7,723-9,696 | 1.16× |
+| transfer sent whole, as one request (8 connections) | 23,342 | 22,178-24,738 | 23,957 | 23,123-25,066 | 1.03× | 25,015 | 17,716-29,021 | 22,837 | 17,404-28,408 | 0.91× |
+| transfer sent whole, all into one account (8 connections) | 23,354 | 22,421-24,361 | 23,150 | 21,704-24,462 | 0.99× | 27,440 | 25,845-32,060 | 29,511 | 27,287-31,204 | 1.08× |
+| transfer in a serial transaction, all into one account (8 connections) | 3,406 | 3,398-3,527 | 3,433 | 3,427-3,640 | 1.01× | 16,160 | 15,902-17,626 | 14,792 | 14,431-17,867 | 0.92× |
+
+The bulk insert of 8 kB JSON documents is the one workload that is
+mostly JSON, and it is faster by a quarter on both sides, for less CPU
+a statement (19.2 ms to 15.6 through the server, 15.4 to 11.3 held in
+the process). The CPU for a whole run of the server was 53.9-54.3 s
+before and 52.1-56.1 now, and the most memory it held 95.3-98.7 MB and
+98.3-99.4.
+
+Nine medians are under what they were, each but one with its range
+overlapping the one before it. The one is the embedded mailbox page,
+0.85×. It runs while the full-text index of the bulk load is still
+being merged beside it ("Nothing became slower", above), and the bulk
+insert before it now ends sooner, so that it meets the merging at
+another point: an inference, which was not taken apart. Run alone after the load, three runs of each
+tree at five times its length, it made 53,111-54,514 pages a second
+against 54,424-55,042 (0.98×); and on a tenth of the mails, merged,
+six runs of each at twenty times its length, 57,372-65,166 against
+64,485-66,948, medians 64,249 and 65,068 (0.99×). The page reads no
+JSON, and a build without the change to the sort of rows made
+51,715-64,344 there, median 63,390, so the sort is not it either.
+
 ### What is left
 
 | What is left | What it takes now | What it would give | Cost |
@@ -1527,6 +1667,7 @@ load").
 | **The 8 KiB a connection reads into** is most of the 11.6 kB an open one costs | 8 MB for a thousand idle connections | Half of it, with 4 KiB | A request between 4 and 8 KiB would take two reads from its socket: it was sized so that a small request is one |
 | **Allocations in a statement's way.** 24 for an embedded lookup and 130 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
 | **The reader of debugging information for backtraces** | 0.14 MB of the binary | That much | Not on a stable toolchain: it comes with the standard library as built |
+| **Functions of the same code folded into one** by the linker (`-C link-arg=-Wl,--icf=all` to `rust-lld`) | 37 kB of the binary that are second copies of identical machine code (4 kB with `--icf=safe`) | That much | Set for one linker: a build with another, or with the toolchain the crates' `rust-version` names, which links with the system's, would refuse it; and two functions folded into one share an address, which code that compares function pointers would notice |
 | **A runtime thread for each core, up to four**, with the engine's two | Seven threads when idle, each asleep; a thread's stack is address space until it is touched | Nothing measurable in memory | None worth its risk |
 
 ## At the small end, and the large
@@ -2051,9 +2192,9 @@ is level with the other on this machine, where the 99th percentiles
 of three runs of one target differ by more than a tenth (SQLite's
 here, 41.7 to 54.1 ms), and ahead of it on the continuous build's.
 
-What it cost: `serde_core`, the traits `serde_json` is built on, is
+What it cost: `serde_core`, the traits `serde_json` is built on, was
 named as a dependency of the protocol's crate, and was in every build
-already. The `database` binary is 31,688 bytes larger than before
+already (JSON has since become the protocol's own: "Footprint"). The `database` binary is 31,688 bytes larger than before
 (1.0%; each built the same way), and an idle server holds 4.69 MB
 against 4.58 MB, the medians of five starts of each, which differ from
 start to start by more than that (4.46 to 4.78 MB).

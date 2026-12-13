@@ -20,4 +20,3 @@ cluster = []
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.6" }
 crc32fast.workspace = true
-serde_json.workspace = true

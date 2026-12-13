@@ -66,7 +66,7 @@ fn value(rng: &mut Rng, ty: &Type) -> Value {
         }
         Type::Timestamp => Value::Timestamp(if rng.chance(4) { rng.below(500) as i64 } else { [0, 1, -5, 86_400_000_000, 1_700_000_000_000_000, i64::MAX][pick(rng, 6)] }),
         Type::Date => Value::Date([0, 1, -1, 19_700, 20_000][pick(rng, 5)]),
-        Type::Json => Value::Json([serde_json::json!({"a": 1}), serde_json::json!([1, 2]), serde_json::json!("x"), serde_json::json!(7), serde_json::json!({"b": [true]})][pick(rng, 5)].clone()),
+        Type::Json => Value::Json([database_protocol::json!({"a": 1}), database_protocol::json!([1, 2]), database_protocol::json!("x"), database_protocol::json!(7), database_protocol::json!({"b": [true]})][pick(rng, 5)].clone()),
         Type::List(_) => Value::List((0..rng.below(4)).map(|_| Value::Text(["x", "y", "z"][pick(rng, 3)].to_string())).collect()),
     }
 }

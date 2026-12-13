@@ -104,7 +104,8 @@ db.transaction(|tx| async move {
 - **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
   when idle and 12 kB more for each open connection; a page cache with
   a fixed budget; no thread that wakes while nothing is asked of it.
-  Dependencies: an async runtime, a CRC, a JSON library; and, only in
+  Dependencies: an async runtime, a CRC, and the shortest digits of a
+  float for JSON's text, the rest of JSON being its own; and, only in
   a build that asks for TLS (`--features tls`), a TLS library with its
   ciphers.
 

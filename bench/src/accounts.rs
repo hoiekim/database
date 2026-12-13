@@ -97,8 +97,8 @@ fn mail(n: u64) -> Mail {
     }
 }
 
-fn parties(addresses: &[String]) -> serde_json::Value {
-    serde_json::Value::Array(addresses.iter().map(|a| serde_json::json!({"name": "Some Name", "address": a})).collect())
+fn parties(addresses: &[String]) -> Json {
+    Json::Array(addresses.iter().map(|a| json!({"name": "Some Name", "address": a})).collect())
 }
 
 // ------------------------------------------------------------ this server
@@ -401,7 +401,7 @@ async fn postgres(n: u64) -> Option<(Timed, usize)> {
         let rows: Vec<String> = (k..end)
             .map(|i| {
                 let m = mail(i);
-                let json = |v: serde_json::Value| format!("{}::jsonb", literal(&v.to_string()));
+                let json = |v: Json| format!("{}::jsonb", literal(&v.to_string()));
                 format!(
                     "('{}', '{USER_TEXT}', '<{i}@mail.example>', 'A subject line of mail number {i}', to_timestamp({}), {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, to_timestamp({}))",
                     uuid_text(&m.id),

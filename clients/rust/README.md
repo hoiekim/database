@@ -1,7 +1,7 @@
 # The Rust client
 
 A typed async client for the database server, on tokio. Without the
-`tls` feature it depends on tokio and serde_json alone.
+`tls` feature it depends on tokio alone.
 
 ```toml
 [dependencies]

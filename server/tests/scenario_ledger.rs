@@ -29,7 +29,7 @@ use common::*;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use serde_json::json;
+use hoie_database::json;
 
 /// One row of a builder write: the columns the caller supplied, in order.
 /// A column left out is not touched (an insert gives it its default); one
@@ -1795,7 +1795,7 @@ async fn json_is_stored_whole_and_returned_in_jsonb_key_order() -> DbResult<()> 
     // what it reads back.
     let sent = r#"{ "title": "Net worth", "series": [ {"name": "b", "id": 2}, {"id": 1, "name": "a"} ], "type": "line", "y": {"min": 0, "max": 10.5} }"#;
     assert_eq!(code(insert(&db, "charts", data! {"user_id": ann, "configuration": sent}, &[], false).await), ErrorCode::TypeMismatch);
-    let parsed: Json = serde_json::from_str(sent).unwrap();
+    let parsed: Json = sent.parse().unwrap();
     let chart = insert(&db, "charts", data! {"user_id": ann, "name": "Worth", "type": "line", "configuration": parsed}, &["*"], false).await?.one()?;
     assert_eq!(
         chart.get::<Json>("configuration")?.to_string(),

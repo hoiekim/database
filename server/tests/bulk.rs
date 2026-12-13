@@ -8,7 +8,7 @@ use common::*;
 use std::time::Duration;
 
 use hoie_database::{Embedded, ServerConfig};
-use serde_json::json;
+use hoie_database::json;
 
 fn notes() -> TableDef {
     TableDef::new("notes")
