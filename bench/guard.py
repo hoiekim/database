@@ -131,8 +131,10 @@ def evaluate_workloads(
     against the base), the rate is the more favourable of that median and
     `unstalled_ratio`: a stall of the disk slows the rounds it falls in and
     never speeds one, so the fastest round of each is what it does unstalled
-    on this runner, and a round in which one of them is lucky is outvoted
-    by the median. A change that slows every round lowers both, and fails."""
+    on this runner. A lucky round of the base is outvoted by the median; one
+    of this build's is not, and carries it. A change that slows every round
+    lowers both, and fails; one that slows only some of its rounds, by any
+    amount, passes on the rate."""
     rows: list[dict[str, Any]] = []
     checks: list[CheckResult] = []
     errors: list[str] = []
@@ -684,8 +686,12 @@ def run_against_base(
                 if check.metric != "ops_ratio" or check.passed:
                     continue
                 spread = unsteady_base(samples[check.scope])
-                if spread is not None and spread > float(unsteady):
-                    check.runner = f"the base's own rounds of it were {spread:.1f}x apart (unsteady past {float(unsteady):.1f}x): this runner's disk could not measure it"
+                # This build's rounds as far apart too: a change that is
+                # steadily slower, and leaves the disk to stall the base's
+                # next round with what it wrote, is not excused.
+                own = unsteady_base([(None, h) for h, _ in samples[check.scope]])
+                if spread is not None and own is not None and spread > float(unsteady) and own > float(unsteady):
+                    check.runner = f"the base's own rounds of it were {spread:.1f}x apart and this build's {own:.1f}x (unsteady past {float(unsteady):.1f}x): this runner's disk could not measure it"
             for row in rows:
                 mine = [c for c in checks if c.scope == row["name"] and not c.passed]
                 row["runner"] = bool(mine) and all(c.runner for c in mine)
@@ -793,10 +799,14 @@ def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome
             if against is None or not against.passed:
                 continue
             if check.scope == "footprint:cpu_ratio":
-                # The base's whole run is of other work than this suite's:
-                # what stands for it is the CPU of this suite's workloads.
+                # The base's whole run is of other work than this suite's,
+                # and this suite's workloads are of other work than its
+                # whole run (the bulk insert of documents is on a database
+                # of its own, in neither side's total): both must be within
+                # the band.
                 own = base.suite_cpu.get(outcome.suite)
-                if own is None:
+                whole = runner_band(bands, name, check.scope, check.metric)
+                if own is None or whole is None or against.actual > whole:
                     continue
                 against = CheckResult(suite=against.suite, scope=against.scope, metric=against.metric, actual=own, limit=against.limit, comparator="<=", passed=own <= against.limit, samples=against.samples)
                 if not against.passed:

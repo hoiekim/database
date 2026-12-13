@@ -2910,12 +2910,17 @@ judged by the median of the five. A rate there is judged otherwise:
 by the more favourable of that median and of each build's fastest
 round over the other's. A stall of the continuous build's disk slows
 the rounds it falls in and never speeds one, so the fastest round of
-each build is what it does unstalled on that runner; a round in which
-one build is lucky (a full-text search that finds its index merged) is
-outvoted by the median. A change that slows every round lowers both,
-and fails: an extra sync, or a wait, on every commit. One that slows
-some rounds of its own and not others passes on the rate, and shows in
-the tail. Judged by the median alone, builds of the same code failed
+each build is what it does unstalled on that runner. A round in which
+the base is lucky (a full-text search that finds its index merged) is
+outvoted by the median; one in which this build is lucky is not, and
+carries it. A change that slows every round lowers both, and fails: an
+extra sync, or a wait, on every commit. One that slows only some of its
+rounds passes on the rate, by however much it slows them, and the tail
+shows it only where the tail is held, which of the rates held against
+the base is the bulk insert's alone. Put on the rounds of 731 rates of
+builds of the same code, a slowdown of 30% in two rounds of three
+passed 96% of them this way and 12% by the median alone; one of 20% in
+every round 62% and 50%; one of 25% in every round 9% and 8%. Judged by the median alone, builds of the same code failed
 the rate floor on runners whose disk stalled under one of them for a
 round or two: the server's transfer sent whole, all into one account
 at 0.65 of itself, the router's durable insert on sixteen connections
@@ -2927,8 +2932,10 @@ rate at all, and the breach is put down to the runner: of 606 rates
 against the base in the guard's runs, the base's rounds were at most
 3.8 times apart, but in one 26 times (the server's transfer sent whole,
 as one request, from 25,801 a second to 992), where this build's
-fastest round was 0.55 of the base's. A build's own unsteadiness
-excuses nothing. The router is measured on every
+fastest round was 0.55 of the base's. This build's own rounds must be as
+far apart too: a change that is steadily slower, whose writes the disk
+flushes during the base's next rounds, is not excused by the stalls it
+leaves them; and this build's unsteadiness alone excuses nothing. The router is measured on every
 workload the cluster's and rqlite's suites hold. The bulk insert of
 JSON documents is held on its 99th percentile too (1.43, a quarter past
 the most of 22 comparisons on the continuous build's machine, 1.14),
@@ -2979,7 +2986,8 @@ this build" and marks it `RUNNER`, each with the figure against the base
 and the band, the job's log warns of it, and the run passes. The band
 (`runner_band` in `against_base`) is what identical builds differ by on
 the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
-the CPU an operation, the median the guard judges by, where builds of
+the CPU an operation (the rate by the estimate above, the CPU by the
+median of its rounds), where builds of
 the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
 comparison was first run (above); 1.10 on the total CPU, which was 0.99
 to 1.01; and, on the bulk insert's 99th percentile, 1.35 for the
@@ -2994,10 +3002,12 @@ the same code kept the search's rate at 0.96 or more and the transfer's
 CPU at 1.07 or less. A suite's total CPU ratio to
 its rival is put down to the runner only by the CPU of that suite's own
 workloads against the base, taken from the same full rounds, and only
-while the target's CPU over the whole run passes against the base too:
+while the target's CPU over the whole run is within the band too:
 the router's whole run is of the cluster's and rqlite's workloads
 together, and a cost confined to one suite's would move it by half as
-much. Where one of the suite's workloads reports no CPU, or is not run
+much; and the embedded engine's suite's workloads include the bulk
+insert of documents, on a database of its own that neither side's whole
+run counts, which is most of their CPU. Where one of the suite's workloads reports no CPU, or is not run
 against the base, there is no such figure and nothing to excuse it; so
 the cluster suite's total CPU ceiling, which a first connection reports
 no CPU of its own beside, is never excused. Nothing else is: a breach fails where the figure

@@ -599,6 +599,16 @@ class GuardTests(unittest.TestCase):
         self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 1.0)
         self.assertEqual(len(calls), 6)
 
+    def test_against_the_base_a_lucky_round_of_this_build_carries_it(self) -> None:
+        # The trade-off, pinned: one fast round of this build passes it,
+        # however slow the others (main's own fixture, which failed there).
+        head, base, _ = self.base_runners({"w1": [700, 1500, 690]}, {"w1": [1000] * 3})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed)
+        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 1.5)
+
     def test_against_the_base_a_lucky_round_of_the_base_is_outvoted_by_the_median(self) -> None:
         # The base hit a fast mode once (an index found merged): its fastest
         # round says 0.6, the median 1.0.
@@ -609,9 +619,10 @@ class GuardTests(unittest.TestCase):
         self.assertTrue(outcome.passed)
         self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 1.0)
 
-    def test_against_the_base_a_lucky_first_rounds_breach_recovers_by_the_median(self) -> None:
+    def test_against_the_base_a_breach_in_the_first_rounds_recovers_when_more_rounds_find_this_build_unstalled(self) -> None:
         # Slow in every one of the first rounds: the two more rounds find
-        # this build unstalled.
+        # this build unstalled, and its fastest round carries it (the
+        # median of the five is 0.75).
         head, base, calls = self.base_runners({"w1": [700, 750, 700, 1000, 1000]}, {"w1": [1000] * 5})
         cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -629,7 +640,7 @@ class GuardTests(unittest.TestCase):
             outcome = guard.run_against_base("postgres", cfg, limits, Path(tmp), head, base, "the base", None)
         self.assertTrue(outcome.passed, outcome.checks)
         [check] = outcome.runner_breaches
-        self.assertEqual(check.runner, "the base's own rounds of it were 26.0x apart (unsteady past 5.0x): this runner's disk could not measure it")
+        self.assertEqual(check.runner, "the base's own rounds of it were 26.0x apart and this build's 8.2x (unsteady past 5.0x): this runner's disk could not measure it")
         self.assertTrue(outcome.workload_rows[0]["runner"])
         summary = guard.format_summary([outcome], "check")
         self.assertIn("PASS, with 1 limit breached by the runner", summary)
@@ -649,6 +660,17 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(outcome.passed)
         self.assertEqual([c.metric for c in outcome.runner_breaches], ["ops_ratio"])
         self.assertFalse(outcome.workload_rows[0]["runner"])
+
+    def test_against_the_base_a_build_steadily_slower_is_not_excused_by_the_stalls_it_leaves_the_base(self) -> None:
+        # A change that writes more, steadily slower, whose writes the disk
+        # flushes in the base's next rounds: the base 26 times apart, this
+        # build steady. Its breach is its own.
+        head, base, _ = self.base_runners({"w1": [12000, 11800, 12100, 11900, 12050]}, {"w1": [25161, 25801, 15584, 992, 4044]})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8, "unsteady_base_spread": 5.0}, Path(tmp), head, base, "the base", None)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(outcome.runner_breaches, [])
 
     def test_against_the_base_a_build_unsteady_itself_does_not_excuse_its_breach(self) -> None:
         # This build's own rounds far apart, the base's steady: a change that
@@ -832,6 +854,10 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(guard.runner_band(bands, "postgres", "bulk", "p99_ratio"), 1.15)
         self.assertEqual(guard.runner_band(bands, "postgres", "wide", "cpu_ratio"), 1.30)
         self.assertEqual(guard.runner_band(bands, "postgres", "other", "cpu_ratio"), 1.10)
+        # A workload whose own entry bands one figure keeps the default for
+        # the others: the bulk insert's entry holds its p99 alone.
+        self.assertEqual(guard.runner_band(bands, "postgres", "bulk", "cpu_ratio"), 1.10)
+        self.assertEqual(guard.runner_band(bands, "postgres", "bulk", "ops_ratio"), 0.90)
         self.assertEqual(guard.runner_band(bands, "sqlite", "bulk", "p99_ratio"), None)
         self.assertEqual(guard.runner_band(bands, "postgres", "footprint:cpu_ratio", "Total CPU ratio"), 1.10)
         self.assertEqual(guard.runner_band({}, "postgres", "w", "cpu_ratio"), None)
@@ -892,6 +918,20 @@ class GuardTests(unittest.TestCase):
         )
         guard.put_down_to_runner([rival], {"cluster": base}, {"max_total_cpu_ratio": 1.50})
         self.assertFalse(rival.passed)
+
+    def test_a_suites_total_cpu_is_not_excused_while_the_whole_run_is_outside_the_band(self) -> None:
+        # Review's case: the suite's workloads 1.04 of the base, its whole
+        # run 1.17, which the base's 1.25 ceiling passes; the rival total
+        # 1.21 against 1.12. The whole run is outside the band: no excuse.
+        for whole, excused in [(1.17, False), (1.10, True), (1.11, False)]:
+            rival, base = self.rival_and_base(
+                [("footprint:cpu_ratio", "Total CPU ratio", 1.21, 1.12, "<=", False)],
+                [("footprint:cpu_ratio", "Total CPU ratio", whole, 1.25, "<=", True)],
+                suite="sqlite",
+                suite_cpu={"sqlite": 1.04},
+            )
+            guard.put_down_to_runner([rival], {"sqlite": base}, self.BAND)
+            self.assertEqual(rival.passed, excused, whole)
 
     def test_the_cpu_of_a_suites_workloads_is_of_exactly_those_and_none_where_one_has_none(self) -> None:
         def rounds(head_cpu, base_cpu):
@@ -1108,7 +1148,7 @@ class GuardTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "more than one target"):
             guard.against_base_config("cluster", {**cfg, "rqlite": {**cfg["rqlite"], "ours_target": "other"}}, ["cluster", "rqlite"])
 
-    def run_cluster_guard(self, *, base_cluster: bool, rqlite_lookup_ops: float, base_lookup_ratio: float):
+    def run_cluster_guard(self, *, base_cluster: bool, rqlite_lookup_ops: float, base_lookup_ratio: float, head_cpu: dict[str, float] | None = None, base_lacks: str | None = None):
         """`main()` on the cluster and rqlite suites, with a base. The
         router does `rqlite_lookup_ops` lookups a second beside rqlite's
         10,000, and this build's router `base_lookup_ratio` of what the
@@ -1131,7 +1171,8 @@ class GuardTests(unittest.TestCase):
                 calls.append((side, only, list(workloads)))
                 if only == "cluster":
                     ops = 1000 * (base_lookup_ratio if side == "head" else 1.0)
-                    return {"reports": [make_report(router, {w: (ops if w == "lookup" else 1000, 10.0) for w in workloads}, cpu_s=5.0)]}
+                    cpu = (head_cpu or {}) if side == "head" else {}
+                    return {"reports": [make_report(router, {w: (ops if w == "lookup" else 1000, cpu.get(w, 10.0)) for w in workloads}, cpu_s=5.0)]}
                 reports = [make_report(router, {w: (rqlite_lookup_ops if w == "lookup" else 20_000, 10.0) for w in workloads}, cpu_s=5.0)]
                 if "rqlite" in only:
                     reports.append(make_report("rqlite", {w: (10_000, 100.0) for w in workloads}, cpu_s=50.0))
@@ -1144,7 +1185,11 @@ class GuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "t.json").write_text(json.dumps(cfg), encoding="utf-8")
-            (root / "base.json").write_text(json.dumps(cfg), encoding="utf-8")
+            base_cfg = json.loads(json.dumps(cfg))
+            if base_lacks is not None:
+                for suite in ("cluster", "rqlite"):
+                    base_cfg[suite]["workloads"].pop(base_lacks, None)
+            (root / "base.json").write_text(json.dumps(base_cfg), encoding="utf-8")
             args = [
                 "--suites", "cluster,rqlite", "--thresholds", str(root / "t.json"), "--bench", str(root / "bench"),
                 "--binary", str(root / "database"), "--cluster-binary", str(root / "database-cluster"), "--out-dir", str(root / "out"),
@@ -1178,6 +1223,19 @@ class GuardTests(unittest.TestCase):
         self.assertIn("| CPU of the cluster suite's workloads (this build / base) | 1.00x | - |", summary)
         self.assertIn("| CPU of the rqlite suite's workloads (this build / base) | 1.00x | - |", summary)
         self.assertIn("::warning title=Benchmark guard: breached by the runner, not this build::`database, through a cluster's router` vs `rqlite`, lookup: rate 1.45x, limit >= 1.77x; against the base 1.00x, within the runner's band (>= 0.90x)", printed)
+
+    def test_the_guard_takes_each_suites_cpu_over_every_workload_of_that_suite_and_none_where_the_base_lacks_one(self) -> None:
+        # This build's transfer takes twice the CPU, its lookup and insert
+        # the same: the rqlite suite (lookup, transfer) is 1.5 of the base,
+        # the cluster suite (lookup, insert) 1.0.
+        _, _, _, summary, _ = self.run_cluster_guard(base_cluster=True, rqlite_lookup_ops=20_000, base_lookup_ratio=1.0, head_cpu={"transfer": 20.0})
+        self.assertIn("| CPU of the rqlite suite's workloads (this build / base) | 1.50x | - |", summary)
+        self.assertIn("| CPU of the cluster suite's workloads (this build / base) | 1.00x | - |", summary)
+        # A workload new since the base: the base runs no transfer, and the
+        # rqlite suite's CPU is not had at all.
+        _, _, _, summary, _ = self.run_cluster_guard(base_cluster=True, rqlite_lookup_ops=20_000, base_lookup_ratio=1.0, head_cpu={"transfer": 20.0}, base_lacks="transfer")
+        self.assertIn("| CPU of the rqlite suite's workloads (this build / base) | - (not measured", summary)
+        self.assertIn("| CPU of the cluster suite's workloads (this build / base) | 1.00x | - |", summary)
 
     def test_the_guard_fails_a_rivals_breach_where_the_cluster_breached_against_its_base_too(self) -> None:
         code, _, _, summary, printed = self.run_cluster_guard(base_cluster=True, rqlite_lookup_ops=14_500, base_lookup_ratio=0.7)
