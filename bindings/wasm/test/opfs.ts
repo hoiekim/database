@@ -29,6 +29,18 @@ export function failWrites(fails: ((path: string, at: number, bytes: Uint8Array)
   fault = fails;
 }
 
+/** Whether a file may grow: a test's, for an origin whose storage is full. */
+let growth = true;
+
+/** Makes every write or truncate that grows a file fail as a full origin's does, until called with `true`. */
+export function allowGrowth(allowed: boolean): void {
+  growth = allowed;
+}
+
+function full(): Error {
+  return thrown("QuotaExceededError", "the origin's storage is full");
+}
+
 /** Lets go of every handle on a file under `path`, as a page closed lets go of its own. */
 export function crash(path: string): void {
   for (const [file, handle] of open) if (file.startsWith(path)) handle.close();
@@ -57,10 +69,12 @@ class Handle implements SyncAccessHandle {
   write(bytes: Uint8Array, { at }: { at: number }): number {
     const fd = this.open();
     if (fault !== null && !fault(this.path, at, bytes)) throw thrown("InvalidStateError", "a write the test made fail");
+    if (!growth && at + bytes.length > fstatSync(fd).size) throw full();
     return writeSync(fd, bytes, 0, bytes.length, at);
   }
 
   truncate(size: number): void {
+    if (!growth && size > fstatSync(this.open()).size) throw full();
     ftruncateSync(this.open(), size);
   }
 

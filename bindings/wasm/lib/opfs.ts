@@ -175,8 +175,13 @@ export class OpfsStore implements Store {
       }
       for (const slot of store.slots.values()) {
         if (slot.kind === FREE) {
-          // What a file freed before a stop left behind.
-          if (slot.handle.getSize() !== DATA) slot.handle.truncate(DATA);
+          // What a file freed before a stop left behind. One that cannot
+          // be brought to its size (no room for it) is left unused.
+          try {
+            if (slot.handle.getSize() !== DATA) slot.handle.truncate(DATA);
+          } catch {
+            continue;
+          }
           store.free.push(slot);
         } else if (slot.kind === FILE) {
           slot.contents = new SlotContents(slot.handle);
@@ -265,10 +270,18 @@ export class OpfsStore implements Store {
           void handle.close();
           throw notSynchronous();
         }
-        handle.truncate(DATA);
         const slot = new Slot(number, handle, 1, FREE, "", 0n);
+        try {
+          // Where the origin's storage is full, it is growing the file
+          // that fails: the file is left, with no header, free to be
+          // made again.
+          handle.truncate(DATA);
+          this.writeHeader(slot, FREE, "");
+        } catch (e) {
+          handle.close();
+          throw e;
+        }
         this.slots.set(number, slot);
-        this.writeHeader(slot, FREE, "");
         this.free.push(slot);
       }
       this.failed = null;

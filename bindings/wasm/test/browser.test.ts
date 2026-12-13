@@ -16,7 +16,7 @@ import { Client, ColumnDef, DbError, ErrorCode, Insert, type Peer, Query, TableD
 import { LONGEST_PATH, OpfsStore, crc32 } from "../lib/opfs.js";
 import { type Port, serve } from "../lib/serve.js";
 import { Errno, Refused } from "../lib/tree.js";
-import { Directory, FakeLocks, crash, failWrites, flushes } from "./opfs.js";
+import { Directory, FakeLocks, allowGrowth, crash, failWrites, flushes } from "./opfs.js";
 import { endAll, host, locks, openIn } from "./page.js";
 
 // A test that fails with a worker open leaves its ports open: ended here,
@@ -175,46 +175,57 @@ test("a client dropped holding a named lock lets go of it, with the directory st
   }
 });
 
-test("a directory whose storage is full is opened, and read", async (t) => {
-  const root = origin(t);
-  const here = await openIn(root, "data");
-  const db = await here.database("shop");
-  await db.createTable(accounts());
-  await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
-  await here.close();
-  // Every free slot gone, and no room for another.
-  for (const name of readdirSync(join(root, "data"))) {
-    const bytes = readFileSync(join(root, "data", name));
-    const places = [0, 512].map((at) => ({ written: bytes.readBigUInt64LE(at + 8), kind: bytes[at + 16] }));
-    const last = places[0]!.written >= places[1]!.written ? places[0]! : places[1]!;
-    if (last.kind === 0) rmSync(join(root, "data", name));
-  }
-  class Full extends Directory {
-    override async getDirectoryHandle(name: string, options: { create?: boolean } = {}) {
-      return new Full(((await super.getDirectoryHandle(name, options)) as Directory).path);
+test("a directory whose storage is full is opened, and read, each time", async (t) => {
+  // Full as a browser may say so: when a file is made, or when one grows.
+  for (const when of ["made", "grown"]) {
+    const root = origin(t);
+    const here = await openIn(root, "data");
+    const db = await here.database("shop");
+    await db.createTable(accounts());
+    await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+    await here.close();
+    // Every free slot gone, and no room for another.
+    for (const name of readdirSync(join(root, "data"))) {
+      const bytes = readFileSync(join(root, "data", name));
+      const places = [0, 512].map((at) => ({ written: bytes.readBigUInt64LE(at + 8), kind: bytes[at + 16] }));
+      const last = places[0]!.written >= places[1]!.written ? places[0]! : places[1]!;
+      if (last.kind === 0) rmSync(join(root, "data", name));
     }
-    override async getFileHandle(name: string, options: { create?: boolean } = {}) {
-      if (options.create && !readdirSync(this.path).includes(name)) {
-        const e = new Error("the origin's storage is full");
-        e.name = "QuotaExceededError";
-        throw e;
+    class Full extends Directory {
+      override async getDirectoryHandle(name: string, options: { create?: boolean } = {}) {
+        return new Full(((await super.getDirectoryHandle(name, options)) as Directory).path);
       }
-      return super.getFileHandle(name, options);
+      override async getFileHandle(name: string, options: { create?: boolean } = {}) {
+        if (when === "made" && options.create && !readdirSync(this.path).includes(name)) {
+          const e = new Error("the origin's storage is full");
+          e.name = "QuotaExceededError";
+          throw e;
+        }
+        return super.getFileHandle(name, options);
+      }
     }
-  }
-  const { port1, port2 } = new MessageChannel();
-  serve(port1 as unknown as Port, { ...host(root), root: async () => new Full(root) });
-  const peer = port2 as unknown as Peer;
-  peer.terminate = () => {
-    port1.close();
-    port2.close();
-  };
-  const full = await over(peer, "data");
-  try {
-    assert.deepEqual(await balances(await full.database("shop")), [10]);
-  } finally {
-    await full.close().catch(() => undefined);
-    peer.terminate();
+    allowGrowth(when !== "grown");
+    try {
+      // Opened twice: what the first left behind does not refuse the second.
+      for (let opening = 0; opening < 2; opening++) {
+        const { port1, port2 } = new MessageChannel();
+        serve(port1 as unknown as Port, { ...host(root), root: async () => new Full(root) });
+        const peer = port2 as unknown as Peer;
+        peer.terminate = () => {
+          port1.close();
+          port2.close();
+        };
+        const full = await over(peer, "data");
+        try {
+          assert.deepEqual(await balances(await full.database("shop")), [10], `${when}, opening ${opening + 1}`);
+        } finally {
+          await full.close().catch(() => undefined);
+          peer.terminate();
+        }
+      }
+    } finally {
+      allowGrowth(true);
+    }
   }
 });
 
