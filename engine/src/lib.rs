@@ -1,5 +1,9 @@
 //! The storage engine.
 
+// Built for WebAssembly, which has no threads, what the merging thread
+// uses to give way to the others is unused: `Engine::tend` merges there.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+
 pub mod archive;
 pub mod blob;
 pub mod btree;

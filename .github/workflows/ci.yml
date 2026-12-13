@@ -114,8 +114,9 @@ jobs:
         run: python -m unittest discover -s tests -t .
 
   # The database held in the process of a Node or a Python application
-  # (`bindings/`): each native module built, its package's own tests, and
-  # its language's client suite run against it instead of a server.
+  # (`bindings/`): each native module built, and the WebAssembly one, its
+  # package's own tests, and its language's client suite run against it
+  # instead of a server.
   bindings:
     runs-on: ubuntu-latest
     env:
@@ -136,6 +137,17 @@ jobs:
           npm test
           cd ../../clients/typescript
           npm test
+      # The same, built for WebAssembly: one module for every platform,
+      # run under Node's WASI.
+      - name: WebAssembly
+        run: |
+          rustup target add wasm32-wasip1
+          cd bindings/wasm
+          npm ci
+          npm run wasm
+          npm test
+          cd ../../clients/typescript
+          DATABASE_TEST_EMBEDDED=wasm npm test
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -149,7 +161,9 @@ jobs:
           cd ../../clients/python
           python -m unittest discover -s tests -t .
       - name: Lint
-        run: cargo clippy --manifest-path bindings/Cargo.toml --workspace --all-targets --locked
+        run: |
+          cargo clippy --manifest-path bindings/Cargo.toml --workspace --all-targets --locked
+          cargo clippy --manifest-path bindings/Cargo.toml --target wasm32-wasip1 -p hoie-database-wasm --locked
 
   # The clients in Go, Java, C#, C++ and Swift, each in a job of its own:
   # its suites against a real server, as the TypeScript and Python clients'

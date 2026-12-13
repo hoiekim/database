@@ -237,7 +237,7 @@ extension JSON: CustomStringConvertible {
 }
 
 extension JSON: ValueConvertible {
-    public var databaseValue: Value {
+    public var databaseValue: HoieDatabaseClient.Value {
         return .json(self)
     }
 }

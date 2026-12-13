@@ -262,6 +262,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoie-database-wasm"
+version = "0.1.7"
+dependencies = [
+ "hoie-database-frames",
+ "tokio",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

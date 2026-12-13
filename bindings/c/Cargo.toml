@@ -1,6 +1,6 @@
 [package]
 name = "hoie-database-c"
-description = "The library of the database held in the application's process, for C and every language that calls C: Go, Java, C#, Swift and C++"
+description = "The library of the database held in the application's process, for C and every language that calls C: Go, C#, Swift and C++"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

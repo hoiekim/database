@@ -6,7 +6,7 @@
 # is in neither the server's lock file nor its image.
 [workspace]
 resolver = "2"
-members = ["c", "frames", "java", "node", "python"]
+members = ["c", "frames", "java", "node", "python", "wasm"]
 
 [workspace.package]
 version = "0.1.7"

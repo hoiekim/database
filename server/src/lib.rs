@@ -7,6 +7,11 @@
 //! A connection's transaction lives in its session between requests and
 //! is rolled back if the connection ends first.
 
+// Built for WebAssembly, which has no sockets, the parts for listening,
+// for sessions over sockets and for the access checks that go with them
+// are unused: the database is held in the process there (bindings/wasm).
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+
 mod access;
 #[cfg(feature = "cluster")]
 pub mod cluster;
@@ -32,8 +37,25 @@ use database_engine::db::Options;
 use database_engine::engine::{Engine, EngineOptions};
 use database_engine::store::Limits;
 use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
+
+/// Runs `f`, which waits on the disk or on another thread, where it holds
+/// up no task: on a thread of the runtime's pool for such work. Built for
+/// WebAssembly there are no threads for that pool, and the runtime has
+/// one thread: `f` then runs as a task of its own on it, and holds it
+/// until it is done, which is all the waiting there can be.
+pub(crate) fn spawn_blocking<F, T>(f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(not(target_family = "wasm"))]
+    return tokio::task::spawn_blocking(f);
+    #[cfg(target_family = "wasm")]
+    return tokio::spawn(async move { f() });
+}
 
 pub use access::sha256;
 pub use database_client::*;
@@ -290,7 +312,7 @@ impl State {
         }
         let dir = config.data_dir.clone();
         // Recovery reads and writes files: keep it off the async threads.
-        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
+        let engine = crate::spawn_blocking(move || Engine::open(&dir, options)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.to_string()))?;
         let access = access::Access::load(&config.data_dir)?;
         #[cfg(feature = "tls")]
         let tls = match &config.tls {
@@ -416,7 +438,7 @@ fn tidy_every(state: &Arc<State>, stopping: &watch::Receiver<bool>, every: Durat
             let Some(now) = requests() else { return };
             if now != seen {
                 seen = now;
-                let _ = tokio::task::spawn_blocking(memory::trim).await;
+                let _ = crate::spawn_blocking(memory::trim).await;
                 continue;
             }
             // Nothing was asked since the last look, and what was free
@@ -460,7 +482,9 @@ impl Drop for Serving {
     }
 }
 
-/// A running server.
+/// A running server. (Built for WebAssembly, there is none: nothing can
+/// listen there, and the database is held in the process.)
+#[cfg(not(target_family = "wasm"))]
 pub struct Server {
     addr: SocketAddr,
     socket: Option<PathBuf>,
@@ -472,6 +496,7 @@ pub struct Server {
 }
 
 /// Serves one accepted connection on a task of its own.
+#[cfg(not(target_family = "wasm"))]
 fn connect<R, W>(state: &Arc<State>, stopping: &watch::Receiver<bool>, reader: R, writer: W)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -558,6 +583,7 @@ fn bind_socket(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     tokio::net::UnixListener::bind(path)
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Server {
     /// Opens the data directory, recovers every database in it, and
     /// starts accepting connections.
@@ -584,7 +610,7 @@ impl Server {
         #[cfg(feature = "cluster")]
         if state.cluster.is_some() {
             let beginning = state.clone();
-            tokio::task::spawn_blocking(move || cluster::begin(&beginning)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.message))?;
+            crate::spawn_blocking(move || cluster::begin(&beginning)).await.map_err(std::io::Error::other)?.map_err(|e| std::io::Error::other(e.message))?;
         }
         let (stop, stopping) = watch::channel(false);
         let mut tasks = vec![tidy(&state, &stopping)];
@@ -670,10 +696,11 @@ impl Server {
         #[cfg(feature = "cluster")]
         cluster::end(&self.state).await;
         let state = self.state.clone();
-        let _ = tokio::task::spawn_blocking(move || state.engine.checkpoint_all()).await;
+        let _ = crate::spawn_blocking(move || state.engine.checkpoint_all()).await;
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
