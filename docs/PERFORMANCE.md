@@ -2956,8 +2956,15 @@ a runner where other workloads strayed as far). The full-text search
 and the contended transfer, wider against the base, need no wider band:
 the same code kept the search's rate at 0.96 or more and the transfer's
 CPU at 1.07 or less. A suite's total CPU ratio to
-its rival is put down to the runner by the target's CPU over the whole
-run against the base. Nothing else is: a breach fails where the figure
+its rival is put down to the runner only by the CPU of that suite's own
+workloads against the base, taken from the same full rounds, and only
+while the target's CPU over the whole run passes against the base too:
+the router's whole run is of the cluster's and rqlite's workloads
+together, and a cost confined to one suite's would move it by half as
+much. Where one of the suite's workloads reports no CPU, or is not run
+against the base, there is no such figure and nothing to excuse it; so
+the cluster suite's total CPU ceiling, which a first connection reports
+no CPU of its own beside, is never excused. Nothing else is: a breach fails where the figure
 against the base is outside the band, though within the base's own
 limits (listed under "Breached, and not by the runner alone"), where it
 breached, where the base held no such figure or has no band for it (a
