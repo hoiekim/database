@@ -2135,9 +2135,15 @@ impl Session {
             Admin::DropDatabase { name, if_exists } => {
                 if state.engine.database(&name).is_err() {
                     // In a cluster, a database that no server has is
-                    // dropped where it is: in the archive.
+                    // dropped where it is: in the archive; and a sharded
+                    // one is dropped shard by shard.
                     #[cfg(feature = "cluster")]
                     if state.cluster.is_some() {
+                        let (work, asked) = (state.clone(), name.clone());
+                        if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
+                            in_place(move || crate::cluster::drop_sharded(&state, &name, &record))?;
+                            return Ok(vec![Response::Ok]);
+                        }
                         let found = in_place(move || crate::cluster::drop_elsewhere(&state, &name))?;
                         return if found || if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found("no such database")) };
                     }
@@ -2177,7 +2183,9 @@ impl Session {
                 #[cfg(feature = "cluster")]
                 if let Some(cluster) = &state.cluster {
                     let all = cluster.catalog.all().map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?;
-                    return Ok(vec![Response::Names(all.into_iter().map(|(name, _)| name).collect())]);
+                    // A shard and an order are a sharded database's, which is
+                    // listed in their place.
+                    return Ok(vec![Response::Names(all.into_iter().map(|(name, _)| name).filter(|name| database_engine::engine::sharded_of(name).is_none()).collect())]);
                 }
                 Ok(vec![Response::Names(state.engine.names())])
             }
@@ -2285,8 +2293,20 @@ impl Session {
                 Box::pin(crate::cluster::detach(&state, &name)).await?;
                 Ok(vec![Response::Ok])
             }
+            #[cfg(feature = "cluster")]
+            Admin::CreateSharded { name, password, shards, if_not_exists } => {
+                if state.cluster.is_none() {
+                    return Err(DbError::invalid("a sharded database is made in a cluster: this server was started without DATABASE_CLUSTER"));
+                }
+                database_engine::engine::check_database_name(&name).map_err(|e| e.into_db())?;
+                let made = in_place(move || crate::cluster::create_sharded(&state, &name, &password, shards))?;
+                if !made && !if_not_exists {
+                    return Err(DbError::new(ErrorCode::AlreadyExists, "a database of that name exists"));
+                }
+                Ok(vec![Response::Ok])
+            }
             #[cfg(not(feature = "cluster"))]
-            Admin::Hold { .. } | Admin::Attach { .. } | Admin::Detach { .. } => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p hoie-database --features cluster`")),
+            Admin::Hold { .. } | Admin::Attach { .. } | Admin::Detach { .. } | Admin::CreateSharded { .. } => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p hoie-database --features cluster`")),
             Admin::Base { databases } => {
                 let report = in_place(move || state.engine.base_copy(&databases)).map_err(|e| e.into_db())?;
                 Ok(vec![Response::Text(report)])

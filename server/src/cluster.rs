@@ -72,6 +72,16 @@ pub struct Record {
     /// The server that had it last and kept its file, when no server
     /// has it: that one has it back at once, and is asked first.
     pub last: String,
+    /// For a sharded database, the number of low bits of the hash of a
+    /// shard key that each of its shards holds the keys of: one entry
+    /// for each shard, in the order of their numbers (`docs/SCALING.md`,
+    /// section 1). Empty for a database that is not sharded. A sharded
+    /// database has no files of its own: its shards and its order are
+    /// databases, each with a record of its own.
+    pub shards: Vec<u8>,
+    /// For a sharded database, the version of its shard map: one more
+    /// with each change of it.
+    pub map: u64,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -88,7 +98,16 @@ impl Record {
         for (role, secret) in &self.roles {
             text.push_str(&format!("role {role} {}\n", hex(secret)));
         }
+        if !self.shards.is_empty() {
+            let bits: Vec<String> = self.shards.iter().map(u8::to_string).collect();
+            text.push_str(&format!("shards {}\nmap {}\n", bits.join(","), self.map));
+        }
         text
+    }
+
+    /// Whether this is the record of a sharded database.
+    pub fn sharded(&self) -> bool {
+        !self.shards.is_empty()
     }
 
     fn parse(epoch: u64, text: &str) -> Option<Record> {
@@ -109,6 +128,14 @@ impl Record {
                 "role" => {
                     let (role, secret) = value.split_once(' ')?;
                     record.roles.push((role.to_string(), unhex(secret)?));
+                    continue;
+                }
+                "shards" => {
+                    record.shards = value.split(',').map(|bits| bits.parse::<u8>().ok().filter(|bits| *bits < 32)).collect::<Option<Vec<u8>>>()?;
+                    continue;
+                }
+                "map" => {
+                    record.map = value.parse().ok()?;
                     continue;
                 }
                 // What a later build wrote, and this one does not need.
@@ -261,7 +288,7 @@ impl Catalog {
     /// database was dropped. `None` if the name was never used.
     pub fn newest(&self, name: &str) -> io::Result<Option<Record>> {
         // A name that could not be a database's is no path to look at.
-        if database_engine::engine::check_database_name(name).is_err() {
+        if database_engine::engine::check_stored_name(name).is_err() {
             return Ok(None);
         }
         // Read again if the newest record went between the listing and
@@ -541,11 +568,14 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     // A name that could be no database's, or the name of one that is
     // here: the greeting is answered as on any server. Nothing is kept
     // or waited for on the word of a peer that has proved nothing.
-    if name.is_empty() || database_engine::engine::check_database_name(name).is_err() || state.engine.database(name).is_ok() {
+    if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || state.engine.database(name).is_ok() {
         return Ok(());
     }
     let (catalog, known) = (cluster.catalog.clone(), name.to_string());
     let Some(record) = blocking(move || catalog.read(&known)).await?.map_err(io_error)? else { return Ok(()) };
+    if record.sharded() {
+        return Err(sharded(name));
+    }
     // Before a turn is taken, a record written or anything read from
     // the archive: the password, against what the record holds of it.
     let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
@@ -559,6 +589,12 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     attach(state, name, true, false).await
 }
 
+/// What a connection to a sharded database's own name is told, while no
+/// server answers for one: a client reaches it through its shards.
+fn sharded(name: &str) -> DbError {
+    DbError::invalid(format!("{name:?} is a sharded database, reached through its shards ({:?} and on)", database_engine::engine::shard_name(name, 0)))
+}
+
 fn denied() -> DbError {
     DbError::new(ErrorCode::AccessDenied, "no such database, or the wrong password")
 }
@@ -570,7 +606,7 @@ fn denied() -> DbError {
 /// server.
 pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force: bool) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
-    if database_engine::engine::check_database_name(name).is_err() {
+    if database_engine::engine::check_stored_name(name).is_err() {
         return Err(DbError::not_found(format!("no database {name:?}")));
     }
     let _turn = cluster.turn(name).await;
@@ -589,6 +625,10 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         let mut record = None;
         for _ in 0..16 {
             let Some(now) = cluster.catalog.read(&name).map_err(io_error)? else { return Err(unknown()) };
+            // A sharded database has no files of its own to take up.
+            if now.sharded() {
+                return Err(sharded(&name));
+            }
             if now.node == cluster.node {
                 record = Some(now);
                 break;
@@ -657,7 +697,7 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
 /// are answered `Unavailable` at their next request, and connect again.
 pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
-    if database_engine::engine::check_database_name(name).is_err() {
+    if database_engine::engine::check_stored_name(name).is_err() {
         return Err(DbError::not_found(format!("no database {name:?}")));
     }
     let _turn = cluster.turn(name).await;
@@ -712,7 +752,7 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
     }
     match cluster.catalog.read(name).map_err(io_error)? {
         Some(now) if now.node == cluster.node => {
-            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() } };
+            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() }, shards: Vec::new(), map: 0 };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -808,7 +848,7 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
     let note = state.access.lock().unwrap().note(name);
     let roles = roles_of(&db);
     let now = cluster.catalog.newest(name).map_err(io_error)?;
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new() };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0 };
     // The one here is not the cluster's: it goes. If it carries on the
     // history the cluster's record names (this server was away while
     // the database was taken from it, and nobody has restored it
@@ -859,8 +899,86 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new() };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0 };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
+}
+
+/// The most shards a sharded database is made with.
+pub const MOST_SHARDS: u32 = 1024;
+
+/// Makes the sharded database `name` of `shards` shards on this server:
+/// its record, which holds the shard map, then each shard and the order,
+/// databases under names no client can give, with the database's
+/// password. False if a database of that name exists. What was made is
+/// undone if any of it cannot be.
+pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, shards: u32) -> DbResult<bool> {
+    use database_engine::engine::{order_name, shard_name};
+    if !shards.is_power_of_two() || shards > MOST_SHARDS {
+        return Err(DbError::invalid(format!("a sharded database has a power of two of shards, from 1 to {MOST_SHARDS}: not {shards}")));
+    }
+    let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
+    let cluster = state.cluster.as_ref().unwrap();
+    let now = cluster.catalog.newest(name).map_err(io_error)?;
+    if now.as_ref().is_some_and(|now| !now.dropped) {
+        return Ok(false);
+    }
+    let bits = shards.trailing_zeros() as u8;
+    let record = Record { note, shards: vec![bits; shards as usize], map: 1, ..Record::default() };
+    if !cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &record).map_err(io_error)? {
+        return Ok(false);
+    }
+    let parts: Vec<String> = (0..shards).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    let mut made = Vec::new();
+    let outcome = (|| {
+        for part in &parts {
+            if !claim(state, part)? {
+                return Err(DbError::new(ErrorCode::AlreadyExists, format!("{part:?} is taken: a sharded database of this name was not wholly dropped")));
+            }
+            made.push(part.clone());
+            state.engine.create_shard(part).map_err(|e| e.into_db())?;
+            state.access.lock().unwrap().set(part, password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+        }
+        note_local(state)
+    })();
+    if let Err(e) = outcome {
+        for part in made.iter().rev() {
+            let _ = state.engine.drop_database(part);
+            let _ = state.access.lock().unwrap().remove(part);
+            let _ = forget(state, part);
+        }
+        let _ = forget(state, name);
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// The record of `name` if it is a sharded database's.
+pub(crate) fn sharded_record(state: &Arc<State>, name: &str) -> DbResult<Option<Record>> {
+    let cluster = state.cluster.as_ref().unwrap();
+    Ok(cluster.catalog.read(name).map_err(io_error)?.filter(Record::sharded))
+}
+
+/// Drops a sharded database: each of its shards and its order where they
+/// are, here or in the archive, then its record. A part another server
+/// has is that server's to drop: the request is refused, and what was
+/// dropped of the parts stays dropped, so that asking again finishes it.
+pub(crate) fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResult<()> {
+    use database_engine::engine::{order_name, shard_name};
+    let parts = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]);
+    for part in parts {
+        if state.engine.database(&part).is_ok() {
+            state.engine.drop_database(&part).map_err(|e| e.into_db())?;
+            state.access.lock().unwrap().remove(&part).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+            forget(state, &part)?;
+        } else {
+            drop_elsewhere(state, &part)?;
+        }
+    }
+    let cluster = state.cluster.as_ref().unwrap();
+    if !cluster.catalog.swap(name, record.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
+        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing: try again")));
+    }
+    Ok(())
 }
 
 /// Says that a database is no more.

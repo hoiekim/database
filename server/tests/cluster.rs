@@ -831,3 +831,56 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     }
     Ok(())
 }
+
+// A sharded database (docs/SCALING.md, section 1): its shards and its
+// order are databases of the cluster under names no client can give, and
+// it is made, listed and dropped as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let admin = admin(&router).await;
+    for refused in [0, 3, 2048] {
+        assert_eq!(admin.admin().create_sharded_database("shop", PASSWORD, refused).await.unwrap_err().code, ErrorCode::InvalidRequest, "{refused} shards");
+    }
+    admin.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    admin.admin().create_sharded_database_if_not_exists("shop", PASSWORD, 4).await?;
+    assert_eq!(admin.admin().create_sharded_database("shop", PASSWORD, 4).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    assert_eq!(admin.admin().create_database("shop", PASSWORD).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    let record = catalog.read("shop").unwrap().expect("its record");
+    assert_eq!((record.shards.as_slice(), record.map), (&[2u8, 2, 2, 2][..], 1), "four shards of two bits each, map version 1");
+    assert_eq!(admin.admin().list_databases().await?, ["shop"], "listed once, its shards not");
+
+    // Each shard, and the order, is a database with the database's
+    // password, reached through the router as any is.
+    for part in ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"] {
+        assert!(catalog.read(part).unwrap().is_some(), "{part} has a record");
+        let db = Client::connect_url(&url(&router, part)).await?;
+        db.create_table(events()).await?;
+        db.insert(Insert::into("events").set("id", 1)).await?;
+        assert_eq!(ids(&db).await?, BTreeSet::from([1]), "{part}");
+        let wrong = Client::connect_url(&format!("database://{part}:wrong@{}", router.addr())).await;
+        assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{part} with the wrong password");
+    }
+    // Its own name is no database to connect to: what answers it comes
+    // later, and until then the refusal says where its data are.
+    let refused = Client::connect_url(&url(&router, "shop")).await.err().expect("refused");
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("\"shop--0\""), "{}", refused.message);
+    // No client makes a database of a shard's name.
+    assert_eq!(admin.admin().create_database("other--0", PASSWORD).await.unwrap_err().code, ErrorCode::InvalidRequest);
+
+    // Dropped, all of it goes; made again, it is new.
+    admin.admin().drop_database("shop").await?;
+    for name in ["shop", "shop--0", "shop--3", "shop--order"] {
+        assert!(catalog.read(name).unwrap().is_none(), "{name} is dropped");
+    }
+    assert!(admin.admin().list_databases().await?.is_empty());
+    admin.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    assert!(catalog.read("shop--2").unwrap().is_none(), "two shards now");
+    let shard = Client::connect_url(&url(&router, "shop--1")).await?;
+    assert!(shard.describe().await?.is_empty(), "a shard made again holds nothing of before");
+    Ok(())
+}

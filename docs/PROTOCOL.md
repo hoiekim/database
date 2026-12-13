@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 9.
+  (see "Versions"). A server answers versions 2 to 10.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -155,7 +155,7 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 9, whatever the client said;
+Hello: version u32, server str        the server's own version, 10, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
@@ -989,6 +989,7 @@ database's own password is answered `AccessDenied`.
 | 21 | Hold | `name str` | `Ok`. From version 9 (see "Holding a database") |
 | 22 | Attach | `name str, force bool` | `Ok`. From version 9 (see "A cluster") |
 | 23 | Detach | `name str` | `Ok`. From version 9 |
+| 24 | CreateSharded | `name str, password str, shards varint, if_not_exists bool` | `Ok`. From version 10 (see "A cluster") |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1043,6 +1044,23 @@ restarts holds nothing, and its connections are gone too.
   files are removed. `Ok` once the cluster's record says no server
   has it. `NotFound` if the server does not have it. Connections to
   it are answered `Unavailable` from then on.
+
+`CreateSharded` makes a sharded database (`SCALING.md`): `shards`
+shards, a power of two from 1 to 1024, each a database of the cluster
+named `<name>--<n>` for `n` from 0, and the order its transactions
+across shards go through, `<name>--order`, each with the database's
+password. They are made on the server asked. Two dashes are no name a
+client can give, so `CreateDatabase` refuses such a name with
+`InvalidRequest`, and `ListDatabases` lists a sharded database once, by
+its own name. A connection to a shard or to the order is one to a
+database as any other. A greeting for the sharded database's own name is
+answered `InvalidRequest`, naming its first shard: nothing answers for
+the database as a whole yet. `DropDatabase` of it drops every shard and
+the order, each where it is; if another server has one, it is refused
+as for any database another server has, and asked again finishes it.
+`AlreadyExists` if the name is taken and not `if_not_exists`;
+`InvalidRequest` for a count of shards that is not a power of two from
+1 to 1024, and from a server that is not one of a cluster.
 
 A cluster needs nothing else of the protocol. A greeting for a
 database that the server asked does not have, and that the cluster's
@@ -1250,9 +1268,10 @@ takes nothing away:
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
+| 10 | The admin request `CreateSharded` (24) |
 
-**What the server does today.** It speaks versions 2 to 9. It answers a
-`Hello` that names a version in that range with its own, 9, and refuses
+**What the server does today.** It speaks versions 2 to 10. It answers a
+`Hello` that names a version in that range with its own, 10, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
 the client greeted with, with two differences: to a client that greeted
@@ -1269,8 +1288,8 @@ those after it:
   sends at least 3, one that sends `Explain` at least 4, one that
   reads `keep_start` at least 5, one that sends the requests about
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
-  `Archive` or `Recover` 8, and one that sends `Hold`, `Attach` or
-  `Detach` 9.
+  `Archive` or `Recover` 8, one that sends `Hold`, `Attach` or
+  `Detach` 9, and one that sends `CreateSharded` 10.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1321,6 +1340,12 @@ reads. A server built without its `cluster` feature reads all three
 and answers each `InvalidRequest`, saying so. What such a client may now
 be told is not new to it: `Unavailable`, which every version has, for a
 write to a database that is being moved.
+
+**Version 10** adds one admin request, `CreateSharded`, and changes
+nothing a client of an earlier version sends or reads. A server built
+without its `cluster` feature reads it and answers `InvalidRequest`,
+saying so. A client of any version may connect to a shard or to an
+order by its name, which is a database's like any other.
 
 **What a client does with what it does not know:**
 
@@ -1576,4 +1601,18 @@ e8 07                 timeout_ms: 1000
 01                    table: present
 06 6f 72 64 65 72 73    "orders"
 03                    rights: read (1) and insert (2)
+```
+
+## A request of version 10, byte by byte
+
+A database named `shop` of 64 shards, made unless it exists:
+
+```text
+e8 07           timeout_ms: 1000
+12              Admin
+18              CreateSharded
+04 73 68 6f 70  name: "shop"
+02 70 77        password: "pw"
+40              shards: 64
+01              if_not_exists: true
 ```

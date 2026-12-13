@@ -1639,14 +1639,30 @@ counts what it gave each server in the last ten seconds
 (`Recent`): several databases woken in a row do not all go to the
 server that had fewest when the first was.
 
+**A sharded database is databases, and a record that names them.**
+`SCALING.md` splits a database over several servers into shards, each a
+database with one writer. The first of it built is the shape: a record
+in the catalog for the sharded database, with no files and no server of
+its own, holding its shard map (how many low bits of a key's hash each
+shard holds, and a version); and for each shard, and for the order its
+transactions across shards will go through, a database of the cluster
+under a name no client can give (`<name>--<n>`, `<name>--order`: two
+dashes, which `check_database_name` refuses and `check_stored_name`
+lets the engine keep in a cluster build). So a shard is placed, woken,
+let go, archived and moved as any database is, with no code of its own
+for any of it. The record is made first, so that of two servers asked
+for the same name one makes it, and a part that cannot be made undoes
+the rest. Nothing yet answers for the sharded database as a whole: a
+greeting for its name is refused, and the router gives it to no server.
+
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing: that is replication, and with it a
 cluster could let a dead server's databases go to another at once.
 Pages read from the archive as they are needed, which would make
-waking a large database cheap. Load-aware placement. `SCALING.md`
-proposes all three, with a database split over several servers and
-transactions across them, for a cluster that holds more than one
-server can; none of it is built.
+waking a large database cheap. Load-aware placement. Tables split by
+key over a sharded database's shards, and transactions across them.
+`SCALING.md` proposes all of these, for a cluster that holds more than
+one server can; of them, only the sharded database's shape is built.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 

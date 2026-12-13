@@ -129,7 +129,7 @@ pub fn history_name(name: &str, uuid: &[u8; 16]) -> String {
 /// The name and uuid a history's directory is named by.
 pub fn parse_history(history: &str) -> Option<(&str, [u8; 16])> {
     let (name, hex) = history.rsplit_once('.')?;
-    if hex.len() != 32 || !hex.is_ascii() || crate::engine::check_database_name(name).is_err() {
+    if hex.len() != 32 || !hex.is_ascii() || crate::engine::check_stored_name(name).is_err() {
         return None;
     }
     let mut uuid = [0u8; 16];

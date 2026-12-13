@@ -34,6 +34,7 @@
 //! database attach <name> [--force]     have a database of the cluster on this server
 //! database detach <name>               let a database go from this server, to the cluster's archive
 //! database where                       every database of the cluster, and the server that has it
+//! database create --shards <n> <name>  a database split into n shards: shop--0 and on, and shop--order
 //! ```
 //!
 //! `serve` reads its settings from the environment:
@@ -283,9 +284,23 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         "ping" => admin().await?.ping().await.map_err(text),
         "create" => {
             let if_not_exists = take_flag(&mut args, "--if-not-exists");
+            let shards = take_option(&mut args, "--shards");
             let password = new_password(&mut args)?;
-            let name = one_name(&args, "create [--if-not-exists] <name>")?;
+            let name = one_name(&args, "create [--if-not-exists] [--shards <n>] <name>")?;
             let client = admin().await?;
+            if let Some(shards) = shards {
+                #[cfg(feature = "cluster")]
+                {
+                    let shards: u32 = shards.parse().map_err(|_| format!("--shards {shards}: a number of shards, a power of two"))?;
+                    return if if_not_exists {
+                        client.admin().create_sharded_database_if_not_exists(&name, &password, shards).await.map_err(text)
+                    } else {
+                        client.admin().create_sharded_database(&name, &password, shards).await.map_err(text)
+                    };
+                }
+                #[cfg(not(feature = "cluster"))]
+                return Err(format!("--shards {shards}: a sharded database is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster"));
+            }
             if if_not_exists {
                 client.admin().create_database_if_not_exists(&name, &password).await.map_err(text)
             } else {
@@ -448,6 +463,10 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
             let catalog = hoie_database::cluster::Catalog::at(std::path::Path::new(&cluster), None).map_err(|e| e.to_string())?;
             for (name, record) in catalog.all().map_err(|e| e.to_string())? {
+                if record.sharded() {
+                    println!("{name}\tsharded, {} shards, map version {}", record.shards.len(), record.map);
+                    continue;
+                }
                 match (record.node.is_empty(), record.loaded) {
                     (true, _) => println!("{name}\tin the archive"),
                     (false, true) => println!("{name}\t{}", record.node),
@@ -458,7 +477,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         }
         #[cfg(not(feature = "cluster"))]
         "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
-        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
+        _ => Err("usage: database serve | ping | create [--shards <n>] <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }
 

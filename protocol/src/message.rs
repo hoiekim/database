@@ -23,8 +23,8 @@ use crate::value::Value;
 /// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
 /// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
-/// `Admin::Attach`, `Admin::Detach`).
-pub const PROTOCOL_VERSION: u32 = 9;
+/// `Admin::Attach`, `Admin::Detach`; version 10: `Admin::CreateSharded`).
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// From this version a client may send the requests that make, change
 /// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting
@@ -271,6 +271,11 @@ pub enum Admin {
     /// from here, with all of it in the archive, for whichever server
     /// is next asked for it.
     Detach { name: String },
+    /// To a server that is one of a cluster: makes a database split into
+    /// `shards` shards, a power of two, each a database of its own with
+    /// the database's password, and the order its transactions across
+    /// shards go through (`docs/SCALING.md`). From version 10.
+    CreateSharded { name: String, password: String, shards: u32, if_not_exists: bool },
 }
 
 /// A moment of a database's history: what `Admin::Recover` restores.
@@ -676,6 +681,13 @@ fn put_admin(w: &mut Writer, admin: &Admin) {
             w.u8(23);
             w.str(name);
         }
+        Admin::CreateSharded { name, password, shards, if_not_exists } => {
+            w.u8(24);
+            w.str(name);
+            w.str(password);
+            w.varint(u64::from(*shards));
+            w.bool(*if_not_exists);
+        }
     }
 }
 
@@ -721,6 +733,12 @@ fn get_admin(r: &mut Reader) -> DbResult<Admin> {
         21 => Admin::Hold { name: r.str()? },
         22 => Admin::Attach { name: r.str()?, force: r.bool()? },
         23 => Admin::Detach { name: r.str()? },
+        24 => Admin::CreateSharded {
+            name: r.str()?,
+            password: r.str()?,
+            shards: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a sharded database of more shards than a u32 counts"))?,
+            if_not_exists: r.bool()?,
+        },
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown admin request")),
     })
 }
@@ -1020,6 +1038,7 @@ mod tests {
             Request::Admin(Admin::Hold { name: "shop".into() }),
             Request::Admin(Admin::Attach { name: "shop".into(), force: true }),
             Request::Admin(Admin::Detach { name: "shop".into() }),
+            Request::Admin(Admin::CreateSharded { name: "shop".into(), password: "pw".into(), shards: 64, if_not_exists: true }),
             Request::Prepared { id: 7, statement: Some(Arc::new(Request::Query(Query::table("t").key([param(0)]).filter(col("a").lt(param(1)))))), params: vec![Value::Int(1), Value::Text("x".into())] },
             Request::Prepared { id: u64::MAX, statement: None, params: Vec::new() },
             Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 30_000, statement: Box::new(Request::Query(sample_query())) },
@@ -1049,6 +1068,18 @@ mod tests {
         let mut bad = bytes;
         *bad.last_mut().unwrap() = 0x23;
         assert!(decode_request(&bad).is_err());
+    }
+
+    #[test]
+    fn a_sharded_database_is_asked_for_in_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "A request of version 10, byte by byte".
+        let create = Request::Admin(Admin::CreateSharded { name: "shop".into(), password: "pw".into(), shards: 64, if_not_exists: true });
+        let bytes = [0xe8, 0x07, 0x12, 0x18, 0x04, b's', b'h', b'o', b'p', 0x02, b'p', b'w', 0x40, 0x01];
+        assert_eq!(encode_request(&create, 1000), bytes);
+        // A count of shards past what a u32 holds is refused, not cut.
+        let mut large = bytes[..12].to_vec();
+        large.extend([0xff, 0xff, 0xff, 0xff, 0x7f, 0x01]);
+        assert!(decode_request(&large).is_err());
     }
 
     #[test]

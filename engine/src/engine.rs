@@ -348,6 +348,45 @@ pub fn check_database_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What stands between a sharded database's name and the number of one
+/// of its shards, or the word for its order: `shop--3`, `shop--order`.
+/// Two dashes are no name a client can give (`check_database_name`), so
+/// no database a client makes can be taken for a shard.
+#[cfg(feature = "cluster")]
+pub const SHARD_SEPARATOR: &str = "--";
+
+/// The name of shard `n` of the sharded database `database`.
+#[cfg(feature = "cluster")]
+pub fn shard_name(database: &str, n: u32) -> String {
+    format!("{database}{SHARD_SEPARATOR}{n}")
+}
+
+/// The name of the order of the sharded database `database`.
+#[cfg(feature = "cluster")]
+pub fn order_name(database: &str) -> String {
+    format!("{database}{SHARD_SEPARATOR}order")
+}
+
+/// The sharded database a shard's or an order's name is of, if it is
+/// one's: the name before the separator, followed by a number with no
+/// leading zero, or by `order`.
+#[cfg(feature = "cluster")]
+pub fn sharded_of(name: &str) -> Option<&str> {
+    let (database, rest) = name.split_once(SHARD_SEPARATOR)?;
+    let shard = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && (rest == "0" || !rest.starts_with('0')) && rest.len() <= 9;
+    (check_database_name(database).is_ok() && (shard || rest == "order")).then_some(database)
+}
+
+/// Whether a database can be kept under `name`: a name a client can give,
+/// and in a cluster also a shard's or an order's (`sharded_of`).
+pub fn check_stored_name(name: &str) -> Result<()> {
+    #[cfg(feature = "cluster")]
+    if sharded_of(name).is_some() {
+        return Ok(());
+    }
+    check_database_name(name)
+}
+
 impl Engine {
     /// Opens the databases in a directory on disk, creating the directory
     /// if need be and recovering each database.
@@ -405,7 +444,7 @@ impl Engine {
         }
         for file in vfs.list(dir)? {
             if let Some(name) = file.strip_suffix(".db") {
-                if check_database_name(name).is_ok() {
+                if check_stored_name(name).is_ok() {
                     let id = inner.next_store.fetch_add(1, Ordering::Relaxed);
                     let db = inner.adopt(Database::open(vfs.clone(), dir, name, inner.cache.clone(), id, inner.options_for(name))?);
                     inner.databases().insert(name.to_string(), db);
@@ -531,6 +570,16 @@ impl Engine {
         self.create_database_unchecked(name)
     }
 
+    /// Creates a shard of a sharded database, or its order: a database
+    /// under a name no client can give (`sharded_of`).
+    #[cfg(feature = "cluster")]
+    pub fn create_shard(&self, name: &str) -> Result<Arc<Database>> {
+        if sharded_of(name).is_none() {
+            return Err(Error::Db(DbError::invalid(format!("{name:?} is not the name of a shard or an order"))));
+        }
+        self.create_database_unchecked(name)
+    }
+
     /// Creates a database under a name clients cannot use.
     pub(crate) fn create_database_unchecked(&self, name: &str) -> Result<Arc<Database>> {
         let mut dbs = self.inner.databases();
@@ -627,7 +676,7 @@ impl Engine {
     /// server has had it since. False if no file was kept.
     #[cfg(feature = "cluster")]
     pub fn resume_database(&self, name: &str) -> Result<bool> {
-        check_database_name(name)?;
+        check_stored_name(name)?;
         let _one = self.inner.recovering.lock().unwrap();
         let kept = format!("{name}{ASLEEP}");
         if !self.inner.vfs.exists(&data_path(&self.inner.dir, &kept)) {
@@ -811,7 +860,7 @@ impl Engine {
     /// where the next says it ended.
     pub fn recover_database(&self, from: &str, to: Moment, target: &str, replace: bool) -> Result<String> {
         let archive = self.archive()?.clone();
-        check_database_name(target)?;
+        check_stored_name(target)?;
         let _one = self.inner.recovering.lock().unwrap();
         let mut histories = self.histories(from)?;
         if histories.len() > 1 {
@@ -1061,6 +1110,24 @@ impl std::fmt::Display for Restored {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_shard_s_name_is_one_no_client_can_give_and_names_its_database() {
+        assert_eq!(super::shard_name("shop", 12), "shop--12");
+        assert_eq!(super::order_name("shop"), "shop--order");
+        for (name, of) in [("shop--0", Some("shop")), ("shop--12", Some("shop")), ("shop--order", Some("shop")), ("my-shop--3", Some("my-shop"))] {
+            assert_eq!(super::sharded_of(name), of, "{name}");
+            assert!(super::check_stored_name(name).is_ok(), "{name}");
+            assert!(super::check_database_name(name).is_err(), "{name} is no name a client gives");
+        }
+        // The engine's own names, and shards' that are not well formed.
+        for name in ["shop--creating", "shop--asleep", "shop--0--creating", "shop--01", "shop--", "--0", "shop--1234567890", "Shop--0", "shop--orders"] {
+            assert_eq!(super::sharded_of(name), None, "{name}");
+            assert!(super::check_stored_name(name).is_err(), "{name}");
+        }
+        assert!(super::check_stored_name("shop").is_ok());
+    }
+
     use super::*;
     use crate::vfs::MemVfs;
     use database_protocol::expr::col;

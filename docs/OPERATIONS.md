@@ -35,6 +35,7 @@ database route                       run a cluster's router
 database attach <name> [--force]     have a database of the cluster on this server
 database detach <name>               let one go from this server, to the cluster's archive
 database where                       every database of the cluster, and where it is
+database create --shards <n> <name>  a database split into n shards (see "A sharded database")
 ```
 
 ## The server
@@ -474,6 +475,31 @@ brought in.
 its connections are told `Unavailable` at their next request, connect
 again, and it wakes on the server with the fewest. That is also how
 one is moved off a busy server by hand.
+
+### A sharded database
+
+`SCALING.md` designs a database split over several servers, and its
+first part is built: a database can be made of shards.
+
+```sh
+database create --shards 4 shop   # shop--0 to shop--3, and shop--order
+```
+
+The number is a power of two, from 1 to 1024. Each shard, and the order
+its transactions across shards are to go through, is a database of the
+cluster under a name no client can give, `<name>--<n>` and
+`<name>--order`, with the database's password; all are made on the
+server asked, and from there each goes and comes as any database does
+(`detach` moves one). `database where` shows the sharded database with
+its count of shards and the version of its shard map, and each part
+where it is; `database list` shows the sharded database once. `database
+drop shop` drops every part, each where it is: one that another server
+has is refused as for any database, and the drop is asked again there.
+
+What is not built yet: a table split by key over the shards, and
+anything that answers for the database as a whole. A connection to
+`shop` itself is refused, naming its first shard; a client reaches each
+shard by its own name, as a database.
 
 ### What an application sees
 

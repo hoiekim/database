@@ -1115,6 +1115,20 @@ impl Admin<'_> {
         ok(self.call(AdminRequest::Detach { name: name.into() }).await?)
     }
 
+    /// Asks a server of a cluster to make a database split into `shards`
+    /// shards, a power of two: each a database of its own with this
+    /// password, on that server until the cluster moves them
+    /// (`docs/SCALING.md`).
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_database(&self, name: &str, password: &str, shards: u32) -> DbResult<()> {
+        ok(self.call(AdminRequest::CreateSharded { name: name.into(), password: password.into(), shards, if_not_exists: false }).await?)
+    }
+
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_database_if_not_exists(&self, name: &str, password: &str, shards: u32) -> DbResult<()> {
+        ok(self.call(AdminRequest::CreateSharded { name: name.into(), password: password.into(), shards, if_not_exists: true }).await?)
+    }
+
     /// Writes a dump of the named databases, or of all of them when none
     /// is named, to `out`. The dump is each database as of one moment,
     /// taken without stopping writers. Returns the bytes written.

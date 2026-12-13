@@ -166,6 +166,10 @@ async fn opening(stream: &mut TcpStream) -> io::Result<Opening> {
 fn placed(catalog: &Catalog, name: &str, not: &[String], recent: &Recent) -> io::Result<Option<String>> {
     for _ in 0..16 {
         let Some(now) = catalog.read(name)? else { return Ok(None) };
+        // A sharded database is given to no server: any answers for it.
+        if now.sharded() {
+            return Ok(None);
+        }
         if !now.node.is_empty() && (now.loaded || !not.contains(&now.node)) {
             return Ok(Some(now.node));
         }
