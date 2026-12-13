@@ -2797,6 +2797,93 @@ times Postgres's. Neither was looked into further here.
 - **Limits in `bench/thresholds.json`**, once runs on those machines
   have shown how much the figures move.
 
+### Transactions across shards: what the order costs a shard
+
+Before any of phase 1 was built, `bench --order` (`bench/src/order.rs`)
+measured section 5 of `SCALING.md` on a model of it made of the
+engine: four shards, each a database with one writer whose jobs run one
+after another as the write turn does and share their syncs, and an order
+that is a database too. Clients send transfers: on one shard, a
+transaction of its own; across two, an entry of the order, whose part
+on each shard runs at its place, is voted on and decided as section 5
+says. Messages between servers are held 250 µs one way; everything runs
+on the 4-core machine of "Against rqlite", on one disk. Each figure is
+the commit rate a shard keeps against the same run with nothing across
+shards, from 512 clients, enough that the shards and not the waiting
+clients set the rate; two runs, which agreed to within a tenth. A
+transaction writes 24 rows, as a New-Order about does.
+
+```sh
+BENCH_ORDER_WRITES=24 BENCH_ORDER_HOP_US=250 target/release/bench --order
+```
+
+| How a shard runs its part of an entry | 1% across | 5% | 11% (TPC-C's) | 25% |
+|---|---:|---:|---:|---:|
+| Holding its turn until the outcome, as first written | 0.75 | 0.60 | **0.46** | 0.28 |
+| The same, entries ahead of the commits waiting for the turn | 0.94 | 0.74 | 0.50 | 0.28 |
+| The same, and votes grouped and sent before their sync | 1.00 | 0.84 | 0.62 | 0.38 |
+| **Letting the turn go while the votes are awaited** | 1.03 | 0.93 | **0.87** | 0.75 |
+| With no votes at all | 0.96 | 0.93 | 0.93 | 0.87 |
+
+Held through the vote's sync and the exchange of votes, a shard's one
+writer waits on another server for each entry, and at TPC-C's share
+that halves what it commits: nothing about the sync or the order of
+jobs brings it back, since the round trip is what is waited for. Let
+go, with the rows the part touches set aside until the outcome and the
+part run again then, it keeps nearly nine tenths. The two were also run
+in turn on one day, on a machine that ran slower that day: 0.47 held
+and 0.80 let go, from 24,145 and 25,195 transfers a second with nothing
+across. With no votes it keeps a little more again, but a vote cannot
+be left out where a part can fail on one shard and not another, which
+nearly any can; `SCALING.md` is now written to let the turn go.
+
+With transactions of two rows, each entry weighs more beside the
+commits of one shard: 0.30 held, 0.72 let go, at 11% across. And with no
+delay between servers, held: 0.45 at two rows; let go: 0.76.
+
+What the model leaves out: votes are all yes; a part's writes are
+dropped after its first run, where the engine would keep what it read
+and drew; and its servers share one machine and one disk.
+
+### TPC-C sent as batches
+
+An entry of the order is a batch: statements sent whole, run once. TPC-C
+can be sent so (`BENCH_TPCC_BATCH=1`): a New-Order takes its number
+from its district's counter and its lines' prices and texts by
+subqueries in one request, a Payment is one request once a customer
+named by last name is found, and a Delivery one request for its ten
+districts. On one server, beside the same transactions sent a statement
+at a time, Postgres and CockroachDB, on the machine above, three runs
+each taken in turn, 4 warehouses, 60 seconds:
+
+| | this server, a statement at a time | this server, as batches | Postgres 16 | CockroachDB 26.4.2 |
+|---|---:|---:|---:|---:|
+| New-Orders a minute | 36,641 (35,344–39,757) | **73,160** (68,668–80,049) | 57,726 (55,838–60,759) | 6,963 (6,765–7,040) |
+| Cores the server kept busy | 2.04 | 1.77 | 2.56 | 3.39 |
+| New-Orders a minute a busy core | 18,082 (17,308–19,327) | **41,892** (38,525–45,283) | 22,500 (22,027–23,693) | 2,052 (2,019–2,060) |
+| Most memory held | 101.4 MB | 113.2 MB | 171.7 MB | 2,153.4 MB |
+| Data files on disk | 809.1 MB | 891.7 MB | 759.8 MB | 312.0 MB, besides its ballast |
+| Consistency conditions | all hold | all hold | all hold | all hold |
+
+Sent as batches the transactions run once each in the turn, with
+nothing to run again at a commit, and the server does twice the
+New-Orders, 1.27 times Postgres's, and 2.3 times as many for each busy
+core as sent a statement at a time: 20 times CockroachDB's. Set beside
+the model above, a shard of New-Order's weight at 11% across shards
+keeps about 0.87 of that: about 36,000 New-Orders a minute a busy core,
+where the cluster's design asks for twice CockroachDB's. That is a
+projection from one machine, without copies, and not yet the run on
+several servers that phase 2 makes. The batches leave more on disk
+than the statements, which was not looked into.
+
+**What a shard costs a server at rest.** A server with databases awake
+and nothing to do, each with a table of 1,000 rows and read once, after
+the memory freed by its last request was handed back: 4.7 MB with none,
+5.7 MB with one, 6.9 MB with 16, 9.6 MB with 64 and 19.2 MB with 256,
+about 57 kB a database. A cluster's server holds a shard as a database,
+so 64 shards awake cost it about 5 MB, against CockroachDB's 398 MB at
+rest.
+
 ## Running it
 
 ```sh
@@ -2814,6 +2901,8 @@ BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this 
 ./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
 ./target/release/bench --tpcc --only ours,postgres,cockroach   # TPC-C: BENCH_TPCC_WAREHOUSES (4) and BENCH_TPCC_SECONDS (60)
 ./target/release/bench --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
+BENCH_TPCC_BATCH=1 ./target/release/bench --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
+./target/release/bench --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/order.rs
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```
