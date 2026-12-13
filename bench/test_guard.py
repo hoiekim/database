@@ -601,7 +601,7 @@ class GuardTests(unittest.TestCase):
 
     def test_against_the_base_a_lucky_round_of_this_build_carries_it(self) -> None:
         # The trade-off, pinned: one fast round of this build passes it,
-        # however slow the others (main's own fixture, which failed there).
+        # however slow the others.
         head, base, _ = self.base_runners({"w1": [700, 1500, 690]}, {"w1": [1000] * 3})
         cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -920,7 +920,7 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(rival.passed)
 
     def test_a_suites_total_cpu_is_not_excused_while_the_whole_run_is_outside_the_band(self) -> None:
-        # Review's case: the suite's workloads 1.04 of the base, its whole
+        # The suite's workloads 1.04 of the base, its whole
         # run 1.17, which the base's 1.25 ceiling passes; the rival total
         # 1.21 against 1.12. The whole run is outside the band: no excuse.
         for whole, excused in [(1.17, False), (1.10, True), (1.11, False)]:
@@ -932,6 +932,22 @@ class GuardTests(unittest.TestCase):
             )
             guard.put_down_to_runner([rival], {"sqlite": base}, self.BAND)
             self.assertEqual(rival.passed, excused, whole)
+            if not excused:
+                # Listed with the reason it is not the runner's.
+                summary = guard.format_summary([rival], "check")
+                self.assertIn("### Breached, and not by the runner alone", summary)
+                self.assertIn(f"the suite: total CPU 1.21x, limit <= 1.12x; against the base, the whole run {whole:.2f}x, outside the runner's band (<= 1.10x)", summary)
+        # The whole run within the band and the suite's workloads past the
+        # base's own ceiling: listed too.
+        rival, base = self.rival_and_base(
+            [("footprint:cpu_ratio", "Total CPU ratio", 1.21, 1.12, "<=", False)],
+            [("footprint:cpu_ratio", "Total CPU ratio", 1.04, 1.25, "<=", True)],
+            suite="sqlite",
+            suite_cpu={"sqlite": 1.30},
+        )
+        guard.put_down_to_runner([rival], {"sqlite": base}, {"max_total_cpu_ratio": 1.50})
+        self.assertFalse(rival.passed)
+        self.assertIn("against the base, this suite's workloads 1.30x, past the base's own ceiling (<= 1.25x)", guard.format_summary([rival], "check"))
 
     def test_the_cpu_of_a_suites_workloads_is_of_exactly_those_and_none_where_one_has_none(self) -> None:
         def rounds(head_cpu, base_cpu):

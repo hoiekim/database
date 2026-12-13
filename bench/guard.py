@@ -19,8 +19,9 @@ built them, in turn, and judged against the `against_base` floors and
 ceilings: a rival that is slow by a wide margin hides a change of ours that
 a ratio to it does not show. A rate there is judged by the more favourable
 of the median of its rounds and each build's fastest round (a stall of
-the disk only ever slows a round), and one the base itself measured
-further apart than `unsteady_base_spread` is the runner's.
+the disk only ever slows a round), and one that both builds measured
+further apart than `unsteady_base_spread` from round to round is the
+runner's.
 
 The base also says whose a rival's breach is. A ratio to a rival moves
 with the machine the run gets as well as with this build; a ratio to the
@@ -776,7 +777,7 @@ def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome
     """Mark each breach of a rival's limit that the base shows is not this
     build's: the same figure of the same workload (for a suite's total CPU
     ratio, the CPU of exactly that suite's workloads, `suite_cpu`, with the
-    whole run's total passing too) was held against the base in this run, passed,
+    whole run's total within the band too) was held against the base in this run, passed,
     and fell within the runner's band (`bands`, `runner_band` of
     `against_base`): this build, measured on this runner, is as the base
     was, to within what identical builds differ by on CI. A ratio to a
@@ -806,10 +807,14 @@ def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome
                 # the band.
                 own = base.suite_cpu.get(outcome.suite)
                 whole = runner_band(bands, name, check.scope, check.metric)
-                if own is None or whole is None or against.actual > whole:
+                if own is None or whole is None:
+                    continue
+                if against.actual > whole:
+                    check.detail = f"against the base, the whole run {format_check_actual(against)}, outside the runner's band (<= {whole:.2f}x)"
                     continue
                 against = CheckResult(suite=against.suite, scope=against.scope, metric=against.metric, actual=own, limit=against.limit, comparator="<=", passed=own <= against.limit, samples=against.samples)
                 if not against.passed:
+                    check.detail = f"against the base, this suite's workloads {format_check_actual(against)}, past the base's own ceiling (<= {against.limit:.2f}x)"
                     continue
             band = runner_band(bands, name, check.scope, check.metric)
             if band is None:
@@ -905,7 +910,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
             "Each of these limits, against a rival, breached; but the same figure of the same workload, measured against the base "
             "in this run on this runner, is within the runner's band: what identical builds differ by on CI. A ratio to a rival "
             "moves with the runner as well as with this build, and a ratio to the base with this build alone, so these do not fail "
-            "the run. So, against the base itself, does a rate whose base rounds were too far apart for this runner to measure it. "
+            "the run. So, against the base itself, does a rate whose rounds, of both builds, were too far apart for this runner to measure it. "
             "They are marked RUNNER below. The nightly runs show whether one persists."
         )
         lines.append("")
