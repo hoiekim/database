@@ -148,6 +148,45 @@ public sealed class EmbeddedTests : IDisposable
     }
 
     [Fact]
+    public async Task AClientMadeWhileTheDirectoryClosesIsEndedWithIt()
+    {
+        // Clients asked for beside the close: each is refused, or made in
+        // time to be ended by it. None goes on answering once it returns.
+        for (int round = 0; round < 20; round++)
+        {
+            Embedded here = await Embedded.OpenAsync(Data);
+            (await here.DatabaseAsync("shop")).Close();
+            Task<DbClient>[] asked = Enumerable.Range(0, 8).Select(_ => Task.Run(() => here.DatabaseAsync("shop"))).ToArray();
+            await here.CloseAsync();
+            foreach (Task<DbClient> one in asked)
+            {
+                try
+                {
+                    DbClient db = await one;
+                    await CodeAsync(ErrorCode.Unavailable, () => db.PingAsync());
+                }
+                catch (DbException e) when (e.Code == ErrorCode.Unavailable)
+                {
+                    // Refused: the directory was closed first.
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public async Task AZeroByteInANameOrAPathIsRefused()
+    {
+        await using Embedded here = await Embedded.OpenAsync(Data);
+        // The library would read "shop" and open that.
+        var refused = await CodeAsync(ErrorCode.InvalidRequest, () => here.DatabaseAsync("shop\0other"));
+        Assert.Contains("zero byte", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(await (await here.AdminAsync()).Admin.ListDatabasesAsync());
+        string beside = Path.Combine(_dir, "beside");
+        await Assert.ThrowsAsync<ArgumentException>(() => Embedded.OpenAsync(beside + "\0more"));
+        Assert.False(Directory.Exists(beside));
+    }
+
+    [Fact]
     public async Task ADatabaseThatWasDroppedIsGoneForThoseWhoHeldIt()
     {
         await using Embedded here = await Embedded.OpenAsync(Data);

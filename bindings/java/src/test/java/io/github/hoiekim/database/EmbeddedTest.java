@@ -9,6 +9,7 @@ import io.github.hoiekim.database.client.ColumnDef;
 import io.github.hoiekim.database.client.DbException;
 import io.github.hoiekim.database.client.ErrorCode;
 import io.github.hoiekim.database.client.Insert;
+import io.github.hoiekim.database.client.LockGuard;
 import io.github.hoiekim.database.client.Query;
 import io.github.hoiekim.database.client.TableDef;
 import io.github.hoiekim.database.client.Type;
@@ -16,12 +17,16 @@ import io.github.hoiekim.database.client.Update;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
@@ -177,6 +182,73 @@ class EmbeddedTest {
             code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("accounts")));
             // Asked for again, it is a new one.
             assertEquals(List.of(), here.database("shop").describe());
+        }
+    }
+
+    @Test
+    void aClientMadeWhileTheDirectoryClosesIsEndedWithIt() throws Exception {
+        Embedded here = Embedded.open(path);
+        // The directory closes between the database being had and its
+        // client being made: the client is not handed out, and holds
+        // nothing open.
+        code(ErrorCode.UNAVAILABLE, () -> here.database("shop", settings -> {
+            here.close();
+            return settings;
+        }));
+        assertEquals("shop", elsewhere("list"));
+    }
+
+    @Test
+    void settingsThatThrowLeaveNothingOpen() throws Exception {
+        Embedded here = Embedded.open(path);
+        IllegalStateException refused = new IllegalStateException("no settings");
+        assertEquals(refused, assertThrows(IllegalStateException.class, () -> here.database("shop", settings -> {
+            throw refused;
+        })));
+        here.close();
+        assertEquals("shop", elsewhere("list"));
+    }
+
+    /** A request frame: its length, the statement timeout of none, its tag and its fields. */
+    static byte[] frame(int... payload) {
+        byte[] out = new byte[4 + 1 + payload.length];
+        int length = out.length - 4;
+        for (int i = 0; i < 4; i++) {
+            out[i] = (byte) (length >>> (8 * i));
+        }
+        for (int i = 0; i < payload.length; i++) {
+            out[5 + i] = (byte) payload[i];
+        }
+        return out;
+    }
+
+    @Test
+    void aConnectionWhoseAnswerCameTooLateIsClosedAndLetsGoOfWhatItTook() throws Exception {
+        try (Embedded here = Embedded.open(path)) {
+            Client db = here.database("shop");
+            LockGuard held = db.lock("x");
+            Field field = Embedded.class.getDeclaredField("directory");
+            field.setAccessible(true);
+            NativeConnection waiting = new NativeDatabase(Native.database(field.getLong(here), "shop")).connect();
+            // Hello, protocol version 2, the database "shop", no password and
+            // no name.
+            waiting.call(frame(1, 2, 0, 0, 0, 4, 's', 'h', 'o', 'p', 0, 0), null);
+            // The lock "x", waited for up to 2000 ms, and given up on long
+            // before.
+            assertThrows(SocketTimeoutException.class,
+                    () -> waiting.call(frame(15, 1, 'x', 0xD0, 0x0F), Duration.ofMillis(20)));
+            // The request goes on, and takes the lock once it is let go of:
+            // the connection ends with it, and lets go of it in turn.
+            held.close();
+            Optional<LockGuard> again = Optional.empty();
+            for (int i = 0; i < 100 && again.isEmpty(); i++) {
+                Thread.sleep(50);
+                again = db.tryLock("x");
+            }
+            assertTrue(again.isPresent(), "the lock was never let go of");
+            again.get().close();
+            // A ping is not answered on it.
+            assertThrows(IOException.class, () -> waiting.call(frame(2), null));
         }
     }
 }

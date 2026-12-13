@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <regex>
@@ -749,18 +750,36 @@ TEST(a_named_lock_is_held_by_one_at_a_time) {
     CHECK(elsewhere.has_value());
     elsewhere->unlock();
 
+    std::atomic<bool> started{false};
     std::atomic<bool> done{false};
     std::atomic<double> waited{0};
+    // What the waiter throws is thrown here once it has ended, so that a
+    // failure there fails the test rather than ending the process.
+    std::exception_ptr failed;
     std::thread waiter([&] {
-        auto began = std::chrono::steady_clock::now();
-        LockGuard held = other.lock("migrate");
-        waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-        done = true;
+        try {
+            auto began = std::chrono::steady_clock::now();
+            started = true;
+            LockGuard held = other.lock("migrate");
+            waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            done = true;
+        } catch (...) {
+            failed = std::current_exception();
+        }
     });
+    // The lock is let go of 200 ms after the waiter began to wait, however
+    // late its thread started.
+    while (!started.load()) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     bool early = done;
-    guard->unlock();
+    try {
+        guard->unlock();
+    } catch (...) {
+        waiter.join();
+        throw;
+    }
     waiter.join();
+    if (failed) std::rethrow_exception(failed);
     CHECK(!early);
     CHECK(done.load());
     CHECK(waited.load() > 0.15);
@@ -875,6 +894,14 @@ TEST(check_checkpoint_stats_dump_and_restore) {
     std::uint64_t written = db.admin().dump(dump);
     CHECK_EQ(written, static_cast<std::uint64_t>(dump.str().size()));
     CHECK(written > 0);
+    // A dump whose last bytes cannot be written out is a failure, not a
+    // count of bytes.
+    struct Unflushable : std::stringbuf {
+        int sync() override { return -1; }
+    };
+    Unflushable unflushable;
+    std::ostream unwritable(&unflushable);
+    CHECK_THROWS(std::ios_base::failure, db.admin().dump(unwritable));
 
     Client admin = server.admin();
     db.delete_(Delete::from("users").key({1}));
@@ -1020,6 +1047,13 @@ TEST(a_client_whose_database_is_gone_from_the_server_finds_the_one_that_is_there
     db.create_table(table);
     db.insert(Insert::into("t").set("id", 2));
     CHECK_EQ(db.query(Query::table("t")).column(), ints({2}));
+    // A dump is told so the same way, and its connection is not kept
+    // either.
+    admin.admin().drop_database("moved");
+    admin.admin().create_database("moved", PASSWORD);
+    std::ostringstream dumped;
+    CODE(Unavailable, db.admin().dump(dumped));
+    db.create_table(table);
 }
 
 // ----------------------------------------------------------------- over TLS
@@ -1105,6 +1139,15 @@ TEST(a_client_that_verifies_the_server_runs_its_statements_under_tls) {
     Conn conn(config);
     CHECK(conn.encrypted());
     conn.close();
+    // A connection closed reads nothing more, though its descriptor may
+    // be another connection's by now: it fails at once, and does not wait
+    // for an answer on a descriptor it no longer has.
+    Conn next(config);
+    next.send(codec::request::Ping{});
+    DbError closed = CODE(Connection, conn.receive(Conn::Clock::now() + std::chrono::seconds(5)));
+    CHECK(!contains(closed.message(), "in time"));
+    CHECK(std::holds_alternative<codec::response::Ok>(next.receive()));
+    next.settle();
     CHECK(frames_of(config, Query::table("notes")).size() > 1);
 
     // The certificate carries the loopback address too, and a name the

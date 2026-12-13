@@ -76,7 +76,13 @@ type invalid struct{ why error }
 // holds it: integers as int64, floats as float64, slices as []any, a map
 // as its JSON. It copies what the caller could change afterwards. What it
 // does not know it leaves as it is, and the codec refuses.
-func normalize(v any) any {
+func normalize(v any) any { return normalizeAt(v, 0) }
+
+// normalizeAt is normalize of a value depth pointers and slices down. A
+// value deeper than MaxDepth is refused, as the codec would refuse it,
+// so that a slice or a pointer that holds itself ends in an error, not a
+// crash.
+func normalizeAt(v any, depth int) any {
 	switch x := v.(type) {
 	case nil, bool, int64, float64, string, Decimal, UUID, Timestamp, Date, JSON, time.Time, invalid:
 		return v
@@ -116,14 +122,25 @@ func normalize(v any) any {
 		if rv.IsNil() {
 			return nil
 		}
-		return normalize(rv.Elem().Interface())
+		if depth >= MaxDepth {
+			return tooDeep()
+		}
+		return normalizeAt(rv.Elem().Interface(), depth+1)
 	case reflect.Slice, reflect.Array:
 		if rv.Kind() == reflect.Slice && rv.Type().Elem().Kind() == reflect.Uint8 {
 			return append([]byte{}, rv.Bytes()...)
 		}
+		if depth >= MaxDepth {
+			return tooDeep()
+		}
 		items := make([]any, rv.Len())
 		for i := range items {
-			items[i] = normalize(rv.Index(i).Interface())
+			items[i] = normalizeAt(rv.Index(i).Interface(), depth+1)
+			// The first item that cannot be written ends the walk, so a
+			// slice that holds itself twice is not walked twice over.
+			if bad, ok := items[i].(invalid); ok {
+				return bad
+			}
 		}
 		return items
 	case reflect.Map:
@@ -137,6 +154,11 @@ func normalize(v any) any {
 		return JSON(text)
 	}
 	return v
+}
+
+// tooDeep stands for a value that nests deeper than the server reads.
+func tooDeep() invalid {
+	return invalid{fmt.Errorf("the value nests deeper than %d levels", MaxDepth)}
 }
 
 func node(v any) ast.Node {

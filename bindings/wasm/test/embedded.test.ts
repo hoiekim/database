@@ -128,6 +128,47 @@ test("one directory is opened once on a thread until it is closed", async (t) =>
   }
 });
 
+test("a directory is held until the last connection lent out by its clients is closed", async (t) => {
+  const path = directory(t);
+  const here = await open(path);
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  let closed!: () => void;
+  const wasClosed = new Promise<void>((resolve) => (closed = resolve));
+  let reopened: Promise<unknown> | undefined;
+  const ended = db
+    .transaction(async (tx) => {
+      await tx.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+      await wasClosed;
+      // The transaction's connection is still open: the directory is still held.
+      await code(ErrorCode.Unavailable, open(path));
+      reopened = Promise.resolve();
+    })
+    .catch(() => undefined);
+  await here.close();
+  closed();
+  await ended;
+  assert.ok(reopened, "the opening while the transaction was open was not tried");
+  const again = await open(path);
+  await again.close();
+});
+
+test("a client asked for while the directory closes is closed with it", async (t) => {
+  const path = directory(t);
+  const here = await open(path);
+  const asked = [here.database("shop"), here.admin(), here.database("other")];
+  await here.close();
+  for (const result of await Promise.allSettled(asked)) {
+    if (result.status === "fulfilled") {
+      await code(ErrorCode.Unavailable, result.value.query(Query.table("x")));
+    } else {
+      assert.ok(result.reason instanceof DbError || result.reason instanceof Error);
+    }
+  }
+  const again = await open(path);
+  await again.close();
+});
+
 test("a directory whose opening is collected unclosed is let go", async (t) => {
   const path = directory(t);
   const out = await elsewhere(

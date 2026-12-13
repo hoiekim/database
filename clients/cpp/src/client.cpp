@@ -630,9 +630,14 @@ std::uint64_t Admin::dump(std::ostream& out, const std::vector<std::string>& dat
         } else if (std::holds_alternative<rs::Ok>(response)) {
             conn.settle();
             out.flush();
+            if (!out) {
+                throw std::ios_base::failure("the dump could not be written");
+            }
             return written;
         } else if (auto* error = std::get_if<rs::Error>(&response)) {
-            conn.settle();
+            // An Unavailable database is not asked again on this
+            // connection, as with any other request.
+            conn.settle(error->error);
             throw error->error;
         } else {
             throw unexpected("dump");

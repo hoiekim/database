@@ -330,7 +330,7 @@ public final class Json {
                 }
                 char c = s.charAt(pos++);
                 if (c == '"') {
-                    return out.toString();
+                    return wellFormed(out.toString());
                 }
                 if (c < 0x20) {
                     throw fail("control character in a string");
@@ -358,7 +358,7 @@ public final class Json {
                         }
                         int code = 0;
                         for (int i = 0; i < 4; i++) {
-                            int digit = Character.digit(s.charAt(pos++), 16);
+                            int digit = hex(s.charAt(pos++));
                             if (digit < 0) {
                                 throw fail("bad \\u escape");
                             }
@@ -369,6 +369,36 @@ public final class Json {
                     default -> throw fail("bad escape");
                 }
             }
+        }
+
+        /** A hexadecimal digit's value, or -1: only the ASCII digits and letters are hexadecimal digits. */
+        private static int hex(char c) {
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+            if (c >= 'a' && c <= 'f') {
+                return c - 'a' + 10;
+            }
+            if (c >= 'A' && c <= 'F') {
+                return c - 'A' + 10;
+            }
+            return -1;
+        }
+
+        /**
+         * The string, if every surrogate in it is half of a pair: one alone
+         * is no character, and has no UTF-8 for the wire.
+         */
+        private String wellFormed(String text) {
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (Character.isHighSurrogate(c) && i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1))) {
+                    i++;
+                } else if (Character.isSurrogate(c)) {
+                    throw fail("a surrogate that is not half of a pair");
+                }
+            }
+            return text;
         }
 
         private Object number() {
@@ -404,7 +434,13 @@ public final class Json {
             }
             String text = s.substring(start, pos);
             if (!whole) {
-                return Double.parseDouble(text);
+                double d = Double.parseDouble(text);
+                if (Double.isInfinite(d)) {
+                    // A number too large for a double has no value here,
+                    // and JSON has no infinity to write it as.
+                    throw fail("a number too large for a double");
+                }
+                return d;
             }
             BigInteger big = new BigInteger(text);
             return big.bitLength() < 64 ? (Object) big.longValue() : big;

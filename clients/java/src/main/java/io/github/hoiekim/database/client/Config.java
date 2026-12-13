@@ -216,6 +216,8 @@ public final class Config {
 
     private static final Pattern SECONDS = Pattern.compile("(\\d+\\.?\\d*|\\.\\d+)([eE][+-]?\\d+)?");
     private static final BigDecimal MOST_SECONDS = BigDecimal.valueOf(Long.MAX_VALUE);
+    /** The first number of seconds refused, as the other clients refuse it: 2^64. */
+    private static final BigDecimal TOO_MANY_SECONDS = new BigDecimal(BigInteger.ONE.shiftLeft(64));
 
     private static DbException bad(String why) {
         return new DbException(ErrorCode.INVALID_REQUEST, "invalid database URL: " + why);
@@ -257,11 +259,30 @@ public final class Config {
         if (!SECONDS.matcher(value).matches()) {
             throw bad("a time that is not a number of seconds");
         }
-        BigDecimal s = new BigDecimal(value);
-        // No more than a Duration holds; the exponent is looked at before
-        // the number is worked out in full.
-        if (s.precision() - s.scale() > 20 || s.compareTo(MOST_SECONDS) > 0) {
+        BigDecimal s;
+        try {
+            s = new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            // An exponent beyond an int: a time too small to be anything
+            // but none, or one too large to be had.
+            if (value.matches(".*[eE]-.*")) {
+                return Duration.ZERO;
+            }
             throw bad("a time that is not a number of seconds");
+        }
+        // The exponent is looked at before the number is worked out in full.
+        // 2^64 seconds or more is refused, as the other clients refuse it; a
+        // time between the longest a Duration holds and that is the longest.
+        if (s.precision() - s.scale() > 20 || s.compareTo(TOO_MANY_SECONDS) >= 0) {
+            throw bad("a time that is not a number of seconds");
+        }
+        if (s.compareTo(MOST_SECONDS) > 0) {
+            return Duration.ofSeconds(Long.MAX_VALUE, 999_999_999);
+        }
+        // Less than a tenth of a nanosecond rounds to none, and is not
+        // worked out to its last digit.
+        if (s.precision() - s.scale() < -9) {
+            return Duration.ZERO;
         }
         long whole = s.longValue();
         long nanos = s.subtract(BigDecimal.valueOf(whole)).movePointRight(9).setScale(0, java.math.RoundingMode.HALF_EVEN).longValue();

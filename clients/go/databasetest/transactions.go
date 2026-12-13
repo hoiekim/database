@@ -1,6 +1,7 @@
 package databasetest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -298,6 +299,28 @@ var transactions = []test{
 // ------------------------------------------------------ locks and timeouts
 
 var locksAndTimeouts = []test{
+	withAccounts("ACallerAlreadyGoneSendsNothing", func(e *env) {
+		gone, cancel := context.WithCancel(ctx)
+		cancel()
+		db := e.h.Client(e, e.name, func(c *database.Config) { c.PoolSize = 1 })
+		_, err := db.Insert(gone, database.InsertInto("accounts").Set("id", 3).Set("balance", 300))
+		e.code(database.CodeConnection, err)
+		// Nor is the transaction's connection given up: it goes on, and
+		// what was asked with the canceled ctx was never done.
+		tx, err := db.Begin(ctx)
+		e.must(err)
+		_, err = tx.Update(gone, setBalance(1, 0))
+		e.code(database.CodeConnection, err)
+		_, err = tx.Query(gone, database.QueryTable("accounts"))
+		e.code(database.CodeConnection, err)
+		e.must(update(tx, setBalance(2, 50)))
+		e.must(tx.Commit(ctx))
+		e.same(e.balance(db, 1), int64(100))
+		e.same(e.balance(db, 2), int64(50))
+		_, found, err := db.Get(ctx, "accounts", 3)
+		e.must(err)
+		e.same(found, false)
+	}),
 	{"ANamedLockIsHeldByOneAtATime", func(e *env) {
 		db := e.db
 		other := e.h.Client(e, e.name)

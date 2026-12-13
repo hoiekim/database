@@ -6,14 +6,18 @@
 // description and must encode to the same bytes; every response is
 // decoded here from its bytes and must come out as described.
 
+#include <chrono>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "check.hpp"
 #include "describe.hpp"
 #include "hoie/database/codec.hpp"
+#include "hoie/database/connection.hpp"
 
 namespace db = hoie::database;
 namespace codec = hoie::database::codec;
@@ -201,6 +205,23 @@ TEST(a_damaged_frame_is_an_error_never_a_crash) {
         } catch (const db::ProtocolError&) {
         }
     }
+}
+
+namespace {
+
+/// A connection that answers every frame with a frame of no bytes.
+class EmptyFrames : public db::Transport {
+public:
+    db::Bytes call(const db::Bytes&, std::optional<std::chrono::milliseconds>) override { return db::Bytes(4, 0); }
+    void close() noexcept override {}
+};
+
+}  // namespace
+
+TEST(an_empty_frame_is_an_error_never_a_crash) {
+    const db::Connector connector = [] { return std::make_unique<EmptyFrames>(); };
+    db::DbError e = CHECK_THROWS(db::DbError, db::Conn(db::Config("", 0, "shop"), nullptr, &connector));
+    CHECK_EQ(e.code(), db::ErrorCode::Connection);
 }
 
 CHECK_MAIN

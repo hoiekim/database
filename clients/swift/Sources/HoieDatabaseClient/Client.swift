@@ -426,6 +426,7 @@ public final class Client: Db {
     /// address in `config` is not used. Times in `config` that the wire
     /// cannot carry are refused here.
     public init(config: Config, connector: Connector? = nil) throws {
+        _ = try millis(config.connectTimeout, "a connect timeout")
         _ = try millis(config.statementTimeout, "a statement timeout")
         lockWaitMs = try millis(config.lockWait, "a lock wait")
         self.config = config
@@ -723,6 +724,11 @@ public struct Admin {
                 return written
             case .error(let failure):
                 conn.settle()
+                // An unavailable database is not asked again on this
+                // connection, as with any other request.
+                if failure.code == .unavailable {
+                    conn.gone = true
+                }
                 throw failure
             default:
                 throw unexpected("dump")

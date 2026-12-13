@@ -92,8 +92,11 @@ export class Embedded {
     private readonly directory: number,
     private readonly hold: Hold,
   ) {
-    unclosed.register(instance, hold, this);
+    unclosed.register(instance, hold);
   }
+
+  /** Whether `close()` has been called. */
+  private closed = false;
 
   /**
    * A client of the database `name`, as its owner: the database is
@@ -117,6 +120,7 @@ export class Embedded {
    * opening replays it.
    */
   async close(): Promise<void> {
+    this.closed = true;
     for (const { client, database } of this.made) {
       client.deref()?.close();
       // Kept, so that what the client is still asked is refused as
@@ -128,8 +132,10 @@ export class Embedded {
     try {
       refused = this.instance.close(this.directory);
     } finally {
-      unclosed.unregister(this);
-      this.hold.release();
+      // A connection that a client has lent out, to a transaction or for
+      // a named lock, is left open by its close and can still write: the
+      // directory is let go of once the last one is closed too.
+      this.instance.whenNoneOpen(() => this.hold.release());
     }
     if (refused) throw new DbError(refused.code as ErrorCode, refused.message);
   }
@@ -146,6 +152,11 @@ export class Embedded {
         },
         () => this.instance.connect(database),
       );
+      if (this.closed) {
+        // Made while the directory closed: it goes with the others.
+        client.close();
+        throw new DbError(ErrorCode.Unavailable, "the directory was closed: open it again");
+      }
       // The databases of clients that are gone are let go of.
       this.made = this.made.filter(({ client, database }) => {
         if (client.deref() !== undefined) return true;

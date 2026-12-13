@@ -43,8 +43,9 @@ server; this one says what differs from that package.
   server could open the directory while this one holds it, and the two
   would spoil it. Keep to one opening of a directory at a time, as
   `@hoie/database` makes you. On one thread, a directory open already is
-  refused, by any path to it, until it is closed or its opening is
-  collected unclosed.
+  refused, by any path to it, until it is closed and every connection
+  its clients lent out, to a transaction or for a named lock, is closed
+  too, or until its opening is collected unclosed.
 - **A restore is refused.** The server reads a restore on a thread of
   its own, and the module has none: restore with `database restore` from
   a server on the directory, or with `@hoie/database`.

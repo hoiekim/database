@@ -88,6 +88,14 @@ final class Codec {
     static final int PROTOCOL_VERSION = 2;
     /** The largest frame either side accepts. */
     static final int MAX_FRAME = 256 * 1024 * 1024;
+    /**
+     * The most elements a list read off the wire is made room for before
+     * they are read: a count is only checked against the frame, and a frame
+     * claiming millions of elements would otherwise have room made for all
+     * of them before the first is found missing. A longer list grows as it
+     * is read.
+     */
+    static final int RESERVE = 1024;
     /** How deep expressions, queries, lists and list types may nest. */
     static final int MAX_DEPTH = 100;
     /** The most digits a decimal keeps after the point. */
@@ -387,7 +395,7 @@ final class Codec {
 
         List<String> texts() {
             int n = count();
-            List<String> out = new ArrayList<>(n);
+            List<String> out = new ArrayList<>(Math.min(n, RESERVE));
             for (int i = 0; i < n; i++) {
                 out.add(text());
             }
@@ -420,7 +428,7 @@ final class Codec {
 
     private static <T> List<T> getList(Reader r, Function<Reader, T> get) {
         int n = r.count();
-        List<T> out = new ArrayList<>(n);
+        List<T> out = new ArrayList<>(Math.min(n, RESERVE));
         for (int i = 0; i < n; i++) {
             out.add(get.apply(r));
         }
@@ -620,7 +628,7 @@ final class Codec {
             case TAG_LIST: {
                 r.enter();
                 int n = r.count();
-                List<Object> items = new ArrayList<>(n);
+                List<Object> items = new ArrayList<>(Math.min(n, RESERVE));
                 for (int i = 0; i < n; i++) {
                     items.add(getValue(r));
                 }
@@ -1348,9 +1356,9 @@ final class Codec {
                 if (n < 0 || (width == 0 ? n > 1_000_000 : n > r.remaining())) {
                     throw new ProtocolError(width == 0 ? "too many empty rows" : "count exceeds the message");
                 }
-                List<List<Object>> rows = new ArrayList<>((int) n);
+                List<List<Object>> rows = new ArrayList<>((int) Math.min(n, RESERVE));
                 for (long i = 0; i < n; i++) {
-                    List<Object> row = new ArrayList<>(width);
+                    List<Object> row = new ArrayList<>(Math.min(width, RESERVE));
                     for (int c = 0; c < width; c++) {
                         row.add(getValue(r));
                     }

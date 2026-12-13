@@ -555,6 +555,12 @@ public sealed class Client : Db, IAsyncDisposable
             {
                 // Run again.
             }
+            finally
+            {
+                // A commit that was cancelled before it was sent left the
+                // transaction open, and its connection out of the pool.
+                await tx.AbandonAsync().ConfigureAwait(false);
+            }
         }
         return await ExclusiveAsync(work, cancellationToken).ConfigureAwait(false);
     }
@@ -574,18 +580,18 @@ public sealed class Client : Db, IAsyncDisposable
     public async Task<T> ExclusiveAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {
         Transaction tx = await BeginAsync(cancellationToken).ConfigureAwait(false);
-        T value;
         try
         {
-            value = await work(tx).ConfigureAwait(false);
+            T value = await work(tx).ConfigureAwait(false);
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return value;
         }
-        catch
+        finally
         {
+            // Rolled back if the work threw, or if the commit was cancelled
+            // before it was sent; a commit that was sent ended it already.
             await tx.AbandonAsync().ConfigureAwait(false);
-            throw;
         }
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
-        return value;
     }
 
     /// <summary>The same for work that gives nothing back.</summary>
@@ -746,6 +752,10 @@ public sealed class Admin
                         return written;
                     case Response.Error error:
                         conn.Settle();
+                        if (error.Exception.Code == ErrorCode.Unavailable)
+                        {
+                            conn.Gone = true;
+                        }
                         throw error.Exception;
                     default:
                         throw DbException.Unexpected("dump");

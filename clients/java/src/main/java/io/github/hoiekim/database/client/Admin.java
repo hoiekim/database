@@ -108,7 +108,14 @@ public final class Admin {
                     return written;
                 } else if (response.kind == Codec.R_ERROR) {
                     conn.settle();
-                    throw (DbException) response.value;
+                    DbException error = (DbException) response.value;
+                    if (error.code() == ErrorCode.UNAVAILABLE) {
+                        // As for any other request: the connection is not
+                        // kept, and the next one finds the database where it
+                        // now is.
+                        conn.gone = true;
+                    }
+                    throw error;
                 } else {
                     throw Db.unexpected("dump");
                 }

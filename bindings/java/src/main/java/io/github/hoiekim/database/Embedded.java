@@ -35,6 +35,8 @@ public final class Embedded implements AutoCloseable {
     private final Object lock = new Object();
     /** The clients made here, to be closed with the directory, and their databases. */
     private List<Made> made = new ArrayList<>();
+    /** Set by {@link #close()}: a client made after it is ended, not kept. */
+    private boolean closed;
 
     private record Made(WeakReference<Client> client, WeakReference<NativeDatabase> database) {}
 
@@ -97,24 +99,32 @@ public final class Embedded implements AutoCloseable {
     }
 
     private Client client(NativeDatabase database, String name, UnaryOperator<Config> settings) {
-        Config base = new Config("", 0).withDatabase(name);
-        Config asked = settings.apply(base);
-        Config config = base.withPoolSize(asked.poolSize())
-                .withStatementTimeout(asked.statementTimeout())
-                .withLockWait(asked.lockWait());
         Client client;
         try {
+            Config base = new Config("", 0).withDatabase(name);
+            Config asked = settings.apply(base);
+            Config config = base.withPoolSize(asked.poolSize())
+                    .withStatementTimeout(asked.statementTimeout())
+                    .withLockWait(asked.lockWait());
             client = Client.connect(config, database::connect);
-        } catch (RuntimeException e) {
-            // Refused at its greeting: nothing holds the database open.
+        } catch (RuntimeException | Error e) {
+            // Refused at its greeting, or never asked: nothing holds the
+            // database open.
             database.release();
             throw e;
         }
         synchronized (lock) {
-            made.removeIf(m -> m.client().get() == null);
-            made.add(new Made(new WeakReference<>(client), new WeakReference<>(database)));
+            if (!closed) {
+                made.removeIf(m -> m.client().get() == null);
+                made.add(new Made(new WeakReference<>(client), new WeakReference<>(database)));
+                return client;
+            }
         }
-        return client;
+        // The directory was closed while the client was being made: it is
+        // ended as close ends the others, and none outlives the directory.
+        database.release();
+        client.close();
+        throw new DbException(ErrorCode.UNAVAILABLE, "the directory was closed: open it again");
     }
 
     /**
@@ -130,17 +140,21 @@ public final class Embedded implements AutoCloseable {
     public void close() {
         List<Made> closing;
         synchronized (lock) {
+            closed = true;
             closing = made;
             made = new ArrayList<>();
         }
+        // Each database makes no more connections before its client's idle
+        // ones are closed: one asked for in between would otherwise be made,
+        // and outlive the directory.
         for (Made m : closing) {
-            Client client = m.client().get();
-            if (client != null) {
-                client.close();
-            }
             NativeDatabase database = m.database().get();
             if (database != null) {
                 database.release();
+            }
+            Client client = m.client().get();
+            if (client != null) {
+                client.close();
             }
         }
         String refused;

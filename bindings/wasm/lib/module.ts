@@ -148,6 +148,7 @@ export class Instance {
   connect(database: number): Transport {
     const connection = this.exports.hoie_db_connect(database);
     if (connection === 0) throw new Error(this.reason());
+    this.connections++;
     let open = true;
     return {
       call: (frame: Uint8Array): Promise<Uint8Array> =>
@@ -160,10 +161,29 @@ export class Instance {
           this.poll();
         }),
       close: (): void => {
-        if (open) this.exports.hoie_db_connection_free(connection);
+        if (!open) return;
         open = false;
+        this.exports.hoie_db_connection_free(connection);
+        if (--this.connections === 0) this.idle();
       },
     };
+  }
+
+  /** The connections open, which may still write to the directory. */
+  private connections = 0;
+  /** What waits for the last of them to close. */
+  private idle: () => void = () => {};
+
+  /** Runs `then` once no connection is open: at once if none is. */
+  whenNoneOpen(then: () => void): void {
+    if (this.connections === 0) {
+      then();
+    } else {
+      this.idle = () => {
+        this.idle = () => {};
+        then();
+      };
+    }
   }
 
   /** Polls every request that waits, and comes back later for those still waiting. */

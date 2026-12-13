@@ -180,7 +180,7 @@ final class ValueMappingTests: XCTestCase {
         XCTAssertEqual(repeated["b"], .int(3))
         XCTAssertEqual(try JSON.parse("\"\\ud83d\\ude80 \\u00e9\"").stringValue, "\u{1F680} é")
         XCTAssertEqual(try (["c": "\u{1}"] as JSON).serialized(), "{\"c\":\"\\u0001\"}")
-        for bad in ["", "[1,]", "{\"a\"}", "01", "1.", "\"\\ud800\"", "nul", "[1] 2", "\"\u{1}\""] {
+        for bad in ["", "[1,]", "{\"a\"}", "01", "1.", "\"\\ud800\"", "nul", "[1] 2", "\"\u{1}\"", "1e400", "-1e400"] {
             XCTAssertThrowsError(try JSON.parse(bad), bad) { error in
                 XCTAssertTrue(error is ValueError, "\(error)")
             }
@@ -271,11 +271,14 @@ final class PoolWithoutServerTests: XCTestCase {
     }
 
     func testATimeTheWireCannotCarryIsRefused() {
-        for bad in [-1.0, Double.nan, 1e300] {
-            var config = Config(host: "h", database: "d")
-            config.statementTimeout = bad
-            XCTAssertThrowsError(try Client.lazy(config)) { error in
-                XCTAssertTrue(error is ValueError, "\(error)")
+        let times: [WritableKeyPath<Config, Double>] = [\.connectTimeout, \.statementTimeout, \.lockWait]
+        for time in times {
+            for bad in [-1.0, Double.nan, 1e300] {
+                var config = Config(host: "h", database: "d")
+                config[keyPath: time] = bad
+                XCTAssertThrowsError(try Client.lazy(config)) { error in
+                    XCTAssertTrue(error is ValueError, "\(error)")
+                }
             }
         }
     }

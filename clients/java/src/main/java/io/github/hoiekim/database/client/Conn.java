@@ -90,9 +90,11 @@ final class Conn {
      */
     Conn(Config config, SSLContext context, Connector connector) {
         statementTimeoutMs = millis(config.statementTimeout());
+        // Each part is at most FARTHEST_NANOS, so their sum cannot overflow
+        // however long the times in the configuration are.
         patienceNanos = config.statementTimeout().isZero()
                 ? 86_400_000_000_000L
-                : nanos(config.statementTimeout().plus(config.lockWait()).plus(Duration.ofSeconds(10)));
+                : Math.min(FARTHEST_NANOS, nanos(config.statementTimeout()) + nanos(config.lockWait()) + 10_000_000_000L);
         if (connector != null) {
             try {
                 transport = connector.open();
@@ -334,6 +336,9 @@ final class Conn {
                 out.flush();
             }
         } catch (SocketTimeoutException e) {
+            // The request may still be under way: the connection is closed,
+            // so that what it holds is let go of now and it is not used again.
+            close();
             throw lost("the request could not be sent in time");
         } catch (IOException e) {
             throw lost(e.getMessage());
@@ -370,12 +375,48 @@ final class Conn {
         lastUsed = System.nanoTime();
     }
 
+    /**
+     * The answer {@code request} is given when it succeeds. Any other, but
+     * an error, is out of step with the request: the stream is not where
+     * this side thinks it is.
+     */
+    static int answers(Request request) {
+        switch (request.kind) {
+            case Codec.HELLO:
+                return Codec.R_HELLO;
+            case Codec.QUERY:
+            case Codec.INSERT:
+            case Codec.UPDATE:
+            case Codec.DELETE:
+                return Codec.R_ROWS;
+            case Codec.DESCRIBE:
+                return Codec.R_TABLES;
+            case Codec.LOCK:
+                return Codec.R_FLAG;
+            case Codec.NOW:
+                return Codec.R_TIME;
+            case Codec.ADMIN:
+                switch ((Integer) request.args[0]) {
+                    case Codec.LIST_DATABASES:
+                        return Codec.R_NAMES;
+                    case Codec.CHECK:
+                    case Codec.STATS:
+                        return Codec.R_TEXT;
+                    default:
+                        return Codec.R_OK;
+                }
+            default:
+                return Codec.R_OK;
+        }
+    }
+
     private Response exchange(Request request, long deadline) {
+        int expected = answers(request);
         send(request, deadline);
         Response.RowSet merged = null;
         while (true) {
             Response response = receive(deadline);
-            if (response.kind == Codec.R_ROWS) {
+            if (response.kind == Codec.R_ROWS && expected == Codec.R_ROWS) {
                 Response.RowSet rows = (Response.RowSet) response.value;
                 if (merged != null) {
                     // A result in several frames: the first frame's head,
@@ -390,14 +431,24 @@ final class Conn {
                 settle();
                 return new Response(Codec.R_ROWS, rows, false);
             }
-            settle();
             if (response.kind == Codec.R_ERROR) {
                 DbException error = (DbException) response.value;
+                // An error in place of the rest of a result may leave more
+                // of it to come: the connection stays broken, and is closed.
+                if (merged == null) {
+                    settle();
+                }
                 if (error.code() == ErrorCode.UNAVAILABLE) {
                     gone = true;
                 }
                 throw error;
             }
+            if (response.kind != expected) {
+                // The connection stays broken: whatever is read next could
+                // be taken for the answer to another request.
+                throw lost("the server answered with something other than the answer to the request");
+            }
+            settle();
             return response;
         }
     }

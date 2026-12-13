@@ -94,7 +94,15 @@ func TestIntegersAre64Bit(t *testing.T) {
 		}
 	}
 	refusedValue(t, normalize(uint64(1<<63)))
+	refusedValue(t, new(big.Int).Lsh(big.NewInt(1), 63))
 	refusedValue(t, normalize(new(big.Int).Lsh(big.NewInt(1), 63)))
+	// A *big.Int not normalized, as in an ast.Lit written by hand, is
+	// written as normalize writes it: an integer, or NULL for a nil one.
+	for v, want := range map[*big.Int]any{big.NewInt(7): int64(7), big.NewInt(math.MinInt64): int64(math.MinInt64), nil: nil} {
+		if got := back(t, v); got != want {
+			t.Errorf("%v came back as %#v", v, got)
+		}
+	}
 	refusedValue(t, normalize(new(big.Int).Neg(new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 63), big.NewInt(1)))))
 	for n, want := range map[int64]string{0: "\x03\x00", -1: "\x03\x01", 1: "\x03\x02", 64: "\x03\x80\x01"} {
 		if got := string(mustEncode(t, n)); got != want {
@@ -122,6 +130,15 @@ func TestDecimalsAreExact(t *testing.T) {
 		if got := back(t, MustDecimal(text)).(Decimal).String(); got != want {
 			t.Errorf("%s came back as %s, not %s", text, got, want)
 		}
+	}
+	// A scale past MaxScale, which only NewDecimal can make, is refused
+	// before it is sent.
+	if got := back(t, NewDecimal(1, MaxScale)).(Decimal).String(); got != "0.000000000000000000000000000001" {
+		t.Errorf("came back as %s", got)
+	}
+	refusedValue(t, NewDecimal(1, MaxScale+1))
+	if err := encodeQuery(QueryRow().Select("x", Val(NewDecimal(1, MaxScale+1)))); err == nil || !strings.Contains(err.Error(), "at most 30 digits") {
+		t.Error(err)
 	}
 	started := time.Now()
 	for _, bad := range []string{"NaN", "Infinity", "", ".", "1e", "1.2.3", "0E+100000000", "170141183460469231731687303715884105728", "-170141183460469231731687303715884105728", "1E+39", "1234567890123456789012345678901234567890", "1E+10000000", "1E+999999999999999999", "1E+99999999999999999999999"} {
@@ -237,6 +254,22 @@ func TestJSONIsWrittenCompactlyAndReadAsItsText(t *testing.T) {
 	refusedValue(t, normalize(looped))
 	if _, err := JSONOf(looped); err == nil {
 		t.Error("JSONOf took a map that holds itself")
+	}
+	// A field encoding/json leaves out is left out of the check for
+	// UTF-8 too, also one that leads back to the value itself.
+	type node struct {
+		Name   string
+		Parent *node  `json:"-"`
+		Note   string `json:"-"`
+	}
+	child := &node{Name: "child", Note: "\xff"}
+	child.Parent = child
+	if j, err := JSONOf(child); err != nil || j != `{"Name":"child"}` {
+		t.Errorf("JSONOf gives %s, %v", j, err)
+	}
+	child.Name = "\xff"
+	if _, err := JSONOf(child); err == nil {
+		t.Error("JSONOf took text that is not UTF-8")
 	}
 }
 

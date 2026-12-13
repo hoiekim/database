@@ -993,6 +993,14 @@ final class RestartTests: XCTestCase {
         try db.createTable(table)
         _ = try db.insert(Insert.into("t").set("id", 2))
         XCTAssertEqual(try db.query(Query.table("t")).column(at: 0), [.int(2)])
+        // A dump is told so the same way, and its connection is not kept
+        // either.
+        try admin.admin.dropDatabase("moved")
+        try admin.admin.createDatabase("moved", password: testPassword)
+        XCTAssertThrowsError(try db.admin.dump { _ in }) { error in
+            XCTAssertEqual((error as? DbError)?.code, .unavailable, "\(error)")
+        }
+        try db.createTable(table)
     }
 }
 

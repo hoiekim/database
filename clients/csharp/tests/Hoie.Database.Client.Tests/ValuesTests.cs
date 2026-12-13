@@ -100,6 +100,14 @@ public class ValuesTests
         Assert.Equal("1.50", ((DbDecimal)1.50m).ToString());
         Assert.Equal(-12345.67m, (decimal)DbDecimal.Parse("-12345.67"));
         Assert.Throws<OverflowException>(() => (decimal)DbDecimal.Parse("170141183460469231731687303715884105727"));
+        // Digits after the point that a decimal cannot hold are let go of
+        // before it is found too small: zeros exactly, others rounded once.
+        Assert.Equal(10m, (decimal)DbDecimal.Parse("10.0000000000000000000000000000"));
+        Assert.Equal("1.50", ((decimal)DbDecimal.Parse("1.50")).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(7.922816251426433759354395034m, (decimal)DbDecimal.Parse("7.9228162514264337593543950336"));
+        Assert.Equal(-7.922816251426433759354395034m, (decimal)DbDecimal.Parse("-7.92281625142643375935439503365"));
+        Assert.Equal(decimal.MaxValue, (decimal)DbDecimal.Parse("79228162514264337593543950335.4"));
+        Assert.Throws<OverflowException>(() => (decimal)DbDecimal.Parse("79228162514264337593543950335.5"));
         foreach (string bad in new[] { "", ".", "-", "1.2.3", "abc", "1e", "0x10" })
         {
             Assert.Throws<FormatException>(() => DbDecimal.Parse(bad));

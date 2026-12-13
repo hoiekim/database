@@ -191,6 +191,70 @@ class ValuesTest {
     }
 
     @Test
+    void jsonThatHasNoValueIsRefusedAndReadOffTheWireIsAProtocolError() {
+        // A number too large for a double, half of a surrogate pair, and
+        // digits of another script in an escape.
+        for (String bad : new String[] {"1e400", "[-1e400]", "\"\\uD800\"", "{\"\\udc00\":1}", "\"a\\uD83Db\"",
+                "\"\\u\u0660\u0660\u0664\u0661\"", "\"\\u\uFF10\uFF10\uFF14\uFF11\""}) {
+            assertThrows(IllegalArgumentException.class, () -> Json.parse(bad), bad);
+            Codec.Writer w = new Codec.Writer();
+            w.u8(Codec.TAG_JSON);
+            w.text(bad);
+            assertThrows(ProtocolError.class, () -> decode(w.toByteArray(), true), bad);
+        }
+        assertEquals("\ud83d\ude00", Json.parse("\"\\uD83D\\uDE00\"").value());
+        assertEquals("A", Json.parse("\"\\u0041\"").value());
+        assertEquals(1e308, Json.parse("1e308").value());
+        assertEquals(0.0, Json.parse("1e-400").value());
+    }
+
+    /** The bytes this thread allocates while {@code work} runs. */
+    private static long allocatedBy(Runnable work) {
+        com.sun.management.ThreadMXBean threads =
+                (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long before = threads.getCurrentThreadAllocatedBytes();
+        work.run();
+        return threads.getCurrentThreadAllocatedBytes() - before;
+    }
+
+    @Test
+    void aCountFromTheWireMakesRoomForNoMoreThanItFinds() {
+        // Sixteen million elements claimed, and the frame long enough for
+        // that count to pass, but the first is no value: room for them all
+        // would be 64 MiB or more before it is read.
+        int n = 16 << 20;
+        byte[] filler = new byte[n];
+        Arrays.fill(filler, (byte) 0xFF);
+        Codec.Writer list = new Codec.Writer();
+        list.u8(Codec.TAG_LIST);
+        list.varint(n);
+        list.raw(filler);
+        byte[] listBytes = list.toByteArray();
+        Codec.Writer rows = new Codec.Writer();
+        rows.u8(Codec.R_ROWS);
+        rows.flag(false);
+        rows.texts(List.of("a"));
+        rows.varint(0);
+        rows.flag(false);
+        rows.varintBits(n);
+        rows.raw(filler);
+        byte[] rowsBytes = rows.toByteArray();
+        Codec.Writer names = new Codec.Writer();
+        names.u8(Codec.R_NAMES);
+        names.varint(n);
+        names.raw(filler);
+        byte[] namesBytes = names.toByteArray();
+        for (Runnable read : new Runnable[] {
+            () -> assertThrows(ProtocolError.class, () -> decode(listBytes, false)),
+            () -> assertThrows(ProtocolError.class, () -> Codec.decodeResponse(rowsBytes, false)),
+            () -> assertThrows(ProtocolError.class, () -> Codec.decodeResponse(namesBytes, false)),
+        }) {
+            long allocated = allocatedBy(read);
+            assertTrue(allocated < 4 << 20, allocated + " bytes allocated");
+        }
+    }
+
+    @Test
     void whatHasNoKindIsRefused() {
         for (Object bad : new Object[] {new Object(), Set.of(1, 2), LocalTime.of(1, 2), Duration.ofDays(1), Optional.of(1)}) {
             assertThrows(IllegalArgumentException.class, () -> encode(bad), String.valueOf(bad));
@@ -224,7 +288,7 @@ class ValuesTest {
             "database://a:b@h/d?statement_timeout=-1",
             "database://a:b@h/d?lock_wait=NaN",
             "database://a:b@h/d?connect_timeout=1e400",
-            "database://a:b@h/d?connect_timeout=9223372036854775808",
+            "database://a:b@h/d?connect_timeout=18446744073709551616",
             "postgres://a:b@h/d",
             "database://nohost",
             "database://a:b@:1/d",

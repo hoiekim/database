@@ -3,6 +3,7 @@
 #include <hoie_database.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -86,7 +87,10 @@ private:
 
 struct Embedded::State {
     HoieDbDirectory* directory = nullptr;
-    bool closed = false;
+    /// Set under `mutex` once `close` has taken the list, so that a client
+    /// made while it closes is not added after it; read alone by the
+    /// destructor and the move.
+    std::atomic<bool> closed{false};
     std::mutex mutex;
     /// The clients made here and their databases, to be closed with the
     /// directory; neither is kept alive by being here.
@@ -103,7 +107,7 @@ Embedded::Embedded(std::unique_ptr<State> state) : state_(std::move(state)) {}
 Embedded::Embedded(Embedded&&) noexcept = default;
 Embedded& Embedded::operator=(Embedded&& other) noexcept {
     if (this != &other) {
-        if (state_ && !state_->closed) {
+        if (state_ && !state_->closed.load()) {
             try {
                 close();
             } catch (...) {
@@ -116,7 +120,7 @@ Embedded& Embedded::operator=(Embedded&& other) noexcept {
 }
 
 Embedded::~Embedded() {
-    if (state_ && !state_->closed) {
+    if (state_ && !state_->closed.load()) {
         try {
             close();
         } catch (...) {
@@ -126,6 +130,11 @@ Embedded::~Embedded() {
 }
 
 Embedded Embedded::open(const std::string& path) {
+    // The library reads the path up to its first zero byte, so one with a
+    // zero byte in it would be another path.
+    if (path.find('\0') != std::string::npos) {
+        throw DbError(ErrorCode::Io, "the path " + path + " holds a zero byte");
+    }
     char* error = nullptr;
     HoieDbDirectory* directory = hoie_db_open(path.c_str(), &error);
     std::string message = take(error);
@@ -149,6 +158,9 @@ Client Embedded::client(std::string_view name, bool admin, const Settings& setti
     if (!state_) {
         throw DbError(ErrorCode::Unavailable, "the directory was moved from");
     }
+    if (name.find('\0') != std::string_view::npos) {
+        throw DbError(ErrorCode::InvalidRequest, "a database's name cannot hold a zero byte");
+    }
     char* error = nullptr;
     const std::string named(name);
     HoieDbDatabase* handle = admin ? hoie_db_admin(state_->directory, &error) : hoie_db_database(state_->directory, named.c_str(), &error);
@@ -162,7 +174,15 @@ Client Embedded::client(std::string_view name, bool admin, const Settings& setti
     if (settings.statement_timeout) config.statement_timeout = *settings.statement_timeout;
     if (settings.lock_wait) config.lock_wait = *settings.lock_wait;
     Client made = Client::connect(config, [database] { return std::make_unique<Connection>(database); });
-    std::lock_guard<std::mutex> hold(state_->mutex);
+    std::unique_lock<std::mutex> hold(state_->mutex);
+    if (state_->closed.load()) {
+        // The directory was closed while this client was made: it is
+        // closed here, as `close` would have closed it.
+        hold.unlock();
+        database->release();
+        made.close();
+        throw DbError(ErrorCode::Unavailable, "the directory was closed");
+    }
     auto& list = state_->made;
     list.erase(std::remove_if(list.begin(), list.end(), [](const auto& entry) { return !entry.first.lock(); }), list.end());
     list.emplace_back(WeakClient(made), database);
@@ -176,17 +196,22 @@ void Embedded::close() {
     std::vector<std::pair<WeakClient, std::weak_ptr<NativeDatabase>>> made;
     {
         std::lock_guard<std::mutex> hold(state_->mutex);
+        state_->closed = true;
         made.swap(state_->made);
     }
-    for (auto& [client, database] : made) {
-        if (std::optional<Client> held = client.lock()) {
-            held->close();
-        }
-        if (std::shared_ptr<NativeDatabase> native = database.lock()) {
+    // Each database makes no more connections before its client is
+    // closed, so that a connection its pool asks for in between is
+    // refused and not left open.
+    for (auto& entry : made) {
+        if (std::shared_ptr<NativeDatabase> native = entry.second.lock()) {
             native->release();
         }
     }
-    state_->closed = true;
+    for (auto& entry : made) {
+        if (std::optional<Client> held = entry.first.lock()) {
+            held->close();
+        }
+    }
     std::uint8_t code = 0;
     char* error = nullptr;
     const int status = hoie_db_close(state_->directory, &code, &error);

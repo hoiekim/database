@@ -40,6 +40,8 @@ public sealed class Embedded : IAsyncDisposable
     private readonly object _gate = new();
     // The clients made here, to be closed with the directory.
     private List<(WeakReference<DbClient> Client, WeakReference<DatabaseHandle> Database)> _made = [];
+    // Set by CloseAsync: a client made after it drained the list is ended at once.
+    private bool _closed;
 
     private Embedded(DirectoryHandle directory) => _directory = directory;
 
@@ -49,10 +51,16 @@ public sealed class Embedded : IAsyncDisposable
     /// server does when it starts. One process has a directory at a time:
     /// while this one holds it, another process, or a server, cannot open
     /// it, and this throws an <see cref="IOException"/> that says it is in use.
+    /// A path with a zero byte in it is an <see cref="ArgumentException"/>:
+    /// the library would read only what comes before it.
     /// </summary>
     public static async Task<Embedded> OpenAsync(string path, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);
+        if (path.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException("a path with a zero byte in it", nameof(path));
+        }
         DirectoryHandle directory = await Task.Run(
             () =>
             {
@@ -78,6 +86,11 @@ public sealed class Embedded : IAsyncDisposable
     public async Task<DbClient> DatabaseAsync(string name, Settings? settings = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(name);
+        // The library would read only what comes before it, and open another database.
+        if (name.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new DbException(ErrorCode.InvalidRequest, "a database name with a zero byte in it");
+        }
         DatabaseHandle database = await Task.Run(() => Made(Native.Database(_directory, name, out IntPtr error), error), cancellationToken).ConfigureAwait(false);
         return await ClientAsync(database, name, settings ?? new Settings(), cancellationToken).ConfigureAwait(false);
     }
@@ -101,18 +114,21 @@ public sealed class Embedded : IAsyncDisposable
         List<(WeakReference<DbClient> Client, WeakReference<DatabaseHandle> Database)> made;
         lock (_gate)
         {
+            _closed = true;
             made = _made;
             _made = [];
         }
         foreach (var (client, database) in made)
         {
-            if (client.TryGetTarget(out DbClient? open))
-            {
-                open.Close();
-            }
+            // The database first: a connection the client opens after its
+            // idle ones are closed is then refused, not left open.
             if (database.TryGetTarget(out DatabaseHandle? held) && !held.IsClosed)
             {
                 Native.DatabaseRelease(held);
+            }
+            if (client.TryGetTarget(out DbClient? open))
+            {
+                open.Close();
             }
         }
         (int status, byte code, string message) = await Task.Run(
@@ -167,10 +183,24 @@ public sealed class Embedded : IAsyncDisposable
             database.Dispose();
             throw;
         }
+        bool closed;
         lock (_gate)
         {
-            _made.RemoveAll(entry => !entry.Client.TryGetTarget(out _));
-            _made.Add((new WeakReference<DbClient>(client), new WeakReference<DatabaseHandle>(database)));
+            closed = _closed;
+            if (!closed)
+            {
+                _made.RemoveAll(entry => !entry.Client.TryGetTarget(out _));
+                _made.Add((new WeakReference<DbClient>(client), new WeakReference<DatabaseHandle>(database)));
+            }
+        }
+        if (closed)
+        {
+            // The directory was closed while this was made, too late for
+            // CloseAsync to end it: it is ended here, as that ends the others.
+            Native.DatabaseRelease(database);
+            client.Close();
+            database.Dispose();
+            throw new DbException(ErrorCode.Unavailable, "the directory was closed: open it again");
         }
         return client;
     }

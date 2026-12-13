@@ -213,8 +213,9 @@ public:
     Value(Json json) noexcept : v_(std::move(json)) {}
     Value(List items) noexcept : v_(std::move(items)) {}
     /// A pointer other than to text is not a value; without this it would
-    /// be taken for a `bool`.
-    template <class T>
+    /// be taken for a `bool`. A `char*`, or a `char` array, is text, as a
+    /// `const char*` is.
+    template <class T, std::enable_if_t<!std::is_same_v<std::remove_cv_t<T>, char>, int> = 0>
     Value(T*) = delete;
 
     Kind kind() const noexcept { return static_cast<Kind>(v_.index()); }

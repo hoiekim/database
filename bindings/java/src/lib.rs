@@ -179,7 +179,13 @@ pub extern "system" fn Java_io_github_hoiekim_database_Native_call<'caller>(
             });
             let failed = match answer {
                 Some(Ok(Ok(answer))) => return env.byte_array_from_slice(&answer),
-                None => throw(env, jni_str!("java/net/SocketTimeoutException"), "no answer in time"),
+                None => {
+                    // The request goes on to its end, and the connection ends
+                    // with it: its transaction is rolled back and its named
+                    // locks are let go of, and it answers nothing more.
+                    connection.close();
+                    throw(env, jni_str!("java/net/SocketTimeoutException"), "no answer in time")
+                }
                 Some(Err(failed)) => throw(env, jni_str!("java/lang/IllegalStateException"), failed.to_string()),
                 Some(Ok(Err(e))) => throw(env, jni_str!("java/io/IOException"), e.to_string()),
             };

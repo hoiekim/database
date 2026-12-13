@@ -47,6 +47,7 @@ Bytes json_bytes(const std::string& text) {
 static_assert(!std::is_constructible_v<Value, int*>, "a pointer is not a value");
 static_assert(!std::is_constructible_v<Value, std::chrono::seconds>, "a span of time is not a value");
 static_assert(!std::is_constructible_v<Value, char>, "a character is not an integer here");
+static_assert(std::is_constructible_v<Value, char*>, "a char* is text");
 
 }  // namespace
 
@@ -83,6 +84,11 @@ TEST(each_cpp_type_has_one_kind) {
     CHECK_EQ(encode(7.0f), encode(7.0));
     CHECK_EQ(encode(std::string_view("7")), encode("7"));
     CHECK_EQ(encode(std::string("7")), encode("7"));
+    // Text that is not const is text too, not a pointer.
+    char seven_text[] = "7";
+    char* seven_pointer = seven_text;
+    CHECK_EQ(encode(seven_text), encode("7"));
+    CHECK_EQ(encode(seven_pointer), encode("7"));
 }
 
 TEST(integers_are_64_bit) {

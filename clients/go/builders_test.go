@@ -310,6 +310,17 @@ func TestNestingDeeperThanTheServerReadsIsRefused(t *testing.T) {
 	if err := encodeQuery(QueryRow().Select("x", Expr{ast.Lit{Value: loop}})); err == nil || !strings.Contains(err.Error(), "nests deeper") {
 		t.Error(err)
 	}
+	// So does one given to Val, which copies it first, and so do one
+	// that holds itself twice and a pointer that points at itself.
+	twice := []any{nil, nil}
+	twice[0], twice[1] = twice, twice
+	var self any
+	self = &self
+	for _, looped := range []any{loop, twice, &self} {
+		if err := encodeQuery(QueryRow().Select("x", Val(looped))); err == nil || !strings.Contains(err.Error(), "nests deeper") {
+			t.Error(err)
+		}
+	}
 }
 
 func TestWrites(t *testing.T) {

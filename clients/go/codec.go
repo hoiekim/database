@@ -295,6 +295,9 @@ func putValue(w *writer, v any) {
 		w.u8(tagFloat)
 		w.f64(x)
 	case Decimal:
+		if x.scale > MaxScale {
+			w.fail("a decimal keeps at most %d digits after the point; this one has %d", MaxScale, x.scale)
+		}
 		w.u8(tagDecimal)
 		w.u8(x.scale)
 		w.buf = binary.LittleEndian.AppendUint64(w.buf, x.lo)
@@ -335,7 +338,17 @@ func putValue(w *writer, v any) {
 		}
 		w.leave()
 	case *big.Int:
-		w.fail("%s does not fit the 64-bit integers the database keeps", x)
+		// As normalize has it: a nil one is NULL, and one that fits is
+		// an integer.
+		switch {
+		case x == nil:
+			w.u8(tagNull)
+		case x.IsInt64():
+			w.u8(tagInt)
+			w.zigzag(x.Int64())
+		default:
+			w.fail("%s does not fit the 64-bit integers the database keeps", x)
+		}
 	case invalid:
 		w.fail("%v", x.why)
 	case Query, Insert, Update, Delete:

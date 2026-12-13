@@ -13,8 +13,10 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.hpp"
@@ -187,6 +189,46 @@ TEST(closing_the_directory_ends_the_clients_made_from_it) {
     here.close();
     CODE(Unavailable, db.ping());
     CODE(Unavailable, here.database("shop"));
+    here.close();
+}
+
+TEST(a_client_made_while_the_directory_closes_is_closed_with_it) {
+    Directory d;
+    Embedded here = Embedded::open(d.path);
+    here.database("shop").close();
+    // Clients are asked for on other threads while the directory closes:
+    // each one that was made is ended with it, whichever came first.
+    std::mutex mutex;
+    std::vector<Client> made;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) {
+        threads.emplace_back([&] {
+            for (int j = 0; j < 20; ++j) {
+                try {
+                    Client db = here.database("shop");
+                    std::lock_guard<std::mutex> hold(mutex);
+                    made.push_back(db);
+                } catch (const DbError&) {
+                    // Asked for after the close, or closed as it was made.
+                }
+            }
+        });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    here.close();
+    for (std::thread& thread : threads) thread.join();
+    for (Client& db : made) {
+        CODE(Unavailable, db.ping());
+    }
+}
+
+TEST(a_zero_byte_in_a_path_or_a_name_is_refused) {
+    Directory d;
+    CODE(Io, Embedded::open(d.path + std::string("\0other", 6)));
+    CHECK(!std::filesystem::exists(d.path));
+    Embedded here = Embedded::open(d.path);
+    CODE(InvalidRequest, here.database(std::string("shop\0other", 10)));
+    CHECK(here.admin().admin().list_databases().empty());
     here.close();
 }
 

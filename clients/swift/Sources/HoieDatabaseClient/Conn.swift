@@ -102,6 +102,7 @@ final class Conn {
     private var link: Link?
 
     init(_ config: Config, connector: Connector?) throws {
+        _ = try millis(config.connectTimeout, "a connect timeout")
         statementTimeoutMs = try millis(config.statementTimeout, "a statement timeout")
         _ = try millis(config.lockWait, "a lock wait")
         patience = config.statementTimeout == 0 ? 86_400 : config.statementTimeout + config.lockWait + 10

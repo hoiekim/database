@@ -58,6 +58,8 @@ type Embedded struct {
 	// made is the clients made here, with their databases, to be closed
 	// with the directory.
 	made []made
+	// closed is set by Close: a client made after it is ended at once.
+	closed bool
 }
 
 type made struct {
@@ -151,9 +153,22 @@ func (e *Embedded) client(ctx context.Context, db *handle, name string, settings
 		return nil, err
 	}
 	e.mu.Lock()
+	if e.closed {
+		// Close ran while the client was made, and has ended those it
+		// found: this one is ended here, as they were.
+		e.mu.Unlock()
+		db.release()
+		client.Close()
+		return nil, closedError()
+	}
 	e.made = append(e.made, made{client, db})
 	e.mu.Unlock()
 	return client, nil
+}
+
+// closedError is what is asked of a directory once it is closed.
+func closedError() *database.DbError {
+	return &database.DbError{Code: database.CodeUnavailable, Message: "the directory was closed: open it again"}
 }
 
 // Close writes a checkpoint of every database, so that the next opening
@@ -168,6 +183,7 @@ func (e *Embedded) Close() error {
 	e.mu.Lock()
 	made := e.made
 	e.made = nil
+	e.closed = true
 	e.mu.Unlock()
 	for _, m := range made {
 		m.db.release()
@@ -219,7 +235,12 @@ func (h *handle) connect() (database.Transport, error) {
 	if c == nil {
 		return nil, errors.New("the library made no connection")
 	}
-	return &connection{c: c}, nil
+	t := &connection{c: c}
+	// A connection the client drops without closing is freed, and so
+	// closed, when nothing refers to it any more: a call under way
+	// refers to it until it returns.
+	runtime.SetFinalizer(t, (*connection).finalize)
+	return t, nil
 }
 
 // errFailed is a connection's end, as a socket's error is.
@@ -247,6 +268,10 @@ type answer struct {
 // ctx is done is not kept waiting: the connection is then closed, and
 // the request goes on to its end.
 func (c *connection) Call(ctx context.Context, frame []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		// Nothing is asked of the library for a caller already gone.
+		return nil, err
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -305,6 +330,16 @@ func (c *connection) done() {
 	defer c.mu.Unlock()
 	c.calls--
 	c.free()
+}
+
+// finalize frees the connection unless Close and its last call have.
+func (c *connection) finalize() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.c != nil {
+		C.hoie_db_connection_free(c.c)
+		c.c = nil
+	}
 }
 
 func (c *connection) free() {

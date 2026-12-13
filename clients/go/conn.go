@@ -623,6 +623,11 @@ func (c *conn) send(ctx context.Context, req request) error {
 		// unread: the next answer read would be that one.
 		return lost("an earlier request on this connection was abandoned before its answer was read", nil)
 	}
+	if err := ctx.Err(); err != nil {
+		// Nothing is sent for a caller already gone, and the connection
+		// is still between two requests.
+		return failure(ctx, err, "the request could not be sent in time")
+	}
 	c.broken = true
 	frame := binary.LittleEndian.AppendUint32(make([]byte, 0, 4+len(payload)), uint32(len(payload)))
 	if err := c.s.send(ctx, append(frame, payload...)); err != nil {

@@ -270,26 +270,27 @@ public readonly struct DbDecimal : IEquatable<DbDecimal>
     }
 
     /// <summary>
-    /// The nearest <see cref="decimal"/>: digits past the 28th after the
-    /// point are rounded off, halves away from zero. An
+    /// The nearest <see cref="decimal"/>: digits after the point that a
+    /// decimal cannot hold are rounded off, halves away from zero. It holds
+    /// none past the 28th, and no more than fit in its 96 bits with the
+    /// digits before the point: 10.0000000000000000000000000000 is 10. An
     /// <see cref="OverflowException"/> when the number is beyond what a
     /// decimal holds.
     /// </summary>
     public static explicit operator decimal(DbDecimal value)
     {
-        Int128 m = value.Mantissa;
-        int scale = value.Scale;
-        if (scale > 28)
+        // As many digits after the point as fit, rounded once from the
+        // number itself, so that no digit is rounded twice.
+        for (int keep = Math.Min((int)value.Scale, 28); keep >= 0; keep--)
         {
-            m = RoundAway(m, scale - 28);
-            scale = 28;
+            Int128 m = keep == value.Scale ? value.Mantissa : RoundAway(value.Mantissa, value.Scale - keep);
+            Int128 magnitude = Int128.Abs(m);
+            if (magnitude >> 96 == 0)
+            {
+                return new decimal((int)(uint)(magnitude & uint.MaxValue), (int)(uint)((magnitude >> 32) & uint.MaxValue), (int)(uint)((magnitude >> 64) & uint.MaxValue), m < 0, (byte)keep);
+            }
         }
-        Int128 magnitude = Int128.Abs(m);
-        if (magnitude >> 96 != 0)
-        {
-            throw new OverflowException($"{value} is beyond what a decimal holds");
-        }
-        return new decimal((int)(uint)(magnitude & uint.MaxValue), (int)(uint)((magnitude >> 32) & uint.MaxValue), (int)(uint)((magnitude >> 64) & uint.MaxValue), m < 0, (byte)scale);
+        throw new OverflowException($"{value} is beyond what a decimal holds");
     }
 }
 

@@ -124,6 +124,9 @@ public final class Embedded {
     private let directory: OpaquePointer
     private let lock = NSLock()
     private var made: [Made] = []
+    /// Set under `lock` once `close` has taken `made`, so that a client
+    /// made while it closes is not added after it.
+    private var closed = false
 
     private init(_ directory: OpaquePointer) {
         self.directory = directory
@@ -177,12 +180,18 @@ public final class Embedded {
     /// log, and the next opening replays it.
     public func close() throws {
         lock.lock()
+        closed = true
         let all = made
         made = []
         lock.unlock()
+        // Each database makes no more connections before its client is
+        // closed, so that a connection its pool asks for in between is
+        // refused and not left open.
+        for entry in all {
+            entry.database?.release()
+        }
         for entry in all {
             entry.client?.close()
-            entry.database?.release()
         }
         var code: UInt8 = 0
         var error: UnsafeMutablePointer<CChar>? = nil
@@ -208,6 +217,14 @@ public final class Embedded {
         }
         let connected = try Client.connect(config, connector: { database.connect() })
         lock.lock()
+        if closed {
+            lock.unlock()
+            // The directory was closed while this client was made: it is
+            // closed here, as `close` would have closed it.
+            database.release()
+            connected.close()
+            throw DbError(.unavailable, "the directory was closed")
+        }
         made = made.filter { $0.client != nil }
         made.append(Made(client: connected, database: database))
         lock.unlock()

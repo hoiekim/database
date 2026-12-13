@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -320,4 +322,77 @@ func TestACallerThatStopsWaitingIsNotKeptWaiting(t *testing.T) {
 	}
 	must(t, guard.Unlock(ctx))
 	must(t, db.Ping(ctx))
+}
+
+// A client asked for while the directory closes is either refused or
+// ended with the rest: none is left open, holding the directory, once
+// Close has returned.
+func TestAClientMadeWhileTheDirectoryClosesIsEndedWithIt(t *testing.T) {
+	path := directory(t)
+	for round := range 20 {
+		here := open(t, path)
+		var made sync.WaitGroup
+		type asked struct {
+			db  *database.Client
+			err error
+		}
+		answers := make(chan asked, 16)
+		for range cap(answers) {
+			made.Add(1)
+			go func() {
+				defer made.Done()
+				db, err := here.Database(ctx, "shop")
+				answers <- asked{db, err}
+			}()
+		}
+		must(t, here.Close())
+		made.Wait()
+		close(answers)
+		for got := range answers {
+			if got.err != nil {
+				code(t, database.CodeUnavailable, got.err)
+			} else {
+				code(t, database.CodeUnavailable, got.db.Ping(ctx))
+			}
+		}
+		again, err := embedded.Open(path)
+		if err != nil {
+			t.Fatalf("round %d: the directory is still held after Close: %v", round, err)
+		}
+		must(t, again.Close())
+	}
+}
+
+// A client dropped without being closed, with a transaction open on its
+// connection, lets go of the directory once it is collected, as an
+// Embedded dropped without Close does.
+func TestAClientDroppedWithoutClosingLetsGoOfTheDirectory(t *testing.T) {
+	path := directory(t)
+	func() {
+		here := open(t, path)
+		db, err := here.Database(ctx, "shop")
+		must(t, err)
+		must(t, db.CreateTable(ctx, accounts()))
+		tx, err := db.Begin(ctx)
+		must(t, err)
+		_, err = tx.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 10))
+		must(t, err)
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		runtime.GC()
+		here, err := embedded.Open(path)
+		if err == nil {
+			db, err := here.Database(ctx, "shop")
+			must(t, err)
+			// The transaction never committed.
+			same(t, len(balances(t, db)), 0)
+			must(t, here.Close())
+			return
+		}
+		if !strings.Contains(err.Error(), "in use") || time.Now().After(deadline) {
+			t.Fatalf("the directory is still held: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

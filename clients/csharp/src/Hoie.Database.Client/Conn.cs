@@ -562,7 +562,7 @@ internal sealed class Conn
     /// another request: the next one opens its own, which finds the
     /// database where it now is.
     /// </summary>
-    public bool Gone { get; private set; }
+    public bool Gone { get; set; }
 
     public long LastUsed { get; set; } = Environment.TickCount64;
 
@@ -777,7 +777,9 @@ internal sealed class Conn
         }
         catch (ProtocolException e)
         {
-            throw Fail(DbException.Lost(e.Message));
+            // The rest of the stream cannot be trusted either: the
+            // connection is lost, and the error says why.
+            throw Fail(e);
         }
     }
 
@@ -947,6 +949,12 @@ internal sealed class Pool
                     {
                         conn.Close();
                         continue;
+                    }
+                    catch
+                    {
+                        // Cancelled midway, it holds an answer nobody will read.
+                        conn.Close();
+                        throw;
                     }
                 }
                 return new Lease(this, conn, generation);

@@ -391,16 +391,40 @@ func compactJSON(value any) (string, error) {
 	if err := encoder.Encode(value); err != nil {
 		return "", err
 	}
-	// Encode has refused a value that holds itself, so the walk ends.
-	if err := utf8Strings(reflect.ValueOf(value)); err != nil {
+	if err := utf8Strings(reflect.ValueOf(value), map[visit]bool{}); err != nil {
 		return "", err
 	}
 	return strings.TrimSuffix(out.String(), "\n"), nil
 }
 
+// visit is a pointer, map or slice that utf8Strings is inside of.
+type visit struct {
+	at     uintptr
+	length int
+	t      reflect.Type
+}
+
 // utf8Strings refuses a string, among what encoding/json writes of a
-// value, that is not UTF-8.
-func utf8Strings(v reflect.Value) error {
+// value, that is not UTF-8. A field encoding/json leaves out is left out
+// here. Encode has refused a value that holds itself in what it writes,
+// so one met again on the way down, inside what it does not write, is
+// not walked again: the walk ends.
+func utf8Strings(v reflect.Value, inside map[visit]bool) error {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return nil
+		}
+		here := visit{v.Pointer(), 0, v.Type()}
+		if v.Kind() == reflect.Slice {
+			here.length = v.Len()
+		}
+		if inside[here] {
+			return nil
+		}
+		inside[here] = true
+		defer delete(inside, here)
+	}
 	switch v.Kind() {
 	case reflect.String:
 		if !utf8.ValidString(v.String()) {
@@ -408,30 +432,31 @@ func utf8Strings(v reflect.Value) error {
 		}
 	case reflect.Pointer, reflect.Interface:
 		if !v.IsNil() {
-			return utf8Strings(v.Elem())
+			return utf8Strings(v.Elem(), inside)
 		}
 	case reflect.Slice, reflect.Array:
 		if v.Type().Elem().Kind() == reflect.Uint8 {
 			return nil // written as base64
 		}
 		for i := range v.Len() {
-			if err := utf8Strings(v.Index(i)); err != nil {
+			if err := utf8Strings(v.Index(i), inside); err != nil {
 				return err
 			}
 		}
 	case reflect.Map:
 		for iter := v.MapRange(); iter.Next(); {
-			if err := utf8Strings(iter.Key()); err != nil {
+			if err := utf8Strings(iter.Key(), inside); err != nil {
 				return err
 			}
-			if err := utf8Strings(iter.Value()); err != nil {
+			if err := utf8Strings(iter.Value(), inside); err != nil {
 				return err
 			}
 		}
 	case reflect.Struct:
 		for i := range v.NumField() {
-			if v.Type().Field(i).IsExported() {
-				if err := utf8Strings(v.Field(i)); err != nil {
+			field := v.Type().Field(i)
+			if field.IsExported() && field.Tag.Get("json") != "-" {
+				if err := utf8Strings(v.Field(i), inside); err != nil {
 					return err
 				}
 			}

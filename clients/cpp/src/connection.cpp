@@ -266,8 +266,12 @@ public:
         if (answer_.size() - read_ < n) {
             throw lost("the server closed the connection");
         }
-        std::memcpy(into, answer_.data() + read_, n);
-        read_ += n;
+        // An empty frame is read into nowhere: `into` may be null then,
+        // which memcpy does not take even for nothing.
+        if (n > 0) {
+            std::memcpy(into, answer_.data() + read_, n);
+            read_ += n;
+        }
     }
 
     void close() noexcept override {
@@ -323,10 +327,12 @@ std::string openssl_error(const std::string& otherwise) {
 // the peer has gone and ends a process that has not set that signal aside.
 // This BIO is the same socket written with send(2) as the plain connection
 // writes it, so that a lost server is an error returned, as it is without
-// TLS.
+// TLS. It holds the Socket, not its descriptor, so that once the
+// connection is closed it reads and writes nothing, rather than whatever
+// another connection was given that descriptor for.
 
 int bio_write(BIO* bio, const char* data, int len) {
-    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(bio)));
+    const int fd = static_cast<const Socket*>(BIO_get_data(bio))->fd();
     BIO_clear_retry_flags(bio);
     const ssize_t n = ::send(fd, data, static_cast<std::size_t>(len), NO_SIGNAL);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
@@ -336,7 +342,7 @@ int bio_write(BIO* bio, const char* data, int len) {
 }
 
 int bio_read(BIO* bio, char* into, int len) {
-    const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(bio)));
+    const int fd = static_cast<const Socket*>(BIO_get_data(bio))->fd();
     BIO_clear_retry_flags(bio);
     const ssize_t n = ::recv(fd, into, static_cast<std::size_t>(len), 0);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
@@ -402,7 +408,7 @@ public:
             BIO_free(bio);
             throw failed(openssl_error("out of memory"));
         }
-        BIO_set_data(bio, reinterpret_cast<void*>(static_cast<std::intptr_t>(sock_->fd())));
+        BIO_set_data(bio, sock_.get());
         // The SSL owns the BIO from here, and frees it with itself.
         SSL_set_bio(ssl_.get(), bio, bio);
         // The certificate must be for the name, or for the address.
@@ -687,6 +693,13 @@ void Conn::settle() {
     last_used_ = Clock::now();
 }
 
+void Conn::settle(const DbError& answered) {
+    settle();
+    if (answered.code() == ErrorCode::Unavailable) {
+        gone_ = true;
+    }
+}
+
 codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
     send(request, deadline);
     std::optional<codec::RowSet> merged;
@@ -708,13 +721,11 @@ codec::Response Conn::exchange(const codec::Request& request, Clock::time_point 
             settle();
             return codec::response::Rows{std::move(*merged), false};
         }
-        settle();
         if (auto* error = std::get_if<codec::response::Error>(&response)) {
-            if (error->error.code() == ErrorCode::Unavailable) {
-                gone_ = true;
-            }
+            settle(error->error);
             throw error->error;
         }
+        settle();
         return response;
     }
 }

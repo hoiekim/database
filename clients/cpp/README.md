@@ -58,10 +58,11 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   `rank()`. Constructors are plain: `TableDef("t")`,
   `ColumnDef("c", Type::Int)`, `IndexDef("i")`.
 - **Expressions are built with methods and operators:**
-  `col("a").eq(1).and_(col("b").gt(2))`, and `+ - * / %` and unary `-`.
-  `&&`, `||` and `!` are not given a meaning on expressions, and an
-  expression does not convert to `bool`, so a filter cannot lose half of
-  itself to the language's own logic.
+  `col("a").eq(1).and_(col("b").gt(2))`, `+ - * / %`, unary `-`, and
+  `!`, which is `not_()`. `&&` and `||` are not given a meaning on
+  expressions, since they would not evaluate both sides as the built-in
+  ones do, and an expression does not convert to `bool`, so a filter
+  cannot lose half of itself to the language's own logic.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
 - **It greets the server with protocol version 2** (`codec::PROTOCOL_VERSION`),

@@ -530,7 +530,9 @@ private struct JSONParser {
                 return .uint(v)
             }
         }
-        guard let v = Double(text) else {
+        // A number too large for a double is read as infinity, which JSON
+        // cannot write back: it is refused as out of range.
+        guard let v = Double(text), v.isFinite else {
             throw fail("a number out of range")
         }
         return .double(v)

@@ -162,6 +162,10 @@ public:
     /// Marks the answer read whole: the connection can carry another
     /// request.
     void settle();
+    /// Marks the answer read whole when it was the server's error, which
+    /// the caller then throws: as `settle`, and the connection `gone` if
+    /// the error is `Unavailable`.
+    void settle(const DbError& answered);
     /// Sends a request and reads its whole answer, the frames of a result
     /// in several put together. An error from the server is thrown, and
     /// leaves the connection usable.
