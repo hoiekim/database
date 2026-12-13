@@ -6,13 +6,15 @@ application builds, and the server carries them out as written. This
 file is the contract: what each piece means, and how the things usually
 said in SQL are said here.
 
-The examples are Rust. The clients for TypeScript (`clients/typescript`)
-and Python (`clients/python`) have the same vocabulary under the same
-names, in each language's spelling, and everything this file says of
-what a request means holds for them: it is the server that gives a
-request its meaning. Each client's README lists where it differs (how a
-64-bit integer or a timestamp is held, which names the language had
-taken). The bytes all three send are `PROTOCOL.md`.
+The examples are Rust. The clients for TypeScript (`clients/typescript`),
+Python (`clients/python`), Go (`clients/go`), Java (`clients/java`), C#
+(`clients/csharp`), C++ (`clients/cpp`) and Swift (`clients/swift`) have
+the same vocabulary under the same names, in each language's spelling,
+and everything this file says of what a request means holds for them:
+it is the server that gives a request its meaning. Each client's README
+lists where it differs (how a 64-bit integer or a timestamp is held,
+which names the language had taken). The bytes they all send are
+`PROTOCOL.md`.
 
 ```rust
 use hoie_database_client::*;
@@ -104,6 +106,15 @@ db = here.database("shop")                 # a `Client` of hoie_database_client
 `here.admin()` and `here.close()` are as in Rust; `close` also closes
 the clients made from the directory. `bindings/node` and
 `bindings/python` have the rest.
+
+The other languages hold it the same way, each around its own client:
+Java with its own native module (`bindings/java`), and Go, C#, C++ and
+Swift with one C library (`bindings/c`) that answers the frames as the
+native modules do (`bindings/go`, `bindings/csharp`, `bindings/cpp`,
+`bindings/swift`). For Node on a platform `@hoie/database` has no module
+for, `@hoie/database-wasm` is the same built for WebAssembly
+(`bindings/wasm`): it runs on the application's own thread, and does not
+lock the directory against another process.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
