@@ -839,11 +839,6 @@ fn project(ctx: &Ctx, q: &Query, scope: &Scope, table: &Table, all: &Option<Vec<
 
 /// Runs a query to its rows.
 pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
-    // A deliberate slowdown, to see the benchmark guard fail it. Not for merging.
-    let spin = std::time::Instant::now();
-    while spin.elapsed() < std::time::Duration::from_micros(10) {
-        std::hint::spin_loop();
-    }
     let table = table_of(ctx, &q.table)?;
     if q.is_aggregate() {
         return aggregate(ctx, q, outer);
