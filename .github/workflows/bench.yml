@@ -17,7 +17,7 @@ name: bench
 # fails, as before.
 #
 # Ratios (`this / SQLite`, `this / Postgres`, `through a cluster's router /
-# on its own`) and footprint ceilings live in
+# on its own`, `that router / rqlite`) and footprint ceilings live in
 # `bench/thresholds.json`; any breached workload is run two more times and
 # judged by the median of all three runs to filter out single-run VM jitter
 # without letting a single lucky retry mask a real regression. Run with
@@ -26,10 +26,21 @@ name: bench
 #
 # A rival's ratio does not show a change of ours that is small beside how
 # far ahead of it we are, or beside how much it varies: the embedded
-# engine and the server are also measured against themselves as an
-# earlier commit built them (bench/base_commit.sh says which), the two in
-# turn on this one machine, and held to the `against_base` floors and
-# ceilings of the same file.
+# engine, the server and the cluster's router are also measured against
+# themselves as an earlier commit built them (bench/base_commit.sh says
+# which), the two in turn on this one machine, and held to the
+# `against_base` floors and ceilings of the same file.
+#
+# A rival's ratio also moves with the runner, which a ratio to the base,
+# taken on the same runner, does not. So a rival's limit that breaches
+# while the same figure of the same workload passes against the base
+# (the total CPU, for a suite's total CPU ratio) is put down to the runner:
+# the summary lists it and the log warns of it, and the run passes. A
+# breach the base does not clear fails: the base breached too, or held no
+# such figure (no base, a new workload, a limit of null), or it is of
+# memory or disk. A slow drift that each release passes against the one
+# before, but that wears down the lead over a rival, is thus reported and
+# not failed; the night's runs show it.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -173,9 +184,14 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/base-target"
+          mkdir -p "$RUNNER_TEMP/base-bin"
+          # Its server twice, as this build's is below: with the `cluster`
+          # feature, for the cluster's router, and as it is built unless
+          # asked otherwise.
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p hoie-database --features cluster)
+          cp "$CARGO_TARGET_DIR/release/database" "$RUNNER_TEMP/base-bin/database-cluster"
           (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p hoie-database)
           (cd "$RUNNER_TEMP/base" && cargo build --release --locked -p database-bench --features sqlite)
-          mkdir -p "$RUNNER_TEMP/base-bin"
           cp "$CARGO_TARGET_DIR/release/database" "$CARGO_TARGET_DIR/release/bench" "$RUNNER_TEMP/base-bin/"
           rm -rf "$CARGO_TARGET_DIR"
           git show "$BASE:bench/thresholds.json" > "$RUNNER_TEMP/base-bin/thresholds.json"
@@ -201,6 +217,7 @@ jobs:
           if [ -n "$BASE" ]; then
             against=(
               --base-binary "$RUNNER_TEMP/base-bin/database"
+              --base-cluster-binary "$RUNNER_TEMP/base-bin/database-cluster"
               --base-bench "$RUNNER_TEMP/base-bin/bench"
               --base-thresholds "$RUNNER_TEMP/base-bin/thresholds.json"
               --base-label "$BASE_LABEL"

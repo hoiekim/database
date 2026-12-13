@@ -2834,8 +2834,8 @@ line saying so, as Postgres is.
 For automated checks, `--json <path>` writes the run's figures as JSON
 alongside the Markdown table, and repeatable `--workload <exact name>`
 selects workloads without comma ambiguity. `bench/guard.py` runs the
-embedded-vs-SQLite and server-vs-Postgres comparisons against
-`bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, ratios of the
+embedded-vs-SQLite, server-vs-Postgres, router-vs-server and
+router-vs-rqlite comparisons against `bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, ratios of the
 99th percentile where a workload's tail is held, and memory/disk
 ceilings), running two targeted confirmation passes on any breach and
 judging by the median of all three runs so neither a single VM blip nor a
@@ -2867,8 +2867,9 @@ to 0.69 of Postgres's; so each lookup on one connection is held in CPU
 too. A seventh run on one CPU is not among
 them: on its machine two limits that one CPU does not touch failed as
 well (the tail of the bulk insert against SQLite, and rqlite's CPU on
-sixteen connections), so the guard fails there whatever these are.
-There the server took 1.09 of Postgres's rate on one connection and
+sixteen connections), so the guard failed there whatever these were;
+it now puts such a breach down to the runner where the same figure
+passes against the base (below). There the server took 1.09 of Postgres's rate on one connection and
 0.89 of its CPU, and the router 1.35 of rqlite's rate. Three are left wider: Postgres's
 full-text search, whose own rate went from 84 to 2,090 searches a
 second from one run to another; the bulk insert of JSON documents,
@@ -2888,9 +2889,10 @@ machine moves far less: in two runs of the comparison below on the
 continuous build's machine, each of a build against itself, each
 workload it holds stayed within 0.82 and 1.20 of itself, and within
 0.89 and 1.07 in one of them. So the guard also measures the
-embedded engine and the server against themselves as an earlier commit
-built them (`--base-binary` and `--base-bench`), each run by its own
-build's benchmark: the pull request of a release against the release
+embedded engine, the server and the cluster's router against themselves
+as an earlier commit built them (`--base-binary`, `--base-bench`, and
+`--base-cluster-binary` for the router), each run by its own build's
+benchmark: the pull request of a release against the release
 before it, any other pull request against the branch it is for, and
 the night's run against `main` as it was a day before, which a night
 after a day of no merges does not repeat (`bench/base_commit.sh`). The
@@ -2900,7 +2902,12 @@ neither, and each workload is judged by the median of its rounds'
 ratios, this build's over the base's, against the `against_base` floor
 on the rate and ceiling on the CPU an operation in
 `bench/thresholds.json`; one that breaches runs two rounds more, and is
-judged by the median of the five. A limit that cannot be told from the
+judged by the median of the five. The router is measured on every
+workload the cluster's and rqlite's suites hold. The bulk insert of
+JSON documents is held on its 99th percentile too (1.43, a quarter past
+the most of 22 comparisons on the continuous build's machine, 1.14),
+and each target's CPU over the whole run, the median of the three full
+rounds, against a ceiling of its own (`max_total_cpu_ratio`, 1.25). A limit that cannot be told from the
 noise is null there: the CPU of the embedded engine's lookup and
 insert on one connection, which is two to five of the 10 ms ticks the
 kernel counts CPU in, and both limits of the server's durable insert on
@@ -2917,10 +2924,33 @@ build: the full-text search (0.5 and 2.0), which fell
 to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
 it finds its index merged or not, and the CPU of the transfer all into
 one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
-A workload the base's thresholds do not name is new, and is not
-measured against it. A change to what a
+The router's durable insert on one connection has no limit there, for
+the same disk as the server's. A workload the base's thresholds do not
+name is new, and is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
 means to change it renames it.
+
+The base also says whose a breach of a rival's limit is. A ratio to a
+rival moves with the machine the run is given as well as with the
+build; a ratio to the base, measured on that machine in the same run,
+moves with the build alone. Limits against a rival come from runs the
+guard passed, so a kind of runner slower than any of those never widens
+them, and on such a runner the guard failed builds that `main` failed
+too: on one, the server took 14.0 µs a lookup whichever of the two
+builds it was, and 0.90 of Postgres's CPU against a ceiling of 0.87.
+So a rival's limit that breaches while the same figure of the same
+workload passes against the base is put down to the runner: the
+summary lists it under "Breached by the runner, not by this build" and
+marks it `RUNNER`, the job's log warns of it, and the run passes. A
+suite's total CPU ratio to its rival is put down to the runner by the
+target's CPU over the whole run against the base. Nothing else is: a
+breach fails where the base breached too, where it held no such figure
+(a run with no base, a workload new to it, a limit of null there), and
+always for idle and peak memory and disk, which are this build's own
+and no ratio to anything. What that gives up is a drift slow enough to
+pass each release against the one before while it wears down the lead
+over a rival: that is reported and not failed, and the night's runs
+show it.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with

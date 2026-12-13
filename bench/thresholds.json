@@ -176,12 +176,16 @@
   "against_base": {
     "min_ops_ratio": 0.80,
     "max_cpu_ratio": 1.25,
+    "max_total_cpu_ratio": 1.25,
     "sqlite": {
       "session lookup with user (1 connection)": {
         "max_cpu_ratio": null
       },
       "durable insert (1 connection)": {
         "max_cpu_ratio": null
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "max_p99_ratio": 1.43
       }
     },
     "postgres": {
@@ -195,6 +199,15 @@
       },
       "transfer transaction, all into one account (8 connections)": {
         "max_cpu_ratio": 1.60
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "max_p99_ratio": 1.43
+      }
+    },
+    "cluster": {
+      "durable insert (1 connection)": {
+        "min_ops_ratio": null,
+        "max_cpu_ratio": null
       }
     }
   }

@@ -86,8 +86,11 @@ The pull request is also the one the benchmark regression guard runs on
 `Cargo.toml` and measures what is about to be released against
 `bench/thresholds.json`, which it does on no other pull request unless
 that one is labelled `bench`, and against the last release, built from
-its tag beside it. A breach there is of something merged since the last
-release; the nightly runs on `main` say which night it came in.
+its tag beside it. A breach that fails it is of something merged since
+the last release; the nightly runs on `main` say which night it came in.
+A breach of a rival's limit whose figure passes against the last
+release is listed as the runner's, and does not fail it
+(`docs/PERFORMANCE.md`, "Running it").
 
 ## After the merge
 
