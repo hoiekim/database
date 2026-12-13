@@ -1272,6 +1272,14 @@ class GuardTests(unittest.TestCase):
             for wl_name, limits in against.get(name, {}).items():
                 self.assertIn(wl_name, measured["workloads"], f"against_base: {name} measures no workload {wl_name!r}")
                 self.assertLessEqual(set(limits), limit_keys, f"against_base: {name}: {wl_name}: not a limit")
+        # The durable insert on one connection: its rate held against the
+        # base on every target, by the unstalled estimate; its CPU, counted
+        # in ticks, not.
+        durable = "durable insert (1 connection)"
+        for name in guard.AGAINST_BASE:
+            own = against.get(name, {}).get(durable, {})
+            self.assertNotIn("min_ops_ratio", own, f"against_base: {name}: {durable}: its rate is held")
+            self.assertIsNone(own.get("max_cpu_ratio", "held"), f"against_base: {name}: {durable}: its CPU is not")
         # Every suite's target is measured against the base by one of them.
         self.assertEqual(set(guard.MEASURED_BY), set(suites))
 
