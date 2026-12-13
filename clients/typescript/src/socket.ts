@@ -9,44 +9,46 @@ import { readFileSync } from "node:fs";
 import * as net from "node:net";
 import * as tls from "node:tls";
 
-import type { Config, Stream, Tls } from "./conn.js";
+import type { Config, SecureContext, Stream, Tls } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
 
 /** The longest a timer waits: Node fires one set for longer at once. */
 const LONGEST_TIMER_MS = 0x7fff_ffff;
-
-/** What `tlsContext` makes: opaque to the rest of the client. */
-export type SecureContext = tls.SecureContext;
 
 /**
  * What a client's connections are verified against when it asks for TLS:
  * made once for the client, so the authorities are read once. The server
  * speaks TLS 1.3 and nothing older.
  */
-export function tlsContext(how: Tls): tls.SecureContext {
+export function tlsContext(how: Tls): SecureContext {
   const invalid = (what: string): DbError => new DbError(ErrorCode.Connection, `TLS cannot be set up: ${what}`);
   try {
-    if (how.ca === undefined) return tls.createSecureContext({ minVersion: "TLSv1.3" });
+    if (how.ca === undefined) return opaque(tls.createSecureContext({ minVersion: "TLSv1.3" }));
     const ca = readFileSync(how.ca);
     // Node takes a file without a certificate for no authorities at all,
     // and every handshake then fails without a word about the file.
     if (!ca.includes("-----BEGIN CERTIFICATE-----")) throw invalid(`${how.ca} holds no certificate`);
     // Authorities given here replace the ones Node trusts.
-    return tls.createSecureContext({ minVersion: "TLSv1.3", ca });
+    return opaque(tls.createSecureContext({ minVersion: "TLSv1.3", ca }));
   } catch (e) {
     throw e instanceof DbError ? e : invalid(e instanceof Error ? e.message : String(e));
   }
 }
 
 /** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
-function secure(socket: net.Socket, config: Config, how: Tls, context: tls.SecureContext): Promise<tls.TLSSocket> {
+/** The context as the rest of the client holds it, which is `tls.SecureContext` unnamed. */
+function opaque(context: tls.SecureContext): SecureContext {
+  return context as unknown as SecureContext;
+}
+
+function secure(socket: net.Socket, config: Config, how: Tls, context: SecureContext): Promise<tls.TLSSocket> {
   const where = `${config.host}:${config.port}`;
   const name = how.name ?? config.host.replace(/^\[|\]$/g, "");
   const failed = (why: string): DbError => new DbError(ErrorCode.Connection, `the TLS handshake with the database at ${where} failed: ${why}`);
   return new Promise<tls.TLSSocket>((resolve, reject) => {
     // The certificate is checked against `host`, a name or an address;
     // only a name may be sent to the server as the one asked for.
-    const secured = tls.connect({ socket, secureContext: context, host: name, ...(net.isIP(name) ? {} : { servername: name }), rejectUnauthorized: true });
+    const secured = tls.connect({ socket, secureContext: context as unknown as tls.SecureContext, host: name, ...(net.isIP(name) ? {} : { servername: name }), rejectUnauthorized: true });
     const settle = (): void => {
       clearTimeout(timer);
       secured.off("secureConnect", verified);

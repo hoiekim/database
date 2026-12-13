@@ -12,6 +12,7 @@ declare const WebAssembly: { Memory: new (descriptor: { initial: number }) => { 
 const ESUCCESS = 0;
 const EBADF = 8;
 const EEXIST = 20;
+const EFBIG = 22;
 const EISDIR = 31;
 const ENOENT = 44;
 const ENOTDIR = 54;
@@ -133,4 +134,20 @@ test("a directory read while its entries are removed lists every entry not remov
     assert.equal(calls.path_unlink_file!(3, ...put(name)), ESUCCESS);
   }
   assert.deepEqual(read, ["a", "b", "c", "d"]);
+});
+
+test("a size or cookie of 2^63 or more, which comes in below 0, is taken as the large number it is", () => {
+  const { calls, view, open, write, read } = wasi();
+  const fd = open("a", CREAT) as number;
+  assert.equal(write(fd, "kept"), ESUCCESS);
+  // A u64 arrives from the module as a signed i64.
+  for (const size of [-1n, -(1n << 63n)]) assert.equal(calls.fd_filestat_set_size!(fd, size), EFBIG);
+  assert.equal(calls.fd_seek!(fd, 0n, 0, 64), ESUCCESS);
+  assert.equal(read(fd, 10), "kept");
+  // Past every entry: nothing is listed.
+  for (const cookie of [-1n, -(1n << 63n)]) {
+    view().setUint32(64, 999, true);
+    assert.equal(calls.fd_readdir!(3, 4096, 256, cookie, 64), ESUCCESS);
+    assert.equal(view().getUint32(64, true), 0);
+  }
 });

@@ -4,11 +4,8 @@
 // held in its own page, by a `Connector` (`@hoie/database-wasm`), and
 // everything else of the client is the same.
 
-import type { Config, Stream, Tls } from "./conn.js";
+import type { Config, SecureContext, Stream, Tls } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
-
-/** Nothing: no context is ever made here. */
-export type SecureContext = never;
 
 function socketless(): DbError {
   return new DbError(ErrorCode.Connection, "a browser has no sockets to reach a database server with: connect to a database held in the page (@hoie/database-wasm)");

@@ -251,7 +251,8 @@ export class Wasi {
 
       fd_filestat_set_size: (fd: number, size: bigint) => {
         const { node } = this.file(fd);
-        if (size > BigInt(LARGEST)) return Errno.FBIG;
+        // A size is unsigned, and one of 2^63 or more comes in below 0.
+        if (size < 0n || size > BigInt(LARGEST)) return Errno.FBIG;
         node.contents.resize(Number(size));
         return 0;
       },
@@ -329,7 +330,10 @@ export class Wasi {
         return 0;
       },
 
-      fd_readdir: (fd: number, buf: number, len: number, cookie: bigint, used: number) => {
+      fd_readdir: (fd: number, buf: number, len: number, signed: bigint, used: number) => {
+        // A cookie is unsigned, and one of 2^63 or more comes in below 0:
+        // past every entry, as any larger than the listing is.
+        const cookie = BigInt.asUintN(64, signed);
         const descriptor = this.directory(fd);
         const { node } = descriptor;
         // The names as they were when the listing began (cookie 0), so

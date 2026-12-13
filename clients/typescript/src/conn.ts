@@ -2,13 +2,25 @@
 
 // The socket, from `socket.ts` under Node and `socket-browser.ts` in a
 // browser (package.json's `imports`): nothing else of the client is Node's.
-import { type SecureContext, dial, tlsContext } from "#socket";
+import { dial, tlsContext } from "#socket";
 
 import type * as ast from "./ast.js";
 import { MAX_FRAME, PROTOCOL_VERSION, ProtocolError, decodeResponse, encodeRequest } from "./codec.js";
 import { DbError, ErrorCode } from "./errors.js";
 
 export const DEFAULT_PORT = 5454;
+
+declare const secured: unique symbol;
+
+/**
+ * What `tlsContext` makes of a client's TLS settings, for each of its
+ * connections. Opaque here: under Node it is a `tls.SecureContext`, and
+ * declaring it as one would put `node:tls` into the types a browser
+ * project reads.
+ */
+export interface SecureContext {
+  readonly [secured]: true;
+}
 
 /** A pooled connection that sat idle this long is pinged before it is trusted with a request. */
 const IDLE_CHECK_MS = 20_000;
