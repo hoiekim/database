@@ -7,7 +7,7 @@ place of a native module for each: for a platform that package has no
 module for, or where a native module cannot be loaded. The client is the
 one of `@hoie/database-client`, and nothing else changes: the same
 statements, transactions and answers, and a commit on disk before it is
-answered. Node 20 or later; an ES module.
+answered. Node 20 or later, or a browser's page (below); an ES module.
 
 ```sh
 npm install @hoie/database-wasm
@@ -59,10 +59,58 @@ server; this one says what differs from that package.
 - **It is slower.** A request is answered by WebAssembly, under Node's
   WASI, which Node still calls experimental and says so once when it is
   first used.
-- **Node only.** The module reads and writes the directory through
-  WASI, which Node has (`node:wasi`) and browsers do not. Another host of
-  WASI can load `hoie-database.wasm` itself: `src/lib.rs` documents the
-  functions it exports.
+- **Another host of WASI** can load `hoie-database.wasm` itself:
+  `src/lib.rs` documents the functions it exports. A browser has no WASI
+  of its own: the package brings one, below.
+
+## In a browser
+
+In a page, the package holds a directory in a worker of its own, kept
+in the site's origin private file system (OPFS), and the page's clients
+ask the worker over messages. A bundler that follows the `browser`
+condition (Vite, webpack, esbuild, Rollup with its resolver) picks it
+for `@hoie/database-wasm`; `@hoie/database-wasm/browser` names it in any
+case.
+
+```ts
+import { open, Query } from "@hoie/database-wasm";
+
+const here = await open("shop-data");       // a directory in the origin private file system: a name, or names with `/` between
+const db = await here.database("shop");     // a `Client`, as under Node
+const items = await db.query(Query.table("items"));
+await here.close();
+```
+
+- **The worker.** `open` starts `worker.js` of the package, in the form
+  bundlers find and bundle (`new URL("./worker.js", import.meta.url)`),
+  and the worker fetches `hoie-database.wasm` beside the package's
+  files. Where they are served from elsewhere, say where:
+  `open(path, { worker: url, module: url })`. The worker of the package
+  is `@hoie/database-wasm/worker`, and the module
+  `@hoie/database-wasm/hoie-database.wasm`.
+- **Held against the site's other pages.** While it is open, a
+  directory is held, by the browser's locks, against every other page,
+  tab and worker of the site: opened again, it is refused with
+  `Unavailable`, until it is closed and every connection its clients
+  lent out is closed too. A page closed without closing it lets go of
+  it, and loses nothing committed.
+- **What is kept, and where.** The directory's files are kept in
+  slots, files of OPFS named `1.slot`, `2.slot` and on, made ahead so
+  that the module can write without waiting: each holds one of the
+  engine's files, under its name. They are kept as long as the site's
+  storage is: a browser can clear it when it runs short of room, unless
+  the page asks it not to with `navigator.storage.persist()`.
+- **In memory.** `open(path, { storage: "memory" })` holds a new,
+  empty directory in the worker's memory instead, gone when it is
+  closed: for a browser with no origin private file system (or none in
+  a worker), and for tests.
+- **No server.** A page has no sockets: a client connecting to a server
+  from it is refused.
+- **A browser's limits.** A path in the directory is at most 484 bytes.
+  A wait in the module (for a named lock, or a backoff) is spent
+  waiting on the worker's thread. The package is tested in Chrome; other
+  browsers with OPFS's synchronous access handles in workers have not
+  been tried.
 
 ## Building and testing
 
@@ -76,6 +124,9 @@ cd clients/typescript && npm ci && npm run build   # the client this package dep
 cd ../../bindings/wasm
 npm ci
 npm run wasm       # builds the module into this directory, as hoie-database.wasm
-npm test           # test/: what a directory held in this process does that a server does not
-cd ../../clients/typescript && DATABASE_TEST_EMBEDDED=wasm npm test   # the client's own suite, against a directory held by this package
+npm test           # test/: what a directory held in this process does that a server does not, and the browser's path under Node
+npm run test:browser   # the package in a real Chrome, if one is on the PATH (or in CHROME): kept in OPFS from one loading to the next
+cd ../../clients/typescript
+DATABASE_TEST_EMBEDDED=wasm npm test           # the client's own suite, against a directory held by this package
+DATABASE_TEST_EMBEDDED=wasm-browser npm test   # the same, through the browser's worker and WASI, run under Node
 ```

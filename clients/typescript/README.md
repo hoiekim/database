@@ -224,7 +224,13 @@ and gives this client of it (`bindings/node` in the repository). It
 does so with `Client.connect(config, connector)`: the connector opens a
 `Transport` for each of the client's connections, which answers the
 frames the client writes as a server would, and the address in
-`config` is not used.
+`config` is not used. `@hoie/database-wasm` does the same, under Node or
+in a browser's page.
+
+In a browser the client loads with no Node module (a bundler takes it
+by the `browser` condition of its `#socket` import), and connects only
+by a connector: a page has no sockets, and a connection to a server is
+refused.
 
 ## Tests
 
@@ -248,4 +254,7 @@ npm test
   no server binary is found; `DATABASE_BIN` names one. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by the package `@hoie/database`, built in `bindings/node`,
-  but for those about what only a server has.
+  but for those about what only a server has; with `=wasm` by
+  `@hoie/database-wasm` under Node's WASI, and with `=wasm-browser` by the
+  same as a browser's page runs it, in a worker on its own WASI, run
+  under Node.

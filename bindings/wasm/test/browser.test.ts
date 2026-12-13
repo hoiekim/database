@@ -1,0 +1,340 @@
+// The package as a browser's page holds a directory: in a worker, kept in
+// the origin private file system or in memory. Run under Node, over a
+// `MessageChannel`, with OPFS on disk (`page.ts`, `opfs.ts`); the clients'
+// suite runs on it too, with DATABASE_TEST_EMBEDDED=wasm-browser. That it
+// runs in a real browser is `browser/run.mjs`.
+
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type TestContext, test } from "node:test";
+
+import { Client, ColumnDef, DbError, ErrorCode, Insert, type Peer, Query, TableDef, Type, over } from "../lib/browser.js";
+import { LONGEST_PATH, OpfsStore, crc32 } from "../lib/opfs.js";
+import { type Port, serve } from "../lib/serve.js";
+import { Errno, Refused } from "../lib/tree.js";
+import { Directory, FakeLocks, crash, failWrites, flushes } from "./opfs.js";
+import { host, locks, openIn } from "./page.js";
+
+/** An origin private file system of the test's own, on disk, removed after it. */
+function origin(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), "hoie-database-wasm-browser-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function code(expected: ErrorCode, attempt: Promise<unknown>): Promise<DbError> {
+  const refused = await attempt.then(
+    () => assert.fail("it was not refused"),
+    (e: unknown) => e,
+  );
+  assert.ok(refused instanceof DbError, String(refused));
+  assert.equal(refused.code, expected, refused.message);
+  return refused;
+}
+
+const accounts = (): TableDef => new TableDef("accounts").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("balance", Type.Int)).primaryKey(["id"]);
+
+const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts"))).column("balance");
+
+test("a page's directory is kept in the origin private file system from one opening to the next", async (t) => {
+  const root = origin(t);
+  let here = await openIn(root, "apps/shop-data");
+  const db = await here.database("shop");
+  assert.ok(db instanceof Client);
+  await db.createTable(accounts());
+  await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+  await db.transaction(async (tx) => {
+    await tx.insert(Insert.into("accounts").set("id", 2).set("balance", 20));
+  });
+  await here.close();
+  // Its files are slots in the directory named, one within another.
+  assert.ok(readdirSync(join(root, "apps", "shop-data")).every((name) => /^[1-9][0-9]*\.slot$/.test(name)));
+
+  here = await openIn(root, "apps/shop-data");
+  try {
+    assert.deepEqual(await balances(await here.database("shop")), [10, 20]);
+    assert.deepEqual(await (await here.admin()).admin.listDatabases(), ["shop"]);
+  } finally {
+    await here.close();
+  }
+});
+
+test("a page that ends without closing loses nothing committed", async (t) => {
+  const root = origin(t);
+  const { port1, port2 } = new MessageChannel();
+  serve(port1 as unknown as Port, host(root));
+  const here = await over(port2 as unknown as Peer, "data", {});
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+  // The page is closed: its worker ends, with its handles and its lock.
+  port1.close();
+  port2.close();
+  crash(join(root, "data"));
+  locks.crash();
+
+  const again = await openIn(root, "data");
+  try {
+    assert.deepEqual(await balances(await again.database("shop")), [10]);
+  } finally {
+    await again.close();
+  }
+});
+
+test("a directory is held against every other page and worker until it is closed", async (t) => {
+  const root = origin(t);
+  const here = await openIn(root, "data");
+  await (await here.database("shop")).createTable(accounts());
+  // By the browser's lock.
+  await code(ErrorCode.Unavailable, openIn(root, "data"));
+  await code(ErrorCode.Unavailable, openIn(root, "./data/"));
+  // Where there are no locks, by the handles on its files, which one
+  // page or worker holds at a time.
+  await code(ErrorCode.Unavailable, openIn(root, "data", {}, null));
+  // Another directory is another.
+  const other = await openIn(root, "other");
+  await other.close();
+  await here.close();
+  const next = await openIn(root, "data");
+  try {
+    // A second close of the first lets go of nothing.
+    await here.close();
+    await code(ErrorCode.Unavailable, openIn(root, "data"));
+    assert.deepEqual(await balances(await next.database("shop")), []);
+  } finally {
+    await next.close();
+  }
+});
+
+test("a directory is held until the last connection lent out by its clients is closed", async (t) => {
+  const root = origin(t);
+  const here = await openIn(root, "data");
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  let closed!: () => void;
+  const wasClosed = new Promise<void>((resolve) => (closed = resolve));
+  let reopened: Promise<unknown> | undefined;
+  const ended = db
+    .transaction(async (tx) => {
+      await tx.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+      await wasClosed;
+      await code(ErrorCode.Unavailable, openIn(root, "data"));
+      reopened = Promise.resolve();
+    })
+    .catch(() => undefined);
+  await here.close();
+  closed();
+  await ended;
+  assert.ok(reopened, "the opening while the transaction was open was not tried");
+  // The worker lets go once the transaction's connection is closed.
+  for (let tries = 0; ; tries++) {
+    try {
+      await (await openIn(root, "data")).close();
+      break;
+    } catch (e) {
+      if (tries > 100 || !(e instanceof DbError)) throw e;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+});
+
+test("a client asked for while the directory closes is closed with it", async (t) => {
+  const root = origin(t);
+  const here = await openIn(root, "data");
+  const asked = [here.database("shop"), here.admin(), here.database("other")];
+  await here.close();
+  for (const result of await Promise.allSettled(asked)) {
+    if (result.status === "fulfilled") {
+      await code(ErrorCode.Unavailable, result.value.query(Query.table("x")));
+    } else {
+      assert.ok(result.reason instanceof DbError || result.reason instanceof Error);
+    }
+  }
+  const again = await openIn(root, "data");
+  await again.close();
+});
+
+test("closing the directory ends the clients made from it", async (t) => {
+  const here = await openIn(origin(t), "data");
+  const db = await here.database("shop");
+  await db.ping();
+  await here.close();
+  await code(ErrorCode.Unavailable, db.ping());
+  await code(ErrorCode.Unavailable, here.database("shop"));
+});
+
+test("a directory in memory is new when it is opened, and gone when it is closed", async (t) => {
+  const root = origin(t);
+  const here = await openIn(root, "data", { storage: "memory" });
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+  assert.deepEqual(await balances(db), [10]);
+  // Nothing of it is in the origin private file system, and it is held
+  // against no one.
+  assert.deepEqual(readdirSync(root), []);
+  const other = await openIn(root, "data", { storage: "memory" });
+  try {
+    assert.deepEqual(await (await other.database("shop")).describe(), []);
+  } finally {
+    await other.close();
+    await here.close();
+  }
+});
+
+test("a path that leaves the origin private file system, or names nothing, is refused", async (t) => {
+  const root = origin(t);
+  for (const path of ["..", "a/../../b", "", "/", "."]) {
+    await assert.rejects(openIn(root, path), /names no directory|goes up out/, path);
+  }
+  await assert.rejects(openIn(root, "data", { storage: "disk" as "opfs" }), /"opfs" or "memory"/);
+});
+
+// The store, slot by slot.
+
+/** A store of OPFS on `path`, and the tree it holds, as `path` reads. */
+async function store(path: string) {
+  return OpfsStore.open(new Directory(path));
+}
+
+function bytes(text: string): Uint8Array {
+  return new TextEncoder().encode(text);
+}
+
+function text(contents: { size(): number; read(into: Uint8Array, at: number): number }): string {
+  const into = new Uint8Array(contents.size());
+  contents.read(into, 0);
+  return new TextDecoder().decode(into);
+}
+
+test("a slot's header is flushed before the call that wrote it returns, and a file's bytes when it is synced", async (t) => {
+  const root = origin(t);
+  const { store: kept } = await store(root);
+  flushes.clear();
+  const file = kept.create("a", "file");
+  assert.equal([...flushes.values()].reduce((a, b) => a + b, 0), 1);
+  file.contents!.write(bytes("hello"), 0);
+  assert.equal([...flushes.values()].reduce((a, b) => a + b, 0), 1);
+  file.contents!.sync();
+  assert.equal([...flushes.values()].reduce((a, b) => a + b, 0), 2);
+  kept.close();
+});
+
+test("a rename stopped between its two headers leaves the renamed file with the name", async (t) => {
+  const root = origin(t);
+  let opened = await store(root);
+  const a = opened.store.create("a", "file");
+  a.contents!.write(bytes("new"), 0);
+  const b = opened.store.create("b", "file");
+  b.contents!.write(bytes("old"), 0);
+  // The renamed file's header is written, and the replaced one's is not.
+  let headers = 0;
+  failWrites((_path, at) => !(at < 4096 && ++headers > 1));
+  try {
+    assert.throws(() => opened.store.move(a, "b", b));
+  } finally {
+    failWrites(null);
+  }
+  opened.store.close();
+
+  opened = await store(root);
+  assert.deepEqual(
+    opened.entries.map(({ path }) => path),
+    ["b"],
+  );
+  assert.equal(text(opened.entries[0]!.kept.contents!), "new");
+  opened.store.close();
+});
+
+test("a header half written is passed over for the slot's other", async (t) => {
+  const root = origin(t);
+  let opened = await store(root);
+  const a = opened.store.create("a", "file");
+  a.contents!.write(bytes("kept"), 0);
+  opened.store.move(a, "b", null);
+  opened.store.close();
+  // The last header, "b", is in the slot's first place: spoil a byte of it.
+  const slot = readdirSync(root)
+    .map((name) => join(root, name))
+    .find((path) => {
+      const first = readFileSync(path).subarray(0, 512);
+      return first.readUInt32LE(20) === 1 && first[24] === 0x62;
+    })!;
+  const spoiled = readFileSync(slot);
+  spoiled[30] = spoiled[30]! ^ 0xff;
+  writeFileSync(slot, spoiled);
+  assert.notEqual(crc32(spoiled.subarray(0, 508)), spoiled.readUInt32LE(508));
+
+  opened = await store(root);
+  assert.deepEqual(
+    opened.entries.map(({ path }) => path),
+    ["a"],
+  );
+  assert.equal(text(opened.entries[0]!.kept.contents!), "kept");
+  opened.store.close();
+});
+
+test("a file removed is read until it is forgotten, and its slot is then free", async (t) => {
+  const root = origin(t);
+  let opened = await store(root);
+  const slots = readdirSync(root).length;
+  const a = opened.store.create("a", "file");
+  a.contents!.write(bytes("still here"), 0);
+  opened.store.remove(a);
+  assert.equal(text(a.contents!), "still here");
+  opened.store.forget(a);
+  opened.store.close();
+  opened = await store(root);
+  assert.deepEqual(opened.entries, []);
+  assert.equal(readdirSync(root).length, slots);
+  opened.store.close();
+});
+
+test("a directory that holds files is not renamed, and a path too long is refused", async (t) => {
+  const { store: kept } = await store(origin(t));
+  const dir = kept.create("d", "directory");
+  kept.create("d/f", "file");
+  assert.throws(
+    () => kept.move(dir, "e", null),
+    (e: unknown) => e instanceof Refused && e.errno === Errno.NOTSUP,
+  );
+  const empty = kept.create("x", "directory");
+  kept.move(empty, "y", null);
+  assert.throws(
+    () => kept.create("p".repeat(LONGEST_PATH + 1), "file"),
+    (e: unknown) => e instanceof Refused && e.errno === Errno.NAMETOOLONG,
+  );
+  kept.close();
+});
+
+test("free slots are made between calls, and a call with none free is refused", async (t) => {
+  const { store: kept } = await store(origin(t));
+  const made: unknown[] = [];
+  // More files than slots made at the opening, in one call.
+  assert.throws(
+    () => {
+      for (let i = 0; i < 1000; i++) made.push(kept.create(`f${i}`, "file"));
+    },
+    (e: unknown) => e instanceof Refused && e.errno === Errno.NOSPC,
+  );
+  assert.ok(made.length >= 16, `${made.length} made`);
+  // Between calls, enough are made again for as many files again.
+  await kept.reserve();
+  for (let i = 0; i < made.length; i++) kept.create(`g${i}`, "file");
+  kept.close();
+});
+
+test("the browser's locks are held until let go of, and refused meanwhile", async () => {
+  const fake = new FakeLocks();
+  let release!: () => void;
+  const held = fake.request("x", { ifAvailable: true }, (lock) => {
+    assert.notEqual(lock, null);
+    return new Promise<void>((resolve) => (release = resolve));
+  });
+  await fake.request("x", { ifAvailable: true }, async (lock) => assert.equal(lock, null));
+  release();
+  await held;
+  await fake.request("x", { ifAvailable: true }, async (lock) => assert.notEqual(lock, null));
+});

@@ -1,8 +1,11 @@
 //! The WebAssembly module of the npm package `@hoie/database-wasm`:
 //! `hoie_database_frames` built for WASI (`wasm32-wasip1`), with functions
 //! that JavaScript, or any host of WASI, can call. `lib/index.ts` is what
-//! an application imports; it hands these connections to the TypeScript
-//! client in place of sockets, as `@hoie/database` hands its own.
+//! an application imports under Node, on Node's WASI; `lib/browser.ts`
+//! what a page imports, which runs the module in a worker on a WASI of
+//! the package's own (`lib/wasi.ts`). Each hands these connections to the
+//! TypeScript client in place of sockets, as `@hoie/database` hands its
+//! own.
 //!
 //! WebAssembly has one thread, the host's, and the module runs only while
 //! the host is in one of its functions. A request is begun with

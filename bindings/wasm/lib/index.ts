@@ -2,7 +2,8 @@
 // the client of `@hoie/database-client`, the one an application connects
 // to a server with, on a data directory it holds itself. As the package
 // `@hoie/database`, with one module for every platform Node runs on in
-// place of a native one for each.
+// place of a native one for each. This is the package under Node; in a
+// browser it is `browser.ts` (package.json's `exports`).
 //
 //     import { open, ColumnDef, TableDef, Type } from "@hoie/database-wasm";
 //
@@ -18,11 +19,13 @@
 // `@hoie/database`.
 
 import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { WASI } from "node:wasi";
 
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
-import { Instance } from "./module.js";
+import { type Compiled, Instance, MOUNTED, compile } from "./module.js";
 
 export * from "@hoie/database-client";
 
@@ -50,12 +53,28 @@ export async function open(path: string): Promise<Embedded> {
   if (held.has(key)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
   const hold = new Hold(key);
   try {
-    const instance = await Instance.of(at);
+    const wasi = new WASI({ version: "preview1", preopens: { [MOUNTED]: at }, returnOnExit: true });
+    const instance = await Instance.of(await module(), { imports: () => wasi.getImportObject() as Record<string, Record<string, unknown>>, initialize: (instance) => wasi.initialize(instance) });
     return new Embedded(instance, instance.open(), hold);
   } catch (e) {
     hold.release();
     throw e;
   }
+}
+
+let compiled: Promise<Compiled> | null = null;
+
+/** The module, compiled once in a process. */
+function module(): Promise<Compiled> {
+  compiled ??= readFile(new URL("../../hoie-database.wasm", import.meta.url)).then(
+    (bytes) => compile(bytes),
+    (e: NodeJS.ErrnoException) => {
+      compiled = null;
+      if (e.code === "ENOENT") throw new Error("@hoie/database-wasm has no hoie-database.wasm: build it with `npm run wasm`");
+      throw e;
+    },
+  );
+  return compiled;
 }
 
 /** The directories open on this thread, by device and inode. */

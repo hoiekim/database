@@ -23,6 +23,13 @@
       "default": "./dist/src/index.js"
     }
   },
+  "imports": {
+    "#socket": {
+      "types": "./dist/src/socket.d.ts",
+      "browser": "./dist/src/socket-browser.js",
+      "default": "./dist/src/socket.js"
+    }
+  },
   "files": [
     "dist/src",
     "src"

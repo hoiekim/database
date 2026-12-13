@@ -13,7 +13,10 @@
 // built in `bindings/node` (`npm ci && npm run native` there), and the
 // tests about what only a server has are skipped. Set to `wasm`, the
 // directory is held by `@hoie/database-wasm`, built in `bindings/wasm`
-// (`npm ci && npm run wasm && npm run build` there).
+// (`npm ci && npm run wasm && npm run build` there); set to
+// `wasm-browser`, by the same package as a browser's page holds it, in a
+// worker, kept in the origin private file system, here a stand-in for
+// those under Node (`bindings/wasm/test/page.ts`).
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
@@ -104,7 +107,11 @@ export class Server {
 
   /** No server: the directory of one, held in this process by the package `@hoie/database`. */
   static async hold(): Promise<Server> {
-    const embedded = join(REPOSITORY, "bindings", process.env.DATABASE_TEST_EMBEDDED === "wasm" ? "wasm" : "node", "dist", "lib", "index.js");
+    const which = process.env.DATABASE_TEST_EMBEDDED;
+    const embedded =
+      which === "wasm-browser"
+        ? join(REPOSITORY, "bindings", "wasm", "dist", "test", "page.js")
+        : join(REPOSITORY, "bindings", which === "wasm" ? "wasm" : "node", "dist", "lib", "index.js");
     const { open } = (await import(pathToFileURL(embedded).href)) as { open(path: string): Promise<Held> };
     const server = new Server("", mkdtempSync(join(tmpdir(), "database-typescript-test-")), 0, null);
     server.here = await open(join(server.dir, "data"));

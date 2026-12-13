@@ -1,12 +1,14 @@
 {
   "name": "@hoie/database-wasm",
   "version": "0.1.7",
-  "description": "A small database with a typed client and no SQL, held in the application's process, built for WebAssembly: one package for every platform Node runs on",
+  "description": "A small database with a typed client and no SQL, held in the application's process, built for WebAssembly: one package for every platform Node runs on, and for browsers",
   "keywords": [
     "database",
     "embedded",
     "webassembly",
-    "wasi"
+    "wasi",
+    "browser",
+    "opfs"
   ],
   "license": "Apache-2.0",
   "repository": {
@@ -21,9 +23,19 @@
   "types": "./dist/lib/index.d.ts",
   "exports": {
     ".": {
+      "browser": {
+        "types": "./dist/lib/browser.d.ts",
+        "default": "./dist/lib/browser.js"
+      },
       "types": "./dist/lib/index.d.ts",
       "default": "./dist/lib/index.js"
-    }
+    },
+    "./browser": {
+      "types": "./dist/lib/browser.d.ts",
+      "default": "./dist/lib/browser.js"
+    },
+    "./worker": "./dist/lib/worker.js",
+    "./hoie-database.wasm": "./hoie-database.wasm"
   },
   "files": [
     "dist/lib",
@@ -37,6 +49,7 @@
     "build": "tsc -p .",
     "wasm": "node wasm.mjs",
     "test": "tsc -p . && node --test dist/test/*.test.js",
+    "test:browser": "tsc -p . && node dist/test/chrome.js",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {

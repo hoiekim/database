@@ -114,7 +114,9 @@ native modules do (`bindings/go`, `bindings/csharp`, `bindings/cpp`,
 `bindings/swift`). For Node on a platform `@hoie/database` has no module
 for, `@hoie/database-wasm` is the same built for WebAssembly
 (`bindings/wasm`): it runs on the application's own thread, and does not
-lock the directory against another process or thread.
+lock the directory against another process or thread. In a browser's
+page, the same package holds a directory in a worker, kept in the site's
+origin private file system and held against the site's other pages.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how

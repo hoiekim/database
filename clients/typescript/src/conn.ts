@@ -1,9 +1,8 @@
 // Where the server is, one connection to it, and the pool that shares a few.
 
-import { readFileSync } from "node:fs";
-import * as net from "node:net";
-import { Duplex } from "node:stream";
-import * as tls from "node:tls";
+// The socket, from `socket.ts` under Node and `socket-browser.ts` in a
+// browser (package.json's `imports`): nothing else of the client is Node's.
+import { type SecureContext, dial, tlsContext } from "#socket";
 
 import type * as ast from "./ast.js";
 import { MAX_FRAME, PROTOCOL_VERSION, ProtocolError, decodeResponse, encodeRequest } from "./codec.js";
@@ -211,64 +210,6 @@ export function configFromUrl(url: string): Config {
 }
 
 /**
- * What a client's connections are verified against when it asks for TLS:
- * made once for the client, so the authorities are read once. The server
- * speaks TLS 1.3 and nothing older.
- */
-export function tlsContext(how: Tls): tls.SecureContext {
-  const invalid = (what: string): DbError => new DbError(ErrorCode.Connection, `TLS cannot be set up: ${what}`);
-  try {
-    if (how.ca === undefined) return tls.createSecureContext({ minVersion: "TLSv1.3" });
-    const ca = readFileSync(how.ca);
-    // Node takes a file without a certificate for no authorities at all,
-    // and every handshake then fails without a word about the file.
-    if (!ca.includes("-----BEGIN CERTIFICATE-----")) throw invalid(`${how.ca} holds no certificate`);
-    // Authorities given here replace the ones Node trusts.
-    return tls.createSecureContext({ minVersion: "TLSv1.3", ca });
-  } catch (e) {
-    throw e instanceof DbError ? e : invalid(e instanceof Error ? e.message : String(e));
-  }
-}
-
-/** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
-function secure(socket: net.Socket, config: Config, how: Tls, context: tls.SecureContext): Promise<tls.TLSSocket> {
-  const where = `${config.host}:${config.port}`;
-  const name = how.name ?? config.host.replace(/^\[|\]$/g, "");
-  const failed = (why: string): DbError => new DbError(ErrorCode.Connection, `the TLS handshake with the database at ${where} failed: ${why}`);
-  return new Promise<tls.TLSSocket>((resolve, reject) => {
-    // The certificate is checked against `host`, a name or an address;
-    // only a name may be sent to the server as the one asked for.
-    const secured = tls.connect({ socket, secureContext: context, host: name, ...(net.isIP(name) ? {} : { servername: name }), rejectUnauthorized: true });
-    const settle = (): void => {
-      clearTimeout(timer);
-      secured.off("secureConnect", verified);
-      secured.off("error", refused);
-      secured.off("close", closed);
-    };
-    const fail = (why: string): void => {
-      settle();
-      // The socket may yet report an error of its own.
-      secured.on("error", () => {});
-      secured.destroy();
-      reject(failed(why));
-    };
-    const verified = (): void => {
-      settle();
-      resolve(secured);
-    };
-    // A server that does not serve TLS takes the handshake for a frame
-    // too large to be a greeting, and closes.
-    const hint = "the server closed the connection, as one that does not serve TLS does";
-    const refused = (e: NodeJS.ErrnoException): void => fail(e.code === "ECONNRESET" ? `${e.message}: ${hint}` : e.message);
-    const closed = (): void => fail(hint);
-    const timer = setTimeout(() => fail("no answer in time"), Math.min(config.connectTimeout * 1000, LONGEST_TIMER_MS));
-    secured.once("secureConnect", verified);
-    secured.once("error", refused);
-    secured.once("close", closed);
-  });
-}
-
-/**
  * A connection to the database that is not a socket to a server: the
  * database held in this process, as the package `@hoie/database` gives it. A
  * request goes in as the bytes a client writes to a socket, its frame
@@ -287,24 +228,98 @@ export interface Transport {
 /** Opens a `Transport` for each connection a client makes, in place of a socket to a server. */
 export type Connector = () => Transport | Promise<Transport>;
 
-/** A `Transport` as the stream a connection writes and reads: each frame written is answered before the next is taken. */
-class Answered extends Duplex {
-  constructor(private readonly transport: Transport) {
-    super();
+/**
+ * What a connection writes to and reads from: what it uses of a socket of
+ * Node (`net.Socket`, `tls.TLSSocket`), which `Answered` is too.
+ */
+export interface Stream {
+  write(bytes: Uint8Array, done: (error?: Error | null) => void): unknown;
+  on(event: "data", listener: (chunk: Uint8Array) => void): unknown;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  on(event: "close", listener: () => void): unknown;
+  pause(): unknown;
+  resume(): unknown;
+  isPaused(): boolean;
+  destroy(): unknown;
+  /** A socket's: whether it keeps the process from ending. */
+  ref?(): unknown;
+  unref?(): unknown;
+}
+
+/**
+ * A `Transport` as the stream a connection writes and reads: each frame
+ * written is answered before the next is taken, and its answer is read
+ * as a socket's data is, held back while the stream is paused.
+ */
+class Answered implements Stream {
+  private readonly listeners: { data: ((chunk: Uint8Array) => void)[]; error: ((error: Error) => void)[]; close: (() => void)[] } = { data: [], error: [], close: [] };
+  /** Answers not yet read: the stream was paused when they came. */
+  private readonly held: Uint8Array[] = [];
+  private paused = false;
+  private destroyed = false;
+  /** The write under way: the next waits for it. */
+  private writing: Promise<void> = Promise.resolve();
+
+  constructor(private readonly transport: Transport) {}
+
+  on(event: "data", listener: (chunk: Uint8Array) => void): this;
+  on(event: "error", listener: (error: Error) => void): this;
+  on(event: "close", listener: () => void): this;
+  on(event: "data" | "error" | "close", listener: (arg: never) => void): this {
+    (this.listeners[event] as ((arg: never) => void)[]).push(listener);
+    return this;
   }
 
-  override _write(frame: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void): void {
-    this.transport.call(frame).then((answer) => {
-      this.push(answer);
+  write(bytes: Uint8Array, done: (error?: Error | null) => void): boolean {
+    this.writing = this.writing.then(async () => {
+      if (this.destroyed) return done(new Error("the connection was closed"));
+      let answer: Uint8Array;
+      try {
+        answer = await this.transport.call(bytes);
+      } catch (e) {
+        const error = e instanceof Error ? e : new Error(String(e));
+        done(error);
+        for (const listener of this.listeners.error) listener(error);
+        this.destroy();
+        return;
+      }
       done();
-    }, done);
+      if (this.destroyed) return;
+      this.held.push(answer);
+      this.flow();
+    });
+    return true;
   }
 
-  override _read(): void {}
+  private flow(): void {
+    while (!this.paused && !this.destroyed && this.held.length > 0) {
+      const chunk = this.held.shift()!;
+      for (const listener of this.listeners.data) listener(chunk);
+    }
+  }
 
-  override _destroy(error: Error | null, done: (error?: Error | null) => void): void {
+  pause(): this {
+    this.paused = true;
+    return this;
+  }
+
+  resume(): this {
+    this.paused = false;
+    this.flow();
+    return this;
+  }
+
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  destroy(): this {
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this.held.length = 0;
     this.transport.close();
-    done(error);
+    for (const listener of this.listeners.close) listener();
+    return this;
   }
 }
 
@@ -326,7 +341,7 @@ export class Conn {
   gone = false;
   lastUsed = Date.now();
 
-  private readonly chunks: Buffer[] = [];
+  private readonly chunks: Uint8Array[] = [];
   private buffered = 0;
   private failure: DbError | null = null;
   private waiting: (() => void) | null = null;
@@ -337,12 +352,12 @@ export class Conn {
   private readonly patienceMs: number;
 
   private constructor(
-    private readonly socket: Duplex,
+    private readonly socket: Stream,
     config: Config,
   ) {
     this.statementTimeoutMs = Math.trunc(config.statementTimeout * 1000);
     this.patienceMs = config.statementTimeout === 0 ? 86_400_000 : (config.statementTimeout + config.lockWait + 10) * 1000;
-    socket.on("data", (chunk: Buffer) => {
+    socket.on("data", (chunk) => {
       this.chunks.push(chunk);
       this.buffered += chunk.length;
       if (this.buffered >= Math.max(HIGH_WATER, this.wanted)) socket.pause();
@@ -353,32 +368,8 @@ export class Conn {
   }
 
   /** `context` is what `tlsContext` made of `config.tls`, for a caller that opens more than one connection. */
-  static async open(config: Config, context?: tls.SecureContext): Promise<Conn> {
-    const where = `${config.host}:${config.port}`;
-    if (config.tls) context ??= tlsContext(config.tls);
-    const plain = await new Promise<net.Socket>((resolve, reject) => {
-      const socket = net.connect({ host: config.host.replace(/^\[|\]$/g, ""), port: config.port });
-      const timer = setTimeout(() => {
-        socket.destroy();
-        reject(new DbError(ErrorCode.Connection, `timed out connecting to the database at ${where}`));
-      }, Math.min(config.connectTimeout * 1000, LONGEST_TIMER_MS));
-      socket.once("connect", () => {
-        clearTimeout(timer);
-        socket.removeAllListeners("error");
-        resolve(socket);
-      });
-      socket.once("error", (e) => {
-        clearTimeout(timer);
-        reject(new DbError(ErrorCode.Connection, `cannot reach the database at ${where}: ${e.message}`));
-      });
-    });
-    // Requests are small and each waits for its answer: never delay one
-    // to batch it with the next.
-    plain.setNoDelay(true);
-    // Nothing is sent before the server is known to be the server: the
-    // greeting carries the password.
-    const socket = config.tls ? await secure(plain, config, config.tls, context!) : plain;
-    return Conn.greet(socket, config);
+  static async open(config: Config, context?: SecureContext): Promise<Conn> {
+    return Conn.greet(await dial(config, context), config);
   }
 
   /** A connection over `transport` in place of a socket. The address in `config` is not used. */
@@ -386,7 +377,7 @@ export class Conn {
     return Conn.greet(new Answered(transport), config);
   }
 
-  private static async greet(socket: Duplex, config: Config): Promise<Conn> {
+  private static async greet(socket: Stream, config: Config): Promise<Conn> {
     const conn = new Conn(socket, config);
     try {
       const hello: ast.Request = { kind: "hello", version: PROTOCOL_VERSION, database: greetingDatabase(config), password: config.password, client: config.name };
@@ -407,9 +398,8 @@ export class Conn {
   /** Whether the connection, while it waits in the pool, keeps the process from ending. */
   keepsProcessAlive(keeps: boolean): void {
     // A transport between requests holds nothing that could.
-    if (!(this.socket instanceof net.Socket)) return;
-    if (keeps) this.socket.ref();
-    else this.socket.unref();
+    if (keeps) this.socket.ref?.();
+    else this.socket.unref?.();
   }
 
   private wake(): void {
@@ -553,7 +543,7 @@ export class Pool {
   /** Counts the calls of `clear`: a connection leased before one is closed when it comes back. */
   private generation = 0;
   private readonly waiters: (() => void)[] = [];
-  private context: tls.SecureContext | undefined;
+  private context: SecureContext | undefined;
 
   /** With a `connector`, the connections are the ones it opens and the address in `config` is not used. */
   constructor(
