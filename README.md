@@ -109,7 +109,8 @@ db.transaction(|tx| async move {
 - **Small.** One process and one binary of 3.2 MB; under 4 MB of memory
   when idle and 12 kB more for each open connection; a page cache with
   a fixed budget; no thread that wakes while nothing is asked of it.
-  Dependencies: an async runtime, a CRC, a JSON library; and, only in
+  Dependencies: an async runtime, a CRC, and the shortest digits of a
+  float for JSON's text, the rest of JSON being its own; and, only in
   a build that asks for TLS (`--features tls`), a TLS library with its
   ciphers.
 
@@ -143,10 +144,10 @@ the medians:
 | Full-text search | 4.46× |
 | Flag update by key | 2.46× |
 | Count over 5,000 rows | 2.38× |
+| Bulk insert of JSON documents, the log archived (4 connections) | 1.55× |
 | Bulk load of 100,000 mails | 1.50× |
 | Mailbox page: newest 50, with a preview of each body | 1.31× |
 | Transaction of several requests, all on one row (8 connections) | 1.24× |
-| Bulk insert of JSON documents, the log archived (4 connections) | 1.19× |
 | Session lookup (1 connection) | 1.14× |
 | Transaction sent whole (8 connections) | 1.14× |
 | Durable upsert (8 connections) | 1.13× |
@@ -157,11 +158,12 @@ the medians:
 | Durable insert (1 connection) | 0.93× |
 
 The bulk insert of JSON documents was measured apart, in three runs of
-each on servers that archive their log: rows of 9 kB of JSON, a
+each on another 4-core machine, on servers that archive their log: rows of 9 kB of JSON, a
 hundred to a statement, with a foreign key and `ON CONFLICT DO
-NOTHING`. Its 99th percentile is 0.98× Postgres's, 0.82× and 0.19× in
+NOTHING`. Its 99th percentile is 0.80× Postgres's, 0.82× and 0.19× in
 the guard's last two runs on the continuous build's machine, and 0.48×
-on a disk held to 100 MB of writes a second.
+on the first 4-core machine with its disk held to 100 MB of writes a
+second.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
@@ -199,7 +201,8 @@ The same benchmark runs seven of its workloads against SQLite embedded in
 the benchmark's process (WAL, `synchronous=FULL`), beside this database
 held in the same process (`Embedded`) and beside this server. Medians
 of five runs (three of SQLite) on the 4-core machine, operations a
-second; the last row, measured apart, of three runs of each, the two
+second; the last row, measured apart on another 4-core machine, of
+three runs of each, the two
 held in the process each in a benchmark of its own:
 
 | Workload | this, embedded | SQLite | embedded ÷ SQLite | this, server |
@@ -211,7 +214,7 @@ held in the process each in a benchmark of its own:
 | Transaction of several statements (8) | 18,048 | 6,826 | 2.6× | 8,215 |
 | The same, all on one row (8) | 5,775 | 6,826 | 0.85× | 2,205 |
 | The same, as a serial transaction | 21,894 | (6,826) | 3.2× | |
-| Bulk insert, 100 JSON documents a statement (4) | 190 | 141 | 1.35× | 94 |
+| Bulk insert, 100 JSON documents a statement (4) | 312 | 195 | 1.60× | 137 |
 
 A server cannot be level with a library on a lookup: of the 42 µs one
 takes through the server, 2 are the engine's and the rest the way
@@ -219,8 +222,8 @@ there and back. Held in the application's process it is ahead of
 SQLite on five of the seven, most where several threads read or commit
 at once, and level with it on a lone durable insert, which is the
 disk's sync on both. On the bulk insert of JSON documents its 99th
-percentile is level with SQLite's, here and on a disk held to 100 MB
-of writes a second (1.04× and 0.97×), and was ahead of it on the
+percentile is 0.68× SQLite's here, level with it on a disk held to 100
+MB of writes a second (0.97×), and was ahead of it on the
 continuous build's machine in the guard's last two runs (0.64× and
 0.85×, after 2.07× in the run before them). It is behind on transactions that queue
 for one row, where each waits for the disk's sync of the one before

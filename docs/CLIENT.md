@@ -208,7 +208,12 @@ db.create_table_if_not_exists(
   wrong type is refused the same way. A decimal is rounded to the
   column's scale; one too large is `OutOfRange`.
 - JSON is stored whole. Object keys come back ordered by length, then by
-  bytes, as Postgres' `jsonb` returns them.
+  bytes, as Postgres' `jsonb` returns them. In the Rust client a JSON
+  value is `Json`, the protocol's own and not `serde_json::Value`: built
+  with `json!`, read with the same methods (`get`, `as_str`, `as_i64`,
+  `as_object` and so on). With the client's `serde_json` feature a
+  `serde_json::Value` is taken where a value is, a JSON column can be read
+  as one, and each kind converts to the other with `From`.
 - `volatile()` marks a table whose rows need not survive a restart
   (Postgres' `UNLOGGED`): its writes are cheaper, and it is empty after
   the server starts.

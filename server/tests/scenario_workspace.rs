@@ -19,7 +19,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
-use serde_json::json;
+use hoie_database::json;
 
 // ------------------------------------------------------------------ schema
 
@@ -3614,7 +3614,7 @@ async fn duplicating_a_base_copies_its_data_under_new_ids() -> DbResult<()> {
         let mut rewritten = Vec::new();
         for row in &found {
             let cells = row.get::<Json>("cells")?.to_string().replace(&old_file.to_string(), &new_file_id.to_string());
-            rewritten.push((row.get::<Uuid>("id")?, serde_json::from_str::<Json>(&cells).expect("still JSON")));
+            rewritten.push((row.get::<Uuid>("id")?, cells.parse::<Json>().expect("still JSON")));
         }
         let cells = case(rewritten.iter().map(|(id, cells)| (col("id").eq(*id), val(cells.clone()))), col("cells"));
         let written = tx.update(Update::rows(Query::table("base_rows").keys(rewritten.iter().map(|(id, _)| [*id]))).set("cells", cells)).await?;
@@ -5654,7 +5654,7 @@ const ROW_COLUMNS: [&str; 7] = ["id", "cells", "position", "creator_id", "last_e
 /// by the removal of each cleared key. (Stripping nulls from the merge
 /// would not do: it would also take nulls out of the cells' own values.)
 fn apply_cell_patch(cells: Expr, patch: &Json) -> Expr {
-    let mut set = serde_json::Map::new();
+    let mut set = hoie_database::JsonMap::new();
     let mut cleared = Vec::new();
     for (key, value) in patch.as_object().into_iter().flatten() {
         if value.is_null() {

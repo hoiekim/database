@@ -21,7 +21,7 @@ use common::*;
 
 use std::time::Duration;
 
-use serde_json::json;
+use hoie_database::json;
 
 /// The columns the service names when it reads a user, so that a column a
 /// later migration adds changes no result.

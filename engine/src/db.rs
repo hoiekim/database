@@ -2348,7 +2348,7 @@ mod tests {
         use database_protocol::expr::{col, excluded, val, Expr};
         use database_protocol::query::InsertSource;
         use database_protocol::schema::PRIMARY;
-        use serde_json::json;
+        use database_protocol::json;
 
         let db = Database::create(Arc::new(crate::vfs::MemVfs::new()), Path::new("/data"), "test", Arc::new(PageCache::new(1 << 20)), 1, Options::default()).unwrap();
         let wait = Duration::from_secs(10);

@@ -876,9 +876,9 @@ fn approx_size(v: &Value) -> usize {
         Value::Text(s) => s.len() + 4,
         Value::Bytes(b) => b.len() + 4,
         Value::Json(j) => match j {
-            serde_json::Value::String(s) => s.len() + 4,
-            serde_json::Value::Array(a) => 16 * a.len() + 16,
-            serde_json::Value::Object(o) => 32 * o.len() + 16,
+            crate::value::Json::String(s) => s.len() + 4,
+            crate::value::Json::Array(a) => 16 * a.len() + 16,
+            crate::value::Json::Object(o) => 32 * o.len() + 16,
             _ => 9,
         },
         Value::List(items) => items.iter().map(approx_size).sum::<usize>() + 4,
@@ -893,7 +893,7 @@ mod tests {
     use crate::query::*;
     use crate::schema::*;
     use crate::value::Type;
-    use serde_json::json;
+    use crate::json;
 
     fn sample_values() -> Vec<Value> {
         vec![

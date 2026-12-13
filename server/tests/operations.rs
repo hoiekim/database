@@ -46,7 +46,7 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     pairs(&db).await?;
     db.create_table(TableDef::new("docs").column(ColumnDef::new("id", Type::Int).auto_increment()).column(ColumnDef::new("body", Type::Text)).column(ColumnDef::new("meta", Type::Json).nullable()).primary_key(["id"])).await?;
     let long = "A long body, with ünïcödé, repeated. ".repeat(60_000);
-    db.insert(Insert::into("docs").set("body", long.as_str()).set("meta", serde_json::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
+    db.insert(Insert::into("docs").set("body", long.as_str()).set("meta", hoie_database::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
     db.insert(Insert::into("docs").set("body", "short")).await?;
     let other = server.client("second").await;
     other.create_table(TableDef::new("left").column(ColumnDef::new("id", Type::Text)).primary_key(["id"])).await?;

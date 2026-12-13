@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::json;
+use hoie_database::json;
 
 /// One row per (user, Message-ID): the duplicate-delivery signal.
 const MAILS_MESSAGE: &str = "mails_user_message_unique";

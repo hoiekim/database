@@ -249,8 +249,8 @@ fn mails() -> TableDef {
 }
 
 fn mail(id: i64, user: i64, to: &[&str], date: i64) -> Insert {
-    let to: Vec<serde_json::Value> = to.iter().map(|a| serde_json::json!({"address": a})).collect();
-    Insert::into("mails").set("id", id).set("user_id", user).set("to", Value::Json(serde_json::Value::Array(to))).set("date", Value::Timestamp(date))
+    let to: Vec<database_protocol::value::Json> = to.iter().map(|a| database_protocol::json!({"address": a})).collect();
+    Insert::into("mails").set("id", id).set("user_id", user).set("to", Value::Json(database_protocol::value::Json::Array(to))).set("date", Value::Timestamp(date))
 }
 
 fn setup(engine: &hoie_database_engine::engine::Engine, def: TableDef) -> Arc<Database> {

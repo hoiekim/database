@@ -752,6 +752,12 @@ fn row_key(values: &[Value]) -> Vec<u8> {
     out
 }
 
+/// Rows, each after its sort keys, sorted by those keys: the one sort of
+/// rows there is, so that it is compiled once.
+fn sort_rows(rows: &mut [(Vec<Value>, Vec<Value>)], order: &[Order]) {
+    rows.sort_by(|a, b| order_cmp(&a.0, &b.0, order));
+}
+
 fn order_cmp(a: &[Value], b: &[Value], order: &[Order]) -> Ordering {
     for ((x, y), o) in a.iter().zip(b).zip(order) {
         let nulls_last = o.nulls_last.unwrap_or(!o.desc);
@@ -883,7 +889,7 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // Sorted: gather each row with its sort keys. With a limit, only the
     // best rows so far are kept.
     let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
-    let sort = |rows: &mut Vec<(Vec<Value>, Vec<Value>)>| rows.sort_by(|a, b| order_cmp(&a.0, &b.0, &q.order_by));
+    let sort = |rows: &mut Vec<(Vec<Value>, Vec<Value>)>| sort_rows(rows, &q.order_by);
     matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut |scope, hit| {
         let row = project(ctx, q, scope, shown, &all, picks.as_deref(), hit)?;
         if let Some(seen) = &mut distinct {
@@ -1112,7 +1118,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
         out.push((keys, row));
     }
     if !q.order_by.is_empty() {
-        out.sort_by(|a, b| order_cmp(&a.0, &b.0, &q.order_by));
+        sort_rows(&mut out, &q.order_by);
     }
     let total = out.len() as u64;
     let rows: Vec<Vec<Value>> = out.into_iter().skip(q.offset as usize).take(q.limit.unwrap_or(u64::MAX) as usize).map(|(_, row)| row).collect();

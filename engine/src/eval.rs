@@ -799,10 +799,10 @@ pub fn to_json(value: &Value) -> Json {
         Value::Null => Json::Null,
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(n) => Json::from(*n),
-        Value::Float(f) => serde_json::Number::from_f64(*f).map_or(Json::Null, Json::Number),
+        Value::Float(f) => database_protocol::value::JsonNumber::from_f64(*f).map_or(Json::Null, Json::Number),
         Value::Decimal(d) => match (d.scale() == 0).then(|| d.to_i64()).flatten() {
             Some(n) => Json::from(n),
-            None => serde_json::Number::from_f64(d.to_f64()).map_or(Json::Null, Json::Number),
+            None => database_protocol::value::JsonNumber::from_f64(d.to_f64()).map_or(Json::Null, Json::Number),
         },
         Value::Text(s) => Json::String(s.clone()),
         Value::Json(j) => j.clone(),
@@ -1246,7 +1246,7 @@ fn call_with_values(ctx: &Ctx, scope: &Scope, func: Func, args: &[Expr]) -> Resu
         Func::JsonArray => return shallow(Json::Array(a.iter().map(to_json).collect())),
         Func::JsonObject => {
             arity(a.len() % 2 == 0)?;
-            let mut map = serde_json::Map::new();
+            let mut map = database_protocol::value::JsonMap::new();
             for pair in a.chunks(2) {
                 map.insert(text_arg(&pair[0], "a JSON object key")?.to_string(), to_json(&pair[1]));
             }

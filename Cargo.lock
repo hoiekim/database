@@ -339,15 +339,14 @@ version = "0.1.7"
 dependencies = [
  "crc32fast",
  "hoie-database-protocol",
- "serde_json",
 ]
 
 [[package]]
 name = "hoie-database-protocol"
 version = "0.1.7"
 dependencies = [
- "serde_core",
  "serde_json",
+ "zmij",
 ]
 
 [[package]]

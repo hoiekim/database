@@ -10,6 +10,18 @@ keywords = ["database", "protocol"]
 categories = ["database"]
 include = ["/src", "/LICENSE"]
 
+# Conversions between this crate's JSON and `serde_json`'s `Value`, for
+# an application that keeps its JSON in `serde_json`. Off unless asked
+# for: the server and the bindings do not use them.
+[features]
+serde_json = ["dep:serde_json"]
+
 [dependencies]
-serde_core.workspace = true
+zmij.workspace = true
+# Not the workspace's entry, whose features (key order, float parsing)
+# the tests want: a dependency's features reach the whole application,
+# and an application's `serde_json` should behave as it asked.
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
 serde_json.workspace = true

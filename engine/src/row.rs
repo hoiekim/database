@@ -720,7 +720,7 @@ mod tests {
     use crate::btree::tests::MemPages;
     use crate::vfs::Rng;
     use crate::page::NO_PAGE;
-    use serde_json::json;
+    use database_protocol::json;
 
     fn values() -> Vec<Value> {
         vec![
@@ -996,7 +996,7 @@ mod tests {
 
     /// A JSON document as an editor saves one: blocks of words from a
     /// vocabulary, with the keys of each block repeated.
-    fn document(rng: &mut Rng, blocks: usize) -> serde_json::Value {
+    fn document(rng: &mut Rng, blocks: usize) -> database_protocol::value::Json {
         let text = |rng: &mut Rng| (0..30).map(|_| format!("term{}", rng.below(2_000))).collect::<Vec<_>>().join(" ");
         json!({"title": "notes", "blocks": (0..blocks).map(|b| json!({"type": "paragraph", "id": format!("blk-{b}"), "text": text(rng)})).collect::<Vec<_>>()})
     }

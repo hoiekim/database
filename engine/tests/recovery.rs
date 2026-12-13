@@ -704,7 +704,7 @@ fn documents_are_logged_packed_and_come_back_whole_from_the_log() {
     use database_protocol::schema::{ColumnDef, TableDef};
     use database_protocol::value::Type;
     use hoie_database_engine::db::Options;
-    use serde_json::json;
+    use database_protocol::json;
 
     // No checkpoint comes: what is committed is in the log alone.
     let options = || EngineOptions { db: Options { checkpoint_bytes: u64::MAX, ..options().db }, ..options() };
@@ -718,7 +718,7 @@ fn documents_are_logged_packed_and_come_back_whole_from_the_log() {
     // Documents of about 10 kB, as an editor saves them.
     let mut rng = Rng::new(3);
     let mut text = || (0..30).map(|_| format!("term{}", rng.below(2_000))).collect::<Vec<_>>().join(" ");
-    let docs: Vec<serde_json::Value> = (0..20).map(|n| json!({"title": format!("notes {n}"), "blocks": (0..40).map(|b| json!({"type": "paragraph", "id": format!("blk-{b}"), "text": text()})).collect::<Vec<_>>()})).collect();
+    let docs: Vec<database_protocol::value::Json> = (0..20).map(|n| json!({"title": format!("notes {n}"), "blocks": (0..40).map(|b| json!({"type": "paragraph", "id": format!("blk-{b}"), "text": text()})).collect::<Vec<_>>()})).collect();
     let (_, before) = db.log_position();
     let mut txn = db.begin_write(WAIT, false).unwrap();
     for (n, doc) in docs.iter().enumerate() {

@@ -270,7 +270,7 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             // which is known only once it is written. As text made by
             // `Display` and copied in, a document took about twice as long.
             let at = w.buf.len();
-            serde_json::to_writer(&mut w.buf, j).expect("JSON is written to memory without fail");
+            crate::json::write_json(j, &mut w.buf);
             let mut length = Writer::new();
             length.varint((w.buf.len() - at) as u64);
             w.buf.splice(at..at, length.buf);
@@ -330,7 +330,7 @@ pub fn get_value_tagged(r: &mut Reader, tag: u8) -> DbResult<Value> {
 /// refusing what nests deeper than `MAX_JSON_DEPTH`: the same limit every
 /// other way of making a JSON value keeps, so that what can be stored can
 /// always be read back.
-pub fn parse_json(text: &[u8]) -> DbResult<serde_json::Value> {
+pub fn parse_json(text: &[u8]) -> DbResult<crate::value::Json> {
     crate::value::parse_stored_json(text)
 }
 
@@ -1159,7 +1159,7 @@ mod tests {
         // `{"t":""}` is 8 bytes: these lengths cross from one byte of
         // length to two, and from two to three.
         for long in [0, 119, 120, 121, 16_375, 16_376, 16_377, 70_000] {
-            let doc = serde_json::json!({ "t": "é".repeat(long / 2) + &"x".repeat(long % 2) });
+            let doc = crate::json!({ "t": "é".repeat(long / 2) + &"x".repeat(long % 2) });
             let mut w = Writer::new();
             w.u8(TAG_TRUE);
             put_value(&mut w, &Value::Json(doc.clone()));
