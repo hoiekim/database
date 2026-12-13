@@ -207,7 +207,6 @@
     },
     "postgres": {
       "durable insert (1 connection)": {
-        "min_ops_ratio": null,
         "max_cpu_ratio": null
       },
       "full-text search, top 20 (4 connections)": {
@@ -223,7 +222,6 @@
     },
     "cluster": {
       "durable insert (1 connection)": {
-        "min_ops_ratio": null,
         "max_cpu_ratio": null
       },
       "connect and read a row; in a cluster, of a database asleep in the file its server kept": {

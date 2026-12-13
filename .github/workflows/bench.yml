@@ -29,20 +29,23 @@ name: bench
 # engine, the server and the cluster's router are also measured against
 # themselves as an earlier commit built them (bench/base_commit.sh says
 # which), the two in turn on this one machine, and held to the
-# `against_base` floors and ceilings of the same file. A rate there is
+# `against_base` floors and ceilings of the same file. Each night that is
+# `main` as it was a day before, or the last release after a day that
+# merged nothing. A rate there is
 # judged by the more favourable of the median of its rounds and each
 # build's fastest round, since a stall of the disk only ever slows a
-# round: a change that slows every round still fails it. A rate the
-# base itself measured more than five times apart from round to round
-# is put down to the runner's disk.
+# round: a change that slows every round still fails it, and one that
+# slows only some of its rounds passes on the rate. A rate that both the
+# base and this build measured more than five times apart from round to
+# round is put down to the runner's disk.
 #
 # A rival's ratio also moves with the runner, which a ratio to the base,
 # taken on the same runner, does not. So a rival's limit that breaches
 # while the same figure of the same workload against the base (for a
-# suite's total CPU ratio, the CPU of that suite's own workloads) is
-# within the runner's band, what
-# identical builds differ by on CI (`runner_band`: 0.90 on the rate, 1.10
-# on CPU), is put down to the runner: the summary lists it with that
+# suite's total CPU ratio, the CPU of that suite's own workloads and of
+# the whole run, both) is within the runner's band, what identical builds
+# differ by on CI (`runner_band`: 0.90 on the rate, 1.10 on CPU and total
+# CPU, 1.35 and 1.43 on the bulk insert's p99), is put down to the runner: the summary lists it with that
 # figure and band and the log warns of it, and the run passes. Any other
 # breach fails: the base's figure is outside the band (if within the
 # base's own limits), or breached, or was not held (no base, a new
@@ -170,7 +173,7 @@ jobs:
           fi
           base=$(bench/base_commit.sh "$EVENT" "$ASKED")
           if [ -z "$base" ]; then
-            echo "Nothing is measured against an earlier build: \`main\` is as it was a day ago." >> "$GITHUB_STEP_SUMMARY"
+            echo "Nothing is measured against an earlier build: there is no release yet, or this is the last one." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           commit=$(sed -n 1p <<< "$base")

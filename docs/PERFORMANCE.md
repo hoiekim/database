@@ -2894,8 +2894,12 @@ as an earlier commit built them (`--base-binary`, `--base-bench`, and
 `--base-cluster-binary` for the router), each run by its own build's
 benchmark: the pull request of a release against the release
 before it, any other pull request against the branch it is for, and
-the night's run against `main` as it was a day before, which a night
-after a day of no merges does not repeat (`bench/base_commit.sh`). The
+the night's run against `main` as it was a day before, and a night
+after a day of no merges against the last release, the newest
+`rust-v<version>` tag `main` holds, so that it too has a base to tell the
+runner by, and measures what has come in since that release
+(`bench/base_commit.sh`; before any release, or on the release itself,
+there is none). The
 two run in turn, three rounds, which goes first alternating from round
 to round so that a machine that slows or speeds over the run favours
 neither, and each workload is judged by the median of its rounds'
@@ -2906,12 +2910,17 @@ judged by the median of the five. A rate there is judged otherwise:
 by the more favourable of that median and of each build's fastest
 round over the other's. A stall of the continuous build's disk slows
 the rounds it falls in and never speeds one, so the fastest round of
-each build is what it does unstalled on that runner; a round in which
-one build is lucky (a full-text search that finds its index merged) is
-outvoted by the median. A change that slows every round lowers both,
-and fails: an extra sync, or a wait, on every commit. One that slows
-some rounds of its own and not others passes on the rate, and shows in
-the tail. Judged by the median alone, builds of the same code failed
+each build is what it does unstalled on that runner. A round in which
+the base is lucky (a full-text search that finds its index merged) is
+outvoted by the median; one in which this build is lucky is not, and
+carries it. A change that slows every round lowers both, and fails: an
+extra sync, or a wait, on every commit. One that slows only some of its
+rounds passes on the rate, by however much it slows them, and the tail
+shows it only where the tail is held, which of the rates held against
+the base is the bulk insert's alone. Put on the rounds of 731 rates of
+builds of the same code, a slowdown of 30% in two rounds of three
+passed 96% of them this way and 12% by the median alone; one of 20% in
+every round 62% and 50%; one of 25% in every round 9% and 8%. Judged by the median alone, builds of the same code failed
 the rate floor on runners whose disk stalled under one of them for a
 round or two: the server's transfer sent whole, all into one account
 at 0.65 of itself, the router's durable insert on sixteen connections
@@ -2923,8 +2932,10 @@ rate at all, and the breach is put down to the runner: of 606 rates
 against the base in the guard's runs, the base's rounds were at most
 3.8 times apart, but in one 26 times (the server's transfer sent whole,
 as one request, from 25,801 a second to 992), where this build's
-fastest round was 0.55 of the base's. A build's own unsteadiness
-excuses nothing. The router is measured on every
+fastest round was 0.55 of the base's. This build's own rounds must be as
+far apart too: a change that is steadily slower, whose writes the disk
+flushes during the base's next rounds, is not excused by the stalls it
+leaves them; and this build's unsteadiness alone excuses nothing. The router is measured on every
 workload the cluster's and rqlite's suites hold. The bulk insert of
 JSON documents is held on its 99th percentile too (1.43, a quarter past
 the most of 22 comparisons on the continuous build's machine, 1.14),
@@ -2932,10 +2943,18 @@ and each target's CPU over the whole run, the median of the three full
 rounds, against a ceiling of its own (`max_total_cpu_ratio`, 1.25). A limit that cannot be told from the
 noise is null there: the CPU of the embedded engine's lookup and
 insert on one connection, which is two to five of the 10 ms ticks the
-kernel counts CPU in, and both limits of the server's durable insert on
-one connection, which ran at about 13,500 a second on the continuous
-build's disk or about 5,000, from one run to the next, whichever build
-it was. The server's session lookup on one connection, which ran with
+kernel counts CPU in, and so the CPU of the durable insert on one
+connection, of the embedded engine, the server and the router alike: it
+is counted in steps of about 5 µs an insert against 15 to 80, and
+builds of the same code put it at up to 1.5 of itself. Its rate is
+held, on all three: the server's ran at about 13,500 a second on the
+continuous build's disk or about 5,000, from one run to the next,
+whichever build it was, which judged by the median of its rounds alone
+could not be held; by each build's fastest round too, builds of the
+same code have measured 0.90 to 1.41 of each other on the server, and
+0.96 to 1.65 on the router, in every run since the benchmark took one
+CPU for a workload on one connection, while a wait of 200 µs added to
+each sync of the log brings them to 0.36 and 0.40. The server's session lookup on one connection, which ran with
 its middle request at 13 to 15 µs or 31 to 37 µs as the benchmark and
 the server landed on the CPUs, is held now that both run on one (see
 "The run"): measured twice in each of four runs of the guard, once
@@ -2946,9 +2965,7 @@ build: the full-text search (0.5 and 2.0), which fell
 to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
 it finds its index merged or not, and the CPU of the transfer all into
 one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
-The router's durable insert on one connection has no limit there, for
-the same disk as the server's, and nor has a first connection to a
-cluster: it reports no CPU, and its rate was 0.66 of itself in the first
+A first connection to a cluster has no limit there: it reports no CPU, and its rate was 0.66 of itself in the first
 run of the comparison, which was of a build against itself. A workload the base's thresholds do not
 name is new, and is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
@@ -2969,7 +2986,8 @@ this build" and marks it `RUNNER`, each with the figure against the base
 and the band, the job's log warns of it, and the run passes. The band
 (`runner_band` in `against_base`) is what identical builds differ by on
 the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
-the CPU an operation, the median the guard judges by, where builds of
+the CPU an operation (the rate by the estimate above, the CPU by the
+median of its rounds), where builds of
 the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
 comparison was first run (above); 1.10 on the total CPU, which was 0.99
 to 1.01; and, on the bulk insert's 99th percentile, 1.35 for the
@@ -2984,10 +3002,12 @@ the same code kept the search's rate at 0.96 or more and the transfer's
 CPU at 1.07 or less. A suite's total CPU ratio to
 its rival is put down to the runner only by the CPU of that suite's own
 workloads against the base, taken from the same full rounds, and only
-while the target's CPU over the whole run passes against the base too:
+while the target's CPU over the whole run is within the band too:
 the router's whole run is of the cluster's and rqlite's workloads
 together, and a cost confined to one suite's would move it by half as
-much. Where one of the suite's workloads reports no CPU, or is not run
+much; and the embedded engine's suite's workloads include the bulk
+insert of documents, on a database of its own that neither side's whole
+run counts, which is most of their CPU. Where one of the suite's workloads reports no CPU, or is not run
 against the base, there is no such figure and nothing to excuse it; so
 the cluster suite's total CPU ceiling, which a first connection reports
 no CPU of its own beside, is never excused. Nothing else is: a breach fails where the figure
