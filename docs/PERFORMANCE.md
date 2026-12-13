@@ -2894,8 +2894,12 @@ as an earlier commit built them (`--base-binary`, `--base-bench`, and
 `--base-cluster-binary` for the router), each run by its own build's
 benchmark: the pull request of a release against the release
 before it, any other pull request against the branch it is for, and
-the night's run against `main` as it was a day before, which a night
-after a day of no merges does not repeat (`bench/base_commit.sh`). The
+the night's run against `main` as it was a day before, and a night
+after a day of no merges against the last release, the newest
+`rust-v<version>` tag `main` holds, so that it too has a base to tell the
+runner by, and measures what has come in since that release
+(`bench/base_commit.sh`; before any release, or on the release itself,
+there is none). The
 two run in turn, three rounds, which goes first alternating from round
 to round so that a machine that slows or speeds over the run favours
 neither, and each workload is judged by the median of its rounds'
@@ -2932,10 +2936,18 @@ and each target's CPU over the whole run, the median of the three full
 rounds, against a ceiling of its own (`max_total_cpu_ratio`, 1.25). A limit that cannot be told from the
 noise is null there: the CPU of the embedded engine's lookup and
 insert on one connection, which is two to five of the 10 ms ticks the
-kernel counts CPU in, and both limits of the server's durable insert on
-one connection, which ran at about 13,500 a second on the continuous
-build's disk or about 5,000, from one run to the next, whichever build
-it was. The server's session lookup on one connection, which ran with
+kernel counts CPU in, and so the CPU of the durable insert on one
+connection, of the embedded engine, the server and the router alike: it
+is counted in steps of about 5 µs an insert against 15 to 80, and
+builds of the same code put it at up to 1.5 of itself. Its rate is
+held, on all three: the server's ran at about 13,500 a second on the
+continuous build's disk or about 5,000, from one run to the next,
+whichever build it was, which judged by the median of its rounds alone
+could not be held; by each build's fastest round too, builds of the
+same code have measured 0.90 to 1.41 of each other on the server, and
+0.96 to 1.65 on the router, in every run since the benchmark took one
+CPU for a workload on one connection, while a wait of 200 µs added to
+each sync of the log brings them to 0.36 and 0.40. The server's session lookup on one connection, which ran with
 its middle request at 13 to 15 µs or 31 to 37 µs as the benchmark and
 the server landed on the CPUs, is held now that both run on one (see
 "The run"): measured twice in each of four runs of the guard, once
@@ -2946,9 +2958,7 @@ build: the full-text search (0.5 and 2.0), which fell
 to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
 it finds its index merged or not, and the CPU of the transfer all into
 one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
-The router's durable insert on one connection has no limit there, for
-the same disk as the server's, and nor has a first connection to a
-cluster: it reports no CPU, and its rate was 0.66 of itself in the first
+A first connection to a cluster has no limit there: it reports no CPU, and its rate was 0.66 of itself in the first
 run of the comparison, which was of a build against itself. A workload the base's thresholds do not
 name is new, and is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that

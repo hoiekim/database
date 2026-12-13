@@ -67,7 +67,7 @@ class BaseCommitTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), [self.release, "the release rust-v0.1.0"])
 
-    def test_the_nights_run_measures_what_the_day_merged_and_nothing_on_a_day_nothing_was(self) -> None:
+    def test_the_nights_run_measures_what_the_day_merged_and_against_the_last_release_on_a_day_nothing_was(self) -> None:
         # Merged today, made on a branch since yesterday's: never what
         # main was.
         self.git("checkout", "-q", "-b", "change", self.yesterday)
@@ -80,7 +80,39 @@ class BaseCommitTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", self.yesterday)
         done = self.base("schedule")
         self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), [self.release, "the last release rust-v0.1.0"])
+        # A release is the Rust group's tag: each group tags its own, and
+        # the image's may be on a commit later than the crates'.
+        self.git("tag", "docker-v0.1.0", self.yesterday)
+        done = self.base("schedule")
+        self.assertEqual(done.stdout.splitlines()[0], self.release)
+        self.git("tag", "-d", "docker-v0.1.0")
+        # The newest release main holds, not one made on a branch since.
+        self.git("tag", "rust-v0.2.0", self.today)
+        done = self.base("schedule")
+        self.assertEqual(done.stdout.splitlines()[0], self.release)
+        self.git("tag", "-d", "rust-v0.2.0")
+        # On the release itself, nothing: a build is not measured against itself.
+        self.git("tag", "rust-v0.1.1", self.yesterday)
+        done = self.base("schedule")
+        self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "")
+        # And before any release, nothing.
+        self.git("tag", "-d", "rust-v0.1.1", "rust-v0.1.0")
+        done = self.base("schedule")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "")
+
+    def test_a_night_on_a_repository_younger_than_a_day_is_measured_against_its_last_release(self) -> None:
+        # Every commit of the day: none is a day old on main's first parents.
+        self.git("checkout", "-q", "--orphan", "young")
+        self.git("rm", "-q", "-rf", ".")
+        first = self.commit("the first", hours_ago=3, version="0.3.0")
+        self.git("tag", "rust-v0.3.0")
+        self.commit("the second", hours_ago=2)
+        done = self.base("schedule")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), [first, "the last release rust-v0.3.0"])
 
     def test_one_asked_for_by_name_is_that_one_and_one_that_is_not_a_commit_is_an_error(self) -> None:
         done = self.base("workflow_dispatch", "rust-v0.1.0")
