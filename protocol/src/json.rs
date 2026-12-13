@@ -129,15 +129,83 @@ pub(crate) fn stored_order(a: &str, b: &str) -> Ordering {
 /// A JSON object: its entries in the order they were put in, each key
 /// once.
 ///
-/// A key is looked for from the first entry on, or, in a map whose keys
-/// are known to be in stored order (all that the parser makes, and all
-/// that `store_json` has put in that order), by halving: so a stored
-/// document of many keys answers a lookup in a few comparisons.
+/// A key is looked for from the first entry on in a map of up to `SCAN`
+/// entries. In a larger one whose keys are in stored order (all that the
+/// parser makes, and all that `store_json` has put in that order) it is
+/// found by halving, and in any other by a table of hashes of the keys:
+/// so a lookup costs a few comparisons whatever the size, and a map
+/// built a key at a time costs time in proportion to its keys.
 #[derive(Clone)]
 pub struct Map {
     entries: Vec<(String, Json)>,
-    /// The keys are strictly in stored order. False says nothing.
-    sorted: bool,
+    /// Where each key is, by its hash. Past `SCAN` entries the map has a
+    /// table exactly when its keys were found out of stored order; up to
+    /// `SCAN` it has none.
+    hashed: Option<Box<Hashed>>,
+}
+
+/// The positions of a map's entries in a table of hashes of their keys,
+/// found by probing from a key's hash to the next free slot. The keys
+/// are hashed with a key of this table's own, drawn at random, so that
+/// keys chosen to collide cannot be chosen ahead.
+#[derive(Clone)]
+struct Hashed {
+    hasher: std::hash::RandomState,
+    /// A power of two, at least twice the entries; `FREE` where empty.
+    slots: Vec<u32>,
+}
+
+const FREE: u32 = u32::MAX;
+
+impl Hashed {
+    fn of(entries: &[(String, Json)]) -> Hashed {
+        let mut hashed = Hashed { hasher: std::hash::RandomState::new(), slots: Vec::new() };
+        hashed.fill(entries);
+        hashed
+    }
+
+    /// Makes the table again, for all of `entries`.
+    fn fill(&mut self, entries: &[(String, Json)]) {
+        let size = (entries.len() * 2).next_power_of_two().max(4 * SCAN);
+        self.slots.clear();
+        self.slots.resize(size, FREE);
+        for (i, (key, _)) in entries.iter().enumerate() {
+            self.put(key, i);
+        }
+    }
+
+    fn slot(&self, key: &str) -> usize {
+        std::hash::BuildHasher::hash_one(&self.hasher, key) as usize & (self.slots.len() - 1)
+    }
+
+    /// Notes that the key at `i` is there; the key is not in the table.
+    fn put(&mut self, key: &str, i: usize) {
+        let mask = self.slots.len() - 1;
+        let mut at = self.slot(key);
+        while self.slots[at] != FREE {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = i as u32;
+    }
+
+    fn find(&self, entries: &[(String, Json)], key: &str) -> Option<usize> {
+        let mask = self.slots.len() - 1;
+        let mut at = self.slot(key);
+        loop {
+            let i = self.slots[at];
+            if i == FREE {
+                return None;
+            }
+            if entries[i as usize].0 == key {
+                return Some(i as usize);
+            }
+            at = (at + 1) & mask;
+        }
+    }
+}
+
+fn in_order(entries: &[(String, Json)]) -> bool {
+    entries.windows(2).all(|w| stored_order(&w[0].0, &w[1].0) == Ordering::Less)
 }
 
 /// Up to this many entries a key is looked for from the first, which
@@ -146,40 +214,56 @@ const SCAN: usize = 16;
 
 impl Map {
     pub fn new() -> Map {
-        Map { entries: Vec::new(), sorted: true }
+        Map { entries: Vec::new(), hashed: None }
     }
 
     pub fn with_capacity(capacity: usize) -> Map {
-        Map { entries: Vec::with_capacity(capacity), sorted: true }
+        Map { entries: Vec::with_capacity(capacity), hashed: None }
     }
 
     /// A map of entries whose keys are strictly in stored order.
     pub(crate) fn from_stored(entries: Vec<(String, Json)>) -> Map {
-        debug_assert!(entries.windows(2).all(|w| stored_order(&w[0].0, &w[1].0) == Ordering::Less));
-        Map { entries, sorted: true }
+        debug_assert!(in_order(&entries));
+        Map { entries, hashed: None }
     }
 
-    /// Whether the keys are strictly in stored order, found by looking
-    /// at them unless the map already knows; and the map knows from here
-    /// on.
+    /// Whether the keys are strictly in stored order.
     pub(crate) fn in_stored_order(&mut self) -> bool {
-        if !self.sorted {
-            self.sorted = self.entries.windows(2).all(|w| stored_order(&w[0].0, &w[1].0) == Ordering::Less);
+        if self.entries.len() > SCAN && self.hashed.is_none() {
+            return true;
         }
-        self.sorted
+        let sorted = in_order(&self.entries);
+        if sorted {
+            self.hashed = None;
+        }
+        sorted
     }
 
     /// The entries, and the map left empty.
     pub(crate) fn take_entries(&mut self) -> Vec<(String, Json)> {
-        self.sorted = true;
+        self.hashed = None;
         std::mem::take(&mut self.entries)
     }
 
     fn position(&self, key: &str) -> Option<usize> {
-        if self.sorted && self.entries.len() > SCAN {
+        if let Some(hashed) = &self.hashed {
+            hashed.find(&self.entries, key)
+        } else if self.entries.len() > SCAN {
             self.entries.binary_search_by(|(k, _)| stored_order(k, key)).ok()
         } else {
             self.entries.iter().position(|(k, _)| k == key)
+        }
+    }
+
+    /// Makes, makes again or drops the table of hashes, for the entries
+    /// as they are, whose order the table's presence no longer tells.
+    fn rehash(&mut self) {
+        if self.entries.len() <= SCAN || in_order(&self.entries) {
+            self.hashed = None;
+        } else if let Some(hashed) = &mut self.hashed {
+            hashed.fill(&self.entries);
+        } else {
+            self.hashed = Some(Box::new(Hashed::of(&self.entries)));
         }
     }
 
@@ -215,19 +299,41 @@ impl Map {
 
     /// Adds an entry whose key the map does not hold.
     fn push(&mut self, key: String, value: Json) {
-        if self.sorted {
-            self.sorted = self.entries.last().is_none_or(|(last, _)| stored_order(last, &key) == Ordering::Less);
+        let len = self.entries.len();
+        if let Some(hashed) = &mut self.hashed {
+            if (len + 1) * 2 <= hashed.slots.len() {
+                hashed.put(&key, len);
+                self.entries.push((key, value));
+            } else {
+                self.entries.push((key, value));
+                hashed.fill(&self.entries);
+            }
+            return;
         }
+        // Past `SCAN` and with no table, the keys are in stored order.
+        let follows = len <= SCAN || stored_order(&self.entries[len - 1].0, &key) == Ordering::Less;
         self.entries.push((key, value));
+        if !follows || (len == SCAN && !in_order(&self.entries)) {
+            self.hashed = Some(Box::new(Hashed::of(&self.entries)));
+        }
     }
 
     /// Takes the entry of `key` out, leaving the others in their order.
     pub fn remove(&mut self, key: &str) -> Option<Json> {
-        self.position(key).map(|i| self.entries.remove(i).1)
+        let i = self.position(key)?;
+        let (_, value) = self.entries.remove(i);
+        if self.hashed.is_some() {
+            self.rehash();
+        }
+        Some(value)
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut Json) -> bool) {
+        let len = self.entries.len();
         self.entries.retain_mut(|(k, v)| keep(k, v));
+        if self.hashed.is_some() && self.entries.len() != len {
+            self.rehash();
+        }
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &Json)> + ExactSizeIterator + Clone {
@@ -255,8 +361,8 @@ impl Map {
     /// Postgres' `jsonb || jsonb` on two objects.
     pub fn merged(a: &Map, b: &Map) -> Map {
         let mut out = Map::with_capacity(a.len() + b.len());
-        out.sorted = a.sorted;
         out.entries.extend(a.entries.iter().map(|(k, v)| (k.clone(), b.get(k).unwrap_or(v).clone())));
+        out.hashed = a.hashed.clone();
         for (k, v) in &b.entries {
             if !a.contains_key(k) {
                 out.push(k.clone(), v.clone());
@@ -1243,6 +1349,44 @@ mod tests {
         assert_eq!(map.remove("k007"), Some(Json::from("k007")));
         assert_eq!(map.get("k007"), None);
         assert_eq!(map.len(), 200);
+    }
+
+    #[test]
+    fn a_large_map_out_of_stored_order_costs_its_keys_and_not_their_square() {
+        // Keys of mixed lengths, given in reverse: never in stored order.
+        let n = 100_000;
+        let keys: Vec<String> = (0..n).rev().map(|i| if i % 2 == 0 { format!("{i}") } else { format!("key-{i}") }).collect();
+        let started = std::time::Instant::now();
+        let mut map: Map = keys.iter().map(|k| (k.clone(), Json::from(k.as_str()))).collect();
+        let mut other = Map::new();
+        for k in keys.iter().step_by(2) {
+            other.insert(k.clone(), Json::Null);
+        }
+        other.insert("z".into(), Json::Bool(true));
+        let merged = Map::merged(&map, &other);
+        let mut extended = map.clone();
+        extended.extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+        assert_eq!(merged, extended);
+        assert_eq!(merged.len(), n + 1);
+        assert_eq!(merged.get("z"), Some(&Json::Bool(true)));
+        assert_eq!(merged.get(&keys[0]), Some(&Json::Null));
+        assert_eq!(merged.get(&keys[1]), Some(&Json::from(keys[1].as_str())));
+        // Scanned, each of these would take minutes; hashed, well under a
+        // second, and this bound leaves room for a slow machine.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        // The table follows removals and what is kept.
+        assert_eq!(map.remove(&keys[5]), Some(Json::from(keys[5].as_str())));
+        assert_eq!(map.get(&keys[5]), None);
+        assert_eq!(map.get(&keys[6]), Some(&Json::from(keys[6].as_str())));
+        map.retain(|k, _| k.starts_with('k'));
+        assert_eq!(map.len(), n / 2);
+        assert!(map.keys().all(|k| map.get(k).is_some_and(|v| v.as_str() == Some(k.as_str()))));
+        assert_eq!(map.get("1000"), None);
+        // Put in stored order, it is found by halving again.
+        let mut entries = map.take_entries();
+        sort_entries(&mut entries);
+        let sorted = Map::from_stored(entries);
+        assert!(sorted.keys().all(|k| sorted.contains_key(k)));
     }
 
     #[test]

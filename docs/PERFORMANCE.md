@@ -82,20 +82,26 @@ been, about 9 MB with the default checkpoint size and 64 MB at most
 
 The bulk insert of JSON documents keeps its log for restoring to a
 moment, on servers of its own, and was measured apart: three runs of
-each, on a 4-core Linux machine, in rows a second ("Bulk inserts of
-large JSON documents", below):
+each in rows a second, since JSON became the protocol's own
+("Footprint", "JSON of its own, and generic code compiled once"), on
+four cores of a 2.1 GHz Xeon in a cloud container, which is not the
+machine of the table above ("Bulk inserts of large JSON documents",
+below):
 
 | Workload | this, rows a second | median | Postgres 16, rows a second | median | this ÷ Postgres, of medians |
 |---|---:|---:|---:|---:|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 9,378-10,056 (3) | 9,415 | 7,634-8,172 (3) | 7,941 | 1.19× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 13,316-13,762 (3) | 13,670 | 8,647-8,808 (3) | 8,801 | 1.55× |
 
-Its 99th percentile was 86.9 ms here and 89.0 ms on Postgres (0.98×),
-for 19.9 ms of the server's CPU a statement against 26.4 (0.75×). On
+Its 99th percentile was 59.6 ms here and 74.7 ms on Postgres (0.80×),
+for 14.7 ms of the server's CPU a statement against 28.2 (0.52×); the
+medians of three runs. Before JSON was the protocol's own, on another
+4-core machine, it was 1.19× Postgres's rate, its 99th percentile
+0.98×. On
 the continuous build's machine the guard's two runs since a checkpoint
 keeps a spare log file measured 1.50× and 1.91× the rate, with the
 99th percentile 0.82× and 0.19× Postgres's (53.5 ms against 64.9, and
-62.1 against 327.3); with this machine's disk held to 100 MB of writes
-a second, 1.24× and 0.48× ("On a slower disk", below).
+62.1 against 327.3); with the other 4-core machine's disk held to 100
+MB of writes a second, 1.24× and 0.48× ("On a slower disk", below).
 
 One CPU and 256 MB:
 
@@ -1056,20 +1062,25 @@ each, with this database's log archived ("Bulk inserts of large JSON
 documents", below), and the two held in the process each in a
 benchmark of its own, as the guard runs them: run one after the other
 in one process, SQLite ran after this database and a fifth slower
-than on its own. In statements of a hundred documents a second:
+than on its own. These runs are since JSON became the protocol's own
+("Footprint"), on four cores of a 2.1 GHz Xeon in a cloud container,
+not the machine of the tables above. In statements of a hundred
+documents a second:
 
 | Workload | this, server | this, embedded | | SQLite, one write connection | | embedded ÷ SQLite |
 |---|---:|---:|---|---:|---|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 94.2 | 190.4 | 185.5-192.3 | 141.0 | 139.9-155.4 | 1.35× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 136.7 | 311.6 | 304.6-315.7 | 194.6 | 183.7-204.8 | 1.60× |
 
-This database is ahead here, by a third. At the 99th percentile a
-statement took 51.1 ms here and 49.2 ms in SQLite (1.04×), at the
-median 19.0 and 28.2 ms. On the continuous build's machine the guard's
+This database is ahead here, by three fifths. At the 99th percentile a
+statement took 24.0 ms here and 35.2 ms in SQLite (0.68×), at the
+median 11.9 and 20.1 ms. Before JSON was the protocol's own, on
+another 4-core machine, it was 1.35× SQLite's rate, its 99th
+percentile 1.04×. On the continuous build's machine the guard's
 two runs since a checkpoint keeps a spare log file measured 1.43× and
 1.70× SQLite's rate, with the 99th percentile 0.64× and 0.85×
 SQLite's, after 2.07× in the run before them ("A log file let go of,
 on a disk that discards", under "Bulk inserts of large JSON documents"
-below). With this machine's
+below). With the other 4-core machine's
 disk held to 100 MB of writes a second, the 99th percentile is 0.97×
 SQLite's, at 1.47× its rate.
 
@@ -1534,15 +1545,17 @@ the traits `serde_json` is built on (`serde_core`). The library brought
 the rest with it: those traits, written to turn any Rust type into any
 format, its own map, and its own ways of writing and reading numbers.
 The value, the text and the parser are now in the protocol's crate, in
-1,325 lines with their tests. A float's shortest digits come from
+1,469 lines with their tests. A float's shortest digits come from
 `zmij`, the library `serde_json` wrote them with, which does that and
 nothing else. The text is the same byte for byte: the tests hold the
 writer and the parser to `serde_json`'s on 200,000 random floats,
 20,000 random strings and a list of texts at the edges, and the
 protocol's vectors are unchanged. An object is its entries in a vector,
 found by a scan up to sixteen of them and by a binary search past
-sixteen when they are in stored order, as every stored object is;
-`serde_json`'s map kept a hash table beside the vector. `serde_json`
+sixteen when they are in stored order, as every stored object is, and
+past sixteen out of that order, as an object being built or merged can
+be, by a table of hashes of its keys beside the vector, which is what
+`serde_json`'s map kept for every object. `serde_json`
 stays for the tests and the benchmark, and is in no build of the server
 or of a client.
 
@@ -1562,11 +1575,11 @@ request.
 
 | The `database` binary, bytes | before | now | |
 |---|---:|---:|---:|
-| default | 3,382,760 | 3,242,024 | -140,736 (-4.2%) |
-| `--features tls` | 5,144,592 | 4,950,280 | -194,312 (-3.8%) |
-| `--features tls,cluster,objects` | 5,696,384 | 5,498,104 | -198,280 (-3.5%) |
-| The native module for Node | 3,204,408 | 3,079,720 | -124,688 (-3.9%) |
-| The native module for Python | 3,116,712 | 2,991,712 | -125,000 (-4.0%) |
+| default | 3,382,760 | 3,241,424 | -141,336 (-4.2%) |
+| `--features tls` | 5,144,592 | 4,950,032 | -194,560 (-3.8%) |
+| `--features tls,cluster,objects` | 5,696,384 | 5,497,792 | -198,592 (-3.5%) |
+| The native module for Node | 3,204,408 | 3,078,440 | -125,968 (-3.9%) |
+| The native module for Python | 3,116,712 | 2,990,408 | -126,304 (-4.1%) |
 
 Of the default build's 141 kB, JSON is about 103 kB, the sorts 15 and
 serving 18. A build with TLS drops more; what the rest is was not
@@ -1580,15 +1593,29 @@ nested objects); the floats are an array of 100,000.
 
 | | before | | now | | |
 |---|---:|---|---:|---|---:|
-| Parse a hundred documents into stored order | 5,855 | 5,785-5,931 | 5,105 | 4,985-5,214 | 0.87× |
-| Write them into a frame | 3,450 | 3,435-3,488 | 2,218 | 2,210-2,223 | 0.64× |
-| Copy them | 2,308 | 2,270-2,345 | 1,125 | 1,111-1,152 | 0.49× |
-| Make their text (`json_text`) | 3,327 | 3,307-3,336 | 1,262 | 1,254-1,273 | 0.38× |
-| Put them in stored order (`store_json`) | 2,459 | 2,451-2,511 | 1,233 | 1,219-1,245 | 0.50× |
-| Compare each with the next | 18 | 18 | 18 | 16-19 | 1.0× |
-| Read four keys deep in each | 12 | 11-12 | 3 | 3 | 0.26× |
-| Write 100,000 floats into a frame | 5,121 | 5,101-5,175 | 4,478 | 4,449-4,563 | 0.87× |
-| Parse them | 3,207 | 3,179-3,244 | 2,913 | 2,891-2,952 | 0.91× |
+| Parse a hundred documents into stored order | 5,704 | 5,691-5,757 | 5,180 | 5,088-5,260 | 0.91× |
+| Write them into a frame | 3,427 | 3,408-3,457 | 2,154 | 2,145-2,177 | 0.63× |
+| Copy them | 2,292 | 2,270-2,315 | 1,098 | 1,092-1,108 | 0.48× |
+| Make their text (`json_text`) | 3,420 | 3,406-3,447 | 1,250 | 1,241-1,264 | 0.37× |
+| Put them in stored order (`store_json`) | 2,466 | 2,439-2,504 | 1,232 | 1,228-1,239 | 0.50× |
+| Compare each with the next | 19 | 19-21 | 17 | 17-20 | 0.90× |
+| Read four keys deep in each | 12 | 11-13 | 3 | 2-3 | 0.21× |
+| Write 100,000 floats into a frame | 5,118 | 5,110-5,154 | 4,497 | 4,484-4,523 | 0.88× |
+| Parse them | 3,192 | 3,128-3,198 | 2,976 | 2,960-3,010 | 0.93× |
+
+An object built a key at a time out of stored order, and two such
+objects merged, are the case the table of hashes is for. Two objects of
+40,000 keys each, inserted in reverse, and the second then inserted into
+a copy of the first, five runs of each tree, in milliseconds:
+
+| | before | | now | | |
+|---|---:|---|---:|---|---:|
+| Build the two | 10.7 | 10.2-14.0 | 12.5 | 11.1-14.2 | 1.17× |
+| Merge them | 7.5 | 6.8-8.9 | 5.4 | 4.9-6.1 | 0.72× |
+
+Building them is slower by a sixth, merging faster by a quarter; why
+the building is slower was not taken apart. A stored object, whose keys
+are in order, has no table, and its costs are the first table's.
 
 A number that is not a whole one is read with the exact fast path for
 the common case (at most nineteen digits, read as an integer no larger
@@ -1600,13 +1627,13 @@ What a server and a request cost, before and now:
 
 | | before | now |
 |---|---:|---:|
-| Server memory when idle, nothing connected (`Pss`, seven starts of each, alternated) | 2,071-2,179 kB, median 2,136 | 2,079-2,187 kB, median 2,116 |
+| Server memory when idle, nothing connected (`Pss`, seven starts of each, alternated) | 2,027-2,142 kB, median 2,078 | 2,047-2,132 kB, median 2,078 |
 | As the benchmark reads it, its client connected (three runs) | 3.48-3.65 MB | 3.49-3.56 MB |
 | The embedded database's, with the benchmark's own (three runs) | 7.07-7.12 MB | 6.76-7.08 MB |
-| Instructions for a session lookup through the server | 28,722-28,771 | 28,026-28,059 |
-| for a durable insert through the server | 46,136-46,342 | 44,092-44,573 |
-| for an embedded session lookup | 22,702-22,719 | 22,104-22,127 |
-| for an embedded durable insert | 43,910-44,007 | 41,388-41,390 |
+| Instructions for a session lookup through the server | 28,722-28,771 | 27,850-28,005 |
+| for a durable insert through the server | 46,136-46,342 | 42,981-44,037 |
+| for an embedded session lookup | 22,702-22,719 | 22,106 |
+| for an embedded durable insert | 43,910-44,007 | 41,160-41,582 |
 
 The instructions are counted under `valgrind --tool=callgrind` from one
 connection (`BENCH_CONNECTIONS=1`), as the difference between the
@@ -1617,7 +1644,11 @@ JSON; where its fewer instructions come from was not taken apart.
 
 The benchmark, `--only ours` and then `--only embedded`, three runs of
 each tree, alternated, at the workloads' usual length: operations a
-second (rows for the bulk insert), the median and the range.
+second (rows for the bulk insert), the median and the range. It was run
+before an object of more than sixteen keys out of stored order kept a
+table of hashes; the objects the workloads store are in stored order
+and keep none, and the bulk insert, run again after it, is in the
+headline tables above and in "Beside embedded SQLite".
 
 | Workload | server, before | | now | | | embedded, before | | now | | |
 |---|---:|---|---:|---|---:|---:|---|---:|---|---:|
