@@ -145,6 +145,79 @@ test("a client dropped without closing does not keep the directory held", async 
   await (await openIn(root, "data")).close();
 });
 
+test("a client dropped holding a named lock lets go of it, with the directory still open", async (t) => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const here = await openIn(origin(t), "data");
+  try {
+    const db = await here.database("shop");
+    let dropped: Client | null = await here.database("shop");
+    const collected = new WeakRef(dropped);
+    // Its guard is dropped with it: the lock is held by a connection lent out.
+    assert.notEqual(await dropped.tryLock("migrations"), null);
+    assert.equal(await db.tryLock("migrations"), null);
+    dropped = null;
+    for (let tries = 0; tries < 50 && collected.deref() !== undefined; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      gc();
+    }
+    assert.equal(collected.deref(), undefined, "the client was not collected");
+    // Its connection is ended once it is finalized, and the lock with it.
+    let guard = null;
+    for (let tries = 0; tries < 50 && guard === null; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      guard = await db.tryLock("migrations");
+    }
+    assert.notEqual(guard, null, "the dropped client's lock was not let go of");
+    await guard!.unlock();
+  } finally {
+    await here.close();
+  }
+});
+
+test("a directory whose storage is full is opened, and read", async (t) => {
+  const root = origin(t);
+  const here = await openIn(root, "data");
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+  await here.close();
+  // Every free slot gone, and no room for another.
+  for (const name of readdirSync(join(root, "data"))) {
+    const bytes = readFileSync(join(root, "data", name));
+    const places = [0, 512].map((at) => ({ written: bytes.readBigUInt64LE(at + 8), kind: bytes[at + 16] }));
+    const last = places[0]!.written >= places[1]!.written ? places[0]! : places[1]!;
+    if (last.kind === 0) rmSync(join(root, "data", name));
+  }
+  class Full extends Directory {
+    override async getDirectoryHandle(name: string, options: { create?: boolean } = {}) {
+      return new Full(((await super.getDirectoryHandle(name, options)) as Directory).path);
+    }
+    override async getFileHandle(name: string, options: { create?: boolean } = {}) {
+      if (options.create && !readdirSync(this.path).includes(name)) {
+        const e = new Error("the origin's storage is full");
+        e.name = "QuotaExceededError";
+        throw e;
+      }
+      return super.getFileHandle(name, options);
+    }
+  }
+  const { port1, port2 } = new MessageChannel();
+  serve(port1 as unknown as Port, { ...host(root), root: async () => new Full(root) });
+  const peer = port2 as unknown as Peer;
+  peer.terminate = () => {
+    port1.close();
+    port2.close();
+  };
+  const full = await over(peer, "data");
+  try {
+    assert.deepEqual(await balances(await full.database("shop")), [10]);
+  } finally {
+    await full.close().catch(() => undefined);
+    peer.terminate();
+  }
+});
+
 test("a directory is held until the last connection lent out by its clients is closed", async (t) => {
   const root = origin(t);
   const here = await openIn(root, "data");

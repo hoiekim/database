@@ -183,8 +183,10 @@ export class OpfsStore implements Store {
         }
       }
       await store.reserve();
-      // No slot could be made: why, rather than a full disk later.
-      if (store.free.length === 0 && store.failed !== null) throw store.failed;
+      // A browser whose handles are not synchronous, found by a slot made
+      // in a new directory: refused now. A slot not made for want of room
+      // is not: what is kept can still be read, and dropped.
+      if (store.failed instanceof NotSynchronous) throw store.failed;
       return { store, entries: [...named.values()].map((slot) => ({ path: slot.path, kept: slot })) };
     } catch (e) {
       store.closeNow();
@@ -359,8 +361,10 @@ export class OpfsStore implements Store {
   }
 }
 
+class NotSynchronous extends Error {}
+
 function notSynchronous(): Error {
-  return new Error("this browser's access handles to the origin private file system are not synchronous: open the directory with { storage: \"memory\" }");
+  return new NotSynchronous("this browser's access handles to the origin private file system are not synchronous: open the directory with { storage: \"memory\" }");
 }
 
 function slotNumber(name: string): number | null {

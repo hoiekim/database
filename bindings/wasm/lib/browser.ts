@@ -228,7 +228,9 @@ export class Embedded {
         close: (): void => disconnect(held),
       };
       dropped.register(transport, held);
-      // Kept to be ended by `close`, unless the directory is closed already.
+      // Kept to be ended by `close`, unless the directory is closed
+      // already; those ended since are let go of.
+      for (const kept of this.connections) if (!kept.held.open) this.connections.delete(kept);
       if (!this.closed) this.connections.add({ held, transport: new WeakRef(transport) });
       return transport;
     };
