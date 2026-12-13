@@ -113,8 +113,9 @@ Swift with one C library (`bindings/c`) that answers the frames as the
 native modules do (`bindings/go`, `bindings/csharp`, `bindings/cpp`,
 `bindings/swift`). For Node on a platform `@hoie/database` has no module
 for, `@hoie/database-wasm` is the same built for WebAssembly
-(`bindings/wasm`): it runs on the application's own thread, and does not
-lock the directory against another process.
+(`bindings/wasm`): it runs on the application's own thread, and holds
+the directory by a file of its own, `LOCK.wasm`, which a server does not
+look for.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
