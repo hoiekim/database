@@ -671,6 +671,8 @@ class GuardTests(unittest.TestCase):
 
     # --- Whose breach it is: the runner's, or this build's ---------------
 
+    BAND = {"min_ops_ratio": 0.90, "max_cpu_ratio": 1.10, "max_total_cpu_ratio": 1.10}
+
     def rival_and_base(self, rival_checks, base_checks, *, suite="postgres", base_errors=None, footprint_rows=None):
         """A rival suite's outcome and a base comparison's, made of checks
         alone: (scope, metric, actual, limit, comparator, passed)."""
@@ -717,34 +719,106 @@ class GuardTests(unittest.TestCase):
         )
         return rival, base
 
+    def test_a_rivals_breach_is_not_excused_by_a_base_within_its_limits_but_outside_the_runners_band(self) -> None:
+        # The spin trial: rqlite's transfer CPU breached its rival's limit,
+        # and against the base it was 1.16, within the base's 1.25 but past
+        # what identical builds differ by.
+        rival, base = self.rival_and_base(
+            [("transfer", "cpu_ratio", 0.84, 0.83, "<=", False)],
+            [("transfer", "cpu_ratio", 1.16, 1.25, "<=", True)],
+            suite="rqlite",
+        )
+        guard.put_down_to_runner([rival], {"cluster": base}, self.BAND)
+        self.assertFalse(rival.passed)
+        self.assertEqual(rival.runner_breaches, [])
+        self.assertEqual(rival.checks[0].detail, "against the base 1.16x, outside the runner's band (<= 1.10x)")
+        summary = guard.format_summary([rival, base], "check")
+        self.assertTrue(summary.startswith("## Benchmark regression guard: FAIL\n"))
+        self.assertIn("### Breached, and not by the runner alone", summary)
+        self.assertIn("transfer: CPU per operation 0.84x, limit <= 0.83x; against the base 1.16x, outside the runner's band (<= 1.10x)", summary)
+        self.assertNotIn("RUNNER", summary)
+        # The same on the rate: 0.85 passes the base's 0.80, not the band's 0.90.
+        rival, base = self.rival_and_base([("w", "ops_ratio", 1.0, 1.5, ">=", False)], [("w", "ops_ratio", 0.85, 0.80, ">=", True)])
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
+        self.assertFalse(rival.passed)
+
+    def test_the_runners_band_holds_its_boundary_and_not_past_it(self) -> None:
+        for metric, cmp, limit, at, past, band in [
+            ("ops_ratio", ">=", 0.80, 0.90, 0.8999, 0.90),
+            ("cpu_ratio", "<=", 1.25, 1.10, 1.1001, 1.10),
+        ]:
+            for value, excused in [(at, True), (past, False)]:
+                rival, base = self.rival_and_base([("w", metric, 1.0, 1.0, cmp, False)], [("w", metric, value, limit, cmp, True)])
+                guard.put_down_to_runner([rival], {"postgres": base}, {guard.BAND_KEYS[metric]: band})
+                self.assertEqual(rival.passed, excused, (metric, value))
+
+    def test_the_runners_band_is_a_workloads_own_before_the_default_and_none_where_it_has_none(self) -> None:
+        bands = {**self.BAND, "postgres": {"bulk": {"max_p99_ratio": 1.15}, "wide": {"max_cpu_ratio": 1.30}}}
+        self.assertEqual(guard.runner_band(bands, "postgres", "bulk", "p99_ratio"), 1.15)
+        self.assertEqual(guard.runner_band(bands, "postgres", "wide", "cpu_ratio"), 1.30)
+        self.assertEqual(guard.runner_band(bands, "postgres", "other", "cpu_ratio"), 1.10)
+        self.assertEqual(guard.runner_band(bands, "sqlite", "bulk", "p99_ratio"), None)
+        self.assertEqual(guard.runner_band(bands, "postgres", "footprint:cpu_ratio", "Total CPU ratio"), 1.10)
+        self.assertEqual(guard.runner_band({}, "postgres", "w", "cpu_ratio"), None)
+        # A p99 with a band of its own is excused within it; one without
+        # a band is not, however close to the base it is.
+        for name, value, excused in [("bulk", 1.15, True), ("bulk", 1.16, False), ("other", 1.0, False)]:
+            rival, base = self.rival_and_base([(name, "p99_ratio", 1.8, 1.65, "<=", False)], [(name, "p99_ratio", value, 1.43, "<=", True)])
+            guard.put_down_to_runner([rival], {"postgres": base}, bands)
+            self.assertEqual(rival.passed, excused, (name, value))
+        # No band at all excuses nothing.
+        rival, base = self.rival_and_base([("w", "cpu_ratio", 0.9, 0.87, "<=", False)], [("w", "cpu_ratio", 1.0, 1.25, "<=", True)])
+        guard.put_down_to_runner([rival], {"postgres": base}, {})
+        self.assertFalse(rival.passed)
+
+    def test_a_suites_total_cpu_is_excused_only_within_the_total_cpu_band(self) -> None:
+        for value, excused in [(1.10, True), (1.11, False), (1.20, False)]:
+            rival, base = self.rival_and_base(
+                [("footprint:cpu_ratio", "Total CPU ratio", 0.29, 0.28, "<=", False)],
+                [("footprint:cpu_ratio", "Total CPU ratio", value, 1.25, "<=", True)],
+                suite="rqlite",
+            )
+            # The total CPU has a band of its own, not the CPU an operation's.
+            guard.put_down_to_runner([rival], {"cluster": base}, {**self.BAND, "max_cpu_ratio": 1.30})
+            self.assertEqual(rival.passed, excused, value)
+
     def test_a_rivals_breach_that_passes_against_the_base_is_put_down_to_the_runner(self) -> None:
         rival, base = self.rival_and_base(
             [("lookup", "ops_ratio", 1.05, 0.96, ">=", True), ("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
             [("lookup", "ops_ratio", 1.02, 0.80, ">=", True), ("lookup", "cpu_ratio", 0.97, 1.25, "<=", True)],
         )
         self.assertFalse(rival.passed)
-        guard.put_down_to_runner([rival], {"postgres": base})
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
         self.assertTrue(rival.passed)
         self.assertEqual([c.metric for c in rival.runner_breaches], ["cpu_ratio"])
-        self.assertIn("0.97x (<= 1.25x) against the base", rival.runner_breaches[0].runner)
+        self.assertEqual(rival.runner_breaches[0].runner, "against the base 0.97x, within the runner's band (<= 1.10x)")
         self.assertTrue(rival.workload_rows[0]["runner"])
         summary = guard.format_summary([rival, base], "check")
         self.assertIn("## Benchmark regression guard: PASS, with 1 rival limit breached by the runner", summary)
         self.assertIn("### Breached by the runner, not by this build", summary)
-        self.assertIn("- `database` vs `Postgres 16`, lookup: CPU per operation 0.90x, limit <= 0.87x; 0.97x (<= 1.25x) against the base", summary)
+        self.assertIn("- `database` vs `Postgres 16`, lookup: CPU per operation 0.90x, limit <= 0.87x; against the base 0.97x, within the runner's band (<= 1.10x)", summary)
+        self.assertIn("| RUNNER (median of 3): CPU per operation against the base 0.97x, within the runner's band (<= 1.10x) |", summary)
 
     def test_a_rivals_breach_is_this_builds_where_the_base_breached_too(self) -> None:
         rival, base = self.rival_and_base(
             [("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
             [("lookup", "cpu_ratio", 1.40, 1.25, "<=", False)],
         )
-        guard.put_down_to_runner([rival], {"postgres": base})
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
         self.assertFalse(rival.passed)
         self.assertEqual(rival.runner_breaches, [])
         self.assertFalse(rival.workload_rows[0]["runner"])
         summary = guard.format_summary([rival, base], "check")
         self.assertTrue(summary.startswith("## Benchmark regression guard: FAIL\n"))
         self.assertNotIn("RUNNER", summary)
+        # Even with a band set wider than the base's limit, a figure that
+        # breached against the base excuses nothing.
+        rival, base = self.rival_and_base(
+            [("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
+            [("lookup", "cpu_ratio", 1.30, 1.25, "<=", False)],
+        )
+        guard.put_down_to_runner([rival], {"postgres": base}, {"max_cpu_ratio": 1.50})
+        self.assertFalse(rival.passed)
 
     def test_a_rivals_breach_is_excused_only_by_the_same_figure_against_the_base(self) -> None:
         # The rate passed against the base; the CPU, which breached against
@@ -753,14 +827,14 @@ class GuardTests(unittest.TestCase):
             [("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
             [("lookup", "ops_ratio", 1.02, 0.80, ">=", True)],
         )
-        guard.put_down_to_runner([rival], {"postgres": base})
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
         self.assertFalse(rival.passed)
         # A workload the base does not measure at all.
         rival, base = self.rival_and_base(
             [("new", "ops_ratio", 0.5, 0.96, ">=", False)],
             [("lookup", "ops_ratio", 1.02, 0.80, ">=", True)],
         )
-        guard.put_down_to_runner([rival], {"postgres": base})
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
         self.assertFalse(rival.passed)
 
     def test_a_rivals_breach_without_a_base_or_with_a_broken_one_fails(self) -> None:
@@ -768,17 +842,17 @@ class GuardTests(unittest.TestCase):
             [("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
             [("lookup", "cpu_ratio", 0.97, 1.25, "<=", True)],
         )
-        guard.put_down_to_runner([rival], {})
+        guard.put_down_to_runner([rival], {}, self.BAND)
         self.assertFalse(rival.passed)
         # The base comparison of another target does not excuse it.
-        guard.put_down_to_runner([rival], {"sqlite": base})
+        guard.put_down_to_runner([rival], {"sqlite": base}, self.BAND)
         self.assertFalse(rival.passed)
         rival, base = self.rival_and_base(
             [("lookup", "cpu_ratio", 0.90, 0.87, "<=", False)],
             [("lookup", "cpu_ratio", 0.97, 1.25, "<=", True)],
             base_errors=["postgres against base: missing workload 'other'"],
         )
-        guard.put_down_to_runner([rival], {"postgres": base})
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
         self.assertFalse(rival.passed)
 
     def test_a_suites_total_cpu_is_excused_by_the_total_cpu_against_the_base_and_memory_never(self) -> None:
@@ -792,14 +866,14 @@ class GuardTests(unittest.TestCase):
             suite="rqlite",
             footprint_rows=rows,
         )
-        guard.put_down_to_runner([rival], {"cluster": base})
+        guard.put_down_to_runner([rival], {"cluster": base}, self.BAND)
         self.assertFalse(rival.passed)
         self.assertEqual([c.metric for c in rival.runner_breaches], ["Total CPU ratio"])
         self.assertEqual([r.get("runner") for r in rival.footprint_rows], [True, False])
         summary = guard.format_summary([rival], "check")
-        self.assertIn("| Total CPU ratio (ours / ref) | 0.29x | <= 0.28x | RUNNER (median of 3) |", summary)
+        self.assertIn("| Total CPU ratio (ours / ref) | 0.29x | <= 0.28x | RUNNER (median of 3): total CPU against the base 1.01x, within the runner's band (<= 1.10x) |", summary)
         self.assertIn("| Peak memory | 21.0 MB | <= 19.2 MB | FAIL (median of 3) |", summary)
-        self.assertIn("the suite: total CPU 0.29x, limit <= 0.28x; 1.01x (<= 1.25x) against the base", summary)
+        self.assertIn("the suite: total CPU 0.29x, limit <= 0.28x; against the base 1.01x, within the runner's band (<= 1.10x)", summary)
 
     def test_against_the_base_the_total_cpu_is_the_median_of_the_full_rounds(self) -> None:
         calls: list[tuple[str, list[str]]] = []
@@ -831,7 +905,7 @@ class GuardTests(unittest.TestCase):
         return {
             "cluster": {"ours_target": router, "ref_target": "database", "workloads": {"lookup": {"min_ops_ratio": 0.4}, "insert": {"min_ops_ratio": 0.65}}},
             "rqlite": {"ours_target": router, "ref_target": "rqlite", "workloads": {"lookup": {"min_ops_ratio": 1.77, "max_cpu_ratio": 0.25}, "transfer": {"min_ops_ratio": 0.7}}},
-            "against_base": {"min_ops_ratio": 0.8, "max_cpu_ratio": 1.25, "max_total_cpu_ratio": 1.25},
+            "against_base": {"min_ops_ratio": 0.8, "max_cpu_ratio": 1.25, "max_total_cpu_ratio": 1.25, "runner_band": {"min_ops_ratio": 0.9, "max_cpu_ratio": 1.1, "max_total_cpu_ratio": 1.1}},
         }
 
     def test_against_the_base_the_cluster_is_its_router_on_every_workload_of_the_cluster_and_rqlite_suites(self) -> None:
@@ -908,8 +982,8 @@ class GuardTests(unittest.TestCase):
         self.assertIn("`database, through a cluster's router` vs `database, through a cluster's router, built from the release before`", summary)
         self.assertIn("PASS, with 1 rival limit breached by the runner", summary)
         self.assertIn("| lookup | 14,500 | 10,000 | 1.45x (>= 1.77x) |", summary)
-        self.assertIn("RUNNER (median of 3) |", summary)
-        self.assertIn("::warning title=Benchmark guard: breached by the runner, not this build::`database, through a cluster's router` vs `rqlite`, lookup: rate 1.45x, limit >= 1.77x; 1.00x (>= 0.80x) against the base", printed)
+        self.assertIn("RUNNER (median of 3): rate against the base 1.00x, within the runner's band (>= 0.90x) |", summary)
+        self.assertIn("::warning title=Benchmark guard: breached by the runner, not this build::`database, through a cluster's router` vs `rqlite`, lookup: rate 1.45x, limit >= 1.77x; against the base 1.00x, within the runner's band (>= 0.90x)", printed)
 
     def test_the_guard_fails_a_rivals_breach_where_the_cluster_breached_against_its_base_too(self) -> None:
         code, _, _, summary, printed = self.run_cluster_guard(base_cluster=True, rqlite_lookup_ops=14_500, base_lookup_ratio=0.7)
@@ -983,7 +1057,20 @@ class GuardTests(unittest.TestCase):
         # to nothing it says.
         limit_keys = {"min_ops_ratio", "max_cpu_ratio", "max_p99_ratio"}
         against = thresholds["against_base"]
-        self.assertLessEqual(set(against), {"min_ops_ratio", "max_cpu_ratio", "max_total_cpu_ratio"} | set(guard.AGAINST_BASE), "against_base: a key that is neither a limit nor a target measured against the base")
+        self.assertLessEqual(set(against), {"min_ops_ratio", "max_cpu_ratio", "max_total_cpu_ratio", "runner_band"} | set(guard.AGAINST_BASE), "against_base: a key that is neither a limit nor a target measured against the base")
+        # The runner's band is within the limits it narrows, and names only
+        # figures the base holds.
+        band = against["runner_band"]
+        self.assertLessEqual(set(band), {"min_ops_ratio", "max_cpu_ratio", "max_total_cpu_ratio"} | set(guard.AGAINST_BASE))
+        self.assertGreaterEqual(band["min_ops_ratio"], against["min_ops_ratio"])
+        self.assertLessEqual(band["max_cpu_ratio"], against["max_cpu_ratio"])
+        self.assertLessEqual(band["max_total_cpu_ratio"], against["max_total_cpu_ratio"])
+        for name in guard.AGAINST_BASE:
+            for wl_name, limits in band.get(name, {}).items():
+                for key, value in limits.items():
+                    held = against.get(name, {}).get(wl_name, {}).get(key, against.get(key))
+                    self.assertIsNotNone(held, f"runner_band: {name}: {wl_name}: {key} bands a figure the base does not hold")
+                    self.assertTrue(value >= held if key.startswith("min") else value <= held, f"runner_band: {name}: {wl_name}: {key} is wider than the limit")
         suites = [s for s in thresholds if s != "against_base"]
         for name in guard.AGAINST_BASE:
             measured = guard.against_base_config(name, thresholds, suites)

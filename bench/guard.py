@@ -23,12 +23,15 @@ The base also says whose a rival's breach is. A ratio to a rival moves
 with the machine the run gets as well as with this build; a ratio to the
 base, measured on that same machine in the same run, moves with this
 build alone. So a rival's limit that breaches while the same workload's
-same figure passes against the base is put down to the runner: it is
-reported, in the summary and as a warning in the job's log, and does not
-fail the run. A breach fails as before where the base breached too, where
-the base did not hold that figure (no base, a workload it does not
-measure, or a limit of `null`), and always for memory and disk, which are
-this build's own and no ratio to anything.
+same figure against the base is within the runner's band (`runner_band`
+of `against_base`: what identical builds differ by on CI, narrower than
+the base's own limits) is put down to the runner: it is reported, in the
+summary and as a warning in the job's log, and does not fail the run. A
+breach fails as before where the base's figure is outside that band
+(though within the base's limits), where the base breached, where the
+base did not hold that figure (no base, a workload it does not measure,
+or a limit of `null`) or has no band for it, and always for memory and
+disk, which are this build's own and no ratio to anything.
 """
 
 from __future__ import annotations
@@ -659,17 +662,39 @@ def run_against_base(
     )
 
 
-def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome]) -> None:
+# The key of a runner's band, by the figure it bands: the same keys as
+# the limits against the base, of which the band is a narrower kind.
+BAND_KEYS = {"ops_ratio": "min_ops_ratio", "cpu_ratio": "max_cpu_ratio", "p99_ratio": "max_p99_ratio", "Total CPU ratio": "max_total_cpu_ratio"}
+
+
+def runner_band(bands: dict[str, Any], name: str, scope: str, metric: str) -> float | None:
+    """The band that a figure against the base must fall within for a
+    rival's breach of it to be the runner's: a workload's own under
+    `bands[name][scope]`, else the default, else none."""
+    key = BAND_KEYS.get(metric)
+    if key is None:
+        return None
+    own = bands.get(name, {}).get(scope, {})
+    value = own[key] if key in own else bands.get(key)
+    return float(value) if value is not None else None
+
+
+def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome], bands: dict[str, Any]) -> None:
     """Mark each breach of a rival's limit that the base shows is not this
     build's: the same figure of the same workload (or the total CPU, for a
-    suite's total CPU ratio) was held against the base in this run, and
-    passed. A ratio to a rival moves with the runner as well as with this
-    build, and a ratio to the base, taken on the same runner, with this
-    build alone. Nothing else is excused: a figure the base did not hold
-    (no base, a workload new or not measured against it, a limit of
-    `null`), one the base breached too, memory, and disk."""
+    suite's total CPU ratio) was held against the base in this run, passed,
+    and fell within the runner's band (`bands`, `runner_band` of
+    `against_base`): this build, measured on this runner, is as the base
+    was, to within what identical builds differ by on CI. A ratio to a
+    rival moves with the runner as well as with this build, and a ratio to
+    the base, taken on the same runner, with this build alone. Nothing else
+    is excused: a figure the base did not hold (no base, a workload new or
+    not measured against it, a limit of `null`) or has no band for, one
+    outside the band (a change smaller than the base's limits, but a
+    change), one the base breached, memory, and disk."""
     for outcome in rivals:
-        base = bases.get(MEASURED_BY.get(outcome.suite, ""))
+        name = MEASURED_BY.get(outcome.suite, "")
+        base = bases.get(name)
         if base is None or base.errors:
             continue
         held = {(c.scope, c.metric): c for c in base.checks}
@@ -679,7 +704,15 @@ def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome
             against = held.get((check.scope, check.metric))
             if against is None or not against.passed:
                 continue
-            check.runner = f"{format_check_actual(against)} ({against.comparator} {format_check_limit(against)}) against the base"
+            band = runner_band(bands, name, check.scope, check.metric)
+            if band is None:
+                continue
+            within = against.actual >= band if against.comparator == ">=" else against.actual <= band
+            shown = format_ratio(band) if against.comparator == ">=" else f"{band:.2f}x"
+            if not within:
+                check.detail = f"against the base {format_check_actual(against)}, outside the runner's band ({against.comparator} {shown})"
+                continue
+            check.runner = f"against the base {format_check_actual(against)}, within the runner's band ({against.comparator} {shown})"
         breached: dict[str, list[CheckResult]] = {}
         for check in outcome.checks:
             if not check.passed:
@@ -687,9 +720,13 @@ def put_down_to_runner(rivals: list[SuiteOutcome], bases: dict[str, SuiteOutcome
         for row in outcome.workload_rows:
             mine = breached.get(row["name"], [])
             row["runner"] = bool(mine) and all(c.runner for c in mine)
+            if row["runner"]:
+                row["runner_why"] = "; ".join(f"{METRIC_NAMES.get(c.metric, c.metric)} {c.runner}" for c in mine)
         for row in outcome.footprint_rows:
             mine = breached.get(row.get("scope", ""), [])
             row["runner"] = bool(mine) and all(c.runner for c in mine)
+            if row["runner"]:
+                row["runner_why"] = "; ".join(f"{METRIC_NAMES.get(c.metric, c.metric)} {c.runner}" for c in mine)
 
 
 def format_check_actual(check: CheckResult) -> str:
@@ -703,13 +740,17 @@ def format_check_limit(check: CheckResult) -> str:
 METRIC_NAMES = {"ops_ratio": "rate", "cpu_ratio": "CPU per operation", "p99_ratio": "p99 latency", "Total CPU ratio": "total CPU"}
 
 
-def describe_runner_breach(outcome: SuiteOutcome, check: CheckResult) -> str:
+def describe_breach(outcome: SuiteOutcome, check: CheckResult, why: str) -> str:
     what = "the suite" if check.scope.startswith("footprint:") else check.scope
     metric = METRIC_NAMES.get(check.metric, check.metric)
     return (
         f"`{outcome.ours_target}` vs `{outcome.ref_target}`, {what}: {metric} {format_check_actual(check)}, "
-        f"limit {check.comparator} {format_check_limit(check)}; {check.runner}"
+        f"limit {check.comparator} {format_check_limit(check)}; {why}"
     )
+
+
+def describe_runner_breach(outcome: SuiteOutcome, check: CheckResult) -> str:
+    return describe_breach(outcome, check, check.runner)
 
 
 def format_rate(value: float) -> str:
@@ -732,10 +773,12 @@ def format_ratio(value: float) -> str:
     return f"{value:.2f}x" if value >= 0.1 else f"{value:.3f}x"
 
 
-def format_status(passed: bool, samples: int, runner: bool = False) -> str:
+def format_status(passed: bool, samples: int, runner: bool = False, why: str = "") -> str:
     status = "PASS" if passed else ("RUNNER" if runner else "FAIL")
     if samples > 1:
         status += f" (median of {samples})"
+    if runner and why:
+        status += f": {why}"
     return status
 
 
@@ -752,14 +795,29 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
         lines.append("### Breached by the runner, not by this build")
         lines.append("")
         lines.append(
-            "Each of these limits, against a rival, breached; but the same figure of the same workload passed against the base, "
-            "measured in this run on this runner. A ratio to a rival moves with the runner as well as with this build, and a ratio "
-            "to the base with this build alone, so these do not fail the run. They are marked RUNNER below. The nightly runs show "
-            "whether one persists."
+            "Each of these limits, against a rival, breached; but the same figure of the same workload, measured against the base "
+            "in this run on this runner, is within the runner's band: what identical builds differ by on CI. A ratio to a rival "
+            "moves with the runner as well as with this build, and a ratio to the base with this build alone, so these do not fail "
+            "the run. They are marked RUNNER below. The nightly runs show whether one persists."
         )
         lines.append("")
         for outcome, check in runner:
             lines.append(f"- {describe_runner_breach(outcome, check)}")
+        lines.append("")
+    # A rival's breach whose figure passed against the base, but changed by
+    # more than the runner's band: smaller than the base's limits, and a
+    # change all the same. It fails, and says why it was not excused.
+    outside = [(o, c) for o in outcomes for c in o.checks if not c.held and c.detail]
+    if outside:
+        lines.append("### Breached, and not by the runner alone")
+        lines.append("")
+        lines.append(
+            "Each of these limits, against a rival, breached; the same figure passed against the base, but outside the runner's "
+            "band, so this build has changed it by more than identical builds differ by on CI. These fail the run."
+        )
+        lines.append("")
+        for outcome, check in outside:
+            lines.append(f"- {describe_breach(outcome, check, check.detail)}")
         lines.append("")
 
     for outcome in outcomes:
@@ -786,7 +844,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
                 p99_cell = f"{row['p99_ratio']:.2f}x"
                 if row.get("max_p99_ratio") is not None:
                     p99_cell += f" (<= {row['max_p99_ratio']:.2f}x)"
-            status = format_status(row["passed"], row["samples"], row.get("runner", False))
+            status = format_status(row["passed"], row["samples"], row.get("runner", False), row.get("runner_why", ""))
             lines.append(
                 f"| {row['name']} | {format_rate(row['ours_ops'])} | {format_rate(row['ref_ops'])} | {ops_cell} | {format_us(row['ours_cpu_us'])} | {format_us(row['ref_cpu_us'])} | {cpu_cell} | {p99_cell} | {status} |"
             )
@@ -804,7 +862,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
             limit_str = "-"
             if row["limit"] is not None:
                 limit_str = f"<= {row['limit']:.2f}{unit}" if unit == "x" else f"<= {row['limit']:.1f} {unit}"
-            status = format_status(row["passed"], row["samples"], row.get("runner", False))
+            status = format_status(row["passed"], row["samples"], row.get("runner", False), row.get("runner_why", ""))
             lines.append(f"| {row['metric']} | {actual_str} | {limit_str} | {status} |")
         lines.append("")
 
@@ -942,7 +1000,7 @@ def main(argv: list[str] | None = None) -> int:
                     retries=args.retries,
                 )
                 outcomes.append(bases[name])
-        put_down_to_runner(rivals, bases)
+        put_down_to_runner(rivals, bases, config.get("against_base", {}).get("runner_band", {}))
 
         summary = format_summary(outcomes, args.mode)
         print("\n" + summary)

@@ -33,14 +33,16 @@ name: bench
 #
 # A rival's ratio also moves with the runner, which a ratio to the base,
 # taken on the same runner, does not. So a rival's limit that breaches
-# while the same figure of the same workload passes against the base
-# (the total CPU, for a suite's total CPU ratio) is put down to the runner:
-# the summary lists it and the log warns of it, and the run passes. A
-# breach the base does not clear fails: the base breached too, or held no
-# such figure (no base, a new workload, a limit of null), or it is of
-# memory or disk. A slow drift that each release passes against the one
-# before, but that wears down the lead over a rival, is thus reported and
-# not failed; the night's runs show it.
+# while the same figure of the same workload against the base (the total
+# CPU, for a suite's total CPU ratio) is within the runner's band, what
+# identical builds differ by on CI (`runner_band`: 0.90 on the rate, 1.10
+# on CPU), is put down to the runner: the summary lists it with that
+# figure and band and the log warns of it, and the run passes. Any other
+# breach fails: the base's figure is outside the band (if within the
+# base's own limits), or breached, or was not held (no base, a new
+# workload, a limit of null), or it is of memory or disk. A drift of no
+# more than the band each release, that wears down the lead over a rival,
+# is thus reported and not failed; the night's runs show it.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
