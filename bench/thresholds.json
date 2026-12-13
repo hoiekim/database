@@ -177,6 +177,7 @@
     "min_ops_ratio": 0.80,
     "max_cpu_ratio": 1.25,
     "max_total_cpu_ratio": 1.25,
+    "unsteady_base_spread": 5.0,
     "runner_band": {
       "min_ops_ratio": 0.90,
       "max_cpu_ratio": 1.10,
