@@ -1,0 +1,737 @@
+// One connection: a socket, under TLS or not, or a Transport; and the
+// frames it carries.
+
+#include "hoie/database/connection.hpp"
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cstring>
+#include <limits>
+
+#include "hoie/database/errors.hpp"
+
+#if HOIE_DATABASE_TLS
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#endif
+
+namespace hoie::database {
+
+using Clock = Conn::Clock;
+using std::chrono::milliseconds;
+
+namespace {
+
+/// What stands between a database's name and a role's in the greeting:
+/// `shop/reader`.
+constexpr char ROLE_SEPARATOR = '/';
+
+/// The flag that makes `send` return an error instead of raising SIGPIPE
+/// when the peer has gone. Where there is none, the socket is told with
+/// SO_NOSIGPIPE instead when it is made.
+#ifdef MSG_NOSIGNAL
+constexpr int NO_SIGNAL = MSG_NOSIGNAL;
+#else
+constexpr int NO_SIGNAL = 0;
+#endif
+
+DbError lost(const std::string& what) {
+    return DbError(ErrorCode::Connection, "connection to the database lost: " + what);
+}
+
+/// `now + d`, or the clock's end where that does not fit: a URL may ask
+/// for a wait of millions of years, and the clock counts nanoseconds.
+Clock::time_point after(milliseconds d) {
+    const Clock::time_point now = Clock::now();
+    const auto room = std::chrono::duration_cast<milliseconds>(Clock::time_point::max() - now);
+    return d >= room ? Clock::time_point::max() : now + d;
+}
+
+/// What is left until `deadline`, for poll: at least 1 ms, so a wait
+/// that has a moment left still looks once, and at most what an int
+/// holds; a longer wait is taken in pieces.
+int poll_wait(Clock::time_point deadline) {
+    const auto left = std::chrono::duration_cast<milliseconds>(deadline - Clock::now()).count();
+    return static_cast<int>(std::clamp<std::int64_t>(left, 1, INT_MAX));
+}
+
+std::string os_error(int number) {
+    return std::strerror(number);
+}
+
+/// Waits until the socket can be read from or written to, as `events`
+/// asks. False once `deadline` has passed.
+bool wait_for(int fd, short events, Clock::time_point deadline) {
+    for (;;) {
+        if (Clock::now() >= deadline) {
+            return false;
+        }
+        pollfd p{fd, events, 0};
+        const int n = ::poll(&p, 1, poll_wait(deadline));
+        if (n > 0) {
+            return true;
+        }
+        if (n < 0 && errno != EINTR) {
+            throw lost(os_error(errno));
+        }
+    }
+}
+
+class Socket {
+public:
+    explicit Socket(int fd) noexcept : fd_(fd) {}
+    Socket(const Socket&) = delete;
+    Socket& operator=(const Socket&) = delete;
+    ~Socket() { close(); }
+    int fd() const noexcept { return fd_; }
+    void close() noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+private:
+    int fd_;
+};
+
+/// A socket to the server, connected, without blocking and without delay.
+std::unique_ptr<Socket> open_socket(const std::string& host, std::uint16_t port, const std::string& where, Clock::time_point deadline) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    const int status = ::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &found);
+    if (status != 0) {
+        throw DbError(ErrorCode::Connection, "cannot reach the database at " + where + ": " + ::gai_strerror(status));
+    }
+    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> addresses(found, &::freeaddrinfo);
+    std::string why = "no address";
+    for (const addrinfo* a = found; a != nullptr; a = a->ai_next) {
+        auto sock = std::make_unique<Socket>(::socket(a->ai_family, a->ai_socktype, a->ai_protocol));
+        if (sock->fd() < 0) {
+            why = os_error(errno);
+            continue;
+        }
+        const int flags = ::fcntl(sock->fd(), F_GETFL);
+        if (flags < 0 || ::fcntl(sock->fd(), F_SETFL, flags | O_NONBLOCK) < 0 || ::fcntl(sock->fd(), F_SETFD, FD_CLOEXEC) < 0) {
+            why = os_error(errno);
+            continue;
+        }
+#ifdef SO_NOSIGPIPE
+        const int no_sigpipe = 1;
+        ::setsockopt(sock->fd(), SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+#endif
+        if (::connect(sock->fd(), a->ai_addr, a->ai_addrlen) != 0) {
+            if (errno != EINPROGRESS) {
+                why = os_error(errno);
+                continue;
+            }
+            if (!wait_for(sock->fd(), POLLOUT, deadline)) {
+                throw DbError(ErrorCode::Connection, "timed out connecting to the database at " + where);
+            }
+            int error = 0;
+            socklen_t len = sizeof error;
+            if (::getsockopt(sock->fd(), SOL_SOCKET, SO_ERROR, &error, &len) != 0) {
+                error = errno;
+            }
+            if (error != 0) {
+                why = os_error(error);
+                continue;
+            }
+        }
+        // Requests are small and each waits for its answer: never delay
+        // one to batch it with the next.
+        const int on = 1;
+        ::setsockopt(sock->fd(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+        return sock;
+    }
+    throw DbError(ErrorCode::Connection, "cannot reach the database at " + where + ": " + why);
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------- links
+
+namespace detail {
+
+/// Where a connection's bytes go: a socket, a socket under TLS, or a
+/// Transport.
+class Link {
+public:
+    virtual ~Link() = default;
+    /// Writes all of `data`, or throws.
+    virtual void send(const Bytes& data, Clock::time_point deadline) = 0;
+    /// Reads exactly `n` bytes, or throws.
+    virtual void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) = 0;
+    virtual void close() noexcept = 0;
+    virtual bool encrypted() const noexcept { return false; }
+};
+
+}  // namespace detail
+
+namespace {
+
+class PlainLink : public detail::Link {
+public:
+    explicit PlainLink(std::unique_ptr<Socket> sock) : sock_(std::move(sock)) {}
+
+    void send(const Bytes& data, Clock::time_point deadline) override {
+        std::size_t done = 0;
+        while (done < data.size()) {
+            // A peer that has gone is an error here, not a SIGPIPE that
+            // ends the process.
+            const ssize_t n = ::send(sock_->fd(), data.data() + done, data.size() - done, NO_SIGNAL);
+            if (n > 0) {
+                done += static_cast<std::size_t>(n);
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (!wait_for(sock_->fd(), POLLOUT, deadline)) {
+                    throw lost("the request could not be sent in time");
+                }
+            } else if (n < 0 && errno != EINTR) {
+                throw lost(os_error(errno));
+            }
+        }
+    }
+
+    void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) override {
+        std::size_t done = 0;
+        while (done < n) {
+            const ssize_t got = ::recv(sock_->fd(), into + done, n - done, 0);
+            if (got > 0) {
+                done += static_cast<std::size_t>(got);
+            } else if (got == 0) {
+                throw lost("the server closed the connection");
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (!wait_for(sock_->fd(), POLLIN, deadline)) {
+                    throw lost("no answer in time");
+                }
+            } else if (errno != EINTR) {
+                throw lost(os_error(errno));
+            }
+        }
+    }
+
+    void close() noexcept override { sock_->close(); }
+
+private:
+    std::unique_ptr<Socket> sock_;
+};
+
+/// A `Transport` as the stream a connection writes and reads: each frame
+/// sent is answered before `send` returns, and the answer is read from
+/// here.
+class TransportLink : public detail::Link {
+public:
+    explicit TransportLink(std::unique_ptr<Transport> transport) : transport_(std::move(transport)) {
+        if (!transport_) {
+            throw lost("the connector opened no connection");
+        }
+    }
+
+    ~TransportLink() override { close(); }
+
+    void send(const Bytes& data, Clock::time_point deadline) override {
+        std::optional<milliseconds> timeout;
+        if (deadline != Clock::time_point::max()) {
+            timeout = milliseconds(poll_wait(deadline));
+        }
+        Bytes answer;
+        try {
+            answer = transport_->call(data, timeout);
+        } catch (const TimedOut&) {
+            throw lost("no answer in time");
+        } catch (const std::exception& e) {
+            throw lost(e.what());
+        }
+        // What was not read yet stays in front of the new answer.
+        answer_.erase(answer_.begin(), answer_.begin() + static_cast<std::ptrdiff_t>(read_));
+        read_ = 0;
+        answer_.insert(answer_.end(), answer.begin(), answer.end());
+    }
+
+    void read(std::uint8_t* into, std::size_t n, Clock::time_point) override {
+        if (answer_.size() - read_ < n) {
+            throw lost("the server closed the connection");
+        }
+        // An empty frame is read into nowhere: `into` may be null then,
+        // which memcpy does not take even for nothing.
+        if (n > 0) {
+            std::memcpy(into, answer_.data() + read_, n);
+            read_ += n;
+        }
+    }
+
+    void close() noexcept override {
+        if (!closed_) {
+            closed_ = true;
+            transport_->close();
+        }
+    }
+
+private:
+    std::unique_ptr<Transport> transport_;
+    Bytes answer_;
+    std::size_t read_ = 0;
+    bool closed_ = false;
+};
+
+}  // namespace
+
+// --------------------------------------------------------------------- tls
+
+#if HOIE_DATABASE_TLS
+
+namespace detail {
+
+class TlsContext {
+public:
+    explicit TlsContext(SSL_CTX* ctx) noexcept : ctx(ctx) {}
+    TlsContext(const TlsContext&) = delete;
+    TlsContext& operator=(const TlsContext&) = delete;
+    ~TlsContext() { SSL_CTX_free(ctx); }
+    SSL_CTX* ctx;
+};
+
+}  // namespace detail
+
+namespace {
+
+/// The reason OpenSSL gave for its last error, and its queue emptied.
+std::string openssl_error(const std::string& otherwise) {
+    std::string why;
+    unsigned long code;
+    while ((code = ERR_get_error()) != 0) {
+        char buf[256];
+        ERR_error_string_n(code, buf, sizeof buf);
+        if (why.empty()) {
+            why = buf;
+        }
+    }
+    return why.empty() ? otherwise : why;
+}
+
+// OpenSSL's own socket BIO writes with write(2), which raises SIGPIPE when
+// the peer has gone and ends a process that has not set that signal aside.
+// This BIO is the same socket written with send(2) as the plain connection
+// writes it, so that a lost server is an error returned, as it is without
+// TLS. It holds the Socket, not its descriptor, so that once the
+// connection is closed it reads and writes nothing, rather than whatever
+// another connection was given that descriptor for.
+
+int bio_write(BIO* bio, const char* data, int len) {
+    const int fd = static_cast<const Socket*>(BIO_get_data(bio))->fd();
+    BIO_clear_retry_flags(bio);
+    const ssize_t n = ::send(fd, data, static_cast<std::size_t>(len), NO_SIGNAL);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        BIO_set_retry_write(bio);
+    }
+    return static_cast<int>(n);
+}
+
+int bio_read(BIO* bio, char* into, int len) {
+    const int fd = static_cast<const Socket*>(BIO_get_data(bio))->fd();
+    BIO_clear_retry_flags(bio);
+    const ssize_t n = ::recv(fd, into, static_cast<std::size_t>(len), 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        BIO_set_retry_read(bio);
+    }
+    return static_cast<int>(n);
+}
+
+long bio_ctrl(BIO*, int command, long, void*) {
+    // A socket has nothing buffered to flush; every other question is
+    // answered "not supported", as OpenSSL's own socket BIO answers most.
+    return command == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+int bio_create(BIO* bio) {
+    BIO_set_init(bio, 1);
+    return 1;
+}
+
+BIO_METHOD* socket_method() {
+    // Made once, for the life of the process, as OpenSSL's own are.
+    static BIO_METHOD* method = [] {
+        BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "hoie database socket");
+        if (m != nullptr) {
+            BIO_meth_set_write(m, bio_write);
+            BIO_meth_set_read(m, bio_read);
+            BIO_meth_set_ctrl(m, bio_ctrl);
+            BIO_meth_set_create(m, bio_create);
+        }
+        return m;
+    }();
+    return method;
+}
+
+/// Whether OpenSSL's error is the stream ending in the middle of a record,
+/// which OpenSSL 3 reports so and earlier versions as a bare end.
+bool unexpected_eof(unsigned long reason) {
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    return ERR_GET_LIB(reason) == ERR_LIB_SSL && ERR_GET_REASON(reason) == SSL_R_UNEXPECTED_EOF_WHILE_READING;
+#else
+    static_cast<void>(reason);
+    return false;
+#endif
+}
+
+bool is_address(const std::string& name) {
+    in6_addr v6;
+    in_addr v4;
+    return ::inet_pton(AF_INET, name.c_str(), &v4) == 1 || ::inet_pton(AF_INET6, name.c_str(), &v6) == 1;
+}
+
+class TlsLink : public detail::Link {
+public:
+    TlsLink(std::unique_ptr<Socket> sock, std::shared_ptr<const detail::TlsContext> context, const std::string& name, const std::string& where,
+            Clock::time_point deadline)
+        : sock_(std::move(sock)), context_(std::move(context)) {
+        const auto failed = [&](const std::string& why) { return DbError(ErrorCode::Connection, "the TLS handshake with the database at " + where + " failed: " + why); };
+        ERR_clear_error();
+        ssl_.reset(SSL_new(context_->ctx));
+        BIO_METHOD* method = socket_method();
+        BIO* bio = method != nullptr ? BIO_new(method) : nullptr;
+        if (!ssl_ || bio == nullptr) {
+            BIO_free(bio);
+            throw failed(openssl_error("out of memory"));
+        }
+        BIO_set_data(bio, sock_.get());
+        // The SSL owns the BIO from here, and frees it with itself.
+        SSL_set_bio(ssl_.get(), bio, bio);
+        // The certificate must be for the name, or for the address.
+        bool named;
+        if (is_address(name)) {
+            named = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), name.c_str()) == 1;
+        } else {
+            named = SSL_set1_host(ssl_.get(), name.c_str()) == 1 && SSL_set_tlsext_host_name(ssl_.get(), name.c_str()) == 1;
+        }
+        if (!named) {
+            throw failed(openssl_error("the name " + name + " cannot be checked"));
+        }
+        for (;;) {
+            errno = 0;
+            const int r = SSL_connect(ssl_.get());
+            if (r == 1) {
+                break;
+            }
+            const int error = SSL_get_error(ssl_.get(), r);
+            const int saved = errno;
+            if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+                if (!wait_for(sock_->fd(), error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
+                    throw failed("no answer in time");
+                }
+                continue;
+            }
+            const long verified = SSL_get_verify_result(ssl_.get());
+            if (verified != X509_V_OK) {
+                ERR_clear_error();
+                throw failed(X509_verify_cert_error_string(verified));
+            }
+            const unsigned long reason = ERR_peek_error();
+            const bool eof = (error == SSL_ERROR_SYSCALL && (saved == 0 || saved == ECONNRESET || saved == EPIPE)) ||
+                             error == SSL_ERROR_ZERO_RETURN || unexpected_eof(reason);
+            if (eof) {
+                // A server that does not serve TLS takes the handshake for
+                // a frame too large to be a greeting, and closes.
+                ERR_clear_error();
+                throw failed((saved != 0 ? os_error(saved) : std::string("unexpected end of the stream")) +
+                             ": the server closed the connection, as one that does not serve TLS does");
+            }
+            throw failed(openssl_error(saved != 0 ? os_error(saved) : "the server's answer is not TLS"));
+        }
+    }
+
+    void send(const Bytes& data, Clock::time_point deadline) override {
+        std::size_t done = 0;
+        while (done < data.size()) {
+            const int piece = static_cast<int>(std::min<std::size_t>(data.size() - done, INT_MAX));
+            std::size_t written = 0;
+            ERR_clear_error();
+            errno = 0;
+            const int r = SSL_write_ex(ssl_.get(), data.data() + done, static_cast<std::size_t>(piece), &written);
+            if (r == 1) {
+                done += written;
+                continue;
+            }
+            step(SSL_get_error(ssl_.get(), r), deadline, "the request could not be sent in time");
+        }
+    }
+
+    void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) override {
+        std::size_t done = 0;
+        while (done < n) {
+            std::size_t got = 0;
+            ERR_clear_error();
+            errno = 0;
+            const int r = SSL_read_ex(ssl_.get(), into + done, n - done, &got);
+            if (r == 1) {
+                done += got;
+                continue;
+            }
+            const int error = SSL_get_error(ssl_.get(), r);
+            if (error == SSL_ERROR_ZERO_RETURN) {
+                throw lost("the server closed the connection");
+            }
+            step(error, deadline, "no answer in time");
+        }
+    }
+
+    void close() noexcept override { sock_->close(); }
+    bool encrypted() const noexcept override { return true; }
+
+private:
+    /// After a read or write that did not complete: waits for the socket,
+    /// or throws what went wrong.
+    void step(int error, Clock::time_point deadline, const char* late) {
+        const int saved = errno;
+        if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+            if (!wait_for(sock_->fd(), error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline)) {
+                throw lost(late);
+            }
+            return;
+        }
+        if ((error == SSL_ERROR_SYSCALL && saved == 0 && ERR_peek_error() == 0) || unexpected_eof(ERR_peek_error())) {
+            ERR_clear_error();
+            throw lost("the server closed the connection");
+        }
+        throw lost(openssl_error(saved != 0 ? os_error(saved) : "TLS failed"));
+    }
+
+    std::unique_ptr<Socket> sock_;
+    std::shared_ptr<const detail::TlsContext> context_;
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, &SSL_free};
+};
+
+}  // namespace
+
+bool built_with_tls() noexcept {
+    return true;
+}
+
+std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
+    const std::string where = tls.ca ? *tls.ca + ": " : "";
+    const auto refused = [&](const std::string& fallback) { return DbError(ErrorCode::Connection, "TLS cannot be set up: " + where + openssl_error(fallback)); };
+    ERR_clear_error();
+    // This kind of context verifies the certificate and its name, and
+    // trusts no authority until it is given one.
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == nullptr) {
+        throw refused("out of memory");
+    }
+    auto context = std::make_shared<const detail::TlsContext>(ctx);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+    // The server speaks TLS 1.3 and nothing older.
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1) {
+        throw refused("TLS 1.3 is not available");
+    }
+    const int loaded = tls.ca ? SSL_CTX_load_verify_locations(ctx, tls.ca->c_str(), nullptr) : SSL_CTX_set_default_verify_paths(ctx);
+    if (loaded != 1) {
+        throw refused(tls.ca ? "no certificates could be read from the file" : "the system's certificate authorities cannot be read");
+    }
+    return context;
+}
+
+#else
+
+namespace detail {
+class TlsContext {};
+}  // namespace detail
+
+bool built_with_tls() noexcept {
+    return false;
+}
+
+std::shared_ptr<const detail::TlsContext> tls_context(const Tls&) {
+    throw DbError(ErrorCode::Connection,
+                  "TLS cannot be set up: this build of the client has no TLS (it was built without OpenSSL), and a connection that asks for TLS is not "
+                  "made in the clear instead");
+}
+
+#endif
+
+// -------------------------------------------------------------- connection
+
+namespace {
+
+std::unique_ptr<detail::Link> open_link(const Config& config, std::shared_ptr<const detail::TlsContext> context, const Connector* connector) {
+    if (connector != nullptr && *connector) {
+        return std::make_unique<TransportLink>((*connector)());
+    }
+    const std::string where = config.host + ":" + std::to_string(config.port);
+    std::string host = config.host;
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    if (config.tls && !context) {
+        context = tls_context(*config.tls);
+    }
+    const Clock::time_point deadline = after(config.connect_timeout);
+    std::unique_ptr<Socket> sock = open_socket(host, config.port, where, deadline);
+    if (!config.tls) {
+        return std::make_unique<PlainLink>(std::move(sock));
+    }
+#if HOIE_DATABASE_TLS
+    // Nothing is sent before the server is known to be the server: the
+    // greeting carries the password.
+    return std::make_unique<TlsLink>(std::move(sock), std::move(context), config.tls->name.value_or(host), where, deadline);
+#else
+    // tls_context refused above; this is not reached.
+    throw DbError(ErrorCode::Connection, "TLS cannot be set up: this build of the client has no TLS");
+#endif
+}
+
+std::string greeting_database(const Config& config) {
+    return config.role ? config.database + ROLE_SEPARATOR + *config.role : config.database;
+}
+
+}  // namespace
+
+Conn::Conn(const Config& config, std::shared_ptr<const detail::TlsContext> context, const Connector* connector) {
+    if (config.connect_timeout.count() < 0 || config.statement_timeout.count() < 0 || config.lock_wait.count() < 0) {
+        throw DbError(ErrorCode::InvalidRequest, "a time in the configuration is negative");
+    }
+    statement_timeout_ms_ = static_cast<std::uint64_t>(config.statement_timeout.count());
+    // The server enforces the statement's deadline and answers with an
+    // error; this outer limit only catches a server gone silent.
+    if (config.statement_timeout.count() == 0) {
+        patience_ = std::chrono::hours(24);
+    } else {
+        const std::int64_t most = std::numeric_limits<std::int64_t>::max();
+        std::int64_t sum = config.statement_timeout.count();
+        for (std::int64_t more : {config.lock_wait.count(), std::int64_t{10'000}}) {
+            sum = sum > most - more ? most : sum + more;
+        }
+        patience_ = milliseconds(sum);
+    }
+    last_used_ = Clock::now();
+    link_ = open_link(config, std::move(context), connector);
+    try {
+        codec::request::Hello hello;
+        hello.database = greeting_database(config);
+        hello.password = config.password;
+        hello.client = config.name;
+        const codec::Response answer = exchange(hello, after(config.connect_timeout));
+        if (!std::holds_alternative<codec::response::Hello>(answer)) {
+            throw lost("unexpected answer to the greeting");
+        }
+    } catch (...) {
+        close();
+        throw;
+    }
+}
+
+Conn::~Conn() {
+    close();
+}
+
+void Conn::close() noexcept {
+    broken_ = true;
+    if (link_) {
+        link_->close();
+    }
+}
+
+bool Conn::encrypted() const noexcept {
+    return link_ && link_->encrypted();
+}
+
+void Conn::send(const codec::Request& request, std::optional<Clock::time_point> deadline) {
+    Bytes payload = codec::encode_request(request, statement_timeout_ms_);
+    if (payload.size() > codec::MAX_FRAME) {
+        throw DbError(ErrorCode::InvalidRequest,
+                      "a request of " + std::to_string(payload.size()) + " bytes is larger than the " + std::to_string(codec::MAX_FRAME) + " allowed");
+    }
+    if (broken_) {
+        // An earlier call that was abandoned midway left its answer unread:
+        // the next answer read would be that one.
+        throw lost("an earlier request on this connection was abandoned before its answer was read");
+    }
+    broken_ = true;
+    Bytes frame;
+    frame.reserve(4 + payload.size());
+    const auto len = static_cast<std::uint32_t>(payload.size());
+    for (int i = 0; i < 4; ++i) {
+        frame.push_back(static_cast<std::uint8_t>((len >> (8 * i)) & 0xFF));
+    }
+    frame.insert(frame.end(), payload.begin(), payload.end());
+    link_->send(frame, deadline.value_or(after(patience_)));
+}
+
+codec::Response Conn::receive(std::optional<Clock::time_point> deadline) {
+    const Clock::time_point until = deadline.value_or(after(patience_));
+    std::uint8_t head[4];
+    link_->read(head, 4, until);
+    const std::uint32_t length = static_cast<std::uint32_t>(head[0]) | (static_cast<std::uint32_t>(head[1]) << 8) |
+                                 (static_cast<std::uint32_t>(head[2]) << 16) | (static_cast<std::uint32_t>(head[3]) << 24);
+    if (length > codec::MAX_FRAME) {
+        throw lost("the server sent a frame larger than allowed");
+    }
+    Bytes payload(length);
+    link_->read(payload.data(), length, until);
+    try {
+        return codec::decode_response(payload);
+    } catch (const ProtocolError& e) {
+        throw lost(e.message());
+    }
+}
+
+void Conn::settle() {
+    broken_ = false;
+    last_used_ = Clock::now();
+}
+
+void Conn::settle(const DbError& answered) {
+    settle();
+    if (answered.code() == ErrorCode::Unavailable) {
+        gone_ = true;
+    }
+}
+
+codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
+    send(request, deadline);
+    std::optional<codec::RowSet> merged;
+    for (;;) {
+        codec::Response response = receive(deadline);
+        if (auto* rows = std::get_if<codec::response::Rows>(&response)) {
+            if (merged) {
+                // A result in several frames: the first frame's head, every
+                // frame's rows.
+                for (auto& row : rows->rows.rows) {
+                    merged->rows.push_back(std::move(row));
+                }
+            } else {
+                merged = std::move(rows->rows);
+            }
+            if (rows->more) {
+                continue;
+            }
+            settle();
+            return codec::response::Rows{std::move(*merged), false};
+        }
+        if (auto* error = std::get_if<codec::response::Error>(&response)) {
+            settle(error->error);
+            throw error->error;
+        }
+        settle();
+        return response;
+    }
+}
+
+codec::Response Conn::call(const codec::Request& request) {
+    return exchange(request, after(patience_));
+}
+
+}  // namespace hoie::database

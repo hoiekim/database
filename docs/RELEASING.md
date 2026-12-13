@@ -17,7 +17,16 @@ its jobs; this file is the procedure around them.
 | `docker` | Docker Hub | `database:<version>`, `database:<version>-tls` and `database:<version>-cluster` | `Cargo.toml` (`workspace.package.version`) |
 
 All twelve registry packages and the three Docker images move together, on one
-version. A version has three parts: npm takes no fourth. A prerelease such as
+version.
+
+The clients in Go, Java, C#, C++ and Swift, the packages that hold the
+database under them (`bindings/c`, `bindings/go`, `bindings/java`,
+`bindings/csharp`, `bindings/cpp`, `bindings/swift`) and
+`@hoie/database-wasm` (`bindings/wasm`) are on the same version, and a
+release raises theirs with the rest, but `publish.yml` does not publish
+them yet: each is built from the repository, as its README says.
+
+A version has three parts: npm takes no fourth. A prerelease such as
 `0.1.1-1` sorts before `0.1.1`, so a range such as `^0.1.1` never picks it,
 and npm drops build metadata such as `0.1.1+1`, which then collides with
 `0.1.1`.
@@ -54,17 +63,29 @@ Raise the version from `X` to `Y` in these files:
   `clients/python/hoie_database_client/__init__.py`, and
   `bindings/python/pyproject.toml`: its version and its
   `hoie-database-client ~= X` dependency.
+- `bindings/wasm/package.json`.
+- `Version` in `clients/go/doc.go`, and in `bindings/go/go.mod` the
+  version of `github.com/hoiekim/database/clients/go` it requires.
+- `clients/java/pom.xml`, and `bindings/java/pom.xml`: its version and
+  that of the `database-client` it depends on.
+- `<Version>` in `clients/csharp/src/Hoie.Database.Client/Hoie.Database.Client.csproj`
+  and `bindings/csharp/src/Hoie.Database/Hoie.Database.csproj`.
+- The `project(... VERSION X ...)` of `clients/cpp/CMakeLists.txt` and
+  `bindings/cpp/CMakeLists.txt`.
+- The version in the examples of how to depend on the package, in
+  `clients/java/README.md` and `bindings/java/README.md`.
 
-Then regenerate the four lockfiles rather than editing them:
+Then regenerate the five lockfiles rather than editing them:
 
 ```sh
 cargo update --workspace --offline
 cargo update --workspace --offline --manifest-path bindings/Cargo.toml
 (cd clients/typescript && npm install --package-lock-only --ignore-scripts)
 (cd bindings/node && npm install --package-lock-only --ignore-scripts)
+(cd bindings/wasm && npm install --package-lock-only --ignore-scripts)
 ```
 
-That is 18 files, and in the lockfiles only this repository's own packages
+That is 30 files, and in the lockfiles only this repository's own packages
 change version. `bindings/node` takes the TypeScript client from
 `file:../../clients/typescript`, so its lockfile regenerates before the new
 client is on npm.

@@ -81,14 +81,36 @@ pub fn read_exact_at(file: &dyn File, buf: &mut [u8], offset: u64) -> io::Result
 
 pub struct DiskVfs;
 
-struct DiskFile(std::fs::File);
+/// A file on disk. Where the system reads and writes at an offset in one
+/// call (`pread`, `pwrite`), the file is that alone; elsewhere (WASI, for
+/// the WebAssembly build) a read or write moves the file's position first,
+/// and the lock keeps another from moving it in between.
+struct DiskFile(std::fs::File, #[cfg(not(unix))] std::sync::Mutex<()>);
 
 impl File for DiskFile {
+    #[cfg(unix)]
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         std::os::unix::fs::FileExt::read_at(&self.0, buf, offset)
     }
+    #[cfg(unix)]
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         std::os::unix::fs::FileExt::write_all_at(&self.0, buf, offset)
+    }
+    #[cfg(not(unix))]
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        use std::io::{Read, Seek, SeekFrom};
+        let _alone = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(buf)
+    }
+    #[cfg(not(unix))]
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let _alone = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = &self.0;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(buf)
     }
     fn sync(&self) -> io::Result<()> {
         self.0.sync_data()
@@ -276,7 +298,11 @@ pub(crate) mod noted {
 impl Vfs for DiskVfs {
     fn open(&self, path: &Path, create: bool) -> io::Result<Arc<dyn File>> {
         let file = std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path)?;
-        Ok(Arc::new(DiskFile(file)))
+        Ok(Arc::new(DiskFile(
+            file,
+            #[cfg(not(unix))]
+            std::sync::Mutex::new(()),
+        )))
     }
     fn remove(&self, path: &Path) -> io::Result<()> {
         std::fs::remove_file(path)

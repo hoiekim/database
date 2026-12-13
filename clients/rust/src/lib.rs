@@ -27,6 +27,11 @@
 //! same either way. See `docs/CLIENT.md` in the repository for the
 //! common patterns.
 
+// Built for WebAssembly, which has no sockets, the parts for a server's
+// network address are unused: the database is held in the process there
+// (bindings/wasm).
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+
 mod client;
 mod config;
 mod conn;

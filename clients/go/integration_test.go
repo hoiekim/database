@@ -1,0 +1,224 @@
+package database_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	database "github.com/hoiekim/database/clients/go"
+	"github.com/hoiekim/database/clients/go/databasetest"
+)
+
+// This client against a real server: the tests of databasetest, and
+// those that look inside the client at what it sent and read.
+
+var ctx = context.Background()
+
+// server is a server of the test's own. With DATABASE_TEST_EMBEDDED set
+// there is none: the tests of databasetest then run against the database
+// held in the test's process, in the module of bindings/go.
+func server(t *testing.T, tls string) *databasetest.Server {
+	if os.Getenv("DATABASE_TEST_EMBEDDED") != "" {
+		t.Skip("with DATABASE_TEST_EMBEDDED there is no server: the tests run against the database held in the process with `go test ./...` in bindings/go")
+	}
+	return databasetest.NewServer(t, tls)
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func code(t *testing.T, want database.ErrorCode, err error) {
+	t.Helper()
+	var e *database.DbError
+	if !errors.As(err, &e) || e.Code != want {
+		t.Fatalf("expected an error with the code %v, got %v", want, err)
+	}
+}
+
+func TestIntegration(t *testing.T) {
+	databasetest.Run(t, server(t, ""))
+}
+
+// frames sends a query on a connection of its own and reads its answer
+// frame by frame.
+func frames(t *testing.T, config database.Config, q database.Query) []database.Frame {
+	t.Helper()
+	conn, err := database.OpenRawConn(ctx, config)
+	must(t, err)
+	defer conn.Close()
+	must(t, conn.SendQuery(ctx, q))
+	var read []database.Frame
+	for len(read) == 0 || read[len(read)-1].More {
+		frame, err := conn.Receive(ctx)
+		must(t, err)
+		read = append(read, frame)
+	}
+	conn.Settle()
+	return read
+}
+
+func TestAResultLargerThanAFrameIsSentInSeveralFrames(t *testing.T) {
+	s := server(t, "")
+	db := s.Client(t, "big")
+	must(t, db.CreateTable(ctx, database.NewTable("big").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("body", database.TypeText)).PrimaryKey("id")))
+	body := strings.Repeat("0123456789abcdef", 8192) // 128 KiB
+	for start := 0; start < 48; start += 8 {
+		insert := database.InsertInto("big").Columns("id", "body")
+		for n := start; n < start+8; n++ {
+			insert = insert.Values(n, fmt.Sprintf("%d:%s", n, body))
+		}
+		_, err := db.Insert(ctx, insert)
+		must(t, err)
+	}
+	rows, err := db.Query(ctx, database.QueryTable("big"))
+	must(t, err)
+	if rows.Len() != 48 {
+		t.Fatalf("%d rows came back", rows.Len())
+	}
+
+	// On the wire it was several frames, all but the last marked so.
+	read := frames(t, s.Config("big"), database.QueryTable("big"))
+	if len(read) < 2 {
+		t.Fatalf("the answer came in %d frame", len(read))
+	}
+	total := 0
+	for _, frame := range read {
+		if !frame.IsRows || frame.Affected != 48 {
+			t.Fatalf("a frame of the answer is %#v", frame)
+		}
+		total += frame.Rows
+	}
+	if total != 48 {
+		t.Fatalf("the frames carry %d rows", total)
+	}
+}
+
+func TestAConnectionLeftMidAnswerIsNotUsedAgain(t *testing.T) {
+	s := server(t, "")
+	s.Client(t, "left").Close()
+	conn, err := database.OpenRawConn(ctx, s.Config("left"))
+	must(t, err)
+	defer conn.Close()
+	must(t, conn.SendPing(ctx))
+	code(t, database.CodeConnection, conn.CallPing(ctx))
+}
+
+func TestAPooledConnectionFromBeforeARestartIsReplaced(t *testing.T) {
+	s := server(t, "")
+	db := s.Client(t, "kept")
+	must(t, db.CreateTable(ctx, database.NewTable("t").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")))
+	_, err := db.Insert(ctx, database.InsertInto("t").Set("id", 1))
+	must(t, err)
+	ids := func() []any {
+		t.Helper()
+		rows, err := db.Query(ctx, database.QueryTable("t"))
+		must(t, err)
+		return rows.ColumnAt(0)
+	}
+	s.Restart(t)
+	// The pooled connection is dead, and a client cannot know before it
+	// tries: that request fails, and the next has a new connection.
+	code(t, database.CodeConnection, db.Ping(ctx))
+	if got := ids(); len(got) != 1 || got[0] != int64(1) {
+		t.Fatalf("read %v", got)
+	}
+	// A connection that has sat idle is tried with a ping first, so its
+	// caller sees nothing of the restart.
+	s.Restart(t)
+	if database.Idle(db) != 1 {
+		t.Fatalf("%d connections are idle", database.Idle(db))
+	}
+	database.AgeIdle(db, time.Minute)
+	if got := ids(); len(got) != 1 || got[0] != int64(1) {
+		t.Fatalf("read %v", got)
+	}
+}
+
+// R-O12: everything a connection does, it does under TLS.
+func TestAClientThatVerifiesTheServerRunsItsStatementsUnderTLS(t *testing.T) {
+	s := server(t, "required")
+	s.Client(t, "test").Close()
+	ca := "tls_ca=" + databasetest.Escaped(databasetest.Fixture("ca.pem"))
+	connect := func(target any) *database.Client {
+		t.Helper()
+		var db *database.Client
+		var err error
+		if url, isURL := target.(string); isURL {
+			db, err = database.Connect(ctx, url)
+		} else {
+			db, err = database.ConnectConfig(ctx, target.(database.Config))
+		}
+		must(t, err)
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	db := connect(databasetest.TLSURL(s, "localhost", ca))
+	must(t, db.CreateTable(ctx, database.NewTable("notes").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("body", database.TypeText)).PrimaryKey("id")))
+	// A result of several frames, each far larger than a TLS record, and
+	// requests as large.
+	body := strings.Repeat("y", 500_000)
+	for n := range 12 {
+		_, err := db.Insert(ctx, database.InsertInto("notes").Set("id", n).Set("body", fmt.Sprintf("%d:%s", n, body)))
+		must(t, err)
+	}
+	rows, err := db.Query(ctx, database.QueryTable("notes"))
+	must(t, err)
+	if rows.Len() != 12 {
+		t.Fatalf("%d rows came back", rows.Len())
+	}
+	for _, row := range rows.All() {
+		if row.Get("body") != fmt.Sprintf("%d:%s", row.Get("id"), body) {
+			t.Fatalf("row %v came back changed", row.Get("id"))
+		}
+	}
+	must(t, db.Transaction(ctx, func(tx *database.Transaction) error {
+		row, err := tx.QueryOne(ctx, database.QueryTable("notes").Key(3))
+		if err != nil {
+			return err
+		}
+		_, err = tx.Update(ctx, database.UpdateTable("notes").Key(3).Set("body", row.Get("body").(string)[:4]+"!"))
+		return err
+	}))
+	row, err := db.QueryOne(ctx, database.QueryTable("notes").Key(3))
+	must(t, err)
+	if row.Get("body") != "3:yy!" {
+		t.Fatalf("the body is %q", row.Get("body"))
+	}
+
+	conn, err := database.OpenRawConn(ctx, s.Config("test"))
+	must(t, err)
+	if !conn.Secured() {
+		t.Fatal("the connection is not under TLS")
+	}
+	conn.Close()
+	if read := frames(t, s.Config("test"), database.QueryTable("notes")); len(read) < 2 {
+		t.Fatalf("the answer came in %d frame", len(read))
+	}
+
+	// The certificate carries the loopback address too, and a name the
+	// host is not reached by can be given.
+	for _, target := range []any{
+		databasetest.TLSURL(s, "127.0.0.1", ca),
+		databasetest.TLSURL(s, "127.0.0.1", ca+"&tls_name=database.test"),
+		func() database.Config {
+			config := s.Config("test")
+			config.Host = "localhost"
+			config.TLS = &database.TLS{CA: databasetest.Fixture("ca.pem"), Name: "::1"}
+			return config
+		}(),
+	} {
+		rows, err := connect(target).Query(ctx, database.QueryTable("notes").Key(3))
+		must(t, err)
+		if rows.Len() != 1 {
+			t.Fatalf("%d rows came back", rows.Len())
+		}
+	}
+}

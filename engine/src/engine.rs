@@ -318,6 +318,10 @@ pub struct Engine {
     inner: Arc<Inner>,
     checkpointer: Option<std::thread::JoinHandle<()>>,
     merger: Option<std::thread::JoinHandle<()>>,
+    /// When `tend` last forgot ended histories: WebAssembly's stand-in
+    /// for what the checkpointing thread keeps.
+    #[cfg(target_family = "wasm")]
+    forgot: Mutex<Option<Instant>>,
 }
 
 /// How long a drop, with an archive, waits for a transaction that holds
@@ -354,7 +358,16 @@ impl Engine {
     pub fn open(dir: &Path, options: EngineOptions) -> Result<Engine> {
         std::fs::create_dir_all(dir)?;
         let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("LOCK"))?;
-        if lock.try_lock().is_err() {
+        let held = match lock.try_lock() {
+            Ok(()) => false,
+            // WASI has no locks on files: built for WebAssembly, the
+            // directory is not held against another process, and its
+            // host is to keep to one (bindings/wasm).
+            #[cfg(target_family = "wasm")]
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => false,
+            Err(_) => true,
+        };
+        if held {
             return Err(Error::db(ErrorCode::Unavailable, format!("{} is in use by another server", dir.display())));
         }
         Self::open_with(Arc::new(DiskVfs), dir, options, Some(lock))
@@ -412,6 +425,22 @@ impl Engine {
                 }
             }
         }
+        Self::start(inner, measure)
+    }
+
+    /// The engine on `inner`, with no thread of its own: WebAssembly has
+    /// none, and there whoever holds the engine calls `tend` for what
+    /// the two threads do elsewhere.
+    #[cfg(target_family = "wasm")]
+    fn start(inner: Arc<Inner>, _measure: fn() -> Option<Usage>) -> Result<Engine> {
+        Ok(Engine { inner, checkpointer: None, merger: None, forgot: Mutex::new(None) })
+    }
+
+    /// The engine on `inner`, with its two threads: one makes the
+    /// checkpoints, the other merges full-text segments, giving way to
+    /// the process's other threads as `measure` tells it.
+    #[cfg(not(target_family = "wasm"))]
+    fn start(inner: Arc<Inner>, measure: fn() -> Option<Usage>) -> Result<Engine> {
         let background = inner.clone();
         // Histories that ended long ago go from the archive when the
         // engine starts and about every ten minutes after. Without an
@@ -512,6 +541,48 @@ impl Engine {
             }
         })?;
         Ok(Engine { inner, checkpointer: Some(checkpointer), merger: Some(merger) })
+    }
+
+    /// Does, in the caller's thread, what the engine's two threads do
+    /// elsewhere: the checkpoints that are due, the merges of full-text
+    /// segments that databases have said are due, and, with an archive,
+    /// forgetting histories that ended long ago. WebAssembly has no
+    /// threads, so there whoever holds the engine calls this between
+    /// requests (bindings/wasm). Each part is done whole: a long merge
+    /// holds the caller until it ends.
+    #[cfg(target_family = "wasm")]
+    pub fn tend(&self) {
+        let inner = &self.inner;
+        if *inner.stopping.lock().unwrap() {
+            return;
+        }
+        let forgets = inner.options.db.archive.is_some() && !inner.options.db.archive_keep.is_zero();
+        {
+            let mut forgot = self.forgot.lock().unwrap();
+            if forgets && forgot.is_none_or(|at| at.elapsed() >= FORGET_EVERY) {
+                // An archive that cannot be read now is read later.
+                let _ = inner.forget_ended_histories();
+                *forgot = Some(Instant::now());
+            }
+        }
+        *inner.stir.said.lock().unwrap() = false;
+        inner.stir.looks.fetch_add(1, Ordering::Relaxed);
+        let dbs: Vec<Arc<Database>> = inner.databases().values().cloned().collect();
+        for db in &dbs {
+            if db.checkpoint_due() {
+                // A failure, or a panic, marks that database failed;
+                // its next request reports it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| db.checkpoint_when_due()));
+            }
+        }
+        let due = std::mem::take(&mut *inner.due.said.lock().unwrap());
+        if !due || inner.due.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let stopping = || false;
+        for db in dbs {
+            while !inner.due.paused.load(Ordering::Relaxed) && db.merge_text_segments(&stopping).unwrap_or(false) {}
+        }
     }
 
     /// Has the engine's thread leave full-text segments unmerged, or

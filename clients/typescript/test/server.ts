@@ -11,7 +11,9 @@
 // With `DATABASE_TEST_EMBEDDED` set there is no server: the same tests
 // run against a directory held in this process by the package `@hoie/database`,
 // built in `bindings/node` (`npm ci && npm run native` there), and the
-// tests about what only a server has are skipped.
+// tests about what only a server has are skipped. Set to `wasm`, the
+// directory is held by `@hoie/database-wasm`, built in `bindings/wasm`
+// (`npm ci && npm run wasm && npm run build` there).
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
@@ -102,7 +104,7 @@ export class Server {
 
   /** No server: the directory of one, held in this process by the package `@hoie/database`. */
   static async hold(): Promise<Server> {
-    const embedded = join(REPOSITORY, "bindings", "node", "dist", "lib", "index.js");
+    const embedded = join(REPOSITORY, "bindings", process.env.DATABASE_TEST_EMBEDDED === "wasm" ? "wasm" : "node", "dist", "lib", "index.js");
     const { open } = (await import(pathToFileURL(embedded).href)) as { open(path: string): Promise<Held> };
     const server = new Server("", mkdtempSync(join(tmpdir(), "database-typescript-test-")), 0, null);
     server.here = await open(join(server.dir, "data"));

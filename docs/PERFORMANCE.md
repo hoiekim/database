@@ -1534,8 +1534,8 @@ load").
 ### JSON of its own, and generic code compiled once
 
 Three changes, measured against the tree before them (`main` at
-d30adb3; the sizes at 4bf62d7, which changed only versions and the
-benchmark's guard), each built as the server is built (`cargo build --release -p
+d30adb3; the sizes at 59a3d04, which added the clients in other
+languages and the C and Java libraries), each built as the server is built (`cargo build --release -p
 hoie-database --bin database`) on the same machine: four cores of an
 Intel Xeon at 2.1 GHz and 15 GB of memory, a container in a cloud.
 
@@ -1578,11 +1578,13 @@ request.
 
 | The `database` binary, bytes | before | now | |
 |---|---:|---:|---:|
-| default | 3,382,760 | 3,241,456 | -141,304 (-4.2%) |
-| `--features tls` | 5,144,848 | 4,949,840 | -195,008 (-3.8%) |
-| `--features tls,cluster,objects` | 5,696,384 | 5,497,856 | -198,528 (-3.5%) |
-| The native module for Node | 3,204,408 | 3,078,568 | -125,840 (-3.9%) |
-| The native module for Python | 3,116,712 | 2,990,440 | -126,272 (-4.1%) |
+| default | 3,382,472 | 3,241,104 | -141,368 (-4.2%) |
+| `--features tls` | 5,144,768 | 4,949,760 | -195,008 (-3.8%) |
+| `--features tls,cluster,objects` | 5,696,280 | 5,497,752 | -198,528 (-3.5%) |
+| The native module for Node | 3,204,280 | 3,078,312 | -125,968 (-3.9%) |
+| The native module for Python | 3,116,464 | 2,990,256 | -126,208 (-4.0%) |
+| The C library (`libhoie_database_embedded.so`) | 3,013,072 | 2,886,608 | -126,464 (-4.2%) |
+| The native library for Java | 3,178,552 | 3,053,112 | -125,440 (-3.9%) |
 
 Of the default build's 141 kB, JSON is about 103 kB, the sorts 15 and
 serving 18. A build with TLS drops more; what the rest is was not

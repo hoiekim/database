@@ -1,0 +1,24 @@
+[package]
+name = "hoie-database-java"
+description = "The native library of the Maven package io.github.hoiekim:database: the database held in the application's process"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "hoie_database_jni"
+crate-type = ["cdylib"]
+# The JNI functions are the JVM's to call: a test binary would have no JVM
+# to call them, and the tests are the Maven project's.
+test = false
+doctest = false
+
+[dependencies]
+hoie-database-frames.workspace = true
+# The Java Native Interface, with no JVM of its own to start: this library
+# is loaded by one.
+jni = { version = "0.22", default-features = false }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
