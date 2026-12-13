@@ -119,6 +119,9 @@ jobs:
   # instead of a server.
   bindings:
     runs-on: ubuntu-latest
+    # A test that hangs (a worker left open, Chrome) fails the job
+    # instead of holding it for hours.
+    timeout-minutes: 45
     env:
       # The clients' suites then run against the packages, and fail if one
       # is missing, instead of being skipped for want of a server.

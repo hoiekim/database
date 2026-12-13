@@ -8,14 +8,20 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type TestContext, test } from "node:test";
+import { type TestContext, after, test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { Client, ColumnDef, DbError, ErrorCode, Insert, type Peer, Query, TableDef, Type, over } from "../lib/browser.js";
 import { LONGEST_PATH, OpfsStore, crc32 } from "../lib/opfs.js";
 import { type Port, serve } from "../lib/serve.js";
 import { Errno, Refused } from "../lib/tree.js";
 import { Directory, FakeLocks, crash, failWrites, flushes } from "./opfs.js";
-import { host, locks, openIn } from "./page.js";
+import { endAll, host, locks, openIn } from "./page.js";
+
+// A test that fails with a worker open leaves its ports open: ended here,
+// so that the run ends.
+after(endAll);
 
 /** An origin private file system of the test's own, on disk, removed after it. */
 function origin(t: TestContext): string {
@@ -119,6 +125,24 @@ test("a directory let go of while another page waits for it is opened there", as
     await here.close();
     await (await waiting).close();
   }
+});
+
+test("a client dropped without closing does not keep the directory held", async (t) => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const root = origin(t);
+  const here = await openIn(root, "data");
+  let db: Client | null = await here.database("shop");
+  await db.ping();
+  const collected = new WeakRef(db);
+  db = null;
+  for (let tries = 0; tries < 20 && collected.deref() !== undefined; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    gc();
+  }
+  assert.equal(collected.deref(), undefined, "the client was not collected");
+  await here.close();
+  await (await openIn(root, "data")).close();
 });
 
 test("a directory is held until the last connection lent out by its clients is closed", async (t) => {
@@ -337,6 +361,38 @@ test("free slots are made between calls, and a call with none free is refused", 
   await kept.reserve();
   for (let i = 0; i < made.length; i++) kept.create(`g${i}`, "file");
   await kept.close();
+});
+
+test("a browser whose access handles are not synchronous is refused, with a directory or without", async (t) => {
+  const root = origin(t);
+  // As Chrome before 108 made them: each method a promise.
+  const asynchronous = (directory: Directory): Directory =>
+    Object.assign(Object.create(directory), {
+      getFileHandle: async (name: string, options?: { create?: boolean }) => {
+        const file = await directory.getFileHandle(name, options);
+        return {
+          kind: "file",
+          createSyncAccessHandle: async () => {
+            const handle = await file.createSyncAccessHandle();
+            return {
+              read: (into: Uint8Array, at: { at: number }) => handle.read(into, at),
+              write: (bytes: Uint8Array, at: { at: number }) => handle.write(bytes, at),
+              truncate: async (size: number) => handle.truncate(size),
+              getSize: async () => handle.getSize(),
+              flush: async () => handle.flush(),
+              close: async () => handle.close(),
+            };
+          },
+        };
+      },
+      entries: async function* () {
+        for await (const [name] of directory.entries()) yield [name, await (asynchronous(directory) as Directory).getFileHandle(name)];
+      },
+    });
+  await assert.rejects(OpfsStore.open(asynchronous(new Directory(root))), /not synchronous/);
+  // A directory with slots already in it.
+  await (await store(root)).store.close();
+  await assert.rejects(OpfsStore.open(asynchronous(new Directory(root))), /not synchronous/);
 });
 
 test("the browser's locks are held until let go of, and refused meanwhile", async () => {

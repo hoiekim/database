@@ -36,11 +36,22 @@ export function openIn(root: string, name: string, options: Options = {}, withLo
   const { port1, port2 } = new MessageChannel();
   serve(port1 as unknown as Port, host(root, withLocks, patience));
   const peer = port2 as unknown as Peer;
-  peer.terminate = () => {
+  const end = (): void => {
     port1.close();
     port2.close();
+    served.delete(end);
   };
+  peer.terminate = end;
+  served.add(end);
   return over(peer, name, options);
+}
+
+/** How to end each worker served here and not yet ended. */
+const served = new Set<() => void>();
+
+/** Ends every worker served here, as the pages that opened them closing: for a test that failed with one open. */
+export function endAll(): void {
+  for (const end of served) end();
 }
 
 /** The directory at `path` on disk, as the clients' suite opens one: its last name, in the directory above. */

@@ -183,6 +183,8 @@ export class OpfsStore implements Store {
         }
       }
       await store.reserve();
+      // No slot could be made: why, rather than a full disk later.
+      if (store.free.length === 0 && store.failed !== null) throw store.failed;
       return { store, entries: [...named.values()].map((slot) => ({ path: slot.path, kept: slot })) };
     } catch (e) {
       store.closeNow();
@@ -195,7 +197,7 @@ export class OpfsStore implements Store {
     // before 108) could not be written to as the module writes.
     if (typeof (handle.getSize() as unknown) !== "number") {
       void handle.close();
-      throw new Error("this browser's access handles to the origin private file system are not synchronous: open the directory with { storage: \"memory\" }");
+      throw notSynchronous();
     }
     const places = new Uint8Array(2 * HEADER);
     handle.read(places, { at: 0 });
@@ -256,6 +258,10 @@ export class OpfsStore implements Store {
         if (this.closed) {
           handle.close();
           return;
+        }
+        if (typeof (handle.getSize() as unknown) !== "number") {
+          void handle.close();
+          throw notSynchronous();
         }
         handle.truncate(DATA);
         const slot = new Slot(number, handle, 1, FREE, "", 0n);
@@ -351,6 +357,10 @@ export class OpfsStore implements Store {
       }
     }
   }
+}
+
+function notSynchronous(): Error {
+  return new Error("this browser's access handles to the origin private file system are not synchronous: open the directory with { storage: \"memory\" }");
 }
 
 function slotNumber(name: string): number | null {

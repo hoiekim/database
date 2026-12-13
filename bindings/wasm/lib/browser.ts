@@ -140,7 +140,9 @@ export async function over(peer: Peer, path: string, options: Options = {}): Pro
 
 /** `module` as the worker fetches it: a relative URL is the page's, as `worker` is. */
 function moduleUrl(module: string | URL): string {
-  const base = (globalThis as { document?: { baseURI?: string } }).document?.baseURI;
+  const scope = globalThis as { document?: { baseURI?: string }; location?: { href?: string } };
+  // A page's, or a worker's that opens a directory itself.
+  const base = scope.document?.baseURI ?? scope.location?.href;
   return base === undefined ? String(module) : new URL(module, base).href;
 }
 
@@ -148,10 +150,29 @@ function moduleUrl(module: string | URL): string {
 // the types of Node 22 do not describe.
 declare const Worker: new (url: string | URL, options: { type: "module" }) => unknown;
 
+/** A connection of the worker's, as a transport of a client holds it. */
+interface Connection {
+  remote: Remote;
+  connection: number;
+  open: boolean;
+}
+
+/** Ends `held`'s connection in the worker, if it is still open. */
+function disconnect(held: Connection): void {
+  if (!held.open) return;
+  held.open = false;
+  held.remote.tell({ op: "disconnect", connection: held.connection });
+}
+
+/** A connection whose transport is collected unclosed (its client dropped) is ended. */
+const dropped = new FinalizationRegistry<Connection>(disconnect);
+
 /** The databases of one directory, held in a worker of this page. */
 export class Embedded {
   /** The clients made here, to be closed with the directory, and their databases. */
   private made: { client: WeakRef<Client>; database: number }[] = [];
+  /** The worker's connections handed to clients here, and their transports. */
+  private connections = new Set<{ held: Connection; transport: WeakRef<Transport> }>();
   /** Whether `close()` has been called. */
   private closed = false;
 
@@ -174,7 +195,8 @@ export class Embedded {
 
   /**
    * Writes a checkpoint of every database, so that the next opening has
-   * nothing to replay, and closes the clients made here. The directory
+   * nothing to replay, and closes the clients made here, and the
+   * connections of those dropped without closing. The directory
    * is let go of, for another page or worker to open, once every
    * connection a client lent out, to a transaction or for a named lock,
    * is closed too. Not calling this loses nothing: what was committed is
@@ -188,6 +210,11 @@ export class Embedded {
       this.remote.tell({ op: "release", database });
     }
     this.made = [];
+    // The connections of clients dropped unclosed: their transports may
+    // be collected before they are finalized, and the directory is let go
+    // of only once every connection is ended. One still held is lent out.
+    for (const { held, transport } of this.connections) if (transport.deref() === undefined) disconnect(held);
+    this.connections.clear();
     const refused = (await this.remote.ask({ op: "close" })) as { code: number; message: string } | null;
     if (refused) throw new DbError(refused.code as ErrorCode, refused.message);
   }
@@ -195,15 +222,15 @@ export class Embedded {
   private connect(database: number): () => Promise<Transport> {
     return async () => {
       const connection = (await this.remote.ask({ op: "connect", database })) as number;
-      let open = true;
-      return {
-        call: (frame: Uint8Array): Promise<Uint8Array> => (open ? (this.remote.ask({ op: "call", connection, frame }) as Promise<Uint8Array>) : Promise.reject(new Error("the connection was closed"))),
-        close: (): void => {
-          if (!open) return;
-          open = false;
-          this.remote.tell({ op: "disconnect", connection });
-        },
+      const held: Connection = { remote: this.remote, connection, open: true };
+      const transport: Transport = {
+        call: (frame: Uint8Array): Promise<Uint8Array> => (held.open ? (this.remote.ask({ op: "call", connection, frame }) as Promise<Uint8Array>) : Promise.reject(new Error("the connection was closed"))),
+        close: (): void => disconnect(held),
       };
+      dropped.register(transport, held);
+      // Kept to be ended by `close`, unless the directory is closed already.
+      if (!this.closed) this.connections.add({ held, transport: new WeakRef(transport) });
+      return transport;
     };
   }
 
