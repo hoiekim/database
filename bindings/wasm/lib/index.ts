@@ -17,9 +17,8 @@
 // application's own thread. README.md has what differs from
 // `@hoie/database`.
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { threadId } from "node:worker_threads";
+import { mkdirSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
@@ -33,17 +32,19 @@ export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "l
 /**
  * Opens the databases of the directory at `path`, creating it if it is
  * not there and recovering each database, as a server does when it
- * starts. A directory that this package holds open already, in this
- * process, a worker of it or another process, is refused, by the file
- * `LOCK.wasm` in it. It is not held against a server or `@hoie/database`:
- * WebAssembly has no locks on files, and they lock another way.
+ * starts. Opened again on this thread before it is closed, by any path
+ * to it, it is refused. WebAssembly has no locks on files, so it is not
+ * held against a worker thread or another process, as `@hoie/database`
+ * holds it: keep to one opening of a directory at a time.
  */
 export async function open(path: string): Promise<Embedded> {
-  const at = resolve(path);
-  mkdirSync(at, { recursive: true });
+  mkdirSync(resolve(path), { recursive: true });
   // Two instances of the module on one directory would each write its
-  // log as though it were alone, and lose each other's commits.
-  const hold = take(at);
+  // log as though it were alone, and lose each other's commits. Without
+  // locks on files, this thread keeps to one of its own.
+  const at = realpathSync(path);
+  if (held.has(at)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
+  const hold = new Hold(at);
   try {
     const instance = await Instance.of(at);
     return new Embedded(instance, instance.open(), hold);
@@ -53,65 +54,22 @@ export async function open(path: string): Promise<Embedded> {
   }
 }
 
-/** The file that holds a directory, and what this holder wrote in it. */
+/** The directories open on this thread, by their real path. */
+const held = new Set<string>();
+
+/** One opening's hold on a directory in `held`. */
 class Hold {
-  private held = true;
+  private holding = true;
 
-  constructor(
-    readonly file: string,
-    private readonly mine: string,
-  ) {}
+  constructor(private readonly at: string) {
+    held.add(at);
+  }
 
-  /** Once: a second release would take another holder's file. */
+  /** Once: a second release would let go of another opening's hold. */
   release(): void {
-    if (!this.held) return;
-    this.held = false;
-    try {
-      if (readFileSync(this.file, "utf8") === this.mine) rmSync(this.file, { force: true });
-    } catch {
-      // Gone already.
-    }
-  }
-}
-
-/**
- * Holds the directory `at`: creates `LOCK.wasm` there, naming this
- * process and thread, unless another holds it. A file whose process has
- * ended is taken over.
- */
-function take(at: string): Hold {
-  const file = join(at, "LOCK.wasm");
-  const mine = `${process.pid} ${threadId} ${Date.now()}\n`;
-  for (let tries = 0; tries < 3; tries++) {
-    try {
-      writeFileSync(file, mine, { flag: "wx" });
-      return new Hold(file, mine);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    let holder: string;
-    try {
-      holder = readFileSync(file, "utf8");
-    } catch {
-      continue; // Released meanwhile.
-    }
-    const pid = Number(holder.split(" ")[0]);
-    if (running(pid)) {
-      throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server: ${file} names process ${pid}`);
-    }
-    rmSync(file, { force: true });
-  }
-  throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server: ${file}`);
-}
-
-/** Whether a process of that id is running. */
-function running(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    if (!this.holding) return;
+    this.holding = false;
+    held.delete(this.at);
   }
 }
 

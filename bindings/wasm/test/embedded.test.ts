@@ -6,11 +6,10 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { Worker } from "node:worker_threads";
 
 import { Client, ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, Update, open } from "../lib/index.js";
 
@@ -23,23 +22,6 @@ function directory(t: TestContext): string {
 
 /** This package, as a script elsewhere imports it. */
 const here = new URL("../lib/index.js", import.meta.url).href;
-
-/** What opening `path` in a worker thread of this process comes to: "opened", or the code it was refused with. */
-function inWorker(path: string): Promise<string> {
-  const script = `const { parentPort, workerData } = require("node:worker_threads");
-import(workerData.here).then(async (database) => {
-  try { await (await database.open(workerData.path)).close(); parentPort.postMessage("opened"); }
-  catch (e) { parentPort.postMessage(String(e.code ?? e)); }
-});`;
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(script, { eval: true, workerData: { here, path } });
-    worker.once("message", (m: string) => {
-      resolve(m);
-      void worker.terminate();
-    });
-    worker.once("error", reject);
-  });
-}
 
 /**
  * Runs `script` in a Node process of its own, with this package as
@@ -124,7 +106,7 @@ test("what was committed is there when the directory is opened again", async (t)
   }
 });
 
-test("one directory is held by one opening until it is closed", async (t) => {
+test("one directory is opened once on a thread until it is closed", async (t) => {
   const path = directory(t);
   const here = await open(path);
   const db = await here.database("shop");
@@ -134,8 +116,6 @@ test("one directory is held by one opening until it is closed", async (t) => {
   const link = join(path, "..", "link");
   symlinkSync(path, link);
   await code(ErrorCode.Unavailable, open(link));
-  assert.equal(await inWorker(path), String(ErrorCode.Unavailable));
-  assert.equal(await elsewhere(path, `await database.open(path).then(() => console.log("opened"), (e) => console.log(e.code));`), String(ErrorCode.Unavailable));
   await here.close();
   const next = await open(path);
   try {
@@ -146,18 +126,6 @@ test("one directory is held by one opening until it is closed", async (t) => {
   } finally {
     await next.close();
   }
-  assert.equal(await inWorker(path), "opened");
-});
-
-test("a directory left held by a process that has ended is taken over", async (t) => {
-  const path = directory(t);
-  const ended = await new Promise<number>((resolve, reject) => {
-    const child = execFile(process.execPath, ["-e", ""], (e) => (e ? reject(e) : resolve(child.pid!)));
-  });
-  await (await open(path)).close();
-  writeFileSync(join(path, "LOCK.wasm"), `${ended} 0 0\n`);
-  const here = await open(path);
-  await here.close();
 });
 
 test("a directory whose opening is collected unclosed is let go", async (t) => {

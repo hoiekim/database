@@ -38,14 +38,13 @@ server; this one says what differs from that package.
 
 ## What differs from `@hoie/database`
 
-- **The directory is held by a file, not a lock.** WebAssembly has no
-  locks on files, so this package writes `LOCK.wasm` in the directory,
-  naming its process: an opening by this package, in this process, a
-  worker of it or another process, is refused while it is there. It is
-  removed on `close()`, or when the opening is collected unclosed, and
-  one left by a process that has ended is taken over. A server or
-  `@hoie/database` does not look for it, nor this package for their
-  lock: keep to one of them on a directory, or the two would spoil it.
+- **The directory is not held against another process.** WebAssembly
+  has no locks on files, so a second process, a worker thread or a
+  server could open the directory while this one holds it, and the two
+  would spoil it. Keep to one opening of a directory at a time, as
+  `@hoie/database` makes you. On one thread, a directory open already is
+  refused, by any path to it, until it is closed or its opening is
+  collected unclosed.
 - **A restore is refused.** The server reads a restore on a thread of
   its own, and the module has none: restore with `database restore` from
   a server on the directory, or with `@hoie/database`.
