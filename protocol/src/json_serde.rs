@@ -1,7 +1,11 @@
 //! Conversions between this crate's [`Json`] and `serde_json::Value`, for an
 //! application that keeps its JSON in `serde_json`: a value of either kind
 //! can be written to a column, and a JSON column read as either. Each
-//! conversion walks the value once and keeps its keys in their order.
+//! conversion walks the value once. A `serde_json` object holds its keys
+//! in its own order (sorted, unless `serde_json`'s `preserve_order` feature
+//! is on), so that is the order a value read as one comes back in. Where
+//! some crate turns on `serde_json`'s `arbitrary_precision` feature, a
+//! number too large for an `f64` becomes `null` on the way in.
 
 use crate::error::DbResult;
 use crate::json::{Json, Map, Number};

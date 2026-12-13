@@ -42,6 +42,7 @@ jobs:
       - name: With serde_json
         run: |
           cargo test -p hoie-database-protocol --features serde_json --locked
+          cargo test -p hoie-database-client --features serde_json --lib --locked
           cargo clippy -p hoie-database-client --features serde_json --all-targets --locked
       # TLS is a feature the steps above leave off, as an ordinary build
       # does: they prove the server without it, and that such a server

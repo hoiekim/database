@@ -328,6 +328,7 @@ version = "0.1.7"
 dependencies = [
  "hoie-database-protocol",
  "rustls",
+ "serde_json",
  "tokio",
  "tokio-rustls",
 ]
