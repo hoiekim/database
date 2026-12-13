@@ -445,6 +445,21 @@ impl Json {
     pub fn is_number(&self) -> bool {
         matches!(self, Json::Number(_))
     }
+    pub fn is_i64(&self) -> bool {
+        self.as_i64().is_some()
+    }
+    pub fn is_u64(&self) -> bool {
+        matches!(self, Json::Number(n) if n.is_u64())
+    }
+    pub fn is_f64(&self) -> bool {
+        matches!(self, Json::Number(n) if n.is_f64())
+    }
+    pub fn as_number(&self) -> Option<&Number> {
+        match self {
+            Json::Number(n) => Some(n),
+            _ => None,
+        }
+    }
     pub fn is_string(&self) -> bool {
         matches!(self, Json::String(_))
     }

@@ -36,9 +36,19 @@ A JSON column's value is `Json` (`JsonMap`, `JsonNumber`), with the
 `serde_json::Value`, though it has the same shape and most of the same
 methods. An object's keys are in the order the database stores them,
 by length and then by bytes, and `"…".parse::<Json>()` fails with a
-`DbError`. To pass a value to or from `serde_json`, go through its
-text: `serde_json::to_string(&v)?.parse::<Json>()?` one way, and
-`serde_json::from_str(&json.to_string())?` the other.
+`DbError`.
+
+An application that keeps its JSON in `serde_json` asks for the
+`serde_json` feature:
+
+```toml
+hoie-database-client = { version = "0.1", features = ["serde_json"] }
+```
+
+A `serde_json::Value` can then be written where a value is
+(`.set("meta", serde_json::json!({"a": 1}))`), a JSON column read as one
+(`row.get::<serde_json::Value>("meta")`), and either kind turned into the
+other with `From` and `.into()`. Each conversion copies the value once.
 
 `docs/CLIENT.md` in the repository describes what each piece means and
 how the things usually said in SQL are said here. The bytes on the wire

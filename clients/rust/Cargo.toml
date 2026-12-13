@@ -20,6 +20,10 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 # database, to move one, to have one attached or let go. Off unless
 # asked for.
 cluster = []
+# JSON passed in and read out as `serde_json::Value`, as well as this
+# crate's own `Json`: conversions both ways, for an application that
+# keeps its JSON in `serde_json`. Off unless asked for.
+serde_json = ["database-protocol/serde_json"]
 
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.7" }

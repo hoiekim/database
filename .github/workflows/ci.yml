@@ -37,6 +37,12 @@ jobs:
           python3 -m unittest discover -s bench -p 'test_*.py' -v
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked
+      # The client's conversions to and from `serde_json`, which no other
+      # step turns on, as an application that asks for them would.
+      - name: With serde_json
+        run: |
+          cargo test -p hoie-database-protocol --features serde_json --locked
+          cargo clippy -p hoie-database-client --features serde_json --all-targets --locked
       # TLS is a feature the steps above leave off, as an ordinary build
       # does: they prove the server without it, and that such a server
       # refuses a certificate. These prove it with.

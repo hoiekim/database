@@ -1534,7 +1534,8 @@ load").
 ### JSON of its own, and generic code compiled once
 
 Three changes, measured against the tree before them (`main` at
-d30adb3), each built as the server is built (`cargo build --release -p
+d30adb3; the sizes at 4bf62d7, which changed only versions and the
+benchmark's guard), each built as the server is built (`cargo build --release -p
 hoie-database --bin database`) on the same machine: four cores of an
 Intel Xeon at 2.1 GHz and 15 GB of memory, a container in a cloud.
 
@@ -1556,8 +1557,10 @@ sixteen when they are in stored order, as every stored object is, and
 past sixteen out of that order, as an object being built or merged can
 be, by a table of hashes of its keys beside the vector, which is what
 `serde_json`'s map kept for every object. `serde_json`
-stays for the tests and the benchmark, and is in no build of the server
-or of a client.
+stays for the tests and the benchmark, and for the Rust client's
+`serde_json` feature, which converts to and from its value for an
+application that keeps its JSON there; it is in no build of the server
+or the bindings, and in a client's only when the feature is asked for.
 
 **A sort of rows is compiled once** (`exec::sort_rows`), and so is the
 sort of an object's keys when two objects are compared
@@ -1575,11 +1578,11 @@ request.
 
 | The `database` binary, bytes | before | now | |
 |---|---:|---:|---:|
-| default | 3,382,760 | 3,241,424 | -141,336 (-4.2%) |
-| `--features tls` | 5,144,592 | 4,950,032 | -194,560 (-3.8%) |
-| `--features tls,cluster,objects` | 5,696,384 | 5,497,792 | -198,592 (-3.5%) |
-| The native module for Node | 3,204,408 | 3,078,440 | -125,968 (-3.9%) |
-| The native module for Python | 3,116,712 | 2,990,408 | -126,304 (-4.1%) |
+| default | 3,382,760 | 3,241,456 | -141,304 (-4.2%) |
+| `--features tls` | 5,144,848 | 4,949,840 | -195,008 (-3.8%) |
+| `--features tls,cluster,objects` | 5,696,384 | 5,497,856 | -198,528 (-3.5%) |
+| The native module for Node | 3,204,408 | 3,078,568 | -125,840 (-3.9%) |
+| The native module for Python | 3,116,712 | 2,990,440 | -126,272 (-4.1%) |
 
 Of the default build's 141 kB, JSON is about 103 kB, the sorts 15 and
 serving 18. A build with TLS drops more; what the rest is was not

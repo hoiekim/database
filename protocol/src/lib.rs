@@ -7,6 +7,8 @@ pub mod decimal;
 pub mod error;
 pub mod expr;
 pub mod json;
+#[cfg(feature = "serde_json")]
+mod json_serde;
 pub mod message;
 pub mod query;
 pub mod rights;
