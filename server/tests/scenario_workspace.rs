@@ -749,7 +749,7 @@ async fn the_schema_holds_every_table_index_and_foreign_key() -> DbResult<()> {
             assert_eq!(config, TextConfig::Simple);
             assert_eq!(fields.iter().map(|f| f.weight).collect::<Vec<_>>(), [1.0, 0.4]);
         }
-        IndexKind::Ordered => panic!("the search index is a full-text one"),
+        IndexKind::Ordered | IndexKind::Summary { .. } => panic!("the search index is a full-text one"),
     }
 
     // 50 foreign keys, none that refuses a delete, two of them pointing

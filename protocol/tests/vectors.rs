@@ -361,6 +361,8 @@ fn index(i: &IndexDef) -> Json {
                 "config": config.name(),
                 "fields": fields.iter().map(|f| json!({"expr": expr(&f.expr), "weight_bits": format!("{:016x}", f.weight.to_bits())})).collect::<Vec<_>>(),
             }),
+            // Of version 10: the vectors hold messages of version 2.
+            IndexKind::Summary { .. } => unreachable!("a summary index has no golden vector"),
         },
     })
 }

@@ -40,6 +40,7 @@ use database_engine::eval::{Chosen, Drawn, Read};
 use database_protocol::error::{DbError, DbResult, ErrorCode};
 use database_protocol::message::*;
 use database_protocol::query::{Access, Bound, InsertSource, Query};
+use database_protocol::schema::IndexKind;
 use database_protocol::time::now_micros;
 use database_protocol::value::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -421,11 +422,18 @@ fn welcome() -> Response {
 /// the bytes such a client has always read, and it loses nothing it could
 /// use, the setting changing where values are stored and not what a
 /// query answers.
+///
+/// A client older than `SUMMARY_VERSION` is described its tables without
+/// their summary indexes, whose kind it could not decode. It can still
+/// read one by naming it.
 fn as_spoken_by(response: &mut Response, version: u32) {
-    if version >= COLUMN_FLAGS_VERSION {
-        return;
+    let Response::Tables(tables) = response else { return };
+    if version < SUMMARY_VERSION {
+        for table in tables.iter_mut() {
+            table.indexes.retain(|index| !matches!(index.kind, IndexKind::Summary { .. }));
+        }
     }
-    if let Response::Tables(tables) = response {
+    if version < COLUMN_FLAGS_VERSION {
         for column in tables.iter_mut().flat_map(|t| t.columns.iter_mut()) {
             column.keep_start = 0;
         }
@@ -1437,7 +1445,11 @@ impl Session {
         // The way in as the query names it, noted before the query is
         // run and given away: none where the server is to choose.
         let named = match &*statement.request {
-            Request::Query(q) if !q.table.is_empty() => named_way(q, plan).map(|way| format!("{:?} by {way}", q.table)),
+            Request::Query(q) if !q.table.is_empty() => named_way(q, plan).map(|way| match &q.access {
+                // A summary index's rows are its groups.
+                Access::Index { index, .. } if self.database().is_ok_and(|db| db.is_summary_index(&q.table, index)) => format!("{:?} by summary index {index:?}", q.table),
+                _ => format!("{:?} by {way}", q.table),
+            }),
             _ => None,
         };
         let answer = self.timed(started, statement, deadline).await?;

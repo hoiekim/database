@@ -23,8 +23,15 @@ use crate::value::Value;
 /// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
 /// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
-/// `Admin::Attach`, `Admin::Detach`).
-pub const PROTOCOL_VERSION: u32 = 9;
+/// `Admin::Attach`, `Admin::Detach`; version 10: see `SUMMARY_VERSION`).
+pub const PROTOCOL_VERSION: u32 = 10;
+
+/// From this version an index may be a summary index
+/// (`IndexKind::Summary`, kind 2 in `codec::put_index`). A server
+/// describes its tables to an older client without their summary
+/// indexes, which it could not decode. Any client can read one, by
+/// naming it as a query's index: that needs nothing new on the wire.
+pub const SUMMARY_VERSION: u32 = 10;
 
 /// From this version a client may send the requests that make, change
 /// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting

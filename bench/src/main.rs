@@ -39,8 +39,11 @@
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with
 //! itself. `--connections` measures what a connection costs instead of
-//! running the workloads (`connections.rs`).
+//! running the workloads (`connections.rs`), and `--accounts` what one
+//! user's account list costs over the rows and from a summary index
+//! (`accounts.rs`).
 
+mod accounts;
 mod connections;
 mod documents;
 mod family;
@@ -2096,6 +2099,9 @@ struct CliArgs {
     /// target: `binary`, if none is named.
     cluster_binary: Option<PathBuf>,
     connections: bool,
+    /// `--accounts`: one user's account list, over the rows and from a
+    /// summary index (`accounts.rs`).
+    accounts: bool,
     json: Option<PathBuf>,
     workloads: Vec<String>,
 }
@@ -2105,6 +2111,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut binary = PathBuf::from("target/release/database");
     let mut cluster_binary = None;
     let mut connections = false;
+    let mut accounts = false;
     let mut json = None;
     let mut workloads = Vec::new();
     let mut i = 0;
@@ -2133,6 +2140,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 connections = true;
                 i += 1;
             }
+            "--accounts" => {
+                accounts = true;
+                i += 1;
+            }
             "--json" => {
                 let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--json expects a file path".to_string())?;
                 json = Some(PathBuf::from(value));
@@ -2149,7 +2160,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(CliArgs { only, binary, cluster_binary, connections, json, workloads })
+    Ok(CliArgs { only, binary, cluster_binary, connections, accounts, json, workloads })
 }
 
 /// What `--only` may name.
@@ -2184,6 +2195,9 @@ async fn bench() {
     };
     if cli.connections {
         return connections::connections(&cli.binary).await;
+    }
+    if cli.accounts {
+        return accounts::accounts(&cli.binary).await;
     }
     let mut reports = Vec::new();
     if selected(documents::DOCUMENTS) {

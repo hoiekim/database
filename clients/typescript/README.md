@@ -76,7 +76,10 @@ usually said in SQL are said here. The bytes on the wire are
   or `param(n)`, no transaction that begins with its first statement in
   one request, no batches, and no `explain`. It cannot set `keep_start`
   on a column, and a table that uses `keep_start` is described to it
-  without the setting.
+  without the setting. Nor can it make a summary index (version 10): a
+  table's summary indexes are left out of what `describe()` gives it,
+  and it reads one by naming it in a query, as any index
+  (`docs/CLIENT.md`, "Summary indexes").
 
 ## Values
 

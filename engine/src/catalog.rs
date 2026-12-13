@@ -58,8 +58,14 @@ pub struct Column {
 #[derive(Clone, Debug)]
 pub struct Index {
     pub def: IndexDef,
-    /// The columns the index's keys, filter and text fields read.
+    /// The columns the index's keys, filter, text fields and totals read.
     pub reads: Vec<usize>,
+    /// For a summary index, the table its groups are read as: a column
+    /// for each key, under its name, then one for each total.
+    pub view: Option<Arc<Table>>,
+    /// The columns its keys and filter read: a write that changes none of
+    /// them leaves a row in the groups it was in.
+    pub group_reads: Vec<usize>,
 }
 
 /// A table as defined: what changes only when the schema does.
@@ -411,6 +417,7 @@ impl TableMeta {
         }
         let mut exprs: Vec<&Expr> = def.keys.iter().map(|k| &k.expr).collect();
         exprs.extend(&def.filter);
+        let grouping = exprs.len();
         match &def.kind {
             IndexKind::Ordered => {
                 if def.keys.is_empty() {
@@ -426,13 +433,84 @@ impl TableMeta {
                 }
                 exprs.extend(fields.iter().map(|f| &f.expr));
             }
+            IndexKind::Summary { names, totals } => {
+                if def.unique {
+                    return Err(invalid(format!("summary index {:?} cannot be unique: it holds one entry per group", def.name)));
+                }
+                if names.len() != def.keys.len() {
+                    return Err(invalid(format!("summary index {:?} has {} keys and names {}", def.name, def.keys.len(), names.len())));
+                }
+                if totals.len() > crate::summary::MOST_TOTALS {
+                    return Err(invalid(format!("summary index {:?} keeps {} totals, and at most {} can be kept", def.name, totals.len(), crate::summary::MOST_TOTALS)));
+                }
+                let mut seen = HashSet::new();
+                for name in names.iter().chain(totals.iter().map(|t| &t.name)) {
+                    check_name("column", name)?;
+                    if !seen.insert(name.as_str()) {
+                        return Err(invalid(format!("summary index {:?} names {name:?} twice", def.name)));
+                    }
+                }
+                for total in totals {
+                    let spec = crate::summary::spec(total)?;
+                    exprs.extend(spec.arg);
+                    exprs.extend(spec.filter);
+                }
+            }
         }
         for expr in &exprs {
             check_stored_expr("an index", expr, false)?;
         }
         let reads = self.reads(&exprs)?;
-        self.indexes.push(Index { def, reads });
+        let group_reads = self.reads(&exprs[..grouping])?;
+        let view = match &def.kind {
+            IndexKind::Summary { names, totals } => Some(Arc::new(self.summary_view(&def, names, totals))),
+            _ => None,
+        };
+        self.indexes.push(Index { def, reads, view, group_reads });
         Ok(self.indexes.len() - 1)
+    }
+
+    /// The table a summary index's groups are read as. Its columns are
+    /// typed where the type is plain to see (a key that is a column, a
+    /// count, the minimum or maximum of a column) and JSON otherwise: a
+    /// value read from it is the value as kept, whatever the type says.
+    fn summary_view(&self, def: &IndexDef, names: &[String], totals: &[Total]) -> Table {
+        let type_of = |expr: &Expr, each: bool| match expr {
+            Expr::Column(None, name) => self.by_name.get(name).and_then(|i| match (&self.cols[*i].def.ty, each) {
+                (Type::List(item), true) => Some((**item).clone()),
+                (_, true) => None,
+                (ty, false) => Some(ty.clone()),
+            }),
+            _ => None,
+        };
+        let mut meta = TableMeta {
+            id: self.id,
+            name: self.name.clone(),
+            cols: Vec::new(),
+            by_name: NameMap::default(),
+            pk: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            volatile: self.volatile,
+            pk_parts: Default::default(),
+        };
+        let mut push = |name: &str, ty: Option<Type>| {
+            meta.by_name.insert(name.to_string(), meta.cols.len());
+            meta.cols.push(Column { def: ColumnDef::new(name, ty.unwrap_or(Type::Json)).nullable(), fill: Value::Null, dropped: false });
+        };
+        for (key, name) in def.keys.iter().zip(names) {
+            push(name, type_of(&key.expr, key.each));
+        }
+        for total in totals {
+            let ty = match &total.expr {
+                Expr::Agg { func: database_protocol::expr::AggFunc::Count, .. } => Some(Type::Int),
+                Expr::Agg { func: database_protocol::expr::AggFunc::Min | database_protocol::expr::AggFunc::Max, arg: Some(arg), .. } => type_of(arg, false),
+                _ => None,
+            };
+            push(&total.name, ty);
+        }
+        Table { root: NO_PAGE, blobs: NO_PAGE, next_blob: 1, rows: 0, index_roots: Vec::new(), serials: vec![1; meta.cols.len()], meta: Arc::new(meta) }
     }
 
     pub fn add_check(&mut self, check: Check) -> Result<()> {

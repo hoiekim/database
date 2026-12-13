@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION, SUMMARY_VERSION};
 use hoie_database::{Embedded, Server, ServerConfig};
 
 /// The directory opened as a test opens it: commits do not wait for the
@@ -408,7 +408,7 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
     let dir = TempDir::new();
     let here = open(&dir, false).await;
     let db = here.database("shop").await?;
-    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text).keep_start(64)).primary_key(["id"])).await?;
+    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text).keep_start(64)).primary_key(["id"]).index(IndexDef::new("notes_totals").summary(Vec::<&str>::new(), [("n", count())]))).await?;
     let local = here.local("shop").await?;
     for version in OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION {
         let mut conn = local.connect()?;
@@ -417,6 +417,11 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
         let described = conn.call(Box::new(Request::Describe), Duration::ZERO).await?;
         let [Response::Tables(tables)] = &described[..] else { panic!("{described:?}") };
         assert_eq!(tables[0].columns[1].keep_start, if version >= COLUMN_FLAGS_VERSION { 64 } else { 0 }, "version {version}");
+        // A summary index is a kind of version 10; an older client is
+        // described the table without it, and can still read it by name.
+        assert_eq!(tables[0].indexes.len(), usize::from(version >= SUMMARY_VERSION), "version {version}");
+        let counted = conn.call(Box::new(Request::Query(Query::table("notes").index("notes_totals", KeyRange::all()))), Duration::ZERO).await?;
+        assert!(matches!(&counted[..], [Response::Rows { set, .. }] if set.rows.is_empty() && set.columns == ["n"]), "version {version}: {counted:?}");
         // `Explain` is a request of version 4 on.
         if version >= 4 {
             let explained = conn.call(Box::new(Request::Explain(Box::new(Request::Query(Query::table("notes"))))), Duration::ZERO).await?;

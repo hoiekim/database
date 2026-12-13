@@ -161,6 +161,13 @@ pub fn encode_text_prefix(out: &mut Vec<u8>, prefix: &str) {
     escaped(out, prefix.as_bytes());
 }
 
+/// A value's key bytes, ascending, on their own.
+pub fn encoded(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode(&mut out, value, false);
+    out
+}
+
 /// The smallest byte string greater than every string that starts with
 /// `prefix`, or `None` if there is none (the prefix is all FF).
 pub fn successor(prefix: &[u8]) -> Option<Vec<u8>> {

@@ -95,6 +95,37 @@ fn read(e: Explained) -> (u64, u64, u64) {
     (e.index_entries, e.rows_read, e.rows_returned)
 }
 
+// A summary index keeps the totals of each group as rows change: read
+// by name, it costs the groups, and no row, and says it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_index_is_read_by_its_groups_and_says_so() -> DbResult<()> {
+    // R-Q25
+    let (_server, db) = fresh().await;
+    notes(&db).await?;
+    let days = IndexDef::new("notes_days").on(["owner"]).summary(["owner"], [("notes", count()), ("rare", count().filter(col("body").like("%rare"))), ("last", max(col("day")))]);
+    db.create_index("notes", days).await?;
+    // One group per owner, made from the rows already there.
+    let all = Query::table("notes").index("notes_days", KeyRange::all());
+    let explained = db.explain(all.clone()).await?;
+    assert_eq!(read(explained.clone()), (20, 0, 20));
+    assert_eq!(explained.way, "\"notes\" by summary index \"notes_days\"");
+    // The same as the grouped query over the rows, which reads them all.
+    let grouped = Query::table("notes").whole().group_by([col("owner")]).select("owner", col("owner")).select("notes", count()).select("rare", count().filter(col("body").like("%rare"))).select("last", max(col("day"))).order_by(col("owner"));
+    assert_eq!(read(db.explain(grouped.clone()).await?), (0, 1_000, 20));
+    let rows = |rows: Rows| rows.iter().map(|r| r.values().to_vec()).collect::<Vec<_>>();
+    assert_eq!(rows(db.query(all.clone()).await?), rows(db.query(grouped.clone()).await?));
+    // Kept as rows change, in the transaction that changes them.
+    db.delete(Delete::from("notes").filter(col("owner").eq(0).and(col("day").ge(40)))).await?;
+    db.update(Update::table("notes").set("owner", 1).filter(col("id").eq(20))).await?;
+    assert_eq!(rows(db.query(all.clone()).await?), rows(db.query(grouped).await?));
+    let one = db.query(Query::table("notes").index("notes_days", KeyRange::eq([0])).columns(["notes", "last"])).await?;
+    assert_eq!(rows(one), [vec![Value::Int(39), Value::Int(39)]]);
+    // Described as it was made.
+    let described = db.describe_table("notes").await?.unwrap();
+    assert!(described.indexes.iter().any(|i| i.name == "notes_days" && matches!(&i.kind, IndexKind::Summary { names, totals } if names == &["owner"] && totals.len() == 3)));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_says_what_its_way_in_made_the_server_read() -> DbResult<()> {
     // R-O7
