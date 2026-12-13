@@ -29,7 +29,12 @@ name: bench
 # engine, the server and the cluster's router are also measured against
 # themselves as an earlier commit built them (bench/base_commit.sh says
 # which), the two in turn on this one machine, and held to the
-# `against_base` floors and ceilings of the same file.
+# `against_base` floors and ceilings of the same file. A rate there is
+# judged by the more favourable of the median of its rounds and each
+# build's fastest round, since a stall of the disk only ever slows a
+# round: a change that slows every round still fails it. A rate the
+# base itself measured more than five times apart from round to round
+# is put down to the runner's disk.
 #
 # A rival's ratio also moves with the runner, which a ratio to the base,
 # taken on the same runner, does not. So a rival's limit that breaches

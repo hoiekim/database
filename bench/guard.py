@@ -17,7 +17,10 @@ build's own targets (embedded, the server, and with `--base-cluster-binary`
 the cluster's router) are also measured against themselves as that commit
 built them, in turn, and judged against the `against_base` floors and
 ceilings: a rival that is slow by a wide margin hides a change of ours that
-a ratio to it does not show.
+a ratio to it does not show. A rate there is judged by the more favourable
+of the median of its rounds and each build's fastest round (a stall of
+the disk only ever slows a round), and one the base itself measured
+further apart than `unsteady_base_spread` is the runner's.
 
 The base also says whose a rival's breach is. A ratio to a rival moves
 with the machine the run gets as well as with this build; a ratio to the
@@ -121,7 +124,15 @@ def evaluate_workloads(
     suite: str,
     workload_samples: dict[str, list[tuple[dict[str, Any] | None, dict[str, Any] | None]]],
     rules: dict[str, dict[str, Any]],
+    unstalled: bool = False,
 ) -> tuple[list[dict[str, Any]], list[CheckResult], list[str]]:
+    """Each workload's figures, ours over the reference's, by the median of
+    their samples, checked against `rules`. With `unstalled` (this build
+    against the base), the rate is the more favourable of that median and
+    `unstalled_ratio`: a stall of the disk slows the rounds it falls in and
+    never speeds one, so the fastest round of each is what it does unstalled
+    on this runner, and a round in which one of them is lucky is outvoted
+    by the median. A change that slows every round lowers both, and fails."""
     rows: list[dict[str, Any]] = []
     checks: list[CheckResult] = []
     errors: list[str] = []
@@ -178,6 +189,8 @@ def evaluate_workloads(
             continue
 
         ops_ratio = statistics.median(ops_ratios)
+        if unstalled:
+            ops_ratio = max(ops_ratio, unstalled_ratio(ours_ops_vals, ref_ops_vals))
         ours_ops_med = statistics.median(ours_ops_vals)
         ref_ops_med = statistics.median(ref_ops_vals)
 
@@ -269,6 +282,20 @@ def evaluate_workloads(
         )
 
     return rows, checks, errors
+
+
+def unstalled_ratio(ours: list[float], ref: list[float]) -> float:
+    """Ours over the reference's, each at the fastest of its rounds."""
+    return max(ours) / max(ref)
+
+
+def unsteady_base(samples: list[tuple[dict[str, Any] | None, dict[str, Any] | None]]) -> float | None:
+    """How far apart the base's own rounds of a workload are: the fastest
+    over the slowest. None where a round has no rate."""
+    rates = [b.get("ops_per_sec") for _, b in samples if b is not None]
+    if not rates or not all(isinstance(r, (int, float)) and r > 0 for r in rates):
+        return None
+    return max(rates) / min(rates)
 
 
 def evaluate_footprint(
@@ -638,7 +665,7 @@ def run_against_base(
     if names:
         for n in range(1, rounds + 1):
             run_round(n, names)
-        rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules)
+        rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules, unstalled=True)
         failed = sorted({c.scope for c in checks if not c.passed})
         if retries > 0 and failed and not errors:
             print(
@@ -647,7 +674,23 @@ def run_against_base(
             )
             for n in range(rounds + 1, rounds + retries + 1):
                 run_round(n, failed)
-            rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules)
+            rows, checks, errors = evaluate_workloads(f"{suite} against base", samples, rules, unstalled=True)
+        # A rate the base itself could not hold steady on this runner: its
+        # own rounds of the workload too far apart to say what either build
+        # does. Reported as the runner's, and not failed.
+        unsteady = limits.get("unsteady_base_spread")
+        if unsteady is not None:
+            for check in checks:
+                if check.metric != "ops_ratio" or check.passed:
+                    continue
+                spread = unsteady_base(samples[check.scope])
+                if spread is not None and spread > float(unsteady):
+                    check.runner = f"the base's own rounds of it were {spread:.1f}x apart (unsteady past {float(unsteady):.1f}x): this runner's disk could not measure it"
+            for row in rows:
+                mine = [c for c in checks if c.scope == row["name"] and not c.passed]
+                row["runner"] = bool(mine) and all(c.runner for c in mine)
+                if row["runner"]:
+                    row["runner_why"] = "; ".join(c.runner for c in mine)
         # Only the total CPU: memory and disk are held to ceilings of their
         # own by the rivals' suites, and are no ratio to the base.
         footprint_rows, fp_checks, fp_errors = evaluate_footprint(f"{suite} against base", whole, {"max_cpu_ratio": limits.get("max_total_cpu_ratio")})
@@ -842,7 +885,7 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
     status_word = "PASS" if overall_ok else ("REPORT-ONLY (breaches noted)" if mode == "report" else "FAIL")
     runner = [(o, c) for o in outcomes for c in o.runner_breaches]
     if runner:
-        status_word += f", with {len(runner)} rival limit{'s' if len(runner) != 1 else ''} breached by the runner"
+        status_word += f", with {len(runner)} limit{'s' if len(runner) != 1 else ''} breached by the runner"
     lines.append(f"## Benchmark regression guard: {status_word}")
     lines.append("")
     if runner:
@@ -852,7 +895,8 @@ def format_summary(outcomes: list[SuiteOutcome], mode: str) -> str:
             "Each of these limits, against a rival, breached; but the same figure of the same workload, measured against the base "
             "in this run on this runner, is within the runner's band: what identical builds differ by on CI. A ratio to a rival "
             "moves with the runner as well as with this build, and a ratio to the base with this build alone, so these do not fail "
-            "the run. They are marked RUNNER below. The nightly runs show whether one persists."
+            "the run. So, against the base itself, does a rate whose base rounds were too far apart for this runner to measure it. "
+            "They are marked RUNNER below. The nightly runs show whether one persists."
         )
         lines.append("")
         for outcome, check in runner:

@@ -577,21 +577,95 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(rows["w1"]["passed"])
         self.assertTrue(rows["w2"]["passed"])
 
-    def test_against_the_base_one_fast_round_does_not_pass_a_build_slower_in_the_others(self) -> None:
-        head, base, _ = self.base_runners({"w1": [700, 1500, 690, 650, 2000]}, {"w1": [1000] * 5})
+    def test_against_the_base_a_build_slower_in_every_round_fails_by_its_fastest_round_too(self) -> None:
+        # An extra wait on every commit: every round of this build is slower,
+        # its fastest among them.
+        head, base, _ = self.base_runners({"w1": [700, 720, 690, 650, 710]}, {"w1": [1000, 980, 1010, 990, 1000]})
         cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
         with tempfile.TemporaryDirectory() as tmp:
             outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
         self.assertFalse(outcome.passed)
-        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 0.7)
+        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 0.72 / 1.01)
+        self.assertEqual(outcome.workload_rows[0]["samples"], 5)
+
+    def test_against_the_base_a_stall_in_some_of_one_builds_rounds_is_not_a_breach(self) -> None:
+        # The disk stalled under this build in two rounds of three: the
+        # median says 0.55, the fastest rounds 1.0, and no more rounds run.
+        head, base, calls = self.base_runners({"w1": [550, 1000, 400]}, {"w1": [1000, 1000, 1000]})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed, outcome.checks)
+        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 1.0)
+        self.assertEqual(len(calls), 6)
+
+    def test_against_the_base_a_lucky_round_of_the_base_is_outvoted_by_the_median(self) -> None:
+        # The base hit a fast mode once (an index found merged): its fastest
+        # round says 0.6, the median 1.0.
+        head, base, _ = self.base_runners({"w1": [1000, 1000, 1000]}, {"w1": [1000, 1650, 1000]})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed)
+        self.assertAlmostEqual(outcome.workload_rows[0]["ops_ratio"], 1.0)
 
     def test_against_the_base_a_lucky_first_rounds_breach_recovers_by_the_median(self) -> None:
-        head, base, calls = self.base_runners({"w1": [700, 750, 1000, 1000, 1000]}, {"w1": [1000] * 5})
+        # Slow in every one of the first rounds: the two more rounds find
+        # this build unstalled.
+        head, base, calls = self.base_runners({"w1": [700, 750, 700, 1000, 1000]}, {"w1": [1000] * 5})
         cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
         with tempfile.TemporaryDirectory() as tmp:
             outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8}, Path(tmp), head, base, "the base", None)
         self.assertTrue(outcome.passed)
         self.assertEqual(outcome.workload_rows[0]["samples"], 5)
+
+    def test_against_the_base_a_rate_the_base_could_not_hold_steady_is_the_runners(self) -> None:
+        # The disk under the base ran its own rounds 26 times apart: no
+        # rate of either build means anything on this runner.
+        head, base, _ = self.base_runners({"w1": [14207, 10018, 12060, 8378, 1723]}, {"w1": [25161, 25801, 15584, 992, 4044]})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        limits = {"min_ops_ratio": 0.8, "unsteady_base_spread": 5.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, limits, Path(tmp), head, base, "the base", None)
+        self.assertTrue(outcome.passed, outcome.checks)
+        [check] = outcome.runner_breaches
+        self.assertEqual(check.runner, "the base's own rounds of it were 26.0x apart (unsteady past 5.0x): this runner's disk could not measure it")
+        self.assertTrue(outcome.workload_rows[0]["runner"])
+        summary = guard.format_summary([outcome], "check")
+        self.assertIn("PASS, with 1 limit breached by the runner", summary)
+        self.assertIn("RUNNER (median of 5): the base's own rounds of it were 26.0x apart", summary)
+        # Without the limit, or at a spread within it, the same rounds fail.
+        for limits in ({"min_ops_ratio": 0.8}, {"min_ops_ratio": 0.8, "unsteady_base_spread": 30.0}):
+            head, base, _ = self.base_runners({"w1": [14207, 10018, 12060, 8378, 1723]}, {"w1": [25161, 25801, 15584, 992, 4044]})
+            with tempfile.TemporaryDirectory() as tmp:
+                outcome = guard.run_against_base("postgres", cfg, limits, Path(tmp), head, base, "the base", None)
+            self.assertFalse(outcome.passed, limits)
+
+    def test_against_the_base_an_unsteady_base_excuses_a_rate_and_not_the_cpu(self) -> None:
+        head, base, _ = self.base_runners({"w1": [14207, 10018, 12060, 8378, 1723]}, {"w1": [25161, 25801, 15584, 992, 4044]}, head_cpu={"w1": [20.0] * 5}, base_cpu={"w1": [10.0] * 5})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8, "max_cpu_ratio": 1.25, "unsteady_base_spread": 5.0}, Path(tmp), head, base, "the base", None)
+        self.assertFalse(outcome.passed)
+        self.assertEqual([c.metric for c in outcome.runner_breaches], ["ops_ratio"])
+        self.assertFalse(outcome.workload_rows[0]["runner"])
+
+    def test_against_the_base_a_build_unsteady_itself_does_not_excuse_its_breach(self) -> None:
+        # This build's own rounds far apart, the base's steady: a change that
+        # stalls some rounds is this build's, not the runner's.
+        head, base, _ = self.base_runners({"w1": [700, 100, 650, 90, 680]}, {"w1": [1000, 990, 1000, 1010, 1000]})
+        cfg = {"ours_target": "database", "ref_target": "Postgres 16", "workloads": {"w1": {}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome = guard.run_against_base("postgres", cfg, {"min_ops_ratio": 0.8, "unsteady_base_spread": 5.0}, Path(tmp), head, base, "the base", None)
+        self.assertFalse(outcome.passed)
+        self.assertEqual(outcome.runner_breaches, [])
+
+    def test_a_rivals_breach_is_not_excused_by_a_base_rate_the_runner_could_not_measure(self) -> None:
+        rival, base = self.rival_and_base([("w", "ops_ratio", 0.5, 0.9, ">=", False)], [("w", "ops_ratio", 0.55, 0.80, ">=", False)])
+        base.checks[0].runner = "the base's own rounds of it were 26.0x apart"
+        self.assertTrue(base.passed)
+        guard.put_down_to_runner([rival], {"postgres": base}, self.BAND)
+        self.assertFalse(rival.passed)
 
     def test_against_the_base_a_workload_it_does_not_know_is_not_measured_against_it(self) -> None:
         ops = {"w1": [1000] * 3}
@@ -909,7 +983,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(rival.runner_breaches[0].runner, "against the base 0.97x, within the runner's band (<= 1.10x)")
         self.assertTrue(rival.workload_rows[0]["runner"])
         summary = guard.format_summary([rival, base], "check")
-        self.assertIn("## Benchmark regression guard: PASS, with 1 rival limit breached by the runner", summary)
+        self.assertIn("## Benchmark regression guard: PASS, with 1 limit breached by the runner", summary)
         self.assertIn("### Breached by the runner, not by this build", summary)
         self.assertIn("- `database` vs `Postgres 16`, lookup: CPU per operation 0.90x, limit <= 0.87x; against the base 0.97x, within the runner's band (<= 1.10x)", summary)
         self.assertIn("| RUNNER (median of 3): CPU per operation against the base 0.97x, within the runner's band (<= 1.10x) |", summary)
@@ -1004,7 +1078,7 @@ class GuardTests(unittest.TestCase):
 
         # w1 breaches in the first rounds and runs two more; those, of w1
         # alone, are not whole runs, and their CPU is not the total.
-        head = make("head", [14.0, 15.0, 9.0, 1.0, 1.0], [500, 500, 1000, 1000, 1000])
+        head = make("head", [14.0, 15.0, 9.0, 1.0, 1.0], [500, 500, 500, 1000, 1000])
         base = make("base", [10.0] * 5, [1000] * 5)
         cfg = {"ours_target": "database", "workloads": {"w1": {}, "w2": {}}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -1097,7 +1171,7 @@ class GuardTests(unittest.TestCase):
         self.assertEqual({c[0] for c in against}, {"head", "base"})
         self.assertTrue(all(c[2] == ["lookup", "insert", "transfer"] for c in against))
         self.assertIn("`database, through a cluster's router` vs `database, through a cluster's router, built from the release before`", summary)
-        self.assertIn("PASS, with 1 rival limit breached by the runner", summary)
+        self.assertIn("PASS, with 1 limit breached by the runner", summary)
         self.assertIn("| lookup | 14,500 | 10,000 | 1.45x (>= 1.77x) |", summary)
         self.assertIn("RUNNER (median of 3): rate against the base 1.00x, within the runner's band (>= 0.90x) |", summary)
         # The cluster's comparison takes each rival suite's workloads' CPU.
@@ -1177,7 +1251,7 @@ class GuardTests(unittest.TestCase):
         # to nothing it says.
         limit_keys = {"min_ops_ratio", "max_cpu_ratio", "max_p99_ratio"}
         against = thresholds["against_base"]
-        self.assertLessEqual(set(against), {"min_ops_ratio", "max_cpu_ratio", "max_total_cpu_ratio", "runner_band"} | set(guard.AGAINST_BASE), "against_base: a key that is neither a limit nor a target measured against the base")
+        self.assertLessEqual(set(against), {"min_ops_ratio", "max_cpu_ratio", "max_total_cpu_ratio", "unsteady_base_spread", "runner_band"} | set(guard.AGAINST_BASE), "against_base: a key that is neither a limit nor a target measured against the base")
         # The runner's band is within the limits it narrows, and names only
         # figures the base holds.
         band = against["runner_band"]

@@ -2902,7 +2902,29 @@ neither, and each workload is judged by the median of its rounds'
 ratios, this build's over the base's, against the `against_base` floor
 on the rate and ceiling on the CPU an operation in
 `bench/thresholds.json`; one that breaches runs two rounds more, and is
-judged by the median of the five. The router is measured on every
+judged by the median of the five. A rate there is judged otherwise:
+by the more favourable of that median and of each build's fastest
+round over the other's. A stall of the continuous build's disk slows
+the rounds it falls in and never speeds one, so the fastest round of
+each build is what it does unstalled on that runner; a round in which
+one build is lucky (a full-text search that finds its index merged) is
+outvoted by the median. A change that slows every round lowers both,
+and fails: an extra sync, or a wait, on every commit. One that slows
+some rounds of its own and not others passes on the rate, and shows in
+the tail. Judged by the median alone, builds of the same code failed
+the rate floor on runners whose disk stalled under one of them for a
+round or two: the server's transfer sent whole, all into one account
+at 0.65 of itself, the router's durable insert on sixteen connections
+at 0.76, the server's bulk load at 0.75; by their fastest rounds they
+were 0.99, 0.97 and 1.02. Where even that fails while the base's own
+rounds of the workload were more than five times apart
+(`unsteady_base_spread`), the runner's disk could not measure that
+rate at all, and the breach is put down to the runner: of 606 rates
+against the base in the guard's runs, the base's rounds were at most
+3.8 times apart, but in one 26 times (the server's transfer sent whole,
+as one request, from 25,801 a second to 992), where this build's
+fastest round was 0.55 of the base's. A build's own unsteadiness
+excuses nothing. The router is measured on every
 workload the cluster's and rqlite's suites hold. The bulk insert of
 JSON documents is held on its 99th percentile too (1.43, a quarter past
 the most of 22 comparisons on the continuous build's machine, 1.14),
@@ -2950,9 +2972,13 @@ the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
 the CPU an operation, the median the guard judges by, where builds of
 the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
 comparison was first run (above); 1.10 on the total CPU, which was 0.99
-to 1.01; and 1.15 on the bulk insert's 99th percentile, the
-most the same code reached in 31 of 32 comparisons (the other, 1.43, on
-a runner where other workloads strayed as far). The full-text search
+to 1.01; and, on the bulk insert's 99th percentile, 1.35 for the
+embedded engine and 1.43 for the server, the most the same code reached
+in a comparison with itself. That tail moves far more than the rate or
+the CPU: most such comparisons kept it within 1.14, but one put the
+embedded engine at 1.35 and another the server at 1.43, its ceiling, so
+a band that covers what the same code does is barely narrower than the
+ceiling there. The full-text search
 and the contended transfer, wider against the base, need no wider band:
 the same code kept the search's rate at 0.96 or more and the transfer's
 CPU at 1.07 or less. A suite's total CPU ratio to
