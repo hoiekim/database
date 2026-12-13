@@ -1352,6 +1352,25 @@ mod tests {
     }
 
     #[test]
+    fn sixteen_keys_out_of_order_and_one_after_the_last_are_all_found() {
+        let mut map = Map::new();
+        for i in (0..SCAN).rev() {
+            map.insert(format!("k{i:02}"), Json::from(i as i64));
+        }
+        // After the last key, "k00", but the sixteen before it are not in order.
+        map.insert(format!("k{SCAN:02}"), Json::from(SCAN as i64));
+        for i in 0..=SCAN {
+            assert_eq!(map.get(&format!("k{i:02}")), Some(&Json::from(i as i64)), "k{i:02}");
+        }
+        assert!(!map.in_stored_order());
+        let mut json = Json::Object(map);
+        crate::value::store_json(&mut json).unwrap();
+        let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert!(keys.windows(2).all(|w| stored_order(w[0], w[1]) == Ordering::Less), "{keys:?}");
+        assert_eq!(keys.len(), SCAN + 1);
+    }
+
+    #[test]
     fn a_large_map_out_of_stored_order_costs_its_keys_and_not_their_square() {
         // Keys of mixed lengths, given in reverse: never in stored order.
         let n = 100_000;

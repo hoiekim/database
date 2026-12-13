@@ -1,8 +1,8 @@
 # The Rust client
 
 A typed async client for the database server, on tokio. Without the
-`tls` feature it depends on tokio, a CRC and `zmij`, which gives a
-float's shortest digits for JSON's text.
+`tls` feature it depends on tokio and `zmij`, which gives a float's
+shortest digits for JSON's text.
 
 ```toml
 [dependencies]

@@ -157,7 +157,8 @@ each on another 4-core machine, on servers that archive their log: rows of 9 kB 
 hundred to a statement, with a foreign key and `ON CONFLICT DO
 NOTHING`. Its 99th percentile is 0.80× Postgres's, 0.82× and 0.19× in
 the guard's last two runs on the continuous build's machine, and 0.48×
-on a disk held to 100 MB of writes a second.
+on the first 4-core machine with its disk held to 100 MB of writes a
+second.
 
 It uses a third of the memory and less than half the CPU, and is
 faster where it reads many rows, searches text, updates in place or
