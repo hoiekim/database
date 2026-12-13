@@ -12,12 +12,14 @@ parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
 is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
-vocabulary for TypeScript and for Python. All three are published:
+vocabulary for TypeScript, Python, Go, Java, C#, C++ and Swift. The first
+three are published:
 `hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
 and [PyPI](https://pypi.org/project/hoie-database-client/), and
 `@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client).
-`docs/PROTOCOL.md` is the wire protocol, for writing one in any other
-language.
+Each of the others has a README in its directory that says how it is
+built and used. `docs/PROTOCOL.md` is the wire protocol, for writing one
+in any other language.
 
 ```rust
 use hoie_database_client::*;
@@ -85,6 +87,9 @@ db.transaction(|tx| async move {
   The same for Node and Python, under the TypeScript and Python clients,
   is `@hoie/database` on [npm](https://www.npmjs.com/package/@hoie/database)
   and `hoie-database` on [PyPI](https://pypi.org/project/hoie-database/).
+  For Go, C#, C++ and Swift it is a C library (`bindings/c`) under each
+  language's client, for Java a module of its own, and for Node on any
+  platform a WebAssembly build (`bindings/wasm`).
 - **A cluster, in a build that asks for it** (`--features cluster`):
   several servers behind one address, and databases that are on a
   server only while they are used. One that nobody uses is in the
@@ -254,11 +259,15 @@ protocol/   values, expressions, queries, the wire format
 clients/    rust/             the client Rust applications depend on (`hoie-database-client`)
             typescript/       the same client for Node, on node:net alone
             python/           and for Python, on the standard library alone
+            go/ java/ csharp/ cpp/ swift/   and for those languages, each on its standard library
 engine/     pages, trees, the log, transactions, query execution
 server/     the server and the `database` command; `Embedded`, the same
             without a network, for an application to hold (`hoie-database`)
 bindings/   node/, python/   `Embedded` under the TypeScript and Python clients
-                             (`@hoie/database`, `hoie-database`); frames/, what both share
+                             (`@hoie/database`, `hoie-database`); frames/, what all share
+            c/               the same as a C library, with go/, csharp/, cpp/, swift/ on it
+            java/            the same for Java, a module of its own
+            wasm/            the same built for WebAssembly, for Node (`@hoie/database-wasm`)
 bench/      the benchmark above
 deploy/     kubernetes/       a cluster on Kubernetes: servers, routers, the volume they share
 docs/       REQUIREMENTS.md   what the database has to do
@@ -321,6 +330,7 @@ The tests, by what they prove:
 | in `engine/src/engine.rs`, `server/src/lib.rs` and `server/src/session.rs` | a server nothing is asked of wakes for nothing: the thread that makes checkpoints and the task that hands freed memory back each look only while there is something to look for, and are woken by the commit or the request that gives them something; a connection's task, and what a statement allocates in an application that holds the database, stay the size they were made |
 | `protocol/tests/vectors.rs` | the golden vectors are what the wire format is: 105 messages, each as the bytes this crate writes, and the limits `docs/PROTOCOL.md` states |
 | `clients/typescript/test`, `clients/python/tests` | each client writes those same bytes and reads them back, its builders mean what the Rust builders mean, and every kind of request works against a real server (`npm test`; `python -m unittest discover -s tests -t .`); and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by `@hoie/database` or `hoie-database`, but for what only a server has |
+| `clients/{go,java,csharp,cpp,swift}` | the same for each of those clients: the golden vectors, the builders, and every kind of request against a real server; and with `DATABASE_TEST_EMBEDDED=1`, against a directory held in the test's process by the package in `bindings/` of that language. The TypeScript client's suite also runs with `DATABASE_TEST_EMBEDDED=wasm`, against `@hoie/database-wasm`. Each README says how |
 | `bindings/node/test`, `bindings/python/tests` | the packages `@hoie/database` and `hoie-database`: a client of the directory is the language's client, and its owner; what was committed is there when the directory is opened again, after a close or after a process that ended without one; one process has the directory at a time; closing it ends the clients made from it; a database dropped is gone for the clients that held it (`bindings/node/README.md`, `bindings/python/README.md`) |
 
 ## Running

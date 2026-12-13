@@ -1,0 +1,1286 @@
+// This client against a real server: every kind of request, over TCP. Or,
+// with DATABASE_TEST_EMBEDDED (harness.hpp), against a directory held in
+// this process, but for what only a server has.
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "check.hpp"
+#include "harness.hpp"
+#include "hoie/database/client.hpp"
+#include "json.hpp"
+#include "../src/pool.hpp"
+
+#if HOIE_DATABASE_TEST_TLS
+#include <netdb.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+using namespace hoie::database;
+using harness::PASSWORD;
+
+namespace {
+
+/// Each test gets a database of its own on the shared server.
+struct Case {
+    harness::Place& place = harness::shared();
+    std::string name = harness::unique_name();
+    Client db = place.client(name);
+};
+
+template <class F>
+DbError expect_code(ErrorCode expected, F&& body, const char* text, const char* file, int line) {
+    DbError e = check::throws<DbError>(std::forward<F>(body), text, file, line);
+    if (e.code() != expected) {
+        check::fail(check::where(file, line) + text + " failed with " + std::string(name(e.code())) + " (" + e.what() + "), not " +
+                    std::string(name(expected)));
+    }
+    return e;
+}
+
+#define CODE(expected, expression) expect_code(ErrorCode::expected, [&] { (void)(expression); }, #expression, __FILE__, __LINE__)
+
+bool contains(const std::string& text, const std::string& part) {
+    return text.find(part) != std::string::npos;
+}
+
+std::string table_bytes(const ast::TableSpec& t) {
+    codec::Writer w;
+    codec::put_table(w, t);
+    return tjson::hex(w.buf);
+}
+
+std::vector<Expr> exprs(const std::vector<Value>& values) {
+    return std::vector<Expr>(values.begin(), values.end());
+}
+
+std::vector<Value> ints(std::initializer_list<std::int64_t> numbers) {
+    return std::vector<Value>(numbers.begin(), numbers.end());
+}
+
+std::vector<Value> sorted(std::vector<Value> values) {
+    std::sort(values.begin(), values.end(), [](const Value& a, const Value& b) {
+        if (a.is<std::int64_t>()) return a.get<std::int64_t>() < b.get<std::int64_t>();
+        return a.get<Date>() < b.get<Date>();
+    });
+    return values;
+}
+
+Date jan(unsigned day) {
+    return Date::from_ymd(2026, 1, day);
+}
+
+TableDef users() {
+    return TableDef("users")
+        .column(ColumnDef("id", Type::Int).auto_increment())
+        .column(ColumnDef("name", Type::Text))
+        .column(ColumnDef("email", Type::Text).nullable())
+        .column(ColumnDef("age", Type::Int).default_(0))
+        .column(ColumnDef("created", Type::Timestamp).default_now())
+        .primary_key({"id"})
+        .unique("users_name_key", {"name"})
+        .index(IndexDef("users_email").on_expr(col("email").lower()).unique().filter(col("email").is_not_null()))
+        .check("age_not_negative", col("age").ge(0));
+}
+
+TableDef orders() {
+    return TableDef("orders")
+        .column(ColumnDef("id", Type::Uuid).default_random_uuid())
+        .column(ColumnDef("user_id", Type::Int))
+        .column(ColumnDef("day", Type::Date))
+        .column(ColumnDef("amount", Type::decimal(15, 2)))
+        .column(ColumnDef("paid", Type::Bool).default_(false))
+        .primary_key({"id"})
+        .index(IndexDef("orders_user_day").on({"user_id"}).on_desc("day").on({"id"}))
+        .foreign_key({"user_id"}, "users", OnDelete::Cascade);
+}
+
+/// The frames of one query's answer, read one by one from a connection of
+/// its own.
+std::vector<codec::response::Rows> frames_of(const Config& config, const Query& query) {
+    Conn conn(config);
+    conn.send(codec::request::Query{query.spec()});
+    std::vector<codec::response::Rows> frames;
+    while (frames.empty() || frames.back().more) {
+        codec::Response r = conn.receive();
+        const auto* rows = std::get_if<codec::response::Rows>(&r);
+        if (rows == nullptr) check::fail("an answer of other than rows");
+        frames.push_back(*rows);
+    }
+    conn.settle();
+    return frames;
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ schema
+
+TEST(tables_columns_and_indexes) {
+    Case c;
+    Client& db = c.db;
+    db.create_table(users());
+    db.create_table(orders());
+    CODE(AlreadyExists, db.create_table(users()));
+    db.create_table_if_not_exists(users());
+
+    // What the server holds is what was sent, read back through the
+    // decoders for definitions, expressions and types.
+    std::vector<ast::TableSpec> described = db.describe();
+    CHECK_EQ(described.size(), std::size_t{2});
+    std::sort(described.begin(), described.end(), [](const ast::TableSpec& a, const ast::TableSpec& b) { return a.name < b.name; });
+    CHECK_EQ(described[0].name, std::string("orders"));
+    CHECK_EQ(table_bytes(described[1]), table_bytes(users().spec()));
+    // But for a foreign key to a primary key, whose columns the server
+    // has filled in.
+    ast::TableSpec stored = orders().spec();
+    CHECK(stored.foreign_keys[0].ref_columns.empty());
+    stored.foreign_keys[0].ref_columns = {"id"};
+    CHECK_EQ(table_bytes(described[0]), table_bytes(stored));
+    std::optional<ast::TableSpec> one = db.describe_table("orders");
+    CHECK(one.has_value());
+    CHECK_EQ(table_bytes(*one), table_bytes(stored));
+    CHECK(!db.describe_table("nothing"));
+
+    db.add_column("users", ColumnDef("tags", Type::list(Type::Text)).default_(Value::List{"new"}));
+    db.add_column_if_not_exists("users", ColumnDef("tags", Type::list(Type::Text)));
+    db.create_index("users", IndexDef("users_tags").on_each(col("tags")));
+    db.create_index_if_not_exists("users", IndexDef("users_tags").on_each(col("tags")));
+    db.insert(Insert::into("users").set("name", "ann"));
+    Rows tagged = db.query(Query::table("users").index("users_tags", KeyRange::eq({"new"})));
+    CHECK_EQ(tagged.column("name"), std::vector<Value>{"ann"});
+    std::optional<ast::TableSpec> table = db.describe_table("users");
+    CHECK(table && table->column("tags") != nullptr);
+    CHECK_EQ(table->column("tags")->type, Type::list(Type::Text));
+    CHECK(table->index("users_tags") != nullptr);
+
+    db.drop_index("users", "users_tags");
+    db.drop_index_if_exists("users", "users_tags");
+    CODE(NotFound, db.drop_index("users", "users_tags"));
+    db.drop_column("users", "tags");
+    db.drop_column_if_exists("users", "tags");
+    db.drop_table("orders");
+    db.drop_table_if_exists("orders");
+    CODE(NotFound, db.drop_table("orders"));
+    CODE(NotFound, db.query(Query::table("orders")));
+}
+
+// ------------------------------------------------------------------ values
+
+TEST(every_kind_of_value_comes_back_as_it_went) {
+    Case c;
+    Client& db = c.db;
+    db.create_table(TableDef("things")
+                        .column(ColumnDef("id", Type::Int))
+                        .column(ColumnDef("flag", Type::Bool).nullable())
+                        .column(ColumnDef("n", Type::Int).nullable())
+                        .column(ColumnDef("x", Type::Float).nullable())
+                        .column(ColumnDef("money", Type::decimal(15, 2)).nullable())
+                        .column(ColumnDef("exact", Type::Decimal).nullable())
+                        .column(ColumnDef("text", Type::Text).nullable())
+                        .column(ColumnDef("blob", Type::Bytes).nullable())
+                        .column(ColumnDef("uid", Type::Uuid).nullable())
+                        .column(ColumnDef("at", Type::Timestamp).nullable())
+                        .column(ColumnDef("day", Type::Date).nullable())
+                        .column(ColumnDef("doc", Type::Json).nullable())
+                        .column(ColumnDef("tags", Type::list(Type::Text)).nullable())
+                        .column(ColumnDef("grid", Type::list(Type::list(Type::Int))).nullable())
+                        .primary_key({"id"}));
+    std::vector<std::string> columns = {"id", "flag", "n", "x", "money", "exact", "text", "blob", "uid", "at", "day", "doc", "tags", "grid"};
+    Uuid uid = Uuid::parse("6f9619ff-8b86-d011-b42d-00c04fc964ff");
+    // 2026-03-05T12:20:30.123456+02:00.
+    Timestamp at = timestamp_from_micros(1'772'706'030'123'456);
+    std::vector<Value> first = {1,
+                                true,
+                                std::numeric_limits<std::int64_t>::min(),
+                                1.5,
+                                Decimal::parse("12.34"),
+                                Decimal::parse("-0.000001"),
+                                "h\xc3\xa9llo, w\xc3\xb6rld: \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xf0\x9f\x9a\x80",
+                                Bytes{0, 0xff, 7},
+                                uid,
+                                at,
+                                Date::from_ymd(2026, 3, 5),
+                                Json(R"({"b": 1, "a": [1, 2.5, null, {"k": "v"}]})"),
+                                Value::List{"a", "b"},
+                                Value::List{Value::List{1, 2}, Value::List{}, Value::List{3}}};
+    std::vector<Value> second = {2,
+                                 false,
+                                 std::numeric_limits<std::int64_t>::max(),
+                                 -std::numeric_limits<double>::infinity(),
+                                 Decimal(5),
+                                 Decimal::parse("123456789012345678.90"),
+                                 "",
+                                 Bytes{},
+                                 Uuid{},
+                                 timestamp_from_micros(-1),
+                                 Date::from_ymd(1, 1, 1),
+                                 Json::string("just text"),
+                                 Value::List{},
+                                 nullptr};
+    std::vector<Value> third(14);
+    third[0] = 3;
+    db.insert(Insert::into("things").columns(columns).values(exprs(first)).values(exprs(second)).values(exprs(third)));
+
+    Rows rows = db.query(Query::table("things"));
+    CHECK_EQ(rows.columns(), columns);
+    CHECK_EQ(rows.affected(), std::uint64_t{3});
+    CHECK_EQ(rows.size(), std::size_t{3});
+    const Row& one = rows[0];
+    const Row& two = rows[1];
+    const Row& three = rows[2];
+    CHECK_EQ(std::vector<Value>(one.values().begin(), one.values().begin() + 11), std::vector<Value>(first.begin(), first.begin() + 11));
+    CHECK(one["flag"].is<bool>());
+    // JSON comes back in its stored form: no spaces, and keys by length,
+    // then by bytes.
+    CHECK_EQ(one["doc"], Value(Json(R"({"a":[1,2.5,null,{"k":"v"}],"b":1})")));
+    CHECK_EQ(one["tags"], first[12]);
+    CHECK_EQ(one["grid"], first[13]);
+
+    CHECK_EQ(two["n"], Value(std::numeric_limits<std::int64_t>::max()));
+    CHECK_EQ(two["x"], Value(-std::numeric_limits<double>::infinity()));
+    // A decimal column keeps its scale: 5 in a (15, 2) column is 5.00.
+    CHECK_EQ(two["money"].get<Decimal>().to_string(), std::string("5.00"));
+    CHECK_EQ(two["exact"].get<Decimal>().to_string(), std::string("123456789012345678.90"));
+    CHECK_EQ(std::vector<Value>(two.values().begin() + 6, two.values().end()), std::vector<Value>(second.begin() + 6, second.end()));
+    CHECK_EQ(two["doc"].get<Json>().text(), std::string("\"just text\""));
+    CHECK_EQ(three.values(), third);
+
+    // Values as keys and in expressions.
+    std::optional<Row> got = db.get("things", {1});
+    CHECK(got && (*got)["uid"] == Value(uid));
+    CHECK_EQ(db.query(Query::table("things").filter(col("at").eq(at)).select("id", col("id"))).column(), ints({1}));
+    CHECK_EQ(db.query(Query::table("things").filter(col("money").gt(Decimal::parse("5.001"))).select("id", col("id"))).column(), ints({1}));
+    CHECK_EQ(db.query(Query::table("things").filter(col("doc").json_text({"a", 3, "k"}).eq("v")).select("id", col("id"))).column(), ints({1}));
+
+    // Times far from now are read as they are held.
+    Timestamp far = timestamp_from_micros(-(std::int64_t{1} << 62));
+    db.update(Update::table("things").key({3}).set("at", far).set("day", Date{-1'000'000}));
+    std::optional<Row> row = db.get("things", {3});
+    CHECK(row.has_value());
+    CHECK_EQ((*row)["at"], Value(far));
+    CHECK_EQ((*row)["day"], Value(Date{-1'000'000}));
+}
+
+TEST(what_cannot_be_sent_is_refused_before_it_is_sent) {
+    Case c;
+    Client& db = c.db;
+    // An integer past 64 signed bits, text that is not UTF-8, and a list
+    // nested deeper than the server reads.
+    CHECK_THROWS(std::out_of_range, db.query(Query::row().select("v", val(std::uint64_t{1} << 63))));
+    CHECK_THROWS(std::invalid_argument, db.query(Query::row().select("v", val(std::string("\xff")))));
+    Value deep = Value::List{};
+    for (int i = 0; i < 100; ++i) deep = Value::List{deep};
+    CHECK_THROWS(std::out_of_range, db.query(Query::row().select("v", val(deep))));
+    // Nothing was sent, so nothing was broken.
+    CHECK_EQ(db.query_one(Query::row().select("v", val(1)))["v"], Value(1));
+}
+
+// -------------------------------------------------------------- statements
+
+namespace {
+struct Statements : Case {
+    Statements() {
+        db.create_table(users());
+        db.create_table(orders());
+    }
+};
+}  // namespace
+
+TEST(insert_upsert_update_delete_with_returning) {
+    Statements c;
+    Client& db = c.db;
+    Rows inserted = db.insert(Insert::into("users").set("name", "ann").set("email", "Ann@Example.com").returning({"id", "created"}));
+    CHECK_EQ(inserted.affected(), std::uint64_t{1});
+    const Row& ann = inserted.one();
+    CHECK_EQ(ann["id"], Value(1));
+    CHECK(ann["created"].is<Timestamp>());
+    CHECK(std::llabs(micros_of(ann["created"].get<Timestamp>()) - micros_of(db.now())) < 60'000'000);
+
+    Rows several = db.insert(Insert::into("users").columns({"name", "age"}).values({"bob", 30}).values({"cy", 40}).returning_all());
+    CHECK_EQ(several.affected(), std::uint64_t{2});
+    CHECK_EQ(several.columns(), (std::vector<std::string>{"id", "name", "email", "age", "created"}));
+    CHECK_EQ(several.column("name"), (std::vector<Value>{"bob", "cy"}));
+
+    // An upsert on the name: the existing row is updated, the proposed
+    // values read through excluded().
+    Insert upsert = Insert::into("users")
+                        .set("name", "bob")
+                        .set("age", 31)
+                        .on_conflict_update("users_name_key")
+                        .update("age", excluded("age") + col("age"))
+                        .returning({"id", "age"})
+                        .returning_expr("was", old("age"));
+    Rows upserted = db.insert(upsert);
+    CHECK_EQ(upserted.columns(), (std::vector<std::string>{"id", "age", "was"}));
+    CHECK_EQ(upserted.one().values(), ints({2, 61, 30}));
+    Rows skipped = db.insert(Insert::into("users").set("name", "bob").on_conflict_do_nothing());
+    CHECK_EQ(skipped.affected(), std::uint64_t{0});
+    CHECK_EQ(skipped.size(), std::size_t{0});
+    Rows copied = db.insert(Insert::into("users").columns({"name", "age"}).from_query(
+        Query::table("users").select("name", concat({col("name"), "2"})).select("age", col("age"))));
+    CHECK_EQ(copied.affected(), std::uint64_t{3});
+
+    // Compare-and-swap: the count is the answer.
+    Update swap = Update::table("users").key({1}).filter(col("age").eq(0)).set("age", col("age") + 1).returning({"age"}).returning_expr("was", old("age"));
+    CHECK_EQ(db.update(swap).one().values(), ints({1, 0}));
+    CHECK_EQ(db.update(swap).affected(), std::uint64_t{0});
+    CHECK_EQ(db.update(Update::table("users").filter(col("age").ge(30)).set("age", col("age") + 100)).affected(), std::uint64_t{4});
+
+    Rows gone = db.delete_(Delete::from("users").key({3}).returning({"name"}));
+    CHECK_EQ(gone.one()["name"], Value("cy"));
+    CHECK(!db.get("users", {3}));
+    CHECK_EQ(db.delete_(Delete::from("users").filter(col("name").like("%2"))).affected(), std::uint64_t{3});
+    CHECK_EQ(db.query(Query::table("users")).column("name"), (std::vector<Value>{"ann", "bob"}));
+}
+
+TEST(a_query_with_a_range_a_join_a_filter_and_aggregates) {
+    Statements c;
+    Client& db = c.db;
+    db.insert(Insert::into("users").columns({"name", "age"}).values({"ann", 30}).values({"bob", 40}).values({"cy", 50}));
+    Insert insert = Insert::into("orders").columns({"user_id", "day", "amount", "paid"});
+    for (int user = 1; user <= 3; ++user) {
+        for (unsigned n = 1; n <= 10; ++n) {
+            // n * user / 4, exactly.
+            insert = insert.values({user, jan(n), Decimal(static_cast<std::int64_t>(n) * user * 25, 2), n % 2 == 0});
+        }
+    }
+    CHECK_EQ(db.insert(insert).affected(), std::uint64_t{30});
+
+    // The newest five of one user, through the index, in its order.
+    Rows page = db.query(Query::table("orders").index("orders_user_day", KeyRange::eq({2})).limit(5).columns({"day", "amount"}));
+    CHECK_EQ(page.column("day"), (std::vector<Value>{jan(10), jan(9), jan(8), jan(7), jan(6)}));
+    CHECK_EQ(page[0]["amount"].get<Decimal>().to_string(), std::string("5.00"));
+    // The next page: the entries after a cursor (on a descending key,
+    // earlier days).
+    KeyRange cursor = KeyRange::within({2}, Bound::excluded({jan(6)}), Bound::unbounded());
+    CHECK_EQ(db.query(Query::table("orders").index("orders_user_day", cursor).limit(2)).column("day"), (std::vector<Value>{jan(5), jan(4)}));
+    Rows backwards = db.query(Query::table("orders").index("orders_user_day", KeyRange::eq({2})).reverse().limit(1));
+    CHECK_EQ(backwards.column("day"), std::vector<Value>{jan(1)});
+
+    // Two users' orders joined to their users, filtered, grouped, counted.
+    Rows report = db.query(Query::table("orders")
+                               .alias("o")
+                               .index_ranges("orders_user_day", {KeyRange::eq({1}), KeyRange::eq({3})})
+                               .join(Query::table("users").alias("u").key({col("o.user_id")}).filter(col("u.age").ge(30)))
+                               .filter(col("o.day").between(jan(3), jan(8)))
+                               .group_by({col("u.name")})
+                               .select("name", col("u.name"))
+                               .select("orders", count())
+                               .select("paid", count().filter(col("o.paid")))
+                               .select("total", sum(col("o.amount")))
+                               .select("largest", max(col("o.amount")))
+                               .select("days", collect(col("o.day")).distinct())
+                               .order_by(col("name").desc()));
+    CHECK_EQ(report.columns(), (std::vector<std::string>{"name", "orders", "paid", "total", "largest", "days"}));
+    CHECK_EQ(report.size(), std::size_t{2});
+    const Row& cy = report[0];
+    const Row& ann = report[1];
+    CHECK_EQ(std::vector<Value>(cy.values().begin(), cy.values().begin() + 5), (std::vector<Value>{"cy", 6, 3, Decimal::parse("24.75"), Decimal::parse("6.00")}));
+    CHECK_EQ(std::vector<Value>(ann.values().begin(), ann.values().begin() + 5), (std::vector<Value>{"ann", 6, 3, Decimal::parse("8.25"), Decimal::parse("2.00")}));
+    CHECK_EQ(sorted(ann["days"].get<Value::List>()), (std::vector<Value>{jan(3), jan(4), jan(5), jan(6), jan(7), jan(8)}));
+
+    // A left join keeps the rows without a match; a subquery reads the
+    // enclosing row.
+    db.insert(Insert::into("users").set("name", "dee"));
+    Rows counted = db.query(
+        Query::table("users")
+            .alias("u")
+            .left_join(Query::table("orders").alias("o").index("orders_user_day", KeyRange::eq({col("u.id")})).limit(1))
+            .select("name", col("u.name"))
+            .select("latest", col("o.day"))
+            .select("orders", scalar(Query::table("orders").index("orders_user_day", KeyRange::eq({col("u.id")})).select("n", count())))
+            .select("any", exists(Query::table("orders").index("orders_user_day", KeyRange::eq({col("u.id")})))));
+    CHECK_EQ(counted.columns(), (std::vector<std::string>{"name", "latest", "orders", "any"}));
+    CHECK_EQ(counted[0].values(), (std::vector<Value>{"ann", jan(10), 10, true}));
+    CHECK_EQ(counted[3].values(), (std::vector<Value>{"dee", nullptr, 0, false}));
+
+    Rows paged =
+        db.query(Query::table("orders").filter(col("paid")).order_by(col("amount").desc()).order_by(col("day")).offset(2).limit(3).with_total().columns({"amount"}));
+    CHECK_EQ(paged.size(), std::size_t{3});
+    CHECK_EQ(paged.affected(), std::uint64_t{3});
+    CHECK(paged.total() == std::optional<std::uint64_t>(15));
+    CHECK_EQ(paged.column(), (std::vector<Value>{Decimal::parse("5.00"), Decimal::parse("4.50"), Decimal::parse("4.00")}));
+    Row row = db.query_one(Query::row().select("sum", val(1) + 2).select("text", val("a").upper()).select("list", list({1, "b"})));
+    CHECK_EQ(row.values(), (std::vector<Value>{3, "A", Value::List{1, "b"}}));
+    CHECK(!db.query_opt(Query::table("users").key({99})));
+    CODE(NotFound, db.query_one(Query::table("users").key({99})));
+    CODE(InvalidRequest, db.query_one(Query::table("users")));
+}
+
+TEST(trees_and_full_text_search) {
+    Statements c;
+    Client& db = c.db;
+    db.create_table(TableDef("pages")
+                        .column(ColumnDef("id", Type::Int))
+                        .column(ColumnDef("parent_id", Type::Int).nullable())
+                        .column(ColumnDef("title", Type::Text))
+                        .primary_key({"id"})
+                        .index(IndexDef("pages_parent").on({"parent_id", "id"}))
+                        .index(IndexDef("pages_search").full_text(TextConfig::English, {{col("title"), 1.0}})));
+    db.insert(Insert::into("pages")
+                  .columns({"id", "parent_id", "title"})
+                  .values({1, nullptr, "Invoices"})
+                  .values({2, 1, "Overdue invoices"})
+                  .values({3, 1, "Paid"})
+                  .values({4, 2, "An overdue invoice from March"})
+                  .values({5, 4, "Notes"}));
+    Rows up = db.query(Query::table("pages").ancestors({{5}}, "parent_id").select("id", col("id")).select("depth", depth()));
+    std::vector<std::vector<Value>> walked;
+    for (const Row& r : up) walked.push_back(r.values());
+    CHECK_EQ(walked, (std::vector<std::vector<Value>>{ints({5, 0}), ints({4, 1}), ints({2, 2}), ints({1, 3})}));
+    Rows down = db.query(Query::table("pages").descendants({{1}}, "parent_id", "pages_parent").stop_at(col("id").eq(4)).max_depth(3).select("id", col("id")));
+    CHECK_EQ(down.column(), ints({1, 2, 3, 4}));
+    CHECK_EQ(db.query(Query::table("pages").index("pages_parent", KeyRange::is({null()}))).column("id"), ints({1}));
+    CHECK_EQ(db.query(Query::table("pages").index("pages_parent", KeyRange::eq({null()}))).size(), std::size_t{0});
+    Rows hits = db.query(Query::table("pages").search("pages_search", {}, "invoice overdue").select("id", col("id")).select("rank", rank()).order_by(rank().desc()));
+    CHECK_EQ(sorted(hits.column("id")), ints({2, 4}));
+    for (const Row& r : hits) CHECK(r["rank"].is<double>() && r["rank"].get<double>() > 0);
+    Rows prefixed = db.query(Query::table("pages").search("pages_search", {}, "inv").match_prefix().select("id", col("id")));
+    CHECK_EQ(sorted(prefixed.column()), ints({1, 2, 4}));
+}
+
+TEST(a_result_larger_than_a_frame_arrives_whole) {
+    Statements c;
+    Client& db = c.db;
+    db.create_table(TableDef("big").column(ColumnDef("id", Type::Int)).column(ColumnDef("body", Type::Text)).primary_key({"id"}));
+    std::string body;
+    for (int i = 0; i < 8192; ++i) body += "0123456789abcdef";  // 128 KiB
+    for (int start = 0; start < 48; start += 8) {
+        Insert insert = Insert::into("big").columns({"id", "body"});
+        for (int n = start; n < start + 8; ++n) insert = insert.values({n, std::to_string(n) + ":" + body});
+        db.insert(insert);
+    }
+    Rows rows = db.query(Query::table("big"));
+    CHECK_EQ(rows.size(), std::size_t{48});
+    CHECK_EQ(rows.affected(), std::uint64_t{48});
+    for (const Row& row : rows) CHECK(row["body"].get<std::string>() == std::to_string(row["id"].get<std::int64_t>()) + ":" + body);
+
+    // On the wire it was several frames, all but the last marked so.
+    if (harness::embedded()) return;
+    std::vector<codec::response::Rows> frames = frames_of(harness::shared_server().config(c.name), Query::table("big"));
+    CHECK(frames.size() > 1);
+    std::size_t count = 0;
+    for (const auto& f : frames) {
+        CHECK_EQ(f.rows.affected, std::uint64_t{48});
+        count += f.rows.rows.size();
+    }
+    CHECK_EQ(count, std::size_t{48});
+}
+
+TEST(errors_carry_their_code_and_what_was_broken) {
+    Statements c;
+    Client& db = c.db;
+    db.insert(Insert::into("users").set("name", "ann").set("email", "ann@example.com"));
+    DbError duplicate = CODE(UniqueViolation, db.insert(Insert::into("users").set("name", "ann")));
+    CHECK(duplicate.constraint() == std::optional<std::string>("users_name_key"));
+    CHECK(duplicate.table() == std::optional<std::string>("users"));
+    CHECK(duplicate.violates("users_name_key") && duplicate.is_unique_violation());
+    CHECK(contains(duplicate.what(), "users_name_key"));
+    DbError primary = CODE(UniqueViolation, db.insert(Insert::into("users").set("id", 1).set("name", "other")));
+    CHECK(primary.constraint() == std::optional<std::string>(PRIMARY));
+    DbError expression = CODE(UniqueViolation, db.insert(Insert::into("users").set("name", "ann2").set("email", "ANN@example.com")));
+    CHECK(expression.constraint() == std::optional<std::string>("users_email"));
+    DbError missing = CODE(NotNullViolation, db.insert(Insert::into("users").set("email", "x@example.com")));
+    CHECK(missing.constraint() == std::optional<std::string>("name"));
+    DbError check = CODE(CheckViolation, db.insert(Insert::into("users").set("name", "neg").set("age", -1)));
+    CHECK(check.constraint() == std::optional<std::string>("age_not_negative"));
+    Insert orphan = Insert::into("orders").set("user_id", 99).set("day", jan(1)).set("amount", 1);
+    CHECK(CODE(ForeignKeyViolation, db.insert(orphan)).constraint() == std::optional<std::string>("orders_user_id_fkey"));
+    CODE(TypeMismatch, db.insert(Insert::into("users").set("name", 5)));
+    CODE(TypeMismatch, db.query(Query::table("users").filter(col("name").eq(5))));
+    CODE(NotFound, db.query(Query::table("nothing")));
+    CODE(NotFound, db.query(Query::table("users").index("no_such_index", KeyRange::all())));
+    CODE(Arithmetic, db.query(Query::row().select("x", val(1) / 0)));
+    CODE(OutOfRange, db.insert(Insert::into("orders").set("user_id", 1).set("day", jan(1)).set("amount", Decimal::parse("1e14"))));
+    // An error is an answer: the connection carries on, and nothing was
+    // written.
+    CHECK_EQ(db.query(Query::table("users")).column("name"), std::vector<Value>{"ann"});
+    // A delete takes its children with it, as the foreign key says.
+    db.insert(Insert::into("orders").set("user_id", 1).set("day", jan(1)).set("amount", 1));
+    CHECK_EQ(db.delete_(Delete::from("users").key({1})).affected(), std::uint64_t{1});
+    CHECK_EQ(db.query(Query::table("orders")).size(), std::size_t{0});
+}
+
+// ------------------------------------------------------------ transactions
+
+namespace {
+struct Transactions : Case {
+    Transactions() {
+        db.create_table(TableDef("accounts").column(ColumnDef("id", Type::Int)).column(ColumnDef("balance", Type::Int)).primary_key({"id"}));
+        db.insert(Insert::into("accounts").columns({"id", "balance"}).values({1, 100}).values({2, 100}));
+    }
+};
+
+std::int64_t balance(Db& db, std::int64_t account) {
+    std::optional<Row> row = db.get("accounts", {account});
+    if (!row) check::fail("no account " + std::to_string(account));
+    return (*row)["balance"].get<std::int64_t>();
+}
+
+Update set_balance(std::int64_t account, const Expr& to) {
+    return Update::table("accounts").key({account}).set("balance", to);
+}
+}  // namespace
+
+TEST(commit_and_rollback) {
+    Transactions c;
+    Client& db = c.db;
+    Transaction tx = db.begin();
+    tx.update(set_balance(1, 50));
+    CHECK_EQ(balance(tx, 1), std::int64_t{50});
+    // Nobody else sees it until the commit.
+    CHECK_EQ(balance(db, 1), std::int64_t{100});
+    tx.commit();
+    CHECK_EQ(balance(db, 1), std::int64_t{50});
+    CHECK(tx.ended());
+    CODE(TransactionAborted, tx.query(Query::table("accounts")));
+    CODE(TransactionAborted, tx.commit());
+
+    // One that is left by an exception is rolled back.
+    CHECK_THROWS(std::runtime_error, [&] {
+        Transaction left = db.begin_optimistic();
+        left.update(set_balance(1, 0));
+        throw std::runtime_error("changed my mind");
+    }());
+    CHECK_EQ(balance(db, 1), std::int64_t{50});
+
+    Transaction undone = db.begin();
+    undone.update(set_balance(1, 1));
+    undone.rollback();
+    CHECK_EQ(balance(db, 1), std::int64_t{50});
+    CHECK_EQ(db.exclusive([](Transaction& t) { return t.update(set_balance(1, 60)).affected(); }), std::uint64_t{1});
+    CHECK_EQ(balance(db, 1), std::int64_t{60});
+}
+
+TEST(a_failed_statement_ends_the_transaction_unless_a_savepoint_was_taken) {
+    Transactions c;
+    Client& db = c.db;
+    Transaction tx = db.begin();
+    tx.update(set_balance(1, 10));
+    tx.savepoint("before");
+    CODE(UniqueViolation, tx.insert(Insert::into("accounts").set("id", 1).set("balance", 0)));
+    CODE(TransactionAborted, tx.query(Query::table("accounts")));
+    tx.rollback_to("before");
+    tx.update(set_balance(2, 20));
+    tx.savepoint("again");
+    tx.update(set_balance(2, 0));
+    tx.rollback_to("again");
+    tx.release("again");
+    tx.commit();
+    CHECK_EQ(balance(db, 1), std::int64_t{10});
+    CHECK_EQ(balance(db, 2), std::int64_t{20});
+
+    Transaction failed = db.begin();
+    CODE(NotFound, failed.query(Query::table("nothing")));
+    CODE(TransactionAborted, failed.commit());
+    CHECK(failed.ended());
+}
+
+TEST(a_transaction_that_conflicts_is_run_again) {
+    Transactions c;
+    Client& db = c.db;
+    Client other = c.place.client(c.name);
+
+    // By hand: what this one read was changed by a commit made beside it.
+    {
+        Transaction tx = db.begin_optimistic();
+        std::int64_t seen = balance(tx, 1);
+        other.update(set_balance(1, col("balance") + 1));
+        tx.update(set_balance(1, seen - 30));
+        CHECK(!tx.conflicted());
+        CODE(Conflict, tx.commit());
+        CHECK(tx.conflicted());
+        CHECK_EQ(balance(db, 1), std::int64_t{101});
+    }
+
+    // `transaction` does the running again by itself.
+    std::vector<int> runs;
+    auto transfer = [&](Transaction& tx) {
+        runs.push_back(static_cast<int>(runs.size()));
+        std::int64_t available = balance(tx, 1);
+        if (runs.size() == 1) {
+            // Another writer gets in between the read and the write.
+            other.update(set_balance(1, col("balance") + 1));
+        }
+        tx.update(set_balance(1, available - 30));
+        tx.update(set_balance(2, col("balance") + 30));
+        return available;
+    };
+    CHECK_EQ(db.transaction(transfer), std::int64_t{102});
+    CHECK_EQ(runs, (std::vector<int>{0, 1}));
+    CHECK_EQ(balance(db, 1), std::int64_t{72});
+    CHECK_EQ(balance(db, 2), std::int64_t{130});
+
+    // Beaten twice, the third run is the database's only writer: it
+    // cannot conflict, and the other writer waits for it.
+    runs.clear();
+    db.transaction([&](Transaction& tx) {
+        runs.push_back(static_cast<int>(runs.size()));
+        std::int64_t available = balance(tx, 1);
+        if (runs.size() <= 2) other.update(set_balance(1, col("balance") + 1));
+        tx.update(set_balance(1, available - 1));
+    });
+    CHECK_EQ(runs, (std::vector<int>{0, 1, 2}));
+    CHECK_EQ(balance(db, 1), std::int64_t{73});
+
+    // An error of the work's own is not a conflict: it is thrown, once.
+    runs.clear();
+    CHECK_THROWS(std::out_of_range, db.transaction([&](Transaction& tx) {
+        runs.push_back(1);
+        tx.update(set_balance(2, 0));
+        throw std::out_of_range("no");
+    }));
+    CHECK_EQ(runs, std::vector<int>{1});
+    CHECK_EQ(balance(db, 2), std::int64_t{130});
+}
+
+TEST(a_transaction_that_conflicts_before_its_commit_is_run_again) {
+    Transactions c;
+    Client& db = c.db;
+    Client other = c.place.client(c.name);
+    Update bump = set_balance(1, col("balance") + 1);
+
+    // More than eight rows in one insert is more than the server does
+    // twice: a transaction asked for it becomes the database's writer
+    // there and then, running what it did again on the newest version. If
+    // another commit has changed what it read, that fails with Conflict
+    // at the insert, before any commit.
+    auto many = [](std::int64_t start) {
+        Insert insert = Insert::into("accounts").columns({"id", "balance"});
+        for (std::int64_t id = start; id < start + 9; ++id) insert = insert.values({id, 0});
+        return insert;
+    };
+    {
+        Transaction tx = db.begin_optimistic();
+        balance(tx, 1);
+        other.update(bump);
+        CODE(Conflict, tx.insert(many(10)));
+        CHECK(tx.conflicted());
+        CODE(Conflict, tx.commit());
+    }
+
+    // `transaction` runs the work again when that happens.
+    std::vector<int> runs;
+    db.transaction([&](Transaction& tx) {
+        runs.push_back(static_cast<int>(runs.size()));
+        std::int64_t available = balance(tx, 1);
+        if (runs.size() == 1) other.update(bump);
+        tx.insert(many(10 * static_cast<std::int64_t>(runs.size())));
+        tx.update(set_balance(1, available - 1));
+    });
+    CHECK_EQ(runs, (std::vector<int>{0, 1}));
+    CHECK_EQ(balance(db, 1), std::int64_t{101});
+    CHECK_EQ(db.query(Query::table("accounts").filter(col("id").ge(10))).column("id"), ints({20, 21, 22, 23, 24, 25, 26, 27, 28}));
+}
+
+TEST(a_reading_transaction_sees_one_moment) {
+    Transactions c;
+    Client& db = c.db;
+    {
+        Transaction tx = db.begin_read();
+        CHECK_EQ(balance(tx, 1), std::int64_t{100});
+        db.update(set_balance(1, 7));
+        db.insert(Insert::into("accounts").set("id", 3).set("balance", 1));
+        CHECK_EQ(balance(tx, 1), std::int64_t{100});
+        CHECK_EQ(tx.query(Query::table("accounts")).size(), std::size_t{2});
+        CODE(InvalidRequest, tx.update(set_balance(1, 0)));
+        Timestamp moment = tx.now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(tx.now() == moment);
+    }
+    CHECK_EQ(balance(db, 1), std::int64_t{7});
+    std::int64_t total = db.read([](Transaction& tx) {
+        std::int64_t sum = 0;
+        for (const Value& v : tx.query(Query::table("accounts")).column("balance")) sum += v.get<std::int64_t>();
+        return sum;
+    });
+    CHECK_EQ(total, std::int64_t{108});
+}
+
+TEST(many_threads_share_the_pool) {
+    Transactions c;
+    harness::Settings settings;
+    settings.pool_size = 3;
+    Client db = c.place.client(c.name, settings);
+    std::mutex mutex;
+    std::vector<std::string> errors;
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&] {
+            try {
+                for (int i = 0; i < 10; ++i) {
+                    db.transaction([](Transaction& tx) { tx.update(set_balance(2, balance(tx, 2) + 1)); });
+                }
+            } catch (const std::exception& e) {
+                std::lock_guard<std::mutex> hold(mutex);
+                errors.push_back(e.what());
+            }
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    CHECK_EQ(errors, std::vector<std::string>{});
+    CHECK_EQ(balance(db, 2), std::int64_t{180});
+}
+
+// --------------------------------------------------- locks and timeouts
+
+TEST(a_named_lock_is_held_by_one_at_a_time) {
+    Case c;
+    Client& db = c.db;
+    Client other = c.place.client(c.name);
+    std::optional<LockGuard> guard = db.try_lock("migrate");
+    CHECK(guard.has_value());
+    CHECK_EQ(guard->name(), std::string("migrate"));
+    CHECK(!other.try_lock("migrate"));
+    std::optional<LockGuard> elsewhere = other.try_lock("something else");
+    CHECK(elsewhere.has_value());
+    elsewhere->unlock();
+
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    std::atomic<double> waited{0};
+    // What the waiter throws is thrown here once it has ended, so that a
+    // failure there fails the test rather than ending the process.
+    std::exception_ptr failed;
+    std::thread waiter([&] {
+        try {
+            auto began = std::chrono::steady_clock::now();
+            started = true;
+            LockGuard held = other.lock("migrate");
+            waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            done = true;
+        } catch (...) {
+            failed = std::current_exception();
+        }
+    });
+    // The lock is let go of 200 ms after the waiter began to wait, however
+    // late its thread started.
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    bool early = done;
+    try {
+        guard->unlock();
+    } catch (...) {
+        waiter.join();
+        throw;
+    }
+    waiter.join();
+    if (failed) std::rethrow_exception(failed);
+    CHECK(!early);
+    CHECK(done.load());
+    CHECK(waited.load() > 0.15);
+    {
+        LockGuard again = db.lock("migrate");
+        CHECK(!other.try_lock("migrate"));
+    }
+}
+
+TEST(a_statement_past_its_deadline_is_stopped) {
+    Case c;
+    Client& db = c.db;
+    db.create_table(TableDef("big").column(ColumnDef("id", Type::Int)).column(ColumnDef("text", Type::Text)).primary_key({"id"}));
+    std::string text;
+    for (int i = 0; i < 40; ++i) text += "lorem ipsum dolor sit amet ";
+    for (int batch = 0; batch < 8; ++batch) {
+        Insert insert = Insert::into("big").columns({"id", "text"});
+        for (int n = 0; n < 500; ++n) insert = insert.values({batch * 500 + n, text});
+        db.insert(insert);
+    }
+    // Every row is read and matched against a pattern that never matches.
+    Query slow = Query::table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")).select("n", count());
+    auto quickest = std::chrono::steady_clock::duration::max();
+    for (int i = 0; i < 3; ++i) {
+        auto began = std::chrono::steady_clock::now();
+        CHECK_EQ(db.query_one(slow)["n"], Value(0));
+        quickest = std::min(quickest, std::chrono::steady_clock::now() - began);
+    }
+    // The deadline must fall while the statement runs, however fast the
+    // machine is.
+    harness::Settings settings;
+    settings.statement_timeout = std::max(std::chrono::duration_cast<std::chrono::milliseconds>(quickest / 8), std::chrono::milliseconds(1));
+    Client hurried = c.place.client(c.name, settings);
+    CODE(Timeout, hurried.query(slow));
+    CODE(Timeout, hurried.update(Update::table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%").not_()).set("text", "x")));
+    // The connection is still good, and nothing was changed.
+    std::optional<Row> row = hurried.get("big", {1});
+    CHECK(row && (*row)["text"].get<std::string>().size() == text.size());
+}
+
+TEST(a_connection_left_mid_answer_is_not_used_again) {
+    harness::Server& server = harness::shared_server();
+    Case c;
+    Conn conn(server.config(c.name));
+    conn.send(codec::request::Ping{});
+    DbError e = CHECK_THROWS(DbError, conn.call(codec::request::Ping{}));
+    CHECK_EQ(e.code(), ErrorCode::Connection);
+}
+
+// ---------------------------------------------------------- administration
+
+TEST(databases_and_passwords) {
+    harness::Server& server = harness::shared_server();
+    Case c;
+    const std::string port = std::to_string(server.port());
+    Client admin = server.admin();
+    std::vector<std::string> names = admin.admin().list_databases();
+    CHECK(std::find(names.begin(), names.end(), c.name) != names.end());
+    std::string other = c.name + "_other";
+    admin.admin().create_database(other, "first");
+    CODE(AlreadyExists, admin.admin().create_database(other, "first"));
+    admin.admin().create_database_if_not_exists(other, "ignored");
+    Client::connect("database://" + other + ":first@127.0.0.1:" + port).close();
+    admin.admin().set_password(other, "s3cr@t/2");
+    CODE(AccessDenied, Client::connect("database://" + other + ":first@127.0.0.1:" + port));
+    Client::connect("database://anything:s3cr%40t%2F2@127.0.0.1:" + port + "/" + other + "?pool=1&name=test").close();
+    CODE(AccessDenied, Client::connect("database://nothing:" + PASSWORD + "@127.0.0.1:" + port));
+    // A database's own password does not administer the server.
+    CODE(AccessDenied, c.db.admin().list_databases());
+    CODE(AccessDenied, c.db.admin().create_database("x", "y"));
+    admin.admin().drop_database(other);
+    admin.admin().drop_database_if_exists(other);
+    CODE(NotFound, admin.admin().drop_database(other));
+    names = admin.admin().list_databases();
+    CHECK(std::find(names.begin(), names.end(), other) == names.end());
+    DbError unreachable = CODE(Connection, Client::connect("database://a:b@127.0.0.1:1"));
+    CHECK(contains(unreachable.message(), "127.0.0.1:1"));
+    // Times longer than a socket's timeout holds, which a URL may ask
+    // for, are waited in pieces.
+    Client::connect("database://" + PASSWORD + "@127.0.0.1:" + port + "/" + c.name + "?connect_timeout=1e10&statement_timeout=1e10").ping();
+}
+
+TEST(lazy_client_defers_connecting_until_first_request) {
+    harness::Server& server = harness::shared_server();
+    Case c;
+    CODE(InvalidRequest, Client::lazy("not-a-url"));
+    Client unreachable = Client::lazy("database://a:b@127.0.0.1:1");
+    CODE(Connection, unreachable.ping());
+
+    Client by_url = Client::lazy("database://" + c.name + ":" + PASSWORD + "@127.0.0.1:" + std::to_string(server.port()));
+    by_url.create_table(TableDef("items").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    by_url.insert(Insert::into("items").set("id", 7));
+
+    Client by_config = Client::lazy(server.config(c.name));
+    std::optional<Row> row = by_config.get("items", {7});
+    CHECK(row && (*row)["id"] == Value(7));
+    by_config.close();
+    by_config.ping();
+}
+
+TEST(check_checkpoint_stats_dump_and_restore) {
+    harness::Server& server = harness::shared_server();
+    Case c;
+    Client& db = c.db;
+    db.create_table(users());
+    db.insert(Insert::into("users").columns({"name", "age"}).values({"ann", 30}).values({"bob", 40}));
+    db.admin().checkpoint();
+    CHECK(contains(db.admin().check(), "users"));
+    CHECK(contains(db.admin().stats(), "optimistic transactions"));
+
+    std::stringstream dump;
+    std::uint64_t written = db.admin().dump(dump);
+    CHECK_EQ(written, static_cast<std::uint64_t>(dump.str().size()));
+    CHECK(written > 0);
+    // A dump whose last bytes cannot be written out is a failure, not a
+    // count of bytes.
+    struct Unflushable : std::stringbuf {
+        int sync() override { return -1; }
+    };
+    Unflushable unflushable;
+    std::ostream unwritable(&unflushable);
+    CHECK_THROWS(std::ios_base::failure, db.admin().dump(unwritable));
+
+    Client admin = server.admin();
+    db.delete_(Delete::from("users").key({1}));
+    std::istringstream again(dump.str());
+    CODE(AlreadyExists, admin.admin().restore(again));
+    std::istringstream replacing(dump.str());
+    admin.admin().restore(replacing, true);
+    // The database was replaced under the old connections: they are told
+    // to reconnect, and a new client reads what the dump held.
+    CODE(Unavailable, db.query(Query::table("users")));
+    Client restored = Client::connect(server.config(c.name));
+    CHECK_EQ(restored.query(Query::table("users")).column("name"), (std::vector<Value>{"ann", "bob"}));
+    std::istringstream half(dump.str().substr(0, written / 2));
+    CODE(InvalidRequest, admin.admin().restore(half, true));
+    CHECK_EQ(restored.query(Query::table("users")).column("name"), (std::vector<Value>{"ann", "bob"}));
+}
+
+// ------------------------------------------------------------------- roles
+
+namespace {
+/// A database with users and orders, and a role `reader` that may read
+/// users.
+struct Roles : Case {
+    harness::Server& server;
+
+    Roles() : server(static_cast<harness::Server&>(place)) {
+        db.create_table(users());
+        db.create_table(orders());
+        db.insert(Insert::into("users").set("name", "ann"));
+        server.role({"create", name, "reader"}, "reader-password");
+        server.role({"grant", name, "reader", "read", "users"});
+    }
+
+    Config config(std::optional<std::string> role, const std::string& password) const {
+        Config c = server.config(name, password);
+        c.role = std::move(role);
+        c.pool_size = 1;
+        return c;
+    }
+};
+}  // namespace
+
+TEST(a_role_does_what_it_was_granted_and_nothing_else) {
+    harness::shared_server();
+    Roles c;
+    // The role is named in the greeting's database, which this client's
+    // protocol version has like every other.
+    Client reader = Client::connect(c.config("reader", "reader-password"));
+    CHECK_EQ(reader.query(Query::table("users").columns({"name"})).column(), std::vector<Value>{"ann"});
+    Client by_url = Client::connect("database://" + c.name + ":reader-password@127.0.0.1:" + std::to_string(c.server.port()) + "?role=reader");
+    CHECK_EQ(by_url.query(Query::table("users")).size(), std::size_t{1});
+
+    // No statement reads or changes a table without the right, and the
+    // refusal names the role.
+    DbError read = CODE(AccessDenied, reader.query(Query::table("orders")));
+    CHECK(contains(read.message(), "role \"reader\""));
+    CHECK(contains(read.message(), "\"orders\""));
+    std::vector<DbError> refused = {
+        CODE(AccessDenied, reader.insert(Insert::into("users").set("name", "bob"))),
+        CODE(AccessDenied, reader.update(Update::table("users").filter(col("name").eq("ann")).set("age", 1))),
+        CODE(AccessDenied, reader.delete_(Delete::from("users").filter(col("name").eq("ann")))),
+        CODE(AccessDenied, reader.drop_table("users")),
+    };
+    for (const DbError& e : refused) CHECK(contains(e.message(), "role \"reader\""));
+    // The role is still served after a refusal, and nothing was changed.
+    Rows left = reader.query(Query::table("users").columns({"name", "age"}));
+    CHECK_EQ(left.size(), std::size_t{1});
+    CHECK_EQ(left[0].values(), (std::vector<Value>{"ann", 0}));
+
+    // The database's own password does beside the role what it always did.
+    c.db.insert(Insert::into("users").set("name", "bob"));
+    CHECK_EQ(c.db.query(Query::table("orders")).size(), std::size_t{0});
+    CHECK_EQ(reader.query(Query::table("users").columns({"name"}).order_by(col("name"))).column(), (std::vector<Value>{"ann", "bob"}));
+}
+
+TEST(a_role_connects_with_its_own_password_and_no_other) {
+    harness::shared_server();
+    Roles c;
+    Client::connect(c.config("reader", "reader-password")).close();
+    CODE(AccessDenied, Client::connect(c.config("reader", "not-the-password")));
+    CODE(AccessDenied, Client::connect(c.config("reader", PASSWORD)));
+    CODE(AccessDenied, Client::connect(c.config("nobody", "reader-password")));
+    CODE(AccessDenied, Client::connect("database://" + c.name + ":" + PASSWORD + "@127.0.0.1:" + std::to_string(c.server.port()) + "?role=reader"));
+    // The role's password is not the database's.
+    CODE(AccessDenied, Client::connect(c.config(std::nullopt, "reader-password")));
+    // A role that was dropped connects no more.
+    c.server.role({"drop", c.name, "reader"});
+    CODE(AccessDenied, Client::connect(c.config("reader", "reader-password")));
+}
+
+TEST(a_revoke_binds_the_next_statement_of_a_role_already_connected) {
+    harness::shared_server();
+    Roles c;
+    Client reader = Client::connect(c.config("reader", "reader-password"));
+    CHECK_EQ(reader.query(Query::table("users")).size(), std::size_t{1});
+    // The revoke is answered when the command returns, and the read that
+    // begins after it goes over the connection made before it.
+    c.server.role({"revoke", c.name, "reader", "read", "users"});
+    DbError refused = CODE(AccessDenied, reader.query(Query::table("users")));
+    CHECK(contains(refused.message(), "role \"reader\""));
+    c.server.role({"grant", c.name, "reader", "read"});
+    CHECK_EQ(reader.query(Query::table("users")).size(), std::size_t{1});
+    CHECK_EQ(reader.query(Query::table("orders")).size(), std::size_t{0});
+}
+
+// ---------------------------------------------------------------- restarts
+
+TEST(a_pooled_connection_from_before_a_restart_is_replaced) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    harness::Server own;
+    Client db = own.client("kept");
+    db.create_table(TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    db.insert(Insert::into("t").set("id", 1));
+    own.restart();
+    // The pooled connection is dead, and a client cannot know before it
+    // tries: that request fails, and the next has a new connection.
+    CODE(Connection, db.ping());
+    CHECK_EQ(db.query(Query::table("t")).column(), ints({1}));
+    // A connection that has sat idle is tried with a ping first, so its
+    // caller sees nothing of the restart.
+    own.restart();
+    detail::Access::pool(db).age_idle(std::chrono::seconds(60));
+    CHECK_EQ(db.query(Query::table("t")).column(), ints({1}));
+}
+
+TEST(a_client_whose_database_is_gone_from_the_server_finds_the_one_that_is_there_next) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    // What a database moved to another server looks like to a client that
+    // goes by its name: the server it was on answers Unavailable, and the
+    // next connection leads to where the database now is.
+    harness::Server own;
+    harness::Settings settings;
+    settings.pool_size = 1;
+    Client db = own.client("moved", settings);
+    Client admin = own.admin();
+    TableDef table = TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"});
+    db.create_table(table);
+    db.insert(Insert::into("t").set("id", 1));
+    admin.admin().drop_database("moved");
+    admin.admin().create_database("moved", PASSWORD);
+    // The connection it had is told so once, and is not kept.
+    CODE(Unavailable, db.query(Query::table("t")));
+    db.create_table(table);
+    db.insert(Insert::into("t").set("id", 2));
+    CHECK_EQ(db.query(Query::table("t")).column(), ints({2}));
+    // A dump is told so the same way, and its connection is not kept
+    // either.
+    admin.admin().drop_database("moved");
+    admin.admin().create_database("moved", PASSWORD);
+    std::ostringstream dumped;
+    CODE(Unavailable, db.admin().dump(dumped));
+    db.create_table(table);
+}
+
+// ----------------------------------------------------------------- over TLS
+//
+// Against a server that serves nothing in the clear, one that serves
+// both, and the shared one, which serves no TLS.
+
+namespace {
+
+harness::Server& required() {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    harness::Server& own = harness::own_server("required", "required");
+    own.client("test");
+    return own;
+}
+
+harness::Server& optional() {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    harness::Server& own = harness::own_server("optional", "optional");
+    own.client("test");
+    return own;
+}
+
+std::string percent(const std::string& text) {
+    static const char digits[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char ch : text) {
+        if (std::isalnum(ch) || ch == '-' || ch == '.' || ch == '_' || ch == '~') {
+            out += static_cast<char>(ch);
+        } else {
+            out += '%';
+            out += digits[ch >> 4];
+            out += digits[ch & 15];
+        }
+    }
+    return out;
+}
+
+std::string url(const harness::Server& to, const std::string& host, const std::string& settings) {
+    return "database://test:" + PASSWORD + "@" + host + ":" + std::to_string(to.port()) + "?" + settings;
+}
+
+std::string ca() {
+    return "tls_ca=" + percent(harness::fixture("ca.pem"));
+}
+
+DbError refused(ErrorCode expected, const std::string& target, const char* file, int line) {
+    return expect_code(expected, [&] { Client::connect(target).close(); }, target.c_str(), file, line);
+}
+
+DbError refused(ErrorCode expected, const Config& target, const char* file, int line) {
+    return expect_code(expected, [&] { Client::connect(target).close(); }, "connecting", file, line);
+}
+
+#define REFUSED(expected, target) refused(ErrorCode::expected, target, __FILE__, __LINE__)
+
+void matches(const std::string& text, const std::string& pattern) {
+    if (!std::regex_search(text, std::regex(pattern))) check::fail("\"" + text + "\" does not match " + pattern);
+}
+
+}  // namespace
+
+// Everything a connection does, it does under TLS.
+TEST(a_client_that_verifies_the_server_runs_its_statements_under_tls) {
+    harness::Server& to = required();
+    Client db = Client::connect(url(to, "localhost", ca()));
+    db.create_table(TableDef("notes").column(ColumnDef("id", Type::Int)).column(ColumnDef("body", Type::Text)).primary_key({"id"}));
+    // A result of several frames, each far larger than a TLS record, and
+    // requests as large.
+    std::string body(500'000, 'y');
+    for (int n = 0; n < 12; ++n) db.insert(Insert::into("notes").set("id", n).set("body", std::to_string(n) + ":" + body));
+    Rows rows = db.query(Query::table("notes"));
+    CHECK_EQ(rows.size(), std::size_t{12});
+    for (const Row& row : rows) CHECK(row["body"].get<std::string>() == std::to_string(row["id"].get<std::int64_t>()) + ":" + body);
+
+    db.transaction([](Transaction& tx) {
+        std::string kept = tx.query_one(Query::table("notes").key({3}))["body"].get<std::string>();
+        tx.update(Update::table("notes").key({3}).set("body", kept.substr(0, 4) + "!"));
+    });
+    CHECK_EQ(db.query_one(Query::table("notes").key({3}))["body"], Value("3:yy!"));
+
+    Config config = to.config("test");
+    Conn conn(config);
+    CHECK(conn.encrypted());
+    conn.close();
+    // A connection closed reads nothing more, though its descriptor may
+    // be another connection's by now: it fails at once, and does not wait
+    // for an answer on a descriptor it no longer has.
+    Conn next(config);
+    next.send(codec::request::Ping{});
+    DbError closed = CODE(Connection, conn.receive(Conn::Clock::now() + std::chrono::seconds(5)));
+    CHECK(!contains(closed.message(), "in time"));
+    CHECK(std::holds_alternative<codec::response::Ok>(next.receive()));
+    next.settle();
+    CHECK(frames_of(config, Query::table("notes")).size() > 1);
+
+    // The certificate carries the loopback address too, and a name the
+    // host is not reached by can be given.
+    CHECK_EQ(Client::connect(url(to, "127.0.0.1", ca())).query(Query::table("notes").key({3})).size(), std::size_t{1});
+    CHECK_EQ(Client::connect(url(to, "127.0.0.1", ca() + "&tls_name=database.test")).query(Query::table("notes").key({3})).size(), std::size_t{1});
+    Config by_named_address = to.config("test");
+    by_named_address.host = "localhost";
+    by_named_address.tls = Tls{harness::fixture("ca.pem"), std::string("::1")};
+    CHECK_EQ(Client::connect(by_named_address).query(Query::table("notes").key({3})).size(), std::size_t{1});
+}
+
+// With TLS required, a greeting in the clear is refused whatever password
+// it carries, and the answer says why.
+TEST(a_server_that_requires_tls_refuses_a_client_in_the_clear) {
+    harness::Server& to = required();
+    for (const std::string& password : {PASSWORD, std::string("not-the-password")}) {
+        DbError e = REFUSED(AccessDenied, to.config("test", password, true));
+        CHECK(contains(e.message(), "only under TLS"));
+    }
+}
+
+// Where TLS is optional, one port serves both, and both see the same data.
+TEST(a_server_where_tls_is_optional_serves_both) {
+    harness::Server& to = optional();
+    Client secured = Client::connect(to.config("test"));
+    Client clear = Client::connect(to.config("test", PASSWORD, true));
+    secured.create_table(TableDef("notes").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    secured.insert(Insert::into("notes").set("id", 1));
+    clear.insert(Insert::into("notes").set("id", 2));
+    CHECK_EQ(secured.query(Query::table("notes")).column(), ints({1, 2}));
+    CHECK_EQ(clear.query(Query::table("notes")).column(), ints({1, 2}));
+}
+
+// A server the client cannot verify is not sent a greeting, also where
+// the server would have served the client in the clear.
+TEST(a_client_refuses_a_server_it_cannot_verify) {
+    harness::Server* servers[] = {&required(), &optional()};
+    for (harness::Server* to : servers) {
+        for (const std::string& settings : {
+                 // Signed by an authority the client was not given.
+                 "tls_ca=" + percent(harness::fixture("stranger-ca.pem")),
+                 // The system's authorities have not signed it either.
+                 std::string("tls=on"),
+                 // The right authority, for a name the certificate does
+                 // not carry.
+                 ca() + "&tls_name=elsewhere.test",
+             }) {
+            check::part(*to->tls() + " " + settings, [&] {
+                DbError e = REFUSED(Connection, url(*to, "localhost", settings));
+                matches(e.message(), "the TLS handshake with the database at localhost:" + std::to_string(to->port()) + " failed: .");
+            });
+        }
+    }
+    DbError unread = REFUSED(Connection, url(required(), "localhost", "tls_ca=%2Fnowhere%2Fca.pem"));
+    matches(unread.message(), "TLS cannot be set up: /nowhere/ca.pem: .");
+    DbError empty = REFUSED(Connection, url(required(), "localhost", "tls_ca=" + percent(harness::fixture("server.key"))));
+    matches(empty.message(), "TLS cannot be set up: .*server\\.key: .");
+}
+
+// A client told to use TLS never talks in the clear instead.
+TEST(a_client_asked_for_tls_does_not_talk_to_a_server_that_serves_none) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    harness::Server& shared = harness::shared_server();
+    DbError e = REFUSED(Connection, url(shared, "127.0.0.1", ca()));
+    matches(e.message(), "the TLS handshake with the database at 127.0.0.1:" + std::to_string(shared.port()) + " failed: .*does not serve TLS");
+    // The same client without the setting is served: it was the TLS.
+    Client::connect(shared.config()).ping();
+}
+
+// A client built without TLS refuses a config that asks for it, and sends
+// nothing in the clear in its place.
+TEST(a_client_without_tls_refuses_to_connect_in_the_clear) {
+    if (built_with_tls()) check::skip("this build of the client has TLS");
+    Config config("127.0.0.1", 1, "test", PASSWORD);
+    config.tls = Tls{};
+    DbError e = REFUSED(Connection, config);
+    CHECK(contains(e.message(), "built without OpenSSL"));
+}
+
+#if HOIE_DATABASE_TEST_TLS
+namespace {
+/// The version a TLS handshake with the server agreed on, for a peer that
+/// offers nothing newer than `newest`; none if the handshake failed.
+std::optional<std::string> handshake(std::uint16_t port, int newest) {
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
+    SSL_CTX_load_verify_locations(context.get(), harness::fixture("ca.pem").c_str(), nullptr);
+    SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+    SSL_CTX_set_max_proto_version(context.get(), newest);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    if (getaddrinfo("127.0.0.1", std::to_string(port).c_str(), &hints, &found) != 0) check::fail("cannot resolve 127.0.0.1");
+    int fd = ::socket(found->ai_family, found->ai_socktype, found->ai_protocol);
+    bool connected = fd >= 0 && ::connect(fd, found->ai_addr, found->ai_addrlen) == 0;
+    freeaddrinfo(found);
+    if (!connected) {
+        if (fd >= 0) ::close(fd);
+        check::fail("cannot connect to the server");
+    }
+    std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context.get()), &SSL_free);
+    SSL_set_fd(ssl.get(), fd);
+    SSL_set_tlsext_host_name(ssl.get(), "localhost");
+    SSL_set1_host(ssl.get(), "localhost");
+    std::optional<std::string> version;
+    if (SSL_connect(ssl.get()) == 1) {
+        version = SSL_get_version(ssl.get());
+        SSL_shutdown(ssl.get());
+    }
+    ERR_clear_error();
+    ssl.reset();
+    ::close(fd);
+    return version;
+}
+}  // namespace
+
+// The server speaks TLS 1.3 and nothing older.
+TEST(a_peer_limited_to_tls_1_2_is_refused) {
+    harness::Server& to = required();
+    CHECK(!handshake(to.port(), TLS1_2_VERSION));
+    // The same peer without the limit is served: it was the version.
+    CHECK(handshake(to.port(), TLS1_3_VERSION) == std::optional<std::string>("TLSv1.3"));
+}
+#endif
+
+int main(int argc, char** argv) {
+    int status = check::run(argc, argv);
+    try {
+        harness::stop_all();
+    } catch (const std::exception& e) {
+        std::cout << "stopping the servers failed: " << e.what() << std::endl;
+        if (status != 1) status = 1;
+    }
+    return status;
+}

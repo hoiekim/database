@@ -1,0 +1,3 @@
+# Build directories: `cmake -B build`, and any other under build/.
+/build/
+/build-*/

@@ -1,0 +1,22 @@
+[package]
+name = "hoie-database-c"
+description = "The library of the database held in the application's process, for C and every language that calls C: Go, C#, Swift and C++"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A shared library for the languages that load one at run time (C#, Java
+# by its own glue, Swift and C on a system that has it installed), and a
+# static one for those that link it in (Go, and C or C++ built with it).
+# Its name is not `hoie_database`, which is the server crate's.
+[lib]
+name = "hoie_database_embedded"
+crate-type = ["cdylib", "staticlib"]
+doctest = false
+
+[dependencies]
+hoie-database-frames.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

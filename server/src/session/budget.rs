@@ -96,7 +96,7 @@ fn trim_soon() {
     let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + every;
     let last = LAST.load(Ordering::Relaxed);
     if now >= last + every && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        tokio::task::spawn_blocking(crate::memory::trim);
+        crate::spawn_blocking(crate::memory::trim);
     }
 }
 

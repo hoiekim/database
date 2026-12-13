@@ -52,6 +52,19 @@ impl Directory {
         Database(Mutex::new(here.as_ref().map(Embedded::local_admin).ok_or_else(closed)))
     }
 
+    /// `Embedded::tend`: what the engine's threads do elsewhere, done
+    /// here between requests, since WebAssembly has no threads.
+    #[cfg(target_family = "wasm")]
+    pub fn tend(&self) {
+        // Only while nobody is opening or closing the directory: then
+        // it is tended at the next request.
+        if let Ok(here) = self.0.try_read() {
+            if let Some(here) = here.as_ref() {
+                here.tend();
+            }
+        }
+    }
+
     /// Writes a last checkpoint, as `Embedded::close` does, and makes no
     /// more databases. The files are let go of once every `Database` and
     /// `Connection` made from this has been let go of as well.

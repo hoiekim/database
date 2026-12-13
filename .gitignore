@@ -4,3 +4,6 @@ __pycache__/
 /CLAUDE.md
 /CLAUDE.local.md
 /GEMINI.md
+# SwiftPM's build and state, for Package.swift at the root.
+/.build/
+/.swiftpm/

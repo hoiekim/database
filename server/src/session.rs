@@ -299,6 +299,7 @@ pub(crate) fn in_place<T>(f: impl FnOnce() -> T) -> T {
 
 fn run_in_place(run: &mut dyn FnMut()) {
     match tokio::runtime::Handle::try_current() {
+        #[cfg(not(target_family = "wasm"))]
         Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
         _ => run(),
     }
@@ -1100,12 +1101,22 @@ async fn durable(db: &As, version: u64) -> DbResult<()> {
         // are first moved to another, or they would wait for every sync
         // and each commit would take a sync of its own. The move is made
         // while the sync runs, when the CPU would otherwise be idle.
-        let runtime = tokio::runtime::Handle::current();
-        let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
-        let more = if alone { tokio::task::block_in_place(|| db.sync_waiters(1)) } else { db.sync_waiters(1) };
+        #[cfg(not(target_family = "wasm"))]
+        let more = {
+            let runtime = tokio::runtime::Handle::current();
+            let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
+            if alone {
+                tokio::task::block_in_place(|| db.sync_waiters(1))
+            } else {
+                db.sync_waiters(1)
+            }
+        };
+        // One thread, which no connection can be moved off.
+        #[cfg(target_family = "wasm")]
+        let more = db.sync_waiters(1);
         if more {
             let db = db.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 db.sync_waiters(usize::MAX);
             });
         }
@@ -2052,10 +2063,14 @@ impl Session {
         // connection of the application's own may be dropped where there
         // is none.)
         if let Some(txn) = self.txn.take() {
+            #[cfg(not(target_family = "wasm"))]
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => drop(runtime.spawn_blocking(move || drop(txn))),
                 Err(_) => drop(txn),
             }
+            // There is no thread to give it but this one.
+            #[cfg(target_family = "wasm")]
+            drop(txn);
         }
         if self.held.is_empty() {
             return;
@@ -2217,11 +2232,16 @@ impl Session {
                 Ok(vec![Response::Text(report)])
             }
             Admin::RestoreBegin { replace } => {
+                // A restore reads what the connection sends on a thread
+                // of its own, and WebAssembly has no threads.
+                if cfg!(target_family = "wasm") {
+                    return Err(DbError::invalid("a restore is read on a thread of its own, and this build, for WebAssembly, has none: restore with `database restore` from a server on the same directory, or with a native package"));
+                }
                 if self.restore.is_some() {
                     return Err(DbError::invalid("a restore is already under way on this connection"));
                 }
                 let (chunks, mut incoming) = mpsc::channel::<Vec<u8>>(4);
-                let task = tokio::task::spawn_blocking(move || {
+                let task = crate::spawn_blocking(move || {
                     let mut restore = Restore::new(&state.engine, replace);
                     while let Some(chunk) = incoming.blocking_recv() {
                         restore.feed(&chunk).map_err(|e| e.into_db())?;
@@ -2380,7 +2400,7 @@ impl Session {
         }
         let state = self.state.clone();
         let (out, mut chunks) = mpsc::channel::<Vec<u8>>(4);
-        let task = tokio::task::spawn_blocking(move || {
+        let task = crate::spawn_blocking(move || {
             let mut sink = ChunkWriter { out, buffer: Vec::new() };
             let note = |name: &str| state.access.lock().unwrap().note(name);
             dump::dump(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
