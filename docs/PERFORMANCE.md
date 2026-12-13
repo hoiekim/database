@@ -2950,9 +2950,13 @@ the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
 the CPU an operation, the median the guard judges by, where builds of
 the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
 comparison was first run (above); 1.10 on the total CPU, which was 0.99
-to 1.01; and 1.15 on the bulk insert's 99th percentile, the
-most the same code reached in 31 of 32 comparisons (the other, 1.43, on
-a runner where other workloads strayed as far). The full-text search
+to 1.01; and, on the bulk insert's 99th percentile, 1.35 for the
+embedded engine and 1.43 for the server, the most the same code reached
+in a comparison with itself. That tail moves far more than the rate or
+the CPU: most such comparisons kept it within 1.14, but one put the
+embedded engine at 1.35 and another the server at 1.43, its ceiling, so
+a band that covers what the same code does is barely narrower than the
+ceiling there. The full-text search
 and the contended transfer, wider against the base, need no wider band:
 the same code kept the search's rate at 0.96 or more and the transfer's
 CPU at 1.07 or less. A suite's total CPU ratio to
