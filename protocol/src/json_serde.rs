@@ -4,8 +4,9 @@
 //! conversion walks the value once. A `serde_json` object holds its keys
 //! in its own order (sorted, unless `serde_json`'s `preserve_order` feature
 //! is on), so that is the order a value read as one comes back in. Where
-//! some crate turns on `serde_json`'s `arbitrary_precision` feature, a
-//! number too large for an `f64` becomes `null` on the way in.
+//! some crate turns on `serde_json`'s `arbitrary_precision` feature, an
+//! integer outside `i64` and `u64` becomes the nearest `f64` on the way
+//! in, and a number too large for an `f64` becomes `null`.
 
 use crate::error::DbResult;
 use crate::json::{Json, Map, Number};

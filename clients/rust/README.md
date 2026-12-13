@@ -51,8 +51,9 @@ A `serde_json::Value` can then be written where a value is
 other with `From` and `.into()`. Each conversion copies the value once.
 A value read as a `serde_json::Value` has its keys in `serde_json`'s
 order, which is sorted unless its `preserve_order` feature is on. Where
-`serde_json`'s `arbitrary_precision` feature is on, a number too large
-for an `f64` is written as `null`.
+`serde_json`'s `arbitrary_precision` feature is on, an integer outside
+`i64` and `u64` is written as the nearest `f64`, and a number too large
+for an `f64` as `null`.
 
 `docs/CLIENT.md` in the repository describes what each piece means and
 how the things usually said in SQL are said here. The bytes on the wire
