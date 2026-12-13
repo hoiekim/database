@@ -2925,7 +2925,9 @@ to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
 it finds its index merged or not, and the CPU of the transfer all into
 one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
 The router's durable insert on one connection has no limit there, for
-the same disk as the server's. A workload the base's thresholds do not
+the same disk as the server's, and nor has a first connection to a
+cluster: it reports no CPU, and its rate was 0.66 of itself in the first
+run of the comparison, which was of a build against itself. A workload the base's thresholds do not
 name is new, and is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
 means to change it renames it.

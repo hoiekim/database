@@ -208,6 +208,10 @@
       "durable insert (1 connection)": {
         "min_ops_ratio": null,
         "max_cpu_ratio": null
+      },
+      "connect and read a row; in a cluster, of a database asleep in the file its server kept": {
+        "min_ops_ratio": null,
+        "max_cpu_ratio": null
       }
     }
   }
