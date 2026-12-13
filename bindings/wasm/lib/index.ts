@@ -17,7 +17,7 @@
 // application's own thread. README.md has what differs from
 // `@hoie/database`.
 
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
@@ -43,8 +43,12 @@ export async function open(path: string): Promise<Embedded> {
   // log as though it were alone, and lose each other's commits. Without
   // locks on files, this thread keeps to one of its own.
   const at = realpathSync(path);
-  if (held.has(at)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
-  const hold = new Hold(at);
+  // By the directory itself, not its name: a link to it, or its name in
+  // other letter case where names do not tell case apart, is the same.
+  const { dev, ino } = statSync(at, { bigint: true });
+  const key = `${dev}:${ino}`;
+  if (held.has(key)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
+  const hold = new Hold(key);
   try {
     const instance = await Instance.of(at);
     return new Embedded(instance, instance.open(), hold);
@@ -54,22 +58,22 @@ export async function open(path: string): Promise<Embedded> {
   }
 }
 
-/** The directories open on this thread, by their real path. */
+/** The directories open on this thread, by device and inode. */
 const held = new Set<string>();
 
 /** One opening's hold on a directory in `held`. */
 class Hold {
   private holding = true;
 
-  constructor(private readonly at: string) {
-    held.add(at);
+  constructor(private readonly key: string) {
+    held.add(key);
   }
 
   /** Once: a second release would let go of another opening's hold. */
   release(): void {
     if (!this.holding) return;
     this.holding = false;
-    held.delete(this.at);
+    held.delete(this.key);
   }
 }
 
