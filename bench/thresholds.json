@@ -177,6 +177,21 @@
     "min_ops_ratio": 0.80,
     "max_cpu_ratio": 1.25,
     "max_total_cpu_ratio": 1.25,
+    "runner_band": {
+      "min_ops_ratio": 0.90,
+      "max_cpu_ratio": 1.10,
+      "max_total_cpu_ratio": 1.10,
+      "sqlite": {
+        "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+          "max_p99_ratio": 1.15
+        }
+      },
+      "postgres": {
+        "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+          "max_p99_ratio": 1.15
+        }
+      }
+    },
     "sqlite": {
       "session lookup with user (1 connection)": {
         "max_cpu_ratio": null

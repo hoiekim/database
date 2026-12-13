@@ -2941,18 +2941,31 @@ them, and on such a runner the guard failed builds that `main` failed
 too: on one, the server took 14.0 µs a lookup whichever of the two
 builds it was, and 0.90 of Postgres's CPU against a ceiling of 0.87.
 So a rival's limit that breaches while the same figure of the same
-workload passes against the base is put down to the runner: the
-summary lists it under "Breached by the runner, not by this build" and
-marks it `RUNNER`, the job's log warns of it, and the run passes. A
-suite's total CPU ratio to its rival is put down to the runner by the
-target's CPU over the whole run against the base. Nothing else is: a
-breach fails where the base breached too, where it held no such figure
-(a run with no base, a workload new to it, a limit of null there), and
+workload, against the base, is within the runner's band is put down to
+the runner: the summary lists it under "Breached by the runner, not by
+this build" and marks it `RUNNER`, each with the figure against the base
+and the band, the job's log warns of it, and the run passes. The band
+(`runner_band` in `against_base`) is what identical builds differ by on
+the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
+the CPU an operation, the median the guard judges by, where builds of
+the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
+comparison was first run (above); 1.10 on the total CPU, which was 0.99
+to 1.01; and 1.15 on the bulk insert's 99th percentile, the
+most the same code reached in 31 of 32 comparisons (the other, 1.43, on
+a runner where other workloads strayed as far). The full-text search
+and the contended transfer, wider against the base, need no wider band:
+the same code kept the search's rate at 0.96 or more and the transfer's
+CPU at 1.07 or less. A suite's total CPU ratio to
+its rival is put down to the runner by the target's CPU over the whole
+run against the base. Nothing else is: a breach fails where the figure
+against the base is outside the band, though within the base's own
+limits (listed under "Breached, and not by the runner alone"), where it
+breached, where the base held no such figure or has no band for it (a
+run with no base, a workload new to it, a limit of null there), and
 always for idle and peak memory and disk, which are this build's own
-and no ratio to anything. What that gives up is a drift slow enough to
-pass each release against the one before while it wears down the lead
-over a rival: that is reported and not failed, and the night's runs
-show it.
+and no ratio to anything. What that gives up is a drift of no more than
+the band each release, wearing down the lead over a rival: that is
+reported and not failed, and the night's runs show it.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with

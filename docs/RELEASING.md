@@ -88,8 +88,9 @@ The pull request is also the one the benchmark regression guard runs on
 that one is labelled `bench`, and against the last release, built from
 its tag beside it. A breach that fails it is of something merged since
 the last release; the nightly runs on `main` say which night it came in.
-A breach of a rival's limit whose figure passes against the last
-release is listed as the runner's, and does not fail it
+A breach of a rival's limit whose figure against the last release is
+within the runner's band, what identical builds differ by on CI, is
+listed as the runner's, and does not fail it
 (`docs/PERFORMANCE.md`, "Running it").
 
 ## After the merge
