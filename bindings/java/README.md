@@ -16,6 +16,9 @@ it is answered. Java 17 or later.
 </dependency>
 ```
 
+It is not on Maven Central yet. Until it is, build it from this
+repository, as "Building and testing" below says.
+
 ```java
 import io.github.hoiekim.database.Embedded;
 import io.github.hoiekim.database.client.*;

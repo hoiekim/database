@@ -2232,6 +2232,11 @@ impl Session {
                 Ok(vec![Response::Text(report)])
             }
             Admin::RestoreBegin { replace } => {
+                // A restore reads what the connection sends on a thread
+                // of its own, and WebAssembly has no threads.
+                if cfg!(target_family = "wasm") {
+                    return Err(DbError::invalid("a restore is read on a thread of its own, and this build, for WebAssembly, has none: restore with `database restore` from a server on the same directory, or with a native package"));
+                }
                 if self.restore.is_some() {
                     return Err(DbError::invalid("a restore is already under way on this connection"));
                 }

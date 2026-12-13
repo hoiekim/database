@@ -73,8 +73,7 @@ Raise the version from `X` to `Y` in these files:
 - The `project(... VERSION X ...)` of `clients/cpp/CMakeLists.txt` and
   `bindings/cpp/CMakeLists.txt`.
 - The version in the examples of how to depend on the package, in
-  `clients/java/README.md`, `bindings/java/README.md`,
-  `clients/swift/README.md` and `bindings/swift/README.md`.
+  `clients/java/README.md` and `bindings/java/README.md`.
 
 Then regenerate the five lockfiles rather than editing them:
 
@@ -86,7 +85,7 @@ cargo update --workspace --offline --manifest-path bindings/Cargo.toml
 (cd bindings/wasm && npm install --package-lock-only --ignore-scripts)
 ```
 
-That is 32 files, and in the lockfiles only this repository's own packages
+That is 30 files, and in the lockfiles only this repository's own packages
 change version. `bindings/node` takes the TypeScript client from
 `file:../../clients/typescript`, so its lockfile regenerates before the new
 client is on npm.

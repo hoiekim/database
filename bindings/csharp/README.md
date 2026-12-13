@@ -12,6 +12,9 @@ transactions and answers, and a commit on disk before it is answered.
 dotnet add package Hoie.Database
 ```
 
+It is not on NuGet yet. Until it is, build it from this repository, as
+"Building and testing" below says.
+
 ```cs
 using Hoie.Database;
 using Hoie.Database.Client;

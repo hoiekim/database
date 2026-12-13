@@ -13,6 +13,9 @@ answered. Node 20 or later; an ES module.
 npm install @hoie/database-wasm
 ```
 
+It is not on npm yet. Until it is, build it from this repository, as
+"Building and testing" below says.
+
 ```ts
 import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database-wasm";
 
@@ -38,7 +41,11 @@ server; this one says what differs from that package.
 - **The directory is not held against another process.** WebAssembly
   has no locks on files, so a second process, or a server, could open
   the directory while this one holds it, and the two would spoil it.
-  Keep to one, as `@hoie/database` makes you.
+  Keep to one, as `@hoie/database` makes you. Within the process, a
+  directory open already is refused, as there.
+- **A restore is refused.** The server reads a restore on a thread of
+  its own, and the module has none: restore with `database restore` from
+  a server on the directory, or with `@hoie/database`.
 - **It runs on the application's thread.** The module has no threads:
   a request is answered while the client waits for it, and the event
   loop waits too. A request that waits, for a named lock or for its

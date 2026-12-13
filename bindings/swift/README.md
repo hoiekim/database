@@ -11,7 +11,7 @@ disk before it is answered. Swift 5.9 or later, on Linux and macOS.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/hoiekim/database", from: "0.1.7"),
+    .package(url: "https://github.com/hoiekim/database", branch: "main"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -19,6 +19,10 @@ targets: [
     ]),
 ]
 ```
+
+SwiftPM takes a version from a tag that is a bare version, and the
+repository has none with `Package.swift` in it yet: until it has,
+depend on a branch, or on a revision with `revision:`.
 
 ```swift
 import HoieDatabase

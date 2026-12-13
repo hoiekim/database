@@ -39,6 +39,10 @@ import (
 // MaxScale is the most digits a decimal keeps after the point.
 const MaxScale = 30
 
+// maxDigits is the most digits a decimal read from text keeps, before and
+// after the point together.
+const maxDigits = 37
+
 // ------------------------------------------------------------------ UUID
 
 // UUID is a uuid, its 16 bytes in the order they are printed.
@@ -133,18 +137,18 @@ func decimalOf(mantissa *big.Int, scale uint8) Decimal {
 }
 
 // ParseDecimal reads a decimal written as digits with an optional sign,
-// point and exponent: "-12345.67", "0.000001", "1E+3". It is refused if
-// it has more than MaxScale digits after the point, or more digits than
-// 127 bits hold.
+// point and exponent: "-12345.67", "0.000001", "1E+3", as
+// protocol/src/decimal.rs does. Digits after the point beyond what a
+// decimal keeps (37 digits in all, at most MaxScale after the point) are
+// rounded away, halves away from zero; a whole part beyond 127 bits is
+// refused.
 func ParseDecimal(text string) (Decimal, error) {
-	bad := func(why string) (Decimal, error) {
-		return Decimal{}, fmt.Errorf("%q %s", text, why)
+	s := strings.TrimSpace(text)
+	tooLarge := func() (Decimal, error) {
+		return Decimal{}, fmt.Errorf("%s is beyond what a decimal holds", s)
 	}
-	s := text
-	negative := false
-	if s != "" && (s[0] == '-' || s[0] == '+') {
-		negative = s[0] == '-'
-		s = s[1:]
+	notOne := func() (Decimal, error) {
+		return Decimal{}, fmt.Errorf("%q is not a decimal", text)
 	}
 	exponent := int64(0)
 	if e := strings.IndexAny(s, "eE"); e >= 0 {
@@ -152,55 +156,68 @@ func ParseDecimal(text string) (Decimal, error) {
 		s = s[:e]
 		digits := strings.TrimLeft(power, "+-")
 		if digits == "" || strings.Trim(digits, "0123456789") != "" || len(power)-len(digits) > 1 {
-			return bad("is not a decimal")
+			return notOne()
 		}
-		parsed, err := strconv.ParseInt(power, 10, 64)
+		// An exponent is one that 32 bits hold, as there.
+		parsed, err := strconv.ParseInt(power, 10, 32)
 		if err != nil {
-			// Beyond what an int64 counts: far more digits than a
-			// decimal holds, or than its scale allows.
-			parsed = math.MaxInt64
-			if power[0] == '-' {
-				parsed = math.MinInt64
-			}
+			return notOne()
 		}
 		exponent = parsed
 	}
+	negative := false
+	if s != "" && (s[0] == '-' || s[0] == '+') {
+		negative = s[0] == '-'
+		s = s[1:]
+	}
 	whole, fraction, _ := strings.Cut(s, ".")
-	digits := whole + fraction
-	if digits == "" || strings.Trim(digits, "0123456789") != "" {
-		return bad("is not a decimal")
+	if whole+fraction == "" || strings.Trim(whole+fraction, "0123456789") != "" {
+		return notOne()
 	}
-	// The scale is the digits after the point less the exponent. An
-	// exponent past these bounds gives a scale over MaxScale, or for a
-	// mantissa other than zero more digits than a decimal holds, as the
-	// bound itself does: held to them, the subtraction cannot overflow.
-	exponent = min(max(exponent, -100), int64(len(fraction))+100)
-	scale := int64(len(fraction)) - exponent
-	if scale > MaxScale {
-		return bad(fmt.Sprintf("has more than %d digits after the point", MaxScale))
+	// Room after the point: 37 digits in all, at most MaxScale of them there.
+	room := min(max(0, maxDigits-len(strings.TrimLeft(whole, "0"))), MaxScale)
+	roundUp := false
+	if len(fraction) > room {
+		roundUp = fraction[room] >= '5'
+		fraction = fraction[:room]
 	}
-	significant := strings.TrimLeft(digits, "0")
-	if significant == "" {
-		return Decimal{scale: uint8(max(scale, 0))}, nil
-	}
-	// 2^127 has 39 digits. Counted before the power of ten is made,
-	// which for a large exponent takes long.
-	if scale < 0 && int64(len(significant)) > 39+scale {
-		return bad("has more digits than a decimal can hold")
-	}
+	significant := strings.TrimLeft(whole+fraction, "0")
+	// 2^127 has 39 digits.
 	if len(significant) > 39 {
-		return bad("has more digits than a decimal can hold")
+		return tooLarge()
 	}
-	mantissa, _ := new(big.Int).SetString(significant, 10)
+	mantissa, _ := new(big.Int).SetString("0"+significant, 10)
+	if roundUp {
+		mantissa.Add(mantissa, big.NewInt(1))
+	}
+	scale := int64(len(fraction)) - exponent
 	if scale < 0 {
+		// 10^38 is the largest power of ten 127 bits hold.
+		if -scale > 38 {
+			return tooLarge()
+		}
 		mantissa.Mul(mantissa, new(big.Int).Exp(big.NewInt(10), big.NewInt(-scale), nil))
 		scale = 0
 	}
+	if mantissa.Cmp(i128Max) > 0 || scale > 255 {
+		return tooLarge()
+	}
+	if scale > MaxScale {
+		// Rounded to MaxScale digits, halves away from zero.
+		if excess := scale - MaxScale; excess > 38 {
+			mantissa.SetInt64(0)
+		} else {
+			divisor := new(big.Int).Exp(big.NewInt(10), big.NewInt(excess), nil)
+			quotient, remainder := new(big.Int).QuoRem(mantissa, divisor, new(big.Int))
+			if remainder.Lsh(remainder, 1).Cmp(divisor) >= 0 {
+				quotient.Add(quotient, big.NewInt(1))
+			}
+			mantissa = quotient
+		}
+		scale = MaxScale
+	}
 	if negative {
 		mantissa.Neg(mantissa)
-	}
-	if mantissa.Cmp(i128Max) > 0 || mantissa.Cmp(i128Min) <= 0 {
-		return bad("has more digits than a decimal can hold")
 	}
 	return decimalOf(mantissa, uint8(scale)), nil
 }

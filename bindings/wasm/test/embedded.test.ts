@@ -103,6 +103,37 @@ test("what was committed is there when the directory is opened again", async (t)
   }
 });
 
+test("one directory is opened once in a process until it is closed", async (t) => {
+  const path = directory(t);
+  const here = await open(path);
+  const db = await here.database("shop");
+  await db.createTable(accounts());
+  await code(ErrorCode.Unavailable, open(path));
+  await code(ErrorCode.Unavailable, open(join(path, "..", "data")));
+  await here.close();
+  await here.close();
+  const again = await open(path);
+  try {
+    assert.deepEqual(await balances(await again.database("shop")), []);
+  } finally {
+    await again.close();
+  }
+});
+
+test("a restore is refused, and the directory goes on", async (t) => {
+  const here = await open(directory(t));
+  try {
+    const db = await here.database("shop");
+    await db.createTable(accounts());
+    const refused = await code(ErrorCode.InvalidRequest, (await here.admin()).admin.restore(new Uint8Array([1, 2, 3])));
+    assert.match(refused.message, /database restore/);
+    await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+    assert.deepEqual(await balances(db), [10]);
+  } finally {
+    await here.close();
+  }
+});
+
 test("closing the directory ends the clients made from it", async (t) => {
   const here = await open(directory(t));
   const db = await here.database("shop");
