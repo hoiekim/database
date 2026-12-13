@@ -206,8 +206,10 @@ test("a directory whose storage is full is opened, and read, each time", async (
     }
     allowGrowth(when !== "grown");
     try {
-      // Opened twice: what the first left behind does not refuse the second.
-      for (let opening = 0; opening < 2; opening++) {
+      const files = readdirSync(join(root, "data")).length;
+      // Opened again and again: what one left behind does not refuse the
+      // next, nor pile up.
+      for (let opening = 0; opening < 4; opening++) {
         const { port1, port2 } = new MessageChannel();
         serve(port1 as unknown as Port, { ...host(root), root: async () => new Full(root) });
         const peer = port2 as unknown as Peer;
@@ -222,6 +224,7 @@ test("a directory whose storage is full is opened, and read, each time", async (
           await full.close().catch(() => undefined);
           peer.terminate();
         }
+        assert.ok(readdirSync(join(root, "data")).length <= files + 1, `${when}: files left after opening ${opening + 1}`);
       }
     } finally {
       allowGrowth(true);

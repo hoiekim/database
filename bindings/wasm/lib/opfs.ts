@@ -134,6 +134,8 @@ export class OpfsStore implements Store {
   private readonly slots = new Map<number, Slot>();
   /** The slots free to be taken. */
   private readonly free: Slot[] = [];
+  /** Free slots that could not be brought to their size for want of room: tried again before any is made. */
+  private readonly stunted: Slot[] = [];
   /** The number of the last header written. */
   private written = 0n;
   /** More slots being made. */
@@ -180,6 +182,7 @@ export class OpfsStore implements Store {
           try {
             if (slot.handle.getSize() !== DATA) slot.handle.truncate(DATA);
           } catch {
+            store.stunted.push(slot);
             continue;
           }
           store.free.push(slot);
@@ -256,6 +259,12 @@ export class OpfsStore implements Store {
 
   private async make(): Promise<void> {
     try {
+      // Those left short first, so that a directory opened while there is
+      // no room makes no more files than it had.
+      while (this.stunted.length > 0) {
+        this.stunted[0]!.handle.truncate(DATA);
+        this.free.push(this.stunted.shift()!);
+      }
       let next = Math.max(0, ...this.slots.keys()) + 1;
       // Made beyond the fewest, so that a few made between calls keep up.
       const made = this.fewest() + FEWEST_FREE;
