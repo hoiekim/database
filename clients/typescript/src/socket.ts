@@ -35,12 +35,12 @@ export function tlsContext(how: Tls): SecureContext {
   }
 }
 
-/** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
 /** The context as the rest of the client holds it, which is `tls.SecureContext` unnamed. */
 function opaque(context: tls.SecureContext): SecureContext {
   return context as unknown as SecureContext;
 }
 
+/** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
 function secure(socket: net.Socket, config: Config, how: Tls, context: SecureContext): Promise<tls.TLSSocket> {
   const where = `${config.host}:${config.port}`;
   const name = how.name ?? config.host.replace(/^\[|\]$/g, "");
