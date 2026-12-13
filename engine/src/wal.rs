@@ -391,6 +391,11 @@ impl Wal {
                 (tail.file.clone(), tail.appended)
             };
             let result = if self.sync { file.sync() } else { Ok(()) };
+            // A deliberate wait on every sync of the log, time without CPU,
+            // to see the benchmark guard fail it. Not for merging.
+            if self.sync {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             drop(syncing);
             self.syncs.fetch_add(1, Ordering::Relaxed);
             synced = self.synced();
