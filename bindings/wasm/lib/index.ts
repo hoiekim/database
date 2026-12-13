@@ -17,8 +17,9 @@
 // application's own thread. README.md has what differs from
 // `@hoie/database`.
 
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { threadId } from "node:worker_threads";
 
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
@@ -32,43 +33,105 @@ export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "l
 /**
  * Opens the databases of the directory at `path`, creating it if it is
  * not there and recovering each database, as a server does when it
- * starts. Opened again in this process before it is closed, it is
- * refused. One process is to hold a directory at a time: WebAssembly has
- * no locks on files, so it is not held against another process, as
- * `@hoie/database` holds it.
+ * starts. A directory that this package holds open already, in this
+ * process, a worker of it or another process, is refused, by the file
+ * `LOCK.wasm` in it. It is not held against a server or `@hoie/database`:
+ * WebAssembly has no locks on files, and they lock another way.
  */
 export async function open(path: string): Promise<Embedded> {
   const at = resolve(path);
+  mkdirSync(at, { recursive: true });
   // Two instances of the module on one directory would each write its
-  // log as though it were alone, and lose each other's commits. Without
-  // locks on files, this process keeps to one of its own.
-  if (held.has(at)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
-  held.add(at);
+  // log as though it were alone, and lose each other's commits.
+  const hold = take(at);
   try {
-    mkdirSync(at, { recursive: true });
     const instance = await Instance.of(at);
-    return new Embedded(instance, instance.open(), at);
+    return new Embedded(instance, instance.open(), hold);
   } catch (e) {
-    held.delete(at);
+    hold.release();
     throw e;
   }
 }
 
-/** The directories open in this process, by their whole path. */
-const held = new Set<string>();
+/** The file that holds a directory, and what this holder wrote in it. */
+class Hold {
+  private held = true;
+
+  constructor(
+    readonly file: string,
+    private readonly mine: string,
+  ) {}
+
+  /** Once: a second release would take another holder's file. */
+  release(): void {
+    if (!this.held) return;
+    this.held = false;
+    try {
+      if (readFileSync(this.file, "utf8") === this.mine) rmSync(this.file, { force: true });
+    } catch {
+      // Gone already.
+    }
+  }
+}
+
+/**
+ * Holds the directory `at`: creates `LOCK.wasm` there, naming this
+ * process and thread, unless another holds it. A file whose process has
+ * ended is taken over.
+ */
+function take(at: string): Hold {
+  const file = join(at, "LOCK.wasm");
+  const mine = `${process.pid} ${threadId} ${Date.now()}\n`;
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      writeFileSync(file, mine, { flag: "wx" });
+      return new Hold(file, mine);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let holder: string;
+    try {
+      holder = readFileSync(file, "utf8");
+    } catch {
+      continue; // Released meanwhile.
+    }
+    const pid = Number(holder.split(" ")[0]);
+    if (running(pid)) {
+      throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server: ${file} names process ${pid}`);
+    }
+    rmSync(file, { force: true });
+  }
+  throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server: ${file}`);
+}
+
+/** Whether a process of that id is running. */
+function running(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Lets the directory go when its instance of the module is collected
+ * without a close: nothing is left then that could write to it.
+ */
+const unclosed = new FinalizationRegistry<Hold>((hold) => hold.release());
 
 /** The databases of one data directory, open in this process. */
 export class Embedded {
   /** The clients made here, to be closed with the directory, and their databases. */
   private made: { client: WeakRef<Client>; database: number }[] = [];
-  /** Whether the path is still this one's in `held`. */
-  private holding = true;
-
   constructor(
     private readonly instance: Instance,
     private readonly directory: number,
-    private readonly path: string,
-  ) {}
+    private readonly hold: Hold,
+  ) {
+    unclosed.register(instance, hold, this);
+  }
 
   /**
    * A client of the database `name`, as its owner: the database is
@@ -103,9 +166,8 @@ export class Embedded {
     try {
       refused = this.instance.close(this.directory);
     } finally {
-      // Once: the path may be another's by a second close.
-      if (this.holding) held.delete(this.path);
-      this.holding = false;
+      unclosed.unregister(this);
+      this.hold.release();
     }
     if (refused) throw new DbError(refused.code as ErrorCode, refused.message);
   }
