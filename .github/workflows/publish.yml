@@ -1409,6 +1409,7 @@ jobs:
           </Project>
           EOF
           cat > Program.cs <<'EOF'
+          using System;
           using Hoie.Database;
           using Hoie.Database.Client;
 
