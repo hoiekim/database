@@ -445,6 +445,12 @@ public:
     ColumnDef default_random_uuid() const;
     /// An integer column that numbers rows.
     ColumnDef auto_increment() const;
+    /// Keeps the first `bytes` bytes of a large value in its row, for a
+    /// text or bytes column (at most 1,024): `left`, and `substr` or
+    /// `substr_bytes` from the start, are then answered from the row when
+    /// what they ask for lies within those bytes. Given when the column is
+    /// created; the row grows by as much.
+    ColumnDef keep_start(std::uint32_t bytes) const;
 
     const ast::ColumnSpec& spec() const noexcept { return spec_; }
 
@@ -472,6 +478,19 @@ public:
     /// Makes this a full-text index over the given text expressions, each
     /// with the weight a match in it counts for.
     IndexDef full_text(TextConfig config, std::vector<std::pair<Expr, double>> fields) const;
+    /// Makes this a summary index: one entry per distinct value of its
+    /// keys (a group), holding `totals` of the rows under it that pass its
+    /// filter, kept by every write. A query that names it reads one row
+    /// per group, whose columns are the keys under `names`, then each
+    /// total under its own name. A total is `count()`, `count(x)`,
+    /// `sum(x)`, `min(x)` or `max(x)`, each with an optional `.filter(..)`:
+    ///
+    ///     IndexDef("orders_by_customer")
+    ///         .on({"customer"})
+    ///         .summary({"customer"}, {{"count", count()},
+    ///                                 {"unpaid", count().filter(col("paid").eq(false))},
+    ///                                 {"total", sum(col("amount"))}})
+    IndexDef summary(std::vector<std::string> names, std::vector<std::pair<std::string, Expr>> totals) const;
 
     const ast::IndexSpec& spec() const noexcept { return spec_; }
 

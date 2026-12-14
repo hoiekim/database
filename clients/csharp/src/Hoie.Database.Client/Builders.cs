@@ -745,6 +745,15 @@ public sealed class ColumnDef
 
     /// <summary>An integer column that numbers rows.</summary>
     public ColumnDef AutoIncrement() => new(Spec with { AutoIncrement = true });
+
+    /// <summary>
+    /// Keeps the first <paramref name="bytes"/> bytes of a large value in its
+    /// row, for a text or bytes column (at most 1,024): <c>Left</c>, and
+    /// <c>Substr</c> or <c>SubstrBytes</c> from the start, are then answered
+    /// from the row when what they ask for lies within those bytes. Given
+    /// when the column is created; the row grows by as much.
+    /// </summary>
+    public ColumnDef KeepStart(uint bytes) => new(Spec with { KeepStart = bytes });
 }
 
 public sealed class IndexDef
@@ -789,6 +798,29 @@ public sealed class IndexDef
     {
         ArgumentNullException.ThrowIfNull(fields);
         return new(Spec with { Kind = new IndexKind.FullText(config, fields.Select(f => new FullTextField(Expr.NodeOf(f.Expr), f.Weight)).ToArray()) });
+    }
+
+    /// <summary>
+    /// Makes this a summary index: one entry per distinct value of its keys
+    /// (a group), holding <paramref name="totals"/> of the rows under it that
+    /// pass its filter, kept by every write. A query that names it reads one
+    /// row per group, whose columns are the keys under <paramref name="names"/>,
+    /// then each total under its own name. A total is <c>Count()</c>,
+    /// <c>Sum(x)</c>, <c>Min(x)</c> or <c>Max(x)</c>, each with an optional
+    /// <c>.Filter(..)</c>.
+    /// </summary>
+    /// <example>
+    /// <code>
+    /// new IndexDef("orders_by_customer")
+    ///     .On(["customer"])
+    ///     .Summary(["customer"], [("count", Count()), ("unpaid", Count().Filter(Col("paid").Eq(false))), ("total", Sum(Col("amount")))])
+    /// </code>
+    /// </example>
+    public IndexDef Summary(IEnumerable<string> names, IEnumerable<(string Name, object? Total)> totals)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+        ArgumentNullException.ThrowIfNull(totals);
+        return new(Spec with { Kind = new IndexKind.Summary(names.ToArray(), totals.Select(t => new TotalSpec(t.Name, Expr.NodeOf(t.Total))).ToArray()) });
     }
 }
 

@@ -91,6 +91,84 @@ final class SchemaTests: IntegrationCase {
     }
 }
 
+final class SummaryIndexTests: IntegrationCase {
+    /// Summary indexes: made with a table and on one, described, kept by
+    /// every write.
+    func testMadeWithATableAndOnOneDescribedKeptByEveryWrite() throws {
+        // With its table: the index of the golden vector, which the Rust
+        // client builds to the same bytes (`BuilderTests.swift`).
+        let table = TableDef("orders")
+            .column(ColumnDef("id", .int))
+            .column(ColumnDef("customer", .text))
+            .column(ColumnDef("tags", .list(.text)).defaultValue([Value]()))
+            .column(ColumnDef("amount", .int))
+            .column(ColumnDef("paid", .bool).defaultValue(false))
+            .column(ColumnDef("note", .text).nullable().keepStart(64))
+            .primaryKey(["id"])
+            .index(ordersByTag())
+        try db.createTable(table)
+        XCTAssertEqual(try db.describeTable("orders"), table.spec)
+
+        func add(_ id: Int, _ customer: String, _ tags: [String], _ amount: Int, paid: Bool = false) throws {
+            _ = try db.insert(Insert.into("orders").set("id", id).set("customer", customer).set("tags", tags).set("amount", amount).set("paid", paid))
+        }
+        try add(1, "ann", ["a", "b"], 10)
+        try add(2, "ann", ["a"], 5, paid: true)
+        try add(3, "bob", ["b"], 7)
+        try add(4, "bob", [], 3) // under no tag: in no group of `orders_by_tag`
+        try add(5, "ann", ["a"], -1) // left out by the index's filter
+
+        // On a table that exists, and has rows: they are counted at once.
+        let byCustomer = IndexDef("orders_by_customer").on(["customer"]).summary(["customer"], [("count", count()), ("total", sum(col("amount")))])
+        try db.createIndex("orders", byCustomer)
+        try db.createIndexIfNotExists("orders", byCustomer)
+        let described = try XCTUnwrap(try db.describeTable("orders"))
+        XCTAssertEqual(described.indexes, [ordersByTag().spec, byCustomer.spec])
+        XCTAssertEqual(described.column(named: "note")?.keepStart, 64)
+
+        func groups(_ index: String, _ range: KeyRange) throws -> [[String: Value]] {
+            return try db.query(Query.table("orders").index(index, range)).dictionaries()
+        }
+        func ann(_ name: String, _ rows: Int64, _ unpaid: Int64, _ total: Int64, _ least: Int64, _ most: Int64) -> [String: Value] {
+            return [
+                "customer": .text("ann"),
+                "tag": .text(name),
+                "count": .int(rows),
+                "unpaid": .int(unpaid),
+                "total": .int(total),
+                "least": .int(least),
+                "most": .int(most),
+            ]
+        }
+        func customer(_ name: String, _ rows: Int64, _ total: Int64) -> [String: Value] {
+            return ["customer": .text(name), "count": .int(rows), "total": .int(total)]
+        }
+        XCTAssertEqual(try groups("orders_by_tag", KeyRange.eq(["ann"])), [ann("a", 2, 1, 15, 5, 10), ann("b", 1, 1, 10, 10, 10)])
+        var bob = ann("b", 1, 1, 7, 7, 7)
+        bob["customer"] = .text("bob")
+        XCTAssertEqual(try groups("orders_by_tag", KeyRange.eq(["bob"])), [bob])
+        XCTAssertEqual(try groups("orders_by_customer", KeyRange.all()), [customer("ann", 3, 14), customer("bob", 2, 10)])
+
+        // An update moves a row between groups and changes its totals.
+        _ = try db.update(Update.table("orders").key([2]).set("amount", 20).set("tags", ["b"] as [String]))
+        XCTAssertEqual(try groups("orders_by_tag", KeyRange.eq(["ann"])), [ann("a", 1, 1, 10, 10, 10), ann("b", 2, 1, 30, 10, 20)])
+        _ = try db.update(Update.table("orders").key([1]).set("paid", true))
+        XCTAssertEqual(try groups("orders_by_tag", KeyRange.eq(["ann"])), [ann("a", 1, 0, 10, 10, 10), ann("b", 2, 0, 30, 10, 20)])
+        // A delete takes a row out, and a group with no rows left goes.
+        _ = try db.delete(Delete.from("orders").key([1]))
+        XCTAssertEqual(try groups("orders_by_tag", KeyRange.eq(["ann"])), [ann("b", 1, 0, 20, 20, 20)])
+        XCTAssertEqual(try groups("orders_by_customer", KeyRange.all()), [customer("ann", 2, 19), customer("bob", 2, 10)])
+        // The rows of a summary are filtered and ordered as any table's.
+        let busiest = try db.query(
+            Query.table("orders").index("orders_by_customer", KeyRange.all()).filter(col("total").gt(15)).orderBy(col("total").desc())
+        )
+        XCTAssertEqual(busiest.column("customer"), [.text("ann")])
+
+        try db.dropIndex("orders", "orders_by_customer")
+        XCTAssertEqual(try db.describeTable("orders")?.indexes, [ordersByTag().spec])
+    }
+}
+
 final class ValuesTests: IntegrationCase {
     func testEveryKindOfValueComesBackAsItWent() throws {
         try db.createTable(

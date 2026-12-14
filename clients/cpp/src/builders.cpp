@@ -955,6 +955,12 @@ ColumnDef ColumnDef::auto_increment() const {
     return ColumnDef(std::move(spec));
 }
 
+ColumnDef ColumnDef::keep_start(std::uint32_t bytes) const {
+    ast::ColumnSpec spec = spec_;
+    spec.keep_start = bytes;
+    return ColumnDef(std::move(spec));
+}
+
 IndexDef::IndexDef(std::string_view name) {
     spec_.name = std::string(name);
 }
@@ -1004,6 +1010,19 @@ IndexDef IndexDef::full_text(TextConfig config, std::vector<std::pair<Expr, doub
     for (const auto& [expr, weight] : fields) {
         spec.text_fields.push_back(ast::TextField{expr.node(), weight});
     }
+    spec.summary.reset();
+    return IndexDef(std::move(spec));
+}
+
+IndexDef IndexDef::summary(std::vector<std::string> names, std::vector<std::pair<std::string, Expr>> totals) const {
+    ast::IndexSpec spec = spec_;
+    spec.text_config.reset();
+    spec.text_fields.clear();
+    ast::Summary summary{std::move(names), {}};
+    for (auto& [name, expr] : totals) {
+        summary.totals.push_back(ast::Total{std::move(name), expr.node()});
+    }
+    spec.summary = std::move(summary);
     return IndexDef(std::move(spec));
 }
 

@@ -238,8 +238,8 @@ final class Server: Backend {
     }
 
     /// Runs `database role <arguments>` against this server: this client
-    /// greets with a protocol version that has no request to make a role
-    /// or grant it anything. `password` is the new role's, for `create`.
+    /// does not send the requests that make a role or grant it anything.
+    /// `password` is the new role's, for `create`.
     func role(_ arguments: [String], password: String = "") throws {
         var environment = self.environment()
         environment["DATABASE_PASSWORD"] = password

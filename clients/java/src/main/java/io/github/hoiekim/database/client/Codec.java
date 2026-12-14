@@ -42,8 +42,10 @@ import io.github.hoiekim.database.client.Ast.Rank;
 import io.github.hoiekim.database.client.Ast.Search;
 import io.github.hoiekim.database.client.Ast.Select;
 import io.github.hoiekim.database.client.Ast.Subquery;
+import io.github.hoiekim.database.client.Ast.Summary;
 import io.github.hoiekim.database.client.Ast.TableSpec;
 import io.github.hoiekim.database.client.Ast.TextField;
+import io.github.hoiekim.database.client.Ast.Total;
 import io.github.hoiekim.database.client.Ast.UpdateSpec;
 import io.github.hoiekim.database.client.Ast.Walk;
 import java.math.BigDecimal;
@@ -85,7 +87,7 @@ final class Codec {
     private Codec() {}
 
     /** The version of the protocol this client speaks. */
-    static final int PROTOCOL_VERSION = 2;
+    static final int PROTOCOL_VERSION = 10;
     /** The largest frame either side accepts. */
     static final int MAX_FRAME = 256 * 1024 * 1024;
     /**
@@ -1136,12 +1138,31 @@ final class Codec {
 
     // ------------------------------------------------------------------ schema
 
+    /** In a column's last byte: it numbers rows. */
+    private static final int COLUMN_AUTO_INCREMENT = 1;
+    /** In a column's last byte: a {@code keepStart} follows. */
+    private static final int COLUMN_KEEP_START = 2;
+
+    /**
+     * A column ends in a byte of flags (from version 5): bit 0 is
+     * {@code autoIncrement}, bit 1 a {@code keepStart} that follows as a
+     * varint. A column without {@code keepStart} is the byte it was in
+     * version 2, 0 or 1.
+     */
     static void putColumn(Writer w, ColumnSpec c) {
         w.text(c.name());
         putType(w, c.type());
         w.flag(c.nullable());
         putOptExpr(w, c.defaultValue());
-        w.flag(c.autoIncrement());
+        long keepStart = c.keepStart();
+        if (keepStart < 0 || keepStart > 0xFFFF_FFFFL) {
+            throw new IllegalArgumentException("keepStart must be a whole number of bytes from 0 to " + 0xFFFF_FFFFL
+                    + ": " + keepStart);
+        }
+        w.u8((c.autoIncrement() ? COLUMN_AUTO_INCREMENT : 0) | (keepStart > 0 ? COLUMN_KEEP_START : 0));
+        if (keepStart > 0) {
+            w.varint(keepStart);
+        }
     }
 
     static ColumnSpec getColumn(Reader r) {
@@ -1149,7 +1170,18 @@ final class Codec {
         Type type = getType(r);
         boolean nullable = r.flag();
         ExprNode defaultValue = getOptExpr(r);
-        return new ColumnSpec(name, type, nullable, defaultValue, r.flag());
+        int flags = r.u8();
+        if ((flags & ~(COLUMN_AUTO_INCREMENT | COLUMN_KEEP_START)) != 0) {
+            throw new ProtocolError("a column has a setting this version does not know");
+        }
+        long keepStart = 0;
+        if ((flags & COLUMN_KEEP_START) != 0) {
+            keepStart = r.varintBits();
+            if (keepStart == 0 || Long.compareUnsigned(keepStart, 0xFFFF_FFFFL) > 0) {
+                throw new ProtocolError("a column keeps a start of no length, or of too great a one");
+            }
+        }
+        return new ColumnSpec(name, type, nullable, defaultValue, (flags & COLUMN_AUTO_INCREMENT) != 0, keepStart);
     }
 
     static void putIndex(Writer w, IndexSpec i) {
@@ -1161,7 +1193,14 @@ final class Codec {
         });
         w.flag(i.unique());
         putOptExpr(w, i.filter());
-        if (i.textConfig() == null) {
+        if (i.summary() != null) {
+            w.u8(2);
+            w.texts(i.summary().names());
+            putList(w, i.summary().totals(), (x, total) -> {
+                x.text(total.name());
+                putExpr(x, total.expr());
+            });
+        } else if (i.textConfig() == null) {
             w.u8(0);
         } else {
             w.u8(1);
@@ -1193,6 +1232,14 @@ final class Codec {
                 return new TextField(expr, x.f64());
             });
             return new IndexSpec(name, keys, unique, filter, config, fields);
+        }
+        if (kind == 2) {
+            List<String> names = r.texts();
+            List<Total> totals = getList(r, x -> {
+                String total = x.text();
+                return new Total(total, getExpr(x));
+            });
+            return new IndexSpec(name, keys, unique, filter, null, List.of(), new Summary(names, totals));
         }
         throw new ProtocolError("unknown index kind");
     }

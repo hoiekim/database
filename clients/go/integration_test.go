@@ -47,6 +47,12 @@ func TestIntegration(t *testing.T) {
 	databasetest.Run(t, server(t, ""))
 }
 
+// The summary index the suite makes on a server is the one of the golden
+// vector, which the Rust client builds to the same bytes.
+func TestTheSuitesSummaryIndexIsTheGoldenVectors(t *testing.T) {
+	database.CreateIndexIsVector(t, "ddl.create_index.summary", "orders", databasetest.OrdersByTag(), true)
+}
+
 // frames sends a query on a connection of its own and reads its answer
 // frame by frame.
 func frames(t *testing.T, config database.Config, q database.Query) []database.Frame {

@@ -512,7 +512,12 @@ ast::DeleteSpec delete_from(const Node& d) {
 // ------------------------------------------------------------------ schema
 
 ast::ColumnSpec column_from(const Node& d) {
-    return ast::ColumnSpec{d["name"].text(), type_from(d["type"]), d["nullable"].boolean(), opt_expr_from(d["default"]), d["auto_increment"].boolean()};
+    return ast::ColumnSpec{d["name"].text(),
+                           type_from(d["type"]),
+                           d["nullable"].boolean(),
+                           opt_expr_from(d["default"]),
+                           d["auto_increment"].boolean(),
+                           static_cast<std::uint32_t>(d["keep_start"].unsigned_integer())};
 }
 
 namespace {
@@ -521,7 +526,8 @@ Node column_to(const ast::ColumnSpec& c) {
                    {"type", type_to(c.type)},
                    {"nullable", Node(c.nullable)},
                    {"default", opt_expr_to(c.default_value)},
-                   {"auto_increment", Node(c.auto_increment)}});
+                   {"auto_increment", Node(c.auto_increment)},
+                   {"keep_start", num(c.keep_start)}});
 }
 
 Node index_to(const ast::IndexSpec& i) {
@@ -530,6 +536,11 @@ Node index_to(const ast::IndexSpec& i) {
         Node fields = Node::array();
         for (const ast::TextField& f : i.text_fields) fields.push(object({{"expr", expr_to(*f.expr)}, {"weight_bits", Node(float_to(f.weight))}}));
         kind = object({{"kind", Node("full_text")}, {"config", Node(name_of(TEXT_CONFIGS, *i.text_config))}, {"fields", fields}});
+    }
+    if (i.summary) {
+        Node totals = Node::array();
+        for (const ast::Total& t : i.summary->totals) totals.push(object({{"name", Node(t.name)}, {"expr", expr_to(*t.expr)}}));
+        kind = object({{"kind", Node("summary")}, {"names", strings_to(i.summary->names)}, {"totals", totals}});
     }
     Node keys = Node::array();
     for (const ast::IndexKey& k : i.keys) keys.push(object({{"expr", expr_to(*k.expr)}, {"desc", Node(k.desc)}, {"each", Node(k.each)}}));
@@ -547,6 +558,12 @@ ast::IndexSpec index_from(const Node& d) {
     if (kind["kind"].text() == "full_text") {
         i.text_config = named(TEXT_CONFIGS, kind["config"].text());
         for (const Node& f : kind["fields"].items()) i.text_fields.push_back(ast::TextField{expr_from(f["expr"]), float_from(f["weight_bits"].text())});
+    } else if (kind["kind"].text() == "summary") {
+        ast::Summary summary{strings_from(kind["names"]), {}};
+        for (const Node& t : kind["totals"].items()) summary.totals.push_back(ast::Total{t["name"].text(), expr_from(t["expr"])});
+        i.summary = std::move(summary);
+    } else if (kind["kind"].text() != "ordered") {
+        throw std::runtime_error("unknown index kind " + kind["kind"].text());
     }
     return i;
 }

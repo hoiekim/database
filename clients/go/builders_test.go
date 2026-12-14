@@ -87,12 +87,21 @@ func sampleTable() TableDef {
 		Column(NewColumn("blob", TypeBytes).Nullable()).
 		Column(NewColumn("doc", TypeJSON).Nullable()).
 		Column(NewColumn("account", TypeUUID).Nullable()).
+		Column(NewColumn("body", TypeText).Nullable().KeepStart(256)).
+		Column(NewColumn("note", TypeBytes).KeepStart(1024).Default([]byte{})).
 		PrimaryKey("id").
 		Unique("users_n", "n").
 		Index(NewIndex("users_email").OnExpr(Col("email").Lower()).Unique().Filter(Col("email").IsNotNull())).
 		Index(NewIndex("users_tags").On("id").OnEach(Col("tags")).OnDesc("at")).
 		Index(NewIndex("users_text").On("id").FullText(English, Field(Col("email"), 1.0), Field(Col("doc").JSONText("bio"), 0.4))).
 		Index(NewIndex("users_words").FullText(Simple, Field(Col("email"), 1.0))).
+		Index(NewIndex("users_totals").Summary(nil, Total("count", Count()))).
+		Index(NewIndex("users_by_tag").On("account").OnEach(Col("tags")).Filter(Col("flag").Eq(false)).Summary(
+			[]string{"account", "tag"},
+			Total("count", Count().Filter(Col("email").IsNotNull())),
+			Total("amount", Sum(Col("amount"))),
+			Total("first", Min(Col("n"))),
+			Total("last", Max(Col("at"))))).
 		ForeignKey([]string{"id"}, "accounts", Cascade).
 		ForeignKey([]string{"account"}, "accounts", SetNull).
 		ForeignKeyTo([]string{"email"}, "addresses", []string{"address"}, Restrict).
@@ -403,4 +412,5 @@ func TestSchema(t *testing.T) {
 	sameAs(t, v, "ddl.create_table.small", createTableRequest(NewTable("t").Column(NewColumn("a", TypeInt)).PrimaryKey("a").Spec(), false))
 	sameAs(t, v, "ddl.add_column", addColumnRequest("t", NewColumn("c", TypeJSON).Nullable().Spec(), true))
 	sameAs(t, v, "ddl.create_index", createIndexRequest("t", NewIndex("i").On("a").Spec(), false))
+	sameAs(t, v, "ddl.add_column.keep_start", addColumnRequest("t", NewColumn("body", TypeText).Nullable().KeepStart(200).Spec(), false))
 }

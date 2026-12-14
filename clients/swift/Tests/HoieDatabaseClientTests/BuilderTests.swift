@@ -64,12 +64,27 @@ func sampleTable() -> TableDef {
         .column(ColumnDef("blob", .bytes).nullable())
         .column(ColumnDef("doc", .json).nullable())
         .column(ColumnDef("account", .uuid).nullable())
+        .column(ColumnDef("body", .text).nullable().keepStart(256))
+        .column(ColumnDef("note", .bytes).keepStart(1024).defaultValue(Data()))
         .primaryKey(["id"])
         .unique("users_n", ["n"])
         .index(IndexDef("users_email").onExpr(col("email").lower()).unique().filter(col("email").isNotNull()))
         .index(IndexDef("users_tags").on(["id"]).onEach(col("tags")).onDesc("at"))
         .index(IndexDef("users_text").on(["id"]).fullText(.english, [(col("email"), 1.0), (col("doc").jsonText(["bio"]), 0.4)]))
         .index(IndexDef("users_words").fullText(.simple, [(col("email"), 1.0)]))
+        .index(IndexDef("users_totals").summary([], [("count", count())]))
+        .index(
+            IndexDef("users_by_tag")
+                .on(["account"])
+                .onEach(col("tags"))
+                .filter(col("flag").eq(false))
+                .summary(["account", "tag"], [
+                    ("count", count().filter(col("email").isNotNull())),
+                    ("amount", sum(col("amount"))),
+                    ("first", minOf(col("n"))),
+                    ("last", maxOf(col("at"))),
+                ])
+        )
         .foreignKey(["id"], "accounts", .cascade)
         .foreignKey(["account"], "accounts", .setNull)
         .foreignKeyTo(["email"], "addresses", ["address"], .restrict)
@@ -272,5 +287,7 @@ final class BuilderTests: XCTestCase {
         try same("ddl.create_table.small", .ddl(.createTable(TableDef("t").column(ColumnDef("a", .int)).primaryKey(["a"]).spec, ifNotExists: false)))
         try same("ddl.add_column", .ddl(.addColumn("t", ColumnDef("c", .json).nullable().spec, ifNotExists: true)))
         try same("ddl.create_index", .ddl(.createIndex("t", IndexDef("i").on(["a"]).spec, ifNotExists: false)))
+        try same("ddl.create_index.summary", .ddl(.createIndex("orders", ordersByTag().spec, ifNotExists: true)))
+        try same("ddl.add_column.keep_start", .ddl(.addColumn("t", ColumnDef("body", .text).nullable().keepStart(200).spec, ifNotExists: false)))
     }
 }

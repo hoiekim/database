@@ -10,7 +10,7 @@
 import Foundation
 
 /// The version of the protocol this client speaks.
-public let protocolVersion: UInt32 = 2
+public let protocolVersion: UInt32 = 10
 /// The largest frame either side accepts.
 public let maxFrame: Int = 256 * 1024 * 1024
 /// How deep expressions, queries, lists and list types may nest.
@@ -971,12 +971,30 @@ func getDelete(_ r: Reader) throws -> DeleteSpec {
 
 // MARK: - Schema
 
+/// In a column's last byte: it numbers rows.
+let columnAutoIncrement: UInt8 = 1
+/// In a column's last byte: a `keepStart` follows.
+let columnKeepStart: UInt8 = 2
+
+/// A column ends in a byte of flags (from version 5): bit 0 is
+/// `autoIncrement`, bit 1 a `keepStart` that follows as a varint. A
+/// column without `keepStart` is the byte it was in version 2, 0 or 1.
 func putColumn(_ w: Writer, _ c: ColumnSpec) throws {
     w.text(c.name)
     putType(w, c.type)
     w.flag(c.nullable)
     try putOptExpr(w, c.defaultValue)
-    w.flag(c.autoIncrement)
+    var flags: UInt8 = 0
+    if c.autoIncrement {
+        flags |= columnAutoIncrement
+    }
+    if c.keepStart > 0 {
+        flags |= columnKeepStart
+    }
+    w.u8(flags)
+    if c.keepStart > 0 {
+        w.varint(UInt64(c.keepStart))
+    }
 }
 
 func getColumn(_ r: Reader) throws -> ColumnSpec {
@@ -984,7 +1002,26 @@ func getColumn(_ r: Reader) throws -> ColumnSpec {
     let type = try getType(r)
     let nullable = try r.flag()
     let defaultValue = try getOptExpr(r)
-    return ColumnSpec(name: name, type: type, nullable: nullable, defaultValue: defaultValue, autoIncrement: try r.flag())
+    let flags = try r.u8()
+    guard flags & ~(columnAutoIncrement | columnKeepStart) == 0 else {
+        throw malformed("a column has a setting this version does not know")
+    }
+    var keepStart: UInt32 = 0
+    if flags & columnKeepStart != 0 {
+        let bytes = try r.varint()
+        guard bytes > 0 && bytes <= UInt64(UInt32.max) else {
+            throw malformed("a column keeps a start of no length, or of too great a one")
+        }
+        keepStart = UInt32(bytes)
+    }
+    return ColumnSpec(
+        name: name,
+        type: type,
+        nullable: nullable,
+        defaultValue: defaultValue,
+        autoIncrement: flags & columnAutoIncrement != 0,
+        keepStart: keepStart
+    )
 }
 
 func putIndex(_ w: Writer, _ i: IndexSpec) throws {
@@ -1008,6 +1045,14 @@ func putIndex(_ w: Writer, _ i: IndexSpec) throws {
             try putExpr(w, field.expr)
             w.f64(field.weight)
         }
+    case .summary(let names, let totals):
+        w.u8(2)
+        w.texts(names)
+        w.count(totals.count)
+        for total in totals {
+            w.text(total.name)
+            try putExpr(w, total.expr)
+        }
     }
 }
 
@@ -1020,6 +1065,11 @@ private func getIndexKey(_ r: Reader) throws -> IndexKey {
 private func getTextField(_ r: Reader) throws -> TextField {
     let expr = try getExpr(r)
     return TextField(expr, weight: try r.f64())
+}
+
+private func getSummaryTotal(_ r: Reader) throws -> SummaryTotal {
+    let name = try r.text()
+    return SummaryTotal(name, try getExpr(r))
 }
 
 func getIndex(_ r: Reader) throws -> IndexSpec {
@@ -1036,6 +1086,10 @@ func getIndex(_ r: Reader) throws -> IndexSpec {
         }
         let fields = try getList(r, getTextField)
         return IndexSpec(name: name, keys: keys, unique: unique, filter: filter, kind: .fullText(config, fields: fields))
+    case 2:
+        let names = try r.texts()
+        let totals = try getList(r, getSummaryTotal)
+        return IndexSpec(name: name, keys: keys, unique: unique, filter: filter, kind: .summary(names: names, totals: totals))
     default:
         throw malformed("unknown index kind")
     }

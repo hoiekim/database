@@ -217,6 +217,7 @@ internal static class Describe
         ["nullable"] = c.Nullable,
         ["default"] = Opt(c.Default, Expr),
         ["auto_increment"] = c.AutoIncrement,
+        ["keep_start"] = c.KeepStart,
     };
 
     private static JsonNode Index(IndexSpec i) => new JsonObject
@@ -229,6 +230,7 @@ internal static class Describe
         {
             IndexKind.Ordered => Kind("ordered"),
             IndexKind.FullText f => Kind("full_text", ("config", Snake(f.Config.ToString())), ("fields", Many(f.Fields, field => new JsonObject { ["expr"] = Expr(field.Expr), ["weight_bits"] = Bits(field.Weight) }))),
+            IndexKind.Summary s => Kind("summary", ("names", Strings(s.Names)), ("totals", Many(s.Totals, t => new JsonObject { ["name"] = t.Name, ["expr"] = Expr(t.Expr) }))),
             _ => throw new ArgumentException(i.Kind.ToString()),
         },
     };

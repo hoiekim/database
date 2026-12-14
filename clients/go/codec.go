@@ -995,12 +995,33 @@ func getDelete(r *reader) ast.DeleteSpec {
 
 // ----------------------------------------------------------------- schema
 
+// The flags in a column's last byte.
+const (
+	// columnAutoIncrement: the column numbers rows.
+	columnAutoIncrement = 1
+	// columnKeepStart: a KeepStart follows, as a varint.
+	columnKeepStart = 2
+)
+
+// putColumn ends a column in a byte of flags (from version 5): bit 0 is
+// AutoIncrement, bit 1 a KeepStart that follows as a varint. A column
+// without KeepStart is the byte it was in version 2, 0 or 1.
 func putColumn(w *writer, c ast.ColumnSpec) {
 	w.text(c.Name)
 	putType(w, c.Type)
 	w.flag(c.Nullable)
 	putOptExpr(w, c.Default)
-	w.flag(c.AutoIncrement)
+	var flags uint8
+	if c.AutoIncrement {
+		flags |= columnAutoIncrement
+	}
+	if c.KeepStart > 0 {
+		flags |= columnKeepStart
+	}
+	w.u8(flags)
+	if c.KeepStart > 0 {
+		w.varint(uint64(c.KeepStart))
+	}
 }
 
 func getColumn(r *reader) ast.ColumnSpec {
@@ -1009,7 +1030,18 @@ func getColumn(r *reader) ast.ColumnSpec {
 	c.Type = getType(r)
 	c.Nullable = r.flag()
 	c.Default = getOptExpr(r)
-	c.AutoIncrement = r.flag()
+	flags := r.u8()
+	if flags&^(columnAutoIncrement|columnKeepStart) != 0 {
+		r.fail("a column has a setting this version does not know")
+	}
+	c.AutoIncrement = flags&columnAutoIncrement != 0
+	if flags&columnKeepStart != 0 {
+		n := r.varint()
+		if n == 0 || n > math.MaxUint32 {
+			r.fail("a column keeps a start of no length, or of too great a one")
+		}
+		c.KeepStart = uint32(n)
+	}
 	return c
 }
 
@@ -1022,6 +1054,18 @@ func putIndex(w *writer, i ast.IndexSpec) {
 	})
 	w.flag(i.Unique)
 	putOptExpr(w, i.Filter)
+	if i.Summary != nil {
+		if i.TextConfig != nil {
+			w.fail("an index is either a summary or full-text, not both")
+		}
+		w.u8(2)
+		w.texts(i.Summary.Names)
+		putList(w, i.Summary.Totals, func(w *writer, t ast.Total) {
+			w.text(t.Name)
+			putExpr(w, t.Expr)
+		})
+		return
+	}
 	if i.TextConfig == nil {
 		w.u8(0)
 		return
@@ -1056,6 +1100,12 @@ func getIndex(r *reader) ast.IndexSpec {
 			expr := getExpr(r)
 			return ast.TextField{Expr: expr, Weight: r.f64()}
 		})
+	case 2:
+		names := r.texts()
+		i.Summary = &ast.Summary{Names: names, Totals: getList(r, func(r *reader) ast.Total {
+			name := r.text()
+			return ast.Total{Name: name, Expr: getExpr(r)}
+		})}
 	default:
 		r.fail("unknown index kind")
 	}
