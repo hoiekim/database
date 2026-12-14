@@ -73,15 +73,17 @@ query, a table or an expression is on the wire.
 - **Builders are values:** each method returns a new builder and leaves
   the one it was called on as it was, so a query kept in a variable can
   be narrowed twice.
-- **It greets the server with protocol version 2** (`ProtocolVersion`),
-  so it has none of what later versions added: no prepared statements
-  or `param(n)`, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting. Nor can it make a summary index (version 10): a
-  table's summary indexes are left out of what `Describe` gives it,
-  and it reads one by naming it in a query, as any index
-  (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10** (`ProtocolVersion`),
+  so it needs a server of 0.1.7 or later. An older server refuses the
+  greeting with `CodeProtocolMismatch`, which `Connect` returns; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or `param(n)`, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, and none of the
+  requests about roles. It does set and read a column's
+  `KeepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
+  describes summary indexes (below).
 - **Every call takes a `context.Context`.** A call waits until its
   context is done and no longer: the waits for a connection of the pool,
   for a connection to open and for an answer all end with it. A
@@ -113,6 +115,34 @@ if err != nil {
 defer guard.Unlock(ctx)
 migrate(db)
 ```
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `On`, `OnEach` and
+`Filter`, then `Summary(names, totals...)`, each total a
+`Total(name, aggregate)` of `Count()`, `Count().Filter(..)`, `Sum(x)`,
+`Min(x)` or `Max(x)`:
+
+```go
+byCustomer := database.NewIndex("orders_by_customer").
+	On("customer").
+	OnEach(database.Col("tags")).
+	Filter(database.Col("amount").Ge(0)).
+	Summary([]string{"customer", "tag"},
+		database.Total("count", database.Count()),
+		database.Total("unpaid", database.Count().Filter(database.Col("paid").Eq(false))),
+		database.Total("total", database.Sum(database.Col("amount"))),
+		database.Total("latest", database.Max(database.Col("placed"))))
+err := db.CreateIndex(ctx, "orders", byCustomer) // or in the table: database.NewTable("orders")...Index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+groups, err := db.Query(ctx, database.QueryTable("orders").Index("orders_by_customer", database.KeyEq("ann")))
+```
+
+`Describe` gives a summary index with its `Summary` set: its `Names`
+and its `Totals`.
 
 ## Values
 
@@ -248,8 +278,8 @@ role that is not there are all refused at `Connect` with
 the table: `role "reader" may not read table "orders"`. A revoke binds
 the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -275,6 +305,10 @@ go vet ./... && go test ./...
   the same bytes here, every response in it decodes to what it
   describes, and damaged frames are errors, never a crash.
 - `builders_test.go`: the builders say what the Rust builders say.
+  Among them the summary index `databasetest.OrdersByTag`, which is the
+  golden vector `request.ddl.create_index.summary`: the integration
+  tests make it on a server, describe it back as sent, and read its
+  totals after inserts, updates and deletes.
 - `values_test.go`: Go values, URLs and rows, without a server.
 - `integration_test.go`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
