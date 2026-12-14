@@ -1757,9 +1757,11 @@ divided by the requests between), two runs of each:
 | An embedded session lookup | 22,090-22,096 | 22,100-22,134 |
 | An embedded durable insert | 41,462-41,495 | 41,517-41,546 |
 
-The server's durable inserts vary from run to run by more than that:
-six runs of the tree before, and six of it with both this change and
-the one below, ranged over 43,389-44,728 and 43,143-45,072.
+The embedded rows are up by two tenths of a percent at most (under
+90 instructions a request). The server's durable inserts vary from run to run by
+more than that: six runs of the tree before, and six of it with both
+this change and the one below, ranged over 43,389-44,728 and
+43,143-45,072.
 
 The benchmark, `--only ours` and then `--only embedded`, six runs of
 each tree, taken in turn with a third tree (the change below) in each
@@ -1788,7 +1790,7 @@ before (`cat old > new`), for a reason given below.
 | transfer in a serial transaction, all into one account (8 connections) | 3,631 | 3,550-4,460 | 3,827 | 3,692-4,170 | 1.05× | 20,748 | 11,684-26,221 | 21,457 | 16,458-25,604 | 1.03× |
 
 Every range overlaps the one before it, and the medians fall on both
-sides of it: nine of the eighteen server workloads and five of the
+sides of it: nine of the seventeen server workloads and five of the
 seventeen embedded ones are under it. The server's memory when idle,
 as the benchmark reads it, was 3.77-3.88 MB before and 3.69-3.84 MB
 now; the most it held in a run, 98.2-102.9 MB and 97.4-101.1 MB; its
@@ -1819,7 +1821,7 @@ every closure for the pool, took 39 kB more off the default build
 off one with TLS, the cluster and object stores, and 22 kB off each
 library, for the same instructions a request. In the runs above, as
 the third tree, its server came out under the tree before in fifteen
-of eighteen workloads, its durable writes the most (16 connections,
+of seventeen workloads, its durable writes the most (16 connections,
 0.87×; the durable upsert, 0.86×), and its embedded database over it
 in thirteen of seventeen; earlier sets, before the binaries were
 copied afresh, said otherwise in both. A box adds an allocation to
