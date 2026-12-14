@@ -9,7 +9,7 @@
 # the target hoie::hoie_database_client.
 
 cmake_minimum_required(VERSION 3.16)
-project(hoie_database_client VERSION 0.1.7 LANGUAGES CXX)
+project(hoie_database_client VERSION 0.1.8 LANGUAGES CXX)
 
 set(HOIE_DATABASE_REPO "${CMAKE_CURRENT_SOURCE_DIR}/../.." CACHE INTERNAL "")
 get_filename_component(HOIE_DATABASE_REPO "${HOIE_DATABASE_REPO}" ABSOLUTE)

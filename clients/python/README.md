@@ -59,7 +59,8 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
 - **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
-  so it needs a server of 0.1.7 or later. An older server refuses the
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` raises; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.

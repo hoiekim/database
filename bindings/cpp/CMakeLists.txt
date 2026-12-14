@@ -14,7 +14,7 @@
 # may be named instead, and must then be found when the application runs.
 
 cmake_minimum_required(VERSION 3.16)
-project(hoie_database_embedded VERSION 0.1.7 LANGUAGES C CXX)
+project(hoie_database_embedded VERSION 0.1.8 LANGUAGES C CXX)
 
 set(top_level OFF)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

@@ -79,7 +79,8 @@ usually said in SQL are said here. The bytes on the wire are
   `minutes`, `hours` and `days` throw a `ValueError` for a span that 64
   bits of microseconds do not hold.
 - **It greets the server with protocol version 10** (`protocolVersion`),
-  so it needs a server of 0.1.7 or later. An older server refuses the
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
   greeting with `.protocolMismatch`, which `connect` throws; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.

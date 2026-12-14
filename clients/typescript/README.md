@@ -72,7 +72,8 @@ usually said in SQL are said here. The bytes on the wire are
   Rust client: twice beside other writers, then as the database's only
   writer.
 - **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
-  so it needs a server of 0.1.7 or later. An older server refuses the
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` rejects with; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
