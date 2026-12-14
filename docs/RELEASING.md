@@ -25,12 +25,13 @@ its jobs; this file is the procedure around them.
 
 Every package moves together, on one version.
 
-Go and SwiftPM take a version from a tag, and the tag is the publication:
-`publish.yml` pushes it once the tests pass, and never moves one that is
-there. The C++ packages are built from their source, at their tag. Go's
+Go and SwiftPM take a version from a tag, and the C++ packages are built
+from their source at theirs, so for those three the tag is the
+publication: `publish.yml` pushes it once the tests pass and the release
+`embedded-c-v<version>` is up, and never moves one that is there. Go's
 database module, Swift's `HoieDatabase` and `bindings/cpp` link the C
-library, which an application takes from the release `embedded-c-v<version>`,
-as each README says.
+library, which an application takes from that release, as each README
+says.
 
 A version has three parts: npm takes no fourth. A prerelease such as
 `0.1.1-1` sorts before `0.1.1`, so a range such as `^0.1.1` never picks it,
@@ -78,8 +79,10 @@ Raise the version from `X` to `Y` in these files:
   and `bindings/csharp/src/Hoie.Database/Hoie.Database.csproj`.
 - The `project(... VERSION X ...)` of `clients/cpp/CMakeLists.txt` and
   `bindings/cpp/CMakeLists.txt`.
-- The version in the examples of how to depend on the package, in
-  `clients/java/README.md` and `bindings/java/README.md`.
+- The version in the examples of how to depend on or download the
+  package, in the READMEs of `clients/java`, `bindings/java`,
+  `clients/swift`, `bindings/swift`, `clients/cpp`, `bindings/cpp`,
+  `bindings/go` and `bindings/c`.
 
 Then regenerate the five lockfiles rather than editing them:
 
@@ -91,7 +94,7 @@ cargo update --workspace --offline --manifest-path bindings/Cargo.toml
 (cd bindings/wasm && npm install --package-lock-only --ignore-scripts)
 ```
 
-That is 30 files, and in the lockfiles only this repository's own packages
+That is 36 files, and in the lockfiles only this repository's own packages
 change version. `bindings/node` takes the TypeScript client from
 `file:../../clients/typescript`, so its lockfile regenerates before the new
 client is on npm.
@@ -181,8 +184,8 @@ git ls-remote --tags origin Y cpp-vY
 
 **A tag GitHub refused.** GitHub refuses the run's token a tag on a
 commit whose workflow files differ from the branch's, as when `main`
-moved on while the run queued. A record tag then is a warning; a Go or
-Swift tag, which is the publication, fails its job, which says the
+moved on while the run queued. A record tag then is a warning; a Go,
+Swift or C++ tag, which is the publication, fails its job, which says the
 command that adds the tag by hand.
 
 **A job that never got a runner.** The macOS jobs sometimes end

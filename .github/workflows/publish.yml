@@ -51,9 +51,9 @@ name: publish
 #
 # After an upload, the run tags the commit `<package>-v<version>`
 # (`typescript-v0.1.1`), as the record of what was published from where.
-# For Go and Swift the tag is the publication, and `embedded-c` is a
-# release, whose tag the release makes: those have no record of their
-# own. A run that failed is run again from the Actions tab ("Run workflow"
+# For Go, Swift and C++ the tag is the publication, and `embedded-c` is
+# a release, whose tag the release makes: those have no record of their
+# own; they are published only once the C library's release is up. A run that failed is run again from the Actions tab ("Run workflow"
 # on main; on another branch it publishes nothing), or by the next push:
 # it publishes what is still missing, and skips what is already up.
 #
@@ -166,9 +166,8 @@ jobs:
               *) echo "::error::$1 answered $code" >&2; exit 1 ;;
             esac
           }
-          # A tag that is not on GitHub yet: for Go and Swift, the
-          # publication itself; for C++, the record. An answer git cannot
-          # give stops the run.
+          # A tag that is not on GitHub yet: for Go, Swift and C++, the
+          # publication itself. An answer git cannot give stops the run.
           untagged() {
             local found
             found=$(git ls-remote --tags origin "refs/tags/$1") || { echo "::error::git ls-remote failed for $1" >&2; exit 1; }
@@ -979,6 +978,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.embedded-c == 'true' || needs.plan.outputs.java == 'true' || needs.plan.outputs.csharp == 'true' || needs.plan.outputs.go == 'true' || needs.plan.outputs.swift == 'true' || needs.plan.outputs.cpp == 'true'
     strategy:
+      # Every platform's failure is worth seeing at once; the packages
+      # after this need all four anyway.
+      fail-fast: false
       matrix:
         include:
           - platform: linux-x64-gnu
@@ -1554,10 +1556,11 @@ jobs:
   # Go takes a module's version from its tag: the client's first, then the
   # database's, which requires it. It runs only git, and asks Go's module
   # proxy for each, which then keeps it for everyone. A tag already there
-  # is left as it is: a version Go has seen never changes.
+  # is left as it is: a version Go has seen never changes. Only once the
+  # release's archives of the C library, which bindings/go links, are up.
   go-publish:
-    needs: [plan, go-test]
-    if: github.event_name != 'pull_request'
+    needs: [plan, go-test, embedded-c-publish]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.go-test.result == 'success' && (needs.plan.outputs.embedded-c == 'false' || needs.embedded-c-publish.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1609,10 +1612,12 @@ jobs:
           swift test --scratch-path .build/embedded -Xlinker -L"$library"
 
   # SwiftPM takes the package's version from a tag that is the bare
-  # version. It runs only git. A tag already there is left as it is.
+  # version. It runs only git. A tag already there is left as it is. Only
+  # once the release's archives of the C library, which HoieDatabase
+  # links, are up.
   swift-publish:
-    needs: [plan, swift-test]
-    if: github.event_name != 'pull_request'
+    needs: [plan, swift-test, embedded-c-publish]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.swift-test.result == 'success' && (needs.plan.outputs.embedded-c == 'false' || needs.embedded-c-publish.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1630,8 +1635,8 @@ jobs:
   # release's archive for this runner, and an application that fetches
   # the source at the tag, as clients/cpp/README.md says, here from an
   # archive of this commit made as GitHub makes one of a tag. What is
-  # published is the tag `cpp-v<version>`, which `tag` makes once this
-  # passes.
+  # published is the tag `cpp-v<version>`, which cpp-publish pushes once
+  # this passes.
   cpp-test:
     needs: [plan, native]
     if: needs.plan.outputs.cpp == 'true'
@@ -1697,17 +1702,38 @@ jobs:
           cmake --build build -j
           ./build/application
 
+  # The C++ packages are published as the tag `cpp-v<version>`, which
+  # their READMEs fetch the source at. It runs only git. A tag already
+  # there is left as it is. Only once the release's archives of the C
+  # library, which bindings/cpp links, are up.
+  cpp-publish:
+    needs: [plan, cpp-test, embedded-c-publish]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.cpp-test.result == 'success' && (needs.plan.outputs.embedded-c == 'false' || needs.embedded-c-publish.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag
+        env:
+          TAG: cpp-v${{ needs.plan.outputs.cpp-version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then echo "$TAG exists"; exit 0; fi
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG" || { echo "::error::could not push $TAG; add it by hand: git push origin $GITHUB_SHA:refs/tags/$TAG"; exit 1; }
+
   # The record: each package published by this run gets the tag
-  # `<package>-v<version>` on the commit it was built from; the C++
-  # packages, whose tag is all there is to publish, get theirs once their
-  # tests pass. It runs only git, and a tag pushed with this run's token
-  # starts no other workflow.
+  # `<package>-v<version>` on the commit it was built from. (The Go,
+  # Swift and C++ packages are tags themselves, pushed by their own
+  # publish jobs, and the C library's release makes its own.) It runs
+  # only git, and a tag pushed with this run's token starts no other
+  # workflow.
   # GitHub refuses that token a tag on a commit whose workflow files differ
   # from the branch's, as when main moved on while this run queued; the
   # packages are up by then, so a refused tag is a warning that says how
   # to add it by hand, not a failed run.
   tag:
-    needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish, docker-publish, wasm-publish, java-publish, csharp-publish, cpp-test]
+    needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish, docker-publish, wasm-publish, java-publish, csharp-publish]
     if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
@@ -1726,7 +1752,6 @@ jobs:
             wasm-v${{ needs.plan.outputs.wasm-version }}=${{ needs.wasm-publish.result }}
             java-v${{ needs.plan.outputs.java-version }}=${{ needs.java-publish.result }}
             csharp-v${{ needs.plan.outputs.csharp-version }}=${{ needs.csharp-publish.result }}
-            cpp-v${{ needs.plan.outputs.cpp-version }}=${{ needs.cpp-test.result }}
         run: |
           for entry in $PUBLISHED; do
             tag=${entry%%=*}
