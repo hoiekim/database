@@ -1008,6 +1008,9 @@ jobs:
       # Not PLATFORM: MSBuild reads the environment as properties, and
       # would build the C# tests for a platform of that name.
       NATIVE_PLATFORM: ${{ matrix.platform }}
+      # Maven Central answers 429 to busy runners: Maven asks again,
+      # waiting between tries, before a download fails.
+      MAVEN_ARGS: -Daether.connector.http.retryHandler.count=10 -Daether.connector.http.retryHandler.interval=10000
       TARGET: ${{ matrix.target }}
       IMAGE: ${{ matrix.image }}
       SHARED: ${{ matrix.shared }}
@@ -1139,6 +1142,9 @@ jobs:
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
       VERSION: ${{ needs.plan.outputs.java-version }}
+      # Maven Central answers 429 to busy runners: Maven asks again,
+      # waiting between tries, before a download fails.
+      MAVEN_ARGS: -Daether.connector.http.retryHandler.count=10 -Daether.connector.http.retryHandler.interval=10000
     steps:
       - uses: actions/checkout@v4
       - name: Build the server
