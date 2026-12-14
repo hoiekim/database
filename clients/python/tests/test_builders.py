@@ -16,6 +16,7 @@ from hoie_database_client import *
 from hoie_database_client import ast, codec
 
 from . import describe
+from .summary import orders_by_tag
 
 VECTORS: Dict[str, Dict[str, Any]] = {v["name"]: v for v in describe.load()["vectors"]}
 
@@ -63,12 +64,25 @@ def sample_table() -> TableDef:
         .column(ColumnDef("blob", Type.BYTES).nullable())
         .column(ColumnDef("doc", Type.JSON).nullable())
         .column(ColumnDef("account", Type.UUID).nullable())
+        .column(ColumnDef("body", Type.TEXT).nullable().keep_start(256))
+        .column(ColumnDef("note", Type.BYTES).keep_start(1024).default(b""))
         .primary_key(["id"])
         .unique("users_n", ["n"])
         .index(IndexDef("users_email").on_expr(col("email").lower()).unique().filter(col("email").is_not_null()))
         .index(IndexDef("users_tags").on(["id"]).on_each(col("tags")).on_desc("at"))
         .index(IndexDef("users_text").on(["id"]).full_text(TextConfig.ENGLISH, [(col("email"), 1.0), (col("doc").json_text(["bio"]), 0.4)]))
         .index(IndexDef("users_words").full_text(TextConfig.SIMPLE, [(col("email"), 1.0)]))
+        .index(IndexDef("users_totals").summary([], [("count", count())]))
+        .index(
+            IndexDef("users_by_tag")
+            .on(["account"])
+            .on_each(col("tags"))
+            .filter(col("flag").eq(False))
+            .summary(
+                ["account", "tag"],
+                [("count", count().filter(col("email").is_not_null())), ("amount", sum_(col("amount"))), ("first", min_(col("n"))), ("last", max_(col("at")))],
+            )
+        )
         .foreign_key(["id"], "accounts", OnDelete.CASCADE)
         .foreign_key(["account"], "accounts", OnDelete.SET_NULL)
         .foreign_key_to(["email"], "addresses", ["address"], OnDelete.RESTRICT)
@@ -252,6 +266,8 @@ class Builders(unittest.TestCase):
         self.same("ddl.create_table.small", codec.DDL, codec.CREATE_TABLE, TableDef("t").column(ColumnDef("a", Type.INT)).primary_key(["a"]).spec, False)
         self.same("ddl.add_column", codec.DDL, codec.ADD_COLUMN, "t", ColumnDef("c", Type.JSON).nullable().spec, True)
         self.same("ddl.create_index", codec.DDL, codec.CREATE_INDEX, "t", IndexDef("i").on(["a"]).spec, False)
+        self.same("ddl.create_index.summary", codec.DDL, codec.CREATE_INDEX, "orders", orders_by_tag().spec, True)
+        self.same("ddl.add_column.keep_start", codec.DDL, codec.ADD_COLUMN, "t", ColumnDef("body", Type.TEXT).nullable().keep_start(200).spec, False)
 
 
 if __name__ == "__main__":
