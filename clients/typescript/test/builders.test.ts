@@ -39,17 +39,20 @@ import {
   list,
   listOf,
   max,
+  min,
   minutes,
   now,
   old,
   rank,
   scalar,
   seconds,
+  sum,
   val,
   when,
   type ast,
 } from "../src/index.js";
 import { hex, load } from "./describe.js";
+import { ordersByTag } from "./summary.js";
 
 const vectors = new Map(load().vectors.map((v) => [v.name, v]));
 
@@ -101,6 +104,8 @@ function sampleTable(): TableDef {
     .column(new ColumnDef("blob", Type.Bytes).nullable())
     .column(new ColumnDef("doc", Type.Json).nullable())
     .column(new ColumnDef("account", Type.Uuid).nullable())
+    .column(new ColumnDef("body", Type.Text).nullable().keepStart(256))
+    .column(new ColumnDef("note", Type.Bytes).keepStart(1024).default(new Uint8Array()))
     .primaryKey(["id"])
     .unique("users_n", ["n"])
     .index(new IndexDef("users_email").onExpr(col("email").lower()).unique().filter(col("email").isNotNull()))
@@ -112,6 +117,22 @@ function sampleTable(): TableDef {
       ]),
     )
     .index(new IndexDef("users_words").fullText("simple", [[col("email"), 1.0]]))
+    .index(new IndexDef("users_totals").summary([], [["count", count()]]))
+    .index(
+      new IndexDef("users_by_tag")
+        .on(["account"])
+        .onEach(col("tags"))
+        .filter(col("flag").eq(false))
+        .summary(
+          ["account", "tag"],
+          [
+            ["count", count().filter(col("email").isNotNull())],
+            ["amount", sum(col("amount"))],
+            ["first", min(col("n"))],
+            ["last", max(col("at"))],
+          ],
+        ),
+    )
     .foreignKey(["id"], "accounts", "cascade")
     .foreignKey(["account"], "accounts", "set_null")
     .foreignKeyTo(["email"], "addresses", ["address"], "restrict")
@@ -284,4 +305,9 @@ test("schema", () => {
   });
   same("ddl.add_column", { kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("c", Type.Json).nullable().spec, ifNotExists: true } });
   same("ddl.create_index", { kind: "ddl", ddl: { kind: "create_index", table: "t", index: new IndexDef("i").on(["a"]).spec, ifNotExists: false } });
+  same("ddl.create_index.summary", { kind: "ddl", ddl: { kind: "create_index", table: "orders", index: ordersByTag().spec, ifNotExists: true } });
+  same("ddl.add_column.keep_start", {
+    kind: "ddl",
+    ddl: { kind: "add_column", table: "t", column: new ColumnDef("body", Type.Text).nullable().keepStart(200).spec, ifNotExists: false },
+  });
 });

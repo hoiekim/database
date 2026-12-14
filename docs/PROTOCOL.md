@@ -7,8 +7,8 @@ differ, the code is right and this file has a bug.
 
 Three things keep them from differing:
 
-- `protocol/fixtures/vectors.json` holds 105 named messages of
-  version 2, each described in JSON and given as the bytes the Rust
+- `protocol/fixtures/vectors.json` holds 110 named messages of
+  version 10, each described in JSON and given as the bytes the Rust
   crate encodes it to. A test of that crate (`protocol/tests/vectors.rs`)
   fails when the file is no longer what the crate encodes, and another
   checks the limits this document states.
@@ -21,10 +21,10 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **8**. What a version after 2
+This document describes protocol version **10**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
-it all in one place. The golden vectors are of version 2, and the
-clients in `clients/` greet with version 2.
+it all in one place. The golden vectors are of version 10, and the
+clients in `clients/` greet with version 10.
 
 ## The connection
 
@@ -155,12 +155,12 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 9, whatever the client said;
+Hello: version u32, server str        the server's own version, 10, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 9
+`ProtocolMismatch` if the client's version is below 2 or above 10
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), or if the greeting came
 in the clear to a server that requires TLS (see "TLS"), `InvalidRequest`
@@ -1314,8 +1314,7 @@ an earlier version sends or reads. Naming a role in the greeting is not
 of this version or of any: it is the `database` field, which a server
 from before roles answers with `AccessDenied`, as it does any database
 it does not have. A client that does not send the six requests need not
-say 6 to connect as a role, and the clients in `clients/`, which greet
-with 2, do.
+say 6 to connect as a role.
 
 **Version 7** adds one thing a client sends, the access `Whole`, and
 one thing a client reads, the column `way` of an `Explain`'s answer,
@@ -1358,7 +1357,7 @@ in `CreateTable` or `CreateIndex` from a client of any version.
 can check:
 
 ```text
-protocol_version                                the version the vectors are of: 2
+protocol_version                                the version the vectors are of: 10
 max_frame, max_nesting, ...                     the limits above
 tables                                          names and numbers: functions, error_codes,
                                                 comparisons, arithmetic, aggregates, subqueries
@@ -1374,10 +1373,15 @@ vectors                                         one per line:
 In a description every choice between kinds is an object with a `kind`;
 64-bit integers are strings; bytes are hex; a float is the 16 hex digits
 of its bits, most significant first, so that NaN and the infinities can
-be written. The vectors cover every request and response, every kind of
-value at the edges of its range, every expression, operator, function
-and aggregate, every way into a table, and every error code, all of
-version 2. What versions 3 to 8 added has no vectors. "Requests of
+be written. The vectors cover every request and response of version 2, every kind
+of value at the edges of its range, every expression, operator, function
+and aggregate, every way into a table, every error code, a column's
+`keep_start` (version 5) and summary indexes (version 10), all at
+version 10, the version the clients in `clients/` speak. One greeting,
+`request.hello.version_2`, is of version 2: every other message of the
+file is the same bytes in that version, but for `keep_start` and summary
+indexes, which a server never describes to such a client. The requests
+versions 3 to 9 added, and `Whole`, have no vectors. "Requests of
 versions 3 and 4, byte by byte" below gives an example of each request
 of those versions and of what version 7 added, and "A request of version
 6, byte by byte" one of version 6's. Version 8's three admin requests
@@ -1391,8 +1395,9 @@ A client's tests should at least:
 3. compare the client's own tables of names and numbers with `tables`.
 
 The vectors are of one version, and stay so when the crate moves to a
-later one: a later server must still read and write every message of
-this version as the file has it. To change what a version's messages
+later one, until the clients in `clients/` move with it: a later server
+must still read and write every message of this version as the file has
+it. To change what a version's messages
 are (which a released version never should): change `protocol/`, run
 `PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors`,
 and update this document and the clients until every test passes again.

@@ -48,6 +48,7 @@ import {
   type ast,
 } from "../src/index.js";
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
+import { ordersByTag } from "./summary.js";
 
 const path = binary();
 const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
@@ -158,6 +159,67 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await db.dropTableIfExists("orders");
     await code(ErrorCode.NotFound, db.dropTable("orders"));
     await code(ErrorCode.NotFound, db.query(Query.table("orders")));
+  });
+
+  test("summary indexes: made with a table and on one, described, kept by every write", async () => {
+    const [, db] = await fresh();
+    // With its table: the index of the golden vector, which the Rust
+    // client builds to the same bytes (`builders.test.ts`).
+    const table = new TableDef("orders")
+      .column(new ColumnDef("id", Type.Int))
+      .column(new ColumnDef("customer", Type.Text))
+      .column(new ColumnDef("tags", Type.list(Type.Text)).default([]))
+      .column(new ColumnDef("amount", Type.Int))
+      .column(new ColumnDef("paid", Type.Bool).default(false))
+      .column(new ColumnDef("note", Type.Text).nullable().keepStart(64))
+      .primaryKey(["id"])
+      .index(ordersByTag());
+    await db.createTable(table);
+    assert.deepEqual(await db.describeTable("orders"), table.spec);
+
+    const add = (id: number, customer: string, tags: string[], amount: number, paid = false) =>
+      db.insert(Insert.into("orders").set("id", id).set("customer", customer).set("tags", tags).set("amount", amount).set("paid", paid));
+    await add(1, "ann", ["a", "b"], 10);
+    await add(2, "ann", ["a"], 5, true);
+    await add(3, "bob", ["b"], 7);
+    await add(4, "bob", [], 3); // under no tag: in no group of `orders_by_tag`
+    await add(5, "ann", ["a"], -1); // left out by the index's filter
+
+    // On a table that exists, and has rows: they are counted at once.
+    const byCustomer = new IndexDef("orders_by_customer").on(["customer"]).summary(["customer"], [["count", count()], ["total", sum(col("amount"))]]);
+    await db.createIndex("orders", byCustomer);
+    await db.createIndexIfNotExists("orders", byCustomer);
+    const described = await db.describeTable("orders");
+    assert.deepEqual(described?.indexes, [ordersByTag().spec, byCustomer.spec]);
+    assert.deepEqual(described?.columns.find((c) => c.name === "note")?.keepStart, 64);
+
+    const groups = async (index: string, range: KeyRange = KeyRange.all()) => (await db.query(Query.table("orders").index(index, range))).objects();
+    const tag = (tag: string, count: number, unpaid: number, total: number, least: number, most: number) => ({ customer: "ann", tag, count, unpaid, total, least, most });
+    assert.deepEqual(await groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 2, 1, 15, 5, 10), tag("b", 1, 1, 10, 10, 10)]);
+    assert.deepEqual(await groups("orders_by_tag", KeyRange.eq(["bob"])), [{ customer: "bob", tag: "b", count: 1, unpaid: 1, total: 7, least: 7, most: 7 }]);
+    assert.deepEqual(await groups("orders_by_customer"), [
+      { customer: "ann", count: 3, total: 14 },
+      { customer: "bob", count: 2, total: 10 },
+    ]);
+
+    // An update moves a row between groups and changes its totals.
+    await db.update(Update.table("orders").key([2]).set("amount", 20).set("tags", ["b"]));
+    assert.deepEqual(await groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 1, 1, 10, 10, 10), tag("b", 2, 1, 30, 10, 20)]);
+    await db.update(Update.table("orders").key([1]).set("paid", true));
+    assert.deepEqual(await groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 1, 0, 10, 10, 10), tag("b", 2, 0, 30, 10, 20)]);
+    // A delete takes a row out, and a group with no rows left goes.
+    await db.delete(Delete.from("orders").key([1]));
+    assert.deepEqual(await groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("b", 1, 0, 20, 20, 20)]);
+    assert.deepEqual(await groups("orders_by_customer"), [
+      { customer: "ann", count: 2, total: 19 },
+      { customer: "bob", count: 2, total: 10 },
+    ]);
+    // The rows of a summary are filtered and ordered as any table's.
+    const busiest = await db.query(Query.table("orders").index("orders_by_customer", KeyRange.all()).filter(col("total").gt(15)).orderBy(col("total").desc()));
+    assert.deepEqual(busiest.column("customer"), ["ann"]);
+
+    await db.dropIndex("orders", "orders_by_customer");
+    assert.deepEqual((await db.describeTable("orders"))?.indexes, [ordersByTag().spec]);
   });
 
   test("every kind of value comes back as it went", async () => {

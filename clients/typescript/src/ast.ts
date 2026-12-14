@@ -253,6 +253,12 @@ export interface ColumnSpec {
   nullable: boolean;
   default: ExprNode | null;
   autoIncrement: boolean;
+  /**
+   * How many bytes of the start of a large text or bytes value the row
+   * keeps, so that a read of its start needs no second lookup: 0 for
+   * none, at most 1,024.
+   */
+  keepStart: number;
 }
 
 export interface IndexKeySpec {
@@ -267,7 +273,19 @@ export interface IndexSpec {
   keys: IndexKeySpec[];
   unique: boolean;
   filter: ExprNode | null;
-  index: { kind: "ordered" } | { kind: "full_text"; config: TextConfig; fields: { expr: ExprNode; weight: number }[] };
+  index:
+    | { kind: "ordered" }
+    | { kind: "full_text"; config: TextConfig; fields: { expr: ExprNode; weight: number }[] }
+    | { kind: "summary"; names: string[]; totals: TotalSpec[] };
+}
+
+/**
+ * A total a summary index keeps for each group: an aggregate, `count()`,
+ * `count(x)`, `sum(x)`, `min(x)` or `max(x)`, with or without a filter.
+ */
+export interface TotalSpec {
+  name: string;
+  expr: ExprNode;
 }
 
 export interface ForeignKeySpec {
