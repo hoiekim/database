@@ -344,7 +344,7 @@ pub fn compare_json<'a>(a: &'a Json, b: &'a Json) -> Ordering {
             // One sort for both objects, compiled once.
             let by_key = |map: &'a JsonMap| {
                 let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_by(|p, q| p.0.cmp(q.0));
+                entries.sort_unstable_by(|p, q| p.0.cmp(q.0));
                 entries
             };
             let (xs, ys) = (by_key(x), by_key(y));

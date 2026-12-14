@@ -341,6 +341,24 @@ impl Given<'_> {
     }
 }
 
+/// The places of rows, each given by its sort keys, in the order an
+/// update's or a delete's `order_by` puts them: rows that tie keep the
+/// order they were found in.
+fn order_of(keys: &[&[Value]], order_by: &[Order]) -> Vec<usize> {
+    let mut at: Vec<usize> = (0..keys.len()).collect();
+    at.sort_unstable_by(|&a, &b| {
+        for ((x, y), o) in keys[a].iter().zip(keys[b]).zip(order_by) {
+            let c = x.sort_cmp(y);
+            let c = if o.desc { c.reverse() } else { c };
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
+        a.cmp(&b)
+    });
+    at
+}
+
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(48);
     for (i, (ty, desc)) in table.pk.iter().zip(pk_parts(table)) {
@@ -1117,7 +1135,7 @@ impl Tx {
                 cursor.next()?;
             }
         }
-        found.sort();
+        found.sort_unstable();
         found.dedup();
         Ok(found)
     }
@@ -1372,19 +1390,15 @@ impl Tx {
             found.push((keys, hit.pk.to_vec(), per_row(&ctx, scope, hit)?));
             Ok(!q.order_by.is_empty() || wanted.is_none_or(|w| (found.len() as u64) < w))
         })?;
-        if !q.order_by.is_empty() {
-            found.sort_by(|a, b| {
-                for ((x, y), o) in a.0.iter().zip(&b.0).zip(&q.order_by) {
-                    let c = x.sort_cmp(y);
-                    let c = if o.desc { c.reverse() } else { c };
-                    if c != std::cmp::Ordering::Equal {
-                        return c;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
+        let (offset, limit) = (q.offset as usize, q.limit.unwrap_or(u64::MAX) as usize);
+        if q.order_by.is_empty() {
+            return Ok(found.into_iter().skip(offset).take(limit).map(|(_, pk, t)| (pk, t)).collect());
         }
-        Ok(found.into_iter().skip(q.offset as usize).take(q.limit.unwrap_or(u64::MAX) as usize).map(|(_, pk, t)| (pk, t)).collect())
+        // Sorted by place, so that the sort is compiled once and not once
+        // for each kind of `T`.
+        let order = order_of(&found.iter().map(|f| &f.0[..]).collect::<Vec<_>>(), &q.order_by);
+        let mut found: Vec<_> = found.into_iter().map(Some).collect();
+        Ok(order.into_iter().skip(offset).take(limit).filter_map(|i| found[i].take()).map(|(_, pk, t)| (pk, t)).collect())
     }
 
     pub fn update(&mut self, upd: &Update) -> Result<RowSet> {
@@ -1631,14 +1645,15 @@ impl Tx {
         let Some(table) = self.catalog.tables.get(name).cloned() else {
             return if if_exists { Ok(()) } else { Err(Error::Db(DbError::not_found(format!("no table {name:?}")))) };
         };
-        let mut children: Vec<_> = self.catalog.children_of(name).into_iter().filter(|(child, _)| child.name != name).collect();
+        let children: Vec<_> = self.catalog.children_of(name).into_iter().filter(|(child, _)| child.name != name).collect();
         // A role is not told the name of a table it holds no right on,
         // here or anywhere: it is told of one it does hold a right on,
         // if there is one.
-        if let Some(role) = &self.role {
-            children.sort_by_key(|(child, _)| role.rights_on(&child.name).is_empty());
-        }
-        if let Some((child, _)) = children.first() {
+        let shown = match &self.role {
+            Some(role) => children.iter().find(|(child, _)| !role.rights_on(&child.name).is_empty()).or(children.first()),
+            None => children.first(),
+        };
+        if let Some((child, _)) = shown {
             if self.role.as_ref().is_some_and(|role| role.rights_on(&child.name).is_empty()) {
                 return Err(Error::db(ErrorCode::ForeignKeyViolation, format!("table {name:?} is pointed at by another table: that one is dropped first")));
             }

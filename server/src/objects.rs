@@ -355,7 +355,7 @@ impl Objects {
         let path = if self.in_path { format!("/{}/{}", self.bucket, request.key) } else { format!("/{}", request.key) };
         let path = encode(&path, false);
         let mut query: Vec<(String, String)> = request.query.iter().map(|(name, value)| (encode(name, true), encode(value, true))).collect();
-        query.sort();
+        query.sort_unstable();
         let query = query.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&");
         let (time, hash) = (stamp(now), hex(&sha256(request.body)));
         let date = &time[..8];
@@ -366,7 +366,7 @@ impl Objects {
         if let Some(token) = &self.config.session_token {
             headers.push(("x-amz-security-token".to_string(), token.clone()));
         }
-        headers.sort();
+        headers.sort_unstable();
         let names = headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(";");
         let canonical = format!("{}\n{path}\n{query}\n{}\n{names}\n{hash}", request.method, headers.iter().map(|(name, value)| format!("{name}:{value}\n")).collect::<String>());
         let scope = format!("{date}/{}/s3/aws4_request", self.config.region);
