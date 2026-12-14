@@ -132,8 +132,9 @@ The run on the merge commit starts with `plan`, which prints each group's
 version and whether it will publish: every group should say `true`. Each
 group then publishes, and the `tag` job tags the commit
 `<group>-v<version>` (`rust-v0.1.3`, `embedded-node-v0.1.3`, `docker-v0.1.3`, ...).
-Go's and Swift's tags, and the release `embedded-c-v<version>`, are made by
-their own jobs: they are the publication, and have no record besides.
+Go's, Swift's and C++'s tags, and the release `embedded-c-v<version>`, are
+made by their own jobs: they are the publication, and have no record
+besides.
 
 A pull request that changes `publish.yml` runs it too, with every group
 `true` whatever the registries have: each package is built, tested and
@@ -196,8 +197,9 @@ Re-run the failed jobs: "Re-run failed jobs" on the run, or
 succeeded don't run again, `rust-publish`, `embedded-node-publish`,
 `wasm-publish`, `java-publish`, `csharp-publish` and `docker-publish` skip
 a version their registry already has, the PyPI uploads skip files already
-there, `embedded-c-publish` uploads only the archives its release lacks,
-and `tag`, `go-publish` and `swift-publish` skip a tag that exists.
+there, `embedded-c-publish` uploads only the archives its release lacks
+(and publishes a release an earlier run left a draft), and `tag`,
+`go-publish`, `swift-publish` and `cpp-publish` skip a tag that exists.
 
 ## Adding a package
 

@@ -1003,7 +1003,9 @@ jobs:
             shared: dylib
     runs-on: ${{ matrix.runner }}
     env:
-      PLATFORM: ${{ matrix.platform }}
+      # Not PLATFORM: MSBuild reads the environment as properties, and
+      # would build the C# tests for a platform of that name.
+      NATIVE_PLATFORM: ${{ matrix.platform }}
       TARGET: ${{ matrix.target }}
       IMAGE: ${{ matrix.image }}
       SHARED: ${{ matrix.shared }}
@@ -1027,7 +1029,7 @@ jobs:
       - name: Gather
         run: |
           built="bindings/target/$TARGET/release"
-          name="hoie-database-embedded-$VERSION-$PLATFORM"
+          name="hoie-database-embedded-$VERSION-$NATIVE_PLATFORM"
           archive="$RUNNER_TEMP/embedded-c/$name"
           mkdir -p "$archive/include" "$archive/lib" "$RUNNER_TEMP/shared" "$RUNNER_TEMP/jni"
           cp bindings/c/include/hoie_database.h "$archive/include/"
@@ -1040,7 +1042,7 @@ jobs:
         if: matrix.platform != 'darwin-x64'
         run: |
           cmake -S bindings/c/tests -B "$RUNNER_TEMP/c-test" \
-            -DHOIE_DATABASE_EMBEDDED_LIBRARY="$RUNNER_TEMP/embedded-c/hoie-database-embedded-$VERSION-$PLATFORM/lib/libhoie_database_embedded.a"
+            -DHOIE_DATABASE_EMBEDDED_LIBRARY="$RUNNER_TEMP/embedded-c/hoie-database-embedded-$VERSION-$NATIVE_PLATFORM/lib/libhoie_database_embedded.a"
           cmake --build "$RUNNER_TEMP/c-test"
           ctest --test-dir "$RUNNER_TEMP/c-test" --output-on-failure
       - uses: actions/setup-dotnet@v4
@@ -1104,16 +1106,21 @@ jobs:
           archives=(archives/*.tar.gz)
           test "${#archives[@]}" = 4
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create "$tag" archives/*.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            # A draft until every archive is up, so that the release is
+            # never seen with some of them.
+            gh release create "$tag" archives/*.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false --draft \
               --title "C library $VERSION" \
               --notes "The C library of the database held in the application's process (bindings/c), version $VERSION: for each platform, the static library and its header. bindings/c/README.md says how it is linked; the clients in Go, Swift and C++ link it as their READMEs say."
-            exit 0
+          else
+            have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            for archive in archives/*.tar.gz; do
+              if grep -qxF "$(basename "$archive")" <<< "$have"; then echo "$(basename "$archive") is already up"; continue; fi
+              gh release upload "$tag" "$archive" --repo "$GITHUB_REPOSITORY"
+            done
           fi
-          have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          for archive in archives/*.tar.gz; do
-            if grep -qxF "$(basename "$archive")" <<< "$have"; then echo "$(basename "$archive") is already up"; continue; fi
-            gh release upload "$tag" "$archive" --repo "$GITHUB_REPOSITORY"
-          done
+          # Published, also when an earlier run stopped with it a draft.
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
 
   # The two jars, each with its sources and documentation, and the
   # database's jar with the JNI library of each platform inside it; their
