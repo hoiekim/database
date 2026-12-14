@@ -239,6 +239,8 @@ test("the small helpers", () => {
   assert.throws(() => col("a").eq(Query.table("t") as never), TypeError);
   // A path is a list: a string would be spread into its letters.
   assert.deepEqual(col("d").json(["device"]).node, { kind: "call", func: "json_get", args: [col("d").node, val("device").node] });
+  // A summary's names are a list too.
+  assert.throws(() => new IndexDef("s").summary("customer" as never, []), TypeError);
   for (const path of ["device", 7]) {
     assert.throws(() => col("d").json(path as never), TypeError);
     assert.throws(() => col("d").jsonText(path as never), TypeError);
@@ -284,6 +286,18 @@ test("writes", () => {
   });
   same("delete.index", { kind: "delete", delete: Delete.from("t").index("t_a", KeyRange.eq([1])).filter(col("b").lt(now())).returning(["a"]).spec });
   same("delete.key", { kind: "delete", delete: Delete.from("access").key(["u", "svc"]).returningAll().spec });
+});
+
+test("a column keeps a start of a whole number of bytes, within 32 bits", () => {
+  const encode = (bytes: number) => encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("b", Type.Text).keepStart(bytes).spec, ifNotExists: false } }, 0n);
+  for (const bytes of [-1, 1.5, 2 ** 32, NaN]) assert.throws(() => encode(bytes), RangeError, String(bytes));
+  encode(2 ** 32 - 1);
+  // A definition written before `keepStart` existed is still one: it keeps no start.
+  const old: ast.ColumnSpec = { name: "b", type: Type.Text, nullable: false, default: null, autoIncrement: false };
+  assert.equal(
+    hex(encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: old, ifNotExists: false } }, 0n)),
+    hex(encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("b", Type.Text).spec, ifNotExists: false } }, 0n)),
+  );
 });
 
 test("a builder is not changed by what is built from it", () => {

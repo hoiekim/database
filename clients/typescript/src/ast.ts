@@ -256,9 +256,9 @@ export interface ColumnSpec {
   /**
    * How many bytes of the start of a large text or bytes value the row
    * keeps, so that a read of its start needs no second lookup: 0 for
-   * none, at most 1,024.
+   * none, at most 1,024. Left out, it is 0.
    */
-  keepStart: number;
+  keepStart?: number;
 }
 
 export interface IndexKeySpec {

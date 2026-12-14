@@ -203,6 +203,9 @@ class Builders(unittest.TestCase):
             Query.table("t").key("abc")
         # A path is a list: a string would be spread into its letters.
         self.assertEqual(col("d").json(["device"]).node, ast.Call(Func.JSON_GET, (col("d").node, ast.Lit("device"))))
+        # A summary's names are a list too.
+        with self.assertRaises(TypeError):
+            IndexDef("s").summary("customer", [])
         for path in ["device", b"device", 7]:
             with self.assertRaises(TypeError):
                 col("d").json(path)  # type: ignore[arg-type]
@@ -218,6 +221,11 @@ class Builders(unittest.TestCase):
             with self.assertRaises(ValueError):
                 encode(walk.max_depth(depth))
         encode(walk.max_depth(2**32 - 1))
+        column = lambda bytes: codec.encode_request(codec.request(codec.DDL, codec.ADD_COLUMN, "t", ColumnDef("b", Type.TEXT).keep_start(bytes).spec, False), 0)
+        for bytes in [-1, 2**32, 1.5, True]:
+            with self.assertRaises(ValueError):
+                column(bytes)
+        column(2**32 - 1)
         for bad in [Query.table("t").select("x", col("a").cast(Type.decimal(300, 2))), Query.table("t").select("x", col("a") + seconds(1e13)), Query.table("t").select("x", col("a") + days(110_000_000))]:
             with self.assertRaises(ValueError):
                 encode(bad)

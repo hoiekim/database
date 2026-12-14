@@ -79,8 +79,10 @@ usually said in SQL are said here. The bytes on the wire are
   first: a server answers every older client as before.
 - It sends none of the requests versions 3 to 9 added: no prepared
   statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, and none of the
-  requests about roles. It does set and read a column's `keepStart(bytes)`
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). It does set and read a column's `keepStart(bytes)`
   (`docs/CLIENT.md`, "Tables"), and makes and describes summary indexes
   (below).
 
