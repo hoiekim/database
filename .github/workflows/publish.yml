@@ -1294,7 +1294,9 @@ jobs:
           mkdir -p "$bundle/io/github/hoiekim"
           for artifact in database-client database; do
             # To a file, which curl empties before each try, so that it
-            # holds the last answer alone.
+            # holds the last answer alone; removed first, so that a
+            # failure quotes no earlier artifact's answer.
+            rm -f "$RUNNER_TEMP/central-answer"
             curl -sS --retry 8 --retry-max-time 300 --fail-with-body -o "$RUNNER_TEMP/central-answer" -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION" \
               || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $(cat "$RUNNER_TEMP/central-answer" 2> /dev/null)"; exit 1; }
             answer=$(< "$RUNNER_TEMP/central-answer")
@@ -1479,6 +1481,7 @@ jobs:
             file="nuget/$package.$VERSION.nupkg"
             if [ -n "$TRUSTED" ] && dotnet nuget push "$file" --api-key "$TRUSTED" --source https://api.nuget.org/v3/index.json --skip-duplicate; then continue; fi
             if [ -z "$FIRST_KEY" ]; then echo "::error::$package: trusted publishing did not take it, and there is no NUGET_API_KEY"; exit 1; fi
+            echo "::warning::$package: trusted publishing did not take it, so it goes up with NUGET_API_KEY"
             dotnet nuget push "$file" --api-key "$FIRST_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
           done
 

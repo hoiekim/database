@@ -142,12 +142,14 @@ packed as a release would be, and nothing is published or tagged. Its
 run is where a change to the workflow is seen to work before it is
 merged.
 
-**A green run does not prove trusted publishing.** npm and the `rust-publish`
-job both fall back to the token without failing when the trusted exchange
-doesn't work. Check what each registry recorded for the new version `Y`:
+**A green run does not prove trusted publishing.** npm, the `rust-publish`
+job and the `csharp-publish` job all fall back to a token without failing
+when the trusted exchange doesn't work. `csharp-publish` leaves a warning
+on the run when it does, since NuGet shows no record of it. Check what
+each registry recorded for the new version `Y`:
 
 ```sh
-# npm, for each of the six packages: a trustedPublisher field, not a user account
+# npm, for each of the seven packages: a trustedPublisher field, not a user account
 curl -s https://registry.npmjs.org/@hoie%2fdatabase/Y | jq ._npmUser
 
 # crates.io, for each of the four crates: trustpub_data names this repository and the run
