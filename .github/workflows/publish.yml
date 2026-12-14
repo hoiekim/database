@@ -158,8 +158,10 @@ jobs:
           for k in sys.argv[2].split("."): d = d[k]
           print(d)' "$1" "$2"; }
           # 200: that version is up. 404: it is not. Anything else stops the run.
+          # curl tries again on an answer that says to (429, 5xx), as a
+          # registry gives under load, waiting longer each time.
           missing() {
-            code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "$1")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "$1")
             case "$code" in
               200) return 1 ;;
               404) return 0 ;;
@@ -175,7 +177,7 @@ jobs:
           }
           # A file of a release on GitHub: a redirect to it, or 404.
           unreleased() {
-            code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "https://github.com/$GITHUB_REPOSITORY/releases/download/$1/$2")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "https://github.com/$GITHUB_REPOSITORY/releases/download/$1/$2")
             case "$code" in
               302) return 1 ;;
               404) return 0 ;;
@@ -1282,7 +1284,7 @@ jobs:
           bundle="$RUNNER_TEMP/bundle"
           mkdir -p "$bundle/io/github/hoiekim"
           for artifact in database-client database; do
-            answer=$(curl -sS --fail-with-body -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION") \
+            answer=$(curl -sS --retry 8 --retry-max-time 300 --fail-with-body -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION") \
               || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $answer"; exit 1; }
             case "$(jq -r .published <<< "$answer")" in
               true) echo "$artifact $VERSION is already up"; continue ;;
@@ -1456,7 +1458,7 @@ jobs:
         run: |
           for package in Hoie.Database.Client Hoie.Database; do
             id=$(tr '[:upper:]' '[:lower:]' <<< "$package")
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
             case "$code" in
               200) echo "$package $VERSION is already up"; continue ;;
               404) ;;
