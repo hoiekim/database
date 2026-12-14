@@ -69,7 +69,9 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   statement in one request, no batches, no `explain`, none of the
   requests about roles, no `whole()` access (version 7), and none of
   the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). It does set and read a column's
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's
   `keep_start(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
   describes summary indexes (below).
 - **Calls block.** A `Client` may be shared between threads; it keeps a
