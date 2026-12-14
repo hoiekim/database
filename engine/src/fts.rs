@@ -760,7 +760,7 @@ fn flush<P: PagesMut>(p: &mut P, mut root: PageId, state: &mut State) -> Result<
     let lead_of = |row: usize| &stored[row][leads[row].0..leads[row].1];
     // The rows by leading keys, and in their own order under each.
     let mut order: Vec<usize> = (0..stored.len()).collect();
-    order.sort_by(|a, b| lead_of(*a).cmp(lead_of(*b)).then(a.cmp(b)));
+    order.sort_unstable_by(|a, b| lead_of(*a).cmp(lead_of(*b)).then(a.cmp(b)));
 
     let mut tree = btree::Builder::new();
     let mut writer = RunWriter::new();

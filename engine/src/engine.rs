@@ -1057,7 +1057,7 @@ impl Engine {
 
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.inner.databases().keys().filter(|n| !n.contains(RESTORING)).cloned().collect();
-        names.sort();
+        names.sort_unstable();
         names
     }
 

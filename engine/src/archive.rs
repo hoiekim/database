@@ -223,7 +223,7 @@ impl Archive {
     /// The histories the archive holds, by name.
     pub fn histories(&self) -> Result<Vec<String>> {
         let mut names: Vec<String> = self.vfs.list_dirs(&self.dir)?.into_iter().filter(|name| parse_history(name).is_some()).collect();
-        names.sort();
+        names.sort_unstable();
         Ok(names)
     }
 
@@ -416,7 +416,10 @@ impl Archive {
         // The note that it ended goes last: until then it is still a
         // history that may be removed, however far this got.
         let mut files = self.vfs.list(&dir)?;
-        files.sort_by_key(|name| name == ENDED);
+        if let Some(at) = files.iter().position(|name| name == ENDED) {
+            let ended = files.remove(at);
+            files.push(ended);
+        }
         for name in files {
             self.vfs.remove(&dir.join(name))?;
         }

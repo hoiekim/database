@@ -1075,7 +1075,7 @@ impl Store {
             let mem = self.mem.read().unwrap();
             mem.flushing.iter().map(|(id, page)| (*id, page.clone())).collect()
         };
-        pages.sort_by_key(|(id, _)| *id);
+        pages.sort_unstable_by_key(|(id, _)| *id);
         // Sent to the disk a stretch at a time as they are written, and
         // with them the pages written out since the last checkpoint that
         // lie in the same stretch (`flush_dirty_if_many`): synced whole,

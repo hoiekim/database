@@ -1695,6 +1695,138 @@ six runs of each at twenty times its length, 57,372-65,166 against
 JSON, and a build without the change to the sort of rows made
 51,715-64,344 there, median 63,390, so the sort is not it either.
 
+### Sorts that need not keep ties
+
+Measured against the tree before it (`main` at 9dc6504), built and run
+as in the section above, on the same machine.
+
+A stable sort (`sort`, `sort_by`, `sort_by_key`) keeps the elements
+that compare equal in the order they came in, and the standard library
+compiles one for each type of element and each way of comparing; an
+unstable one (`sort_unstable` and its kin) is smaller. Fifteen sorts
+are now unstable, each of elements no two of which compare equal
+unless they are equal throughout: names from a directory, in the VFS,
+the archive and the engine; the keys of the rows that refer to a row
+(`write.rs`); a plan's ranges; the rows of a full-text index as it is
+built, by their leading keys and then their place; a summary's groups;
+the pages of a checkpoint, by their id; a JSON object's keys when two
+objects are compared (`value.rs`); the cluster's databases, loads and
+kept files; and the query and headers of a request to an object store,
+as it is signed. A sort whose ties are part of the answer stays stable:
+the rows of a query's `order_by` (`exec::sort_rows`), a summary's
+changes, of which the older of two is kept, a full-text search's
+results, and a JSON object's entries (`json::sort_entries`).
+
+Two sorts were not needed. Dropping a table that another refers to
+names one such table, and a role is told of one it holds a right on if
+there is one: that is now the first such found, not the first after a
+sort. Removing a history removes the note that it ended last: the note
+is now moved to the end.
+
+An update's or a delete's `order_by` sorted the rows it found once for
+each kind of row the statement hands on (`targets` is generic over
+it). They are now sorted by their places (`order_of`), once; a place
+breaks a tie, so that rows that tie keep the order they were found in,
+as the stable sort kept them. A test holds it to that on seventy rows
+of four days (`rows_that_tie_in_an_ordered_write_keep_the_order_they_were_found_in`,
+in `engine/tests/planner.rs`), and fails when the tie is left to the
+sort.
+
+| The `database` binary, bytes | before | now | |
+|---|---:|---:|---:|
+| default | 3,241,104 | 3,203,952 | -37,152 (-1.1%) |
+| `--features tls` | 4,949,760 | 4,912,544 | -37,216 (-0.8%) |
+| `--features tls,cluster,objects` | 5,497,752 | 5,454,840 | -42,912 (-0.8%) |
+| The native module for Node | 3,078,312 | 3,040,808 | -37,504 (-1.2%) |
+| The native module for Python | 2,990,208 | 2,952,848 | -37,360 (-1.2%) |
+| The C library (`libhoie_database_embedded.so`) | 2,886,608 | 2,849,136 | -37,472 (-1.3%) |
+| The native library for Java | 3,053,048 | 3,015,640 | -37,408 (-1.2%) |
+
+The libraries lose the same 37 kB; with the cluster and object stores,
+their five sorts add 6 kB more.
+
+What a request costs, before and now, in instructions, counted as in
+the section above (the workload run once and three times over under
+`valgrind --tool=callgrind` from one connection, the difference
+divided by the requests between), two runs of each:
+
+| | before | now |
+|---|---:|---:|
+| A session lookup through the server | 27,870-28,048 | 27,917-28,003 |
+| A durable insert through the server | 43,797-43,798 | 43,986-45,051 |
+| An embedded session lookup | 22,090-22,096 | 22,100-22,134 |
+| An embedded durable insert | 41,462-41,495 | 41,517-41,546 |
+
+The server's durable inserts vary from run to run by more than that:
+six runs of the tree before, and six of it with both this change and
+the one below, ranged over 43,389-44,728 and 43,143-45,072.
+
+The benchmark, `--only ours` and then `--only embedded`, six runs of
+each tree, taken in turn with a third tree (the change below) in each
+of the six orders of the three: operations a second (rows for the bulk
+insert), the median and the range. Every binary was copied afresh just
+before (`cat old > new`), for a reason given below.
+
+| Workload | server, before | | now | | | embedded, before | | now | | |
+|---|---:|---|---:|---|---:|---:|---|---:|---|---:|
+| bulk load, statements | 27.6 | 26.2-28.8 | 28.3 | 27.3-28.9 | 1.03× | 31.2 | 29.6-31.6 | 29.6 | 28.8-31.7 | 0.95× |
+| bulk insert of JSON documents, rows | 15,468 | 13,668-17,082 | 15,933 | 13,122-16,785 | 1.03× | 32,781 | 30,300-39,743 | 33,608 | 30,495-35,042 | 1.03× |
+| session lookup with user (1 connection) | 93,216 | 87,526-94,579 | 92,481 | 88,061-97,588 | 0.99× | 328,265 | 307,763-386,253 | 360,503 | 287,542-392,149 | 1.10× |
+| session lookup with user (16 connections) | 108,488 | 93,972-117,130 | 109,039 | 101,892-114,324 | 1.01× | 932,867 | 595,462-1,111,909 | 799,022 | 719,771-1,117,872 | 0.86× |
+| durable insert (1 connection) | 18,122 | 16,806-18,595 | 18,242 | 17,565-18,464 | 1.01× | 16,993 | 16,015-27,918 | 17,836 | 16,670-26,202 | 1.05× |
+| durable insert (16 connections) | 44,737 | 32,258-53,149 | 44,774 | 32,777-53,224 | 1.00× | 49,534 | 40,686-67,350 | 45,388 | 41,104-64,893 | 0.92× |
+| rate-limit upsert, durable (8 connections) | 33,846 | 25,105-37,495 | 33,267 | 27,366-37,288 | 0.98× | 40,740 | 33,461-55,344 | 42,255 | 36,407-55,023 | 1.04× |
+| rate-limit upsert, unlogged (8 connections) | 65,078 | 54,171-71,404 | 62,897 | 57,804-70,898 | 0.97× | 84,200 | 74,501-113,764 | 84,769 | 76,345-108,353 | 1.01× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 18,798 | 15,581-20,010 | 17,678 | 17,184-20,532 | 0.94× | 46,449 | 36,742-70,825 | 46,764 | 44,044-68,127 | 1.01× |
+| flag update by key (4 connections) | 19,185 | 14,341-22,242 | 17,940 | 17,308-21,691 | 0.94× | 23,216 | 20,709-27,189 | 23,535 | 20,263-27,674 | 1.01× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 11,186 | 9,220-12,138 | 11,037 | 9,919-12,903 | 0.99× | 18,011 | 16,032-25,969 | 17,295 | 15,995-19,046 | 0.96× |
+| count unread of a user's 5,000 mails (4 connections) | 588 | 493-622 | 571 | 526-616 | 0.97× | 643 | 608-829 | 675 | 574-818 | 1.05× |
+| full-text search, top 20 (4 connections) | 7,488 | 6,442-8,026 | 7,478 | 6,101-8,449 | 1.00× | 4,330 | 3,823-5,839 | 4,904 | 3,799-5,369 | 1.13× |
+| transfer transaction, all into one account (8 connections) | 3,473 | 3,099-3,789 | 3,555 | 3,322-3,925 | 1.02× | 9,997 | 9,362-10,737 | 11,114 | 10,735-11,848 | 1.11× |
+| transfer sent whole, as one request (8 connections) | 24,195 | 19,302-29,647 | 25,893 | 21,167-27,116 | 1.07× | 28,185 | 22,812-39,299 | 28,283 | 27,293-34,806 | 1.00× |
+| transfer sent whole, all into one account (8 connections) | 21,799 | 18,887-30,130 | 20,021 | 14,035-26,916 | 0.92× | 20,755 | 18,160-26,412 | 20,656 | 18,570-29,704 | 1.00× |
+| transfer in a serial transaction, all into one account (8 connections) | 3,631 | 3,550-4,460 | 3,827 | 3,692-4,170 | 1.05× | 20,748 | 11,684-26,221 | 21,457 | 16,458-25,604 | 1.03× |
+
+Every range overlaps the one before it, and the medians fall on both
+sides of it: nine of the eighteen server workloads and five of the
+seventeen embedded ones are under it. The server's memory when idle,
+as the benchmark reads it, was 3.77-3.88 MB before and 3.69-3.84 MB
+now; the most it held in a run, 98.2-102.9 MB and 97.4-101.1 MB; its
+CPU for a whole run, 42.1-47.9 s and 42.6-45.5 s. The embedded runs'
+CPU, the benchmark's own included, was 38.1-42.2 s and 37.6-43.6 s.
+
+**A binary written a moment ago is not one written earlier.** A server
+started from a binary just written, by the linker or by a copy, held
+up to about 1 MB more when idle than one started from a file written
+hours before: four starts of each, `Pss` 1,429-2,496 kB from the tree
+before, built hours earlier, and 2,527-2,609 kB from this one, just
+built; and 2,378-2,571 kB against 2,435-2,582 kB once both were copied
+afresh. The page cache holds a
+file just written otherwise than one read back, which is an
+inference that was not taken further. Two trees compared, one built a
+moment ago and the other an hour before, differ by it in memory, and
+in the runs above it seemed in speed too: before every binary was
+copied afresh, the tree built last came out lower in most of the
+embedded workloads, by a tenth or so, though it ran the same
+instructions. So the binaries compared are copied afresh together.
+
+**Left out: every task of one type.** The runtime compiles a task, for
+each of its two kinds of scheduler, once for each type of work it is
+given, and its pool once for each closure given to `spawn_blocking`.
+Boxing them all, the work of every task (`Pin<Box<dyn Future>>`) and
+every closure for the pool, took 39 kB more off the default build
+(3,165,288 bytes with the sorts), 65 kB off a build with TLS and 150 kB
+off one with TLS, the cluster and object stores, and 22 kB off each
+library, for the same instructions a request. In the runs above, as
+the third tree, its server came out under the tree before in fifteen
+of eighteen workloads, its durable writes the most (16 connections,
+0.87×; the durable upsert, 0.86×), and its embedded database over it
+in thirteen of seventeen; earlier sets, before the binaries were
+copied afresh, said otherwise in both. A box adds an allocation to
+every task started and a call through a pointer to every poll of one,
+and the connection's own task is polled for every request. It was
+left out until it can be shown to cost nothing.
+
 ### What is left
 
 | What is left | What it takes now | What it would give | Cost |
@@ -1704,6 +1836,7 @@ JSON, and a build without the change to the sort of rows made
 | **Allocations in a statement's way.** 24 for an embedded lookup and 130 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
 | **The reader of debugging information for backtraces** | 0.14 MB of the binary | That much | Not on a stable toolchain: it comes with the standard library as built |
 | **Functions of the same code folded into one** by the linker (`-C link-arg=-Wl,--icf=all` to `rust-lld`) | 37 kB of the binary that are second copies of identical machine code (4 kB with `--icf=safe`) | That much | Set for one linker: a build with another, or with the toolchain the crates' `rust-version` names, which links with the system's, would refuse it; and two functions folded into one share an address, which code that compares function pointers would notice |
+| **Every task of one type**: the server's tasks and its blocking work boxed ("Left out: every task of one type", above) | 39 kB of the default binary, 150 kB with TLS, the cluster and object stores | That much | Its server's durable writes came out a seventh lower in one set of runs and not in others: to be shown to cost nothing first |
 | **A runtime thread for each core, up to four**, with the engine's two | Seven threads when idle, each asleep; a thread's stack is address space until it is touched | Nothing measurable in memory | None worth its risk |
 
 ## At the small end, and the large
