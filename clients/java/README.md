@@ -12,9 +12,6 @@ later.
 </dependency>
 ```
 
-It is not on Maven Central yet. Until it is, install it from this
-repository with `mvn install` in `clients/java`.
-
 ```java
 import static io.github.hoiekim.database.client.Expr.*;
 

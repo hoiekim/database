@@ -12,13 +12,15 @@ parser and no optimizer, and the server does exactly what it is asked.
 A query that names no index is the one thing chosen for: the server
 reads a range of a key off its filter, by a few fixed rules, where that
 is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
-vocabulary for TypeScript, Python, Go, Java, C#, C++ and Swift. The first
-three are published:
+vocabulary for TypeScript, Python, Go, Java, C#, C++ and Swift. Each is
+published where its language looks for packages:
 `hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
-and [PyPI](https://pypi.org/project/hoie-database-client/), and
-`@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client).
-Each of the others has a README in its directory that says how it is
-built and used. `docs/PROTOCOL.md` is the wire protocol, for writing one
+and [PyPI](https://pypi.org/project/hoie-database-client/),
+`@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client),
+`io.github.hoiekim:database-client` on Maven Central,
+`Hoie.Database.Client` on NuGet, and the Go, Swift and C++ clients from
+this repository's tags. Each has a README in its directory that says how
+it is installed and used. `docs/PROTOCOL.md` is the wire protocol, for writing one
 in any other language.
 
 ```rust

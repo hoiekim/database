@@ -84,26 +84,43 @@ its own is answered on the thread that asked.
 
 The library is Rust, the crate `hoie-database-c` in `../c`, with the C
 header `../c/include/hoie_database.h`. This module links its static
-library, `../target/release/libhoie_database_embedded.a`, into the
-program, so the program needs nothing beside it when it runs. Build the
-library first, on the machine and for the system the program is built
-for (Linux or macOS):
+library, `libhoie_database_embedded.a`, into the program, so the program
+needs nothing beside it when it runs. cgo finds the library and the
+header where `CGO_LDFLAGS` and `CGO_CFLAGS` say: `-L` a directory that
+holds the static library alone (beside a `.so` or `.dylib`, the linker
+would take that one instead), and `-I` the header's.
+
+Each release has them built, for Linux (x86-64 and arm64, glibc 2.28 or
+later) and macOS (arm64 and x86-64): the GitHub release
+`embedded-c-v<version>` of the repository holds
+`hoie-database-embedded-<version>-<platform>.tar.gz`, for the platforms
+`linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and `darwin-x64`:
+
+```sh
+go get github.com/hoiekim/database/bindings/go
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.7/hoie-database-embedded-0.1.7-linux-x64-gnu.tar.gz | tar -xz
+export CGO_CFLAGS=-I$PWD/hoie-database-embedded-0.1.7-linux-x64-gnu/include
+export CGO_LDFLAGS=-L$PWD/hoie-database-embedded-0.1.7-linux-x64-gnu/lib
+go build
+```
+
+In the repository, the header is found beside the module, and the
+library is built on the machine and for the system the program is built
+for, then copied into a directory of its own:
 
 ```sh
 cd bindings
 cargo build --release -p hoie-database-c
+mkdir -p target/static && cp target/release/libhoie_database_embedded.a target/static/
+export CGO_LDFLAGS=-L$PWD/target/static
 ```
-
-A module that uses this one from outside the repository builds it from
-a copy of the repository, with a `replace` directive to its
-`bindings/go`, since the library is not in the module itself.
 
 ## Testing
 
+With the library built and `CGO_LDFLAGS` set as above:
+
 ```sh
-cd bindings
-cargo build --release -p hoie-database-c
-cd go
+cd bindings/go
 go vet ./... && go test ./...
 ```
 

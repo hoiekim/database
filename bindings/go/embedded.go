@@ -17,9 +17,14 @@
 package embedded
 
 /*
+// The library and its header are found where CGO_LDFLAGS and CGO_CFLAGS
+// say: a directory that holds the static library alone (-L), so that it
+// is linked into the program, and the header's (-I). In the repository
+// the header is beside this module, in ../c/include, and the first line
+// below finds it there.
 #cgo CFLAGS: -I${SRCDIR}/../c/include
-#cgo linux LDFLAGS: ${SRCDIR}/../target/release/libhoie_database_embedded.a -lm -ldl -lpthread
-#cgo darwin LDFLAGS: ${SRCDIR}/../target/release/libhoie_database_embedded.a -lm
+#cgo linux LDFLAGS: -lhoie_database_embedded -lm -ldl -lpthread
+#cgo darwin LDFLAGS: -lhoie_database_embedded -lm
 #include <stdlib.h>
 #include "hoie_database.h"
 */

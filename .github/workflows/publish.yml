@@ -22,12 +22,45 @@ name: publish
 #   docker            database:<version>, database:<version>-tls and
 #                     database:<version>-cluster on Docker Hub (same
 #                     version as Cargo.toml)
+#   wasm              @hoie/database-wasm on npm, the same built for
+#                     WebAssembly, for Node and browsers (bindings/wasm)
+#   embedded-c        the C library the clients in Go, C#, Swift and C++
+#                     hold the database in their process with
+#                     (bindings/c): a release on GitHub,
+#                     `embedded-c-v<version>`, of its static library and
+#                     header for each platform (bindings/Cargo.toml)
+#   java              io.github.hoiekim:database-client and
+#                     io.github.hoiekim:database, which carries the native
+#                     library of each platform, on Maven Central
+#                     (clients/java, bindings/java)
+#   csharp            Hoie.Database.Client and Hoie.Database, which carries
+#                     the C library of each platform, on NuGet
+#                     (clients/csharp, bindings/csharp)
+#   go                the modules github.com/hoiekim/database/clients/go
+#                     and .../bindings/go: Go takes a module's version from
+#                     a tag, `clients/go/v<version>` and
+#                     `bindings/go/v<version>` (`Version` in
+#                     clients/go/doc.go)
+#   swift             the package at the root (Package.swift):
+#                     SwiftPM takes its version from a tag that is the bare
+#                     version, `<version>` (same version as Cargo.toml)
+#   cpp               the C++ client and its package on the C library
+#                     (clients/cpp, bindings/cpp), which an application
+#                     builds from the source: `cpp-v<version>` is the tag
+#                     to fetch it at
 #
 # After an upload, the run tags the commit `<package>-v<version>`
-# (`typescript-v0.1.1`), as the record of what was published from where. A
-# run that failed is run again from the Actions tab ("Run workflow" on
-# main; on another branch it publishes nothing), or by the next push: it
-# publishes what is still missing, and skips what is already up.
+# (`typescript-v0.1.1`), as the record of what was published from where.
+# For Go and Swift the tag is the publication, and `embedded-c` is a
+# release, whose tag the release makes: those have no record of their
+# own. A run that failed is run again from the Actions tab ("Run workflow"
+# on main; on another branch it publishes nothing), or by the next push:
+# it publishes what is still missing, and skips what is already up.
+#
+# A pull request that changes this file runs every job of the first kind
+# below, for every package, whatever is on the registries, so that what a
+# release would build and test is built and tested before the change is
+# merged; it publishes nothing and tags nothing.
 #
 # Each registry takes the upload by trusted publishing. crates.io and npm
 # set that up only on a package that already exists, so a new package's
@@ -37,29 +70,43 @@ name: publish
 # upload from a pending publisher, and it refuses two pending publishers
 # with the same repository, workflow and environment, so its two projects
 # publish from two environments: hoie-database-client from `pypi-client`,
-# hoie-database from `pypi`. Docker Hub uses DOCKER_HUB_USERNAME and
+# hoie-database from `pypi`. NuGet takes trusted publishing as well, from
+# the account NUGET_USER names, with NUGET_API_KEY as the token to fall
+# back on. Maven Central has no trusted publishing: it takes a token
+# (MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD) and files signed with
+# a key of the publisher's (MAVEN_GPG_PRIVATE_KEY, and its passphrase in
+# MAVEN_GPG_PASSPHRASE if it has one). The tags and the release on GitHub
+# are made with the run's own token. Docker Hub uses DOCKER_HUB_USERNAME and
 # DOCKER_HUB_ACCESS_TOKEN (the same pair cd.yml uses), and is skipped when
 # neither is set. The embedded packages
 # depend on the client (@hoie/database-client on npm, at the version of
-# clients/typescript; hoie-database-client on PyPI, as
-# bindings/python/pyproject.toml says): an embedded package publishes
-# only once its client is up, already or from the same run.
+# clients/typescript, for @hoie/database and @hoie/database-wasm;
+# hoie-database-client on PyPI, as bindings/python/pyproject.toml says;
+# database-client on Maven Central and Hoie.Database.Client on NuGet, at
+# the same version): an embedded package publishes only once its client is
+# up, already or from the same run. On Maven Central the two go up in one
+# upload, which Central publishes whole or not at all.
 #
 # Each package has two kinds of job. The first tests and packages it,
 # running every build and install script it needs, with no way to
 # publish. The second holds the publishing credential and runs none of the
 # project's code: it uploads what the first one made. The embedded
 # packages are built and tested on each platform by jobs of the first
-# kind.
+# kind; so are the native libraries of `java`, `csharp` and `embedded-c`,
+# by one job (`native`) for the three.
 on:
   push:
     branches: [main]
   workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/publish.yml]
 
 # One run at a time, so two merges never upload the same version at once.
+# A pull request's runs are a group of their own, which a newer push to it
+# cancels: they never hold up, or are held up by, a run that publishes.
 concurrency:
-  group: publish
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('publish-{0}', github.ref) || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -70,8 +117,9 @@ jobs:
   # the project's code. A registry that answers anything but "there" or
   # "not there" fails the run, rather than publish or skip on a guess.
   plan:
-    # "Run workflow" can name any branch: only main's commits publish.
-    if: github.ref == 'refs/heads/main'
+    # "Run workflow" can name any branch: only main's commits publish. A
+    # pull request's run plans as well, to test, and publishes nothing.
+    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.plan.outputs.rust }}
@@ -85,6 +133,20 @@ jobs:
       python-version: ${{ steps.plan.outputs.python-version }}
       embedded-node-version: ${{ steps.plan.outputs.embedded-node-version }}
       embedded-python-version: ${{ steps.plan.outputs.embedded-python-version }}
+      wasm: ${{ steps.plan.outputs.wasm }}
+      embedded-c: ${{ steps.plan.outputs.embedded-c }}
+      java: ${{ steps.plan.outputs.java }}
+      csharp: ${{ steps.plan.outputs.csharp }}
+      go: ${{ steps.plan.outputs.go }}
+      swift: ${{ steps.plan.outputs.swift }}
+      cpp: ${{ steps.plan.outputs.cpp }}
+      wasm-version: ${{ steps.plan.outputs.wasm-version }}
+      embedded-c-version: ${{ steps.plan.outputs.embedded-c-version }}
+      java-version: ${{ steps.plan.outputs.java-version }}
+      csharp-version: ${{ steps.plan.outputs.csharp-version }}
+      go-version: ${{ steps.plan.outputs.go-version }}
+      swift-version: ${{ steps.plan.outputs.swift-version }}
+      cpp-version: ${{ steps.plan.outputs.cpp-version }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -104,11 +166,41 @@ jobs:
               *) echo "::error::$1 answered $code" >&2; exit 1 ;;
             esac
           }
+          # A tag that is not on GitHub yet: for Go and Swift, the
+          # publication itself; for C++, the record. An answer git cannot
+          # give stops the run.
+          untagged() {
+            local found
+            found=$(git ls-remote --tags origin "refs/tags/$1") || { echo "::error::git ls-remote failed for $1" >&2; exit 1; }
+            [ -z "$found" ]
+          }
+          # A file of a release on GitHub: a redirect to it, or 404.
+          unreleased() {
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "https://github.com/$GITHUB_REPOSITORY/releases/download/$1/$2")
+            case "$code" in
+              302) return 1 ;;
+              404) return 0 ;;
+              *) echo "::error::the release $1 answered $code for $2" >&2; exit 1 ;;
+            esac
+          }
+          # A version read from a file, and never an empty one.
+          need() {
+            [ -n "$2" ] || { echo "::error::no version found for $1" >&2; exit 1; }
+            echo "$2"
+          }
           rust=$(toml Cargo.toml workspace.package.version)
           typescript=$(jq -r .version clients/typescript/package.json)
           python=$(toml clients/python/pyproject.toml project.version)
           embedded_node=$(jq -r .version bindings/node/package.json)
           embedded_python=$(toml bindings/python/pyproject.toml project.version)
+          wasm=$(need wasm "$(jq -r .version bindings/wasm/package.json)")
+          embedded_c=$(need embedded-c "$(toml bindings/Cargo.toml workspace.package.version)")
+          java=$(need java "$(python3 -c 'import sys, xml.etree.ElementTree as E
+          print(E.parse(sys.argv[1]).getroot().findtext("{http://maven.apache.org/POM/4.0.0}version") or "")' clients/java/pom.xml)")
+          csharp=$(need csharp "$(sed -n 's|^ *<Version>\(.*\)</Version>$|\1|p' clients/csharp/src/Hoie.Database.Client/Hoie.Database.Client.csproj)")
+          go=$(need go "$(sed -n 's/^const Version = "\(.*\)"$/\1/p' clients/go/doc.go)")
+          swift=$rust
+          cpp=$(need cpp "$(sed -n 's/^project(hoie_database_client VERSION \([^ ]*\) .*/\1/p' clients/cpp/CMakeLists.txt)")
           {
             echo "rust-version=$rust"
             echo "typescript-version=$typescript"
@@ -128,7 +220,47 @@ jobs:
             done
             echo "embedded-node=$n"
             missing "https://pypi.org/pypi/hoie-database/$embedded_python/json" && echo embedded-python=true || echo embedded-python=false
-          } | tee -a "$GITHUB_OUTPUT"
+            echo "wasm-version=$wasm"
+            echo "embedded-c-version=$embedded_c"
+            echo "java-version=$java"
+            echo "csharp-version=$csharp"
+            echo "go-version=$go"
+            echo "swift-version=$swift"
+            echo "cpp-version=$cpp"
+            missing "https://registry.npmjs.org/@hoie%2fdatabase-wasm/$wasm" && echo wasm=true || echo wasm=false
+            c=false
+            for platform in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64; do
+              unreleased "embedded-c-v$embedded_c" "hoie-database-embedded-$embedded_c-$platform.tar.gz" && c=true
+            done
+            echo "embedded-c=$c"
+            # Maven Central's files appear some minutes after Central has
+            # published them: java-publish asks Central itself before it
+            # uploads.
+            j=false
+            for artifact in database-client database; do
+              missing "https://repo1.maven.org/maven2/io/github/hoiekim/$artifact/$java/$artifact-$java.pom" && j=true
+            done
+            echo "java=$j"
+            n=false
+            for package in hoie.database.client hoie.database; do
+              missing "https://api.nuget.org/v3-flatcontainer/$package/$csharp/$package.nuspec" && n=true
+            done
+            echo "csharp=$n"
+            g=false
+            for module in clients/go bindings/go; do
+              untagged "$module/v$go" && g=true
+            done
+            echo "go=$g"
+            untagged "$swift" && echo swift=true || echo swift=false
+            untagged "cpp-v$cpp" && echo cpp=true || echo cpp=false
+          } > "$RUNNER_TEMP/plan"
+          cat "$RUNNER_TEMP/plan"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "A pull request: every package is tested and packaged, and none is published."
+            sed -E 's/^([a-z-]+)=(true|false)$/\1=true/' "$RUNNER_TEMP/plan" >> "$GITHUB_OUTPUT"
+          else
+            cat "$RUNNER_TEMP/plan" >> "$GITHUB_OUTPUT"
+          fi
 
       # Secrets stay scoped to this step alone, in a job that runs none of
       # the project's code (as in cd.yml).
@@ -139,6 +271,12 @@ jobs:
           DOCKER_HUB_ACCESS_TOKEN: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
           VERSION: ${{ steps.plan.outputs.rust-version }}
         run: |
+          # A pull request builds the images to test them, and asks Docker
+          # Hub nothing.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            echo "docker=true" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$DOCKER_HUB_USERNAME" ] && [ -z "$DOCKER_HUB_ACCESS_TOKEN" ]; then
             echo "::notice::Publishing Docker images is skipped: the secrets DOCKER_HUB_USERNAME and DOCKER_HUB_ACCESS_TOKEN are not set"
             echo "docker=false" | tee -a "$GITHUB_OUTPUT"
@@ -192,6 +330,7 @@ jobs:
 
   rust-publish:
     needs: [plan, rust-test]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: crates-io
     permissions:
@@ -258,6 +397,7 @@ jobs:
 
   typescript-publish:
     needs: typescript-test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -308,6 +448,7 @@ jobs:
 
   python-publish:
     needs: python-test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment: pypi-client
     permissions:
@@ -454,7 +595,7 @@ jobs:
   # plan says which of the two a skip is.
   embedded-node-publish:
     needs: [plan, embedded-node-pack, typescript-publish]
-    if: ${{ !cancelled() && needs.embedded-node-pack.result == 'success' && (needs.plan.outputs.typescript == 'false' || needs.typescript-publish.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.embedded-node-pack.result == 'success' && (needs.plan.outputs.typescript == 'false' || needs.typescript-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -561,7 +702,7 @@ jobs:
   # Only once its client is up, as for Node.
   embedded-python-publish:
     needs: [plan, embedded-python-test, embedded-python-source, python-publish]
-    if: ${{ !cancelled() && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.embedded-python-test.result == 'success' && needs.embedded-python-source.result == 'success' && (needs.plan.outputs.python == 'false' || needs.python-publish.result == 'success') }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -674,7 +815,7 @@ jobs:
   # durability, or TLS test cannot still push immutable Docker tags.
   docker-publish:
     needs: [plan, docker-test, rust-test]
-    if: ${{ !cancelled() && needs.docker-test.result == 'success' && (needs.plan.outputs.rust == 'false' || needs.rust-test.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.docker-test.result == 'success' && (needs.plan.outputs.rust == 'false' || needs.rust-test.result == 'success') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -727,16 +868,847 @@ jobs:
             docker push "$DOCKER_HUB_USERNAME/database:$tag"
           done
 
+  # @hoie/database-wasm: the module built for WebAssembly, its tests under
+  # Node and in the runner's Chrome, and the TypeScript client's suite
+  # against it both ways, as ci.yml runs them; then the package, installed
+  # from its tarball beside the client's, as an application would install
+  # them, before it is published.
+  wasm-test:
+    needs: plan
+    if: needs.plan.outputs.wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_TEST_EMBEDDED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test
+        run: |
+          rustup target add wasm32-wasip1
+          (cd clients/typescript && npm ci && npm run build)
+          cd bindings/wasm
+          npm ci
+          npm run wasm
+          npm test
+          DATABASE_TEST_BROWSER=1 npm run test:browser
+          cd ../../clients/typescript
+          DATABASE_TEST_EMBEDDED=wasm npm test
+          DATABASE_TEST_EMBEDDED=wasm-browser npm test
+      - name: Check the version, and pack
+        working-directory: bindings/wasm
+        env:
+          VERSION: ${{ needs.plan.outputs.wasm-version }}
+        run: |
+          test "$(node -p 'require("./package.json").version')" = "$VERSION"
+          mkdir -p "$RUNNER_TEMP/npm"
+          (cd ../../clients/typescript && npm pack --pack-destination "$RUNNER_TEMP")
+          # The client as it is on npm, in place of the directory beside it.
+          npm pkg set "dependencies.@hoie/database-client=^$(node -p 'require("../../clients/typescript/package.json").version')"
+          cp ../../LICENSE .
+          npm pack --pack-destination "$RUNNER_TEMP/npm"
+      - name: Install the packages, and use them
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir application && cd application
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund ../hoie-database-client-*.tgz ../npm/hoie-database-wasm-*.tgz
+          test -s node_modules/@hoie/database-wasm/hoie-database.wasm
+          node --input-type=module -e '
+            import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database-wasm";
+            const here = await open("data");
+            const db = await here.database("shop");
+            await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+            await db.insert(Insert.into("t").set("id", 1));
+            if ((await db.query(Query.table("t"))).length !== 1) throw new Error("the row is not there");
+            await here.close();
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-wasm
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+
+  # Only once its client is up, as for @hoie/database.
+  wasm-publish:
+    needs: [plan, wasm-test, typescript-publish]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.wasm-test.result == 'success' && (needs.plan.outputs.typescript == 'false' || needs.typescript-publish.result == 'success') }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@^11.5.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-wasm
+          path: npm
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for package in ./npm/hoie-database-wasm-*.tgz; do
+            name=$(tar -xzOf "$package" package/package.json | jq -r .name)
+            version=$(tar -xzOf "$package" package/package.json | jq -r .version)
+            if npm view "$name@$version" version > /dev/null 2>&1; then echo "$name $version is already up"; continue; fi
+            npm publish "$package" --access public
+          done
+
+  # The native libraries of the database held in a process, for the
+  # languages that load one: the C library of `bindings/c`
+  # (hoie_database_embedded), which the clients in Go, C#, Swift and C++
+  # link, and the JNI library of `bindings/java` (hoie_database_jni). Built
+  # where they are to run, as the Node module is: on Linux in an image with
+  # an older C library, so that they load wherever the system is newer.
+  # Each is tested on the runner, from C, from C# and from Java. Those for
+  # Intel Macs are built on Apple silicon, where they cannot be loaded, so
+  # they are built and not tested. The artifacts: for each platform, the
+  # release's archive of the static C library and its header
+  # (`embedded-c-<platform>`), the shared C library that NuGet's package
+  # carries (`native-shared-<platform>`), and the JNI library that Maven's
+  # jar carries (`native-jni-<platform>`).
+  native:
+    needs: plan
+    if: needs.plan.outputs.embedded-c == 'true' || needs.plan.outputs.java == 'true' || needs.plan.outputs.csharp == 'true' || needs.plan.outputs.go == 'true' || needs.plan.outputs.swift == 'true' || needs.plan.outputs.cpp == 'true'
+    strategy:
+      matrix:
+        include:
+          - platform: linux-x64-gnu
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_x86_64
+            shared: so
+          - platform: linux-arm64-gnu
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            image: quay.io/pypa/manylinux_2_28_aarch64
+            shared: so
+          - platform: darwin-arm64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            shared: dylib
+          - platform: darwin-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            shared: dylib
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ matrix.image }}
+      SHARED: ${{ matrix.shared }}
+      VERSION: ${{ needs.plan.outputs.embedded-c-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work -e TARGET "$IMAGE" bash -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            . "$HOME/.cargo/env"
+            cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c -p hoie-database-java --target "$TARGET"'
+      - name: Build the libraries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add "$TARGET"
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c -p hoie-database-java --target "$TARGET"
+      # The release's archive: a directory of the version and platform's
+      # name, with the header, the static library, and the license.
+      - name: Gather
+        run: |
+          built="bindings/target/$TARGET/release"
+          name="hoie-database-embedded-$VERSION-$PLATFORM"
+          archive="$RUNNER_TEMP/embedded-c/$name"
+          mkdir -p "$archive/include" "$archive/lib" "$RUNNER_TEMP/shared" "$RUNNER_TEMP/jni"
+          cp bindings/c/include/hoie_database.h "$archive/include/"
+          cp "$built/libhoie_database_embedded.a" "$archive/lib/"
+          cp LICENSE bindings/c/README.md "$archive/"
+          tar -czf "$RUNNER_TEMP/embedded-c/$name.tar.gz" -C "$RUNNER_TEMP/embedded-c" "$name"
+          cp "$built/libhoie_database_embedded.$SHARED" "$RUNNER_TEMP/shared/"
+          cp "$built/libhoie_database_jni.$SHARED" "$RUNNER_TEMP/jni/"
+      - name: Test from C
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          cmake -S bindings/c/tests -B "$RUNNER_TEMP/c-test" \
+            -DHOIE_DATABASE_EMBEDDED_LIBRARY="$RUNNER_TEMP/embedded-c/hoie-database-embedded-$VERSION-$PLATFORM/lib/libhoie_database_embedded.a"
+          cmake --build "$RUNNER_TEMP/c-test"
+          ctest --test-dir "$RUNNER_TEMP/c-test" --output-on-failure
+      - uses: actions/setup-dotnet@v4
+        if: matrix.platform != 'darwin-x64'
+        with:
+          dotnet-version: "8.0.x"
+      - name: Test from C#
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          export HOIE_DATABASE_LIBRARY="$RUNNER_TEMP/shared/libhoie_database_embedded.$SHARED"
+          dotnet test bindings/csharp
+      - uses: actions/setup-java@v4
+        if: matrix.platform != 'darwin-x64'
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Test from Java
+        if: matrix.platform != 'darwin-x64'
+        run: |
+          (cd clients/java && mvn -B -q install -DskipTests)
+          (cd bindings/java && mvn -B verify -Dnative.library.dir="$RUNNER_TEMP/jni")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: embedded-c-${{ matrix.platform }}
+          path: ${{ runner.temp }}/embedded-c/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-shared-${{ matrix.platform }}
+          path: ${{ runner.temp }}/shared/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-jni-${{ matrix.platform }}
+          path: ${{ runner.temp }}/jni/*
+          if-no-files-found: error
+
+  # The release `embedded-c-v<version>`, on the commit the libraries were
+  # built from, with an archive for each platform. It runs none of the
+  # project's code. A release a run cut short left without some of its
+  # archives is given the rest; one already whole is left alone.
+  embedded-c-publish:
+    needs: [plan, native]
+    if: github.event_name != 'pull_request' && needs.plan.outputs.embedded-c == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: embedded-c-*
+          merge-multiple: true
+          path: archives
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.embedded-c-version }}
+        run: |
+          tag="embedded-c-v$VERSION"
+          archives=(archives/*.tar.gz)
+          test "${#archives[@]}" = 4
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$tag" archives/*.tar.gz --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+              --title "C library $VERSION" \
+              --notes "The C library of the database held in the application's process (bindings/c), version $VERSION: for each platform, the static library and its header. bindings/c/README.md says how it is linked; the clients in Go, Swift and C++ link it as their READMEs say."
+            exit 0
+          fi
+          have=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for archive in archives/*.tar.gz; do
+            if grep -qxF "$(basename "$archive")" <<< "$have"; then echo "$(basename "$archive") is already up"; continue; fi
+            gh release upload "$tag" "$archive" --repo "$GITHUB_REPOSITORY"
+          done
+
+  # The two jars, each with its sources and documentation, and the
+  # database's jar with the JNI library of each platform inside it; their
+  # tests against a real server, and against the jar's own library for
+  # this runner; then laid out as a Maven repository and used from it, as
+  # an application would, before anything is signed or uploaded.
+  java-test:
+    needs: [plan, native]
+    if: needs.plan.outputs.java == 'true'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+      VERSION: ${{ needs.plan.outputs.java-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-jni-*
+          path: ${{ runner.temp }}/jni
+      # The jar's directory of each platform's library is named as
+      # Native.platform() names the machine it runs on.
+      - name: The libraries, into the jar
+        run: |
+          for pair in linux-x64-gnu:linux-x86_64 linux-arm64-gnu:linux-aarch64 darwin-x64:macos-x86_64 darwin-arm64:macos-aarch64; do
+            mkdir -p "bindings/java/native/${pair#*:}"
+            cp "$RUNNER_TEMP/jni/native-jni-${pair%%:*}"/* "bindings/java/native/${pair#*:}/"
+          done
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - name: Check the versions
+        run: |
+          version() { python3 -c 'import sys, xml.etree.ElementTree as E
+          ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+          root = E.parse(sys.argv[1]).getroot()
+          print(root.findtext(sys.argv[2], namespaces=ns))' "$1" "$2"; }
+          test "$(version clients/java/pom.xml m:version)" = "$VERSION"
+          test "$(version bindings/java/pom.xml m:version)" = "$VERSION"
+          test "$(version bindings/java/pom.xml "m:dependencies/m:dependency[m:artifactId='database-client']/m:version")" = "$VERSION"
+      - name: Test, and package
+        run: |
+          (cd clients/java && mvn -B install)
+          (cd bindings/java && mvn -B install)
+          (cd clients/java && DATABASE_TEST_EMBEDDED=1 mvn -B verify)
+      - name: Lay out as a repository
+        run: |
+          repository="$RUNNER_TEMP/maven"
+          for pair in database-client:clients/java database:bindings/java; do
+            artifact=${pair%%:*}
+            from=${pair#*:}
+            to="$repository/io/github/hoiekim/$artifact/$VERSION"
+            mkdir -p "$to"
+            cp "$from/pom.xml" "$to/$artifact-$VERSION.pom"
+            for kind in "" -sources -javadoc; do
+              cp "$from/target/$artifact-$VERSION$kind.jar" "$to/"
+            done
+          done
+          ls -R "$repository"
+          inside=$(unzip -Z1 "$repository/io/github/hoiekim/database/$VERSION/database-$VERSION.jar")
+          for library in linux-x86_64/libhoie_database_jni.so linux-aarch64/libhoie_database_jni.so macos-x86_64/libhoie_database_jni.dylib macos-aarch64/libhoie_database_jni.dylib; do
+            grep -qxF "io/github/hoiekim/database/native/$library" <<< "$inside"
+          done
+      # From the repository alone: the database's jar, and the client it
+      # depends on, as its pom says.
+      - name: Install the packages, and use them
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p application/src/main/java
+          cd application
+          cat > pom.xml <<EOF
+          <project xmlns="http://maven.apache.org/POM/4.0.0">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>application</groupId>
+            <artifactId>application</artifactId>
+            <version>1</version>
+            <properties>
+              <maven.compiler.release>17</maven.compiler.release>
+              <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+            </properties>
+            <repositories>
+              <repository>
+                <id>release</id>
+                <url>file://$RUNNER_TEMP/maven</url>
+              </repository>
+            </repositories>
+            <dependencies>
+              <dependency>
+                <groupId>io.github.hoiekim</groupId>
+                <artifactId>database</artifactId>
+                <version>$VERSION</version>
+              </dependency>
+            </dependencies>
+          </project>
+          EOF
+          cat > src/main/java/Main.java <<'EOF'
+          import io.github.hoiekim.database.Embedded;
+          import io.github.hoiekim.database.client.*;
+          import java.nio.file.Path;
+          import java.util.List;
+
+          public class Main {
+              public static void main(String[] args) throws Exception {
+                  try (Embedded here = Embedded.open(Path.of("data"))) {
+                      Client db = here.database("shop");
+                      db.createTable(new TableDef("t").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
+                      db.insert(Insert.into("t").set("id", 1));
+                      if (db.query(Query.table("t")).size() != 1) {
+                          throw new AssertionError("the row is not there");
+                      }
+                  }
+              }
+          }
+          EOF
+          mvn -B -q -Dmaven.repo.local="$RUNNER_TEMP/m2" compile dependency:build-classpath -Dmdep.outputFile=classpath
+          java -cp "target/classes:$(cat classpath)" Main
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maven-repository
+          path: ${{ runner.temp }}/maven/
+          if-no-files-found: error
+
+  # Signs each file, adds the checksums Maven Central asks for, and uploads
+  # what Central has not published yet as one bundle, which it publishes
+  # whole: the client with the database, or the one of them missing. It
+  # runs none of the project's code. Central publishes once it has
+  # validated the bundle; the job waits for that, and fails with Central's
+  # reasons if it does not.
+  java-publish:
+    needs: [plan, java-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: maven-central
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: maven-repository
+          path: maven
+      - name: Sign, and upload
+        env:
+          CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+          VERSION: ${{ needs.plan.outputs.java-version }}
+        run: |
+          for secret in CENTRAL_USERNAME CENTRAL_PASSWORD GPG_PRIVATE_KEY; do
+            if [ -z "${!secret}" ]; then echo "::error::Publishing to Maven Central needs the secret MAVEN_$secret"; exit 1; fi
+          done
+          central=https://central.sonatype.com/api/v1/publisher
+          auth="Authorization: Bearer $(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)"
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir -p "$bundle/io/github/hoiekim"
+          for artifact in database-client database; do
+            answer=$(curl -sS --fail-with-body -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION") \
+              || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $answer"; exit 1; }
+            case "$(jq -r .published <<< "$answer")" in
+              true) echo "$artifact $VERSION is already up"; continue ;;
+              false) cp -r "maven/io/github/hoiekim/$artifact" "$bundle/io/github/hoiekim/" ;;
+              *) echo "::error::Maven Central answered $answer for $artifact $VERSION"; exit 1 ;;
+            esac
+          done
+          if [ -z "$(ls "$bundle/io/github/hoiekim")" ]; then exit 0; fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --quiet --import <<< "$GPG_PRIVATE_KEY"
+          find "$bundle" -type f | while read -r file; do
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$file" <<< "$GPG_PASSPHRASE"
+            md5sum "$file" | cut -d' ' -f1 > "$file.md5"
+            sha1sum "$file" | cut -d' ' -f1 > "$file.sha1"
+          done
+          (cd "$bundle" && zip -qr "$RUNNER_TEMP/bundle.zip" .)
+          unzip -Z1 "$RUNNER_TEMP/bundle.zip"
+          id=$(curl -sS --fail-with-body -H "$auth" -F "bundle=@$RUNNER_TEMP/bundle.zip" \
+            "$central/upload?name=io.github.hoiekim-$VERSION&publishingType=AUTOMATIC") \
+            || { echo "::error::Maven Central refused the upload: $id"; exit 1; }
+          echo "Maven Central's deployment: $id"
+          # Validated, then published: some minutes, at most an hour.
+          for _ in $(seq 240); do
+            status=$(curl -sS --fail-with-body -X POST -H "$auth" "$central/status?id=$id") || { echo "$status"; sleep 15; continue; }
+            state=$(jq -r .deploymentState <<< "$status")
+            echo "$state"
+            case "$state" in
+              PUBLISHING|PUBLISHED) exit 0 ;;
+              FAILED) echo "::error::Maven Central did not publish it: $(jq -c .errors <<< "$status")"; exit 1 ;;
+            esac
+            sleep 15
+          done
+          echo "::error::Maven Central had not published deployment $id after an hour; its state is on central.sonatype.com"
+          exit 1
+
+  # The two packages, the database's with the shared C library of each
+  # platform under runtimes/<rid>/native; their tests against a real
+  # server, and against the package's own library for this runner; then
+  # installed from a folder, as an application would install them from
+  # NuGet, and used, before they are published.
+  csharp-test:
+    needs: [plan, native]
+    if: needs.plan.outputs.csharp == 'true'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+      VERSION: ${{ needs.plan.outputs.csharp-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-shared-*
+          path: ${{ runner.temp }}/shared
+      - name: The libraries, into the package
+        run: |
+          for pair in linux-x64-gnu:linux-x64 linux-arm64-gnu:linux-arm64 darwin-x64:osx-x64 darwin-arm64:osx-arm64; do
+            to="bindings/csharp/src/Hoie.Database/runtimes/${pair#*:}/native"
+            mkdir -p "$to"
+            cp "$RUNNER_TEMP/shared/native-shared-${pair%%:*}"/* "$to/"
+          done
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Check the versions
+        run: |
+          for project in clients/csharp/src/Hoie.Database.Client/Hoie.Database.Client.csproj bindings/csharp/src/Hoie.Database/Hoie.Database.csproj; do
+            test "$(sed -n 's|^ *<Version>\(.*\)</Version>$|\1|p' "$project")" = "$VERSION"
+          done
+      - name: Test, and pack
+        env:
+          HOIE_DATABASE_LIBRARY: ${{ github.workspace }}/bindings/csharp/src/Hoie.Database/runtimes/linux-x64/native/libhoie_database_embedded.so
+        run: |
+          dotnet test clients/csharp
+          dotnet test bindings/csharp
+          DATABASE_TEST_EMBEDDED=1 dotnet test clients/csharp
+          dotnet pack clients/csharp/src/Hoie.Database.Client -c Release -o "$RUNNER_TEMP/nuget"
+          dotnet pack bindings/csharp/src/Hoie.Database -c Release -o "$RUNNER_TEMP/nuget"
+          ls "$RUNNER_TEMP/nuget"
+          inside=$(unzip -Z1 "$RUNNER_TEMP/nuget/Hoie.Database.$VERSION.nupkg")
+          for library in linux-x64/native/libhoie_database_embedded.so linux-arm64/native/libhoie_database_embedded.so osx-x64/native/libhoie_database_embedded.dylib osx-arm64/native/libhoie_database_embedded.dylib; do
+            grep -qxF "runtimes/$library" <<< "$inside"
+          done
+      # From the folder alone, with a cache of its own: the database's
+      # package, the client it depends on, and the library .NET picks from
+      # the package for this machine (HOIE_DATABASE_LIBRARY is not set).
+      - name: Install the packages, and use them
+        working-directory: ${{ runner.temp }}
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-cache
+        run: |
+          mkdir application && cd application
+          cat > nuget.config <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="release" value="$RUNNER_TEMP/nuget" />
+            </packageSources>
+          </configuration>
+          EOF
+          cat > application.csproj <<EOF
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net8.0</TargetFramework>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="Hoie.Database" Version="$VERSION" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > Program.cs <<'EOF'
+          using Hoie.Database;
+          using Hoie.Database.Client;
+
+          await using Embedded here = await Embedded.OpenAsync("data");
+          Client db = await here.DatabaseAsync("shop");
+          await db.CreateTableAsync(new TableDef("t").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]));
+          await db.InsertAsync(Insert.Into("t").Set("id", 1));
+          if ((await db.QueryAsync(Query.Table("t"))).Count != 1)
+          {
+              throw new Exception("the row is not there");
+          }
+          EOF
+          dotnet run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuget
+          path: ${{ runner.temp }}/nuget/*.nupkg
+          if-no-files-found: error
+
+  # The client first, then the database, which depends on it. Trusted
+  # publishing first: NuGet's login gives a key for an hour, where the
+  # account NUGET_USER names has a policy for this repository and
+  # workflow; NUGET_API_KEY is the fallback, as for crates.io. A version
+  # NuGet already has is skipped.
+  csharp-publish:
+    needs: [plan, csharp-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget
+          path: nuget
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - uses: NuGet/login@v1
+        id: login
+        continue-on-error: true
+        with:
+          user: ${{ secrets.NUGET_USER }}
+      - name: Publish
+        env:
+          TRUSTED: ${{ steps.login.outputs.NUGET_API_KEY }}
+          FIRST_KEY: ${{ secrets.NUGET_API_KEY }}
+          VERSION: ${{ needs.plan.outputs.csharp-version }}
+        run: |
+          for package in Hoie.Database.Client Hoie.Database; do
+            id=$(tr '[:upper:]' '[:lower:]' <<< "$package")
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
+            case "$code" in
+              200) echo "$package $VERSION is already up"; continue ;;
+              404) ;;
+              *) echo "::error::NuGet answered $code for $package"; exit 1 ;;
+            esac
+            file="nuget/$package.$VERSION.nupkg"
+            if [ -n "$TRUSTED" ] && dotnet nuget push "$file" --api-key "$TRUSTED" --source https://api.nuget.org/v3/index.json --skip-duplicate; then continue; fi
+            if [ -z "$FIRST_KEY" ]; then echo "::error::$package: trusted publishing did not take it, and there is no NUGET_API_KEY"; exit 1; fi
+            dotnet nuget push "$file" --api-key "$FIRST_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
+
+  # Both modules' tests, as ci.yml runs them; that their versions agree;
+  # and the database's module built as a module from outside the
+  # repository is, where only what is in its own directory is there: from
+  # a copy of each module's directory alone, with the release's archive of
+  # the C library for this runner.
+  go-test:
+    needs: [plan, native]
+    if: needs.plan.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+      VERSION: ${{ needs.plan.outputs.go-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server and the library
+        run: |
+          cargo build -p hoie-database --locked --features tls
+          cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+          mkdir -p bindings/target/static
+          cp bindings/target/release/libhoie_database_embedded.a bindings/target/static/
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Check the versions
+        run: |
+          grep -qxF "require github.com/hoiekim/database/clients/go v$VERSION" bindings/go/go.mod
+      - name: Test
+        env:
+          CGO_LDFLAGS: -L${{ github.workspace }}/bindings/target/static
+        run: |
+          (cd clients/go && go vet ./... && go test -race ./...)
+          (cd bindings/go && go vet ./... && go test -race ./...)
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded-c-linux-x64-gnu
+          path: ${{ runner.temp }}/c
+      - name: Use the modules from outside the repository
+        working-directory: ${{ runner.temp }}
+        run: |
+          tar -xzf c/hoie-database-embedded-*-linux-x64-gnu.tar.gz -C c
+          library=$(echo "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu)
+          mkdir -p modules application
+          cp -r "$GITHUB_WORKSPACE/clients/go" modules/client
+          cp -r "$GITHUB_WORKSPACE/bindings/go" modules/embedded
+          cd application
+          cat > go.mod <<EOF
+          module application
+
+          go 1.22
+
+          require (
+          	github.com/hoiekim/database/bindings/go v$VERSION
+          	github.com/hoiekim/database/clients/go v$VERSION
+          )
+
+          replace github.com/hoiekim/database/bindings/go => ../modules/embedded
+
+          replace github.com/hoiekim/database/clients/go => ../modules/client
+          EOF
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"context"
+
+          	embedded "github.com/hoiekim/database/bindings/go"
+          	database "github.com/hoiekim/database/clients/go"
+          )
+
+          func main() {
+          	ctx := context.Background()
+          	here, err := embedded.Open("data")
+          	if err != nil {
+          		panic(err)
+          	}
+          	defer here.Close()
+          	db, err := here.Database(ctx, "shop")
+          	if err != nil {
+          		panic(err)
+          	}
+          	if err := db.CreateTable(ctx, database.NewTable("t").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")); err != nil {
+          		panic(err)
+          	}
+          	if _, err := db.Insert(ctx, database.InsertInto("t").Set("id", 1)); err != nil {
+          		panic(err)
+          	}
+          	rows, err := db.Query(ctx, database.QueryTable("t"))
+          	if err != nil {
+          		panic(err)
+          	}
+          	if len(rows.All()) != 1 {
+          		panic("the row is not there")
+          	}
+          }
+          EOF
+          CGO_CFLAGS="-I$library/include" CGO_LDFLAGS="-L$library/lib" go build -o application .
+          ./application
+          # Linked in whole: nothing of the library is looked for at run time.
+          if ldd ./application | grep hoie_database; then echo "::error::the application loads the library at run time"; exit 1; fi
+
+  # Go takes a module's version from its tag: the client's first, then the
+  # database's, which requires it. It runs only git, and asks Go's module
+  # proxy for each, which then keeps it for everyone. A tag already there
+  # is left as it is: a version Go has seen never changes.
+  go-publish:
+    needs: [plan, go-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag
+        env:
+          VERSION: ${{ needs.plan.outputs.go-version }}
+        run: |
+          for module in clients/go bindings/go; do
+            tag="$module/v$VERSION"
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null; then echo "$tag exists"; continue; fi
+            git tag "$tag" "$GITHUB_SHA"
+            git push origin "refs/tags/$tag" || { echo "::error::could not push $tag; add it by hand: git push origin $GITHUB_SHA:refs/tags/$tag"; exit 1; }
+          done
+          for module in clients/go bindings/go; do
+            curl -sSf -o /dev/null "https://proxy.golang.org/github.com/hoiekim/database/$module/@v/v$VERSION.info" \
+              || echo "::warning::Go's module proxy has not taken $module v$VERSION yet; it will when it is first asked for"
+          done
+
+  # The client's suite against a real server, and both suites against the
+  # release's archive of the C library for this runner, linked in whole:
+  # what an application that depends on the package and that archive
+  # builds.
+  swift-test:
+    needs: [plan, native]
+    if: needs.plan.outputs.swift == 'true'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded-c-linux-x64-gnu
+          path: ${{ runner.temp }}/c
+      - name: Client
+        run: |
+          swift build
+          swift test --filter HoieDatabaseClientTests
+      - name: In the application's process
+        env:
+          DATABASE_TEST_EMBEDDED: "1"
+        run: |
+          tar -xzf "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu.tar.gz -C "$RUNNER_TEMP/c"
+          library=$(echo "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu/lib)
+          swift test --scratch-path .build/embedded -Xlinker -L"$library"
+
+  # SwiftPM takes the package's version from a tag that is the bare
+  # version. It runs only git. A tag already there is left as it is.
+  swift-publish:
+    needs: [plan, swift-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag
+        env:
+          VERSION: ${{ needs.plan.outputs.swift-version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" > /dev/null; then echo "$VERSION exists"; exit 0; fi
+          git tag "$VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$VERSION" || { echo "::error::could not push $VERSION; add it by hand: git push origin $GITHUB_SHA:refs/tags/$VERSION"; exit 1; }
+
+  # The C++ client's suite, the package on the C library against the
+  # release's archive for this runner, and an application that fetches
+  # the source at the tag, as clients/cpp/README.md says, here from an
+  # archive of this commit made as GitHub makes one of a tag. What is
+  # published is the tag `cpp-v<version>`, which `tag` makes once this
+  # passes.
+  cpp-test:
+    needs: [plan, native]
+    if: needs.plan.outputs.cpp == 'true'
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+      VERSION: ${{ needs.plan.outputs.cpp-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls
+      - uses: actions/download-artifact@v4
+        with:
+          name: embedded-c-linux-x64-gnu
+          path: ${{ runner.temp }}/c
+      - name: Check the versions
+        run: |
+          grep -qxF "project(hoie_database_client VERSION $VERSION LANGUAGES CXX)" clients/cpp/CMakeLists.txt
+          grep -qxF "project(hoie_database_embedded VERSION $VERSION LANGUAGES C CXX)" bindings/cpp/CMakeLists.txt
+      - name: Test
+        run: |
+          tar -xzf "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu.tar.gz -C "$RUNNER_TEMP/c"
+          library=$(echo "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu)/lib/libhoie_database_embedded.a
+          cmake -S clients/cpp -B "$RUNNER_TEMP/client" -DHOIE_DATABASE_WERROR=ON
+          cmake --build "$RUNNER_TEMP/client" -j
+          ctest --test-dir "$RUNNER_TEMP/client" --output-on-failure
+          cmake -S bindings/cpp -B "$RUNNER_TEMP/embedded" -DHOIE_DATABASE_WERROR=ON -DHOIE_DATABASE_EMBEDDED_LIBRARY="$library"
+          cmake --build "$RUNNER_TEMP/embedded" -j
+          ctest --test-dir "$RUNNER_TEMP/embedded" --output-on-failure
+      - name: Fetch the source as an application does, and use it
+        working-directory: ${{ runner.temp }}
+        run: |
+          library=$(echo "$RUNNER_TEMP"/c/hoie-database-embedded-*-linux-x64-gnu)/lib/libhoie_database_embedded.a
+          git -C "$GITHUB_WORKSPACE" archive --format=tar.gz --prefix="database-cpp-v$VERSION/" -o "$RUNNER_TEMP/source.tar.gz" HEAD
+          mkdir application && cd application
+          cat > CMakeLists.txt <<EOF
+          cmake_minimum_required(VERSION 3.16)
+          project(application LANGUAGES CXX)
+          include(FetchContent)
+          FetchContent_Declare(hoie_database URL file://$RUNNER_TEMP/source.tar.gz SOURCE_SUBDIR bindings/cpp)
+          FetchContent_MakeAvailable(hoie_database)
+          add_executable(application main.cpp)
+          target_link_libraries(application PRIVATE hoie::database_embedded)
+          EOF
+          cat > main.cpp <<'EOF'
+          #include <hoie/database/embedded.hpp>
+          #include <stdexcept>
+
+          using namespace hoie::database;
+
+          int main() {
+              Embedded here = Embedded::open("data");
+              Client db = here.database("shop");
+              db.create_table(TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+              db.insert(Insert::into("t").set("id", 1));
+              if (db.query(Query::table("t")).size() != 1) {
+                  throw std::runtime_error("the row is not there");
+              }
+              here.close();
+          }
+          EOF
+          cmake -S . -B build -DHOIE_DATABASE_EMBEDDED_LIBRARY="$library"
+          cmake --build build -j
+          ./build/application
+
   # The record: each package published by this run gets the tag
-  # `<package>-v<version>` on the commit it was built from. It runs only
-  # git, and a tag pushed with this run's token starts no other workflow.
+  # `<package>-v<version>` on the commit it was built from; the C++
+  # packages, whose tag is all there is to publish, get theirs once their
+  # tests pass. It runs only git, and a tag pushed with this run's token
+  # starts no other workflow.
   # GitHub refuses that token a tag on a commit whose workflow files differ
   # from the branch's, as when main moved on while this run queued; the
   # packages are up by then, so a refused tag is a warning that says how
   # to add it by hand, not a failed run.
   tag:
-    needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish, docker-publish]
-    if: ${{ !cancelled() }}
+    needs: [plan, rust-publish, typescript-publish, python-publish, embedded-node-publish, embedded-python-publish, docker-publish, wasm-publish, java-publish, csharp-publish, cpp-test]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -751,6 +1723,10 @@ jobs:
             embedded-node-v${{ needs.plan.outputs.embedded-node-version }}=${{ needs.embedded-node-publish.result }}
             embedded-python-v${{ needs.plan.outputs.embedded-python-version }}=${{ needs.embedded-python-publish.result }}
             docker-v${{ needs.plan.outputs.rust-version }}=${{ needs.docker-publish.result }}
+            wasm-v${{ needs.plan.outputs.wasm-version }}=${{ needs.wasm-publish.result }}
+            java-v${{ needs.plan.outputs.java-version }}=${{ needs.java-publish.result }}
+            csharp-v${{ needs.plan.outputs.csharp-version }}=${{ needs.csharp-publish.result }}
+            cpp-v${{ needs.plan.outputs.cpp-version }}=${{ needs.cpp-test.result }}
         run: |
           for entry in $PUBLISHED; do
             tag=${entry%%=*}

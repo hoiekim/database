@@ -15,16 +15,22 @@ its jobs; this file is the procedure around them.
 | `embedded-node` | npm | `@hoie/database`, and `@hoie/database-<platform>` for `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-x64` and `darwin-arm64` | `bindings/node/package.json` |
 | `embedded-python` | PyPI | `hoie-database` | `bindings/python/pyproject.toml` |
 | `docker` | Docker Hub | `database:<version>`, `database:<version>-tls` and `database:<version>-cluster` | `Cargo.toml` (`workspace.package.version`) |
+| `wasm` | npm | `@hoie/database-wasm` | `bindings/wasm/package.json` |
+| `embedded-c` | GitHub release `embedded-c-v<version>` | `hoie-database-embedded-<version>-<platform>.tar.gz` for the same four platforms: the C library of `bindings/c`, static, and its header | `bindings/Cargo.toml` (`workspace.package.version`) |
+| `java` | Maven Central | `io.github.hoiekim:database-client`, `io.github.hoiekim:database` (with the JNI library of each platform inside) | `clients/java/pom.xml`, `bindings/java/pom.xml` |
+| `csharp` | NuGet | `Hoie.Database.Client`, `Hoie.Database` (with the C library of each platform under `runtimes/<rid>/native`) | the `<Version>` of each `.csproj` |
+| `go` | tags | `github.com/hoiekim/database/clients/go` and `.../bindings/go`, at the tags `clients/go/v<version>` and `bindings/go/v<version>` | `Version` in `clients/go/doc.go` |
+| `swift` | a tag | the package of `Package.swift`, at the tag `<version>` | `Cargo.toml` (`workspace.package.version`) |
+| `cpp` | a tag | `clients/cpp` and `bindings/cpp`, fetched from the source at the tag `cpp-v<version>` | `clients/cpp/CMakeLists.txt`, `bindings/cpp/CMakeLists.txt` |
 
-All twelve registry packages and the three Docker images move together, on one
-version.
+Every package moves together, on one version.
 
-The clients in Go, Java, C#, C++ and Swift, the packages that hold the
-database under them (`bindings/c`, `bindings/go`, `bindings/java`,
-`bindings/csharp`, `bindings/cpp`, `bindings/swift`) and
-`@hoie/database-wasm` (`bindings/wasm`) are on the same version, and a
-release raises theirs with the rest, but `publish.yml` does not publish
-them yet: each is built from the repository, as its README says.
+Go and SwiftPM take a version from a tag, and the tag is the publication:
+`publish.yml` pushes it once the tests pass, and never moves one that is
+there. The C++ packages are built from their source, at their tag. Go's
+database module, Swift's `HoieDatabase` and `bindings/cpp` link the C
+library, which an application takes from the release `embedded-c-v<version>`,
+as each README says.
 
 A version has three parts: npm takes no fourth. A prerelease such as
 `0.1.1-1` sorts before `0.1.1`, so a range such as `^0.1.1` never picks it,
@@ -123,6 +129,14 @@ The run on the merge commit starts with `plan`, which prints each group's
 version and whether it will publish: every group should say `true`. Each
 group then publishes, and the `tag` job tags the commit
 `<group>-v<version>` (`rust-v0.1.3`, `embedded-node-v0.1.3`, `docker-v0.1.3`, ...).
+Go's and Swift's tags, and the release `embedded-c-v<version>`, are made by
+their own jobs: they are the publication, and have no record besides.
+
+A pull request that changes `publish.yml` runs it too, with every group
+`true` whatever the registries have: each package is built, tested and
+packed as a release would be, and nothing is published or tagged. Its
+run is where a change to the workflow is seen to work before it is
+merged.
 
 **A green run does not prove trusted publishing.** npm and the `rust-publish`
 job both fall back to the token without failing when the trusted exchange
@@ -146,14 +160,41 @@ docker pull <user>/database:Y && docker inspect -f '{{index .Config.Labels "org.
 
 A PyPI file's name is in `curl -s https://pypi.org/pypi/hoie-database/Y/json | jq -r '.urls[].filename'`.
 
+The groups added after those:
+
+```sh
+# Maven Central, for each of the two (some minutes after the run, while Central copies it out)
+curl -s -o /dev/null -w '%{http_code}\n' https://repo1.maven.org/maven2/io/github/hoiekim/database/Y/database-Y.pom
+
+# NuGet, for each of the two: the version is listed
+curl -s https://api.nuget.org/v3-flatcontainer/hoie.database/index.json | jq .versions
+
+# Go's module proxy, for each module
+curl -s https://proxy.golang.org/github.com/hoiekim/database/bindings/go/@v/vY.info
+
+# The release of the C library: four archives
+gh release view embedded-c-vY --json assets --jq '.assets[].name'
+
+# Swift's and C++'s tags
+git ls-remote --tags origin Y cpp-vY
+```
+
+**A tag GitHub refused.** GitHub refuses the run's token a tag on a
+commit whose workflow files differ from the branch's, as when `main`
+moved on while the run queued. A record tag then is a warning; a Go or
+Swift tag, which is the publication, fails its job, which says the
+command that adds the tag by hand.
+
 **A job that never got a runner.** The macOS jobs sometimes end
 *cancelled*, annotated "The job was not acquired by Runner of type hosted
 even after multiple attempts", and everything that needs them is skipped.
 Re-run the failed jobs: "Re-run failed jobs" on the run, or
 `gh run rerun <run-id> --failed`. That is safe to repeat. Jobs that
-succeeded don't run again, `rust-publish`, `embedded-node-publish` and
-`docker-publish` skip a version their registry already has, the PyPI uploads
-skip files already there, and `tag` skips a tag that exists.
+succeeded don't run again, `rust-publish`, `embedded-node-publish`,
+`wasm-publish`, `java-publish`, `csharp-publish` and `docker-publish` skip
+a version their registry already has, the PyPI uploads skip files already
+there, `embedded-c-publish` uploads only the archives its release lacks,
+and `tag`, `go-publish` and `swift-publish` skip a tag that exists.
 
 ## Adding a package
 
@@ -174,3 +215,23 @@ skip files already there, and `tag` skips a tag that exists.
   same repository, workflow and environment, so each PyPI project
   publishes from its own environment: `hoie-database-client` from
   `pypi-client`, `hoie-database` from `pypi`.
+- **NuGet** takes trusted publishing from a policy on nuget.org, under
+  the account that owns the packages: GitHub Actions, owner `hoiekim`,
+  repository `database`, workflow `publish.yml`, environment `nuget`.
+  The secret `NUGET_USER` is that account's name (its profile's name, not
+  its email address). `NUGET_API_KEY`, a key of that account allowed to
+  push `Hoie.Database*`, is the fallback, as `NPM_TOKEN` is for npm: what
+  publishes when no policy takes the push.
+- **Maven Central** has no trusted publishing. The namespace
+  `io.github.hoiekim` is verified on central.sonatype.com (an account
+  made by signing in with GitHub as `hoiekim` has it already), and
+  `java-publish` uploads with a user token made there
+  (`MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`, the token's two
+  halves). Central takes only files signed with a key whose public half is
+  on a public key server (`keyserver.ubuntu.com` or `keys.openpgp.org`):
+  `MAVEN_GPG_PRIVATE_KEY` is the private key, ASCII-armored (`gpg
+  --armor --export-secret-keys <key>`), and `MAVEN_GPG_PASSPHRASE` its
+  passphrase, left unset for a key without one. Each may be a secret of
+  the repository or of the job's environment, `maven-central`.
+- **A tag or a release on GitHub** needs nothing set up: the jobs that
+  make them have the run's own token.

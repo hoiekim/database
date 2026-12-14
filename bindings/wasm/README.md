@@ -13,9 +13,6 @@ answered. Node 20 or later, or a browser's page (below); an ES module.
 npm install @hoie/database-wasm
 ```
 
-It is not on npm yet. Until it is, build it from this repository, as
-"Building and testing" below says.
-
 ```ts
 import { open, ColumnDef, Insert, Query, TableDef, Type } from "@hoie/database-wasm";
 

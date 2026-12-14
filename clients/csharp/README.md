@@ -8,10 +8,6 @@ A client for the database server on .NET's own libraries alone
 dotnet add package Hoie.Database.Client
 ```
 
-It is not on NuGet yet. Until it is, build it from this repository
-(`dotnet pack`) or reference `src/Hoie.Database.Client` as a project, as
-"Tests" below does.
-
 ```cs
 using Hoie.Database.Client;
 using static Hoie.Database.Client.Expr;
