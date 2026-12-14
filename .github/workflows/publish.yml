@@ -1052,6 +1052,10 @@ jobs:
       - name: Test from C#
         if: matrix.platform != 'darwin-x64'
         run: |
+          # Also where a checkout's build puts it, which the tests copy
+          # beside themselves as a checkout's build does.
+          mkdir -p bindings/target/release
+          cp "$RUNNER_TEMP/shared/libhoie_database_embedded.$SHARED" bindings/target/release/
           export HOIE_DATABASE_LIBRARY="$RUNNER_TEMP/shared/libhoie_database_embedded.$SHARED"
           dotnet test bindings/csharp
       - uses: actions/setup-java@v4
@@ -1354,6 +1358,10 @@ jobs:
         env:
           HOIE_DATABASE_LIBRARY: ${{ github.workspace }}/bindings/csharp/src/Hoie.Database/runtimes/linux-x64/native/libhoie_database_embedded.so
         run: |
+          # Also where a checkout's build puts it, which the tests copy
+          # beside themselves; it is not packed.
+          mkdir -p bindings/target/release
+          cp "$HOIE_DATABASE_LIBRARY" bindings/target/release/
           dotnet test clients/csharp
           dotnet test bindings/csharp
           DATABASE_TEST_EMBEDDED=1 dotnet test clients/csharp
