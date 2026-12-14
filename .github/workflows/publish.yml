@@ -1054,12 +1054,11 @@ jobs:
       - name: Test from C#
         if: matrix.platform != 'darwin-x64'
         run: |
-          # Also where a checkout's build puts it, which the tests copy
-          # beside themselves as a checkout's build does.
-          mkdir -p bindings/target/release
-          cp "$RUNNER_TEMP/shared/libhoie_database_embedded.$SHARED" bindings/target/release/
+          # The build copies the library beside the tests from
+          # LocalLibraryDirectory, by default where a checkout's build
+          # of it is.
           export HOIE_DATABASE_LIBRARY="$RUNNER_TEMP/shared/libhoie_database_embedded.$SHARED"
-          dotnet test bindings/csharp
+          dotnet test bindings/csharp -p:LocalLibraryDirectory="$RUNNER_TEMP/shared/"
       - uses: actions/setup-java@v4
         if: matrix.platform != 'darwin-x64'
         with:
@@ -1360,13 +1359,12 @@ jobs:
         env:
           HOIE_DATABASE_LIBRARY: ${{ github.workspace }}/bindings/csharp/src/Hoie.Database/runtimes/linux-x64/native/libhoie_database_embedded.so
         run: |
-          # Also where a checkout's build puts it, which the tests copy
-          # beside themselves; it is not packed.
-          mkdir -p bindings/target/release
-          cp "$HOIE_DATABASE_LIBRARY" bindings/target/release/
           dotnet test clients/csharp
-          dotnet test bindings/csharp
-          DATABASE_TEST_EMBEDDED=1 dotnet test clients/csharp
+          # The build copies the library beside the tests from
+          # LocalLibraryDirectory, by default where a checkout's build
+          # of it is; it is not packed.
+          dotnet test bindings/csharp -p:LocalLibraryDirectory="$(dirname "$HOIE_DATABASE_LIBRARY")/"
+          DATABASE_TEST_EMBEDDED=1 dotnet test clients/csharp -p:LocalLibraryDirectory="$(dirname "$HOIE_DATABASE_LIBRARY")/"
           dotnet pack clients/csharp/src/Hoie.Database.Client -c Release -o "$RUNNER_TEMP/nuget"
           dotnet pack bindings/csharp/src/Hoie.Database -c Release -o "$RUNNER_TEMP/nuget"
           ls "$RUNNER_TEMP/nuget"
