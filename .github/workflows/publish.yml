@@ -159,9 +159,11 @@ jobs:
           print(d)' "$1" "$2"; }
           # 200: that version is up. 404: it is not. Anything else stops the run.
           # curl tries again on an answer that says to (429, 5xx), as a
-          # registry gives under load, waiting longer each time.
+          # registry gives under load, waiting longer each time. The body
+          # goes to a file, which curl can empty before each try, as it
+          # cannot /dev/null.
           missing() {
-            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "$1")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o "$RUNNER_TEMP/registry-answer" -w '%{http_code}' -A "hoiekim/database publish workflow" "$1")
             case "$code" in
               200) return 1 ;;
               404) return 0 ;;
@@ -177,7 +179,7 @@ jobs:
           }
           # A file of a release on GitHub: a redirect to it, or 404.
           unreleased() {
-            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' -A "hoiekim/database publish workflow" "https://github.com/$GITHUB_REPOSITORY/releases/download/$1/$2")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o "$RUNNER_TEMP/registry-answer" -w '%{http_code}' -A "hoiekim/database publish workflow" "https://github.com/$GITHUB_REPOSITORY/releases/download/$1/$2")
             case "$code" in
               302) return 1 ;;
               404) return 0 ;;
@@ -1127,7 +1129,9 @@ jobs:
             done
           fi
           # Published, also when an earlier run stopped with it a draft.
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          # Not the repository's Latest release, which GitHub would
+          # otherwise make of a release published from a draft.
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
           test "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
 
   # The two jars, each with its sources and documentation, and the
@@ -1289,8 +1293,11 @@ jobs:
           bundle="$RUNNER_TEMP/bundle"
           mkdir -p "$bundle/io/github/hoiekim"
           for artifact in database-client database; do
-            answer=$(curl -sS --retry 8 --retry-max-time 300 --fail-with-body -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION") \
-              || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $answer"; exit 1; }
+            # To a file, which curl empties before each try, so that it
+            # holds the last answer alone.
+            curl -sS --retry 8 --retry-max-time 300 --fail-with-body -o "$RUNNER_TEMP/central-answer" -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION" \
+              || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $(cat "$RUNNER_TEMP/central-answer" 2> /dev/null)"; exit 1; }
+            answer=$(< "$RUNNER_TEMP/central-answer")
             case "$(jq -r .published <<< "$answer")" in
               true) echo "$artifact $VERSION is already up"; continue ;;
               false) cp -r "maven/io/github/hoiekim/$artifact" "$bundle/io/github/hoiekim/" ;;
@@ -1463,7 +1470,7 @@ jobs:
         run: |
           for package in Hoie.Database.Client Hoie.Database; do
             id=$(tr '[:upper:]' '[:lower:]' <<< "$package")
-            code=$(curl -s --retry 8 --retry-max-time 300 -o /dev/null -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
+            code=$(curl -s --retry 8 --retry-max-time 300 -o "$RUNNER_TEMP/registry-answer" -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
             case "$code" in
               200) echo "$package $VERSION is already up"; continue ;;
               404) ;;
