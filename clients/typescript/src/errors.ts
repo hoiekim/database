@@ -49,6 +49,18 @@ export const ErrorCode = {
    * beside it has since changed. Nothing of it took effect: run it again.
    */
   Conflict: 22,
+  /**
+   * A prepared statement was named by its number alone on a connection
+   * that does not keep it. Only in answer to a request this client does
+   * not send (protocol version 3).
+   */
+  NotPrepared: 23,
+  /**
+   * A statement of a batch did not affect as many rows as the batch said
+   * it must. Only in answer to a request this client does not send
+   * (protocol version 3).
+   */
+  Unmet: 24,
 } as const;
 
 export type ErrorCodeName = keyof typeof ErrorCode;

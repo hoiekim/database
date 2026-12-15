@@ -18,7 +18,7 @@ namespace Hoie.Database.Client;
 public static class Protocol
 {
     /// <summary>The version of the protocol this client speaks.</summary>
-    public const uint Version = 2;
+    public const uint Version = 10;
 
     /// <summary>The largest frame either side accepts.</summary>
     public const int MaxFrame = 256 * 1024 * 1024;
@@ -1064,13 +1064,29 @@ internal static class Codec
 
     // ------------------------------------------------------------- schema
 
+    /// <summary>In a column's last byte: it numbers rows.</summary>
+    private const byte ColumnAutoIncrement = 1;
+
+    /// <summary>In a column's last byte: a <c>KeepStart</c> follows.</summary>
+    private const byte ColumnKeepStart = 2;
+
+    /// <summary>
+    /// A column ends in a byte of flags (from version 5): bit 0 is
+    /// <c>AutoIncrement</c>, bit 1 a <c>KeepStart</c> that follows as a
+    /// varint. A column without <c>KeepStart</c> is the byte it was in
+    /// version 2, 0 or 1.
+    /// </summary>
     public static void PutColumn(Writer w, ColumnSpec c)
     {
         w.Text(c.Name);
         PutType(w, c.Type);
         w.Flag(c.Nullable);
         PutOptExpr(w, c.Default);
-        w.Flag(c.AutoIncrement);
+        w.U8((byte)((c.AutoIncrement ? ColumnAutoIncrement : 0) | (c.KeepStart > 0 ? ColumnKeepStart : 0)));
+        if (c.KeepStart > 0)
+        {
+            w.Varint(c.KeepStart);
+        }
     }
 
     public static ColumnSpec GetColumn(Reader r)
@@ -1079,7 +1095,22 @@ internal static class Codec
         ColumnType type = GetType(r);
         bool nullable = r.Flag();
         ExprNode? @default = GetOptExpr(r);
-        return new ColumnSpec(name, type, nullable, @default, r.Flag());
+        byte flags = r.U8();
+        if ((flags & ~(ColumnAutoIncrement | ColumnKeepStart)) != 0)
+        {
+            throw new ProtocolException("a column has a setting this version does not know");
+        }
+        uint keepStart = 0;
+        if ((flags & ColumnKeepStart) != 0)
+        {
+            ulong bytes = r.Varint();
+            if (bytes == 0 || bytes > uint.MaxValue)
+            {
+                throw new ProtocolException("a column keeps a start of no length, or of too great a one");
+            }
+            keepStart = (uint)bytes;
+        }
+        return new ColumnSpec(name, type, nullable, @default, (flags & ColumnAutoIncrement) != 0, keepStart);
     }
 
     public static void PutIndex(Writer w, IndexSpec i)
@@ -1107,6 +1138,15 @@ internal static class Codec
                     w.F64(field.Weight);
                 });
                 break;
+            case IndexKind.Summary s:
+                w.U8(2);
+                w.Texts(s.Names);
+                w.List(s.Totals, static (w, total) =>
+                {
+                    w.Text(total.Name);
+                    PutExpr(w, total.Expr);
+                });
+                break;
             default:
                 throw new ArgumentException($"{i.Kind} is not an index kind the wire carries");
         }
@@ -1127,6 +1167,16 @@ internal static class Codec
         if (kind == 0)
         {
             return new IndexSpec(name, keys, unique, filter, new IndexKind.Ordered());
+        }
+        if (kind == 2)
+        {
+            List<string> names = r.Texts();
+            List<TotalSpec> totals = r.List(static r =>
+            {
+                string name = r.Text();
+                return new TotalSpec(name, GetExpr(r));
+            });
+            return new IndexSpec(name, keys, unique, filter, new IndexKind.Summary(names, totals));
         }
         if (kind != 1)
         {

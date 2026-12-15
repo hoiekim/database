@@ -804,16 +804,39 @@ def get_delete(r: Reader) -> ast.DeleteSpec:
 # ----------------------------------------------------------------- schema
 
 
+#: In a column's last byte: it numbers rows.
+_COLUMN_AUTO_INCREMENT = 1
+#: In a column's last byte: a ``keep_start`` follows.
+_COLUMN_KEEP_START = 2
+
+
 def put_column(w: Writer, c: ast.ColumnSpec) -> None:
+    """A column ends in a byte of flags (from version 5): bit 0 is
+    ``auto_increment``, bit 1 a ``keep_start`` that follows as a varint. A
+    column without ``keep_start`` is the byte it was in version 2, 0 or 1."""
     w.text(c.name)
     put_type(w, c.type)
     w.flag(c.nullable)
     put_opt_expr(w, c.default)
-    w.flag(c.auto_increment)
+    keep_start = c.keep_start
+    if isinstance(keep_start, bool) or not isinstance(keep_start, int) or not 0 <= keep_start <= 0xFFFFFFFF:
+        raise ValueError(f"keep_start must be a whole number of bytes: {keep_start!r}")
+    w.u8((_COLUMN_AUTO_INCREMENT if c.auto_increment else 0) | (_COLUMN_KEEP_START if keep_start else 0))
+    if keep_start:
+        w.varint(keep_start)
 
 
 def get_column(r: Reader) -> ast.ColumnSpec:
-    return ast.ColumnSpec(r.text(), get_type(r), r.flag(), get_opt_expr(r), r.flag())
+    name, type_, nullable, default = r.text(), get_type(r), r.flag(), get_opt_expr(r)
+    flags = r.u8()
+    if flags & ~(_COLUMN_AUTO_INCREMENT | _COLUMN_KEEP_START):
+        raise ProtocolError("a column has a setting this version does not know")
+    keep_start = 0
+    if flags & _COLUMN_KEEP_START:
+        keep_start = r.varint()
+        if not 0 < keep_start <= 0xFFFFFFFF:
+            raise ProtocolError("a column keeps a start of no length, or of too great a one")
+    return ast.ColumnSpec(name, type_, nullable, default, bool(flags & _COLUMN_AUTO_INCREMENT), keep_start)
 
 
 def _put_index_key(w: Writer, key: ast.IndexKey) -> None:
@@ -832,12 +855,21 @@ def put_index(w: Writer, i: ast.IndexSpec) -> None:
     _put_list(w, i.keys, _put_index_key)
     w.flag(i.unique)
     put_opt_expr(w, i.filter)
-    if i.text_config is None:
+    if i.summary_names is not None:
+        w.u8(2)
+        w.texts(i.summary_names)
+        _put_list(w, i.summary_totals, _put_total)
+    elif i.text_config is None:
         w.u8(0)
     else:
         w.u8(1)
         w.u8(i.text_config)
         _put_list(w, i.text_fields, _put_text_field)
+
+
+def _put_total(w: Writer, t: ast.Total) -> None:
+    w.text(t.name)
+    put_expr(w, t.expr)
 
 
 def get_index(r: Reader) -> ast.IndexSpec:
@@ -852,6 +884,10 @@ def get_index(r: Reader) -> ast.IndexSpec:
         config = _enum(ast.TextConfig, r.u8(), "text config")
         fields = _get_list(r, lambda r: ast.TextField(get_expr(r), struct.unpack("<d", r.take(8))[0]))
         return ast.IndexSpec(name, keys, unique, where, config, fields)
+    if kind == 2:
+        names = r.texts()
+        totals = _get_list(r, lambda r: ast.Total(r.text(), get_expr(r)))
+        return ast.IndexSpec(name, keys, unique, where, summary_names=names, summary_totals=totals)
     raise ProtocolError("unknown index kind")
 
 
@@ -904,7 +940,7 @@ def get_error(r: Reader) -> DbError:
 # --------------------------------------------------------------- messages
 
 #: The version of the protocol this client speaks.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 10
 #: The largest frame either side accepts.
 MAX_FRAME = 256 * 1024 * 1024
 

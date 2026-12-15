@@ -204,6 +204,77 @@ class IntegrationTest {
             code(ErrorCode.NOT_FOUND, () -> db.dropTable("orders"));
             code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("orders")));
         }
+
+        @Test
+        void summaryIndexesMadeWithATableAndOnOneDescribedKeptByEveryWrite() {
+            // With its table: the index of the golden vector, which the Rust
+            // client builds to the same bytes (BuildersTest).
+            TableDef table = new TableDef("orders")
+                    .column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("customer", Type.TEXT))
+                    .column(new ColumnDef("tags", Type.list(Type.TEXT)).defaultValue(List.of()))
+                    .column(new ColumnDef("amount", Type.INT))
+                    .column(new ColumnDef("paid", Type.BOOL).defaultValue(false))
+                    .column(new ColumnDef("note", Type.TEXT).nullable().keepStart(64))
+                    .primaryKey(List.of("id"))
+                    .index(Summaries.ordersByTag());
+            db.createTable(table);
+            assertEquals(Optional.of(table.spec()), db.describeTable("orders"));
+
+            addOrder(1, "ann", List.of("a", "b"), 10, false);
+            addOrder(2, "ann", List.of("a"), 5, true);
+            addOrder(3, "bob", List.of("b"), 7, false);
+            // Under no tag: in no group of orders_by_tag.
+            addOrder(4, "bob", List.of(), 3, false);
+            // Left out by the index's filter.
+            addOrder(5, "ann", List.of("a"), -1, false);
+
+            // On a table that exists, and has rows: they are counted at once.
+            IndexDef byCustomer = new IndexDef("orders_by_customer").on(List.of("customer"))
+                    .summary(List.of("customer"), List.of(IndexDef.total("count", count()), IndexDef.total("total", sum(col("amount")))));
+            db.createIndex("orders", byCustomer);
+            db.createIndexIfNotExists("orders", byCustomer);
+            TableSpec described = db.describeTable("orders").orElseThrow();
+            assertEquals(List.of(Summaries.ordersByTag().spec(), byCustomer.spec()), described.indexes());
+            assertEquals(64L, described.column("note").keepStart());
+
+            assertEquals(List.of(tag("a", 2, 1, 15, 5, 10), tag("b", 1, 1, 10, 10, 10)), groups("orders_by_tag", KeyRange.eq(List.of("ann"))));
+            assertEquals(List.of(map("customer", "bob", "tag", "b", "count", 1L, "unpaid", 1L, "total", 7L, "least", 7L, "most", 7L)),
+                    groups("orders_by_tag", KeyRange.eq(List.of("bob"))));
+            assertEquals(List.of(map("customer", "ann", "count", 3L, "total", 14L), map("customer", "bob", "count", 2L, "total", 10L)),
+                    groups("orders_by_customer", KeyRange.all()));
+
+            // An update moves a row between groups and changes its totals.
+            db.update(Update.table("orders").key(List.of(2)).set("amount", 20).set("tags", List.of("b")));
+            assertEquals(List.of(tag("a", 1, 1, 10, 10, 10), tag("b", 2, 1, 30, 10, 20)), groups("orders_by_tag", KeyRange.eq(List.of("ann"))));
+            db.update(Update.table("orders").key(List.of(1)).set("paid", true));
+            assertEquals(List.of(tag("a", 1, 0, 10, 10, 10), tag("b", 2, 0, 30, 10, 20)), groups("orders_by_tag", KeyRange.eq(List.of("ann"))));
+            // A delete takes a row out, and a group with no rows left goes.
+            db.delete(Delete.from("orders").key(List.of(1)));
+            assertEquals(List.of(tag("b", 1, 0, 20, 20, 20)), groups("orders_by_tag", KeyRange.eq(List.of("ann"))));
+            assertEquals(List.of(map("customer", "ann", "count", 2L, "total", 19L), map("customer", "bob", "count", 2L, "total", 10L)),
+                    groups("orders_by_customer", KeyRange.all()));
+            // The rows of a summary are filtered and ordered as any table's.
+            Rows busiest = db.query(Query.table("orders").index("orders_by_customer", KeyRange.all()).filter(col("total").gt(15))
+                    .orderBy(col("total").desc()));
+            assertEquals(List.of("ann"), busiest.column("customer"));
+
+            db.dropIndex("orders", "orders_by_customer");
+            assertEquals(List.of(Summaries.ordersByTag().spec()), db.describeTable("orders").orElseThrow().indexes());
+        }
+
+        private void addOrder(int id, String customer, List<String> tags, int amount, boolean paid) {
+            db.insert(Insert.into("orders").set("id", id).set("customer", customer).set("tags", tags).set("amount", amount)
+                    .set("paid", paid));
+        }
+
+        private List<Map<String, Object>> groups(String index, KeyRange range) {
+            return db.query(Query.table("orders").index(index, range)).maps();
+        }
+
+        private Map<String, Object> tag(String tag, long count, long unpaid, long total, long least, long most) {
+            return map("customer", "ann", "tag", tag, "count", count, "unpaid", unpaid, "total", total, "least", least, "most", most);
+        }
     }
 
     @Nested

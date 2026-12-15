@@ -254,8 +254,8 @@ func connect(t testing.TB, config database.Config) *database.Client {
 }
 
 // Role runs `database role <arguments>` against this server: this
-// client greets with a protocol version that has no request to make a
-// role or grant it anything. password is the new role's, for create.
+// client does not send the requests that make a role or grant it
+// anything. password is the new role's, for create.
 func (s *Server) Role(t testing.TB, password string, arguments ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

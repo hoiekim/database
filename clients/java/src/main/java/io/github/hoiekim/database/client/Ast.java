@@ -459,11 +459,21 @@ public final class Ast {
 
     // ----------------------------------------------------------------- schema
 
-    /** A column; {@code defaultValue} is null for none. */
-    public record ColumnSpec(String name, Type type, boolean nullable, ExprNode defaultValue, boolean autoIncrement) {
+    /**
+     * A column; {@code defaultValue} is null for none. {@code keepStart} is
+     * how many bytes of the start of a large text or bytes value the row
+     * keeps, 0 for none.
+     */
+    public record ColumnSpec(String name, Type type, boolean nullable, ExprNode defaultValue, boolean autoIncrement,
+            long keepStart) {
         public ColumnSpec {
             Objects.requireNonNull(name);
             Objects.requireNonNull(type);
+        }
+
+        /** A column that keeps no start of its values in the row. */
+        public ColumnSpec(String name, Type type, boolean nullable, ExprNode defaultValue, boolean autoIncrement) {
+            this(name, type, nullable, defaultValue, autoIncrement, 0);
         }
     }
 
@@ -485,16 +495,49 @@ public final class Ast {
     }
 
     /**
-     * An index. {@code filter} may be null. {@code textConfig} is null for
-     * an ordered index, else the index is a full-text one over
-     * {@code textFields}.
+     * A total a summary index keeps for each group: an aggregate,
+     * {@code count()}, {@code count(x)}, {@code sum(x)}, {@code min(x)} or
+     * {@code max(x)}, with or without a filter.
+     */
+    public record Total(String name, ExprNode expr) {
+        public Total {
+            Objects.requireNonNull(name);
+            Objects.requireNonNull(expr);
+        }
+    }
+
+    /**
+     * What makes an index a summary one: the names its keys are read under,
+     * and the totals it keeps for each group.
+     */
+    public record Summary(List<String> names, List<Total> totals) {
+        public Summary {
+            names = List.copyOf(names);
+            totals = List.copyOf(totals);
+        }
+    }
+
+    /**
+     * An index. {@code filter} may be null. {@code textConfig} and
+     * {@code summary} are null for an ordered index; with a
+     * {@code textConfig} the index is a full-text one over
+     * {@code textFields}, and with a {@code summary} a summary one.
      */
     public record IndexSpec(String name, List<IndexKey> keys, boolean unique, ExprNode filter, TextConfig textConfig,
-            List<TextField> textFields) {
+            List<TextField> textFields, Summary summary) {
         public IndexSpec {
             Objects.requireNonNull(name);
             keys = List.copyOf(keys);
             textFields = List.copyOf(textFields);
+            if (textConfig != null && summary != null) {
+                throw new IllegalArgumentException("an index is full text or a summary, not both");
+            }
+        }
+
+        /** An ordered or a full-text index. */
+        public IndexSpec(String name, List<IndexKey> keys, boolean unique, ExprNode filter, TextConfig textConfig,
+                List<TextField> textFields) {
+            this(name, keys, unique, filter, textConfig, textFields, null);
         }
     }
 

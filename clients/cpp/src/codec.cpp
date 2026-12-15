@@ -1030,12 +1030,21 @@ ast::DeleteSpec get_delete(Reader& r) {
 
 // ------------------------------------------------------------------ schema
 
+// A column ends in a byte of flags (from version 5): bit 0 is
+// `auto_increment`, bit 1 a `keep_start` that follows as a varint. A
+// column without `keep_start` is the byte it was in version 2, 0 or 1.
+constexpr std::uint8_t COLUMN_AUTO_INCREMENT = 1;
+constexpr std::uint8_t COLUMN_KEEP_START = 2;
+
 void put_column(Writer& w, const ast::ColumnSpec& c) {
     w.text(c.name);
     put_type(w, c.type);
     w.flag(c.nullable);
     put_opt_expr(w, c.default_value);
-    w.flag(c.auto_increment);
+    w.u8((c.auto_increment ? COLUMN_AUTO_INCREMENT : 0) | (c.keep_start > 0 ? COLUMN_KEEP_START : 0));
+    if (c.keep_start > 0) {
+        w.varint(c.keep_start);
+    }
 }
 
 ast::ColumnSpec get_column(Reader& r) {
@@ -1044,7 +1053,18 @@ ast::ColumnSpec get_column(Reader& r) {
     c.type = get_type(r);
     c.nullable = r.flag();
     c.default_value = get_opt_expr(r);
-    c.auto_increment = r.flag();
+    std::uint8_t flags = r.u8();
+    if ((flags & ~(COLUMN_AUTO_INCREMENT | COLUMN_KEEP_START)) != 0) {
+        throw ProtocolError("a column has a setting this version does not know");
+    }
+    c.auto_increment = (flags & COLUMN_AUTO_INCREMENT) != 0;
+    if ((flags & COLUMN_KEEP_START) != 0) {
+        std::uint64_t bytes = r.varint();
+        if (bytes == 0 || bytes > std::numeric_limits<std::uint32_t>::max()) {
+            throw ProtocolError("a column keeps a start of no length, or of too great a one");
+        }
+        c.keep_start = static_cast<std::uint32_t>(bytes);
+    }
     return c;
 }
 
@@ -1057,7 +1077,17 @@ void put_index(Writer& w, const ast::IndexSpec& i) {
     });
     w.flag(i.unique);
     put_opt_expr(w, i.filter);
-    if (!i.text_config) {
+    if (i.summary) {
+        if (i.text_config) {
+            throw std::invalid_argument("an index is either a summary or a full-text index, not both");
+        }
+        w.u8(2);
+        w.texts(i.summary->names);
+        put_list(w, i.summary->totals, [](Writer& w, const ast::Total& t) {
+            w.text(t.name);
+            put_expr(w, *t.expr);
+        });
+    } else if (!i.text_config) {
         w.u8(0);
     } else {
         w.u8(1);
@@ -1093,6 +1123,18 @@ ast::IndexSpec get_index(Reader& r) {
                 return f;
             });
             break;
+        case 2: {
+            ast::Summary summary;
+            summary.names = r.texts();
+            summary.totals = get_list(r, [](Reader& r) {
+                ast::Total t;
+                t.name = r.text();
+                t.expr = get_expr(r);
+                return t;
+            });
+            i.summary = std::move(summary);
+            break;
+        }
         default:
             throw ProtocolError("unknown index kind");
     }

@@ -22,6 +22,7 @@ from hoie_database_client import codec
 from hoie_database_client.conn import Conn
 
 from .server import EMBEDDED, PASSWORD, SERVER_ALONE, Held, Server, fixture
+from .summary import orders_by_tag
 
 server: Optional[Union[Server, Held]] = None
 
@@ -127,6 +128,71 @@ class Schema(Case):
         db.drop_table_if_exists("orders")
         self.code(ErrorCode.NOT_FOUND, db.drop_table, "orders")
         self.code(ErrorCode.NOT_FOUND, db.query, Query.table("orders"))
+
+    def test_summary_indexes(self) -> None:
+        """Made with a table and on one, described, kept by every write."""
+        db = self.db
+        # With its table: the index of the golden vector, which the Rust
+        # client builds to the same bytes (``test_builders``).
+        table = (
+            TableDef("orders")
+            .column(ColumnDef("id", Type.INT))
+            .column(ColumnDef("customer", Type.TEXT))
+            .column(ColumnDef("tags", Type.list(Type.TEXT)).default([]))
+            .column(ColumnDef("amount", Type.INT))
+            .column(ColumnDef("paid", Type.BOOL).default(False))
+            .column(ColumnDef("note", Type.TEXT).nullable().keep_start(64))
+            .primary_key(["id"])
+            .index(orders_by_tag())
+        )
+        db.create_table(table)
+        self.assertEqual(db.describe_table("orders"), table.spec)
+
+        def add(id: int, customer: str, tags: List[str], amount: int, paid: bool = False) -> None:
+            db.insert(Insert.into("orders").set("id", id).set("customer", customer).set("tags", tags).set("amount", amount).set("paid", paid))
+
+        add(1, "ann", ["a", "b"], 10)
+        add(2, "ann", ["a"], 5, True)
+        add(3, "bob", ["b"], 7)
+        add(4, "bob", [], 3)  # under no tag: in no group of ``orders_by_tag``
+        add(5, "ann", ["a"], -1)  # left out by the index's filter
+
+        # On a table that exists, and has rows: they are counted at once.
+        by_customer = IndexDef("orders_by_customer").on(["customer"]).summary(["customer"], [("count", count()), ("total", sum_(col("amount")))])
+        db.create_index("orders", by_customer)
+        db.create_index_if_not_exists("orders", by_customer)
+        described = db.describe_table("orders")
+        assert described is not None
+        self.assertEqual(described.indexes, (orders_by_tag().spec, by_customer.spec))
+        self.assertEqual(described.column("note").keep_start, 64)  # type: ignore[union-attr]
+
+        def groups(index: str, key_range: KeyRange = KeyRange.all()) -> List[Any]:
+            return db.query(Query.table("orders").index(index, key_range)).dicts()
+
+        def tag(tag: str, count: int, unpaid: int, total: int, least: int, most: int) -> Any:
+            return {"customer": "ann", "tag": tag, "count": count, "unpaid": unpaid, "total": total, "least": least, "most": most}
+
+        self.assertEqual(groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 2, 1, 15, 5, 10), tag("b", 1, 1, 10, 10, 10)])
+        self.assertEqual(groups("orders_by_tag", KeyRange.eq(["bob"])), [{"customer": "bob", "tag": "b", "count": 1, "unpaid": 1, "total": 7, "least": 7, "most": 7}])
+        self.assertEqual(groups("orders_by_customer"), [{"customer": "ann", "count": 3, "total": 14}, {"customer": "bob", "count": 2, "total": 10}])
+
+        # An update moves a row between groups and changes its totals.
+        db.update(Update.table("orders").key([2]).set("amount", 20).set("tags", ["b"]))
+        self.assertEqual(groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 1, 1, 10, 10, 10), tag("b", 2, 1, 30, 10, 20)])
+        db.update(Update.table("orders").key([1]).set("paid", True))
+        self.assertEqual(groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("a", 1, 0, 10, 10, 10), tag("b", 2, 0, 30, 10, 20)])
+        # A delete takes a row out, and a group with no rows left goes.
+        db.delete(Delete.from_("orders").key([1]))
+        self.assertEqual(groups("orders_by_tag", KeyRange.eq(["ann"])), [tag("b", 1, 0, 20, 20, 20)])
+        self.assertEqual(groups("orders_by_customer"), [{"customer": "ann", "count": 2, "total": 19}, {"customer": "bob", "count": 2, "total": 10}])
+        # The rows of a summary are filtered and ordered as any table's.
+        busiest = db.query(Query.table("orders").index("orders_by_customer", KeyRange.all()).filter(col("total").gt(15)).order_by(col("total").desc()))
+        self.assertEqual(busiest.column("customer"), ["ann"])
+
+        db.drop_index("orders", "orders_by_customer")
+        after = db.describe_table("orders")
+        assert after is not None
+        self.assertEqual(after.indexes, (orders_by_tag().spec,))
 
 
 class Values(Case):

@@ -42,11 +42,13 @@ public final class ColumnDef {
     }
 
     public ColumnDef nullable() {
-        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), true, spec.defaultValue(), spec.autoIncrement()));
+        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), true, spec.defaultValue(), spec.autoIncrement(),
+                spec.keepStart()));
     }
 
     private ColumnDef withDefault(ExprNode value) {
-        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), spec.nullable(), value, spec.autoIncrement()));
+        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), spec.nullable(), value, spec.autoIncrement(),
+                spec.keepStart()));
     }
 
     /**
@@ -72,6 +74,19 @@ public final class ColumnDef {
 
     /** An integer column that numbers rows. */
     public ColumnDef autoIncrement() {
-        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), spec.nullable(), spec.defaultValue(), true));
+        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), spec.nullable(), spec.defaultValue(), true,
+                spec.keepStart()));
+    }
+
+    /**
+     * Keeps the first {@code bytes} bytes of a large value in its row, for
+     * a text or bytes column (at most 1,024): {@code left}, and
+     * {@code substr} or {@code substrBytes} from the start, are then
+     * answered from the row when what they ask for lies within those bytes.
+     * Given when the column is created; the row grows by as much.
+     */
+    public ColumnDef keepStart(long bytes) {
+        return new ColumnDef(new ColumnSpec(spec.name(), spec.type(), spec.nullable(), spec.defaultValue(),
+                spec.autoIncrement(), bytes));
     }
 }

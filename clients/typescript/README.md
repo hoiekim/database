@@ -71,15 +71,52 @@ usually said in SQL are said here. The bytes on the wire are
 - **`db.transaction(work)` may call `work` more than once,** as in the
   Rust client: twice beside other writers, then as the database's only
   writer.
-- **It greets the server with protocol version 2** (`PROTOCOL_VERSION`),
-  so it has none of what later versions added: no prepared statements
-  or `param(n)`, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting. Nor can it make a summary index (version 10): a
-  table's summary indexes are left out of what `describe()` gives it,
-  and it reads one by naming it in a query, as any index
-  (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+  greeting with `ProtocolMismatch`, which `connect` rejects with; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or `param(n)`, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's `keepStart(bytes)`
+  (`docs/CLIENT.md`, "Tables"), and makes and describes summary indexes
+  (below).
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `on`, `onEach` and
+`filter`, then `summary(names, totals)`, each total a `[name, aggregate]`
+of `count()`, `count().filter(..)`, `sum(x)`, `min(x)` or `max(x)`:
+
+```ts
+import { IndexDef, KeyRange, Query, col, count, max, sum } from "@hoie/database-client";
+
+const byCustomer = new IndexDef("orders_by_customer")
+  .on(["customer"])
+  .onEach(col("tags"))
+  .filter(col("amount").ge(0))
+  .summary(["customer", "tag"], [
+    ["count", count()],
+    ["unpaid", count().filter(col("paid").eq(false))],
+    ["total", sum(col("amount"))],
+    ["latest", max(col("placed"))],
+  ]);
+await db.createIndex("orders", byCustomer);      // or in the table: new TableDef("orders")...index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+const groups = await db.query(Query.table("orders").index("orders_by_customer", KeyRange.eq(["ann"])));
+```
+
+`describe()` gives a summary index with `index.kind === "summary"`, its
+`names` and its `totals`.
 
 ## Values
 
@@ -212,8 +249,8 @@ of the same code, whose message names the role and the table: `role
 "reader" may not read table "orders"`. A revoke binds the next statement
 of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -246,6 +283,10 @@ npm test
   crate's own tests) encodes to the same bytes here, and every response
   in it decodes to what it describes.
 - `test/builders.test.ts`: the builders say what the Rust builders say.
+  Among them the summary index of `test/summary.ts`, which is the golden
+  vector `request.ddl.create_index.summary`: `integration.test.ts` makes
+  it on a server, describes it back as sent, and reads its totals after
+  inserts, updates and deletes.
 - `test/values.test.ts`: JavaScript values, URLs and rows, without a server.
 - `test/integration.test.ts`: every kind of request against a real
   server, in the clear and under TLS with the certificates of

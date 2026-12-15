@@ -212,9 +212,8 @@ internal sealed class Server
     }
 
     /// <summary>
-    /// Runs `database role arguments` against this server: this client greets
-    /// with a protocol version that has no request to make a role or grant it
-    /// anything. <paramref name="password"/> is the new role's, for create.
+    /// Runs `database role arguments` against this server: this client does
+    /// not send the requests that make a role or grant it anything. <paramref name="password"/> is the new role's, for create.
     /// </summary>
     public async Task RoleAsync(IEnumerable<string> arguments, string password = "")
     {

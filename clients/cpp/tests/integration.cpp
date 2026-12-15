@@ -20,6 +20,7 @@
 #include "harness.hpp"
 #include "hoie/database/client.hpp"
 #include "json.hpp"
+#include "summary.hpp"
 #include "../src/pool.hpp"
 
 #if HOIE_DATABASE_TEST_TLS
@@ -176,6 +177,86 @@ TEST(tables_columns_and_indexes) {
     db.drop_table_if_exists("orders");
     CODE(NotFound, db.drop_table("orders"));
     CODE(NotFound, db.query(Query::table("orders")));
+}
+
+TEST(summary_indexes_made_with_a_table_and_on_one_described_kept_by_every_write) {
+    Case c;
+    Client& db = c.db;
+    // With its table: the index of the golden vector, which the Rust
+    // client builds to the same bytes (builders.cpp).
+    TableDef table = TableDef("orders")
+                         .column(ColumnDef("id", Type::Int))
+                         .column(ColumnDef("customer", Type::Text))
+                         .column(ColumnDef("tags", Type::list(Type::Text)).default_(Value::List{}))
+                         .column(ColumnDef("amount", Type::Int))
+                         .column(ColumnDef("paid", Type::Bool).default_(false))
+                         .column(ColumnDef("note", Type::Text).nullable().keep_start(64))
+                         .primary_key({"id"})
+                         .index(summary::orders_by_tag());
+    db.create_table(table);
+    std::optional<ast::TableSpec> made = db.describe_table("orders");
+    CHECK(made.has_value());
+    CHECK_EQ(table_bytes(*made), table_bytes(table.spec()));
+
+    auto add = [&](std::int64_t id, const char* customer, Value::List tags, std::int64_t amount, bool paid = false) {
+        db.insert(Insert::into("orders").set("id", id).set("customer", customer).set("tags", std::move(tags)).set("amount", amount).set("paid", paid));
+    };
+    add(1, "ann", {"a", "b"}, 10);
+    add(2, "ann", {"a"}, 5, true);
+    add(3, "bob", {"b"}, 7);
+    // Under no tag: in no group of `orders_by_tag`.
+    add(4, "bob", {}, 3);
+    // Left out by the index's filter.
+    add(5, "ann", {"a"}, -1);
+
+    // On a table that exists, and has rows: they are counted at once.
+    IndexDef by_customer = IndexDef("orders_by_customer").on({"customer"}).summary({"customer"}, {{"count", count()}, {"total", sum(col("amount"))}});
+    db.create_index("orders", by_customer);
+    db.create_index_if_not_exists("orders", by_customer);
+    std::optional<ast::TableSpec> described = db.describe_table("orders");
+    CHECK(described.has_value());
+    ast::TableSpec both = table.spec();
+    both.indexes.push_back(by_customer.spec());
+    CHECK_EQ(table_bytes(*described), table_bytes(both));
+    CHECK(described->index("orders_by_customer") != nullptr && described->index("orders_by_customer")->summary.has_value());
+    CHECK(described->column("note") != nullptr);
+    CHECK_EQ(described->column("note")->keep_start, std::uint32_t{64});
+
+    using Group = std::vector<Value>;
+    auto groups = [&](const std::string& index, const KeyRange& range, const std::vector<std::string>& columns) {
+        Rows rows = db.query(Query::table("orders").index(index, range));
+        CHECK_EQ(rows.columns(), columns);
+        std::vector<Group> values;
+        for (const Row& row : rows) values.push_back(row.values());
+        return values;
+    };
+    const std::vector<std::string> by_tag_columns = {"customer", "tag", "count", "unpaid", "total", "least", "most"};
+    const std::vector<std::string> by_customer_columns = {"customer", "count", "total"};
+    auto tags_of = [&](const char* customer) { return groups("orders_by_tag", KeyRange::eq({customer}), by_tag_columns); };
+    auto tag = [](const char* tag, std::int64_t count, std::int64_t unpaid, std::int64_t total, std::int64_t least, std::int64_t most) {
+        return Group{"ann", tag, count, unpaid, total, least, most};
+    };
+    CHECK_EQ(tags_of("ann"), (std::vector<Group>{tag("a", 2, 1, 15, 5, 10), tag("b", 1, 1, 10, 10, 10)}));
+    CHECK_EQ(tags_of("bob"), (std::vector<Group>{Group{"bob", "b", 1, 1, 7, 7, 7}}));
+    CHECK_EQ(groups("orders_by_customer", KeyRange::all(), by_customer_columns), (std::vector<Group>{Group{"ann", 3, 14}, Group{"bob", 2, 10}}));
+
+    // An update moves a row between groups and changes its totals.
+    db.update(Update::table("orders").key({2}).set("amount", 20).set("tags", Value::List{"b"}));
+    CHECK_EQ(tags_of("ann"), (std::vector<Group>{tag("a", 1, 1, 10, 10, 10), tag("b", 2, 1, 30, 10, 20)}));
+    db.update(Update::table("orders").key({1}).set("paid", true));
+    CHECK_EQ(tags_of("ann"), (std::vector<Group>{tag("a", 1, 0, 10, 10, 10), tag("b", 2, 0, 30, 10, 20)}));
+    // A delete takes a row out, and a group with no rows left goes.
+    db.delete_(Delete::from("orders").key({1}));
+    CHECK_EQ(tags_of("ann"), (std::vector<Group>{tag("b", 1, 0, 20, 20, 20)}));
+    CHECK_EQ(groups("orders_by_customer", KeyRange::all(), by_customer_columns), (std::vector<Group>{Group{"ann", 2, 19}, Group{"bob", 2, 10}}));
+    // The rows of a summary are filtered and ordered as any table's.
+    Rows busiest = db.query(Query::table("orders").index("orders_by_customer", KeyRange::all()).filter(col("total").gt(15)).order_by(col("total").desc()));
+    CHECK_EQ(busiest.column("customer"), std::vector<Value>{"ann"});
+
+    db.drop_index("orders", "orders_by_customer");
+    std::optional<ast::TableSpec> dropped = db.describe_table("orders");
+    CHECK(dropped.has_value());
+    CHECK_EQ(table_bytes(*dropped), table_bytes(table.spec()));
 }
 
 // ------------------------------------------------------------------ values

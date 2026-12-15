@@ -67,12 +67,28 @@ public class BuildersTests
             .Column(new ColumnDef("blob", ColumnType.Bytes).Nullable())
             .Column(new ColumnDef("doc", ColumnType.Json).Nullable())
             .Column(new ColumnDef("account", ColumnType.Uuid).Nullable())
+            .Column(new ColumnDef("body", ColumnType.Text).Nullable().KeepStart(256))
+            .Column(new ColumnDef("note", ColumnType.Bytes).KeepStart(1024).Default(Array.Empty<byte>()))
             .PrimaryKey(["id"])
             .Unique("users_n", ["n"])
             .Index(new IndexDef("users_email").OnExpr(Col("email").Lower()).Unique().Filter(Col("email").IsNotNull()))
             .Index(new IndexDef("users_tags").On(["id"]).OnEach(Col("tags")).OnDesc("at"))
             .Index(new IndexDef("users_text").On(["id"]).FullText(TextConfig.English, [(Col("email"), 1.0), (Col("doc").JsonText(["bio"]), 0.4)]))
             .Index(new IndexDef("users_words").FullText(TextConfig.Simple, [(Col("email"), 1.0)]))
+            .Index(new IndexDef("users_totals").Summary([], [("count", Count())]))
+            .Index(
+                new IndexDef("users_by_tag")
+                    .On(["account"])
+                    .OnEach(Col("tags"))
+                    .Filter(Col("flag").Eq(false))
+                    .Summary(
+                        ["account", "tag"],
+                        [
+                            ("count", Count().Filter(Col("email").IsNotNull())),
+                            ("amount", Sum(Col("amount"))),
+                            ("first", Min(Col("n"))),
+                            ("last", Max(Col("at"))),
+                        ]))
             .ForeignKey(["id"], "accounts", OnDelete.Cascade)
             .ForeignKey(["account"], "accounts", OnDelete.SetNull)
             .ForeignKeyTo(["email"], "addresses", ["address"], OnDelete.Restrict)
@@ -270,6 +286,8 @@ public class BuildersTests
             new Request.Schema(new Ddl.CreateTable(new TableDef("t").Column(new ColumnDef("a", ColumnType.Int)).PrimaryKey(["a"]).Spec, false)));
         Same("ddl.add_column", new Request.Schema(new Ddl.AddColumn("t", new ColumnDef("c", ColumnType.Json).Nullable().Spec, true)));
         Same("ddl.create_index", new Request.Schema(new Ddl.CreateIndex("t", new IndexDef("i").On(["a"]).Spec, false)));
+        Same("ddl.create_index.summary", new Request.Schema(new Ddl.CreateIndex("orders", Summary.OrdersByTag().Spec, true)));
+        Same("ddl.add_column.keep_start", new Request.Schema(new Ddl.AddColumn("t", new ColumnDef("body", ColumnType.Text).Nullable().KeepStart(200).Spec, false)));
     }
 
     // Records compare their lists by reference: two nodes are the same

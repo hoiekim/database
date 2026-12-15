@@ -1163,6 +1163,15 @@ public struct ColumnDef: Equatable {
     public func autoIncrement() -> ColumnDef {
         return with { $0.autoIncrement = true }
     }
+
+    /// Keeps the first `bytes` bytes of a large value in its row, for a
+    /// text or bytes column (at most 1,024): `left`, and `substr` or
+    /// `substrBytes` from the start, are then answered from the row when
+    /// what they ask for lies within those bytes. Given when the column
+    /// is created; the row grows by as much.
+    public func keepStart(_ bytes: UInt32) -> ColumnDef {
+        return with { $0.keepStart = bytes }
+    }
 }
 
 public struct IndexDef: Equatable {
@@ -1218,6 +1227,22 @@ public struct IndexDef: Equatable {
     public func fullText(_ config: TextConfig, _ fields: [(any Expressible, Double)]) -> IndexDef {
         let textFields = fields.map { TextField($0.0.exprNode, weight: $0.1) }
         return with { $0.kind = .fullText(config, fields: textFields) }
+    }
+
+    /// Makes this a summary index: one entry per distinct value of its
+    /// keys (a group), holding `totals` of the rows under it that pass its
+    /// filter, kept by every write. A query that names it reads one row
+    /// per group, whose columns are the keys under `names`, then each
+    /// total under its own name. A total is `count()`, `count(x)`,
+    /// `sum(x)`, `minOf(x)` or `maxOf(x)`, each with an optional
+    /// `.filter(..)`.
+    ///
+    ///     IndexDef("orders_by_customer")
+    ///         .on(["customer"])
+    ///         .summary(["customer"], [("count", count()), ("unpaid", count().filter(col("paid").eq(false))), ("total", sum(col("amount")))])
+    public func summary(_ names: [String], _ totals: [(String, any Expressible)]) -> IndexDef {
+        let kept = totals.map { SummaryTotal($0.0, $0.1.exprNode) }
+        return with { $0.kind = .summary(names: names, totals: kept) }
     }
 }
 

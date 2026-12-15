@@ -460,13 +460,18 @@ public struct ColumnSpec: Equatable {
     public var nullable: Bool
     public var defaultValue: ExprNode?
     public var autoIncrement: Bool
+    /// How many bytes of the start of a large text or bytes value the row
+    /// keeps, so that a read of its start needs no second lookup: 0 for
+    /// none, at most 1,024.
+    public var keepStart: UInt32
 
-    public init(name: String, type: DataType, nullable: Bool = false, defaultValue: ExprNode? = nil, autoIncrement: Bool = false) {
+    public init(name: String, type: DataType, nullable: Bool = false, defaultValue: ExprNode? = nil, autoIncrement: Bool = false, keepStart: UInt32 = 0) {
         self.name = name
         self.type = type
         self.nullable = nullable
         self.defaultValue = defaultValue
         self.autoIncrement = autoIncrement
+        self.keepStart = keepStart
     }
 }
 
@@ -499,10 +504,28 @@ public struct TextField: Equatable {
     }
 }
 
-/// What kind of index: ordered keys, or full text.
+/// A total a summary index keeps for each group: an aggregate,
+/// `count()`, `count(x)`, `sum(x)`, `minOf(x)` or `maxOf(x)`, with or
+/// without a filter, read under its name.
+public struct SummaryTotal: Equatable {
+    public var name: String
+    public var expr: ExprNode
+
+    public init(_ name: String, _ expr: ExprNode) {
+        self.name = name
+        self.expr = expr
+    }
+}
+
+/// What kind of index: ordered keys, full text, or a summary that keeps
+/// totals per group.
 public enum IndexKind: Equatable {
     case ordered
     case fullText(TextConfig, fields: [TextField])
+    /// One entry per distinct value of the keys, read as a row whose
+    /// columns are the keys under `names`, then each total under its own
+    /// name.
+    case summary(names: [String], totals: [SummaryTotal])
 }
 
 public struct IndexSpec: Equatable {

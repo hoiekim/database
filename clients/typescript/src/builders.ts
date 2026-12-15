@@ -925,7 +925,7 @@ export class ColumnDef {
   constructor(name: string, type: ast.Type);
   constructor(spec: ast.ColumnSpec);
   constructor(name: string | ast.ColumnSpec, type?: ast.Type) {
-    this.spec = typeof name === "string" ? { name, type: type!, nullable: false, default: null, autoIncrement: false } : name;
+    this.spec = typeof name === "string" ? { name, type: type!, nullable: false, default: null, autoIncrement: false, keepStart: 0 } : name;
   }
 
   private with(changes: Partial<ast.ColumnSpec>): ColumnDef {
@@ -952,6 +952,17 @@ export class ColumnDef {
   /** An integer column that numbers rows. */
   autoIncrement(): ColumnDef {
     return this.with({ autoIncrement: true });
+  }
+
+  /**
+   * Keeps the first `bytes` bytes of a large value in its row, for a text
+   * or bytes column (at most 1,024): `left`, and `substr` or
+   * `substrBytes` from the start, are then answered from the row when
+   * what they ask for lies within those bytes. Given when the column is
+   * created; the row grows by as much.
+   */
+  keepStart(bytes: number): ColumnDef {
+    return this.with({ keepStart: bytes });
   }
 }
 
@@ -1006,6 +1017,25 @@ export class IndexDef {
    */
   fullText(config: ast.TextConfig, fields: Iterable<readonly [Arg, number]>): IndexDef {
     return this.with({ index: { kind: "full_text", config, fields: Array.from(fields, ([expr, weight]) => ({ expr: node(expr), weight })) } });
+  }
+
+  /**
+   * Makes this a summary index: one entry per distinct value of its keys
+   * (a group), holding `totals` of the rows under it that pass its
+   * filter, kept by every write. A query that names it reads one row per
+   * group, whose columns are the keys under `names`, then each total
+   * under its own name. A total is `count()`, `count(x)`, `sum(x)`,
+   * `min(x)` or `max(x)`, each with an optional `.filter(..)`.
+   *
+   * ```ts
+   * new IndexDef("orders_by_customer")
+   *   .on(["customer"])
+   *   .summary(["customer"], [["count", count()], ["unpaid", count().filter(col("paid").eq(false))], ["total", sum(col("amount"))]])
+   * ```
+   */
+  summary(names: Iterable<string>, totals: Iterable<readonly [string, Arg]>): IndexDef {
+    if (typeof names === "string") throw new TypeError("expected a list of names");
+    return this.with({ index: { kind: "summary", names: Array.from(names), totals: Array.from(totals, ([name, expr]) => ({ name, expr: node(expr) })) } });
   }
 }
 
