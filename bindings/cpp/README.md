@@ -101,11 +101,11 @@ Or, without a checkout, from a release: the source from its tag,
 ```cmake
 include(FetchContent)
 FetchContent_Declare(hoie_database_c
-    URL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.7/hoie-database-embedded-0.1.7-linux-x64-gnu.tar.gz)
+    URL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.8/hoie-database-embedded-0.1.8-linux-x64-gnu.tar.gz)
 FetchContent_MakeAvailable(hoie_database_c)
 set(HOIE_DATABASE_EMBEDDED_LIBRARY ${hoie_database_c_SOURCE_DIR}/lib/libhoie_database_embedded.a CACHE FILEPATH "")
 FetchContent_Declare(hoie_database
-    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.7.tar.gz
+    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.8.tar.gz
     SOURCE_SUBDIR bindings/cpp)
 FetchContent_MakeAvailable(hoie_database)
 target_link_libraries(app PRIVATE hoie::database_embedded)
