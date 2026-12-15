@@ -3,13 +3,15 @@ package io.github.hoiekim.database.client;
 import io.github.hoiekim.database.client.Ast.ExprNode;
 import io.github.hoiekim.database.client.Ast.IndexKey;
 import io.github.hoiekim.database.client.Ast.IndexSpec;
+import io.github.hoiekim.database.client.Ast.Summary;
 import io.github.hoiekim.database.client.Ast.TextField;
+import io.github.hoiekim.database.client.Ast.Total;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * An index: ordered keys, or full text. Immutable: a method returns a new
- * one.
+ * An index: ordered keys, full text, or a summary. Immutable: a method
+ * returns a new one.
  */
 public final class IndexDef {
     private final IndexSpec spec;
@@ -45,7 +47,7 @@ public final class IndexDef {
 
     private IndexDef key(ExprNode expr, boolean desc, boolean each) {
         return new IndexDef(new IndexSpec(spec.name(), Query.plus(spec.keys(), new IndexKey(expr, desc, each)),
-                spec.unique(), spec.filter(), spec.textConfig(), spec.textFields()));
+                spec.unique(), spec.filter(), spec.textConfig(), spec.textFields(), spec.summary()));
     }
 
     /** Adds plain columns as keys, ascending. */
@@ -73,13 +75,14 @@ public final class IndexDef {
     }
 
     public IndexDef unique() {
-        return new IndexDef(new IndexSpec(spec.name(), spec.keys(), true, spec.filter(), spec.textConfig(), spec.textFields()));
+        return new IndexDef(new IndexSpec(spec.name(), spec.keys(), true, spec.filter(), spec.textConfig(), spec.textFields(),
+                spec.summary()));
     }
 
     /** Makes the index partial: only rows for which this is true. */
     public IndexDef filter(Object condition) {
         return new IndexDef(new IndexSpec(spec.name(), spec.keys(), spec.unique(), Expr.node(condition),
-                spec.textConfig(), spec.textFields()));
+                spec.textConfig(), spec.textFields(), spec.summary()));
     }
 
     /** One text a full-text index reads, with the weight a match in it counts for. */
@@ -95,5 +98,26 @@ public final class IndexDef {
     public IndexDef fullText(TextConfig config, List<TextField> fields) {
         return new IndexDef(new IndexSpec(spec.name(), spec.keys(), spec.unique(), spec.filter(),
                 Objects.requireNonNull(config), fields));
+    }
+
+    /** A total a summary index keeps for each group, read under {@code name}. */
+    public static Total total(String name, Object aggregate) {
+        return new Total(name, Expr.node(aggregate));
+    }
+
+    /**
+     * Makes this a summary index: one entry per distinct value of its keys
+     * (a group), holding {@code totals} of the rows under it that pass its
+     * filter, kept by every write. A query that names it reads one row per
+     * group, whose columns are the keys under {@code names}, then each
+     * total under its own name. A total is {@code count()},
+     * {@code count(x)}, {@code sum(x)}, {@code min(x)} or {@code max(x)},
+     * each with an optional {@code .filter(..)}:
+     * {@code on(List.of("customer")).summary(List.of("customer"), List.of(total("count", count()),
+     * total("unpaid", count().filter(col("paid").eq(false))), total("total", sum(col("amount")))))}.
+     */
+    public IndexDef summary(List<String> names, List<Total> totals) {
+        return new IndexDef(new IndexSpec(spec.name(), spec.keys(), spec.unique(), spec.filter(), null, List.of(),
+                new Summary(names, totals)));
     }
 }

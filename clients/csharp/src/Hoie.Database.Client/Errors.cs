@@ -54,6 +54,18 @@ public enum ErrorCode : byte
     /// beside it has since changed. Nothing of it took effect: run it again.
     /// </summary>
     Conflict = 22,
+    /// <summary>
+    /// A prepared statement was named by its number alone on a connection
+    /// that does not keep it. Only in answer to a request this client does
+    /// not send (protocol version 3).
+    /// </summary>
+    NotPrepared = 23,
+    /// <summary>
+    /// A statement of a batch did not affect as many rows as the batch said
+    /// it must. Only in answer to a request this client does not send
+    /// (protocol version 3).
+    /// </summary>
+    Unmet = 24,
 }
 
 /// <summary>An error from the server, or from the connection to it.</summary>
@@ -84,7 +96,7 @@ public class DbException : Exception
     /// know reads as <see cref="ErrorCode.Internal"/>, as the server's own decoder has it.
     /// </summary>
     public static ErrorCode CodeFromWire(byte code) =>
-        code is >= (byte)ErrorCode.UniqueViolation and <= (byte)ErrorCode.Conflict ? (ErrorCode)code : ErrorCode.Internal;
+        code is >= (byte)ErrorCode.UniqueViolation and <= (byte)ErrorCode.Unmet ? (ErrorCode)code : ErrorCode.Internal;
 
     internal static DbException Lost(string what) =>
         new(ErrorCode.Connection, $"connection to the database lost: {what}");

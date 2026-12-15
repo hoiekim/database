@@ -223,8 +223,7 @@ final class TestServer implements Target {
 
     /**
      * Runs {@code database role <arguments>} against this server: this client
-     * greets with a protocol version that has no request to make a role or
-     * grant it anything. {@code password} is the new role's, for
+     * does not send the requests that make a role or grant it anything. {@code password} is the new role's, for
      * {@code create}.
      */
     void role(String password, String... arguments) {

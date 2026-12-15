@@ -90,15 +90,54 @@ usually said in SQL are said here. The bytes on the wire are
   namespace of its own needs nothing, but code inside a namespace that
   begins `Hoie.Database` reads `Client` as the namespace; there,
   `using DbClient = Hoie.Database.Client.Client;` names the type.
-- **It greets the server with protocol version 2** (`Protocol.Version`),
-  so it has none of what later versions added: no prepared statements
-  or parameters, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting. Nor can it make a summary index (version 10): a
-  table's summary indexes are left out of what `DescribeAsync()` gives
-  it, and it reads one by naming it in a query, as any index
-  (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10** (`Protocol.Version`),
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+  greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or parameters, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's
+  `KeepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
+  describes summary indexes (below).
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `On`, `OnEach` and
+`Filter`, then `Summary(names, totals)`, each total a `(name, aggregate)`
+of `Count()`, `Count().Filter(..)`, `Sum(x)`, `Min(x)` or `Max(x)`:
+
+```csharp
+using static Hoie.Database.Client.Expr;
+
+var byCustomer = new IndexDef("orders_by_customer")
+    .On(["customer"])
+    .OnEach(Col("tags"))
+    .Filter(Col("amount").Ge(0))
+    .Summary(
+        ["customer", "tag"],
+        [
+            ("count", Count()),
+            ("unpaid", Count().Filter(Col("paid").Eq(false))),
+            ("total", Sum(Col("amount"))),
+            ("latest", Max(Col("placed"))),
+        ]);
+await db.CreateIndexAsync("orders", byCustomer); // or in the table: new TableDef("orders")...Index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+var groups = await db.QueryAsync(Query.Table("orders").Index("orders_by_customer", KeyRange.Eq(["ann"])));
+```
+
+`DescribeAsync()` gives a summary index with an `IndexKind.Summary`
+kind, which holds its `Names` and its `Totals`.
 
 ## Values
 
@@ -248,8 +287,8 @@ role that is not there are all refused at `ConnectAsync` with
 table: `role "reader" may not read table "orders"`. A revoke binds the
 next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -275,7 +314,11 @@ dotnet test
   the same bytes here, and every response in it decodes to what it
   describes; a damaged frame is an error, never a crash.
 - `BuildersTests.cs`: the builders say what the Rust builders say, and
-  refuse a number past its field's width.
+  refuse a number past its field's width. Among them the summary index of
+  `Summary.cs`, which is the golden vector
+  `request.ddl.create_index.summary`: `IntegrationTests.cs` makes it on a
+  server, describes it back as sent, and reads its totals after inserts,
+  updates and deletes.
 - `ValuesTests.cs`: .NET values, URLs and rows, without a server.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of

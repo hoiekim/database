@@ -317,7 +317,7 @@ impl Vfs for DiskVfs {
                 names.push(name);
             }
         }
-        names.sort();
+        names.sort_unstable();
         Ok(names)
     }
     fn list_dirs(&self, dir: &Path) -> io::Result<Vec<String>> {
@@ -330,7 +330,7 @@ impl Vfs for DiskVfs {
                 }
             }
         }
-        names.sort();
+        names.sort_unstable();
         Ok(names)
     }
     fn remove_dir(&self, dir: &Path) -> io::Result<()> {

@@ -174,8 +174,7 @@ export class Server {
 
   /**
    * Runs `database role <arguments>` against this server: this client
-   * greets with a protocol version that has no request to make a role or
-   * grant it anything. `password` is the new role's, for `create`.
+   * does not send the requests that make a role or grant it anything. `password` is the new role's, for `create`.
    */
   role(arguments_: string[], password = ""): Promise<void> {
     return new Promise((resolve, reject) => {

@@ -77,15 +77,22 @@ usually said in SQL are said here. The bytes on the wire are
   `UInt64`: a number past its field does not compile. `seconds`,
   `minutes`, `hours` and `days` throw a `ValueError` for a span that 64
   bits of microseconds do not hold.
-- **It greets the server with protocol version 2** (`protocolVersion`),
-  so it has none of what later versions added: no prepared statements
-  or `param(n)`, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting. Nor can it make a summary index (version 10): a
-  table's summary indexes are left out of what `describe()` gives it,
-  and it reads one by naming it in a query, as any index
-  (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10** (`protocolVersion`),
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+  greeting with `.protocolMismatch`, which `connect` throws; the client
+  does not fall back to an older version. Upgrade the server first: a
+  server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or `param(n)`, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's
+  `keepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
+  describes summary indexes (below).
 - **It has no TLS.** Neither Foundation on Linux nor the system's
   sockets give a TLS connection that both platforms share, and this
   client depends on nothing else. A `Config` with `tls` set, or a URL
@@ -113,6 +120,33 @@ let held = try db.lock("shop.migrate")  // a named lock, held until unlock()
 defer { try? held.unlock() }
 try migrate(db)
 ```
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `on`, `onEach` and
+`filter`, then `summary(names, totals)`, each total a `(name, aggregate)`
+of `count()`, `count().filter(..)`, `sum(x)`, `minOf(x)` or `maxOf(x)`:
+
+```swift
+let byCustomer = IndexDef("orders_by_customer")
+    .on(["customer"])
+    .onEach(col("tags"))
+    .filter(col("amount").ge(0))
+    .summary(["customer", "tag"], [
+        ("count", count()),
+        ("unpaid", count().filter(col("paid").eq(false))),
+        ("total", sum(col("amount"))),
+        ("latest", maxOf(col("placed"))),
+    ])
+try db.createIndex("orders", byCustomer)   // or in the table: TableDef("orders")...index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+let groups = try db.query(Query.table("orders").index("orders_by_customer", KeyRange.eq(["ann"])))
+```
+
+`describe()` gives a summary index with `kind` `.summary(names:totals:)`.
 
 ## Values
 
@@ -239,8 +273,8 @@ role that is not there are all refused at `connect` with
 table: `role "reader" may not read table "orders"`. A revoke binds the
 next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -267,6 +301,10 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   describes; a response cut short, or with a byte changed, is an error
   and never a crash.
 - `BuilderTests.swift`: the builders say what the Rust builders say.
+  Among them the summary index of `Summary.swift`, which is the golden
+  vector `request.ddl.create_index.summary`: `IntegrationTests.swift`
+  makes it on a server, describes it back as sent, and reads its totals
+  after inserts, updates and deletes.
 - `ValueTests.swift`: Swift values, URLs, rows and the pool, without a
   server.
 - `IntegrationTests.swift`: every kind of request against a real

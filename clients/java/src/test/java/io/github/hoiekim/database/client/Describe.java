@@ -490,27 +490,33 @@ final class Describe {
     static ColumnSpec columnFrom(Object o) {
         Map<String, Object> d = m(o);
         return new ColumnSpec((String) d.get("name"), typeFrom(d.get("type")), (Boolean) d.get("nullable"),
-                optExprFrom(d.get("default")), (Boolean) d.get("auto_increment"));
+                optExprFrom(d.get("default")), (Boolean) d.get("auto_increment"), (Long) d.get("keep_start"));
     }
 
     static Object columnTo(ColumnSpec c) {
         return map("name", c.name(), "type", typeTo(c.type()), "nullable", c.nullable(), "default",
-                optExprTo(c.defaultValue()), "auto_increment", c.autoIncrement());
+                optExprTo(c.defaultValue()), "auto_increment", c.autoIncrement(), "keep_start", c.keepStart());
     }
 
     static IndexSpec indexFrom(Object o) {
         Map<String, Object> d = m(o);
         Map<String, Object> kind = m(d.get("index"));
         boolean fullText = kind.get("kind").equals("full_text");
+        boolean summary = kind.get("kind").equals("summary");
         return new IndexSpec((String) d.get("name"),
                 each(d.get("keys"), k -> new Ast.IndexKey(exprFrom(m(k).get("expr")), (Boolean) m(k).get("desc"), (Boolean) m(k).get("each"))),
                 (Boolean) d.get("unique"), optExprFrom(d.get("filter")),
                 fullText ? upper(TextConfig.class, kind.get("config")) : null,
-                fullText ? each(kind.get("fields"), f -> new Ast.TextField(exprFrom(m(f).get("expr")), floatFrom((String) m(f).get("weight_bits")))) : List.of());
+                fullText ? each(kind.get("fields"), f -> new Ast.TextField(exprFrom(m(f).get("expr")), floatFrom((String) m(f).get("weight_bits")))) : List.of(),
+                summary ? new Ast.Summary(each(kind.get("names"), n -> (String) n),
+                        each(kind.get("totals"), t -> new Ast.Total((String) m(t).get("name"), exprFrom(m(t).get("expr"))))) : null);
     }
 
     static Object indexTo(IndexSpec i) {
-        Object kind = i.textConfig() == null
+        Object kind = i.summary() != null
+                ? map("kind", "summary", "names", new ArrayList<Object>(i.summary().names()), "totals",
+                        eachTo(i.summary().totals(), t -> map("name", t.name(), "expr", exprTo(t.expr()))))
+                : i.textConfig() == null
                 ? map("kind", "ordered")
                 : map("kind", "full_text", "config", lower(i.textConfig()), "fields",
                         eachTo(i.textFields(), f -> map("expr", exprTo(f.expr()), "weight_bits", floatTo(f.weight()))));

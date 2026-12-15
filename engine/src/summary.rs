@@ -194,7 +194,7 @@ pub fn part_of(ctx: &Ctx, table: &Table, i: usize, specs: &[Spec], row: &crate::
     }
     // Each item is distinct to `same`, which folds what is one key (two
     // NaNs, -0.0 and 0.0); and `change` takes each group once besides.
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(Some(Part { groups, values: values_of(ctx, table, i, specs, row)? }))
 }
 

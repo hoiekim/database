@@ -10,11 +10,13 @@
 //! made without the file, the specification and the other clients being
 //! looked at.
 //!
-//! The vectors are of one protocol version (`VECTORS_VERSION`). A later
-//! version of the crate may add requests, expressions and error codes;
-//! those are not described here, and their presence does not fail these
-//! tests. What must not change is how a message of this version is
-//! written and read.
+//! The vectors are of one protocol version (`VECTORS_VERSION`), the one
+//! the clients in `clients/` speak. They describe what those clients send
+//! and read: the requests a version added that no client of `clients/`
+//! sends (`Prepared`, `Explain`, the requests about roles and the like)
+//! are not described here, and their presence does not fail these tests.
+//! What must not change is how a message of this version is written and
+//! read.
 //!
 //! To write the file again after a deliberate change:
 //!
@@ -34,19 +36,19 @@ use serde_json::{json, Map, Value as Json};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/vectors.json");
 
-/// The protocol version these vectors are of: the one `docs/PROTOCOL.md`
-/// describes and the clients in `clients/` speak. It is written here and
-/// not taken from the crate's `PROTOCOL_VERSION`, which moves on when a
-/// later version adds requests: a server of a later version still reads
-/// every message of this one, and that is what the vectors hold it to.
-const VECTORS_VERSION: u32 = 2;
+/// The protocol version these vectors are of: the one the clients in
+/// `clients/` speak. It is written here and not taken from the crate's
+/// `PROTOCOL_VERSION`, which moves on when a later version adds requests:
+/// a server of a later version still reads every message of this one,
+/// and that is what the vectors hold it to.
+const VECTORS_VERSION: u32 = 10;
 
 // The crate is at that version, or at a later one that still reads it.
 const _: () = assert!(PROTOCOL_VERSION >= VECTORS_VERSION);
 
 /// The highest error code of that version. Codes above it belong to later
 /// versions and are not described here.
-const LAST_ERROR_CODE: u8 = 22;
+const LAST_ERROR_CODE: u8 = 24;
 
 // ------------------------------------------------------------ describing
 //
@@ -177,7 +179,7 @@ const FUNCS: [(Func, &str); 52] = [
     (Func::Headline, "headline"),
 ];
 
-const ERROR_CODES: [(ErrorCode, &str); 22] = [
+const ERROR_CODES: [(ErrorCode, &str); 24] = [
     (ErrorCode::UniqueViolation, "UniqueViolation"),
     (ErrorCode::ForeignKeyViolation, "ForeignKeyViolation"),
     (ErrorCode::NotNullViolation, "NotNullViolation"),
@@ -200,6 +202,8 @@ const ERROR_CODES: [(ErrorCode, &str); 22] = [
     (ErrorCode::Arithmetic, "Arithmetic"),
     (ErrorCode::OutOfRange, "OutOfRange"),
     (ErrorCode::Conflict, "Conflict"),
+    (ErrorCode::NotPrepared, "NotPrepared"),
+    (ErrorCode::Unmet, "Unmet"),
 ];
 
 fn named<T: PartialEq + Copy>(table: &[(T, &'static str)], item: T) -> &'static str {
@@ -345,7 +349,7 @@ fn delete(d: &Delete) -> Json {
 }
 
 fn column(c: &ColumnDef) -> Json {
-    json!({"name": c.name, "type": ty(&c.ty), "nullable": c.nullable, "default": opt_expr(&c.default), "auto_increment": c.auto_increment})
+    json!({"name": c.name, "type": ty(&c.ty), "nullable": c.nullable, "default": opt_expr(&c.default), "auto_increment": c.auto_increment, "keep_start": c.keep_start})
 }
 
 fn index(i: &IndexDef) -> Json {
@@ -361,8 +365,11 @@ fn index(i: &IndexDef) -> Json {
                 "config": config.name(),
                 "fields": fields.iter().map(|f| json!({"expr": expr(&f.expr), "weight_bits": format!("{:016x}", f.weight.to_bits())})).collect::<Vec<_>>(),
             }),
-            // Of version 10: the vectors hold messages of version 2.
-            IndexKind::Summary { .. } => unreachable!("a summary index has no golden vector"),
+            IndexKind::Summary { names, totals } => json!({
+                "kind": "summary",
+                "names": names,
+                "totals": totals.iter().map(|t| json!({"name": t.name, "expr": expr(&t.expr)})).collect::<Vec<_>>(),
+            }),
         },
     })
 }
@@ -595,17 +602,40 @@ fn sample_table() -> TableDef {
         .column(ColumnDef::new("blob", Type::Bytes).nullable())
         .column(ColumnDef::new("doc", Type::Json).nullable())
         .column(ColumnDef::new("account", Type::Uuid).nullable())
+        .column(ColumnDef::new("body", Type::Text).nullable().keep_start(256))
+        .column(ColumnDef::new("note", Type::Bytes).keep_start(1024).default(Vec::<u8>::new()))
         .primary_key(["id"])
         .unique("users_n", ["n"])
         .index(IndexDef::new("users_email").on_expr(col("email").lower()).unique().filter(col("email").is_not_null()))
         .index(IndexDef::new("users_tags").on(["id"]).on_each(col("tags")).on_desc("at"))
         .index(IndexDef::new("users_text").on(["id"]).full_text(TextConfig::English, [(col("email"), 1.0), (col("doc").json_text(["bio"]), 0.4)]))
         .index(IndexDef::new("users_words").full_text(TextConfig::Simple, [(col("email"), 1.0)]))
+        .index(IndexDef::new("users_totals").summary(Vec::<&str>::new(), [("count", count())]))
+        .index(IndexDef::new("users_by_tag").on(["account"]).on_each(col("tags")).filter(col("flag").eq(false)).summary(
+            ["account", "tag"],
+            [("count", count().filter(col("email").is_not_null())), ("amount", sum(col("amount"))), ("first", min(col("n"))), ("last", max(col("at")))],
+        ))
         .foreign_key(["id"], "accounts", OnDelete::Cascade)
         .foreign_key(["account"], "accounts", OnDelete::SetNull)
         .foreign_key_to(["email"], "addresses", ["address"], OnDelete::Restrict)
         .check("positive", col("n").ge(0))
         .volatile()
+}
+
+/// A summary index with every kind of key and of total: the one the
+/// clients' tests make on a server, built here as the Rust client builds
+/// it, so that each client's builders are held to the same bytes.
+fn orders_by_tag() -> IndexDef {
+    IndexDef::new("orders_by_tag").on(["customer"]).on_each(col("tags")).filter(col("amount").ge(0)).summary(
+        ["customer", "tag"],
+        [
+            ("count", count()),
+            ("unpaid", count().filter(col("paid").eq(false))),
+            ("total", sum(col("amount"))),
+            ("least", min(col("amount"))),
+            ("most", max(col("amount"))),
+        ],
+    )
 }
 
 fn all_vectors() -> Vectors {
@@ -614,6 +644,11 @@ fn all_vectors() -> Vectors {
     // ---- the connection and its transaction
     v.request("hello", 0, Request::Hello { version: VECTORS_VERSION, database: "shop".into(), password: "pw".into(), client: "test".into() });
     v.request("hello.admin", 0, Request::Hello { version: VECTORS_VERSION, database: String::new(), password: "admin-password".into(), client: String::new() });
+    // The oldest version a server answers, greeted as a client that speaks
+    // it: every other message of the file is the same bytes in that
+    // version, but for what later versions added (`keep_start`, a
+    // summary index), which a server never describes to such a client.
+    v.request("hello.version_2", 0, Request::Hello { version: OLDEST_PROTOCOL_VERSION, database: "shop".into(), password: "pw".into(), client: "old".into() });
     v.request("ping", 0, Request::Ping);
     v.request("ping.timeout_127", 127, Request::Ping);
     v.request("ping.timeout_128", 128, Request::Ping);
@@ -760,6 +795,12 @@ fn all_vectors() -> Vectors {
     v.request("ddl.add_column", 1500, Request::Ddl(Ddl::AddColumn { table: "t".into(), column: ColumnDef::new("c", Type::Json).nullable(), if_not_exists: true }));
     v.request("ddl.drop_column", 1500, Request::Ddl(Ddl::DropColumn { table: "t".into(), column: "c".into(), if_exists: true }));
     v.request("ddl.create_index", 1500, Request::Ddl(Ddl::CreateIndex { table: "t".into(), index: IndexDef::new("i").on(["a"]), if_not_exists: false }));
+    v.request("ddl.create_index.summary", 1500, Request::Ddl(Ddl::CreateIndex { table: "orders".into(), index: orders_by_tag(), if_not_exists: true }));
+    v.request(
+        "ddl.add_column.keep_start",
+        1500,
+        Request::Ddl(Ddl::AddColumn { table: "t".into(), column: ColumnDef::new("body", Type::Text).nullable().keep_start(200), if_not_exists: false }),
+    );
     v.request("ddl.drop_index", 1500, Request::Ddl(Ddl::DropIndex { table: "t".into(), index: "i".into(), if_exists: true }));
 
     // ---- administration

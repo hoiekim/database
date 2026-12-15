@@ -980,6 +980,14 @@ class ColumnDef:
         """An integer column that numbers rows."""
         return self._with(auto_increment=True)
 
+    def keep_start(self, bytes: int) -> "ColumnDef":
+        """Keeps the first ``bytes`` bytes of a large value in its row, for
+        a text or bytes column (at most 1,024): ``left``, and ``substr`` or
+        ``substr_bytes`` from the start, are then answered from the row
+        when what they ask for lies within those bytes. Given when the
+        column is created; the row grows by as much."""
+        return self._with(keep_start=bytes)
+
     def __repr__(self) -> str:
         return f"ColumnDef({self.spec!r})"
 
@@ -1030,7 +1038,30 @@ class IndexDef:
     def full_text(self, config: TextConfig, fields: Iterable[Tuple[Any, float]]) -> "IndexDef":
         """Makes this a full-text index over the given text expressions,
         each with the weight a match in it counts for."""
-        return self._with(text_config=config, text_fields=tuple(ast.TextField(node(e), float(weight)) for e, weight in fields))
+        return self._with(summary_names=None, summary_totals=(), text_config=config, text_fields=tuple(ast.TextField(node(e), float(weight)) for e, weight in fields))
+
+    def summary(self, names: Iterable[str], totals: Iterable[Tuple[str, Any]]) -> "IndexDef":
+        """Makes this a summary index: one entry per distinct value of its
+        keys (a group), holding ``totals`` of the rows under it that pass
+        its filter, kept by every write. A query that names it reads one
+        row per group, whose columns are the keys under ``names``, then
+        each total under its own name. A total is ``count()``,
+        ``count(x)``, ``sum(x)``, ``min(x)`` or ``max(x)``, each with an
+        optional ``.filter(..)``::
+
+            IndexDef("orders_by_customer").on(["customer"]).summary(
+                ["customer"],
+                [("count", count()), ("unpaid", count().filter(col("paid").eq(False))), ("total", sum(col("amount")))],
+            )
+        """
+        if isinstance(names, str):
+            raise TypeError("expected a list of names")
+        return self._with(
+            text_config=None,
+            text_fields=(),
+            summary_names=tuple(names),
+            summary_totals=tuple(ast.Total(name, node(expr)) for name, expr in totals),
+        )
 
     def __repr__(self) -> str:
         return f"IndexDef({self.spec!r})"

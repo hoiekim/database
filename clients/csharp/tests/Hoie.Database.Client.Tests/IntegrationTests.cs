@@ -48,6 +48,13 @@ internal static class Check
         Codec.PutTable(w, table);
         return Describe.Hex(w.ToArray());
     }
+
+    public static string IndexBytes(IndexSpec index)
+    {
+        var w = new Writer();
+        Codec.PutIndex(w, index);
+        return Describe.Hex(w.ToArray());
+    }
 }
 
 [Collection("server")]
@@ -141,6 +148,69 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await db.DropTableIfExistsAsync("orders");
         await CodeAsync(ErrorCode.NotFound, () => db.DropTableAsync("orders"));
         await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("orders")));
+    }
+
+    [Fact]
+    public async Task SummaryIndexesMadeWithATableAndOnOneDescribedKeptByEveryWrite()
+    {
+        var (_, db) = await FreshAsync();
+        // With its table: the index of the golden vector, which the Rust
+        // client builds to the same bytes (BuildersTests).
+        var table = new TableDef("orders")
+            .Column(new ColumnDef("id", ColumnType.Int))
+            .Column(new ColumnDef("customer", ColumnType.Text))
+            .Column(new ColumnDef("tags", ColumnType.List(ColumnType.Text)).Default(Array.Empty<object>()))
+            .Column(new ColumnDef("amount", ColumnType.Int))
+            .Column(new ColumnDef("paid", ColumnType.Bool).Default(false))
+            .Column(new ColumnDef("note", ColumnType.Text).Nullable().KeepStart(64))
+            .PrimaryKey(["id"])
+            .Index(Summary.OrdersByTag());
+        await db.CreateTableAsync(table);
+        Assert.Equal(Check.TableBytes(table.Spec), Check.TableBytes((await db.DescribeTableAsync("orders"))!));
+
+        Task<Rows> Add(long id, string customer, string[] tags, long amount, bool paid = false) =>
+            db.InsertAsync(Insert.Into("orders").Set("id", id).Set("customer", customer).Set("tags", tags).Set("amount", amount).Set("paid", paid));
+        await Add(1, "ann", ["a", "b"], 10);
+        await Add(2, "ann", ["a"], 5, true);
+        await Add(3, "bob", ["b"], 7);
+        await Add(4, "bob", [], 3); // Under no tag: in no group of orders_by_tag.
+        await Add(5, "ann", ["a"], -1); // Left out by the index's filter.
+
+        // On a table that exists, and has rows: they are counted at once.
+        var byCustomer = new IndexDef("orders_by_customer").On(["customer"]).Summary(["customer"], [("count", Count()), ("total", Sum(Col("amount")))]);
+        await db.CreateIndexAsync("orders", byCustomer);
+        await db.CreateIndexIfNotExistsAsync("orders", byCustomer);
+        TableSpec described = (await db.DescribeTableAsync("orders"))!;
+        Assert.Equal([Check.IndexBytes(Summary.OrdersByTag().Spec), Check.IndexBytes(byCustomer.Spec)], described.Indexes.Select(Check.IndexBytes));
+        Assert.Equal(64u, described.Columns.Single(c => c.Name == "note").KeepStart);
+
+        async Task<Dictionary<string, object?>[]> Groups(string index, KeyRange? range = null) =>
+            (await db.QueryAsync(Query.Table("orders").Index(index, range ?? KeyRange.All()))).Objects();
+        static Dictionary<string, object?> Tag(string tag, long count, long unpaid, long total, long least, long most) =>
+            new() { ["customer"] = "ann", ["tag"] = tag, ["count"] = count, ["unpaid"] = unpaid, ["total"] = total, ["least"] = least, ["most"] = most };
+        static Dictionary<string, object?> Customer(string customer, long count, long total) =>
+            new() { ["customer"] = customer, ["count"] = count, ["total"] = total };
+        Assert.Equal([Tag("a", 2, 1, 15, 5, 10), Tag("b", 1, 1, 10, 10, 10)], await Groups("orders_by_tag", KeyRange.Eq(["ann"])));
+        Assert.Equal(
+            [new Dictionary<string, object?> { ["customer"] = "bob", ["tag"] = "b", ["count"] = 1L, ["unpaid"] = 1L, ["total"] = 7L, ["least"] = 7L, ["most"] = 7L }],
+            await Groups("orders_by_tag", KeyRange.Eq(["bob"])));
+        Assert.Equal([Customer("ann", 3, 14), Customer("bob", 2, 10)], await Groups("orders_by_customer"));
+
+        // An update moves a row between groups and changes its totals.
+        await db.UpdateAsync(Update.Table("orders").Key([2]).Set("amount", 20).Set("tags", new[] { "b" }));
+        Assert.Equal([Tag("a", 1, 1, 10, 10, 10), Tag("b", 2, 1, 30, 10, 20)], await Groups("orders_by_tag", KeyRange.Eq(["ann"])));
+        await db.UpdateAsync(Update.Table("orders").Key([1]).Set("paid", true));
+        Assert.Equal([Tag("a", 1, 0, 10, 10, 10), Tag("b", 2, 0, 30, 10, 20)], await Groups("orders_by_tag", KeyRange.Eq(["ann"])));
+        // A delete takes a row out, and a group with no rows left goes.
+        await db.DeleteAsync(Delete.From("orders").Key([1]));
+        Assert.Equal([Tag("b", 1, 0, 20, 20, 20)], await Groups("orders_by_tag", KeyRange.Eq(["ann"])));
+        Assert.Equal([Customer("ann", 2, 19), Customer("bob", 2, 10)], await Groups("orders_by_customer"));
+        // The rows of a summary are filtered and ordered as any table's.
+        var busiest = await db.QueryAsync(Query.Table("orders").Index("orders_by_customer", KeyRange.All()).Filter(Col("total").Gt(15)).OrderBy(Col("total").Desc()));
+        Assert.Equal(["ann"], Text(busiest.Column("customer")));
+
+        await db.DropIndexAsync("orders", "orders_by_customer");
+        Assert.Equal([Check.IndexBytes(Summary.OrdersByTag().Spec)], (await db.DescribeTableAsync("orders"))!.Indexes.Select(Check.IndexBytes));
     }
 
     [Fact]

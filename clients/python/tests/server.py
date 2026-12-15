@@ -148,8 +148,8 @@ class Server:
 
     def role(self, *arguments: str, password: str = "") -> None:
         """Runs ``database role <arguments>`` against this server: this
-        client greets with a protocol version that has no request to make
-        a role or grant it anything. ``password`` is the new role's, for
+        client does not send the requests that make a role or grant it
+        anything. ``password`` is the new role's, for
         ``create``."""
         done = subprocess.run([str(self.path), "role", *arguments], env=dict(self._environment(), DATABASE_PASSWORD=password), capture_output=True, text=True, timeout=60)
         if done.returncode != 0:
