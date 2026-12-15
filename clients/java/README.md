@@ -8,7 +8,7 @@ later.
 <dependency>
   <groupId>io.github.hoiekim</groupId>
   <artifactId>database-client</artifactId>
-  <version>0.1.7</version>
+  <version>0.1.8</version>
 </dependency>
 ```
 
@@ -68,14 +68,23 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   `Expr` is needed to call a method on.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
-- **It greets the server with protocol version 2**, so it has none of
-  what later versions added: no prepared statements or `param(n)`, no
-  transaction that begins with its first statement in one request, no
-  batches, and no `explain`. It cannot set `keep_start` on a column, and
-  a table that uses `keep_start` is described to it without the setting.
-  Nor can it make a summary index (version 10): a table's summary indexes
-  are left out of what `describe()` gives it, and it reads one by naming
-  it in a query, as any index (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10**, so it needs a
+  server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the greeting with
+  `ProtocolMismatch`, which `connect` (or a lazy client's first request)
+  throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
+  does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or `param(n)`, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's
+  `keepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
+  describes summary indexes (below).
 - **Calls block.** A `Client` may be shared between threads; it keeps a
   pool of connections (8 by default, `?pool=n` in the URL). A
   transaction is used by one thread at a time.
@@ -100,6 +109,37 @@ try (LockGuard guard = db.lock("shop.migrate")) {   // a named lock, held until 
 A transaction or a lock guard holds a connection of the pool until it
 ends: one that is neither ended nor closed keeps its connection, and on
 the server its locks, for as long as the client lives.
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `on`, `onEach` and
+`filter`, then `summary(names, totals)`, each total an
+`IndexDef.total(name, aggregate)` of `count()`, `count().filter(..)`,
+`sum(x)`, `min(x)` or `max(x)`:
+
+```java
+import static io.github.hoiekim.database.client.Expr.*;
+import static io.github.hoiekim.database.client.IndexDef.total;
+
+IndexDef byCustomer = new IndexDef("orders_by_customer")
+        .on(List.of("customer"))
+        .onEach(col("tags"))
+        .filter(col("amount").ge(0))
+        .summary(List.of("customer", "tag"), List.of(
+                total("count", count()),
+                total("unpaid", count().filter(col("paid").eq(false))),
+                total("total", sum(col("amount"))),
+                total("latest", max(col("placed")))));
+db.createIndex("orders", byCustomer);      // or in the table: new TableDef("orders")...index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+Rows groups = db.query(Query.table("orders").index("orders_by_customer", KeyRange.eq(List.of("ann"))));
+```
+
+`describe()` gives a summary index with a `summary()` that is not null,
+holding its `names()` and its `totals()`.
 
 ## Values
 
@@ -227,8 +267,8 @@ throws `DbException` with the same code, and a message that names the
 role and the table: `role "reader" may not read table "orders"`. A revoke
 binds the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -252,7 +292,11 @@ mvn verify
 - `VectorsTest`: every message of `protocol/fixtures/vectors.json` (the
   golden vectors, kept by the Rust crate's own tests) encodes to the same
   bytes here, and every response in it decodes to what it describes.
-- `BuildersTest`: the builders say what the Rust builders say.
+- `BuildersTest`: the builders say what the Rust builders say. Among
+  them the summary index of `Summaries`, which is the golden vector
+  `request.ddl.create_index.summary`: `IntegrationTest` makes it on a
+  server, describes it back as sent, and reads its totals after inserts,
+  updates and deletes.
 - `ValuesTest`: Java values, URLs and rows, without a server.
 - `IntegrationTest`: every kind of request against a real server, in the
   clear and under TLS with the certificates of `protocol/fixtures/tls`,

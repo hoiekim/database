@@ -83,8 +83,7 @@ public:
     db::Client client(const std::string& database, const Settings& settings = {}) override;
 
     /// Runs `database role <arguments>` against this server: this client
-    /// greets with a protocol version that has no request to make a role
-    /// or grant it anything. `password` is the new role's, for `create`.
+    /// does not send the requests that make a role or grant it anything. `password` is the new role's, for `create`.
     void role(const std::vector<std::string>& arguments, const std::string& password = "");
 
     /// Stops the server and starts it again on the same files and port:

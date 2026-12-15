@@ -806,7 +806,7 @@ pub fn choose<'a>(ctx: &'a Ctx<'a>, q: &'a Query, table: &'a Table, alias: &'a s
     let desc = candidate.parts.get(fit.eq).is_some_and(|part| part.desc);
     let mut spans: Vec<Span> = fit.prefixes.iter().filter_map(|prefix| span(prefix, fit, desc)).collect();
     // In key order, each once: two values of an `in` may be one key.
-    spans.sort();
+    spans.sort_unstable();
     spans.dedup();
     Some(Choice::Range { tree: candidate.tree, spans })
 }

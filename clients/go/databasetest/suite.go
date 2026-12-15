@@ -249,6 +249,81 @@ var schema = []test{
 		_, err = db.Query(ctx, database.QueryTable("orders"))
 		e.code(database.CodeNotFound, err)
 	}},
+	{"SummaryIndexesAreMadeWithATableAndOnOneDescribedAndKeptByEveryWrite", func(e *env) {
+		db := e.db
+		// With its table: the index of the golden vector, which the Rust
+		// client builds to the same bytes (TestTheSuitesSummaryIndexIsTheGoldenVectors).
+		table := database.NewTable("orders").
+			Column(database.NewColumn("id", database.TypeInt)).
+			Column(database.NewColumn("customer", database.TypeText)).
+			Column(database.NewColumn("tags", database.ListType(database.TypeText)).Default([]string{})).
+			Column(database.NewColumn("amount", database.TypeInt)).
+			Column(database.NewColumn("paid", database.TypeBool).Default(false)).
+			Column(database.NewColumn("note", database.TypeText).Nullable().KeepStart(64)).
+			PrimaryKey("id").
+			Index(OrdersByTag())
+		e.must(db.CreateTable(ctx, table))
+		described, err := db.DescribeTable(ctx, "orders")
+		e.must(err)
+		e.same(*described, table.Spec())
+
+		add := func(id int, customer string, tags []string, amount int, paid bool) {
+			e.Helper()
+			e.rows(db.Insert(ctx, database.InsertInto("orders").Set("id", id).Set("customer", customer).Set("tags", tags).Set("amount", amount).Set("paid", paid)))
+		}
+		add(1, "ann", []string{"a", "b"}, 10, false)
+		add(2, "ann", []string{"a"}, 5, true)
+		add(3, "bob", []string{"b"}, 7, false)
+		add(4, "bob", []string{}, 3, false)     // Under no tag: in no group of orders_by_tag.
+		add(5, "ann", []string{"a"}, -1, false) // Left out by the index's filter.
+
+		// On a table that exists, and has rows: they are counted at once.
+		byCustomer := database.NewIndex("orders_by_customer").On("customer").Summary([]string{"customer"},
+			database.Total("count", database.Count()),
+			database.Total("total", database.Sum(database.Col("amount"))))
+		e.must(db.CreateIndex(ctx, "orders", byCustomer))
+		e.must(db.CreateIndexIfNotExists(ctx, "orders", byCustomer))
+		described, err = db.DescribeTable(ctx, "orders")
+		e.must(err)
+		e.same(described.Indexes, []ast.IndexSpec{OrdersByTag().Spec(), byCustomer.Spec()})
+		e.same(described.Column("note").KeepStart, uint32(64))
+
+		groups := func(index string, r database.KeyRange) []map[string]any {
+			e.Helper()
+			return e.rows(db.Query(ctx, database.QueryTable("orders").Index(index, r))).Maps()
+		}
+		tag := func(tag string, count, unpaid, total, least, most int64) map[string]any {
+			return map[string]any{"customer": "ann", "tag": tag, "count": count, "unpaid": unpaid, "total": total, "least": least, "most": most}
+		}
+		customer := func(name string, count, total int64) map[string]any {
+			return map[string]any{"customer": name, "count": count, "total": total}
+		}
+		e.same(groups("orders_by_tag", database.KeyEq("ann")), []map[string]any{tag("a", 2, 1, 15, 5, 10), tag("b", 1, 1, 10, 10, 10)})
+		e.same(groups("orders_by_tag", database.KeyEq("bob")), []map[string]any{
+			{"customer": "bob", "tag": "b", "count": int64(1), "unpaid": int64(1), "total": int64(7), "least": int64(7), "most": int64(7)},
+		})
+		e.same(groups("orders_by_customer", database.AllKeys()), []map[string]any{customer("ann", 3, 14), customer("bob", 2, 10)})
+
+		// An update moves a row between groups and changes its totals.
+		e.rows(db.Update(ctx, database.UpdateTable("orders").Key(2).Set("amount", 20).Set("tags", []string{"b"})))
+		e.same(groups("orders_by_tag", database.KeyEq("ann")), []map[string]any{tag("a", 1, 1, 10, 10, 10), tag("b", 2, 1, 30, 10, 20)})
+		e.rows(db.Update(ctx, database.UpdateTable("orders").Key(1).Set("paid", true)))
+		e.same(groups("orders_by_tag", database.KeyEq("ann")), []map[string]any{tag("a", 1, 0, 10, 10, 10), tag("b", 2, 0, 30, 10, 20)})
+		// A delete takes a row out, and a group with no rows left goes.
+		e.rows(db.Delete(ctx, database.DeleteFrom("orders").Key(1)))
+		e.same(groups("orders_by_tag", database.KeyEq("ann")), []map[string]any{tag("b", 1, 0, 20, 20, 20)})
+		e.same(groups("orders_by_customer", database.AllKeys()), []map[string]any{customer("ann", 2, 19), customer("bob", 2, 10)})
+		// The rows of a summary are filtered and ordered as any table's.
+		busiest := e.rows(db.Query(ctx, database.QueryTable("orders").Index("orders_by_customer", database.AllKeys()).
+			Filter(database.Col("total").Gt(15)).
+			OrderBy(database.Col("total").Desc())))
+		e.same(busiest.Column("customer"), []any{"ann"})
+
+		e.must(db.DropIndex(ctx, "orders", "orders_by_customer"))
+		described, err = db.DescribeTable(ctx, "orders")
+		e.must(err)
+		e.same(described.Indexes, []ast.IndexSpec{OrdersByTag().Spec()})
+	}},
 }
 
 // ----------------------------------------------------------------- values

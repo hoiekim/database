@@ -16,15 +16,18 @@ import static io.github.hoiekim.database.client.Expr.likeEscape;
 import static io.github.hoiekim.database.client.Expr.list;
 import static io.github.hoiekim.database.client.Expr.listOf;
 import static io.github.hoiekim.database.client.Expr.max;
+import static io.github.hoiekim.database.client.Expr.min;
 import static io.github.hoiekim.database.client.Expr.minutes;
 import static io.github.hoiekim.database.client.Expr.now;
 import static io.github.hoiekim.database.client.Expr.old;
 import static io.github.hoiekim.database.client.Expr.rank;
 import static io.github.hoiekim.database.client.Expr.scalar;
 import static io.github.hoiekim.database.client.Expr.seconds;
+import static io.github.hoiekim.database.client.Expr.sum;
 import static io.github.hoiekim.database.client.Expr.val;
 import static io.github.hoiekim.database.client.Expr.when;
 import static io.github.hoiekim.database.client.IndexDef.field;
+import static io.github.hoiekim.database.client.IndexDef.total;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -99,6 +102,8 @@ class BuildersTest {
                 .column(new ColumnDef("blob", Type.BYTES).nullable())
                 .column(new ColumnDef("doc", Type.JSON).nullable())
                 .column(new ColumnDef("account", Type.UUID).nullable())
+                .column(new ColumnDef("body", Type.TEXT).nullable().keepStart(256))
+                .column(new ColumnDef("note", Type.BYTES).keepStart(1024).defaultValue(new byte[0]))
                 .primaryKey(List.of("id"))
                 .unique("users_n", List.of("n"))
                 .index(new IndexDef("users_email").onExpr(col("email").lower()).unique().filter(col("email").isNotNull()))
@@ -106,6 +111,16 @@ class BuildersTest {
                 .index(new IndexDef("users_text").on(List.of("id")).fullText(TextConfig.ENGLISH,
                         List.of(field(col("email"), 1.0), field(col("doc").jsonText(List.of("bio")), 0.4))))
                 .index(new IndexDef("users_words").fullText(TextConfig.SIMPLE, List.of(field(col("email"), 1.0))))
+                .index(new IndexDef("users_totals").summary(List.of(), List.of(total("count", count()))))
+                .index(new IndexDef("users_by_tag")
+                        .on(List.of("account"))
+                        .onEach(col("tags"))
+                        .filter(col("flag").eq(false))
+                        .summary(List.of("account", "tag"), List.of(
+                                total("count", count().filter(col("email").isNotNull())),
+                                total("amount", sum(col("amount"))),
+                                total("first", min(col("n"))),
+                                total("last", max(col("at"))))))
                 .foreignKey(List.of("id"), "accounts", OnDelete.CASCADE)
                 .foreignKey(List.of("account"), "accounts", OnDelete.SET_NULL)
                 .foreignKeyTo(List.of("email"), "addresses", List.of("address"), OnDelete.RESTRICT)
@@ -236,6 +251,10 @@ class BuildersTest {
         assertThrows(IllegalArgumentException.class, () -> col("a").add(seconds(1e13)));
         assertThrows(IllegalArgumentException.class, () -> col("a").add(days(110_000_000)));
         assertThrows(IllegalArgumentException.class, () -> seconds(Double.NaN));
+        for (long bytes : new long[] {-1, 1L << 32}) {
+            assertThrows(IllegalArgumentException.class, () -> Codec.encodeRequest(new Request(Codec.DDL,
+                    Codec.ADD_COLUMN, "t", new ColumnDef("c", Type.TEXT).keepStart(bytes).spec(), false), 0));
+        }
     }
 
     @Test
@@ -299,5 +318,8 @@ class BuildersTest {
                 new TableDef("t").column(new ColumnDef("a", Type.INT)).primaryKey(List.of("a")).spec(), false);
         same("ddl.add_column", Codec.DDL, Codec.ADD_COLUMN, "t", new ColumnDef("c", Type.JSON).nullable().spec(), true);
         same("ddl.create_index", Codec.DDL, Codec.CREATE_INDEX, "t", new IndexDef("i").on(List.of("a")).spec(), false);
+        same("ddl.create_index.summary", Codec.DDL, Codec.CREATE_INDEX, "orders", Summaries.ordersByTag().spec(), true);
+        same("ddl.add_column.keep_start", Codec.DDL, Codec.ADD_COLUMN, "t",
+                new ColumnDef("body", Type.TEXT).nullable().keepStart(200).spec(), false);
     }
 }

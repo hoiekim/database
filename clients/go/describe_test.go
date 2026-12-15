@@ -657,11 +657,11 @@ func deleteFrom(d object) ast.DeleteSpec {
 // ----------------------------------------------------------------- schema
 
 func columnFrom(d object) ast.ColumnSpec {
-	return ast.ColumnSpec{Name: str(d, "name"), Type: typeFrom(sub(d, "type")), Nullable: flag(d, "nullable"), Default: optExprFrom(d["default"]), AutoIncrement: flag(d, "auto_increment")}
+	return ast.ColumnSpec{Name: str(d, "name"), Type: typeFrom(sub(d, "type")), Nullable: flag(d, "nullable"), Default: optExprFrom(d["default"]), AutoIncrement: flag(d, "auto_increment"), KeepStart: uint32(u64(d["keep_start"]))}
 }
 
 func columnTo(c ast.ColumnSpec) object {
-	return object{"name": c.Name, "type": typeTo(c.Type), "nullable": c.Nullable, "default": optExprTo(c.Default), "auto_increment": c.AutoIncrement}
+	return object{"name": c.Name, "type": typeTo(c.Type), "nullable": c.Nullable, "default": optExprTo(c.Default), "auto_increment": c.AutoIncrement, "keep_start": c.KeepStart}
 }
 
 func indexFrom(d object) ast.IndexSpec {
@@ -671,7 +671,14 @@ func indexFrom(d object) ast.IndexSpec {
 		key := k.(object)
 		i.Keys = append(i.Keys, ast.IndexKey{Expr: exprFrom(sub(key, "expr")), Desc: flag(key, "desc"), Each: flag(key, "each")})
 	}
-	if str(kind, "kind") == "full_text" {
+	switch str(kind, "kind") {
+	case "summary":
+		i.Summary = &ast.Summary{Names: strs(kind["names"])}
+		for _, t := range items(kind, "totals") {
+			total := t.(object)
+			i.Summary.Totals = append(i.Summary.Totals, ast.Total{Name: str(total, "name"), Expr: exprFrom(sub(total, "expr"))})
+		}
+	case "full_text":
 		config := byName([]ast.TextConfig{ast.TextSimple, ast.TextEnglish}, str(kind, "config"))
 		i.TextConfig = &config
 		for _, f := range items(kind, "fields") {
@@ -690,6 +697,13 @@ func indexTo(i ast.IndexSpec) object {
 			fields = append(fields, object{"expr": exprTo(f.Expr), "weight_bits": floatTo(f.Weight)})
 		}
 		kind = object{"kind": "full_text", "config": i.TextConfig.String(), "fields": fields}
+	}
+	if i.Summary != nil {
+		totals := []any{}
+		for _, t := range i.Summary.Totals {
+			totals = append(totals, object{"name": t.Name, "expr": exprTo(t.Expr)})
+		}
+		kind = object{"kind": "summary", "names": orEmpty(i.Summary.Names), "totals": totals}
 	}
 	keys := []any{}
 	for _, k := range i.Keys {

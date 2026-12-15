@@ -29,7 +29,7 @@
 namespace hoie::database::codec {
 
 /// The version of the protocol this client speaks.
-inline constexpr std::uint32_t PROTOCOL_VERSION = 2;
+inline constexpr std::uint32_t PROTOCOL_VERSION = 10;
 /// The largest frame either side accepts.
 inline constexpr std::size_t MAX_FRAME = 256u * 1024u * 1024u;
 /// How deep expressions, queries, lists and list types may nest.

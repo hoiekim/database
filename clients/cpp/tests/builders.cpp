@@ -18,6 +18,7 @@
 #include "describe.hpp"
 #include "hoie/database/builders.hpp"
 #include "hoie/database/codec.hpp"
+#include "summary.hpp"
 
 using namespace hoie::database;
 namespace rq = hoie::database::codec::request;
@@ -98,12 +99,24 @@ TableDef sample_table() {
         .column(ColumnDef("blob", Type::Bytes).nullable())
         .column(ColumnDef("doc", Type::Json).nullable())
         .column(ColumnDef("account", Type::Uuid).nullable())
+        .column(ColumnDef("body", Type::Text).nullable().keep_start(256))
+        .column(ColumnDef("note", Type::Bytes).keep_start(1024).default_(Bytes{}))
         .primary_key({"id"})
         .unique("users_n", {"n"})
         .index(IndexDef("users_email").on_expr(col("email").lower()).unique().filter(col("email").is_not_null()))
         .index(IndexDef("users_tags").on({"id"}).on_each(col("tags")).on_desc("at"))
         .index(IndexDef("users_text").on({"id"}).full_text(TextConfig::English, {{col("email"), 1.0}, {col("doc").json_text({"bio"}), 0.4}}))
         .index(IndexDef("users_words").full_text(TextConfig::Simple, {{col("email"), 1.0}}))
+        .index(IndexDef("users_totals").summary({}, {{"count", count()}}))
+        .index(IndexDef("users_by_tag")
+                   .on({"account"})
+                   .on_each(col("tags"))
+                   .filter(col("flag").eq(false))
+                   .summary({"account", "tag"},
+                            {{"count", count().filter(col("email").is_not_null())},
+                             {"amount", sum(col("amount"))},
+                             {"first", min(col("n"))},
+                             {"last", max(col("at"))}}))
         .foreign_key({"id"}, "accounts", OnDelete::Cascade)
         .foreign_key({"account"}, "accounts", OnDelete::SetNull)
         .foreign_key_to({"email"}, "addresses", {"address"}, OnDelete::Restrict)
@@ -288,6 +301,9 @@ TEST(schema) {
     });
     check::part("add_column", [] { same("ddl.add_column", rq::Ddl{rq::AddColumn{"t", ColumnDef("c", Type::Json).nullable().spec(), true}}); });
     check::part("create_index", [] { same("ddl.create_index", rq::Ddl{rq::CreateIndex{"t", IndexDef("i").on({"a"}).spec(), false}}); });
+    check::part("create_index summary", [] { same("ddl.create_index.summary", rq::Ddl{rq::CreateIndex{"orders", summary::orders_by_tag().spec(), true}}); });
+    check::part("add_column keep_start",
+                [] { same("ddl.add_column.keep_start", rq::Ddl{rq::AddColumn{"t", ColumnDef("body", Type::Text).nullable().keep_start(200).spec(), false}}); });
 }
 
 CHECK_MAIN

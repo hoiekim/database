@@ -54,7 +54,7 @@ TEST(every_name_has_the_servers_number) {
     same_table(db::AGGREGATES, tables["aggregates"]);
     same_table(db::SUBQUERIES, tables["subqueries"]);
     const auto& codes = tables["error_codes"].members();
-    CHECK_EQ(codes.size(), std::size_t{22});
+    CHECK_EQ(codes.size(), std::size_t{24});
     for (const auto& [name, number] : codes) {
         check::part(name, [&, &name = name, &number = number] {
             db::ErrorCode code = db::error_code_from_wire(static_cast<std::uint8_t>(number.integer()));
@@ -175,6 +175,31 @@ TEST(tables_survive_a_round_trip) {
         }
     }
     CHECK_EQ(seen, 1);
+}
+
+// A column's last byte is a byte of flags: bit 0 numbers rows, bit 1 says
+// a `keep_start` follows. Any other bit, and a `keep_start` of nothing or
+// past 32 bits, is refused, as the server's own decoder refuses them.
+TEST(a_column_with_a_setting_this_version_does_not_know_is_refused) {
+    auto column = [](std::uint8_t flags, std::optional<std::uint64_t> keep_start) {
+        codec::Writer w;
+        w.text("c");
+        codec::put_type(w, db::Type::Text);
+        w.flag(false);
+        w.u8(0);
+        w.u8(flags);
+        if (keep_start) w.varint(*keep_start);
+        codec::Reader r(w.buf);
+        db::ast::ColumnSpec c = codec::get_column(r);
+        r.finish();
+        return c;
+    };
+    CHECK(column(1, std::nullopt).auto_increment);
+    CHECK_EQ(column(3, 64).keep_start, std::uint32_t{64});
+    CHECK_EQ(column(2, 0xFFFFFFFFu).keep_start, std::uint32_t{0xFFFFFFFFu});
+    CHECK_THROWS(db::ProtocolError, column(4, std::nullopt));
+    CHECK_THROWS(db::ProtocolError, column(2, 0));
+    CHECK_THROWS(db::ProtocolError, column(2, std::uint64_t{1} << 32));
 }
 
 TEST(a_damaged_frame_is_an_error_never_a_crash) {

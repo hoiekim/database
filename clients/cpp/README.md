@@ -65,15 +65,22 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   cannot lose half of itself to the language's own logic.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice.
-- **It greets the server with protocol version 2** (`codec::PROTOCOL_VERSION`),
-  so it has none of what later versions added: no prepared statements
-  or `param(n)`, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting. Nor can it make a summary index (version 10): a
-  table's summary indexes are left out of what `describe()` gives it,
-  and it reads one by naming it in a query, as any index
-  (`docs/CLIENT.md`, "Summary indexes").
+- **It greets the server with protocol version 10** (`codec::PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with summary indexes
+  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+  greeting with `ProtocolMismatch`, which the connection throws; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- It sends none of the requests versions 3 to 9 added: no prepared
+  statements or `param(n)`, no transaction that begins with its first
+  statement in one request, no batches, no `explain`, none of the
+  requests about roles, no `whole()` access (version 7), and none of
+  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
+  `detach` (versions 8 and 9). Held in the application's
+  process, it has no `serial(work)` transaction (`docs/CLIENT.md`), which
+  the Rust client takes from the process and not from a request. It does set and read a column's
+  `keep_start(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
+  describes summary indexes (below).
 - **Calls block.** A `Client` may be shared between threads, and copied:
   the copies share one pool of connections (8 by default, `?pool=n` in
   the URL), whose idle connections are closed when the last copy is
@@ -101,6 +108,32 @@ rest; `ast.hpp` holds what the builders build, as plain data.
 `Client` and `Transaction` both derive from `Db`, which has the
 statements, so a function that only reads and writes takes a `Db&` and
 works inside a transaction or outside one.
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `on`, `on_each` and
+`filter`, then `summary(names, totals)`, each total a name and one of
+`count()`, `count().filter(..)`, `sum(x)`, `min(x)` or `max(x)`:
+
+```cpp
+IndexDef by_customer = IndexDef("orders_by_customer")
+                           .on({"customer"})
+                           .on_each(col("tags"))
+                           .filter(col("amount").ge(0))
+                           .summary({"customer", "tag"}, {{"count", count()},
+                                                          {"unpaid", count().filter(col("paid").eq(false))},
+                                                          {"total", sum(col("amount"))},
+                                                          {"latest", max(col("placed"))}});
+db.create_index("orders", by_customer);   // or in the table: TableDef("orders")...index(by_customer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+Rows groups = db.query(Query::table("orders").index("orders_by_customer", KeyRange::eq({"ann"})));
+```
+
+`describe()` gives a summary index with its `summary` set: its `names`
+and its `totals`.
 
 ## Values
 
@@ -237,8 +270,8 @@ throws `DbError` with the same code, and a message that names the role
 and the table: `role "reader" may not read table "orders"`. A revoke
 binds the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
+This client cannot make a role or grant it anything: it does not send
+those requests. Roles are made and
 granted with the Rust client or on the server's command line (`database
 role create|grant|revoke|drop ...`).
 
@@ -281,6 +314,10 @@ has no server to run against is reported as skipped.
   describes. The file is read by a small JSON parser of the tests'
   own, `tests/json.hpp`.
 - `tests/builders.cpp`: the builders say what the Rust builders say.
+  Among them the summary index of `tests/summary.hpp`, which is the
+  golden vector `request.ddl.create_index.summary`: `integration.cpp`
+  makes it on a server, describes it back as sent, and reads its totals
+  after inserts, updates and deletes.
 - `tests/values.cpp`: values, URLs and rows, without a server.
 - `tests/integration.cpp`: every kind of request against a real server,
   in the clear and under TLS with the certificates of

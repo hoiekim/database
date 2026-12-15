@@ -39,17 +39,20 @@ import {
   list,
   listOf,
   max,
+  min,
   minutes,
   now,
   old,
   rank,
   scalar,
   seconds,
+  sum,
   val,
   when,
   type ast,
 } from "../src/index.js";
 import { hex, load } from "./describe.js";
+import { ordersByTag } from "./summary.js";
 
 const vectors = new Map(load().vectors.map((v) => [v.name, v]));
 
@@ -101,6 +104,8 @@ function sampleTable(): TableDef {
     .column(new ColumnDef("blob", Type.Bytes).nullable())
     .column(new ColumnDef("doc", Type.Json).nullable())
     .column(new ColumnDef("account", Type.Uuid).nullable())
+    .column(new ColumnDef("body", Type.Text).nullable().keepStart(256))
+    .column(new ColumnDef("note", Type.Bytes).keepStart(1024).default(new Uint8Array()))
     .primaryKey(["id"])
     .unique("users_n", ["n"])
     .index(new IndexDef("users_email").onExpr(col("email").lower()).unique().filter(col("email").isNotNull()))
@@ -112,6 +117,22 @@ function sampleTable(): TableDef {
       ]),
     )
     .index(new IndexDef("users_words").fullText("simple", [[col("email"), 1.0]]))
+    .index(new IndexDef("users_totals").summary([], [["count", count()]]))
+    .index(
+      new IndexDef("users_by_tag")
+        .on(["account"])
+        .onEach(col("tags"))
+        .filter(col("flag").eq(false))
+        .summary(
+          ["account", "tag"],
+          [
+            ["count", count().filter(col("email").isNotNull())],
+            ["amount", sum(col("amount"))],
+            ["first", min(col("n"))],
+            ["last", max(col("at"))],
+          ],
+        ),
+    )
     .foreignKey(["id"], "accounts", "cascade")
     .foreignKey(["account"], "accounts", "set_null")
     .foreignKeyTo(["email"], "addresses", ["address"], "restrict")
@@ -218,6 +239,8 @@ test("the small helpers", () => {
   assert.throws(() => col("a").eq(Query.table("t") as never), TypeError);
   // A path is a list: a string would be spread into its letters.
   assert.deepEqual(col("d").json(["device"]).node, { kind: "call", func: "json_get", args: [col("d").node, val("device").node] });
+  // A summary's names are a list too.
+  assert.throws(() => new IndexDef("s").summary("customer" as never, []), TypeError);
   for (const path of ["device", 7]) {
     assert.throws(() => col("d").json(path as never), TypeError);
     assert.throws(() => col("d").jsonText(path as never), TypeError);
@@ -265,6 +288,18 @@ test("writes", () => {
   same("delete.key", { kind: "delete", delete: Delete.from("access").key(["u", "svc"]).returningAll().spec });
 });
 
+test("a column keeps a start of a whole number of bytes, within 32 bits", () => {
+  const encode = (bytes: number) => encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("b", Type.Text).keepStart(bytes).spec, ifNotExists: false } }, 0n);
+  for (const bytes of [-1, 1.5, 2 ** 32, NaN]) assert.throws(() => encode(bytes), RangeError, String(bytes));
+  encode(2 ** 32 - 1);
+  // A definition written before `keepStart` existed is still one: it keeps no start.
+  const old: ast.ColumnSpec = { name: "b", type: Type.Text, nullable: false, default: null, autoIncrement: false };
+  assert.equal(
+    hex(encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: old, ifNotExists: false } }, 0n)),
+    hex(encodeRequest({ kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("b", Type.Text).spec, ifNotExists: false } }, 0n)),
+  );
+});
+
 test("a builder is not changed by what is built from it", () => {
   const base = Query.table("t").filter(col("a").eq(1));
   const narrowed = base.filter(col("b").eq(2)).limit(1);
@@ -284,4 +319,9 @@ test("schema", () => {
   });
   same("ddl.add_column", { kind: "ddl", ddl: { kind: "add_column", table: "t", column: new ColumnDef("c", Type.Json).nullable().spec, ifNotExists: true } });
   same("ddl.create_index", { kind: "ddl", ddl: { kind: "create_index", table: "t", index: new IndexDef("i").on(["a"]).spec, ifNotExists: false } });
+  same("ddl.create_index.summary", { kind: "ddl", ddl: { kind: "create_index", table: "orders", index: ordersByTag().spec, ifNotExists: true } });
+  same("ddl.add_column.keep_start", {
+    kind: "ddl",
+    ddl: { kind: "add_column", table: "t", column: new ColumnDef("body", Type.Text).nullable().keepStart(200).spec, ifNotExists: false },
+  });
 });

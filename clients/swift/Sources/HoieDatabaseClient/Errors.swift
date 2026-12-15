@@ -53,6 +53,14 @@ public enum ErrorCode: UInt8, CaseIterable {
     /// beside it has since changed. Nothing of it took effect: run it
     /// again.
     case conflict = 22
+    /// A prepared statement was named by its number alone on a connection
+    /// that does not keep it. Only in answer to a request this client
+    /// does not send (protocol version 3).
+    case notPrepared = 23
+    /// A statement of a batch did not affect as many rows as the batch
+    /// said it must. Only in answer to a request this client does not
+    /// send (protocol version 3).
+    case unmet = 24
 
     /// The code a number on the wire stands for. One this version does not
     /// know reads as `.internal`, as the server's own decoder has it.

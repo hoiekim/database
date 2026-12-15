@@ -426,6 +426,10 @@ struct ColumnSpec {
     bool nullable = false;
     ExprPtr default_value;
     bool auto_increment = false;
+    /// How many bytes of the start of a large text or bytes value the row
+    /// keeps, so that a read of its start needs no second lookup: 0 for
+    /// none, at most 1,024.
+    std::uint32_t keep_start = 0;
 };
 
 struct IndexKey {
@@ -442,6 +446,21 @@ struct TextField {
     double weight = 1.0;
 };
 
+/// A total a summary index keeps for each group: an aggregate, `count()`,
+/// `count(x)`, `sum(x)`, `min(x)` or `max(x)`, with or without a filter.
+struct Total {
+    std::string name;
+    ExprPtr expr;
+};
+
+/// What makes an index a summary index: one entry per distinct value of
+/// its keys (a group), holding totals of the rows under it.
+struct Summary {
+    /// The names of the keys, in the rows a query of the index reads.
+    std::vector<std::string> names;
+    std::vector<Total> totals;
+};
+
 struct IndexSpec {
     std::string name;
     std::vector<IndexKey> keys;
@@ -451,6 +470,10 @@ struct IndexSpec {
     /// ordinary, ordered index.
     std::optional<TextConfig> text_config;
     std::vector<TextField> text_fields;
+    /// For a summary index: the names its rows give its keys, and the
+    /// totals it keeps for each group. None for an ordered or a full-text
+    /// index.
+    std::optional<Summary> summary;
 };
 
 struct ForeignKey {

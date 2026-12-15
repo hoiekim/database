@@ -1068,6 +1068,16 @@ func (c ColumnDef) AutoIncrement() ColumnDef {
 	return c
 }
 
+// KeepStart keeps the first bytes bytes of a large value in its row, for
+// a text or bytes column (at most 1,024): Left, and Substr or SubstrBytes
+// from the start, are then answered from the row when what they ask for
+// lies within those bytes. It is given when the column is created; the
+// row grows by as much.
+func (c ColumnDef) KeepStart(bytes uint32) ColumnDef {
+	c.spec.KeepStart = bytes
+	return c
+}
+
 // IndexDef is an index of a table.
 type IndexDef struct{ spec ast.IndexSpec }
 
@@ -1120,8 +1130,41 @@ func Field(expr any, weight float64) ast.TextField {
 
 // FullText makes this a full-text index over the given fields.
 func (i IndexDef) FullText(config TextConfig, fields ...ast.TextField) IndexDef {
+	i.spec.Summary = nil
 	i.spec.TextConfig = &config
 	i.spec.TextFields = appended([]ast.TextField(nil), fields...)
+	return i
+}
+
+// Total is one total of a summary index: the name its groups' rows give
+// it, and the aggregate it keeps, Count(), Count().Filter(..), Sum(x),
+// Min(x) or Max(x).
+func Total(name string, aggregate any) ast.Total {
+	return ast.Total{Name: name, Expr: node(aggregate)}
+}
+
+// Summary makes this a summary index: one entry per distinct value of its
+// keys (a group), holding totals of the rows under it that pass its
+// filter, kept by every write. A query that names it reads one row per
+// group, whose columns are the keys under names, then each total under
+// its own name:
+//
+//	NewIndex("orders_by_customer").
+//		On("customer").
+//		Summary([]string{"customer"},
+//			Total("count", Count()),
+//			Total("unpaid", Count().Filter(Col("paid").Eq(false))),
+//			Total("total", Sum(Col("amount"))))
+func (i IndexDef) Summary(names []string, totals ...ast.Total) IndexDef {
+	summary := &ast.Summary{}
+	if len(names) > 0 {
+		summary.Names = appended([]string(nil), names...)
+	}
+	if len(totals) > 0 {
+		summary.Totals = appended([]ast.Total(nil), totals...)
+	}
+	i.spec.TextConfig, i.spec.TextFields = nil, nil
+	i.spec.Summary = summary
 	return i
 }
 

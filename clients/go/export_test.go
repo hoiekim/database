@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"crypto/tls"
+	"testing"
 	"time"
 )
 
@@ -80,4 +81,12 @@ func Idle(c *Client) int {
 	c.pool.mu.Lock()
 	defer c.pool.mu.Unlock()
 	return len(c.pool.idle)
+}
+
+// CreateIndexIsVector checks that a request to create the index encodes
+// to the bytes of the golden vector request.<name>, for the builders of
+// package databasetest, which the tests of this package cannot import.
+func CreateIndexIsVector(t *testing.T, name, table string, index IndexDef, ifNotExists bool) {
+	t.Helper()
+	sameAs(t, vectorsByName(t), name, createIndexRequest(table, index.spec, ifNotExists))
 }

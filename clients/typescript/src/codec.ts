@@ -12,7 +12,7 @@ import { DbError, ErrorCode, errorCodeFromWire } from "./errors.js";
 import { MAX_SCALE, type WireValue } from "./values.js";
 
 /** The version of the protocol this client speaks. */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 10;
 /** The largest frame either side accepts. */
 export const MAX_FRAME = 256 * 1024 * 1024;
 /** How deep expressions, queries, lists and list types may nest. */
@@ -867,16 +867,41 @@ export function getDelete(r: Reader): ast.DeleteSpec {
 
 // ----------------------------------------------------------------- schema
 
+/** In a column's last byte: it numbers rows. */
+const COLUMN_AUTO_INCREMENT = 1;
+/** In a column's last byte: a `keepStart` follows. */
+const COLUMN_KEEP_START = 2;
+
+/**
+ * A column ends in a byte of flags (from version 5): bit 0 is
+ * `autoIncrement`, bit 1 a `keepStart` that follows as a varint. A column
+ * without `keepStart` is the byte it was in version 2, 0 or 1.
+ */
 export function putColumn(w: Writer, c: ast.ColumnSpec): void {
   w.text(c.name);
   putType(w, c.type);
   w.flag(c.nullable);
   putOptExpr(w, c.default);
-  w.flag(c.autoIncrement);
+  const keepStart = c.keepStart ?? 0;
+  if (!Number.isInteger(keepStart) || keepStart < 0 || keepStart > 0xffffffff) throw new RangeError(`keepStart must be a whole number of bytes: ${keepStart}`);
+  w.u8((c.autoIncrement ? COLUMN_AUTO_INCREMENT : 0) | (keepStart > 0 ? COLUMN_KEEP_START : 0));
+  if (keepStart > 0) w.varint(keepStart);
 }
 
 export function getColumn(r: Reader): ast.ColumnSpec {
-  return { name: r.text(), type: getType(r), nullable: r.flag(), default: getOptExpr(r), autoIncrement: r.flag() };
+  const name = r.text();
+  const type = getType(r);
+  const nullable = r.flag();
+  const default_ = getOptExpr(r);
+  const flags = r.u8();
+  if (flags & ~(COLUMN_AUTO_INCREMENT | COLUMN_KEEP_START)) throw new ProtocolError("a column has a setting this version does not know");
+  let keepStart = 0;
+  if (flags & COLUMN_KEEP_START) {
+    const bytes = r.varint();
+    if (bytes === 0n || bytes > 0xffffffffn) throw new ProtocolError("a column keeps a start of no length, or of too great a one");
+    keepStart = Number(bytes);
+  }
+  return { name, type, nullable, default: default_, autoIncrement: (flags & COLUMN_AUTO_INCREMENT) !== 0, keepStart };
 }
 
 export function putIndex(w: Writer, i: ast.IndexSpec): void {
@@ -890,6 +915,13 @@ export function putIndex(w: Writer, i: ast.IndexSpec): void {
   putOptExpr(w, i.filter);
   if (i.index.kind === "ordered") {
     w.u8(0);
+  } else if (i.index.kind === "summary") {
+    w.u8(2);
+    w.texts(i.index.names);
+    w.list(i.index.totals, (w, total) => {
+      w.text(total.name);
+      putExpr(w, total.expr);
+    });
   } else {
     w.u8(1);
     w.u8(number(ast.TEXT_CONFIGS, i.index.config, "text config"));
@@ -907,6 +939,11 @@ export function getIndex(r: Reader): ast.IndexSpec {
   const filter = getOptExpr(r);
   const kind = r.u8();
   if (kind === 0) return { name, keys, unique, filter, index: { kind: "ordered" } };
+  if (kind === 2) {
+    const names = r.texts();
+    const totals = r.list((r): ast.TotalSpec => ({ name: r.text(), expr: getExpr(r) }));
+    return { name, keys, unique, filter, index: { kind: "summary", names, totals } };
+  }
   if (kind !== 1) throw new ProtocolError("unknown index kind");
   const config = named(TEXT_CONFIG_BY_NUMBER, r.u8(), "text config");
   const fields = r.list((r) => ({ expr: getExpr(r), weight: r.f64() }));

@@ -375,7 +375,12 @@ namespace Hoie.Database.Client.Ast
 
     // ------------------------------------------------------------- schema
 
-    public sealed record ColumnSpec(string Name, ColumnType Type, bool Nullable, ExprNode? Default, bool AutoIncrement);
+    /// <summary>
+    /// A column. <c>KeepStart</c>: how many bytes of the start of a large
+    /// text or bytes value the row keeps, so that a read of its start needs
+    /// no second lookup; 0 for none, at most 1,024.
+    /// </summary>
+    public sealed record ColumnSpec(string Name, ColumnType Type, bool Nullable, ExprNode? Default, bool AutoIncrement, uint KeepStart = 0);
 
     /// <summary>One key of an index. <c>Each</c>: the expression gives a list, and the row is indexed once under each distinct item.</summary>
     public sealed record IndexKeySpec(ExprNode Expr, bool Desc, bool Each);
@@ -391,7 +396,21 @@ namespace Hoie.Database.Client.Ast
         public sealed record Ordered : IndexKind;
 
         public sealed record FullText(TextConfig Config, IReadOnlyList<FullTextField> Fields) : IndexKind;
+
+        /// <summary>
+        /// One entry per group of the index's keys, holding totals of the
+        /// rows under it. A query that names the index reads one row per
+        /// group: the keys under <c>Names</c>, then each total under its own name.
+        /// </summary>
+        public sealed record Summary(IReadOnlyList<string> Names, IReadOnlyList<TotalSpec> Totals) : IndexKind;
     }
+
+    /// <summary>
+    /// A total a summary index keeps for each group: an aggregate,
+    /// <c>count()</c>, <c>count(x)</c>, <c>sum(x)</c>, <c>min(x)</c> or
+    /// <c>max(x)</c>, with or without a filter, as an <c>ExprNode.Agg</c>.
+    /// </summary>
+    public sealed record TotalSpec(string Name, ExprNode Expr);
 
     public sealed record IndexSpec(string Name, IReadOnlyList<IndexKeySpec> Keys, bool Unique, ExprNode? Filter, IndexKind Kind);
 

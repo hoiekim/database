@@ -674,6 +674,10 @@ type ColumnSpec struct {
 	Nullable      bool
 	Default       Node
 	AutoIncrement bool
+	// KeepStart is how many bytes of the start of a large text or bytes
+	// value the row keeps, so that a read of its start needs no second
+	// lookup: 0 for none, at most 1,024.
+	KeepStart uint32
 }
 
 // IndexKey is one key of an index.
@@ -702,6 +706,26 @@ type IndexSpec struct {
 	// words; nil for an ordinary, ordered index.
 	TextConfig *TextConfig
 	TextFields []TextField
+	// Summary is, for a summary index, what each of its groups is read
+	// as; nil for any other kind.
+	Summary *Summary
+}
+
+// Summary is what a summary index keeps: one entry per distinct value of
+// its keys (a group), holding totals of the rows under it.
+type Summary struct {
+	// Names are the names a group's row gives its keys, one per key.
+	Names []string
+	// Totals are the totals kept for each group, read under their names
+	// after the keys.
+	Totals []Total
+}
+
+// Total is a total a summary index keeps for each group: an aggregate,
+// count(), count(x), sum(x), min(x) or max(x), with or without a filter.
+type Total struct {
+	Name string
+	Expr Node
 }
 
 // ForeignKey points at the parent's primary key, or at the columns of one

@@ -66,13 +66,21 @@ const (
 	// commit made beside it has since changed. Nothing of it took effect:
 	// run it again.
 	CodeConflict ErrorCode = 22
+	// CodeNotPrepared: a prepared statement was named by its number alone
+	// on a connection that does not keep it. Only in answer to a request
+	// this client does not send (protocol version 3).
+	CodeNotPrepared ErrorCode = 23
+	// CodeUnmet: a statement of a batch did not affect as many rows as the
+	// batch said it must. Only in answer to a request this client does not
+	// send (protocol version 3).
+	CodeUnmet ErrorCode = 24
 )
 
 var codeNames = []string{
 	"", "UniqueViolation", "ForeignKeyViolation", "NotNullViolation", "CheckViolation", "TypeMismatch",
 	"NotFound", "AlreadyExists", "InvalidRequest", "KeyTooLong", "LockTimeout", "Timeout",
 	"TransactionAborted", "AccessDenied", "ProtocolMismatch", "Connection", "Io", "Corrupt",
-	"Unavailable", "Internal", "Arithmetic", "OutOfRange", "Conflict",
+	"Unavailable", "Internal", "Arithmetic", "OutOfRange", "Conflict", "NotPrepared", "Unmet",
 }
 
 // ErrorCodes is every code this version knows, in the order of their numbers.

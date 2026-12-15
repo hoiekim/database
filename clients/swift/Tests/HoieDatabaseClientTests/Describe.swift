@@ -424,17 +424,30 @@ func deleteFrom(_ d: J) -> DeleteSpec {
 // MARK: - Schema
 
 func columnFrom(_ d: J) -> ColumnSpec {
-    return ColumnSpec(name: d["name"].string, type: typeFrom(d["type"]), nullable: d["nullable"].bool, defaultValue: optExprFrom(d["default"]), autoIncrement: d["auto_increment"].bool)
+    return ColumnSpec(
+        name: d["name"].string,
+        type: typeFrom(d["type"]),
+        nullable: d["nullable"].bool,
+        defaultValue: optExprFrom(d["default"]),
+        autoIncrement: d["auto_increment"].bool,
+        keepStart: UInt32(d["keep_start"].int64)
+    )
 }
 
 func indexFrom(_ d: J) -> IndexSpec {
     let kind = d["index"]
     let indexKind: IndexKind
-    if kind["kind"].string == "full_text" {
+    switch kind["kind"].string {
+    case "full_text":
         let fields = kind["fields"].array.map { TextField(exprFrom($0["expr"]), weight: floatFrom(bits: $0["weight_bits"].string)) }
         indexKind = .fullText(named(TextConfig.self, kind["config"].string), fields: fields)
-    } else {
+    case "summary":
+        let totals = kind["totals"].array.map { SummaryTotal($0["name"].string, exprFrom($0["expr"])) }
+        indexKind = .summary(names: kind["names"].strings, totals: totals)
+    case "ordered":
         indexKind = .ordered
+    default:
+        preconditionFailure("an index of kind \(kind["kind"].string)")
     }
     let keys: [IndexKey] = d["keys"].array.map { (k: J) -> IndexKey in
         return IndexKey(exprFrom(k["expr"]), desc: k["desc"].bool, each: k["each"].bool)

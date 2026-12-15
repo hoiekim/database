@@ -443,7 +443,7 @@ func hasCode(err error, code ErrorCode) bool {
 }
 
 func TestAnErrorCodeThisVersionDoesNotKnowIsInternal(t *testing.T) {
-	for wire, want := range map[uint8]ErrorCode{200: CodeInternal, 0: CodeInternal, 23: CodeInternal, 22: CodeConflict, 1: CodeUniqueViolation} {
+	for wire, want := range map[uint8]ErrorCode{200: CodeInternal, 0: CodeInternal, 25: CodeInternal, 24: CodeUnmet, 23: CodeNotPrepared, 22: CodeConflict, 1: CodeUniqueViolation} {
 		if got := errorCodeOf(wire); got != want {
 			t.Errorf("%d is %v, not %v", wire, got, want)
 		}

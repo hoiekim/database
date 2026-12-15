@@ -51,7 +51,19 @@ public enum ErrorCode {
      * An optimistic transaction was told something that a commit made
      * beside it has since changed. Nothing of it took effect: run it again.
      */
-    CONFLICT(22);
+    CONFLICT(22),
+    /**
+     * A prepared statement was named by its number alone on a connection
+     * that does not keep it. Only in answer to a request this client does
+     * not send (protocol version 3).
+     */
+    NOT_PREPARED(23),
+    /**
+     * A statement of a batch did not affect as many rows as the batch said
+     * it must. Only in answer to a request this client does not send
+     * (protocol version 3).
+     */
+    UNMET(24);
 
     private final int wire;
 

@@ -1260,6 +1260,28 @@ fn an_update_and_a_delete_find_their_rows_as_a_query_does() {
 }
 
 #[test]
+fn rows_that_tie_in_an_ordered_write_keep_the_order_they_were_found_in() {
+    // R-W14
+    let (_engine, db) = notes();
+    // Twenty notes share each day, and the update takes three days and
+    // half of a fourth: past the few rows a sort puts in order one by
+    // one, so a sort that did not keep ties in place would show here.
+    let ids = |write: Write| {
+        let mut tx = db.begin_write(WAIT, false).unwrap();
+        let answer = match &write {
+            Write::Update(update) => tx.update(update, None),
+            Write::Delete(delete) => tx.delete(delete, None),
+        };
+        answer.unwrap().rows.iter().map(|row| if let Value::Int(id) = row[0] { id } else { panic!() }).collect::<Vec<i64>>()
+    };
+    let expected: Vec<i64> = (180..200).chain(160..180).chain(140..160).chain(120..130).collect();
+    let update = Update::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).set("title", "seen").returning(["id"]);
+    assert_eq!(ids(Write::Update(update)), expected);
+    let delete = Delete::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).returning(["id"]);
+    assert_eq!(ids(Write::Delete(delete)), expected);
+}
+
+#[test]
 fn an_index_range_wider_than_a_quarter_of_the_table_is_given_up() {
     // R-Q23
     let table = TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("kind", Type::Int)).primary_key(["id"]).index(IndexDef::new("notes_kind").on(["kind"]));

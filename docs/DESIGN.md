@@ -1516,9 +1516,10 @@ transactions are the ones it has against a server, and only the
 transport differs (`Transport` in each client's `conn`).
 
 The one thing a socket carries that a local connection did not take is
-the greeting, and it matters: the clients in other languages speak an
-older version of the protocol than the server, and a session answers
-in the version it was greeted with (`as_spoken_by`, and the columns of
+the greeting, and it matters: a client in another language may speak
+an older version of the protocol than the server (one built before a
+version it does not know), and a session answers in the version it was
+greeted with (`as_spoken_by`, and the columns of
 an `Explain`). So a local connection takes a `Hello` as a server's
 does, and answers in its version from then on; it asks no password,
 since whoever holds the directory is its administrator, and refuses a
