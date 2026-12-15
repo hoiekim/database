@@ -1073,8 +1073,8 @@ jobs:
       - name: Test from Java
         if: matrix.platform != 'darwin-x64'
         run: |
-          (cd clients/java && mvn -B -q install -DskipTests)
-          (cd bindings/java && mvn -B verify -Dnative.library.dir="$RUNNER_TEMP/jni")
+          (cd clients/java && ../../.github/mvn-again.sh -B -q install -DskipTests)
+          (cd bindings/java && ../../.github/mvn-again.sh -B verify -Dnative.library.dir="$RUNNER_TEMP/jni")
       - uses: actions/upload-artifact@v4
         with:
           name: embedded-c-${{ matrix.platform }}
@@ -1181,9 +1181,9 @@ jobs:
           test "$(version bindings/java/pom.xml "m:dependencies/m:dependency[m:artifactId='database-client']/m:version")" = "$VERSION"
       - name: Test, and package
         run: |
-          (cd clients/java && mvn -B install)
-          (cd bindings/java && mvn -B install)
-          (cd clients/java && DATABASE_TEST_EMBEDDED=1 mvn -B verify)
+          (cd clients/java && ../../.github/mvn-again.sh -B install)
+          (cd bindings/java && ../../.github/mvn-again.sh -B install)
+          (cd clients/java && DATABASE_TEST_EMBEDDED=1 ../../.github/mvn-again.sh -B verify)
       - name: Lay out as a repository
         run: |
           repository="$RUNNER_TEMP/maven"
@@ -1253,7 +1253,7 @@ jobs:
               }
           }
           EOF
-          mvn -B -q -Dmaven.repo.local="$RUNNER_TEMP/m2" compile dependency:build-classpath -Dmdep.outputFile=classpath
+          "$GITHUB_WORKSPACE/.github/mvn-again.sh" -B -q -Dmaven.repo.local="$RUNNER_TEMP/m2" compile dependency:build-classpath -Dmdep.outputFile=classpath
           java -cp "target/classes:$(cat classpath)" Main
       - uses: actions/upload-artifact@v4
         with:
