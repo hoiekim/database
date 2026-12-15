@@ -14,7 +14,7 @@ import java.util.function.UnaryOperator;
 
 /**
  * The databases of one data directory, open in this process, and a
- * {@link Client} of the package {@code io.github.hoiekim:database-client}
+ * {@link Client} of the package {@code kim.hoie:database-client}
  * for each: the client an application connects to a server with, on a
  * directory it holds itself.
  *

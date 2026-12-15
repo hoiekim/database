@@ -17,7 +17,7 @@ its jobs; this file is the procedure around them.
 | `docker` | Docker Hub | `database:<version>`, `database:<version>-tls` and `database:<version>-cluster` | `Cargo.toml` (`workspace.package.version`) |
 | `wasm` | npm | `@hoie/database-wasm` | `bindings/wasm/package.json` |
 | `embedded-c` | GitHub release `embedded-c-v<version>` | `hoie-database-embedded-<version>-<platform>.tar.gz` for the same four platforms: the C library of `bindings/c`, static, and its header | `bindings/Cargo.toml` (`workspace.package.version`) |
-| `java` | Maven Central | `io.github.hoiekim:database-client`, `io.github.hoiekim:database` (with the JNI library of each platform inside) | `clients/java/pom.xml`, `bindings/java/pom.xml` |
+| `java` | Maven Central | `kim.hoie:database-client`, `kim.hoie:database` (with the JNI library of each platform inside) | `clients/java/pom.xml`, `bindings/java/pom.xml` |
 | `csharp` | NuGet | `Hoie.Database.Client`, `Hoie.Database` (with the C library of each platform under `runtimes/<rid>/native`) | the `<Version>` of each `.csproj` |
 | `go` | tags | `github.com/hoiekim/database/clients/go` and `.../bindings/go`, at the tags `clients/go/v<version>` and `bindings/go/v<version>` | `Version` in `clients/go/doc.go` |
 | `swift` | a tag | the package of `Package.swift`, at the tag `<version>` | `Cargo.toml` (`workspace.package.version`) |
@@ -170,7 +170,7 @@ The groups added after those:
 
 ```sh
 # Maven Central, for each of the two (some minutes after the run, while Central copies it out)
-curl -s -o /dev/null -w '%{http_code}\n' https://repo1.maven.org/maven2/io/github/hoiekim/database/Y/database-Y.pom
+curl -s -o /dev/null -w '%{http_code}\n' https://repo1.maven.org/maven2/kim/hoie/database/Y/database-Y.pom
 
 # NuGet, for each of the two: the version is listed
 curl -s https://api.nuget.org/v3-flatcontainer/hoie.database/index.json | jq .versions
@@ -229,10 +229,12 @@ there, `embedded-c-publish` uploads only the archives its release lacks
   its email address). `NUGET_API_KEY`, a key of that account allowed to
   push `Hoie.Database*`, is the fallback, as `NPM_TOKEN` is for npm: what
   publishes when no policy takes the push.
-- **Maven Central** has no trusted publishing. The namespace
-  `io.github.hoiekim` is verified on central.sonatype.com (an account
-  made by signing in with GitHub as `hoiekim` has it already), and
-  `java-publish` uploads with a user token made there
+- **Maven Central** has no trusted publishing. The namespace `kim.hoie`
+  is verified on central.sonatype.com by a DNS TXT record on `hoie.kim`:
+  the namespace is added there, and then a TXT record on `hoie.kim`
+  itself, whose value is the verification key Central shows, before
+  Central is asked to verify it, since a lookup that finds nothing is
+  cached for a while. `java-publish` uploads with a user token made there
   (`MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`, the token's two
   halves). Central takes only files signed with a key whose public half is
   on a public key server (`keyserver.ubuntu.com` or `keys.openpgp.org`):

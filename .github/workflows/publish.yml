@@ -29,8 +29,8 @@ name: publish
 #                     (bindings/c): a release on GitHub,
 #                     `embedded-c-v<version>`, of its static library and
 #                     header for each platform (bindings/Cargo.toml)
-#   java              io.github.hoiekim:database-client and
-#                     io.github.hoiekim:database, which carries the native
+#   java              kim.hoie:database-client and
+#                     kim.hoie:database, which carries the native
 #                     library of each platform, on Maven Central
 #                     (clients/java, bindings/java)
 #   csharp            Hoie.Database.Client and Hoie.Database, which carries
@@ -241,7 +241,7 @@ jobs:
             # uploads.
             j=false
             for artifact in database-client database; do
-              missing "https://repo1.maven.org/maven2/io/github/hoiekim/$artifact/$java/$artifact-$java.pom" && j=true
+              missing "https://repo1.maven.org/maven2/kim/hoie/$artifact/$java/$artifact-$java.pom" && j=true
             done
             echo "java=$j"
             n=false
@@ -1190,7 +1190,7 @@ jobs:
           for pair in database-client:clients/java database:bindings/java; do
             artifact=${pair%%:*}
             from=${pair#*:}
-            to="$repository/io/github/hoiekim/$artifact/$VERSION"
+            to="$repository/kim/hoie/$artifact/$VERSION"
             mkdir -p "$to"
             cp "$from/pom.xml" "$to/$artifact-$VERSION.pom"
             for kind in "" -sources -javadoc; do
@@ -1198,7 +1198,7 @@ jobs:
             done
           done
           ls -R "$repository"
-          inside=$(unzip -Z1 "$repository/io/github/hoiekim/database/$VERSION/database-$VERSION.jar")
+          inside=$(unzip -Z1 "$repository/kim/hoie/database/$VERSION/database-$VERSION.jar")
           for library in linux-x86_64/libhoie_database_jni.so linux-aarch64/libhoie_database_jni.so macos-x86_64/libhoie_database_jni.dylib macos-aarch64/libhoie_database_jni.dylib; do
             grep -qxF "io/github/hoiekim/database/native/$library" <<< "$inside"
           done
@@ -1227,7 +1227,7 @@ jobs:
             </repositories>
             <dependencies>
               <dependency>
-                <groupId>io.github.hoiekim</groupId>
+                <groupId>kim.hoie</groupId>
                 <artifactId>database</artifactId>
                 <version>$VERSION</version>
               </dependency>
@@ -1291,22 +1291,22 @@ jobs:
           central=https://central.sonatype.com/api/v1/publisher
           auth="Authorization: Bearer $(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)"
           bundle="$RUNNER_TEMP/bundle"
-          mkdir -p "$bundle/io/github/hoiekim"
+          mkdir -p "$bundle/kim/hoie"
           for artifact in database-client database; do
             # To a file, which curl empties before each try, so that it
             # holds the last answer alone; removed first, so that a
             # failure quotes no earlier artifact's answer.
             rm -f "$RUNNER_TEMP/central-answer"
-            curl -sS --retry 8 --retry-max-time 300 --fail-with-body -o "$RUNNER_TEMP/central-answer" -H "$auth" "$central/published?namespace=io.github.hoiekim&name=$artifact&version=$VERSION" \
+            curl -sS --retry 8 --retry-max-time 300 --fail-with-body -o "$RUNNER_TEMP/central-answer" -H "$auth" "$central/published?namespace=kim.hoie&name=$artifact&version=$VERSION" \
               || { echo "::error::Maven Central did not say whether $artifact $VERSION is published: $(cat "$RUNNER_TEMP/central-answer" 2> /dev/null)"; exit 1; }
             answer=$(< "$RUNNER_TEMP/central-answer")
             case "$(jq -r .published <<< "$answer")" in
               true) echo "$artifact $VERSION is already up"; continue ;;
-              false) cp -r "maven/io/github/hoiekim/$artifact" "$bundle/io/github/hoiekim/" ;;
+              false) cp -r "maven/kim/hoie/$artifact" "$bundle/kim/hoie/" ;;
               *) echo "::error::Maven Central answered $answer for $artifact $VERSION"; exit 1 ;;
             esac
           done
-          if [ -z "$(ls "$bundle/io/github/hoiekim")" ]; then exit 0; fi
+          if [ -z "$(ls "$bundle/kim/hoie")" ]; then exit 0; fi
           export GNUPGHOME="$RUNNER_TEMP/gnupg"
           mkdir -m 700 "$GNUPGHOME"
           gpg --batch --quiet --import <<< "$GPG_PRIVATE_KEY"
@@ -1318,7 +1318,7 @@ jobs:
           (cd "$bundle" && zip -qr "$RUNNER_TEMP/bundle.zip" .)
           unzip -Z1 "$RUNNER_TEMP/bundle.zip"
           id=$(curl -sS --fail-with-body -H "$auth" -F "bundle=@$RUNNER_TEMP/bundle.zip" \
-            "$central/upload?name=io.github.hoiekim-$VERSION&publishingType=AUTOMATIC") \
+            "$central/upload?name=kim.hoie-$VERSION&publishingType=AUTOMATIC") \
             || { echo "::error::Maven Central refused the upload: $id"; exit 1; }
           echo "Maven Central's deployment: $id"
           # Validated, then published: some minutes, at most an hour.

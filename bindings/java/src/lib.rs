@@ -1,4 +1,4 @@
-//! The native library of the Maven package `io.github.hoiekim:database`:
+//! The native library of the Maven package `kim.hoie:database`:
 //! `hoie_database_frames` for Java, through the Java Native Interface. The
 //! class `io.github.hoiekim.database.Native` declares these functions;
 //! `io.github.hoiekim.database.Embedded` is what an application uses, and

@@ -17,7 +17,7 @@ published where its language looks for packages:
 `hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)
 and [PyPI](https://pypi.org/project/hoie-database-client/),
 `@hoie/database-client` on [npm](https://www.npmjs.com/package/@hoie/database-client),
-`io.github.hoiekim:database-client` on Maven Central,
+`kim.hoie:database-client` on Maven Central,
 `Hoie.Database.Client` on NuGet, and the Go, Swift and C++ clients from
 this repository's tags. Each has a README in its directory that says how
 it is installed and used. `docs/PROTOCOL.md` is the wire protocol, for writing one

@@ -37,7 +37,7 @@ import org.junit.jupiter.api.function.Executable;
 /**
  * What a directory held in this process does that a server does not: it is
  * opened and closed by the application, one process at a time, and a client
- * of it is the client of {@code io.github.hoiekim:database-client}. That the
+ * of it is the client of {@code kim.hoie:database-client}. That the
  * client works on it, request by request, is the client's own suite, run in
  * {@code clients/java} with {@code DATABASE_TEST_EMBEDDED}.
  */
