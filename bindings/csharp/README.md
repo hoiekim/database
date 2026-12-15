@@ -78,11 +78,11 @@ on the thread that asked.
 ## Platforms
 
 The native library is the one of `bindings/c` (`hoie_database_embedded`).
-The package carries it under `runtimes/<rid>/native/`, as
-`libhoie_database_embedded.so` for Linux, `libhoie_database_embedded.dylib`
-for macOS and `hoie_database_embedded.dll` for Windows, and .NET loads
-the one for the machine it runs on. Elsewhere, or to use a library of
-one's own, the environment variable `HOIE_DATABASE_LIBRARY` names the
+The package carries it under `runtimes/<rid>/native/` for Linux (x64
+and ARM64, as `libhoie_database_embedded.so`) and for macOS (x64 and
+ARM64, as `libhoie_database_embedded.dylib`), and .NET loads the one for
+the machine it runs on. Elsewhere, Windows included, or to use a library
+of one's own, the environment variable `HOIE_DATABASE_LIBRARY` names the
 file to load; when it names a file that is not there, the first use of
 the package throws a `DllNotFoundException` that says so.
 
