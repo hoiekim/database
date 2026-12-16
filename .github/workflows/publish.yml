@@ -70,9 +70,9 @@ name: publish
 # upload from a pending publisher, and it refuses two pending publishers
 # with the same repository, workflow and environment, so its two projects
 # publish from two environments: hoie-database-client from `pypi-client`,
-# hoie-database from `pypi`. NuGet takes trusted publishing only, from
-# the account NUGET_USER names; it has no token to fall back on. Maven
-# Central has no trusted publishing: it takes a token
+# hoie-database from `pypi`. NuGet is published by trusted publishing
+# alone, from the account NUGET_USER names; there is no token to fall
+# back on. Maven Central has no trusted publishing: it takes a token
 # (MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD) and files signed with
 # a key of the publisher's (MAVEN_GPG_PRIVATE_KEY, and its passphrase in
 # MAVEN_GPG_PASSPHRASE if it has one). The tags and the release on GitHub
