@@ -70,9 +70,9 @@ name: publish
 # upload from a pending publisher, and it refuses two pending publishers
 # with the same repository, workflow and environment, so its two projects
 # publish from two environments: hoie-database-client from `pypi-client`,
-# hoie-database from `pypi`. NuGet takes trusted publishing as well, from
-# the account NUGET_USER names, with NUGET_API_KEY as the token to fall
-# back on. Maven Central has no trusted publishing: it takes a token
+# hoie-database from `pypi`. NuGet takes trusted publishing only, from
+# the account NUGET_USER names; it has no token to fall back on. Maven
+# Central has no trusted publishing: it takes a token
 # (MAVEN_CENTRAL_USERNAME and MAVEN_CENTRAL_PASSWORD) and files signed with
 # a key of the publisher's (MAVEN_GPG_PRIVATE_KEY, and its passphrase in
 # MAVEN_GPG_PASSPHRASE if it has one). The tags and the release on GitHub
@@ -1439,10 +1439,11 @@ jobs:
           if-no-files-found: error
 
   # The client first, then the database, which depends on it. Trusted
-  # publishing first: NuGet's login gives a key for an hour, where the
+  # publishing only: NuGet's login gives a key for an hour, where the
   # account NUGET_USER names has a policy for this repository and
-  # workflow; NUGET_API_KEY is the fallback, as for crates.io. A version
-  # NuGet already has is skipped.
+  # workflow that allows new packages, so each ID's first version comes
+  # this way too. There is no API key to fall back on: a login or a push
+  # that fails fails the job. A version NuGet already has is skipped.
   csharp-publish:
     needs: [plan, csharp-test]
     if: github.event_name != 'pull_request'
@@ -1461,15 +1462,14 @@ jobs:
           dotnet-version: "8.0.x"
       - uses: NuGet/login@v1
         id: login
-        continue-on-error: true
         with:
           user: ${{ secrets.NUGET_USER }}
       - name: Publish
         env:
           TRUSTED: ${{ steps.login.outputs.NUGET_API_KEY }}
-          FIRST_KEY: ${{ secrets.NUGET_API_KEY }}
           VERSION: ${{ needs.plan.outputs.csharp-version }}
         run: |
+          if [ -z "$TRUSTED" ]; then echo "::error::NuGet's login gave no key"; exit 1; fi
           for package in Hoie.Database.Client Hoie.Database; do
             id=$(tr '[:upper:]' '[:lower:]' <<< "$package")
             code=$(curl -s --retry 8 --retry-max-time 300 -o "$RUNNER_TEMP/registry-answer" -w '%{http_code}' "https://api.nuget.org/v3-flatcontainer/$id/$VERSION/$id.nuspec")
@@ -1479,10 +1479,7 @@ jobs:
               *) echo "::error::NuGet answered $code for $package"; exit 1 ;;
             esac
             file="nuget/$package.$VERSION.nupkg"
-            if [ -n "$TRUSTED" ] && dotnet nuget push "$file" --api-key "$TRUSTED" --source https://api.nuget.org/v3/index.json --skip-duplicate; then continue; fi
-            if [ -z "$FIRST_KEY" ]; then echo "::error::$package: trusted publishing did not take it, and there is no NUGET_API_KEY"; exit 1; fi
-            echo "::warning::$package: trusted publishing did not take it, so it goes up with NUGET_API_KEY"
-            dotnet nuget push "$file" --api-key "$FIRST_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+            dotnet nuget push "$file" --api-key "$TRUSTED" --source https://api.nuget.org/v3/index.json --skip-duplicate
           done
 
   # Both modules' tests, as ci.yml runs them; that their versions agree;

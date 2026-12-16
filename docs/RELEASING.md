@@ -142,11 +142,11 @@ packed as a release would be, and nothing is published or tagged. Its
 run is where a change to the workflow is seen to work before it is
 merged.
 
-**A green run does not prove trusted publishing.** npm, the `rust-publish`
-job and the `csharp-publish` job all fall back to a token without failing
-when the trusted exchange doesn't work. `csharp-publish` leaves a warning
-on the run when it does, since NuGet shows no record of it. Check what
-each registry recorded for the new version `Y`:
+**A green run does not prove trusted publishing.** npm and the
+`rust-publish` job both fall back to a token without failing when the
+trusted exchange doesn't work. (`csharp-publish` has no token to fall
+back on, so it fails instead.) Check what each registry recorded for the
+new version `Y`:
 
 ```sh
 # npm, for each of the seven packages: a trustedPublisher field, not a user account
@@ -226,9 +226,10 @@ there, `embedded-c-publish` uploads only the archives its release lacks
   the account that owns the packages: GitHub Actions, owner `hoiekim`,
   repository `database`, workflow `publish.yml`, environment `nuget`.
   The secret `NUGET_USER` is that account's name (its profile's name, not
-  its email address). `NUGET_API_KEY`, a key of that account allowed to
-  push `Hoie.Database*`, is the fallback, as `NPM_TOKEN` is for npm: what
-  publishes when no policy takes the push.
+  its email address). There is no API key: the policy has to allow new
+  packages as well as new versions, since the first version of each ID
+  comes by trusted publishing too, and a push it doesn't take fails
+  `csharp-publish`.
 - **Maven Central** has no trusted publishing. The namespace `kim.hoie`
   is verified on central.sonatype.com by a DNS TXT record on `hoie.kim`:
   the namespace is added there, and then a TXT record on `hoie.kim`
