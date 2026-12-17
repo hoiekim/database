@@ -889,6 +889,19 @@ final class TlsTests: OwnServerCase {
         try runOpenSSL(openssl, ["req", "-new", "-key", "root-v1.key", "-subj", "/CN=root-v1", "-config", "made.cnf", "-out", "root-v1.csr"], in: directory)
         try runOpenSSL(openssl, ["x509", "-req", "-in", "root-v1.csr", "-signkey", "root-v1.key", "-days", "3650", "-sha256", "-out", "root-v1.pem"],
                        in: directory)
+        func ofVersion1() throws -> Bool {
+            try runOpenSSL(openssl, ["x509", "-in", "root-v1.pem", "-noout", "-text"], in: directory).contains("Version: 1 (0x0)")
+        }
+        if try !ofVersion1() {
+            // OpenSSL 3.2 and later make every certificate of `x509` one of
+            // version 3, with key identifiers; `req -x509v1`, which they
+            // add, makes one of version 1.
+            try runOpenSSL(openssl, ["req", "-x509", "-x509v1", "-config", "made.cnf", "-in", "root-v1.csr", "-key", "root-v1.key",
+                                     "-days", "3650", "-sha256", "-out", "root-v1.pem"], in: directory)
+            guard try ofVersion1() else {
+                throw OpenSSLFailed(arguments: ["root-v1.pem"], said: "not of version 1")
+            }
+        }
         try issue("leaf-rootv1", by: "root-v1", "leaf")
         return directory
     }
