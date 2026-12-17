@@ -76,7 +76,7 @@ public:
 
     db::Client admin() override { return here_.admin(); }
     db::Client client(const std::string& database, const Settings& settings) override {
-        return here_.database(database, db::Embedded::Settings{settings.pool_size, settings.statement_timeout, settings.lock_wait});
+        return here_.database(database, db::Embedded::Settings{settings.pool_size, settings.statement_timeout, settings.lock_wait, std::nullopt});
     }
     void stop() override {
         if (!stopped_) {
@@ -114,7 +114,9 @@ std::string fixture(const std::string& name) {
     return REPOSITORY + "/protocol/fixtures/tls/" + name;
 }
 
-Server::Server(std::optional<std::string> tls) : tls_(std::move(tls)) {
+Server::Server(std::optional<std::string> tls) : Server(Options{std::move(tls), std::nullopt, false, std::nullopt, std::nullopt}) {}
+
+Server::Server(Options options) : options_(std::move(options)) {
     std::optional<std::string> path = binary();
     if (!path) {
         check::skip("no server binary: run `cargo build --features tls -p hoie-database`, or set DATABASE_BIN");
@@ -135,10 +137,21 @@ std::vector<std::pair<std::string, std::string>> Server::environment() const {
         {"DATABASE_DATA", dir_ + "/data"},
         {"DATABASE_LISTEN", "127.0.0.1:" + std::to_string(port_)},
     };
-    if (tls_) {
-        env.emplace_back("DATABASE_TLS_CERT", fixture("server.pem"));
-        env.emplace_back("DATABASE_TLS_KEY", fixture("server.key"));
-        env.emplace_back("DATABASE_TLS", *tls_);
+    if (options_.tls) {
+        env.emplace_back("DATABASE_TLS_CERT", options_.certificate ? options_.certificate->first : fixture("server.pem"));
+        env.emplace_back("DATABASE_TLS_KEY", options_.certificate ? options_.certificate->second : fixture("server.key"));
+        env.emplace_back("DATABASE_TLS", *options_.tls);
+    }
+    if (options_.socket) {
+        env.emplace_back("DATABASE_SOCKET", socket_path());
+    }
+    if (options_.archive) {
+        env.emplace_back("DATABASE_ARCHIVE", *options_.archive);
+    }
+    if (options_.cluster) {
+        env.emplace_back("DATABASE_CLUSTER", *options_.cluster);
+        env.emplace_back("DATABASE_NODE", "127.0.0.1:" + std::to_string(port_));
+        env.emplace_back("DATABASE_IDLE_SECONDS", "0");
     }
     return env;
 }
@@ -171,7 +184,9 @@ void Server::start() {
 
 db::Config Server::config(const std::string& database, const std::string& password, bool clear) const {
     db::Config config("127.0.0.1", port_, database, database.empty() ? ADMIN_PASSWORD : password);
-    if (tls_ && !clear) config.tls = db::Tls{fixture("ca.pem"), std::nullopt};
+    if (options_.tls && !clear) {
+        config.tls = options_.certificate ? db::Tls{std::nullopt, std::nullopt, options_.certificate->first} : db::Tls{fixture("ca.pem"), std::nullopt};
+    }
     return config;
 }
 
@@ -186,20 +201,6 @@ db::Client Server::client(const std::string& database, const Settings& settings)
     if (settings.statement_timeout) c.statement_timeout = *settings.statement_timeout;
     if (settings.lock_wait) c.lock_wait = *settings.lock_wait;
     return db::Client::connect(c);
-}
-
-void Server::role(const std::vector<std::string>& arguments, const std::string& password) {
-    auto env = environment();
-    std::map<std::string, std::string> with(env.begin(), env.end());
-    with["DATABASE_PASSWORD"] = password;
-    std::vector<std::string> args{"role"};
-    args.insert(args.end(), arguments.begin(), arguments.end());
-    proc::Ran done = proc::run(binary_, args, with);
-    if (done.status != 0) {
-        std::string joined;
-        for (const std::string& a : arguments) joined += " " + a;
-        throw std::runtime_error("database role" + joined + " failed: " + done.output);
-    }
 }
 
 void Server::stop_process() {
@@ -244,15 +245,49 @@ Server& shared_server() {
 }
 
 Server& own_server(const std::string& key, std::optional<std::string> tls) {
+    return own_server(key, Options{std::move(tls), std::nullopt, false, std::nullopt, std::nullopt});
+}
+
+Server& own_server(const std::string& key, Options options) {
     if (embedded()) check::skip(SERVER_ALONE);
     std::unique_ptr<Server>& server = own_servers()[key];
-    if (!server) server = std::make_unique<Server>(std::move(tls));
+    if (!server) server = std::make_unique<Server>(std::move(options));
     return *server;
+}
+
+namespace {
+std::vector<std::string>& temp_dirs() {
+    static std::vector<std::string> dirs;
+    return dirs;
+}
+}  // namespace
+
+std::string temp_dir() {
+    temp_dirs().push_back(proc::temp_dir("database-cpp-test-"));
+    return temp_dirs().back();
+}
+
+void need_cluster(Server& server) {
+    try {
+        server.admin().admin().hold("no-such-database");
+    } catch (const db::DbError& e) {
+        if (e.code() == db::ErrorCode::NotFound) return;
+        if (e.code() == db::ErrorCode::InvalidRequest && e.message().find("without `cluster`") != std::string::npos) {
+            const char* required = std::getenv("DATABASE_TEST_CLUSTER");
+            const std::string why = "the server was built without `cluster`: build it with `cargo build -p hoie-database --features tls,cluster`";
+            if (required != nullptr && *required != '\0') check::fail(why + ", as DATABASE_TEST_CLUSTER asks");
+            check::skip(why);
+        }
+        throw;
+    }
+    check::fail("a hold of a database that is not there was answered Ok");
 }
 
 void stop_all() {
     for (auto& [key, server] : own_servers()) server->stop();
     own_servers().clear();
+    for (const std::string& dir : temp_dirs()) std::filesystem::remove_all(dir);
+    temp_dirs().clear();
     if (shared_slot()) {
         shared_slot()->stop();
         shared_slot().reset();

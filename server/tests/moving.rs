@@ -356,6 +356,74 @@ async fn a_move_that_fails_leaves_the_database_where_it_was() -> DbResult<()> {
     Ok(())
 }
 
+// R-O15: a connection to the destination lost during the restore. The
+// command cannot tell from here whether the restore's end reached the
+// destination, which then put the database in place, so it says what to
+// look at; this one is cut before the end, and the destination has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_connection_to_the_destination_is_lost_says_what_to_look_at() -> DbResult<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let shards = shards(2).await;
+    let (from, to) = (&shards[0], &shards[1]);
+    let shop = from.client("shop").await;
+    shop.create_table(events()).await?;
+    let body = "x".repeat(4000);
+    let mut insert = Insert::into("events").columns(["id", "body"]);
+    for id in 0..100 {
+        insert = insert.values([Value::Int(id), Value::Text(body.clone())]);
+    }
+    shop.insert(insert).await?;
+
+    // The destination reached through a forwarder that cuts a connection
+    // once it has carried 64 KiB to the server: part way through the
+    // dump of 400 KB, and long after the greeting.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let onward = to.port;
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", onward)).await else { return };
+                let ((mut from_read, mut from_write), (mut to_read, mut to_write)) = (client.into_split(), server.into_split());
+                let back = tokio::spawn(async move { tokio::io::copy(&mut to_read, &mut from_write).await });
+                let mut buf = vec![0u8; 8192];
+                let mut carried = 0;
+                while carried < 64 << 10 {
+                    match from_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if to_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            carried += n;
+                        }
+                    }
+                }
+                // Both ways closed, as a network cut leaves them.
+                back.abort();
+            });
+        }
+    });
+    let destination = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{port}")).await?;
+
+    let lost = move_database(&from.admin().await, &destination, "shop").await.unwrap_err();
+    assert_eq!(lost.code, ErrorCode::Connection, "{}", lost.message);
+    assert!(lost.message.starts_with("database \"shop\" was not moved: the connection to the destination was lost ("), "{}", lost.message);
+    assert!(lost.message.ends_with("); it takes writes again here; if the destination now has \"shop\" (`database list` there), drop it there"), "{}", lost.message);
+    // It is here, taking writes once the source has seen the holding
+    // connection close; and cut before its end, the restore kept nothing
+    // there.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = shop.insert(Insert::into("events").set("id", 100)).await {
+        assert!(e.code == ErrorCode::Unavailable && std::time::Instant::now() < deadline, "{}", e.message);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(ids(&shop).await?.len(), 101);
+    assert!(to.admin().await.admin().list_databases().await?.is_empty());
+    Ok(())
+}
+
 // R-O15, with R-O8: a source that keeps an archive hands it the moved
 // database's log before it lets the database go, so what the database
 // was on that server can still be had from there.
