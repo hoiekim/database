@@ -52,6 +52,11 @@ export class Certificates {
     execFileSync("openssl", args, { cwd: this.dir, stdio: "pipe" });
   }
 
+  /** Whether `<name>.pem` is of version 1. */
+  private ofVersion1(name: string): boolean {
+    return execFileSync("openssl", ["x509", "-in", `${name}.pem`, "-noout", "-text"], { cwd: this.dir, encoding: "utf8" }).includes("Version: 1 (0x0)");
+  }
+
   /** The full path of a file here. */
   path(file: string): string {
     return join(this.dir, file);
@@ -74,6 +79,15 @@ export class Certificates {
     } else {
       const signer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
       this.openssl("x509", "-req", "-in", `${name}.csr`, ...signer, ...(how.signing ?? []), "-set_serial", String(serial), "-days", String(how.days ?? 3650), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+      if ((how.extensions ?? []).length === 0 && !this.ofVersion1(name)) {
+        // OpenSSL 3.2 and later make every certificate of `x509` one of
+        // version 3, with key identifiers; `req -x509v1`, which they add,
+        // makes one of version 1.
+        writeFileSync(this.path("version-1.cnf"), "[req]\ndistinguished_name = dn\n[dn]\n");
+        const issuer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
+        this.openssl("req", "-x509", "-x509v1", "-config", "version-1.cnf", "-in", `${name}.csr`, ...issuer, ...(how.signing ?? []), "-set_serial", String(serial), "-days", String(how.days ?? 3650), "-out", `${name}.pem`);
+        if (!this.ofVersion1(name)) throw new Error(`${name} is not of version 1`);
+      }
     }
     writeFileSync(this.path(`${name}.keyname`), key);
     return this.path(`${name}.pem`);
