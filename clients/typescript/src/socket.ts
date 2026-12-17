@@ -116,6 +116,68 @@ function element(der: Buffer, at: number): { content: number; end: number } {
   return { content, end: content + length };
 }
 
+/** Where each element within the content of the element at `at` begins. */
+function within(der: Buffer, at: number): number[] {
+  const found: number[] = [];
+  const { content, end } = element(der, at);
+  for (let inner = content; inner < end; inner = element(der, inner).end) found.push(inner);
+  return found;
+}
+
+/** The dotted form of the object identifier at `at`. */
+function oid(der: Buffer, at: number): string {
+  const { content, end } = element(der, at);
+  const arcs: number[] = [];
+  for (let i = content, arc = 0; i < end; i++) {
+    arc = arc * 128 + (der[i]! & 0x7f);
+    if ((der[i]! & 0x80) === 0) {
+      arcs.push(arc);
+      arc = 0;
+    }
+  }
+  const first = arcs.shift()!;
+  const top = Math.min(Math.floor(first / 40), 2);
+  return [top, first - top * 40, ...arcs].join(".");
+}
+
+/** What of a certificate is read here, beyond what `X509Certificate` reads. */
+interface Read {
+  der: Buffer;
+  /** The content of the AlgorithmIdentifier of its signature, in hex. */
+  algorithm: string;
+  issuer: Buffer;
+  subject: Buffer;
+  /** Its extensions by object identifier: whether each is critical, and where its value's content begins in `der`. */
+  extensions: Map<string, { critical: boolean; value: number }>;
+}
+
+function read(certificate: X509Certificate): Read {
+  const der = certificate.raw;
+  const [tbs, signature] = within(der, 0) as [number, number];
+  const fields = within(der, tbs);
+  // The version, where there is one, then the serial, the signature's
+  // algorithm, the issuer, the dates, the subject and the key, then what
+  // is optional.
+  if (der[fields[0]!] === 0xa0) fields.shift();
+  const [, , issuer, , subject, , ...optional] = fields as [number, number, number, number, number, number, ...number[]];
+  const extensions = new Map<string, { critical: boolean; value: number }>();
+  for (const at of optional.filter((at) => der[at] === 0xa3)) {
+    for (const extension of within(der, element(der, at).content)) {
+      const [id, ...rest] = within(der, extension) as [number, ...number[]];
+      const critical = rest.length === 2 && der[element(der, rest[0]!).content] !== 0;
+      extensions.set(oid(der, id), { critical, value: element(der, rest[rest.length - 1]!).content });
+    }
+  }
+  const algorithm = element(der, signature);
+  return {
+    der,
+    algorithm: der.subarray(algorithm.content, algorithm.end).toString("hex"),
+    issuer: der.subarray(issuer, element(der, issuer).end),
+    subject: der.subarray(subject, element(der, subject).end),
+    extensions,
+  };
+}
+
 /**
  * Whether a certificate signed itself, as the Rust client takes one of
  * tls_ca for its own authority: its issuer is its subject, byte for byte,
@@ -123,41 +185,98 @@ function element(der: Buffer, at: number): { content: number; end: number } {
  * an authority is not asked them.
  */
 function selfSigned(certificate: X509Certificate): boolean {
-  const der = certificate.raw;
-  const tbs = element(der, element(der, 0).content);
-  let at = tbs.content;
-  // The version, where there is one, then the serial and the signature's algorithm.
-  if (der[at] === 0xa0) at = element(der, at).end;
-  at = element(der, element(der, at).end).end;
-  const issuer = der.subarray(at, (at = element(der, at).end));
-  at = element(der, at).end;
-  const subject = der.subarray(at, element(der, at).end);
+  const { issuer, subject } = read(certificate);
   return issuer.equals(subject) && certificate.verify(certificate.publicKey);
 }
 
 /**
- * Why a chain the authorities of tls_ca verified is not one, or nothing
- * if it is. Each certificate of the file is trusted only as the issuer
- * of one in the chain: Node, told to trust a certificate by itself,
- * takes the server's own for verified when the file holds it, where the
- * Rust client still asks for its issuer.
+ * The algorithms a certificate below the authority may be signed with,
+ * as the Rust client (webpki, with ring) takes them: the content of each
+ * AlgorithmIdentifier, byte for byte. RSA with SHA-256, -384 or -512, its
+ * parameters NULL or left out; RSA-PSS with the same hash for the mask
+ * and a salt as long as the hash; ECDSA with SHA-256 or SHA-384; Ed25519.
  */
-function unanchored(chain: X509Certificate[], authorities: X509Certificate[]): string | undefined {
-  const leaf = chain[0];
-  if (leaf === undefined) return "the server presented no certificate";
-  if (!authorities.some((authority) => authority.raw.equals(leaf.raw))) return undefined;
-  // The server's own certificate is in the file: it is verified only if
-  // it signed itself, or an authority of the file issued it, or one the
-  // server presented above it that one issued.
-  if (selfSigned(leaf)) return undefined;
-  let current = leaf;
-  for (const seen = new Set<X509Certificate>([leaf]); ; ) {
-    if (authorities.some((authority) => issued(current, authority))) return undefined;
-    const above = chain.find((candidate) => !seen.has(candidate) && issued(current, candidate));
-    if (above === undefined) return "the server's own certificate is no authority: none of the file issued it";
-    seen.add(above);
-    current = above;
+const SIGNED_WITH = new Set([
+  ...["0b", "0c", "0d"].flatMap((rsa) => [`06092a864886f70d0101${rsa}0500`, `06092a864886f70d0101${rsa}`]),
+  ...[
+    ["01", "20"],
+    ["02", "30"],
+    ["03", "40"],
+  ].map(([sha, salt]) => `06092a864886f70d01010a3034a00f300d06096086480165030402${sha}0500a11c301a06092a864886f70d010108300d06096086480165030402${sha}0500a2030201${salt}`),
+  "06082a8648ce3d040302",
+  "06082a8648ce3d040303",
+  "06032b6570",
+]);
+
+/** The extensions a certificate below the authority may mark critical, as webpki reads them. */
+const CRITICAL = new Set(["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2.5.29.31", "2.5.29.37"]);
+
+const SERVING = "1.3.6.1.5.5.7.3.1";
+
+/** Why a key cannot verify a signature as the Rust client verifies it, or nothing if it can. */
+function unusable(certificate: X509Certificate): string | undefined {
+  const key = certificate.publicKey;
+  const details = key.asymmetricKeyDetails ?? {};
+  if (key.asymmetricKeyType === "rsa" && details.modulusLength! >= 2048 && details.modulusLength! <= 8192) return undefined;
+  if (key.asymmetricKeyType === "ec" && (details.namedCurve === "prime256v1" || details.namedCurve === "secp384r1")) return undefined;
+  if (key.asymmetricKeyType === "ed25519") return undefined;
+  const what = key.asymmetricKeyType === "rsa" ? `an RSA key of ${details.modulusLength} bits` : key.asymmetricKeyType === "ec" ? `an EC key on ${details.namedCurve}` : `a key of type ${key.asymmetricKeyType}`;
+  return `${what}, where only RSA of 2048 to 8192 bits, EC on P-256 or P-384, and Ed25519 are`;
+}
+
+/**
+ * Why the path from the server's certificate up to the authority that
+ * vouches for it is not one the Rust client (webpki) verifies, or nothing
+ * if it is. OpenSSL has verified it (dates, signatures, path lengths, and
+ * that each certificate above the server's is an authority of version 3),
+ * and what it allows beyond webpki is asked here of each certificate
+ * below the authority, and of the server's own where it is its own
+ * authority: signed with an algorithm of `SIGNED_WITH`; no extension
+ * critical but those of `CRITICAL`; serving itself among the uses of its
+ * key, where it names them (neither any use nor Server Gated Cryptography
+ * stands for it); the server's own no authority's. Every key of the path,
+ * the authority's too, is one webpki verifies with. The authority is not
+ * asked its own extensions, unless it is the server's own: webpki holds
+ * that one to the names it constrains, which nothing here would, so it
+ * is refused if it constrains any.
+ */
+function unlike(path: X509Certificate[]): string | undefined {
+  const anchor = path.length - 1;
+  for (const [at, certificate] of path.entries()) {
+    const which = at === 0 ? "the server's certificate" : `the certificate of ${certificate.subject.split("\n").join(", ")} in the server's chain`;
+    const key = unusable(certificate);
+    if (key !== undefined) return `${which} has ${key}`;
+    if (at === anchor && at > 0) break;
+    const { der, algorithm, extensions } = read(certificate);
+    if (!SIGNED_WITH.has(algorithm)) return `${which} is signed with an algorithm the client does not verify`;
+    for (const [id, { critical }] of extensions) if (critical && !CRITICAL.has(id)) return `${which} has a critical extension the client does not know, ${id}`;
+    const uses = extensions.get("2.5.29.37");
+    if (uses !== undefined && !within(der, uses.value).some((use) => oid(der, use) === SERVING)) return `${which} is not for serving: the uses of its key do not name it`;
+    if (at === 0 && certificate.ca) return `${which} is an authority's`;
+    if (at === anchor && extensions.has("2.5.29.30")) return `${which} is its own authority, and constrains the names it is for`;
   }
+  return undefined;
+}
+
+/**
+ * The path from the server's certificate up to the authority that vouches
+ * for it, or why there is none. With tls_ca, up to the first certificate
+ * of the chain that the file holds, or that one of the file issued, the
+ * server's own being one only if it signed itself: Node, told to trust a
+ * certificate by itself, takes the server's own for verified when the
+ * file holds it, where the Rust client still asks for its issuer. With
+ * the system's authorities, the whole chain, which Node ends at the one
+ * that vouched for it.
+ */
+function anchored(chain: X509Certificate[], authorities: X509Certificate[] | null): X509Certificate[] | string {
+  if (chain[0] === undefined) return "the server presented no certificate";
+  if (authorities === null) return chain;
+  for (const [at, certificate] of chain.entries()) {
+    if (authorities.some((authority) => authority.raw.equals(certificate.raw)) && (at > 0 || selfSigned(certificate))) return chain.slice(0, at + 1);
+    const issuer = authorities.find((authority) => !authority.raw.equals(certificate.raw) && issued(certificate, authority));
+    if (issuer !== undefined) return [...chain.slice(0, at + 1), issuer];
+  }
+  return authorities.some((authority) => authority.raw.equals(chain[0]!.raw)) ? "the server's own certificate is no authority: none of the file issued it" : "no certificate of the file vouches for the server's";
 }
 
 /** The certificates the server presented, its own first, as Node links them. */
@@ -224,8 +343,11 @@ function secure(socket: net.Socket, config: Config, name: string, context: Secur
       if (trust.certificate !== null && !trust.certificate.equals(secured.getPeerCertificate().raw ?? Buffer.alloc(0))) {
         return fail("the server presented a certificate other than the one given to trust");
       }
-      const unverified = trust.authorities !== null ? unanchored(presented(secured), trust.authorities) : undefined;
-      if (unverified !== undefined) return fail(unverified);
+      if (trust.certificate === null) {
+        const path = anchored(presented(secured), trust.authorities);
+        const unverified = typeof path === "string" ? path : unlike(path);
+        if (unverified !== undefined) return fail(unverified);
+      }
       settle();
       resolve(secured);
     };

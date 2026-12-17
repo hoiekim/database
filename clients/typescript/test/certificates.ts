@@ -2,6 +2,7 @@
 // verification the fixtures of `protocol/fixtures/tls` do not hold.
 
 import { execFileSync } from "node:child_process";
+import { X509Certificate, createPrivateKey, sign } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +30,10 @@ export interface Made {
   serial?: number;
   /** How long it is valid from now; -1 for a certificate that expired a day ago. */
   days?: number;
+  /** How its key is made, where it is not made yet, as `openssl genpkey` takes it; an EC key on P-256 when left out. */
+  keyType?: string[];
+  /** How it is signed, as `openssl x509` takes it (`-sha1`, `-sigopt ...`); SHA-256 when left out. */
+  signing?: string[];
 }
 
 /** The extensions of a server's certificate for `localhost` and `127.0.0.1`. */
@@ -54,13 +59,42 @@ export class Certificates {
   make(name: string, how: Made): string {
     const key = how.key ?? name;
     const by = how.by ?? name;
-    if (!existsSync(this.path(`${key}.key`))) this.openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", `${key}.key`);
+    if (!existsSync(this.path(`${key}.key`))) this.openssl("genpkey", ...(how.keyType ?? ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]), "-out", `${key}.key`);
     this.openssl("req", "-new", "-key", `${key}.key`, "-subj", how.subject, "-out", `${name}.csr`);
     writeFileSync(this.path(`${name}.ext`), `${(how.extensions ?? []).join("\n")}\n`);
     const signer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
-    this.openssl("x509", "-req", "-in", `${name}.csr`, ...signer, "-set_serial", String(how.serial ?? this.serials++), "-days", String(how.days ?? 3650), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+    this.openssl("x509", "-req", "-in", `${name}.csr`, ...signer, ...(how.signing ?? []), "-set_serial", String(how.serial ?? this.serials++), "-days", String(how.days ?? 3650), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
     writeFileSync(this.path(`${name}.keyname`), key);
     return this.path(`${name}.pem`);
+  }
+
+  /**
+   * Signs `<name>.pem` again, made signed by `by` with RSA and SHA-256,
+   * with the NULL parameters of that algorithm left out, in what is signed
+   * and beside it, as some issuers write it.
+   */
+  withoutParameters(name: string, by: string): void {
+    const der = new X509Certificate(readFileSync(this.path(`${name}.pem`))).raw;
+    /** Where the content of the element at `at` begins, and where it ends. */
+    const element = (at: number): [number, number] => {
+      const short = der[at + 1]!;
+      if ((short & 0x80) === 0) return [at + 2, at + 2 + short];
+      const bytes = short & 0x7f;
+      return [at + 2 + bytes, at + 2 + bytes + der.readUIntBE(at + 2, bytes)];
+    };
+    const wrap = (tag: number, content: Buffer): Buffer => {
+      const length = content.length < 0x80 ? Buffer.from([content.length]) : Buffer.from([0x82, content.length >> 8, content.length & 0xff]);
+      return Buffer.concat([Buffer.from([tag]), length, content]);
+    };
+    const named = Buffer.from("300d06092a864886f70d01010b0500", "hex");
+    const unnamed = Buffer.from("300b06092a864886f70d01010b", "hex");
+    const [content, end] = element(element(0)[0]);
+    const signed = der.subarray(content, end);
+    const at = signed.indexOf(named);
+    const tbs = wrap(0x30, Buffer.concat([signed.subarray(0, at), unnamed, signed.subarray(at + named.length)]));
+    const signature = sign("sha256", tbs, createPrivateKey(readFileSync(this.path(`${this.keyOf(by)}.key`))));
+    const certificate = wrap(0x30, Buffer.concat([tbs, unnamed, wrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
+    writeFileSync(this.path(`${name}.pem`), `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END CERTIFICATE-----\n`);
   }
 
   private keyOf(name: string): string {

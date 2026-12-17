@@ -272,16 +272,27 @@ falling back to a connection in the clear. A server that cannot be
 verified, or that serves no TLS, rejects with a `DbError` of code
 `Connection` before the password is sent. Only TLS 1.3 is spoken.
 
-Certificates are read as the Rust client reads them. Each certificate
-in the `tls_ca` file is an authority by itself, as the issuer of one in
-the server's chain: an intermediate alone is enough, but the server's own
+Certificates are read as the Rust client reads them. Each certificate in
+the `tls_ca` file is an authority by itself, as the issuer of one in the
+server's chain: an intermediate alone is enough, but the server's own
 certificate is none unless it signed itself (its issuer is its subject,
-and its own key made its signature), and even then its dates and its
-uses are asked. Where the server's certificate or an intermediate names
-the uses of its key, serving must be one of them, and the names an
-authority or an intermediate is constrained to are kept. An intermediate alone as
-`tls_ca` needs Node 20.18 or 22.9 and later; an older Node refuses it.
-The name (`tls_name`, or the host) must be one of the certificate's
+and its own key made its signature), and even then it is asked what
+follows. An intermediate alone as `tls_ca` needs Node 20.18 or 22.9 and
+later; an older Node refuses it. With `tls_ca` and with `tls=on` alike,
+each certificate below the authority (and the server's own, where it is
+its own authority) is within its dates; where it names the uses of its
+key, serving itself is one of them (any use is not, nor is Server Gated
+Cryptography); it is signed with RSA and SHA-256, -384 or -512 (RSA-PSS
+too), ECDSA and SHA-256 or SHA-384, or Ed25519; it marks no extension
+critical but keyUsage, subjectAltName, basicConstraints,
+nameConstraints, cRLDistributionPoints and extendedKeyUsage; the
+server's own is no authority's, and every one above it is one, within
+the path length it allows. Every key of the chain, the authority's
+included, is RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519.
+The names an authority or an intermediate is constrained to are kept;
+the server's own certificate that is its own authority and constrains
+names is refused, since Node would not hold it to them. The name
+(`tls_name`, or the host) must be one of the certificate's
 subjectAltName names or addresses, never its common name, and a `*`
 matches one whole leftmost label (`*.example.com`, never
 `d*.example.com`). Only the CERTIFICATE blocks of a `tls_ca` or

@@ -3,14 +3,18 @@
 // held in this process, but for what only a server has.
 
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { createServer as createTlsServer } from "node:tls";
+import { promisify } from "node:util";
 
 import { Conn } from "../src/conn.js";
+import { dial } from "../src/socket.js";
 import {
   Batch,
   Bound,
@@ -59,11 +63,26 @@ import {
   type Transaction,
   type ast,
 } from "../src/index.js";
-import { AUTHORITY, Certificates, SERVER, noOpenssl } from "./certificates.js";
+import { AUTHORITY, Certificates, SERVER, noOpenssl, type Made } from "./certificates.js";
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 import { ordersByTag } from "./summary.js";
 
 const path = binary();
+const run = promisify(execFile);
+/**
+ * Connects as the Config of `argv[2]` (JSON) says, with the package at
+ * `argv[1]`, and prints "accepted", or why not: run in a process of its
+ * own, whose system authorities NODE_EXTRA_CA_CERTS adds to.
+ */
+const ON_SYSTEM = `const { Client } = await import(process.argv[1]);
+try {
+  const db = await Client.connect(JSON.parse(process.argv[2]));
+  await db.ping();
+  db.close();
+  console.log("accepted");
+} catch (e) {
+  console.log(String(e));
+}`;
 const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
 /** For what only a server has: passwords and roles, TLS, a dump, a restart, the frames on its socket. */
 const serverAlone = EMBEDDED ? "only a server has this, and with DATABASE_TEST_EMBEDDED there is none" : skip;
@@ -1803,8 +1822,9 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
   // verifies it, against certificates made here: the server's own
   // certificate is no authority unless it signed itself, and is still
   // asked its dates and its uses; every certificate below the authority
-  // is asked its uses; and the names an authority or an intermediate is
-  // constrained to are kept.
+  // is asked its uses, its signature, its critical extensions and
+  // whether it is an authority, and every key its kind and size; and the
+  // names an authority or an intermediate is constrained to are kept.
   test("a chain is verified as the Rust client verifies it", { skip: noOpenssl() }, async () => {
     const made = new Certificates();
     const servers = new Map<string, Server>();
@@ -1912,6 +1932,139 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
       await refused("under-constrained", "root");
       await refused("under-constrained", "under-constrained", "root");
       await refused("under-constrained", "under-constrained-ca");
+
+      // 6b-10. What else webpki asks of every certificate below the
+      // authority, and of the server's own where it is its own authority,
+      // where OpenSSL alone would take the chain (or does not, and the row
+      // guards it): each row is tried with its authority as tls_ca, and
+      // among the system's (tls=on). The server cannot serve a certificate
+      // webpki cannot read (of version 1, or with a critical extension it
+      // does not know), so those are served by a server that only shakes
+      // hands, and tried with tls_ca.
+      const RSA = (bits: number): string[] => ["-algorithm", "RSA", "-pkeyopt", `rsa_keygen_bits:${bits}`];
+      const EC = (curve: string): string[] => ["-algorithm", "EC", "-pkeyopt", `ec_paramgen_curve:${curve}`];
+      const PSS = (salt: string): string[] => ["-sha256", "-sigopt", "rsa_padding_mode:pss", "-sigopt", `rsa_pss_saltlen:${salt}`];
+      const below = (name: string, how: { ca?: Partial<Made>; leaf?: Partial<Made>; root?: string } = {}): Row => {
+        made.make(`${name}-ca`, { subject: `/CN=${name} intermediate`, extensions: AUTHORITY, by: how.root ?? "root", ...how.ca });
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by: `${name}-ca`, ...how.leaf });
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: how.root ?? "root" };
+      };
+      const alone = (name: string, how: Partial<Made> = {}): Row => {
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, ...how });
+        return { served: made.bundle(`${name}-served`, name), authority: name };
+      };
+      // One signed with RSA and SHA-256, signed again with the NULL
+      // parameters of that algorithm left out.
+      const withoutParameters = (name: string): Row => {
+        below(name, { ca: { keyType: RSA(2048) } });
+        made.withoutParameters(name, `${name}-ca`);
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
+      interface Row {
+        served: string;
+        authority: string;
+      }
+      made.make("weak-root", { subject: "/CN=Weak root", extensions: AUTHORITY, keyType: RSA(1024) });
+      made.make("deep-ca", { subject: "/CN=Deep top", extensions: [...AUTHORITY, "basicConstraints=critical,CA:TRUE,pathlen:0"], by: "root" });
+      made.make("deep-ca2", { subject: "/CN=Deep below", extensions: AUTHORITY, by: "deep-ca" });
+      made.make("deep", { subject: "/CN=deep", extensions: SERVER, by: "deep-ca2" });
+      const serving = SERVER.slice(0, 2);
+      const rows: [string, Row, boolean, "stand-in"?][] = [
+        // 7. Server Gated Cryptography is not serving.
+        ["leaf-ms-sgc", below("leaf-ms-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=msSGC"] } }), false],
+        ["leaf-ns-sgc", below("leaf-ns-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=nsSGC"] } }), false],
+        ["leaf-serving-and-sgc", below("leaf-serving-and-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=serverAuth,msSGC,nsSGC"] } }), true],
+        ["under-ms-sgc", below("under-ms-sgc", { ca: { extensions: [...AUTHORITY, "extendedKeyUsage=msSGC"] } }), false],
+        ["under-ns-sgc", below("under-ns-sgc", { ca: { extensions: [...AUTHORITY, "extendedKeyUsage=nsSGC"] } }), false],
+        ["self-ms-sgc", alone("self-ms-sgc", { extensions: [...serving, "extendedKeyUsage=msSGC"] }), false],
+        ["self-ns-sgc", alone("self-ns-sgc", { extensions: [...serving, "extendedKeyUsage=nsSGC"] }), false],
+        // 6b. One that is its own authority is held to its own constraints
+        // by webpki, which nothing here would hold it to.
+        ["self-constrained", alone("self-constrained", { extensions: [...SERVER, "nameConstraints=critical,permitted;DNS:.example.test"] }), false],
+        // 8. The algorithms of the signatures, and the keys that make them.
+        ["signed-rsa-sha256", below("signed-rsa-sha256", { ca: { keyType: RSA(2048) } }), true],
+        ["signed-rsa-sha512", below("signed-rsa-sha512", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha512"] } }), true],
+        ["signed-rsa-without-parameters", withoutParameters("signed-rsa-without-parameters"), true],
+        ["signed-rsa-sha1", below("signed-rsa-sha1", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha1"] } }), false],
+        ["signed-rsa-sha224", below("signed-rsa-sha224", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha224"] } }), false],
+        ["signed-rsa-md5", below("signed-rsa-md5", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-md5"] } }), false],
+        ["signed-pss", below("signed-pss", { ca: { keyType: RSA(2048) }, leaf: { signing: PSS("digest") } }), true],
+        ["signed-pss-short-salt", below("signed-pss-short-salt", { ca: { keyType: RSA(2048) }, leaf: { signing: PSS("20") } }), false],
+        ["signed-p256-sha384", below("signed-p256-sha384", { leaf: { signing: ["-sha384"] } }), true],
+        ["signed-p384-sha256", below("signed-p384-sha256", { ca: { keyType: EC("P-384") } }), true],
+        ["signed-ecdsa-sha512", below("signed-ecdsa-sha512", { leaf: { signing: ["-sha512"] } }), false],
+        ["signed-ed25519", below("signed-ed25519", { ca: { keyType: ["-algorithm", "ED25519"] } }), true],
+        ["signed-rsa-1024", below("signed-rsa-1024", { ca: { keyType: RSA(1024) } }), false],
+        ["signed-p521", below("signed-p521", { ca: { keyType: EC("P-521") } }), false],
+        ["below-weak-root", below("below-weak-root", { root: "weak-root" }), false],
+        ["self-sha1", alone("self-sha1", { signing: ["-sha1"] }), false],
+        // 9. The server's certificate is no authority's; one above it is.
+        ["leaf-authority", below("leaf-authority", { leaf: { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "extendedKeyUsage=serverAuth"] } }), false],
+        ["self-authority", alone("self-authority", { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "extendedKeyUsage=serverAuth"] }), false],
+        ["under-no-basic-constraints", below("under-no-basic-constraints", { ca: { extensions: ["keyUsage=critical,keyCertSign,cRLSign"] } }), false],
+        ["under-netscape-authority", below("under-netscape-authority", { ca: { extensions: ["keyUsage=critical,keyCertSign,cRLSign", "nsCertType=sslCA"] } }), false],
+        ["under-version-1", below("under-version-1", { ca: { extensions: [] } }), false],
+        ["under-path-length", { served: made.bundle("deep-served", "deep", "deep-ca2", "deep-ca"), authority: "root" }, false],
+        ["leaf-version-1", below("leaf-version-1", { leaf: { extensions: [] } }), false, "stand-in"],
+        ["self-version-1", alone("self-version-1", { extensions: [] }), false, "stand-in"],
+        // 10. No extension webpki does not know is critical.
+        ["under-critical-policies", below("under-critical-policies", { ca: { extensions: [...AUTHORITY, "certificatePolicies=critical,1.2.3.4"] } }), false],
+        ["leaf-critical-policies", below("leaf-critical-policies", { leaf: { extensions: [...SERVER, "certificatePolicies=critical,1.2.3.4"] } }), false, "stand-in"],
+        ["self-critical-policies", alone("self-critical-policies", { extensions: [...SERVER, "certificatePolicies=critical,1.2.3.4"] }), false, "stand-in"],
+        // What the server that only shakes hands serves is otherwise taken.
+        ["leaf-stand-in", below("leaf-stand-in"), true, "stand-in"],
+        ["self-stand-in", alone("self-stand-in"), true, "stand-in"],
+      ];
+      // Those that signed themselves, as the system's authorities.
+      const system = made.path("system.pem");
+      writeFileSync(system, ["root", "weak-root", ...rows.filter(([name]) => name.startsWith("self-")).map(([name]) => name)].map((name) => readFileSync(made.path(`${name}.pem`), "latin1")).join(""));
+      const failures: string[] = [];
+      // A refusal is the handshake's, said as the client says it.
+      const refusal = (outcome: string): string | undefined => (/^DbError: the TLS handshake with the database at localhost:\d+ failed: ./.test(outcome) ? outcome : undefined);
+      for (const [name, { served, authority }, accepted, standIn] of rows) {
+        const ca = made.path(`${authority}.pem`);
+        if (standIn !== undefined) {
+          const listener = createTlsServer({ cert: readFileSync(`${served}.pem`), key: readFileSync(`${served}.key`), minVersion: "TLSv1.3" }, (socket) => socket.end());
+          listener.on("tlsClientError", () => {});
+          await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+          try {
+            const port = (listener.address() as AddressInfo).port;
+            const outcome = await dial({ ...required.config("test"), host: "localhost", port, tls: { ca } }).then(
+              (stream) => {
+                (stream as Socket).destroy();
+                return "accepted";
+              },
+              (e: unknown) => String(e),
+            );
+            if (outcome !== (accepted ? "accepted" : refusal(outcome))) failures.push(`${name}, tls_ca: ${outcome}`);
+          } finally {
+            await new Promise((resolve) => listener.close(resolve));
+          }
+          continue;
+        }
+        const server = await Server.start(path!, { tls: "required", certificate: served });
+        try {
+          (await server.client("test")).close();
+          const target = { ...server.config("test"), host: "localhost" };
+          const outcome = await Client.connect({ ...target, tls: { ca } }).then(
+            async (db) => {
+              await db.ping();
+              db.close();
+              return "accepted";
+            },
+            (e: unknown) => String(e),
+          );
+          if (outcome !== (accepted ? "accepted" : refusal(outcome))) failures.push(`${name}, tls_ca: ${outcome}`);
+          {
+            const { stdout } = await run(process.execPath, ["--input-type=module", "-e", ON_SYSTEM, new URL("../src/index.js", import.meta.url).href, JSON.stringify({ ...target, tls: {} })], { env: { ...process.env, NODE_EXTRA_CA_CERTS: system } });
+            const onSystem = stdout.trim();
+            if (onSystem !== (accepted ? "accepted" : refusal(onSystem))) failures.push(`${name}, tls=on: ${onSystem}`);
+          }
+        } finally {
+          await server.stop();
+        }
+      }
+      assert.deepEqual(failures, []);
     } finally {
       await Promise.all([...servers.values()].map((server) => server.stop()));
       made.remove();
