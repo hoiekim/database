@@ -260,6 +260,43 @@ TEST(reads_a_url) {
     CHECK_EQ(role.password, std::string("rolepw"));
     CHECK(Config::from_url("database://rolepw@db/shop?role=night%20reader").role == std::optional<std::string>("night reader"));
     CHECK_EQ(Config::from_url("database://shop:pw@[::1]:7000").host, std::string("[::1]"));
+    // A socket in place of the host and port, and how many runs a
+    // transaction gets beside other writers.
+    CHECK(!admin.socket);
+    CHECK_EQ(admin.optimistic_runs, std::size_t{2});
+    Config local = Config::from_url("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1");
+    CHECK(local.socket == std::optional<std::string>("/run/database/database.sock"));
+    CHECK_EQ(local.optimistic_runs, std::size_t{1});
+    CHECK_EQ(Config::from_url("database://a:b@h/d?optimistic_runs=0").optimistic_runs, std::size_t{0});
+    CHECK_EQ(Config::from_url("database://a:b@h/d?optimistic_runs=%2B3").optimistic_runs, std::size_t{3});
+    // The server's certificate itself, in place of an authority.
+    Tls exactly;
+    exactly.cert = "server.pem";
+    CHECK(Config::from_url("database://shop:pw@db?tls=on&tls_cert=server.pem").tls == exactly);
+    CHECK(Config::from_url("database://shop:pw@db?tls_cert=server.pem").tls == exactly);
+    exactly.name = "db.example.com";
+    CHECK(Config::from_url("database://shop:pw@db?tls_cert=server.pem&tls_name=db.example.com").tls == exactly);
+    for (const char* bad : {
+             "database://a:b@h/d?tls_cert=",
+             "database://a:b@h/d?tls_ca=a&tls_cert=b",
+             "database://a:b@h/d?tls_cert=a&tls_ca=b",
+             "database://a:b@h/d?tls_ca=a&tls_ca=b",
+             "database://a:b@h/d?tls=off&tls_cert=server.pem",
+             "database://a:b@h/d?socket=",
+             "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+             "database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_cert=server.pem",
+             "database://a:b@h/d?optimistic_runs=two",
+             "database://a:b@h/d?optimistic_runs=",
+             "database://a:b@h/d?optimistic_runs=-1",
+             "database://a:b@h/d?optimistic_runs=1.5",
+             "database://a:b@h/d?optimistic_runs=%2B",
+             "database://a:b@h/d?optimistic_runs=99999999999999999999999",
+         }) {
+        check::part(bad, [&] {
+            DbError e = CHECK_THROWS(DbError, Config::from_url(bad));
+            CHECK_EQ(e.code(), ErrorCode::InvalidRequest);
+        });
+    }
     for (const char* bad : {
              "database://a:b@h/d?statement_timeout=-1",
              "database://a:b@h/d?lock_wait=NaN",
@@ -281,7 +318,6 @@ TEST(reads_a_url) {
              "database://a:b@h/d?tls_name=db&tls=off",
              "database://a:b@h/d?tls_ca=",
              "database://a:b@h/d?tls_name=",
-             "database://a:b@h/d?tls_cert=server.pem",
              "database://a:b@h/d?role=",
              "database://a:b@h/d?role",
              // A role is a role of a database, and this URL names none.
@@ -291,6 +327,36 @@ TEST(reads_a_url) {
             DbError e = CHECK_THROWS(DbError, Config::from_url(bad));
             CHECK_EQ(e.code(), ErrorCode::InvalidRequest);
         });
+    }
+}
+
+TEST(rights_are_read_from_their_names_and_written_back) {
+    CHECK(Rights::parse("read") == Rights::READ);
+    CHECK(Rights::parse("read, insert") == (Rights::READ | Rights::INSERT));
+    CHECK(Rights::parse("write") == (Rights::INSERT | Rights::UPDATE | Rights::DELETE));
+    CHECK(Rights::parse("all") == Rights::ALL);
+    CHECK_EQ(Rights::ALL.to_string(), std::string("read, insert, update, delete, schema"));
+    CHECK_EQ(Rights::parse("schema,read").names(), (std::vector<std::string>{"read", "schema"}));
+    CHECK(Rights::ALL.contains(Rights::WRITE) && !Rights::WRITE.contains(Rights::READ));
+    CHECK(Rights::NONE.empty() && !Rights::READ.empty());
+    for (const char* bad : {"drop", "", "read,", "Read"}) {
+        check::part(bad, [&] {
+            DbError e = CHECK_THROWS(DbError, Rights::parse(bad));
+            CHECK_EQ(e.code(), ErrorCode::InvalidRequest);
+        });
+    }
+    CHECK(CHECK_THROWS(DbError, Rights::parse("drop")).message().find("\"drop\" is not a right") == 0);
+    // A bit that is no right is refused: a later version may give it a
+    // meaning.
+    for (unsigned bits = 0; bits <= 255; ++bits) {
+        bool taken = true;
+        try {
+            CHECK_EQ(Rights::from_bits(static_cast<std::uint8_t>(bits)).bits, static_cast<std::uint8_t>(bits));
+        } catch (const DbError& e) {
+            CHECK_EQ(e.code(), ErrorCode::InvalidRequest);
+            taken = false;
+        }
+        CHECK_EQ(taken, bits < 32);
     }
 }
 

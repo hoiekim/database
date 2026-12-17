@@ -169,6 +169,10 @@ Expr col(std::string_view name);
 /// A constant.
 Expr val(Value value);
 Expr null();
+/// In a prepared statement: the `n`th value it is run with, counting from
+/// 0, as SQL's `$1` is (see `Prepared`). `n` must be 0 to 4294967295:
+/// another is refused here, with `std::out_of_range`.
+Expr param(std::int64_t n);
 /// The server's clock when the transaction began, or for a statement
 /// outside one, when the statement began.
 Expr now();
@@ -295,6 +299,11 @@ public:
     Query index(std::string_view index, const KeyRange& range) const;
     /// Rows through an index, one range after another: `IN` over a key.
     Query index_ranges(std::string_view index, std::vector<KeyRange> ranges) const;
+    /// Every row, read from the table itself in primary key order,
+    /// whatever the filter: the server chooses no other way in. For a
+    /// query meant to read the whole table, and for comparing a chosen
+    /// way with it (see `Db::explain`).
+    Query whole() const;
     /// Reads the chosen range from its far end.
     Query reverse() const;
     /// The rows above the start rows: each one's parent, grandparent, and

@@ -78,6 +78,45 @@ std::string what_of(const std::string& message, const std::optional<std::string>
 DbError::DbError(ErrorCode code, std::string message, std::optional<std::string> constraint, std::optional<std::string> table)
     : std::runtime_error(what_of(message, constraint)), code_(code), message_(std::move(message)), constraint_(std::move(constraint)), table_(std::move(table)) {}
 
+std::string detail::quoted(std::string_view text) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out = "\"";
+    for (const char ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            case '\0':
+                out += "\\0";
+                break;
+            default:
+                if (byte < 0x20 || byte == 0x7f) {
+                    out += "\\u{";
+                    if (byte >= 16) out += digits[byte >> 4];
+                    out += digits[byte & 15];
+                    out += '}';
+                } else {
+                    out += ch;
+                }
+        }
+    }
+    out += '"';
+    return out;
+}
+
 ProtocolError::ProtocolError(std::string_view what) : DbError(ErrorCode::Connection, "malformed message: " + std::string(what)) {}
 
 }  // namespace hoie::database
