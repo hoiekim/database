@@ -143,7 +143,10 @@ db.transaction([&](Transaction& tx) { tx.execute(pay, {account, amount}); });
 
 Each connection sends the statement once and names it by its number
 after that; a statement the server has let go of (it keeps 256 per
-connection) is sent again by itself. `Prepared` is made from a `Query`,
+connection) is sent again by itself. The database held in the
+application's own process (a `Transport`, as `bindings/cpp` gives it)
+keeps no statements: there each run hands it the statement whole, which
+costs no more than any other request does there. `Prepared` is made from a `Query`,
 `Insert`, `Update` or `Delete`, and may be kept and shared between
 threads. `param(n)` takes 0 to 4294967295; another number throws
 `std::out_of_range`.
@@ -275,8 +278,14 @@ Client::connect("database://shop:secret@database.example.com?tls=on");
 `tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
 `tls=off` beside any of them is an invalid URL, as are `tls_ca` and
 `tls_cert` together (a `Tls` with both is refused when it connects). A client that asks for TLS always verifies the
-certificate and the name it is for: there is no setting that encrypts
-without verifying, and no falling back to a connection in the clear. A
+certificate: by an authority, and then also the name it is for, taken
+from the certificate's subject alternative names alone (never its common
+name, and a wildcard only as a whole first label, `*.example.com`), as
+the Rust client does; or, with `tls_cert`, by being exactly that
+certificate, whose name is then not looked at. An authority in the
+`tls_ca` file is trusted as it is, so the file may hold an intermediate
+authority alone. There is no setting that encrypts without verifying,
+and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
 `DbError` of code `Connection` before the password is sent. Only
 TLS 1.3 is spoken.
@@ -437,9 +446,11 @@ has no server to run against is reported as skipped.
   after inserts, updates and deletes.
 - `tests/values.cpp`: values, URLs and rows, without a server.
 - `tests/transport.cpp`: what a connection sends, seen by a server played
-  by a `Transport`: when a prepared statement goes with its text and
-  when by its number, and that a transaction's beginning goes with its
-  first statement that is sent, and not otherwise.
+  by the test over a Unix domain socket: when a prepared statement goes
+  with its text and when by its number, and that a transaction's
+  beginning goes with its first statement that is sent, and not
+  otherwise; and that the same server played as a `Transport`, as the
+  database held in a process is, is handed every statement whole.
 - `tests/integration.cpp`: every kind of request against a real server,
   in the clear, under TLS with the certificates of
   `protocol/fixtures/tls` and over a Unix domain socket; connecting as a

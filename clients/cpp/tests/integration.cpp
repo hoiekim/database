@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,7 +33,10 @@
 #if HOIE_DATABASE_TEST_TLS
 #include <netdb.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 #endif
 
 using namespace hoie::database;
@@ -1541,6 +1545,27 @@ TEST(the_archive_brings_a_database_back_as_of_any_commit) {
 
 // ----------------------------------------------------------- moving, clusters
 
+namespace {
+// Until `awaited` stops failing with Unavailable. A hold that is let go of
+// closes its connection, and the server lets go of the database when its
+// session reads the end of that connection, a moment later and later still
+// on a loaded machine. Each try asks the server the very thing awaited, so
+// a slow machine makes the wait longer, not the test wrong; the deadline is
+// only there so that a server that never lets go fails the test.
+template <class F>
+auto once_let_go(F awaited) -> decltype(awaited()) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (;;) {
+        try {
+            return awaited();
+        } catch (const DbError& e) {
+            if (e.code() != ErrorCode::Unavailable || std::chrono::steady_clock::now() > deadline) throw;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+}  // namespace
+
 TEST(a_held_database_takes_no_write_until_it_is_let_go) {
     harness::Server& server = harness::shared_server();
     harness::need_cluster(server);
@@ -1561,22 +1586,15 @@ TEST(a_held_database_takes_no_write_until_it_is_let_go) {
     }
     // Gone, the hold's connection closes, and the server lets go when it
     // sees that.
-    bool taken = false;
-    for (int n = 0; n < 200 && !taken; ++n) {
-        try {
-            db.update(set_balance(1, 1));
-            taken = true;
-        } catch (const DbError& e) {
-            if (e.code() != ErrorCode::Unavailable) throw;
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-    }
-    CHECK(taken);
+    once_let_go([&] { db.update(set_balance(1, 1)); });
+    CHECK_EQ(balance(db, 1), std::int64_t{1});
     Held again = admin.admin().hold(c.name);
     again.release();
     again.release();
     CHECK(contains(CODE(InvalidRequest, again.drop_database()).message(), "let go of already"));
-    Held last = admin.admin().hold(c.name);
+    // Let go of by release() as by going out of scope: the next hold is
+    // taken once the server has seen the connection end.
+    Held last = once_let_go([&] { return admin.admin().hold(c.name); });
     last.drop_database();
     std::vector<std::string> names = admin.admin().list_databases();
     CHECK(std::find(names.begin(), names.end(), c.name) == names.end());
@@ -2000,6 +2018,130 @@ TEST(a_peer_limited_to_tls_1_2_is_refused) {
     CHECK(!handshake(to.port(), TLS1_2_VERSION));
     // The same peer without the limit is served: it was the version.
     CHECK(handshake(to.port(), TLS1_3_VERSION) == std::optional<std::string>("TLSv1.3"));
+}
+
+namespace {
+using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;
+
+/// A new P-256 key, of the kind the fixtures' certificates have.
+Key new_key() {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
+    EVP_PKEY* key = nullptr;
+    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1 || EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx.get(), NID_X9_62_prime256v1) != 1 ||
+        EVP_PKEY_keygen(ctx.get(), &key) != 1) {
+        check::fail("cannot make a key");
+    }
+    return Key(key, &EVP_PKEY_free);
+}
+
+/// A certificate of `key` with the common name `common`, signed by
+/// `signer` as `issuer` (by itself when there is no issuer): an authority,
+/// or a server's certificate for the subject alternative names `names`
+/// (none when empty).
+Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, const std::string& names, X509* issuer, EVP_PKEY* signer) {
+    static long serial = 1;
+    Certificate made(X509_new(), &X509_free);
+    X509* x = made.get();
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
+    X509_gmtime_adj(X509_getm_notBefore(x), -3600);
+    X509_gmtime_adj(X509_getm_notAfter(x), 30L * 24 * 3600);
+    X509_set_pubkey(x, key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common.c_str()), -1, -1, 0);
+    X509_set_issuer_name(x, issuer != nullptr ? X509_get_subject_name(issuer) : X509_get_subject_name(x));
+    X509V3_CTX v3;
+    X509V3_set_ctx(&v3, issuer != nullptr ? issuer : x, x, nullptr, nullptr, 0);
+    std::vector<std::pair<int, std::string>> extensions;
+    if (authority) {
+        extensions = {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
+    } else {
+        extensions = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_ext_key_usage, "serverAuth"}};
+        if (!names.empty()) extensions.emplace_back(NID_subject_alt_name, names);
+    }
+    for (const auto& [nid, value] : extensions) {
+        X509_EXTENSION* extension = X509V3_EXT_nconf_nid(nullptr, &v3, nid, value.c_str());
+        if (extension == nullptr || X509_add_ext(x, extension, -1) != 1) check::fail("cannot add " + value);
+        X509_EXTENSION_free(extension);
+    }
+    if (X509_sign(x, signer != nullptr ? signer : key, EVP_sha256()) == 0) check::fail("cannot sign " + common);
+    return made;
+}
+
+/// Writes the certificates to a new file, in order, and says where.
+std::string write_certificates(const std::string& path, std::initializer_list<X509*> certificates) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
+    for (X509* certificate : certificates) {
+        if (!out || PEM_write_bio_X509(out.get(), certificate) != 1) check::fail("cannot write " + path);
+    }
+    return path;
+}
+
+std::string write_key(const std::string& path, EVP_PKEY* key) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
+    if (!out || PEM_write_bio_PrivateKey(out.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) check::fail("cannot write " + path);
+    return path;
+}
+
+/// A server of its own serving the first certificate in `chain` (and the
+/// authorities after it) with `key`, with a database "test".
+harness::Server& serving(const std::string& name, const std::string& chain, const std::string& key) {
+    harness::Options options;
+    options.tls = "required";
+    options.certificate = std::make_pair(chain, key);
+    harness::Server& own = harness::own_server(name, options);
+    own.client("test");
+    return own;
+}
+
+void handshake_refused(const harness::Server& to, const std::string& host, const std::string& settings) {
+    DbError e = REFUSED(Connection, url(to, host, settings));
+    matches(e.message(), "the TLS handshake with the database at " + host + ":" + std::to_string(to.port()) + " failed: .");
+}
+}  // namespace
+
+// The name is checked as the Rust client (webpki) checks it: in the
+// certificate's subject alternative names alone, with a wildcard only as
+// a whole first label; and an authority in the `tls_ca` file is trusted
+// as it is, an intermediate one alone included.
+TEST(a_name_is_taken_from_the_alternative_names_and_any_authority_given_is_trusted) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    Key root_key = new_key();
+    Certificate root = certify(root_key.get(), "test root", true, "", nullptr, nullptr);
+    Key middle_key = new_key();
+    Certificate middle = certify(middle_key.get(), "test intermediate", true, "", root.get(), root_key.get());
+    const std::string root_file = write_certificates(dir + "/root.pem", {root.get()});
+    const std::string middle_file = write_certificates(dir + "/intermediate.pem", {middle.get()});
+
+    // A certificate whose name is only its common name is for no name.
+    Key bare_key = new_key();
+    Certificate bare = certify(bare_key.get(), "localhost", false, "", root.get(), root_key.get());
+    harness::Server& common = serving("common-name-only", write_certificates(dir + "/bare.pem", {bare.get()}), write_key(dir + "/bare.key", bare_key.get()));
+    handshake_refused(common, "localhost", "tls_ca=" + percent(root_file));
+    handshake_refused(common, "127.0.0.1", "tls_ca=" + percent(root_file) + "&tls_name=localhost");
+    // Taken as itself, its names are not looked at: it was the name.
+    Client::connect(url(common, "localhost", "tls_cert=" + percent(dir + "/bare.pem"))).ping();
+
+    // Signed by the intermediate authority, which the server sends with it.
+    Key leaf_key = new_key();
+    Certificate leaf =
+        certify(leaf_key.get(), "server", false, "DNS:localhost, DNS:d*.example.test, DNS:*.wild.test", middle.get(), middle_key.get());
+    harness::Server& chained = serving("intermediate", write_certificates(dir + "/leaf.pem", {leaf.get(), middle.get()}),
+                                       write_key(dir + "/leaf.key", leaf_key.get()));
+    for (const std::string& file : {root_file, middle_file}) {
+        check::part(file, [&] {
+            const std::string authority = "tls_ca=" + percent(file);
+            Client::connect(url(chained, "localhost", authority)).ping();
+            // A wildcard that is the whole first label stands for any one.
+            Client::connect(url(chained, "127.0.0.1", authority + "&tls_name=db.wild.test")).ping();
+            // One that is part of a label stands for nothing.
+            handshake_refused(chained, "127.0.0.1", authority + "&tls_name=db.example.test");
+            handshake_refused(chained, "127.0.0.1", authority + "&tls_name=d.example.test");
+        });
+    }
+    // An authority that did not sign it is still refused.
+    handshake_refused(chained, "localhost", "tls_ca=" + percent(harness::fixture("ca.pem")));
 }
 #endif
 

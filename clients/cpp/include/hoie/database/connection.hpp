@@ -214,7 +214,9 @@ public:
     ///
     /// A prepared statement the server keeps for this connection is sent
     /// by its number alone; if the server has let it go meanwhile
-    /// (`NotPrepared`), the request is sent again whole.
+    /// (`NotPrepared`), the request is sent again whole. Over a `Transport`
+    /// every prepared statement is sent whole: the database held in the
+    /// process keeps none.
     codec::Response call(const codec::Request& request);
     /// Begins a serial transaction, waiting up to `lock_wait` for the
     /// write lock, if the connection is a `Transport` that has them; false,

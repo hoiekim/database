@@ -225,6 +225,11 @@ public:
     virtual void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) = 0;
     virtual void close() noexcept = 0;
     virtual bool encrypted() const noexcept { return false; }
+    /// Whether what is at the other end keeps the prepared statements it
+    /// is sent, to be named again by number: a server does; the database
+    /// held in this process (a Transport) keeps none, as the Rust client's
+    /// connection to it never holds a statement back.
+    virtual bool keeps_statements() const noexcept { return true; }
     /// Begins a serial transaction, its answer then read as a sent frame's
     /// is; false, having done nothing, if the link has none (a socket).
     virtual bool begin_serial(milliseconds lock_wait, Clock::time_point deadline) {
@@ -296,6 +301,7 @@ public:
     }
 
     ~TransportLink() override { close(); }
+    bool keeps_statements() const noexcept override { return false; }
 
     void send(const Bytes& data, Clock::time_point deadline) override {
         std::optional<milliseconds> timeout = left(deadline);
@@ -496,7 +502,11 @@ public:
         BIO_set_data(bio, sock_.get());
         // The SSL owns the BIO from here, and frees it with itself.
         SSL_set_bio(ssl_.get(), bio, bio);
-        // The certificate must be for the name, or for the address.
+        // The certificate must be for the name, or for the address, as the
+        // Rust client (webpki) has it: in its subject alternative names
+        // alone, never its common name, and with a wildcard only as a whole
+        // first label (`*.example.test`, never `d*.example.test`).
+        SSL_set_hostflags(ssl_.get(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         bool named;
         if (is_address(name)) {
             named = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), name.c_str()) == 1;
@@ -670,6 +680,12 @@ std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
     const int loaded = tls.ca ? SSL_CTX_load_verify_locations(ctx, tls.ca->c_str(), nullptr) : SSL_CTX_set_default_verify_paths(ctx);
     if (loaded != 1) {
         throw refused(tls.ca ? "no certificates could be read from the file" : "the system's certificate authorities cannot be read");
+    }
+    // Every authority in the file is trusted as it is, as the Rust client
+    // trusts it: one that is itself signed by another (an intermediate)
+    // ends the chain, and the authority above it need not be there.
+    if (tls.ca && X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN) != 1) {
+        throw refused("the authorities cannot be set up");
     }
     return context;
 }
@@ -965,6 +981,8 @@ void Conn::give_back(const codec::Request& request) {
 }
 
 void Conn::note_kept(const codec::Request& request, const DbError* error) {
+    // Nothing is kept where nothing keeps it: every request goes whole.
+    if (!link_ || !link_->keeps_statements()) return;
     // A request refused as it stood, before its statements were looked
     // at, proves nothing.
     if (error != nullptr) {

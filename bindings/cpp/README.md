@@ -42,8 +42,8 @@ where the client's requests go.
   `DbError` of code `InvalidRequest`, and nothing is opened.
 - `here.database(name, settings)` is a client of the database `name`,
   which is created if there is none. `Embedded::Settings` holds what of
-  a `Config` may be given: `pool_size`, `statement_timeout` and
-  `lock_wait`. The client is of the database as it is now: if the
+  a `Config` may be given: `pool_size`, `statement_timeout`,
+  `lock_wait` and `optimistic_runs`. The client is of the database as it is now: if the
   database is dropped, or restored over, the client is told so with
   `Unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
@@ -81,7 +81,9 @@ wanted; one kept past `close` answers `Unavailable`.
 Each of the client's connections is a connection of the directory in
 place of a socket: the client writes the frames it would write to a
 server, and the C library of `bindings/c` answers them as the server
-would, in this process, on threads of its own. A call blocks its
+would, in this process, on threads of its own. Unlike a server, it keeps no prepared
+statement for a connection: each run of one hands it
+the statement whole, in one call. A call blocks its
 thread, and other threads run meanwhile. What it spares an application
 is a server to run. The Rust crate `hoie-database` spares a request the
 encoding and the other thread as well: a query on its own is answered

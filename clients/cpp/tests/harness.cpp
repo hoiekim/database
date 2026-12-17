@@ -76,7 +76,7 @@ public:
 
     db::Client admin() override { return here_.admin(); }
     db::Client client(const std::string& database, const Settings& settings) override {
-        return here_.database(database, db::Embedded::Settings{settings.pool_size, settings.statement_timeout, settings.lock_wait});
+        return here_.database(database, db::Embedded::Settings{settings.pool_size, settings.statement_timeout, settings.lock_wait, std::nullopt});
     }
     void stop() override {
         if (!stopped_) {
@@ -114,7 +114,7 @@ std::string fixture(const std::string& name) {
     return REPOSITORY + "/protocol/fixtures/tls/" + name;
 }
 
-Server::Server(std::optional<std::string> tls) : Server(Options{std::move(tls), false, std::nullopt, std::nullopt}) {}
+Server::Server(std::optional<std::string> tls) : Server(Options{std::move(tls), std::nullopt, false, std::nullopt, std::nullopt}) {}
 
 Server::Server(Options options) : options_(std::move(options)) {
     std::optional<std::string> path = binary();
@@ -138,8 +138,8 @@ std::vector<std::pair<std::string, std::string>> Server::environment() const {
         {"DATABASE_LISTEN", "127.0.0.1:" + std::to_string(port_)},
     };
     if (options_.tls) {
-        env.emplace_back("DATABASE_TLS_CERT", fixture("server.pem"));
-        env.emplace_back("DATABASE_TLS_KEY", fixture("server.key"));
+        env.emplace_back("DATABASE_TLS_CERT", options_.certificate ? options_.certificate->first : fixture("server.pem"));
+        env.emplace_back("DATABASE_TLS_KEY", options_.certificate ? options_.certificate->second : fixture("server.key"));
         env.emplace_back("DATABASE_TLS", *options_.tls);
     }
     if (options_.socket) {
@@ -184,7 +184,9 @@ void Server::start() {
 
 db::Config Server::config(const std::string& database, const std::string& password, bool clear) const {
     db::Config config("127.0.0.1", port_, database, database.empty() ? ADMIN_PASSWORD : password);
-    if (options_.tls && !clear) config.tls = db::Tls{fixture("ca.pem"), std::nullopt};
+    if (options_.tls && !clear) {
+        config.tls = options_.certificate ? db::Tls{std::nullopt, std::nullopt, options_.certificate->first} : db::Tls{fixture("ca.pem"), std::nullopt};
+    }
     return config;
 }
 
@@ -243,7 +245,7 @@ Server& shared_server() {
 }
 
 Server& own_server(const std::string& key, std::optional<std::string> tls) {
-    return own_server(key, Options{std::move(tls), false, std::nullopt, std::nullopt});
+    return own_server(key, Options{std::move(tls), std::nullopt, false, std::nullopt, std::nullopt});
 }
 
 Server& own_server(const std::string& key, Options options) {

@@ -1,21 +1,36 @@
-// What a connection sends, seen from the other end: a server played by a
-// `Transport` that answers as it is told and notes each request. For what
-// a real server cannot show, as when a connection sends a prepared
-// statement's text and when only its number, or a transaction's `Begin`
-// that never went.
+// What a connection sends, seen from the other end: a server played by the
+// test, over a Unix domain socket, that answers as it is told and notes
+// each request. For what a real server cannot show, as when a connection
+// sends a prepared statement's text and when only its number, or a
+// transaction's `Begin` that never went. The same server played as a
+// `Transport`, as the database held in a process is, shows what is sent
+// there.
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "check.hpp"
 #include "hoie/database/client.hpp"
 #include "hoie/database/codec.hpp"
 #include "hoie/database/connection.hpp"
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 using namespace hoie::database;
 namespace rq = hoie::database::codec::request;
@@ -119,13 +134,36 @@ Bytes error(ErrorCode code) {
 
 /// The server: answers the greeting itself, and every other request as
 /// `answer` says, or as a server that keeps every statement would where
-/// `answer` gives nothing.
+/// `answer` gives nothing. It is reached over a Unix domain socket
+/// (`config`), as a server is, or as a `Transport` (`connector`), as the
+/// database held in a process is: there each request is one call.
 struct Played {
+    std::mutex mutex;
     std::vector<Seen> seen;
     std::function<std::optional<Bytes>(const Seen&)> answer = [](const Seen&) { return std::nullopt; };
 
+    Played() = default;
+    Played(const Played&) = delete;
+    Played& operator=(const Played&) = delete;
+
+    ~Played() {
+        if (stop_[1] >= 0) {
+            static_cast<void>(::write(stop_[1], "x", 1));
+        }
+        if (accepting_.joinable()) accepting_.join();
+        for (std::thread& t : serving_) t.join();
+        for (int fd : {listener_, stop_[0], stop_[1]}) {
+            if (fd >= 0) ::close(fd);
+        }
+        if (!dir_.empty()) {
+            ::unlink((dir_ + "/s").c_str());
+            ::rmdir(dir_.c_str());
+        }
+    }
+
     /// What was seen after the greeting, and forgets it.
     std::vector<Seen> taken() {
+        std::lock_guard<std::mutex> hold(mutex);
         std::vector<Seen> out;
         for (const Seen& s : seen) {
             if (s.tag != 1) out.push_back(s);
@@ -134,37 +172,110 @@ struct Played {
         return out;
     }
 
+    /// The answer to one request, each frame after its length.
+    Bytes reply(const Bytes& written) {
+        std::lock_guard<std::mutex> hold(mutex);
+        Seen s = parse(written);
+        seen.push_back(s);
+        if (s.tag == 1) return hello();
+        if (std::optional<Bytes> given = answer(s)) return *given;
+        switch (s.tag) {
+            case 3:
+            case 4:
+            case 5:
+                return ok();
+            case 22:
+                return explained();
+            default:
+                return rows();
+        }
+    }
+
+    /// A client's config of a pool of one connection to this server over
+    /// its socket, which it starts listening on.
+    Config config() {
+        if (listener_ < 0) listen();
+        Config c;
+        c.socket = dir_ + "/s";
+        c.database = "test";
+        c.password = "password";
+        c.pool_size = 1;
+        return c;
+    }
+
+    /// This server as a `Transport`, for each connection a client makes.
     Connector connector() {
         struct Link : Transport {
             Played* played;
             explicit Link(Played* p) : played(p) {}
-            Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds>) override {
-                Seen s = parse(written);
-                played->seen.push_back(s);
-                if (s.tag == 1) return hello();
-                if (std::optional<Bytes> given = played->answer(s)) return *given;
-                switch (s.tag) {
-                    case 3:
-                    case 4:
-                    case 5:
-                        return ok();
-                    case 22:
-                        return explained();
-                    default:
-                        return rows();
-                }
-            }
+            Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds>) override { return played->reply(written); }
             void close() noexcept override {}
         };
         return [this] { return std::make_unique<Link>(this); };
     }
-};
 
-Config config() {
-    Config c("127.0.0.1", 1, "test", "password");
-    c.pool_size = 1;
-    return c;
-}
+private:
+    void listen() {
+        char dir[] = "/tmp/played-XXXXXX";
+        if (::mkdtemp(dir) == nullptr || ::pipe(stop_) != 0) check::fail("cannot make the played server's socket");
+        dir_ = dir;
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        const std::string path = dir_ + "/s";
+        std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+        listener_ = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (listener_ < 0 || ::bind(listener_, reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0 || ::listen(listener_, 8) != 0) {
+            check::fail("cannot listen on the played server's socket");
+        }
+        accepting_ = std::thread([this] {
+            for (;;) {
+                pollfd fds[2] = {{listener_, POLLIN, 0}, {stop_[0], POLLIN, 0}};
+                if (::poll(fds, 2, -1) < 0 || fds[1].revents != 0) return;
+                const int fd = ::accept(listener_, nullptr, nullptr);
+                if (fd >= 0) serving_.emplace_back([this, fd] { serve(fd); });
+            }
+        });
+    }
+
+    /// Answers one connection's requests until it ends, or the server
+    /// stops.
+    void serve(int fd) {
+        const auto read_exactly = [&](std::uint8_t* into, std::size_t n) {
+            while (n > 0) {
+                pollfd fds[2] = {{fd, POLLIN, 0}, {stop_[0], POLLIN, 0}};
+                if (::poll(fds, 2, -1) < 0 || fds[1].revents != 0) return false;
+                const ssize_t got = ::recv(fd, into, n, 0);
+                if (got <= 0) return false;
+                into += got;
+                n -= static_cast<std::size_t>(got);
+            }
+            return true;
+        };
+        for (;;) {
+            Bytes written(4);
+            if (!read_exactly(written.data(), 4)) break;
+            std::size_t len = 0;
+            for (int i = 0; i < 4; ++i) len |= std::size_t{written[static_cast<std::size_t>(i)]} << (8 * i);
+            written.resize(4 + len);
+            if (len > 0 && !read_exactly(written.data() + 4, len)) break;
+            const Bytes out = reply(written);
+            std::size_t sent = 0;
+            while (sent < out.size()) {
+                const ssize_t n = ::send(fd, out.data() + sent, out.size() - sent, MSG_NOSIGNAL);
+                if (n <= 0) break;
+                sent += static_cast<std::size_t>(n);
+            }
+            if (sent < out.size()) break;
+        }
+        ::close(fd);
+    }
+
+    std::string dir_;
+    int listener_ = -1;
+    int stop_[2] = {-1, -1};
+    std::thread accepting_;
+    std::vector<std::thread> serving_;
+};
 
 /// The tag of each request, and a `+` after one sent with its statement
 /// or a `-` after one named by its number.
@@ -186,7 +297,7 @@ rq::Prepared prepared(std::uint64_t id) {
 
 TEST(a_prepared_statement_is_sent_once_and_named_by_its_number_after) {
     Played server;
-    Client db(config(), server.connector());
+    Client db(server.config());
     Prepared p(Query::table("t").key({param(0)}));
     db.execute(p, {1});
     db.execute(p, {2});
@@ -205,7 +316,7 @@ TEST(a_prepared_statement_is_sent_once_and_named_by_its_number_after) {
 
 TEST(a_statement_the_server_let_go_of_is_sent_again_whole) {
     Played server;
-    Client db(config(), server.connector());
+    Client db(server.config());
     Prepared p(Query::table("t"));
     db.execute(p);
     bool forgot = true;
@@ -231,8 +342,7 @@ TEST(a_statement_the_server_let_go_of_is_sent_again_whole) {
 
 TEST(what_the_server_kept_is_what_it_was_sent) {
     Played played;
-    Connector connector = played.connector();
-    Conn conn(config(), nullptr, &connector);
+    Conn conn(played.config());
     // A statement that ran and failed was kept all the same.
     played.answer = [](const Seen&) -> std::optional<Bytes> { return error(ErrorCode::NotFound); };
     CHECK_THROWS(DbError, conn.call(prepared(1)));
@@ -264,8 +374,7 @@ TEST(what_the_server_kept_is_what_it_was_sent) {
 
 TEST(a_connection_that_remembers_too_many_statements_forgets_them_all) {
     Played played;
-    Connector connector = played.connector();
-    Conn conn(config(), nullptr, &connector);
+    Conn conn(played.config());
     for (std::uint64_t id = 1; id <= 1024; ++id) conn.call(prepared(id));
     // Each was sent with its statement once, and is remembered.
     conn.call(prepared(1));
@@ -281,9 +390,35 @@ TEST(a_connection_that_remembers_too_many_statements_forgets_them_all) {
     CHECK_EQ(shapes(played.taken()), "19+ 19- 19+ 19-");
 }
 
+// The database held in the process keeps no prepared statements: each
+// run hands it the statement whole, in one call, alone, in a batch, in a
+// transaction's beginning and explained; and none is taken for kept.
+TEST(the_database_held_in_the_process_is_handed_every_statement_whole) {
+    Played played;
+    Config c = played.config();
+    c.socket.reset();
+    Client db(c, played.connector());
+    Prepared p(Query::table("t").key({param(0)}));
+    for (int n = 0; n < 10; ++n) db.execute(p, {n});
+    std::vector<Seen> seen = played.taken();
+    CHECK_EQ(seen.size(), std::size_t{10});
+    CHECK_EQ(shapes(seen), "19+ 19+ 19+ 19+ 19+ 19+ 19+ 19+ 19+ 19+");
+    db.batch(Batch().add_prepared(p, {3}));
+    db.explain_prepared(p, {4});
+    db.exclusive([&](Transaction& tx) { tx.execute(p, {5}); });
+    db.execute(p, {6});
+    CHECK_EQ(shapes(played.taken()), "21+ 22+ 20+ 4 19+");
+    // A connection of its own: what it sent ran, and is sent again whole.
+    Connector connector = played.connector();
+    Conn conn(c, nullptr, &connector);
+    conn.call(prepared(1));
+    conn.call(prepared(1));
+    CHECK_EQ(shapes(played.taken()), "19+ 19+");
+}
+
 TEST(a_transaction_begins_with_its_first_statement_that_left) {
     Played server;
-    Client db(config(), server.connector());
+    Client db(server.config());
     // One that sends nothing ends sending nothing.
     db.exclusive([](Transaction&) {});
     CHECK_EQ(db.read([](Transaction&) { return 1; }), 1);

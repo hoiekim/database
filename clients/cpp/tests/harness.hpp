@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hoie/database/client.hpp"
@@ -68,6 +69,10 @@ struct Options {
     /// certificate, and connections in the clear only where TLS is
     /// optional.
     std::optional<std::string> tls;
+    /// With `tls`, the certificate file (a chain may follow it) and key
+    /// the server serves in place of the fixtures'. Its clients then take
+    /// exactly that certificate (`Tls::cert`), whatever names it carries.
+    std::optional<std::pair<std::string, std::string>> certificate;
     /// The server listens on a Unix domain socket as well (`socket_path`).
     bool socket = false;
     /// A directory for the server's archive (`DATABASE_ARCHIVE`).
