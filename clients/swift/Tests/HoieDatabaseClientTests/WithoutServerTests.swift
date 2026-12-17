@@ -705,6 +705,11 @@ private func errorFrame(_ code: ErrorCode, _ message: String) -> Writer {
     return w
 }
 
+/// What an explain answers: one row of its figures.
+private func explainFrame() -> Writer {
+    return rowsFrame(["index_entries", "rows_read", "rows_returned", "micros"], [[.int(0), .int(0), .int(0), .int(0)]])
+}
+
 private func rowsFrame(_ columns: [String] = ["a"], _ rows: [[Value]] = [], affected: UInt64 = 0) -> Writer {
     let w = Writer()
     w.u8(rRows)
@@ -866,7 +871,7 @@ final class ScriptedTests: XCTestCase {
                 forget = false
                 return [errorFrame(.notPrepared, "statement 1 is not kept")]
             }
-            return [rowsFrame()]
+            return [what.hasPrefix("explain") ? explainFrame() : rowsFrame()]
         }
         let db = try scriptedClient(transport)
         let prepared = Prepared(byKey())
@@ -883,7 +888,7 @@ final class ScriptedTests: XCTestCase {
     /// a connection, as a server does: through a transport that is not a
     /// server's, each run sends its statement whole.
     func testAPreparedStatementIsSentWholeEachTimeThroughATransport() throws {
-        let transport = KeepsNone(Scripted { what in [what == "rollback" ? okFrame() : rowsFrame()] })
+        let transport = KeepsNone(Scripted { what in [what == "rollback" ? okFrame() : what.hasPrefix("explain") ? explainFrame() : rowsFrame()] })
         var config = Config(host: "", port: 0, database: "shop")
         config.poolSize = 1
         let db = try Client.lazy(config, connector: { transport })
