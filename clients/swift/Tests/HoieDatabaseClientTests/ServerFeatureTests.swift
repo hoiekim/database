@@ -6,6 +6,11 @@
 import Foundation
 import XCTest
 @testable import HoieDatabaseClient
+#if canImport(Glibc)
+import Glibc
+#elseif canImport(Darwin)
+import Darwin
+#endif
 
 /// The error `call` throws, which must have the expected code.
 @discardableResult
@@ -34,6 +39,178 @@ private func numbers() -> TableDef {
 
 private func ids(_ db: Db, _ table: String = "t") throws -> [Value] {
     return try db.query(Query.table(table).orderBy(col("id"))).column("id")
+}
+
+private func events() -> TableDef {
+    return TableDef("events").column(ColumnDef("id", .int)).column(ColumnDef("body", .text).defaultValue("")).primaryKey(["id"])
+}
+
+#if os(Linux)
+private let forwardedStream = Int32(SOCK_STREAM.rawValue)
+#else
+private let forwardedStream = SOCK_STREAM
+#endif
+
+/// Why a forwarder could not be set up.
+private struct ForwarderError: Error {
+    let message: String
+}
+
+/// A socket that fails a write to a closed peer with EPIPE instead of a
+/// signal: on Linux each send says so (`MSG_NOSIGNAL`).
+private func noSignal(_ fd: Int32) {
+    #if canImport(Darwin)
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    #endif
+}
+
+/// 127.0.0.1 at `port`.
+private func loopback(_ port: Int) -> sockaddr_in {
+    var address = sockaddr_in()
+    #if canImport(Darwin)
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    #endif
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = UInt16(port).bigEndian
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    return address
+}
+
+/// Copies what `source` sends to `target` until `limit` bytes have gone,
+/// either end closes, or a call fails.
+private func carry(from source: Int32, to target: Int32, limit: Int) {
+    var buffer = [UInt8](repeating: 0, count: 8192)
+    var carried = 0
+    while carried < limit {
+        let n: Int = buffer.withUnsafeMutableBytes { raw -> Int in
+            return recv(source, raw.baseAddress, raw.count, 0)
+        }
+        if n < 0 && errno == EINTR {
+            continue
+        }
+        if n <= 0 {
+            return
+        }
+        var sent = 0
+        while sent < n {
+            let m: Int = buffer.withUnsafeBytes { raw -> Int in
+                let start = raw.baseAddress!.advanced(by: sent)
+                #if os(Linux)
+                return send(target, start, n - sent, Int32(MSG_NOSIGNAL))
+                #else
+                return send(target, start, n - sent, 0)
+                #endif
+            }
+            if m < 0 && errno == EINTR {
+                continue
+            }
+            if m <= 0 {
+                return
+            }
+            sent += m
+        }
+        carried += n
+    }
+}
+
+/// Forwards one connection to the server at `onward`: what the server
+/// sends goes back as it comes, and what the client sends goes on until
+/// `limit` bytes of it have, when both ways are closed, as a network cut
+/// leaves them.
+private func forward(_ client: Int32, to onward: Int, cuttingAfter limit: Int) {
+    let server = socket(AF_INET, forwardedStream, 0)
+    if server < 0 {
+        close(client)
+        return
+    }
+    var address = loopback(onward)
+    let connected: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+        return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+            return connect(server, raw, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    if connected != 0 {
+        close(server)
+        close(client)
+        return
+    }
+    noSignal(client)
+    noSignal(server)
+    let back = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        carry(from: server, to: client, limit: Int.max)
+        back.signal()
+    }
+    carry(from: client, to: server, limit: limit)
+    // Both ways closed, which also ends the copy back.
+    _ = shutdown(client, Int32(SHUT_RDWR))
+    _ = shutdown(server, Int32(SHUT_RDWR))
+    back.wait()
+    close(client)
+    close(server)
+}
+
+/// A TCP forwarder on 127.0.0.1 to a server's port, which cuts each
+/// connection once it has carried `limit` bytes to the server.
+private final class CuttingForwarder {
+    let port: Int
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(to onward: Int, cuttingAfter limit: Int) throws {
+        let listener = socket(AF_INET, forwardedStream, 0)
+        if listener < 0 {
+            throw ForwarderError(message: String(cString: strerror(errno)))
+        }
+        var address = loopback(0)
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound: Int32 = withUnsafeMutablePointer(to: &address) { pointer -> Int32 in
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                if bind(listener, raw, length) != 0 {
+                    return -1
+                }
+                return getsockname(listener, raw, &length)
+            }
+        }
+        if bound != 0 || listen(listener, 16) != 0 {
+            let why = String(cString: strerror(errno))
+            close(listener)
+            throw ForwarderError(message: why)
+        }
+        port = Int(UInt16(bigEndian: address.sin_port))
+        DispatchQueue.global().async {
+            while !self.isStopped {
+                var entry = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                if poll(&entry, 1, 50) <= 0 {
+                    continue
+                }
+                let client = accept(listener, nil, nil)
+                if client < 0 {
+                    continue
+                }
+                DispatchQueue.global().async {
+                    forward(client, to: onward, cuttingAfter: limit)
+                }
+            }
+            close(listener)
+        }
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return stopped
+    }
+
+    /// Takes no more connections.
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
 }
 
 /// Tests that start servers of their own.
@@ -434,6 +611,69 @@ final class HoldAndMoveTests: OwnServerCase {
         // Nor is a database that is not there moved.
         XCTAssertThrowsError(try moveDatabase("nowhere", from: from, to: to))
         XCTAssertFalse(try to.admin.listDatabases().contains("nowhere"))
+    }
+
+    // R-O15: a connection to the destination lost during the restore.
+    // Whether the restore's end reached the destination, which then put
+    // the database in place, cannot be told from here, so the error says
+    // what to look at; this one is cut before the end, and the
+    // destination has none.
+    func testAMoveWhoseConnectionToTheDestinationIsLostSaysWhatToLookAt() throws {
+        let source = try own()
+        let destination = try own()
+        let from = try admin(source)
+        let to = try admin(destination)
+        let shop = try source.client("shop", Settings())
+        defer {
+            shop.close()
+        }
+        try shop.createTable(events())
+        let body = String(repeating: "x", count: 4000)
+        var insert = Insert.into("events").columns(["id", "body"])
+        for id in 0..<100 {
+            insert = insert.values([id, body])
+        }
+        _ = try shop.insert(insert)
+        // The destination reached through a forwarder that cuts a
+        // connection once it has carried 64 KiB to the server: part way
+        // through the dump of 400 KB, and long after the greeting.
+        let forwarder = try CuttingForwarder(to: destination.port, cuttingAfter: 64 << 10)
+        addTeardownBlock {
+            forwarder.stop()
+        }
+        var cut = destination.config()
+        cut.port = forwarder.port
+        let through = try Client.connect(cut)
+        defer {
+            through.close()
+        }
+        let lost: DbError
+        do {
+            _ = try moveDatabase("shop", from: from, to: through)
+            XCTFail("a move whose connection to the destination was cut went through")
+            return
+        } catch let error where builtWithoutCluster(error) {
+            throw XCTSkip(notCluster)
+        } catch let error as DbError {
+            lost = error
+        }
+        XCTAssertEqual(lost.code, .connection, lost.message)
+        XCTAssertTrue(lost.message.hasPrefix("database \"shop\" was not moved: the connection to the destination was lost ("), lost.message)
+        XCTAssertTrue(lost.message.hasSuffix("); it takes writes again here; if the destination now has \"shop\" (`database list` there), drop it there"), lost.message)
+        // It is here, taking writes once the source has seen the holding
+        // connection close; and cut before its end, the restore kept
+        // nothing there.
+        let deadline = Date().addingTimeInterval(30)
+        while true {
+            do {
+                _ = try shop.insert(Insert.into("events").set("id", 100))
+                break
+            } catch let refused as DbError where refused.code == .unavailable && Date() < deadline {
+                usleep(5_000)
+            }
+        }
+        XCTAssertEqual(try ids(shop, "events").count, 101)
+        XCTAssertEqual(try to.admin.listDatabases(), [])
     }
 }
 
