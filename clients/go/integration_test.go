@@ -2,9 +2,13 @@ package database_test
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +149,51 @@ func TestAPooledConnectionFromBeforeARestartIsReplaced(t *testing.T) {
 	database.AgeIdle(db, time.Minute)
 	if got := ids(); len(got) != 1 || got[0] != int64(1) {
 		t.Fatalf("read %v", got)
+	}
+}
+
+// R-O12, rule 17(d): with tls=on, a certificate for any use
+// (anyExtendedKeyUsage) is not one for a server, as the Rust client
+// reads it. The system's authorities are read once in a process, so the
+// client connects in a process of its own, whose SSL_CERT_FILE is the
+// authority here.
+func TestWithTheSystemsAuthoritiesACertificateForAnyUseIsNotForAServer(t *testing.T) {
+	if url := os.Getenv("DATABASE_TEST_SYSTEM_TLS_URL"); url != "" {
+		db, err := database.Connect(ctx, url)
+		must(t, err)
+		defer db.Close()
+		must(t, db.Ping(ctx))
+		return
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "windows" {
+		t.Skip("Go reads SSL_CERT_FILE only where it reads the system's authorities from files")
+	}
+	if os.Getenv("DATABASE_TEST_EMBEDDED") != "" {
+		t.Skip("with DATABASE_TEST_EMBEDDED there is no server")
+	}
+	authority := databasetest.IssueCertificate(t, nil, true)
+	// connect is whether a client of the system's authorities takes a
+	// server whose certificate is for usages, and what it said.
+	connect := func(usages ...x509.ExtKeyUsage) (*databasetest.Server, string, error) {
+		t.Helper()
+		leaf := databasetest.IssueCertificate(t, authority, false, usages...)
+		s := databasetest.NewServerServing(t, leaf.File, leaf.KeyFile)
+		s.Client(t, "test").Close()
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+		child.Env = append(os.Environ(),
+			"SSL_CERT_FILE="+authority.File,
+			"SSL_CERT_DIR="+t.TempDir(),
+			"DATABASE_TEST_SYSTEM_TLS_URL="+databasetest.TLSURL(s, "localhost", "tls=on"))
+		output, err := child.CombinedOutput()
+		return s, string(output), err
+	}
+	if _, output, err := connect(x509.ExtKeyUsageServerAuth); err != nil {
+		t.Fatalf("the system's authority was not taken: %v\n%s", err, output)
+	}
+	s, output, err := connect(x509.ExtKeyUsageAny)
+	refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*serverAuth", s.Port)
+	if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+		t.Fatalf("a certificate for any use was taken: %v\n%s", err, output)
 	}
 }
 

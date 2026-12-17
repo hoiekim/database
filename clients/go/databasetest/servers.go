@@ -582,6 +582,52 @@ func overTLS(t *testing.T, h Harness) {
 		accepted(chained, authority(file("ca-with-key.pem", read("chain-ca.pem"), read("intermediate.key")), "database.test"))
 	})
 
+	// R-O12, rule 17(d): a certificate is for a server only where it
+	// says so, as the Rust client (webpki) reads it: one for any use
+	// (anyExtendedKeyUsage) is not, whether it is the server's own or an
+	// intermediate's. Only the authority the chain ends in is not asked.
+	run("ACertificateForAnyUseIsNotForAServer", func(e *env) {
+		served := func(certificates ...*Issued) *Server {
+			var chain []byte
+			for _, certificate := range certificates {
+				text, err := os.ReadFile(certificate.File)
+				e.must(err)
+				chain = append(chain, text...)
+			}
+			path := filepath.Join(e.TempDir(), "chain.pem")
+			e.must(os.WriteFile(path, chain, 0o600))
+			s := NewServerServing(e, path, certificates[0].KeyFile)
+			s.Client(e, "test").Close()
+			return s
+		}
+		accepted := func(to *Server, authority *Issued) {
+			e.Helper()
+			e.must(e.connect(TLSURL(to, "localhost", "tls_ca="+Escaped(authority.File))).Ping(ctx))
+		}
+		refused := func(to *Server, authority *Issued) {
+			e.Helper()
+			refused := e.refused(database.CodeConnection, TLSURL(to, "localhost", "tls_ca="+Escaped(authority.File)))
+			e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*serverAuth", to.Port))
+		}
+		anyUse, serverAuth := x509.ExtKeyUsageAny, x509.ExtKeyUsageServerAuth
+
+		// Its own issuer, the server's certificate is still asked.
+		selfIssued := IssueCertificate(e, nil, false, anyUse)
+		refused(served(selfIssued), selfIssued)
+
+		authority := IssueCertificate(e, nil, true)
+		refused(served(IssueCertificate(e, authority, false, anyUse)), authority)
+		accepted(served(IssueCertificate(e, authority, false, anyUse, serverAuth)), authority)
+		accepted(served(IssueCertificate(e, authority, false)), authority)
+
+		// An intermediate for any use is asked, but not where it is the
+		// authority given.
+		intermediate := IssueCertificate(e, authority, true, anyUse)
+		below := served(IssueCertificate(e, intermediate, false, serverAuth), intermediate)
+		refused(below, authority)
+		accepted(below, intermediate)
+	})
+
 	// R-O12: a client told to use TLS never talks in the clear instead.
 	run("AClientAskedForTLSDoesNotTalkToAServerThatServesNone", func(e *env) {
 		refused := e.refused(database.CodeConnection, TLSURL(shared, "127.0.0.1", ca))
@@ -624,21 +670,57 @@ func overTLS(t *testing.T, h Harness) {
 // two files.
 func selfIssuedCertificate(t testing.TB) (string, string) {
 	t.Helper()
+	issued := IssueCertificate(t, nil, false, x509.ExtKeyUsageServerAuth)
+	return issued.File, issued.KeyFile
+}
+
+// Issued is a certificate IssueCertificate wrote, in File, with its key
+// in KeyFile.
+type Issued struct {
+	Certificate   *x509.Certificate
+	key           *ecdsa.PrivateKey
+	File, KeyFile string
+}
+
+// IssueCertificate writes a certificate for localhost issued by issuer,
+// or by itself where issuer is nil, and its key. An authority may issue
+// others; usages are the uses it says it is for, none for any.
+func IssueCertificate(t testing.TB, issuer *Issued, authority bool, usages ...x509.ExtKeyUsage) *Issued {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatal(err)
+	}
 	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
+		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: "self-issued"},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:           usages,
 		BasicConstraintsValid: true,
 		DNSNames:              []string{"localhost"},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if authority {
+		template.Subject.CommonName = fmt.Sprintf("authority %d", serial)
+		template.IsCA = true
+		template.KeyUsage |= x509.KeyUsageCertSign
+	} else if issuer != nil {
+		template.Subject.CommonName = "localhost"
+	}
+	parent, signer := template, key
+	if issuer != nil {
+		parent, signer = issuer.Certificate, issuer.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,12 +729,12 @@ func selfIssuedCertificate(t testing.TB) (string, string) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	certificate, keyFile := filepath.Join(dir, "self-issued.pem"), filepath.Join(dir, "self-issued.key")
-	if err := os.WriteFile(certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+	issued := &Issued{Certificate: certificate, key: key, File: filepath.Join(dir, "certificate.pem"), KeyFile: filepath.Join(dir, "certificate.key")}
+	if err := os.WriteFile(issued.File, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0o600); err != nil {
+	if err := os.WriteFile(issued.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return certificate, keyFile
+	return issued
 }

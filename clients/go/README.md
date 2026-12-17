@@ -275,9 +275,12 @@ chain the server sends, so an intermediate authority alone will do, and
 the server's own certificate will not unless it is its own issuer. The
 name is looked for only among the certificate's DNS names and addresses,
 never its common name, and a `*` stands for one whole leftmost label
-(`*.example.com`, never `d*.example.com`). Of a PEM file only its
-certificates are read, so one that holds a key as well will do; one
-with none is an error of code `CodeConnection`. So is an empty name (no
+(`*.example.com`, never `d*.example.com`). A certificate that says what
+it may be used for, the server's own or one above it but the authority
+given, must name serverAuth itself: one for any use
+(anyExtendedKeyUsage) will not do, with `tls=on` as with `tls_ca`. Of a
+PEM file only its certificates are read, so one that holds a key as
+well will do; one with none is an error of code `CodeConnection`. So is an empty name (no
 host, or the URL's host `[]`, and no `tls_name`), with any of the TLS
 settings, before anything is dialed.
 

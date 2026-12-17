@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,6 +114,13 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 		config.VerifyConnection = func(state tls.ConnectionState) error {
 			return verifyChain(state.PeerCertificates, authorities, name)
 		}
+	} else {
+		// The system's authorities: Go has verified the chain and the
+		// name, and the uses the certificates are for are read here as
+		// the Rust client reads them.
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return forServers(state.VerifiedChains)
+		}
 	}
 	if err := certificateName(config.ServerName); err != nil {
 		return nil, err
@@ -152,8 +160,32 @@ func verifyChain(chain []*x509.Certificate, authorities []*x509.Certificate, nam
 	for _, certificate := range chain[1:] {
 		intermediates.AddCert(certificate)
 	}
-	_, err := own.Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: intermediates})
-	return err
+	chains, err := own.Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: intermediates})
+	if err != nil {
+		return err
+	}
+	return forServers(chains)
+}
+
+// forServers is whether one of the chains Go verified is for a server
+// as the Rust client (webpki) reads one: each certificate in it but the
+// authority it ends in, and the server's own where it is that
+// authority, that says what it may be used for names serverAuth itself.
+// Go takes anyExtendedKeyUsage for any use; webpki does not.
+func forServers(chains [][]*x509.Certificate) error {
+	for _, chain := range chains {
+		below := chain
+		if len(chain) > 1 {
+			below = chain[:len(chain)-1]
+		}
+		if !slices.ContainsFunc(below, func(certificate *x509.Certificate) bool {
+			limited := len(certificate.ExtKeyUsage) > 0 || len(certificate.UnknownExtKeyUsage) > 0
+			return limited && !slices.Contains(certificate.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+		}) {
+			return nil
+		}
+	}
+	return errors.New("the server's certificate, or one above it, is not for a server's authentication (serverAuth)")
 }
 
 // pemCertificates is the certificates of a PEM file, in order. Its other
