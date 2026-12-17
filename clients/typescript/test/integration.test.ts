@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
@@ -34,6 +35,7 @@ import {
   Update,
   Uuid,
   col,
+  configFromUrl,
   collect,
   concat,
   count,
@@ -53,6 +55,7 @@ import {
   val,
   type Config,
   type Db,
+  type Tls,
   type Transaction,
   type ast,
 } from "../src/index.js";
@@ -1622,6 +1625,48 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     assert.match(unread.message, /TLS cannot be set up: .*\/nowhere\/ca\.pem/);
     const empty = await code(ErrorCode.Connection, Client.connect(url(required, "localhost", `tls_ca=${encodeURIComponent(fixture("server.key"))}`)));
     assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
+  });
+
+  // R-O12, rule 17(d): with no name to verify the server for (no host, a
+  // host of `[]`, or an empty tls_name), TLS cannot be set up, whatever is
+  // trusted, and nothing is dialed, as the Rust client refuses it. The
+  // files are read first, as there.
+  test("an empty name is refused before anything is dialed", async () => {
+    const dialed: Socket[] = [];
+    const listener = createServer((socket) => dialed.push(socket));
+    await new Promise<void>((resolve) => listener.listen(0, resolve));
+    const port = (listener.address() as AddressInfo).port;
+    try {
+      const trusts: [string, Tls][] = [
+        ["tls=on", {}],
+        [`tls_ca=${encodeURIComponent(fixture("ca.pem"))}`, { ca: fixture("ca.pem") }],
+        [`tls_cert=${encodeURIComponent(fixture("server.pem"))}`, { cert: fixture("server.pem") }],
+      ];
+      for (const [settings, tls] of trusts) {
+        const base = { ...required.config("test"), port };
+        for (const [target, what] of [
+          [{ ...base, host: "", tls }, "no host"],
+          [`database://test:${PASSWORD}@[]:${port}?${settings}`, "host []"],
+          [{ ...base, host: "localhost", tls: { ...tls, name: "" } }, "tls_name empty"],
+        ] as [string | Config, string][]) {
+          const refused = await code(ErrorCode.Connection, Client.connect(target));
+          assert.equal(refused.message, 'TLS cannot be set up: "" is not a name a certificate can be for', `${settings}, ${what}`);
+          // A connection opened by itself, not by a client's pool.
+          const alone = await code(ErrorCode.Connection, Conn.open(typeof target === "string" ? configFromUrl(target) : target));
+          assert.equal(alone.message, refused.message, `${settings}, ${what}, alone`);
+        }
+      }
+      // A file that cannot be read is said first.
+      const unreadable: Config = { ...required.config("test"), port, host: "", tls: { ca: "/nowhere/ca.pem" } };
+      for (const attempt of [Client.connect(unreadable), Conn.open(unreadable)]) {
+        assert.match((await code(ErrorCode.Connection, attempt)).message, /TLS cannot be set up: .*\/nowhere\/ca\.pem/);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(dialed.length, 0);
+    } finally {
+      for (const socket of dialed) socket.destroy();
+      await new Promise((resolve) => listener.close(resolve));
+    }
   });
 
   // R-O12: a client given the server's certificate itself takes for the

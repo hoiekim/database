@@ -281,7 +281,10 @@ The name (`tls_name`, or the host) must be one of the certificate's
 subjectAltName names or addresses, never its common name, and a `*`
 matches one whole leftmost label (`*.example.com`, never
 `d*.example.com`). Only the CERTIFICATE blocks of a `tls_ca` or
-`tls_cert` file are read, so it may hold the key too.
+`tls_cert` file are read, so it may hold the key too. With no name at
+all (no host, a host of `[]`, or `tls: { name: "" }`), TLS cannot be set
+up: that is a `Connection` error before anything is dialed, after the
+files are read, as in the Rust client.
 
 ## A Unix domain socket
 

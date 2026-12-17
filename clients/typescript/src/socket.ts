@@ -137,10 +137,21 @@ function presented(socket: tls.TLSSocket): X509Certificate[] {
   return chain;
 }
 
-/** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
-function secure(socket: net.Socket, config: Config, how: Tls, context: SecureContext): Promise<tls.TLSSocket> {
-  const where = address(config);
+/**
+ * The name the server's certificate is verified for: `tls_name`, or the
+ * host. An empty one (no host, or `[]`) is no name a certificate can be
+ * for, and is refused before anything is dialed, as the Rust client
+ * refuses it, whatever is trusted.
+ */
+function serverName(config: Config, how: Tls): string {
   const name = how.name ?? config.host.replace(/^\[|\]$/g, "");
+  if (name === "") throw new DbError(ErrorCode.Connection, `TLS cannot be set up: ${JSON.stringify(name)} is not a name a certificate can be for`);
+  return name;
+}
+
+/** The handshake, over a connection just opened, for `name`. Resolves once the server's certificate and its name are verified. */
+function secure(socket: net.Socket, config: Config, name: string, context: SecureContext): Promise<tls.TLSSocket> {
+  const where = address(config);
   const trust = context as unknown as Trust;
   const failed = (why: string): DbError => new DbError(ErrorCode.Connection, `the TLS handshake with the database at ${where} failed: ${why}`);
   return new Promise<tls.TLSSocket>((resolve, reject) => {
@@ -202,7 +213,10 @@ function secure(socket: net.Socket, config: Config, how: Tls, context: SecureCon
 export async function dial(config: Config, context?: SecureContext): Promise<Stream> {
   const where = address(config);
   if (config.socket != null && process.platform === "win32") throw new DbError(ErrorCode.Connection, "this system has no Unix domain sockets: connect by host and port");
+  // The files are read first, then the name looked at, as the Rust
+  // client does: both before anything is dialed.
   if (config.tls) context ??= tlsContext(config.tls);
+  const name = config.tls ? serverName(config, config.tls) : undefined;
   const plain = await new Promise<net.Socket>((resolve, reject) => {
     const socket = config.socket != null ? net.connect({ path: config.socket }) : net.connect({ host: config.host.replace(/^\[|\]$/g, ""), port: config.port });
     const timer = setTimeout(() => {
@@ -224,5 +238,5 @@ export async function dial(config: Config, context?: SecureContext): Promise<Str
   if (config.socket == null) plain.setNoDelay(true);
   // Nothing is sent before the server is known to be the server: the
   // greeting carries the password.
-  return config.tls ? await secure(plain, config, config.tls, context!) : plain;
+  return name !== undefined ? await secure(plain, config, name, context!) : plain;
 }
