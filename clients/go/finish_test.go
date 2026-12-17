@@ -1,8 +1,8 @@
 package database
 
 import (
-	"bytes"
 	"context"
+	"io"
 	"testing"
 )
 
@@ -56,18 +56,23 @@ func TestATransactionEndedByAGoneCallerIsNotPooled(t *testing.T) {
 func TestARestoreEndedByAGoneCallerIsNotPooled(t *testing.T) {
 	gone, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The caller is gone once its one chunk has been answered.
-	p := &played{answer: func(_ []byte, before int) [][]byte {
-		if before == 1 {
-			defer cancel()
-		}
-		return [][]byte{okAnswer}
-	}}
+	p := &played{answer: func([]byte, int) [][]byte { return [][]byte{okAnswer} }}
 	db := p.client(t)
-	if err := db.Admin().Restore(gone, bytes.NewReader([]byte("dump")), false); !isCode(err, CodeConnection) {
+	// The begin is answered while the caller is there; it is gone once the
+	// dump has been read to its end, before the end is sent.
+	if err := db.Admin().Restore(gone, goneAtTheEnd(cancel), false); !isCode(err, CodeConnection) {
 		t.Fatal(err)
 	}
 	if n := idle(db); n != 0 {
 		t.Fatalf("%d connections pooled", n)
 	}
+}
+
+// goneAtTheEnd is a dump that is empty, whose reader calls cancel as it
+// finds its end.
+type goneAtTheEnd context.CancelFunc
+
+func (cancel goneAtTheEnd) Read([]byte) (int, error) {
+	cancel()
+	return 0, io.EOF
 }

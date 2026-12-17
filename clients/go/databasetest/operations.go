@@ -2,6 +2,8 @@ package databasetest
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -355,6 +357,82 @@ var moving = []test{
 		e.same(e.ids(shop), ints(1, 2))
 		e.same(e.ids(other), ints(99))
 	}},
+	// R-O15: a connection to the destination lost during the restore. The
+	// move cannot tell from here whether the restore's end reached the
+	// destination, which then put the database in place, so it says what
+	// to look at; this one is cut before the end, and the destination has
+	// none.
+	{"AMoveWhoseConnectionToTheDestinationIsLostSaysWhatToLookAt", func(e *env) {
+		e.cluster()
+		from, to := NewServer(e, ""), NewServer(e, "")
+		shop := from.Client(e, "shop")
+		e.must(shop.CreateTable(ctx, events()))
+		body := strings.Repeat("x", 4000)
+		for id := range 100 {
+			e.rows(shop.Insert(ctx, database.InsertInto("events").Set("id", id).Set("body", body)))
+		}
+
+		// The destination reached through a forwarder that cuts a
+		// connection once it has carried 64 KiB to the server: part way
+		// through the dump of 400 KB, and long after the greeting.
+		destination := to.Config("")
+		destination.Port = cutting(e, to.Port, 64<<10)
+		lost, err := database.MoveDatabase(ctx, from.Admin(e), e.connect(destination), "shop")
+		if lost != 0 {
+			e.Fatalf("%d bytes moved", lost)
+		}
+		message := e.code(database.CodeConnection, err).Message
+		if !strings.HasPrefix(message, `database "shop" was not moved: the connection to the destination was lost (`) ||
+			!strings.HasSuffix(message, `); it takes writes again here; if the destination now has "shop" (`+"`database list`"+` there), drop it there`) {
+			e.Fatalf("%s", message)
+		}
+		// It is here, taking writes once the source has seen the holding
+		// connection close; and cut before its end, the restore kept
+		// nothing there.
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			_, err := shop.Insert(ctx, database.InsertInto("events").Set("id", 100))
+			if err == nil {
+				break
+			}
+			if e.code(database.CodeUnavailable, err); time.Now().After(deadline) {
+				e.Fatalf("still unavailable: %s", err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		e.same(len(e.ids(shop)), 101)
+		names, err := to.Admin(e).Admin().ListDatabases(ctx)
+		e.must(err)
+		e.same(len(names), 0)
+	}},
+}
+
+// cutting is the port of a forwarder to onward that cuts each connection,
+// both ways as a network cut leaves it, once it has carried after bytes
+// to the server. It stops when the test ends.
+func cutting(e *env, onward, after int) int {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	e.must(err)
+	e.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer client.Close()
+				server, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", onward))
+				if err != nil {
+					return
+				}
+				defer server.Close()
+				go io.Copy(client, server)
+				io.CopyN(server, client, int64(after))
+			}()
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 // ---------------------------------------------------------------- cluster

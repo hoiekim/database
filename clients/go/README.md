@@ -358,7 +358,12 @@ moment, target, replace, password)` makes `target` what the history
 
 `database.MoveDatabase(ctx, source, destination, name)` moves a
 database between two servers that share nothing, given a client on each
-with its administrator's password, and returns the bytes moved;
+with its administrator's password, and returns the bytes moved. It
+leaves the database on the source, and nothing at the destination, if
+anything fails before the destination has been sent the end of the
+restore. After that, a lost connection to either server is reported as
+not known, with what to look at, and a move cut off may leave it on
+both, the source's then taking writes again and being the one to keep.
 `Admin().Hold(ctx, name)` is its first step by itself, a `*Held` whose
 `Release` lets the database take writes again. `Attach(ctx, name,
 force)` and `Detach(ctx, name)` ask a server of a cluster to have a
