@@ -255,6 +255,9 @@ final class EmbeddedTests: XCTestCase {
             { try Embedded.open(self.path, lockWait: -1) },
             { try Embedded.open(self.path, slowStatement: -0.001) },
             { try Embedded.open(self.path, archiveEvery: Double.nan) },
+            { try Embedded.open(self.path, lockWait: .infinity) },
+            { try Embedded.open(self.path, slowStatement: .infinity) },
+            { try Embedded.open(self.path, archiveEvery: 18_446_744_073_709_551_616.0) },
             { try Embedded.open(self.path, archive: "") },
             { try Embedded.open(self.path, archiveKeep: Embedded.longestArchiveKeep + 1) },
         ]

@@ -264,7 +264,7 @@ public final class Embedded {
 
     /// Seconds of the settings as whole milliseconds, as the library takes them.
     private static func millis(_ seconds: Double, _ what: String) throws -> UInt64 {
-        guard seconds >= 0 else {
+        guard seconds.isFinite && seconds >= 0 && seconds < 18_446_744_073_709_551_616.0 else {
             throw invalidSetting("\(what) is not a time: \(seconds) seconds")
         }
         let wanted = (seconds * 1000).rounded()
