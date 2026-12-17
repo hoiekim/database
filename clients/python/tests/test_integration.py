@@ -25,7 +25,7 @@ from urllib.parse import quote
 
 from hoie_database_client import *
 from hoie_database_client import codec
-from hoie_database_client.conn import Conn
+from hoie_database_client.conn import Conn, _Certificate, _element
 
 from .server import EMBEDDED, PASSWORD, SERVER_ALONE, InProcess, Server, fixture
 from .summary import orders_by_tag
@@ -1784,6 +1784,33 @@ class Made:
             signature = f.read()
         self.write(f"{name}.pem", ssl.DER_cert_to_PEM_cert(element(renamed + named + element(b"\x00" + signature, 0x03))).encode())
 
+    def pad_exponent(self, name: str, issuer: str, padded: bool) -> None:
+        """``name.pem``, of an RSA key with the exponent 65537, signed
+        again by ``issuer`` (of EC) with ECDSA and SHA-256, as it was, its
+        key's exponent written where ``padded`` with a needless leading
+        zero (``02 04 00 01 00 01``): the same key, only its encoding
+        differs."""
+
+        def element(tag: int, content: bytes) -> bytes:
+            size = len(content)
+            return (bytes([tag, size]) if size < 0x80 else bytes([tag, 0x82]) + size.to_bytes(2, "big")) + content
+
+        with open(self.path(f"{name}.pem")) as f:
+            der = ssl.PEM_cert_to_DER_cert(f.read())
+        read = _Certificate.read(der)
+        assert read is not None and read.public_key.endswith(bytes.fromhex("0203010001"))
+        modulus = _element(read.public_key, _element(read.public_key, 0)[1])
+        exponent = bytes.fromhex("020400010001" if padded else "0203010001")
+        key_info = element(0x30, read.key_algorithm + element(0x03, b"\x00" + element(0x30, read.public_key[modulus[0] : modulus[2]] + exponent)))
+        signed_part = _element(der, _element(der, 0)[1])
+        algorithm = _element(der, signed_part[2])
+        signed = element(0x30, der[signed_part[1] : signed_part[2]].replace(read.key_info, key_info, 1))
+        self.write(f"{name}.tbs", signed)
+        self.run("dgst", "-sha256", "-sign", f"{self.keys[issuer]}.key", "-out", f"{name}.sig", f"{name}.tbs")
+        with open(self.path(f"{name}.sig"), "rb") as made:
+            signature = made.read()
+        self.write(f"{name}.pem", ssl.DER_cert_to_PEM_cert(element(0x30, signed + der[algorithm[0] : algorithm[2]] + element(0x03, b"\x00" + signature))).encode())
+
     def serial_of(self, name: str) -> int:
         return int(self.serials[name])
 
@@ -2151,7 +2178,8 @@ class OverTls(unittest.TestCase):
     # extension it does not understand; the server's certificate not an
     # authority's, each intermediate one, within its pathLenConstraint,
     # and no more than six of them; keys as ring reads them (an RSA
-    # exponent odd and of 3 to 2^33-1, an EC point uncompressed); and one
+    # exponent odd and of 3 to 2^33-1, both numbers as DER writes them,
+    # an EC point uncompressed); and one
     # that is its own authority constrains no names. The authority itself
     # is asked its key alone. Python 3.9 shows the client the server's
     # certificate alone, and takes what only an intermediate, their number
@@ -2216,6 +2244,8 @@ class OverTls(unittest.TestCase):
             ("critical extensions it understands", [("/CN=leaf.test", "subjectAltName=critical,DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,serverAuth\n", "root-P-256", ())], True, True),
             ("an intermediate", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ())], True, True),
             ("an intermediate, a critical policy", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY + "certificatePolicies=critical,1.2.3.4\n", "root-P-256", ())], False, False),
+            ("an intermediate of RSA signed again", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ("exponent",))], True, True),
+            ("an intermediate of RSA, its exponent with a needless zero", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ("exponent padded",))], False, False),
             ("an intermediate naming its algorithm otherwise", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-RSA-2048", ("renamed",))], False, False),
             ("an intermediate, no basicConstraints", [("/CN=leaf.test", no_key_ids, None, ()), ("/CN=intermediate.test", "keyUsage=critical,keyCertSign\n", "root-P-256", ())], False, False),
             ("an intermediate of version 1", [("/CN=leaf.test", no_key_ids, None, ()), ("/CN=intermediate.test", None, "root-P-256", ())], False, True),
@@ -2238,9 +2268,16 @@ class OverTls(unittest.TestCase):
                 # A certificate whose signed part names its algorithm with
                 # no parameters, signed with them.
                 renamed = tuple(signing) == ("renamed",)
-                made.certificate(names[depth], subject, extensions, issuer=issuer, signing=("-sha256",) if renamed else signing)
+                # One of RSA with the exponent 65537 signed again, the
+                # exponent written as it was or with a needless zero.
+                exponent = tuple(signing) in (("exponent",), ("exponent padded",))
+                if exponent:
+                    made.key(names[depth], "RSA-2048")
+                made.certificate(names[depth], subject, extensions, key=names[depth] if exponent else None, issuer=issuer, signing=("-sha256",) if renamed else () if exponent else signing)
                 if renamed and issuer is not None:
                     made.rename_algorithm(names[depth], issuer)
+                if exponent and issuer is not None:
+                    made.pad_exponent(names[depth], issuer, signing[0] == "exponent padded")
             made.chain(f"case{n}", *names)
             authority = made.path(f"{certificates[-1][2]}.pem" if certificates[-1][2] else f"{names[0]}.pem")
             to = made.server(f"case{n}")

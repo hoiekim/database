@@ -270,8 +270,10 @@ one that is its own authority):
 - must be signed with RSA (PKCS #1, or PSS with its salt as long as its
   hash) with SHA-256, -384 or -512, ECDSA with SHA-256 or -384, or
   Ed25519, and each key of the chain, the authority's too, must be RSA
-  of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, EC of P-256
-  or P-384 as an uncompressed point, or Ed25519;
+  of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, both
+  numbers written as DER writes them (not negative, no needless leading
+  zero), EC of P-256 or P-384 as an uncompressed point, or Ed25519, and
+  none of the eight eMudhra keys the server's own client distrusts;
 - must be of version 3, the server's not an authority's (CA:TRUE) and
   each intermediate one, with no more intermediates below it than its
   pathLenConstraint allows, and no more than six in all;
@@ -280,13 +282,15 @@ one that is its own authority):
   extendedKeyUsage and the signed certificate timestamps.
 
 Python 3.9 shows the client the server's certificate alone, and asks
-these of it alone: of an intermediate, of how many there are, and of
-the key that signed the server's certificate, it takes what OpenSSL
-takes (an intermediate for Server Gated Cryptography alone, or with a
-critical certificatePolicies, or under a pathLenConstraint that OpenSSL
-does not count it against, seven intermediates or more, an issuer's key
-of P-521, of RSA above 8192 bits or with an exponent above 2^33-1, or of
-EC as a compressed or hybrid point).
+these of it alone: of an intermediate, of how many there are, of the key
+that signed the server's certificate and of the authority, it takes what
+OpenSSL takes (an intermediate for Server Gated Cryptography alone, or
+with a critical certificatePolicies, or under a pathLenConstraint that
+OpenSSL does not count it against, seven intermediates or more, an
+issuer's key of P-521, of RSA above 8192 bits, with an exponent above
+2^33-1 or with a number written with a needless leading zero, or of EC
+as a compressed or hybrid point, or a distrusted key of an intermediate
+or of the authority).
 
 Only the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it
 may hold a private key or other text beside them; a file that cannot be

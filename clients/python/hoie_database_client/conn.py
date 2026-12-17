@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import socket
 import ssl
@@ -277,13 +278,31 @@ _ALGORITHMS: Dict[bytes, str] = {
 #: The keys whose signatures it verifies, each as its AlgorithmIdentifier's
 #: DER, and how long the key itself is: RSA's of 2048 to 8192 bits (the
 #: length its modulus is checked for; its exponent must also be odd, of 3
-#: to 2^33-1), EC's of P-256 and P-384 as uncompressed points (0x04 and as
-#: long as one), and Ed25519's.
+#: to 2^33-1, and both be written as DER writes them), EC's of P-256 and
+#: P-384 as uncompressed points (0x04 and as long as one), and Ed25519's.
 _KEYS: Dict[bytes, Tuple[int, int]] = {
     _identifier("06092a864886f70d0101010500"): (2048, 8192),
     _identifier("06072a8648ce3d020106082a8648ce3d030107"): (65, 65),
     _identifier("06072a8648ce3d020106052b81040022"): (97, 97),
     _identifier("06032b6570"): (32, 32),
+}
+
+#: The keys the server's own client distrusts in any certificate of a
+#: chain, the authority's too (webpki's ``DISTRUSTED_SPKIS``, of eMudhra's
+#: G3 intermediates): the SHA-256 of each one's whole
+#: SubjectPublicKeyInfo.
+_DISTRUSTED = {
+    bytes.fromhex(digest)
+    for digest in (
+        "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+        "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+        "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+        "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+        "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+        "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+        "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+        "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+    )
 }
 
 #: The most intermediates the server's own client takes between the
@@ -318,6 +337,8 @@ class _Certificate:
     key: str
     key_algorithm: bytes
     public_key: bytes
+    #: Its whole SubjectPublicKeyInfo, as its DER.
+    key_info: bytes
     subject_key: Optional[bytes] = None
     #: The authority key identifier's three parts: the issuer's key
     #: identifier, the first directory name among the issuer's names, and
@@ -369,6 +390,7 @@ class _Certificate:
                 key=_oid(der, _element(der, key_algorithm[1])),
                 key_algorithm=der[key_algorithm[0] : key_algorithm[2]],
                 public_key=der[public_key[1] + 1 : public_key[2]],  # past the unused bits' count
+                key_info=der[key[0] : key[2]],
             )
             at = key[2]
             seen: Set[str] = set()
@@ -439,8 +461,9 @@ class _Certificate:
     def key_refused(self) -> bool:
         """Whether its key is one the server's own client verifies no
         signature with, as ring reads keys: not RSA of 2048 to 8192 bits
-        with an odd public exponent of 3 to 2^33-1, EC of P-256 or P-384 as
-        an uncompressed point, or Ed25519."""
+        with an odd public exponent of 3 to 2^33-1, each written as a DER
+        INTEGER that is not negative and has no needless leading zero, EC
+        of P-256 or P-384 as an uncompressed point, or Ed25519."""
         if self.key_algorithm not in _KEYS:
             return True
         least, most = _KEYS[self.key_algorithm]
@@ -450,20 +473,34 @@ class _Certificate:
                 exponent = _element(self.public_key, modulus[2])
             except (IndexError, ValueError):
                 return True
-            size = int.from_bytes(self.public_key[modulus[1] : modulus[2]], "big").bit_length()
-            e = int.from_bytes(self.public_key[exponent[1] : exponent[2]], "big", signed=True)
-            if e % 2 == 0 or not 3 <= e <= 2**33 - 1:
+            n, e = _unsigned(self.public_key, modulus), _unsigned(self.public_key, exponent)
+            if n is None or e is None or e % 2 == 0 or not 3 <= e <= 2**33 - 1:
                 return True
+            size = n.bit_length()
         else:
             size = len(self.public_key)
             if self.key == _EC_KEY and self.public_key[:1] != b"\x04":
                 return True
         return not least <= size <= most
 
+    def distrusted(self) -> bool:
+        """Whether its key is one the server's own client distrusts."""
+        return hashlib.sha256(self.key_info).digest() in _DISTRUSTED
+
     def signs_certificates(self) -> bool:
         """Whether its keyUsage, if it has one, lets its key sign
         certificates (keyCertSign)."""
         return self.key_usage is None or (len(self.key_usage) > 0 and bool(self.key_usage[0] & 0x04))
+
+
+def _unsigned(der: bytes, element: Tuple[int, int, int]) -> Optional[int]:
+    """A DER INTEGER's value, as ring reads one that may not be negative:
+    ``None`` where it is not an INTEGER, is empty, is negative, or starts
+    with a zero that no byte of 0x80 or more follows."""
+    content = der[element[1] : element[2]]
+    if der[element[0]] != 0x02 or not content or content[0] & 0x80 or (content[0] == 0 and len(content) > 1 and not content[1] & 0x80):
+        return None
+    return int.from_bytes(content, "big")
 
 
 def _self_signed(certificate: _Certificate) -> bool:
@@ -547,10 +584,10 @@ def _refused(chain: List[bytes], anchored: bool) -> Optional[str]:
     authority's, and each intermediate one, with no more intermediates
     below it than its pathLenConstraint allows. Of every certificate, the
     authority's too, the key is asked to be one the server's own client
-    verifies signatures with; and a certificate that is its own authority
-    may not constrain names, which OpenSSL would not hold it to. The
-    authority is otherwise taken as it is, as the server's own client
-    takes it."""
+    verifies signatures with, and not one it distrusts; and a certificate
+    that is its own authority may not constrain names, which OpenSSL would
+    not hold it to. The authority is otherwise taken as it is, as the
+    server's own client takes it."""
     below = chain[:-1] if anchored and len(chain) > 1 else chain
     if len(below) - 1 > _MOST_INTERMEDIATES:
         return f"it has {len(below) - 1} intermediates, more than the {_MOST_INTERMEDIATES} the server's own client takes"
@@ -561,6 +598,8 @@ def _refused(chain: List[bytes], anchored: bool) -> Optional[str]:
         at = f"the certificate at depth {depth}"
         if certificate.key_refused():
             return f"{at} has a key the server's own client does not verify with"
+        if certificate.distrusted():
+            return f"{at} has a key the server's own client distrusts"
         if depth >= len(below):
             continue
         if certificate.version != 2:

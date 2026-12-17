@@ -285,6 +285,12 @@ class Urls(unittest.TestCase):
             self.assertEqual(caught.exception.code, ErrorCode.INVALID_REQUEST)
 
 
+def element(tag: int, content: bytes) -> bytes:
+    """A DER element of ``tag`` holding ``content``, of under 64 KiB."""
+    size = len(content)
+    return (bytes([tag, size]) if size < 0x80 else bytes([tag, 0x82]) + size.to_bytes(2, "big")) + content
+
+
 class Certificates(unittest.TestCase):
     """How the client tells a certificate that signed itself, which alone
     may vouch for itself among the authorities of tls_ca."""
@@ -300,6 +306,63 @@ class Certificates(unittest.TestCase):
                 assert read is not None
                 self.assertIs(connection._self_signed(read), own)
         self.assertIsNone(connection._Certificate.read(self.der("server.pem")[:40]))
+
+    @staticmethod
+    def with_key(der: bytes, key_info: bytes) -> bytes:
+        """``der`` with ``key_info`` in place of its SubjectPublicKeyInfo,
+        its signature as it was: the chain check reads signatures, and
+        OpenSSL verifies them."""
+
+        read = connection._Certificate.read(der)
+        assert read is not None
+        signed_part = connection._element(der, connection._element(der, 0)[1])
+        return element(0x30, element(0x30, der[signed_part[1] : signed_part[2]].replace(read.key_info, key_info, 1)) + der[signed_part[2] :])
+
+    # R-O12: a chain in which any certificate, the authority's included,
+    # has a key the server's own client distrusts (webpki's
+    # DISTRUSTED_SPKIS) is refused. Nobody holds those keys, so the chain
+    # is checked as OpenSSL would have shown it.
+    def test_a_chain_with_a_distrusted_key_is_refused(self) -> None:
+        # One of them (eMudhra's EMDVTLSCAG3B), P-384.
+        distrusted = bytes.fromhex(
+            "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e"
+            "3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d44f91e1"
+            "5606b63ccedab468"
+        )
+        chain = [self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")]
+        for der in chain:
+            read = connection._Certificate.read(der)
+            assert read is not None
+            self.assertEqual(self.with_key(der, read.key_info), der)
+        self.assertIsNone(connection._refused(chain, True))
+        for depth in range(len(chain)):
+            with self.subTest(depth=depth):
+                changed = list(chain)
+                changed[depth] = self.with_key(chain[depth], distrusted)
+                self.assertEqual(connection._refused(changed, True), f"the certificate at depth {depth} has a key the server's own client distrusts")
+
+    # R-O12: an RSA key's modulus and exponent are read as ring reads
+    # them, DER INTEGERs that are not negative and start with no needless
+    # zero: the same values written otherwise are refused (the handshake
+    # table shows OpenSSL taking a needless zero in an intermediate's).
+    def test_an_rsa_keys_numbers_are_read_as_ring_reads_them(self) -> None:
+        def key_info(modulus: str, exponent: str) -> bytes:
+            numbers = element(0x30, bytes.fromhex(modulus) + bytes.fromhex(exponent))
+            return element(0x30, bytes.fromhex("300d06092a864886f70d0101010500") + element(0x03, b"\x00" + numbers))
+
+        n = "cd" * 255 + "cb"  # 2048 bits, the top one set
+        chain = [self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")]
+        for case, modulus, exponent, taken in [
+            ("as DER writes them", "0282010100" + n, "0203010001", True),
+            ("the exponent with a needless zero", "0282010100" + n, "020400010001", False),
+            ("the modulus with a needless zero", "028201020000" + n, "0203010001", False),
+            ("the modulus negative, without its zero", "02820100" + n, "0203010001", False),
+            ("an empty exponent", "0282010100" + n, "0200", False),
+            ("the exponent not an INTEGER", "0282010100" + n, "0403010001", False),
+        ]:
+            with self.subTest(case=case):
+                changed = [chain[0], self.with_key(chain[1], key_info(modulus, exponent)), chain[2]]
+                self.assertEqual(connection._refused(changed, True), None if taken else "the certificate at depth 1 has a key the server's own client does not verify with")
 
     def test_the_servers_own_certificate_among_the_authorities_vouches_only_for_itself(self) -> None:
         class Shown:
