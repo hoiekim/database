@@ -152,6 +152,69 @@ enum class TxnKind : std::uint8_t {
     Optimistic = 2,
 };
 
+/// What a role may do to a table: a set of five rights, each a bit.
+/// `Rights::READ | Rights::INSERT`, or `Rights::parse("read, insert")`.
+struct Rights {
+    std::uint8_t bits = 0;
+
+    static const Rights NONE;
+    /// To be told what its rows hold, by any statement.
+    static const Rights READ;
+    /// To add rows.
+    static const Rights INSERT;
+    /// To change rows.
+    static const Rights UPDATE;
+    /// To remove rows.
+    static const Rights DELETE;
+    /// To add and drop its columns and indexes, and to drop it.
+    static const Rights SCHEMA;
+    /// Inserting, updating and deleting: every change to rows.
+    static const Rights WRITE;
+    static const Rights ALL;
+
+    /// The set a byte stands for. A bit that is no right is refused with
+    /// `InvalidRequest`: it may be one a later version gives a meaning to.
+    static Rights from_bits(std::uint8_t bits);
+    /// Reads names separated by commas: the five rights, `write` for the
+    /// three that change rows, `all` for every one. Anything else is
+    /// refused with `InvalidRequest`.
+    static Rights parse(std::string_view text);
+
+    bool empty() const noexcept { return bits == 0; }
+    /// Whether every right of `other` is in this set.
+    bool contains(Rights other) const noexcept { return (bits & other.bits) == other.bits; }
+    /// The names of the rights in the set, in the order of their bits.
+    std::vector<std::string> names() const;
+    /// The names joined by ", ": `read, insert`.
+    std::string to_string() const;
+
+    friend Rights operator|(Rights a, Rights b) noexcept { return Rights{static_cast<std::uint8_t>(a.bits | b.bits)}; }
+    friend bool operator==(Rights a, Rights b) noexcept { return a.bits == b.bits; }
+    friend bool operator!=(Rights a, Rights b) noexcept { return a.bits != b.bits; }
+};
+
+/// A moment of a database's history: what `Admin::recover` restores.
+struct Moment {
+    enum class Kind : std::uint8_t {
+        /// Every commit the archive holds.
+        End = 0,
+        /// Every commit made at or before `micros` since the epoch.
+        Time = 1,
+        /// Every commit up to the one whose record ends at byte `offset`
+        /// of log file `generation`, as `Admin::archive` lists them.
+        Position = 2,
+    };
+    Kind kind = Kind::End;
+    std::int64_t micros = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t offset = 0;
+
+    static Moment end() { return Moment{}; }
+    static Moment time(std::int64_t micros) { return Moment{Kind::Time, micros, 0, 0}; }
+    static Moment time(Timestamp at) { return time(micros_of(at)); }
+    static Moment position(std::uint64_t generation, std::uint64_t offset) { return Moment{Kind::Position, 0, generation, offset}; }
+};
+
 /// Each enumeration's members and their names as the protocol's tables
 /// write them (`json_get`, `is_distinct_from`, `bool_and`).
 extern const std::vector<std::pair<Func, std::string_view>> FUNCTIONS;
@@ -296,9 +359,15 @@ struct Subquery {
     QueryPtr query;
     SubqueryKind kind;
 };
+/// In a prepared statement: the value given for it when it is run, by
+/// its place among them, from 0. Written as 32 bits; checked when it is
+/// made.
+struct Param {
+    std::uint32_t n = 0;
+};
 
 struct Expr {
-    std::variant<Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery> node;
+    std::variant<Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery, Param> node;
 };
 
 struct Select {
@@ -357,7 +426,10 @@ struct Search {
     ExprPtr query;
     bool match_prefix = false;
 };
-using Access = std::variant<Primary, Index, Walk, Search>;
+/// Every row, by primary key, and nothing else: a query that says so
+/// is never read another way, whatever its filter.
+struct Whole {};
+using Access = std::variant<Primary, Index, Walk, Search, Whole>;
 
 struct JoinSpec {
     JoinKind kind;

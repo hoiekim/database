@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "check.hpp"
+#include "hoie/database/codec.hpp"
 #include "hoie/database/embedded.hpp"
 #include "process.hpp"
 
@@ -422,6 +423,81 @@ TEST(serial_begins_a_serial_transaction_on_the_directorys_connection) {
     held.create_table(accounts());
     held.serial([](Transaction& tx) { tx.insert(Insert::into("accounts").set("id", 1).set("balance", 5)); });
     CHECK_EQ(balances(held), std::vector<Value>{5});
+    here.close();
+}
+
+namespace {
+
+/// A connection of the directory that notes, for each call, whether it
+/// carried a prepared statement with its statement ('+'), by its number
+/// alone ('-'), or none ('.').
+class Calls : public Transport {
+public:
+    Calls(std::unique_ptr<Transport> inner, std::string& seen) : inner_(std::move(inner)), seen_(seen) {}
+
+    Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds> timeout) override {
+        codec::Reader r(written.data() + 4, written.size() - 4);
+        r.varint();  // timeout_ms
+        if (r.u8() == 19) {
+            r.varint();  // its number
+            seen_ += r.flag() ? '+' : '-';
+        } else {
+            seen_ += '.';
+        }
+        return inner_->call(written, timeout);
+    }
+
+    void close() noexcept override { inner_->close(); }
+
+private:
+    std::unique_ptr<Transport> inner_;
+    std::string& seen_;
+};
+
+}  // namespace
+
+// The directory keeps no prepared statement for a connection: ten runs of
+// one are ten calls, each carrying the statement, and none is refused.
+TEST(a_prepared_statement_is_handed_to_the_directory_whole_each_time) {
+    Directory d;
+    Embedded here = Embedded::open(d.path);
+    here.database("shop").create_table(accounts());
+    std::string seen;
+    Config config("", 0, "shop");
+    config.pool_size = 1;
+    Client db = Client::connect(config, [&] { return std::make_unique<Calls>(detail::connect(here, "shop"), seen); });
+    Prepared add(Insert::into("accounts").set("id", param(0)).set("balance", 0));
+    seen.clear();
+    for (int id = 1; id <= 10; ++id) db.execute(add, {id});
+    CHECK_EQ(seen, std::string("++++++++++"));
+    CHECK_EQ(balances(db).size(), std::size_t{10});
+    db.close();
+    here.close();
+}
+
+// A client asked for with optimistic_runs takes it: with none, a
+// transaction holds the write lock from its start, and another writer
+// that waits only briefly for it times out.
+TEST(a_client_takes_its_optimistic_runs) {
+    Directory d;
+    Embedded here = Embedded::open(d.path);
+    Embedded::Settings none;
+    none.optimistic_runs = 0;
+    Client db = here.database("shop", none);
+    db.create_table(accounts());
+    db.insert(Insert::into("accounts").set("id", 1).set("balance", 100));
+    Embedded::Settings brief;
+    brief.lock_wait = std::chrono::milliseconds(50);
+    Client other = here.database("shop", brief);
+    int runs = 0;
+    db.transaction([&](Transaction& tx) {
+        ++runs;
+        const std::int64_t before = (*tx.get("accounts", {1}))["balance"].get<std::int64_t>();
+        CODE(LockTimeout, other.exclusive([](Transaction& elsewhere) { elsewhere.update(Update::table("accounts").key({1}).set("balance", 0)); }));
+        tx.update(Update::table("accounts").key({1}).set("balance", before + 1));
+    });
+    CHECK_EQ(runs, 1);
+    CHECK_EQ(balances(db), std::vector<Value>{101});
     here.close();
 }
 

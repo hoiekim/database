@@ -158,15 +158,15 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust and Swift clients'
-alone; the TypeScript, Python, Go, Java, C# and C++ clients take the
-first three settings, and with `tls=on` each trusts what its language
-does: Node its own list of authorities and `NODE_EXTRA_CA_CERTS`, the
-JVM its trusted authorities, and the others the system's. The Swift
-client takes all four, through the system's own TLS: OpenSSL on Linux
-(building it needs OpenSSL's headers), where `tls=on` trusts the
-authorities found as above, and Apple's Network framework on macOS,
-where it trusts those the system's keychains do.
+host and is not encrypted. `tls_cert` is the Rust, Swift and C++
+clients' alone; the TypeScript, Python, Go, Java and C# clients take the
+first three settings, and with `tls=on` each of them and the C++ client
+trusts what its language does: Node its own list of authorities and
+`NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities, and the others
+the system's. The Swift client takes all four, through the system's own
+TLS: OpenSSL on Linux (building it needs OpenSSL's headers), where
+`tls=on` trusts the authorities found as above, and Apple's Network
+framework on macOS, where it trusts those the system's keychains do.
 
 ## Tables
 
@@ -1025,7 +1025,10 @@ nothing, given a client on each with its administrator's password,
 and is what `database move` runs; `admin().hold(name)` is its first
 step by itself; `admin().attach(name, force)` and
 `admin().detach(name)` ask a server of a cluster to have a database
-or to let it go.
+or to let it go. The C++ client has the same, with no feature to turn
+on: `move_database(source, destination, name)`, and `hold`, `attach`
+and `detach` on its `Admin`; the server is still to be built with its
+`cluster` feature.
 
 ## Not here
 

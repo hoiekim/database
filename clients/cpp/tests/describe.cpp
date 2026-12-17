@@ -198,6 +198,7 @@ ast::Access access_from(const Node& d) {
         return w;
     }
     if (kind == "search") return ast::Search{d["index"].text(), exprs_from(d["prefix"]), expr_from(d["query"]), d["match_prefix"].boolean()};
+    if (kind == "whole") return ast::Whole{};
     throw std::runtime_error("access of kind " + kind);
 }
 
@@ -220,6 +221,7 @@ Node access_to(const ast::Access& a) {
                        {"stop", opt_expr_to(w->stop)},
                        {"max_depth", num(w->max_depth)}});
     }
+    if (std::holds_alternative<ast::Whole>(a)) return object({{"kind", Node("whole")}});
     const auto& s = std::get<ast::Search>(a);
     return object({{"kind", Node("search")},
                    {"index", Node(s.index)},
@@ -365,6 +367,7 @@ ast::ExprPtr expr_from(const Node& d) {
     if (kind == "subquery") {
         return make({ast::Subquery{std::make_shared<const ast::QuerySpec>(query_from(d["query"])), named(db::SUBQUERIES, d["subquery"].text())}});
     }
+    if (kind == "param") return make({ast::Param{static_cast<std::uint32_t>(d["n"].integer())}});
     throw std::runtime_error("an expression of kind " + kind);
 }
 
@@ -422,6 +425,8 @@ Node expr_to(const ast::Expr& e) {
                                {"arg", opt_expr_to(n.arg)},
                                {"filter", opt_expr_to(n.filter)},
                                {"distinct", Node(n.distinct)}});
+            } else if constexpr (std::is_same_v<T, ast::Param>) {
+                return object({{"kind", Node("param")}, {"n", num(n.n)}});
             } else {
                 static_assert(std::is_same_v<T, ast::Subquery>);
                 return object({{"kind", Node("subquery")}, {"subquery", Node(name_of(db::SUBQUERIES, n.kind))}, {"query", query_to(*n.query)}});
