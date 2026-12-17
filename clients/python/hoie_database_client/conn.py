@@ -276,14 +276,19 @@ _ALGORITHMS: Dict[bytes, str] = {
 
 #: The keys whose signatures it verifies, each as its AlgorithmIdentifier's
 #: DER, and how long the key itself is: RSA's of 2048 to 8192 bits (the
-#: length its modulus is checked for), EC's of P-256 and P-384 as
-#: uncompressed points (as long as one), and Ed25519's.
+#: length its modulus is checked for; its exponent must also be odd, of 3
+#: to 2^33-1), EC's of P-256 and P-384 as uncompressed points (0x04 and as
+#: long as one), and Ed25519's.
 _KEYS: Dict[bytes, Tuple[int, int]] = {
     _identifier("06092a864886f70d0101010500"): (2048, 8192),
     _identifier("06072a8648ce3d020106082a8648ce3d030107"): (65, 65),
     _identifier("06072a8648ce3d020106052b81040022"): (97, 97),
     _identifier("06032b6570"): (32, 32),
 }
+
+#: The most intermediates the server's own client takes between the
+#: server's certificate and the authority (webpki's ``MAX_SUB_CA_COUNT``).
+_MOST_INTERMEDIATES = 6
 
 #: The extensions read, and the purpose a server's certificate is for.
 _SUBJECT_KEY_ID, _KEY_USAGE, _BASIC_CONSTRAINTS, _NAME_CONSTRAINTS, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE = "2.5.29.14", "2.5.29.15", "2.5.29.19", "2.5.29.30", "2.5.29.35", "2.5.29.37"
@@ -433,19 +438,26 @@ class _Certificate:
 
     def key_refused(self) -> bool:
         """Whether its key is one the server's own client verifies no
-        signature with: not RSA of 2048 to 8192 bits, EC of P-256 or P-384
-        as an uncompressed point, or Ed25519."""
+        signature with, as ring reads keys: not RSA of 2048 to 8192 bits
+        with an odd public exponent of 3 to 2^33-1, EC of P-256 or P-384 as
+        an uncompressed point, or Ed25519."""
         if self.key_algorithm not in _KEYS:
             return True
         least, most = _KEYS[self.key_algorithm]
         if self.key == _RSA_KEY:
             try:
                 modulus = _element(self.public_key, _element(self.public_key, 0)[1])
+                exponent = _element(self.public_key, modulus[2])
             except (IndexError, ValueError):
                 return True
             size = int.from_bytes(self.public_key[modulus[1] : modulus[2]], "big").bit_length()
+            e = int.from_bytes(self.public_key[exponent[1] : exponent[2]], "big", signed=True)
+            if e % 2 == 0 or not 3 <= e <= 2**33 - 1:
+                return True
         else:
             size = len(self.public_key)
+            if self.key == _EC_KEY and self.public_key[:1] != b"\x04":
+                return True
         return not least <= size <= most
 
     def signs_certificates(self) -> bool:
@@ -525,8 +537,9 @@ def _refused(chain: List[bytes], anchored: bool) -> Optional[str]:
     """Why the server's own client would refuse a chain OpenSSL verified,
     if it would: ``chain`` is the server's certificate, each intermediate
     and, where ``anchored``, the authority; a certificate alone that is
-    anchored is its own authority. Asked of each certificate below the
-    authority, the server's among them: version 3; signed with an
+    anchored is its own authority. No more than six intermediates; and
+    asked of each certificate below the authority, the server's among
+    them: version 3; signed with an
     algorithm the server's own client takes (``_ALGORITHMS``); no critical
     extension it does not understand; an extendedKeyUsage, where there is
     one, that names serverAuth itself, where OpenSSL also takes Server
@@ -539,6 +552,8 @@ def _refused(chain: List[bytes], anchored: bool) -> Optional[str]:
     authority is otherwise taken as it is, as the server's own client
     takes it."""
     below = chain[:-1] if anchored and len(chain) > 1 else chain
+    if len(below) - 1 > _MOST_INTERMEDIATES:
+        return f"it has {len(below) - 1} intermediates, more than the {_MOST_INTERMEDIATES} the server's own client takes"
     for depth, der in enumerate(chain):
         certificate = _Certificate.read(der)
         if certificate is None:

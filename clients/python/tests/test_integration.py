@@ -1704,15 +1704,23 @@ class Made:
 
     def key(self, name: str, kind: str = "P-256") -> None:
         """A key in ``name.key``: of the curve ``kind`` (``P-256``,
-        ``P-384``, ``P-521``), of RSA of ``RSA-<bits>``, of RSA-PSS
-        (``RSA-PSS``), of ``ED25519`` or of ``ED448``."""
+        ``P-384``, ``P-521``), its public point written ``compressed`` or
+        ``hybrid`` where that follows (``P-256-hybrid``), of RSA of
+        ``RSA-<bits>``, its public exponent ``<e>`` where ``-e<e>``
+        follows, of RSA-PSS (``RSA-PSS``), of ``ED25519`` or of
+        ``ED448``."""
+        written = None
         if kind.startswith("P-"):
-            how = ["-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{kind}"]
+            curve, _, written = kind[:5], kind[5:6], kind[6:] or None
+            how = ["-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{curve}"]
         elif kind.startswith("RSA-") and kind != "RSA-PSS":
-            how = ["-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{kind[4:]}"]
+            bits, _, exponent = kind[4:].partition("-e")
+            how = ["-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{bits}", *(["-pkeyopt", f"rsa_keygen_pubexp:{exponent}"] if exponent else [])]
         else:
             how = ["-algorithm", kind]
         self.run("genpkey", *how, "-out", f"{name}.key")
+        if written is not None:
+            self.run("ec", "-in", f"{name}.key", "-conv_form", written, "-out", f"{name}.key")
 
     def certificate(self, name: str, subject: str, extensions: Optional[str], key: Optional[str] = None, issuer: Optional[str] = None, serial: Optional[int] = None, days: int = 3650, signing: Sequence[str] = ()) -> None:
         """``name.pem`` for the key ``key`` (a new one, ``name.key``,
@@ -2141,16 +2149,30 @@ class OverTls(unittest.TestCase):
     # whether the authority is tls_ca's or the system's (tls=on): version 3;
     # signed with an algorithm it takes, by a key it takes; no critical
     # extension it does not understand; the server's certificate not an
-    # authority's, each intermediate one, within its pathLenConstraint;
-    # and one that is its own authority constrains no names. Python 3.9
-    # shows the client the server's certificate alone, and takes what only
-    # an intermediate or the issuer's key would show (README).
+    # authority's, each intermediate one, within its pathLenConstraint,
+    # and no more than six of them; keys as ring reads them (an RSA
+    # exponent odd and of 3 to 2^33-1, an EC point uncompressed); and one
+    # that is its own authority constrains no names. The authority itself
+    # is asked its key alone. Python 3.9 shows the client the server's
+    # certificate alone, and takes what only an intermediate, their number
+    # or the issuer's key would show (README); the server serves no
+    # certificate of its own whose key ring would refuse.
     def test_the_chain_is_read_as_the_servers_own_client_reads_it(self) -> None:
         made = Made(self)
-        for kind in ("P-256", "P-384", "P-521", "RSA-2048", "RSA-1024", "RSA-PSS", "ED25519", "ED448"):
+        Shape = Tuple[str, Optional[str], Optional[str], Sequence[str]]
+        kinds = ["P-256", "P-384", "P-521", "P-256-compressed", "P-256-hybrid", "RSA-2048", "RSA-1024", "RSA-2048-e3", "RSA-2048-e8589934591", "RSA-2048-e17179869185", "RSA-PSS", "ED25519", "ED448"]
+        if sys.version_info >= (3, 10):
+            kinds.append("RSA-8200")  # slow to make, and not seen on Python 3.9
+        for kind in kinds:
             made.key(f"root-{kind}", kind)
             made.certificate(f"root-{kind}", f"/CN=root-{kind}.test", AUTHORITY, key=f"root-{kind}")
+        # The authority itself is not asked its signature, version or
+        # extensions.
+        made.certificate("root-SHA-1", "/CN=root-sha1.test", AUTHORITY, signing=("-sha1",))
+        made.certificate("root-version-1", "/CN=root-v1.test", None)
         no_key_ids = LEAF.replace("authorityKeyIdentifier=keyid\n", "")
+        intermediates: List[Shape] = [(f"/CN=intermediate-{n}.test", AUTHORITY, None, ()) for n in range(7)]
+        intermediates[-1] = (intermediates[-1][0], AUTHORITY, "root-P-256", ())
         pss = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:"]
         # Each case: its name; the certificates of the server, the first
         # made as (subject, extensions, issuer, signing options), each
@@ -2162,7 +2184,6 @@ class OverTls(unittest.TestCase):
         # long), the case guards against its taking it. A server's own
         # certificate of version 1, or with a critical extension the
         # server's own client does not understand, is not served at all.
-        Shape = Tuple[str, Optional[str], Optional[str], Sequence[str]]
         cases: List[Tuple[str, List[Shape], bool, bool]] = [
             ("self-signed", [("/CN=self.test", LEAF, None, ())], True, True),
             ("self-signed, constraining names", [("/CN=self.test", LEAF + "nameConstraints=critical,permitted;DNS:.example.test\n", None, ())], False, True),
@@ -2180,6 +2201,14 @@ class OverTls(unittest.TestCase):
             ("P-384 with SHA-256", [("/CN=leaf.test", LEAF, "root-P-384", ("-sha256",))], True, True),
             ("an issuer of P-521", [("/CN=leaf.test", LEAF, "root-P-521", ())], False, False),
             ("an issuer of RSA-1024", [("/CN=leaf.test", LEAF, "root-RSA-1024", ())], False, False),
+            ("an issuer of RSA-8200", [("/CN=leaf.test", LEAF, "root-RSA-8200", ())], False, False),
+            ("an issuer of P-256 as a compressed point", [("/CN=leaf.test", LEAF, "root-P-256-compressed", ())], False, False),
+            ("an issuer of P-256 as a hybrid point", [("/CN=leaf.test", LEAF, "root-P-256-hybrid", ())], False, False),
+            ("an issuer of RSA with the exponent 3", [("/CN=leaf.test", LEAF, "root-RSA-2048-e3", ())], True, True),
+            ("an issuer of RSA with the exponent 2^33-1", [("/CN=leaf.test", LEAF, "root-RSA-2048-e8589934591", ())], True, True),
+            ("an issuer of RSA with the exponent 2^34+1", [("/CN=leaf.test", LEAF, "root-RSA-2048-e17179869185", ())], False, False),
+            ("an authority self-signed with SHA-1", [("/CN=leaf.test", LEAF, "root-SHA-1", ())], True, True),
+            ("an authority of version 1", [("/CN=leaf.test", no_key_ids, "root-version-1", ())], True, True),
             ("an issuer of an RSA-PSS key", [("/CN=leaf.test", LEAF, "root-RSA-PSS", ())], False, True),
             ("an issuer of Ed25519", [("/CN=leaf.test", LEAF, "root-ED25519", ())], True, True),
             ("an issuer of Ed448", [("/CN=leaf.test", LEAF, "root-ED448", ())], False, True),
@@ -2192,6 +2221,8 @@ class OverTls(unittest.TestCase):
             ("an intermediate of version 1", [("/CN=leaf.test", no_key_ids, None, ()), ("/CN=intermediate.test", None, "root-P-256", ())], False, True),
             ("pathLenConstraint 0, one below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], True, True),
             ("pathLenConstraint 0, two below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=below.test", AUTHORITY, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], False, True),
+            ("six intermediates", [("/CN=leaf.test", LEAF, None, ()), *intermediates[1:]], True, True),
+            ("seven intermediates", [("/CN=leaf.test", LEAF, None, ()), *intermediates], False, False),
             ("pathLenConstraint 0, a self-issued one below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], False, False),
         ]
         for n, (case, certificates, taken, seen_on_3_9) in enumerate(cases):
