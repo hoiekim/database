@@ -819,18 +819,8 @@ export class Client extends Db {
     }
     if (!begun) {
       lease.release();
-      // Over a server: an exclusive transaction, begun at once, as
-      // `begin` begins it.
-      const tx = await this.begin();
-      let value: T;
-      try {
-        value = await work(tx);
-      } catch (e) {
-        await tx.abandon();
-        throw e;
-      }
-      await tx.commit();
-      return value;
+      // Over a server: `exclusive`, which begins with work's first statement.
+      return this.exclusive(work);
     }
     lease.held = true;
     const tx = new Transaction(lease);

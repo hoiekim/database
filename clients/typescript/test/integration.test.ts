@@ -1288,6 +1288,29 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual([await balance(db, 1), await balance(db, 2)], [1, 101]);
   });
 
+  test("over a server, serial begins with its first statement, as exclusive does", { skip: serverAlone }, async () => {
+    const [name, db] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    const otherWrites = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([2]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    // Before its first statement it holds nothing: another writer goes before it.
+    const seen = await db.serial(async (tx) => {
+      const before = await otherWrites();
+      await tx.update(setBalance(1, 1));
+      const after = await otherWrites();
+      return [before, after];
+    });
+    assert.deepEqual(seen, [true, false]);
+    assert.equal(await db.serial(async () => "nothing"), "nothing");
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [1, 101]);
+  });
+
   test("a first statement refused before it was sent leaves the transaction to begin with the next", async () => {
     const [, db] = await accounts();
     const walk = Query.table("accounts").ancestors([[1]], "id").maxDepth(-1);
