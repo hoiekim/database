@@ -1401,9 +1401,100 @@ class IntegrationTest {
             }
             DbException unread = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_ca=%2Fnowhere%2Fca.pem"));
             assertTrue(unread.message().matches("TLS cannot be set up: /nowhere/ca\\.pem: .+"), unread::message);
-            DbException empty = refused(ErrorCode.CONNECTION,
-                    url(required, "localhost", "tls_ca=" + quote(TestServer.fixture("server.key"))));
-            assertTrue(empty.message().matches("TLS cannot be set up: .*server\\.key: .+"), empty::message);
+            // A file of no certificate, for either setting.
+            for (String setting : List.of("tls_ca=", "tls_cert=")) {
+                DbException empty = refused(ErrorCode.CONNECTION,
+                        url(required, "localhost", setting + quote(TestServer.fixture("server.key"))));
+                assertEquals("TLS cannot be set up: " + TestServer.fixture("server.key") + " holds no certificate", empty.message());
+            }
+        }
+
+        /**
+         * A server serving one of the fixtures' other certificates, with its
+         * key, where TLS is optional (the helper reaches it in the clear).
+         */
+        TestServer serving(String name) {
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", TestServer.fixture(name + ".pem"),
+                    "DATABASE_TLS_KEY", TestServer.fixture(name + ".key")));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        /** A file of these fixtures' text, one after the other. */
+        String joined(String... fixtures) throws IOException {
+            java.nio.file.Path file = java.nio.file.Files.createTempFile("database-java-tls-", ".pem");
+            later(() -> java.nio.file.Files.deleteIfExists(file));
+            StringBuilder text = new StringBuilder();
+            for (String fixture : fixtures) {
+                text.append(java.nio.file.Files.readString(java.nio.file.Path.of(TestServer.fixture(fixture))));
+            }
+            java.nio.file.Files.writeString(file, text);
+            return file.toString();
+        }
+
+        void assertRefused(TestServer to, String host, String settings) {
+            DbException refused = refused(ErrorCode.CONNECTION, url(to, host, settings));
+            String expected = "the TLS handshake with the database at " + host + ":" + to.port + " failed: ";
+            assertTrue(refused.message().startsWith(expected) && refused.message().length() > expected.length(),
+                    () -> settings + ": " + refused.message());
+        }
+
+        // Rule 17(d): each certificate of tls_ca is taken as the issuer of a
+        // certificate of the server's chain, as the Rust client takes it.
+        @Test
+        void theCertificatesOfAFileAreTakenAsIssuersOfTheServersChain() throws IOException {
+            // The server presents its certificate and the intermediate
+            // authority that signed it; the intermediate alone will do, and
+            // so will the root that signed the intermediate.
+            TestServer chained = serving("intermediate");
+            for (String authority : List.of("intermediate-ca.pem", "chain-ca.pem")) {
+                connect(url(chained, "localhost", "tls_ca=" + quote(TestServer.fixture(authority)))).ping();
+                connect(url(chained, "127.0.0.1", "tls_ca=" + quote(TestServer.fixture(authority)))).ping();
+            }
+            // Another authority will not.
+            assertRefused(chained, "localhost", ca);
+            // A file of only the server's own certificate is no authority,
+            // since that certificate is not its own issuer.
+            DbException own = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_ca=" + quote(TestServer.fixture("server.pem"))));
+            assertTrue(own.message().startsWith("the TLS handshake with the database at localhost:" + required.port + " failed: ")
+                    && own.message().contains("taken only as the issuer"), own::message);
+            // Beside the authority that signed it, it is passed over.
+            connect(url(required, "localhost", "tls_ca=" + quote(joined("server.pem", "ca.pem")))).ping();
+        }
+
+        // Rule 17(d): the name is looked for only among the certificate's
+        // subjectAltName DNS names and addresses, as the Rust client does.
+        @Test
+        void aCertificateIsForTheNamesOfItsSubjectAltNameAlone() {
+            // A certificate whose name is only its common name is for no name.
+            TestServer commonName = serving("common-name");
+            String chain = "tls_ca=" + quote(TestServer.fixture("chain-ca.pem"));
+            assertRefused(commonName, "127.0.0.1", chain + "&tls_name=database.test");
+            assertRefused(commonName, "localhost", chain);
+            // Holding the certificate itself is knowing the server, whatever its name.
+            connect(url(commonName, "127.0.0.1", "tls_cert=" + quote(TestServer.fixture("common-name.pem")) + "&tls_name=database.test"))
+                    .ping();
+            // A wildcard inside a label stands for nothing.
+            TestServer partial = serving("partial-wildcard");
+            for (String name : List.of("db.example.test", "d.example.test")) {
+                assertRefused(partial, "127.0.0.1", chain + "&tls_name=" + name);
+            }
+            // Names are matched without regard to case, and an address only
+            // against the certificate's addresses.
+            connect(url(required, "127.0.0.1", ca + "&tls_name=DataBase.TEST")).ping();
+            assertRefused(required, "127.0.0.1", ca + "&tls_name=127.0.0.2");
+        }
+
+        // Only a PEM file's CERTIFICATE blocks are read: a private key beside
+        // them is passed over, wherever it stands.
+        @Test
+        void aPemFileWithAKeyBesideItsCertificateIsRead() throws IOException {
+            connect(url(required, "localhost", "tls_cert=" + quote(joined("server.pem", "server.key")))).ping();
+            connect(url(required, "localhost", "tls_cert=" + quote(joined("server.key", "server.pem")))).ping();
+            connect(url(required, "localhost", "tls_ca=" + quote(joined("server.key", "ca.pem")))).ping();
+            // The first certificate is the one, after the key.
+            assertRefused(required, "localhost", "tls_cert=" + quote(joined("server.key", "stranger.pem", "server.pem")));
         }
 
         // tls_cert: the server must present exactly this certificate, whose

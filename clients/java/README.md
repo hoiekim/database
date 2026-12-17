@@ -289,7 +289,15 @@ beside any of them, or `tls_ca` beside `tls_cert`, is an invalid URL. A
 client that asks for TLS always verifies the certificate: there is no
 setting that encrypts without verifying, and no falling back to a
 connection in the clear. With `tls_ca` or the system's authorities the
-name the certificate is for is verified too. With `tls_cert` nobody's
+name the certificate is for is verified too, as the Rust client verifies
+it: only against the certificate's subjectAltName DNS names and
+addresses, never its common name, without regard to case, with `*` only
+as a whole leftmost label standing for one label, and never for an
+address. Each certificate of a `tls_ca` file is taken as the issuer of
+one in the server's chain: an intermediate authority alone will do, the
+server's own certificate alone will not unless it is self-signed. Only a
+file's `CERTIFICATE` blocks are read, so a private key beside them is
+passed over; a file with none is refused. With `tls_cert` nobody's
 word is taken for the certificate, and its name and dates are not
 looked at: holding the file is knowing the server, as for a server with
 a certificate of its own making. A server that cannot be verified, or

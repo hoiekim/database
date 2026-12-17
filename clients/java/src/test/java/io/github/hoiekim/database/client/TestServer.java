@@ -205,10 +205,12 @@ final class TestServer implements Target {
 
     /**
      * Over TLS, verified against the fixtures' authority, if the server serves
-     * it and {@code clear} does not say otherwise.
+     * it with the fixtures' certificate and {@code clear} does not say
+     * otherwise. A server given another certificate in its settings is
+     * reached in the clear, so it must serve TLS where it is optional.
      */
     Config config(String database, String password, boolean clear) {
-        Tls secured = tls != null && !clear ? Tls.authority(fixture("ca.pem")) : null;
+        Tls secured = tls != null && !clear && !settings.containsKey("DATABASE_TLS_CERT") ? Tls.authority(fixture("ca.pem")) : null;
         return new Config("127.0.0.1", port)
                 .withDatabase(database)
                 .withPassword(database.isEmpty() ? ADMIN_PASSWORD : password)

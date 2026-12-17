@@ -242,7 +242,7 @@ final class Conn {
                 // Nothing is sent before the server is known to be the
                 // server: the greeting carries the password.
                 String name = config.tls().name() != null ? config.tls().name() : host;
-                return secure(socket, context, name, config.tls().certificate() == null, where, timeout);
+                return secure(socket, context, name, where, timeout);
             }
             return socket;
         } catch (IOException e) {
@@ -314,19 +314,21 @@ final class Conn {
 
     /**
      * The handshake, over a connection just opened. Returns once the
-     * server's certificate is verified, and with {@code checkName} its name;
-     * {@code name} is a name or an address.
+     * server's certificate is verified (with authorities, also that it is
+     * for {@code name}, a name or an address, which the socket is made for).
      */
-    private static Socket secure(Socket plain, SSLContext context, String name, boolean checkName, String where,
+    private static Socket secure(Socket plain, SSLContext context, String name, String where,
             int timeout) throws IOException {
         SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket(plain, name, plain.getPort(), true);
         SSLParameters parameters = socket.getSSLParameters();
         // The server speaks TLS 1.3 and nothing older.
         parameters.setProtocols(new String[] {"TLSv1.3"});
-        // Checks that the certificate is for the name, as well as that an
-        // authority vouches for it. A certificate taken because it is the
-        // one in a file is not asked what it is for.
-        parameters.setEndpointIdentificationAlgorithm(checkName ? "HTTPS" : null);
+        // Java's own check of the name ("HTTPS") also takes the common name
+        // and a wildcard inside a label: the context's trust manager checks
+        // it instead, against the name the socket is made for, as the Rust
+        // client does. A certificate taken because it is the one in a file
+        // is not asked what it is for.
+        parameters.setEndpointIdentificationAlgorithm(null);
         try {
             parameters.setServerNames(List.of(new SNIHostName(name)));
         } catch (IllegalArgumentException e) {

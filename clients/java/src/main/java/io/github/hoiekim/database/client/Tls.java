@@ -1,25 +1,23 @@
 package io.github.hoiekim.database.client;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
-import java.security.KeyStore;
-import java.security.cert.Certificate;
-import java.security.cert.CertificateEncodingException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
+import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
@@ -50,7 +48,11 @@ public final class Tls {
 
     /**
      * Verifies the server against the authorities in a file of PEM
-     * certificates, and no other.
+     * certificates, and no other. Each certificate of the file is taken as
+     * the issuer of a certificate of the server's chain: an intermediate
+     * authority alone will do, but the server's own certificate will not,
+     * unless it is its own issuer. Only the file's CERTIFICATE blocks are
+     * read.
      */
     public static Tls authority(String caFile) {
         return new Tls(Objects.requireNonNull(caFile), null, null);
@@ -72,6 +74,9 @@ public final class Tls {
      * The name the certificate must be for. Without it, the host the client
      * connects to; set it when that is not a name the certificate carries
      * (an address, or a name that only resolves inside a container network).
+     * It is looked for only among the certificate's subjectAltName DNS names
+     * and addresses, never in its common name; {@code *} stands for one
+     * whole leftmost label, and never for an address.
      */
     public Tls name(String name) {
         return new Tls(ca, certificate, Objects.requireNonNull(name));
@@ -98,45 +103,69 @@ public final class Tls {
      * as the server speaks nothing older.
      */
     SSLContext context() {
+        String file = ca != null ? ca : certificate;
         try {
+            TrustManager trust;
             if (certificate != null) {
-                SSLContext context = SSLContext.getInstance("TLSv1.3");
-                context.init(null, new TrustManager[] {new Exactly(certificate, read(certificate).get(0))}, null);
-                return context;
-            }
-            TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            if (ca == null) {
-                trust.init((KeyStore) null);
+                trust = new Exactly(certificate, read(certificate).get(0));
+            } else if (ca == null) {
+                trust = Verifier.system();
             } else {
-                KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
-                store.load(null, null);
-                List<Certificate> certificates = read(ca);
-                int i = 0;
-                for (Certificate certificate : certificates) {
-                    store.setCertificateEntry("authority-" + i++, certificate);
+                CertificateFactory factory = CertificateFactory.getInstance("X.509");
+                List<X509Certificate> authorities = new ArrayList<>();
+                for (byte[] der : read(ca)) {
+                    authorities.add((X509Certificate) factory.generateCertificate(new ByteArrayInputStream(der)));
                 }
-                trust.init(store);
+                trust = Verifier.authorities(ca, authorities);
             }
             SSLContext context = SSLContext.getInstance("TLSv1.3");
-            context.init(null, trust.getTrustManagers(), null);
+            context.init(null, new TrustManager[] {trust}, null);
             return context;
+        } catch (DbException e) {
+            throw e;
         } catch (IOException | GeneralSecurityException | RuntimeException e) {
-            String file = ca != null ? ca : certificate;
             String where = file == null ? "" : file + ": ";
             throw new DbException(ErrorCode.CONNECTION, "TLS cannot be set up: " + where + e);
         }
     }
 
-    /** The certificates of a PEM file, at least one. */
-    private static List<Certificate> read(String file) throws IOException, GeneralSecurityException {
-        Collection<? extends Certificate> certificates;
-        try (InputStream in = Files.newInputStream(Path.of(file))) {
-            certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
+    /**
+     * The certificates of a PEM file, each as its DER bytes, at least one.
+     * Only the file's CERTIFICATE blocks are read, as the Rust client reads
+     * them: a private key or anything else beside them is passed over.
+     */
+    static List<byte[]> read(String file) throws IOException {
+        List<byte[]> certificates = new ArrayList<>();
+        String label = null;
+        StringBuilder body = new StringBuilder();
+        for (String line : new String(Files.readAllBytes(Path.of(file)), StandardCharsets.ISO_8859_1).split("\r|\n", -1)) {
+            if (line.startsWith("-----BEGIN ")) {
+                String rest = line.substring("-----BEGIN ".length()).stripTrailing();
+                if (!rest.endsWith("-----") || rest.endsWith("------")) {
+                    throw new IOException("a PEM block starts badly: " + line);
+                }
+                label = rest.substring(0, rest.length() - "-----".length());
+                body.setLength(0);
+            } else if (label != null && line.startsWith("-----END " + label + "-----")) {
+                if (label.equals("CERTIFICATE")) {
+                    try {
+                        certificates.add(Base64.getMimeDecoder().decode(body.toString()));
+                    } catch (IllegalArgumentException e) {
+                        throw new IOException("a certificate's base64 cannot be read: " + e.getMessage());
+                    }
+                }
+                label = null;
+            } else if (label != null) {
+                body.append(line);
+            }
+        }
+        if (label != null) {
+            throw new IOException("a PEM block has no end: -----END " + label + "-----");
         }
         if (certificates.isEmpty()) {
-            throw new GeneralSecurityException("no certificate in the file");
+            throw new DbException(ErrorCode.CONNECTION, "TLS cannot be set up: " + file + " holds no certificate");
         }
-        return List.copyOf(certificates);
+        return certificates;
     }
 
     /**
@@ -148,9 +177,9 @@ public final class Tls {
         private final String file;
         private final byte[] expected;
 
-        Exactly(String file, Certificate certificate) throws CertificateEncodingException {
+        Exactly(String file, byte[] certificate) {
             this.file = file;
-            this.expected = certificate.getEncoded();
+            this.expected = certificate;
         }
 
         private void check(X509Certificate[] chain) throws CertificateException {
