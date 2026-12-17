@@ -1550,7 +1550,8 @@ class IntegrationTest {
             // the whole batch, and so does one that fails.
             Batch missing = new Batch().add(move(1, -30)).expect(1).add(move(9, 30)).expect(1);
             DbException unmet = code(ErrorCode.UNMET, () -> db.batch(missing));
-            assertTrue(unmet.message().contains("1"), unmet::message);
+            assertTrue(unmet.message().startsWith("statement 2 of the batch affected 0 rows where it had to affect 1: "),
+                    unmet::message);
             code(ErrorCode.UNIQUE_VIOLATION,
                     () -> db.batch(new Batch().add(move(1, -30)).add(Insert.into("accounts").set("id", 3).set("balance", 1))));
             assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));

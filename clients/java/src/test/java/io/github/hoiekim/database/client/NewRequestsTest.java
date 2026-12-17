@@ -542,6 +542,22 @@ class NewRequestsTest {
     }
 
     @Test
+    void aTransactionMadeOverALeaseAlreadyBegunIsExclusiveAndBegunAtOnce() {
+        List<Sent> sent = new ArrayList<>();
+        try (Client db = scripted(sent, request -> request.kind() == Codec.COMMIT ? frames(ok()) : frames(rows(false)))) {
+            Lease lease = db.pool.acquire();
+            try (Transaction tx = new Transaction(lease)) {
+                assertEquals(TxnKind.EXCLUSIVE, tx.kind);
+                assertTrue(tx.hasBegun());
+                tx.query(BY_KEY);
+                tx.commit();
+            }
+            assertEquals(List.of(Codec.QUERY, Codec.COMMIT), sent.stream().map(Sent::kind).toList());
+            assertEquals(1, db.pool.idle().size(), "the connection is given back");
+        }
+    }
+
+    @Test
     void aFirstStatementThatFailedOnTheServerLeavesATransactionToEnd() {
         List<Sent> sent = new ArrayList<>();
         try (Client db = scripted(sent, request -> request.kind() == Codec.BEGIN_WITH ? frames(error(ErrorCode.LOCK_TIMEOUT))

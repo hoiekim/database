@@ -158,13 +158,14 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust client's alone; the
-TypeScript, Python, Go, Java, C# and C++ clients take the first three
-settings, and with `tls=on` each trusts what its language does: Node its
-own list of authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted
-authorities, and the others the system's. The Swift client has no TLS:
-it reads the three settings and refuses them with `Connection`, rather
-than talk in the clear.
+host and is not encrypted. `tls_cert` is the Rust and Java clients'
+alone; the TypeScript, Python, Go, C# and C++ clients take the first
+three settings. With `tls=on` the TypeScript, Python, Go, Java, C# and
+C++ clients each trust what their language does: Node its own list of
+authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities,
+and the others the system's. The Swift client has no TLS: it reads the
+three settings and refuses them with `Connection`, rather than talk in
+the clear.
 
 ## Tables
 
@@ -1016,7 +1017,8 @@ connection, which waits for that: `connect_timeout` should allow for
 it. No query and no transaction reaches two databases, on one server
 or on two.
 
-With the client's `cluster` feature: `move_database(&source,
+With the client's `cluster` feature (the Java client has them without
+one): `move_database(&source,
 &destination, name)` moves a database between two servers that share
 nothing, given a client on each with its administrator's password,
 and is what `database move` runs; `admin().hold(name)` is its first
