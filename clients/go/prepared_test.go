@@ -516,6 +516,42 @@ func TestABatchIsAnsweredStatementByStatementOrByOneError(t *testing.T) {
 	}
 }
 
+// A commit that fails for any reason but a conflict ends Transaction
+// with that error: work is not run again, under the write lock or
+// otherwise, and nothing counts as a conflict.
+func TestACommitThatFailsWithoutAConflictIsNotRunAgain(t *testing.T) {
+	ctx := context.Background()
+	p := &played{answer: func(req []byte, _ int) [][]byte {
+		switch req[0] {
+		case reqCommit:
+			return [][]byte{errorAnswer(CodeUnavailable)}
+		case reqRollback:
+			return [][]byte{okAnswer}
+		}
+		return [][]byte{noRows}
+	}}
+	db := p.client(t)
+	runs := 0
+	err := db.Transaction(ctx, func(tx *Transaction) error {
+		runs++
+		_, err := tx.Execute(ctx, statement7(), 5)
+		return err
+	})
+	if !isCode(err, CodeUnavailable) {
+		t.Fatalf("the transaction ended with %v", err)
+	}
+	if runs != 1 {
+		t.Errorf("work ran %d times", runs)
+	}
+	if got := db.pool.conflicts.Load(); got != 0 {
+		t.Errorf("%d conflicts counted", got)
+	}
+	got := p.requests()
+	if len(got) != 2 || got[1] != commit {
+		t.Errorf("sent %v", got)
+	}
+}
+
 // How a client counts the conflicts of its transactions' first runs, as
 // the Rust client counts them.
 func TestAClientCountsConflictsAsTheRustClientDoes(t *testing.T) {

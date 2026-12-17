@@ -158,13 +158,13 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust client's alone; the
-TypeScript, Python, Go, Java, C# and C++ clients take the first three
-settings, and with `tls=on` each trusts what its language does: Node its
-own list of authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted
-authorities, and the others the system's. The Swift client has no TLS:
-it reads the three settings and refuses them with `Connection`, rather
-than talk in the clear.
+host and is not encrypted. The Go client takes all four settings, as
+the Rust client does; the TypeScript, Python, Java, C# and C++ clients
+take the first three, and with `tls=on` each trusts what its language
+does: Node its own list of authorities and `NODE_EXTRA_CA_CERTS`, the
+JVM its trusted authorities, and the others the system's. The Swift
+client has no TLS: it reads the three settings and refuses them with
+`Connection`, rather than talk in the clear.
 
 ## Tables
 
@@ -1022,7 +1022,10 @@ nothing, given a client on each with its administrator's password,
 and is what `database move` runs; `admin().hold(name)` is its first
 step by itself; `admin().attach(name, force)` and
 `admin().detach(name)` ask a server of a cluster to have a database
-or to let it go.
+or to let it go. The Go client has them with no feature to turn on:
+`database.MoveDatabase(ctx, source, destination, name)`,
+`Admin().Hold(ctx, name)`, `Admin().Attach(ctx, name, force)` and
+`Admin().Detach(ctx, name)`.
 
 ## Not here
 
