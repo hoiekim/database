@@ -1603,7 +1603,7 @@ class IntegrationTest {
 
         /**
          * Runs {@code body} with the JVM pointed at a store holding only the
-         * authority of {@code caPem}, which a client's trust manager reads
+         * certificates of {@code caPem}, which a client's trust manager reads
          * when the client is made: the system's authorities of tls=on.
          */
         void withSystemAuthority(String caPem, Executable body) throws Throwable {
@@ -1612,7 +1612,11 @@ class IntegrationTest {
             java.security.KeyStore store = java.security.KeyStore.getInstance("JKS");
             store.load(null, null);
             try (java.io.InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Path.of(caPem))) {
-                store.setCertificateEntry("ca", java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(in));
+                int n = 0;
+                for (java.security.cert.Certificate certificate : java.security.cert.CertificateFactory.getInstance("X.509")
+                        .generateCertificates(in)) {
+                    store.setCertificateEntry("ca" + n++, certificate);
+                }
             }
             try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file)) {
                 store.store(out, "password".toCharArray());
@@ -1650,6 +1654,27 @@ class IntegrationTest {
             assertRefused(required, "localhost", "tls=on");
         }
 
+        // No certificate is looked up to be revoked, as the Rust client does
+        // not look, unless this Java is told to look, as it is told for its
+        // own trust manager: the fixtures say nowhere to look, so a client
+        // told to look cannot know and refuses.
+        @Test
+        void revocationIsLookedUpOnlyWhereThisJavaIsToldTo() {
+            String told = System.getProperty("com.sun.net.ssl.checkRevocation");
+            try {
+                System.setProperty("com.sun.net.ssl.checkRevocation", "true");
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", ca));
+                assertTrue(refused.message().contains("revocation"), refused::message);
+            } finally {
+                if (told == null) {
+                    System.clearProperty("com.sun.net.ssl.checkRevocation");
+                } else {
+                    System.setProperty("com.sun.net.ssl.checkRevocation", told);
+                }
+            }
+            connect(url(required, "localhost", ca)).ping();
+        }
+
         /** A server serving this certificate and the authorities after it, where TLS is optional. */
         TestServer serving(Pki pki, Pki.Cert certificate, Pki.Cert... chain) throws IOException {
             Pki.Cert[] all = new Pki.Cert[chain.length + 1];
@@ -1673,23 +1698,29 @@ class IntegrationTest {
             assertTrue(refused.message().contains(why), () -> settings + ": " + refused.message());
         }
 
-        // As webpki takes tls_ca: the server's own certificate, which is not
-        // its own issuer, is no authority, also where the server sends the
-        // intermediate that signed it after it, and also where the file
-        // holds it issued again (same subject and key); beside the root or
-        // the intermediate it is passed over.
+        // As webpki takes tls_ca, and the system's authorities of tls=on:
+        // the server's own certificate, which is not its own issuer, is no
+        // authority, also where the server sends the intermediate that
+        // signed it after it, and also where the file holds it issued again
+        // (same subject and key); beside the root or the intermediate it is
+        // passed over.
         @Test
-        void theServersOwnCertificateIsNoAuthorityBesideItsChain() throws IOException {
+        void theServersOwnCertificateIsNoAuthorityBesideItsChain() throws Throwable {
             Pki pki = later(new Pki());
             Pki.Cert root = pki.root("/CN=Root");
             Pki.Cert intermediate = pki.authority("/CN=Intermediate", root);
             Pki.Cert leaf = pki.server("/CN=leaf", intermediate);
             TestServer server = serving(pki, leaf, intermediate);
+            TestServer alone = serving(pki, leaf);
             assertRefused(server, "localhost", authorities(pki, leaf), "taken only as the issuer");
             assertRefused(server, "localhost", authorities(pki, pki.again(leaf, "/CN=leaf", intermediate)));
+            for (TestServer to : List.of(server, alone)) {
+                withSystemAuthority(leaf.pem(), () -> assertRefused(to, "localhost", "tls=on", "taken only as the issuer"));
+            }
             for (Pki.Cert authority : List.of(root, intermediate)) {
                 connect(url(server, "localhost", authorities(pki, leaf, authority))).ping();
                 connect(url(server, "localhost", authorities(pki, authority, leaf))).ping();
+                withSystemAuthority(pki.file(leaf, authority), () -> connect(url(server, "localhost", "tls=on")).ping());
             }
         }
 
@@ -1775,10 +1806,26 @@ class IntegrationTest {
             connect(url(serving(pki, pki.server("/CN=leaf", loopback)), "localhost", authorities(pki, loopback))).ping();
             Pki.Cert notHere = pki.root("/CN=NotHere", "nameConstraints = critical,excluded;IP:127.0.0.1/255.255.255.255");
             assertRefused(serving(pki, pki.server("/CN=leaf", notHere)), "localhost", authorities(pki, notHere), outside);
-            // webpki reads no directoryName constraint, and so allows no name.
-            Pki.Cert directory = pki.root("/CN=Directory", "nameConstraints = critical,permitted;dirName:allowed", "[allowed]",
-                    "CN = leaf");
-            assertRefused(serving(pki, pki.server("/CN=leaf", directory)), "localhost", authorities(pki, directory), outside);
+            // webpki reads no directoryName or URI constraint, and so allows
+            // no name of the form, even the one allowed, and excludes every
+            // one, even one not excluded; every certificate has a
+            // directoryName, its subject.
+            for (String[] constraint : List.of(new String[] {"permitted", "CN = leaf"}, new String[] {"excluded", "CN = other"})) {
+                Pki.Cert directory = pki.root("/CN=Directory", "nameConstraints = critical," + constraint[0] + ";dirName:named",
+                        "[named]", constraint[1]);
+                assertRefused(serving(pki, pki.server("/CN=leaf", directory)), "localhost", authorities(pki, directory), outside);
+            }
+            Pki.Cert uri = pki.root("/CN=Uri", "nameConstraints = critical,excluded;URI:.example.test");
+            connect(url(serving(pki, pki.server("/CN=leaf", uri)), "localhost", authorities(pki, uri))).ping();
+            assertRefused(serving(pki, pki.server("/CN=leaf", uri, "subjectAltName = DNS:localhost,URI:https://db.example.test")),
+                    "localhost", authorities(pki, uri), outside);
+            // A name of a form webpki does not read is refused where its form
+            // is constrained, whatever the constraint; the others are not
+            // held to it.
+            Pki.Cert email = pki.root("/CN=Email", "nameConstraints = critical,permitted;email:example.test");
+            connect(url(serving(pki, pki.server("/CN=leaf", email)), "localhost", authorities(pki, email))).ping();
+            assertRefused(serving(pki, pki.server("/CN=leaf", email, "subjectAltName = DNS:localhost,email:db@example.test")),
+                    "localhost", authorities(pki, email), "not read");
             // An intermediate's constraints hold below it, also where it is
             // itself the authority.
             Pki.Cert root = pki.root("/CN=Root");
@@ -1788,6 +1835,129 @@ class IntegrationTest {
                 TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
                 assertRefused(server, "localhost", authorities(pki, root));
                 assertRefused(server, "localhost", authorities(pki, intermediate), outside);
+            }
+        }
+
+        /**
+         * A chain the server serves (its certificate first), the one
+         * authority given (as tls_ca, and as the system's for tls=on; null
+         * for the server's own, self-signed), and what the refusal says,
+         * or null where the Rust client takes it.
+         */
+        record Chain(String what, Pki.Cert authority, List<Pki.Cert> served, String refused) {}
+
+        // As webpki asks every certificate below the authority, the server's
+        // own included, and a self-signed one that is its own authority
+        // (rustls-webpki 0.103 with rustls's ring provider): each row with
+        // tls_ca and with tls=on. A refusal of "" is the JVM's own.
+        @Test
+        void everyCertificateOfTheChainIsAskedWhatWebpkiAsks() throws Throwable {
+            Pki pki = later(new Pki());
+            Pki rsa = pki.key("RSA", "rsa_keygen_bits:2048");
+            Pki.Cert root = pki.root("/CN=Root");
+            Pki.Cert rsaRoot = rsa.root("/CN=RSA");
+            Pki.Cert p384 = pki.key("EC", "ec_paramgen_curve:P-384").root("/CN=P384");
+            Pki.Cert p521 = pki.key("EC", "ec_paramgen_curve:P-521").root("/CN=P521");
+            Pki.Cert ed25519 = pki.key("ED25519").root("/CN=Ed25519");
+            Pki.Cert rsa1024 = pki.key("RSA", "rsa_keygen_bits:1024").root("/CN=RSA1024");
+            Pki.Cert rsa4096 = pki.key("RSA", "rsa_keygen_bits:4096").root("/CN=RSA4096");
+            Pki.Cert rsa1024Below = pki.key("RSA", "rsa_keygen_bits:1024").authority("/CN=Intermediate", root);
+            String msSgc = "extendedKeyUsage = 1.3.6.1.4.1.311.10.3.3";
+            String nsSgc = "extendedKeyUsage = 2.16.840.1.113730.4.1";
+            Pki.Cert sgcBelow = pki.authority("/CN=Intermediate", root, msSgc);
+            Pki.Cert policiesBelow = pki.authority("/CN=Intermediate", root, "certificatePolicies = critical,1.2.3.4");
+            Pki.Cert noAuthority = pki.server("/CN=Intermediate", root, "keyUsage = critical,keyCertSign");
+            Pki.Cert version1 = pki.version1().authority("/CN=Intermediate", root);
+            // Named as the root, as a root's new key is.
+            Pki.Cert rollover = pki.version1().authority("/CN=Root", root);
+            Pki.Cert noLonger = pki.authority("/CN=PathLen0", root, "basicConstraints = critical,CA:TRUE,pathlen:0");
+            Pki.Cert under = pki.authority("/CN=Intermediate", noLonger);
+            String pss = "rsa_padding_mode:pss";
+            String unsigned = "is signed with";
+            String unkeyed = "a key the Rust client does not take";
+            String critical = "marks critical";
+            String noServer = "without serverAuth";
+            List<Chain> chains = List.of(
+                    // 6b: a self-signed certificate is held to its own nameConstraints.
+                    new Chain("self-signed, own nameConstraints", null, List.of(pki.server("/CN=leaf", null,
+                            "nameConstraints = critical,permitted;DNS:.example.test")), "outside the nameConstraints"),
+                    // 7: Server Gated Cryptography is not serverAuth.
+                    new Chain("server's msSGC", root, List.of(pki.server("/CN=leaf", root, msSgc)), noServer),
+                    new Chain("server's nsSGC", root, List.of(pki.server("/CN=leaf", root, nsSgc)), noServer),
+                    new Chain("intermediate's msSGC", root, List.of(pki.server("/CN=leaf", sgcBelow), sgcBelow), noServer),
+                    new Chain("self-signed nsSGC", null, List.of(pki.server("/CN=leaf", null, nsSgc)), noServer),
+                    // 8: signatures.
+                    new Chain("sha1WithRSA", rsaRoot, List.of(pki.signed("-sha1").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("sha224WithRSA", rsaRoot, List.of(pki.signed("-sha224").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("md5WithRSA", rsaRoot, List.of(pki.signed("-md5").server("/CN=leaf", rsaRoot)), ""),
+                    new Chain("PSS, 20-byte salt", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:20")
+                            .server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("PSS, MGF1 of another hash", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt",
+                            "rsa_pss_saltlen:digest", "-sigopt", "rsa_mgf1_md:sha384").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("ecdsa-with-SHA1", root, List.of(pki.signed("-sha1").server("/CN=leaf", root)), unsigned),
+                    new Chain("ecdsa-with-SHA224", root, List.of(pki.signed("-sha224").server("/CN=leaf", root)), unsigned),
+                    new Chain("ecdsa-with-SHA512", root, List.of(pki.signed("-sha512").server("/CN=leaf", root)), unsigned),
+                    new Chain("self-signed ecdsa-with-SHA1", null, List.of(pki.signed("-sha1").server("/CN=leaf", null)), unsigned),
+                    new Chain("sha256WithRSA", rsaRoot, List.of(pki.signed("-sha256").server("/CN=leaf", rsaRoot)), null),
+                    new Chain("sha512WithRSA", rsaRoot, List.of(pki.signed("-sha512").server("/CN=leaf", rsaRoot)), null),
+                    new Chain("PSS with SHA-256", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:digest")
+                            .server("/CN=leaf", rsaRoot)), null),
+                    new Chain("PSS with SHA-512", rsaRoot, List.of(pki.signed("-sha512", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:digest")
+                            .server("/CN=leaf", rsaRoot)), null),
+                    new Chain("P-256 with SHA-384", root, List.of(pki.signed("-sha384").server("/CN=leaf", root)), null),
+                    new Chain("P-384 with SHA-256", p384, List.of(pki.signed("-sha256").server("/CN=leaf", p384)), null),
+                    new Chain("Ed25519", ed25519, List.of(pki.server("/CN=leaf", ed25519)), null),
+                    // 8: keys, the authority's included.
+                    new Chain("P-521 authority", p521, List.of(pki.signed("-sha256").server("/CN=leaf", p521)), unkeyed),
+                    new Chain("RSA 1024 authority", rsa1024, List.of(pki.signed("-sha256").server("/CN=leaf", rsa1024)), "1024 bits"),
+                    new Chain("RSA 1024 intermediate", root, List.of(pki.signed("-sha256").server("/CN=leaf", rsa1024Below), rsa1024Below),
+                            "1024 bits"),
+                    new Chain("RSA 4096 authority", rsa4096, List.of(pki.signed("-sha256").server("/CN=leaf", rsa4096)), null),
+                    // 9: basicConstraints and version.
+                    new Chain("server's CA:TRUE", root, List.of(pki.server("/CN=leaf", root, "basicConstraints = critical,CA:TRUE")),
+                            "an authority's"),
+                    new Chain("self-signed CA:TRUE", null, List.of(pki.server("/CN=leaf", null, "basicConstraints = critical,CA:TRUE")),
+                            "an authority's"),
+                    new Chain("self-signed CA:FALSE", null, List.of(pki.server("/CN=leaf", null, "basicConstraints = CA:FALSE")), null),
+                    new Chain("intermediate without CA:TRUE", root, List.of(pki.server("/CN=leaf", noAuthority), noAuthority), ""),
+                    new Chain("intermediate of version 1", root, List.of(pki.server("/CN=leaf", version1), version1), ""),
+                    new Chain("self-issued intermediate of version 1", root, List.of(pki.server("/CN=leaf", rollover), rollover),
+                            "of version 1"),
+                    new Chain("below pathlen:0", root, List.of(pki.server("/CN=leaf", under), under, noLonger), ""),
+                    new Chain("pathlen:0 authority", noLonger, List.of(pki.server("/CN=leaf", under), under), null),
+                    // 10: critical extensions. (The server serves no certificate
+                    // of its own of version 1 or with a critical extension
+                    // webpki does not read: it reads its own as webpki does.)
+                    new Chain("intermediate's critical certificatePolicies", root, List.of(pki.server("/CN=leaf", policiesBelow),
+                            policiesBelow), critical),
+                    new Chain("server's critical keyUsage, extendedKeyUsage and subjectAltName", root, List.of(pki.server("/CN=leaf", root,
+                            "keyUsage = critical,digitalSignature", "extendedKeyUsage = critical,serverAuth",
+                            "subjectAltName = critical,DNS:localhost")), null),
+                    new Chain("authority's critical certificatePolicies", policiesBelow, List.of(pki.server("/CN=leaf", policiesBelow)),
+                            null));
+            for (Chain chain : chains) {
+                Pki.Cert authority = chain.authority() != null ? chain.authority() : chain.served().get(0);
+                TestServer server = serving(pki, chain.served().get(0), chain.served().subList(1, chain.served().size())
+                        .toArray(Pki.Cert[]::new));
+                Executable check = () -> {
+                    for (String settings : List.of(authorities(pki, authority), "tls=on")) {
+                        if (chain.refused() == null) {
+                            connect(url(server, "localhost", settings)).ping();
+                        } else {
+                            DbException refused = refused(ErrorCode.CONNECTION, url(server, "localhost", settings));
+                            assertTrue(refused.message().startsWith("the TLS handshake with the database at localhost:")
+                                    && refused.message().contains(chain.refused()), () -> chain.what() + ", " + settings + ": "
+                                            + refused.message());
+                        }
+                    }
+                };
+                withSystemAuthority(authority.pem(), () -> {
+                    try {
+                        check.execute();
+                    } catch (AssertionError | RuntimeException e) {
+                        throw new AssertionError(chain.what() + ": " + e.getMessage(), e);
+                    }
+                });
             }
         }
 

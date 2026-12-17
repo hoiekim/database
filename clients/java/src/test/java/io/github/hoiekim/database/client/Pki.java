@@ -24,15 +24,54 @@ final class Pki implements AutoCloseable {
     record Cert(String pem, String key, X509Certificate certificate) {}
 
     private final Path dir;
-    private int made;
+    /** How many files are made in the directory, shared with the views of {@link #key} and the others. */
+    private final int[] made;
+    /** genpkey's arguments for a new certificate's key. */
+    private final List<String> key;
+    /** The signing command's arguments besides, such as its digest. */
+    private final List<String> signing;
+    /** Whether a certificate is made of version 1, without extensions. */
+    private final boolean version1;
 
     Pki() throws IOException {
-        dir = Files.createTempDirectory("database-java-pki-");
+        this(Files.createTempDirectory("database-java-pki-"), new int[1],
+                List.of("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"), List.of(), false);
+    }
+
+    private Pki(Path dir, int[] made, List<String> key, List<String> signing, boolean version1) {
+        this.dir = dir;
+        this.made = made;
+        this.key = key;
+        this.signing = signing;
+        this.version1 = version1;
+    }
+
+    /**
+     * Makes certificates with keys of these genpkey arguments, in place of
+     * P-256 ones: {@code key("RSA", "rsa_keygen_bits:1024")}.
+     */
+    Pki key(String algorithm, String... options) {
+        List<String> arguments = new ArrayList<>(List.of("-algorithm", algorithm));
+        for (String option : options) {
+            arguments.addAll(List.of("-pkeyopt", option));
+        }
+        return new Pki(dir, made, arguments, signing, version1);
+    }
+
+    /** Signs certificates with these arguments to openssl besides: {@code signed("-sha1")}. */
+    Pki signed(String... arguments) {
+        return new Pki(dir, made, key, List.of(arguments), version1);
+    }
+
+    /** Makes certificates of version 1, which carry no extension. */
+    Pki version1() {
+        return new Pki(dir, made, key, signing, true);
     }
 
     /**
      * An authority: a self-signed certificate with basicConstraints CA:TRUE
-     * and these extensions besides, in openssl's configuration syntax.
+     * (unless the extensions give it) and these extensions besides, in
+     * openssl's configuration syntax.
      */
     Cert root(String subject, String... extensions) throws IOException {
         return make(subject, null, true, extensions);
@@ -66,13 +105,17 @@ final class Pki implements AutoCloseable {
     }
 
     private Cert make(String subject, Cert issuer, Path keyOf, boolean authority, String... extensions) throws IOException {
-        String name = "c" + made++;
+        String name = "c" + made[0]++;
         Path key = keyOf != null ? keyOf : dir.resolve(name + ".key");
         Path pem = dir.resolve(name + ".pem");
         Path config = dir.resolve(name + ".cnf");
         StringBuilder text = new StringBuilder("[req]\ndistinguished_name = dn\n[dn]\n[ext]\n");
         if (authority) {
-            text.append("basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\n");
+            // Unless the extensions give their own (a pathlen).
+            if (Stream.of(extensions).noneMatch(extension -> extension.startsWith("basicConstraints"))) {
+                text.append("basicConstraints = critical,CA:TRUE\n");
+            }
+            text.append("keyUsage = critical,keyCertSign,cRLSign\n");
         }
         boolean named = false;
         for (String extension : extensions) {
@@ -84,18 +127,28 @@ final class Pki implements AutoCloseable {
         }
         Files.writeString(config, text);
         if (keyOf == null) {
-            openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key.toString());
+            List<String> generate = new ArrayList<>(List.of("genpkey"));
+            generate.addAll(this.key);
+            generate.addAll(List.of("-out", key.toString()));
+            openssl(generate.toArray(String[]::new));
         }
-        if (issuer == null) {
-            openssl("req", "-new", "-x509", "-key", key.toString(), "-subj", subject, "-days", "30", "-config", config.toString(),
-                    "-extensions", "ext", "-out", pem.toString());
+        List<String> sign;
+        if (issuer == null && !version1) {
+            sign = new ArrayList<>(List.of("req", "-new", "-x509", "-key", key.toString(), "-subj", subject, "-days", "30", "-config",
+                    config.toString(), "-extensions", "ext"));
         } else {
             Path request = dir.resolve(name + ".csr");
             openssl("req", "-new", "-key", key.toString(), "-subj", subject, "-config", config.toString(), "-out", request.toString());
-            openssl("x509", "-req", "-in", request.toString(), "-CA", issuer.pem(), "-CAkey", issuer.key(), "-set_serial",
-                    String.valueOf(1000 + made), "-days", "30", "-extfile", config.toString(), "-extensions", "ext", "-out",
-                    pem.toString());
+            sign = new ArrayList<>(List.of("x509", "-req", "-in", request.toString(), "-days", "30"));
+            sign.addAll(issuer == null ? List.of("-signkey", key.toString())
+                    : List.of("-CA", issuer.pem(), "-CAkey", issuer.key(), "-set_serial", String.valueOf(1000 + made[0])));
+            if (!version1) {
+                sign.addAll(List.of("-extfile", config.toString(), "-extensions", "ext"));
+            }
         }
+        sign.addAll(signing);
+        sign.addAll(List.of("-out", pem.toString()));
+        openssl(sign.toArray(String[]::new));
         try {
             X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                     .generateCertificate(new ByteArrayInputStream(Files.readAllBytes(pem)));
@@ -107,7 +160,7 @@ final class Pki implements AutoCloseable {
 
     /** A file of these certificates' PEM text, one after the other: a chain to serve, or a file of authorities. */
     String file(Cert... certificates) throws IOException {
-        Path file = dir.resolve("f" + made++ + ".pem");
+        Path file = dir.resolve("f" + made[0]++ + ".pem");
         StringBuilder text = new StringBuilder();
         for (Cert certificate : certificates) {
             text.append(Files.readString(Path.of(certificate.pem())));

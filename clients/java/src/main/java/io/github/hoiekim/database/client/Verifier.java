@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import javax.net.ssl.CertPathTrustManagerParameters;
@@ -33,23 +34,23 @@ import javax.net.ssl.X509TrustManager;
  * does: an authority vouches for it, and it is for the name the client
  * connects by. The JVM's PKIX check says whether an authority vouches, with
  * what webpki (the Rust client's verifier) asks besides of every certificate
- * below the authority: an extendedKeyUsage that names serverAuth where there
- * is one, and the nameConstraints of the authority and of each certificate
- * above. What the certificate is for is then read here, from its
- * subjectAltName alone, as the Rust client reads it, and not as Java's
- * "HTTPS" check does (which also takes the common name and a wildcard inside
- * a label).
+ * below the authority (see {@link #asked}) and the nameConstraints of the
+ * authority and of each certificate above. What the certificate is for is
+ * then read here, from its subjectAltName alone, as the Rust client reads
+ * it, and not as Java's "HTTPS" check does (which also takes the common name
+ * and a wildcard inside a label).
  *
- * <p>The authorities of a file are taken only as issuers of the server's
- * certificate: the server's own certificate in the file is not taken for
- * itself, unless it is its own issuer.
+ * <p>The authorities, a file's or the JVM's, are taken only as issuers of the
+ * server's certificate: the server's own certificate among them is not taken
+ * for itself, unless it is its own issuer.
  */
 final class Verifier extends X509ExtendedTrustManager {
     private final X509ExtendedTrustManager all;
     /** The authorities: the file's, or the JVM's. */
     private final List<X509Certificate> authorities;
-    /** The file's certificates, or none for the JVM's authorities. */
+    /** The authorities again, of which the server's own certificate is dropped (see {@link #over}). */
     private final List<X509Certificate> file;
+    /** Where the authorities are, to say so. */
     private final String path;
 
     /** Against the JVM's authorities. */
@@ -66,7 +67,7 @@ final class Verifier extends X509ExtendedTrustManager {
         if (authorities == null) {
             throw new GeneralSecurityException("this Java has no PKIX trust manager");
         }
-        return new Verifier(pkix(authorities), authorities, List.of(), null);
+        return new Verifier(pkix(authorities), authorities, authorities, "the JVM's trust store");
     }
 
     /** Against the certificates of a file, at least one. */
@@ -91,9 +92,10 @@ final class Verifier extends X509ExtendedTrustManager {
             anchors.add(new TrustAnchor(authority, null));
         }
         PKIXBuilderParameters parameters = new PKIXBuilderParameters(anchors, null);
-        // As the JVM's own trust manager does by default, and the Rust
-        // client: no certificate is looked up to be revoked.
-        parameters.setRevocationEnabled(false);
+        // As the JVM's own trust manager does: no certificate is looked up
+        // to be revoked (nor does the Rust client look), unless this Java
+        // is told to look with -Dcom.sun.net.ssl.checkRevocation=true.
+        parameters.setRevocationEnabled(Boolean.getBoolean("com.sun.net.ssl.checkRevocation"));
         parameters.addCertPathChecker(new Below(List.copyOf(authorities)));
         TrustManagerFactory factory = TrustManagerFactory.getInstance("PKIX");
         factory.init(new CertPathTrustManagerParameters(parameters));
@@ -106,16 +108,16 @@ final class Verifier extends X509ExtendedTrustManager {
     }
 
     /**
-     * The check that takes the file's certificates only as issuers: where
-     * the server's certificate is itself in the file, the others. The JVM
-     * would take a certificate it trusts for itself.
+     * The check that takes the authorities only as issuers: where the
+     * server's certificate is itself among them, the others. The JVM would
+     * take a certificate it trusts for itself.
      */
     X509ExtendedTrustManager over(X509Certificate[] chain) throws CertificateException {
         if (chain == null || chain.length == 0) {
             throw new CertificateException("the server presented no certificate");
         }
         X509Certificate server = chain[0];
-        if (file.isEmpty() || selfIssued(server)) {
+        if (selfIssued(server)) {
             return all;
         }
         byte[] encoded = server.getEncoded();
@@ -170,13 +172,12 @@ final class Verifier extends X509ExtendedTrustManager {
 
     /**
      * What webpki asks of every certificate below the authority that the
-     * JVM's PKIX check does not: that an extendedKeyUsage, where there is
-     * one, names serverAuth (the JVM asks only the server's own, and takes
-     * anyExtendedKeyUsage for it); and that its names are within the
-     * nameConstraints of the authority (which the JVM passes over) and of
-     * every certificate above it. The JVM runs it over the path from the
-     * certificate the authority signed down to the server's; where the
-     * server's certificate is itself the authority, it is not run.
+     * JVM's PKIX check does not: what {@link #asked} asks, of it and of the
+     * authority's key; and that its names are within the nameConstraints of
+     * the authority (which the JVM passes over) and of every certificate
+     * above it. The JVM runs it over the path from the certificate the
+     * authority signed down to the server's; where the server's certificate
+     * is itself the authority, it is not run, and {@link #endEntity} asks.
      */
     static final class Below extends PKIXCertPathChecker {
         private final List<X509Certificate> authorities;
@@ -212,15 +213,17 @@ final class Verifier extends X509ExtendedTrustManager {
                 if (constraints == null) {
                     constraints = new ArrayList<>();
                     // Every authority that could have signed it, if more
-                    // than one: each one's constraints hold.
+                    // than one: each one's key is asked, and each one's
+                    // constraints hold.
                     for (X509Certificate authority : issuersOf(certificate, authorities)) {
+                        key(authority, "the authority " + authority.getSubjectX500Principal().getName());
                         constrains(authority, constraints);
                     }
                 }
                 for (Object[] over : constraints) {
                     within(certificate, (byte[]) over[0], (String) over[1]);
                 }
-                usage(certificate, "the certificate " + certificate.getSubjectX500Principal().getName() + " in the server's chain");
+                asked(certificate, "the certificate " + certificate.getSubjectX500Principal().getName() + " in the server's chain");
                 constrains(certificate, constraints);
             } catch (CertificateException e) {
                 throw new CertPathValidatorException(e.getMessage(), e);
@@ -241,16 +244,19 @@ final class Verifier extends X509ExtendedTrustManager {
 
     /**
      * What webpki asks of the server's own certificate whatever vouched for
-     * it: that it is in its dates, that an extendedKeyUsage, where it has
-     * one, names serverAuth, and, where it is itself an authority's (a
-     * self-signed one, in tls_ca or the JVM's), that its names are within
-     * that authority's nameConstraints. The JVM's PKIX check asks none of
-     * these of a certificate it trusts for itself, and takes
-     * anyExtendedKeyUsage for serverAuth, which webpki does not.
+     * it: that it is in its dates, what {@link #asked} asks, that it is no
+     * authority's (basicConstraints CA:TRUE), and, where it is itself an
+     * authority (a self-signed one, in tls_ca or the JVM's), that its names
+     * are within its own nameConstraints. The JVM's PKIX check asks none of
+     * these of a certificate it trusts for itself, and not all of them of
+     * one it does not.
      */
     void endEntity(X509Certificate server) throws CertificateException {
         server.checkValidity();
-        usage(server, "the server's certificate");
+        asked(server, "the server's certificate");
+        if (server.getBasicConstraints() != -1) {
+            throw new CertificateException("the server's certificate is an authority's (basicConstraints CA:TRUE), not a server's");
+        }
         if (selfIssued(server)) {
             for (X509Certificate authority : issuersOf(server, authorities)) {
                 List<Object[]> constraints = new ArrayList<>();
@@ -291,6 +297,108 @@ final class Verifier extends X509ExtendedTrustManager {
         }
         throw new CertificateException(which + " is not for a TLS server: its extendedKeyUsage is "
                 + String.join(", ", named) + ", without serverAuth (" + SERVER_AUTH + ")");
+    }
+
+    /** The extensions webpki reads, the only ones it takes marked critical. */
+    private static final Set<String> READ = Set.of("2.5.29.15", "2.5.29.17", "2.5.29.19", NAME_CONSTRAINTS, "2.5.29.31",
+            EXTENDED_KEY_USAGE);
+
+    /**
+     * The signature algorithms webpki takes with rustls's ring provider, as
+     * the content of their AlgorithmIdentifier is written, byte for byte
+     * (rustls-pki-types' alg_id): RSA PKCS#1 with SHA-256, -384 or -512
+     * (with NULL parameters or none), RSASSA-PSS with SHA-256, -384 or -512
+     * (MGF1 of the same hash, a salt as long as the hash), ECDSA with
+     * SHA-256 or -384, and Ed25519.
+     */
+    private static final Set<String> SIGNATURES = Set.of(
+            "06092a864886f70d01010b0500", "06092a864886f70d01010c0500", "06092a864886f70d01010d0500",
+            "06092a864886f70d01010b", "06092a864886f70d01010c", "06092a864886f70d01010d",
+            "06092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+            "06092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+            "06092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+            "06082a8648ce3d040302", "06082a8648ce3d040303", "06032b6570");
+    /** RSA's key, as its AlgorithmIdentifier's content is written. */
+    private static final String RSA = "06092a864886f70d0101010500";
+    /** The other keys webpki takes, so written: EC on P-256 or P-384, and Ed25519. */
+    private static final Set<String> KEYS = Set.of(RSA, "06072a8648ce3d020106082a8648ce3d030107", "06072a8648ce3d020106052b81040022",
+            "06032b6570");
+
+    /**
+     * What webpki asks of every certificate below the authority, the
+     * server's own included, and of a self-signed one that is its own
+     * authority, that the JVM's PKIX check asks of none or not as webpki
+     * does: that it is of version 3; that it marks critical no extension
+     * but those webpki reads; that an extendedKeyUsage, where it has one,
+     * names serverAuth itself ({@link #usage}); that it is signed by an
+     * algorithm webpki takes; and that its key is one webpki takes
+     * ({@link #key}). The JVM takes version 1, any critical extension it
+     * reads itself (certificatePolicies), Server Gated Cryptography and
+     * anyExtendedKeyUsage for serverAuth, SHA-1 and other digests under an
+     * authority of one's own, and RSA keys of 1024 bits and EC keys on other
+     * curves.
+     */
+    static void asked(X509Certificate certificate, String which) throws CertificateException {
+        if (certificate.getVersion() != 3) {
+            throw new CertificateException(which + " is of version " + certificate.getVersion() + ": only version 3 is taken");
+        }
+        Set<String> critical = certificate.getCriticalExtensionOIDs();
+        if (critical != null) {
+            for (String extension : critical) {
+                if (!READ.contains(extension)) {
+                    throw new CertificateException(which + " marks critical an extension the Rust client does not read: " + extension);
+                }
+            }
+        }
+        usage(certificate, which);
+        if (!SIGNATURES.contains(HexFormat.of().formatHex(algorithms(certificate)[0]))) {
+            throw new CertificateException(which + " is signed with " + certificate.getSigAlgName()
+                    + (certificate.getSigAlgOID().equals("1.2.840.113549.1.1.10") ? " of parameters" : "")
+                    + " the Rust client does not take");
+        }
+        key(certificate, which);
+    }
+
+    /**
+     * That a certificate's key is one webpki takes, to verify a signature
+     * with: RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519.
+     */
+    private static void key(X509Certificate certificate, String which) throws CertificateException {
+        String algorithm = HexFormat.of().formatHex(algorithms(certificate)[1]);
+        java.security.PublicKey key = certificate.getPublicKey();
+        if (!KEYS.contains(algorithm)) {
+            String curve = key instanceof java.security.interfaces.ECPublicKey ec ? " on " + ec.getParams() : "";
+            throw new CertificateException(which + " has a key the Rust client does not take: " + key.getAlgorithm() + curve);
+        }
+        if (algorithm.equals(RSA) && key instanceof java.security.interfaces.RSAPublicKey rsa
+                && (rsa.getModulus().bitLength() < 2048 || rsa.getModulus().bitLength() > 8192)) {
+            throw new CertificateException(which + " has an RSA key of " + rsa.getModulus().bitLength()
+                    + " bits: the Rust client takes 2048 to 8192");
+        }
+    }
+
+    /**
+     * A certificate's signatureAlgorithm and the algorithm of its
+     * subjectPublicKeyInfo, each the content of its AlgorithmIdentifier as
+     * the certificate writes it.
+     */
+    private static byte[][] algorithms(X509Certificate certificate) throws CertificateException {
+        byte[] der = certificate.getEncoded();
+        String what = "encoding";
+        int[] whole = element(der, 0, der.length, 0x30, what);
+        int[] tbs = element(der, whole[0], whole[1], 0x30, what);
+        int[] signature = element(der, tbs[1], whole[1], 0x30, what);
+        int at = tbs[0];
+        if ((der[at] & 0xff) == 0xa0) {
+            at = element(der, at, tbs[1], 0xa0, what)[1];
+        }
+        // serialNumber, signature, issuer, validity, subject
+        for (int i = 0; i < 5; i++) {
+            at = element(der, at, tbs[1], -1, what)[1];
+        }
+        int[] info = element(der, at, tbs[1], 0x30, what);
+        int[] key = element(der, info[0], info[1], 0x30, what);
+        return new byte[][] {Arrays.copyOfRange(der, signature[0], signature[1]), Arrays.copyOfRange(der, key[0], key[1])};
     }
 
     /** An OBJECT IDENTIFIER's content, in dotted form. */
@@ -639,9 +747,11 @@ final class Verifier extends X509ExtendedTrustManager {
     /**
      * webpki's presented_id_matches_reference_id for a name constraint
      * (src/subject_name/dns_name.rs): whether a presented DNS name is within
-     * a dNSName subtree. A wildcard is not taken as within an allowed
-     * subtree, and is taken as within an excluded one where any name it
-     * stands for would be.
+     * a dNSName subtree. For an allowed subtree a wildcard is read as
+     * written, standing for no name: {@code *.www.example.com} is within
+     * {@code www.example.com}, since every name it stands for is, and
+     * {@code *.example.com} is not. For an excluded subtree it is within
+     * where any name it stands for would be.
      */
     static boolean dnsWithin(byte[] presented, byte[] constraint, boolean allowing) throws CertificateException {
         if (!validDnsId(presented, IdRole.PRESENTED, true)) {

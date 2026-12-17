@@ -293,15 +293,27 @@ name the certificate is for is verified too, as the Rust client verifies
 it: only against the certificate's subjectAltName DNS names and
 addresses, never its common name, without regard to case, with `*` only
 as a whole leftmost label standing for one label, and never for an
-address. Each certificate of a `tls_ca` file is taken as the issuer of
-one in the server's chain: an intermediate authority alone will do, the
-server's own certificate alone will not unless it is self-signed. Even
-a self-signed one must be within its dates and, if it names its uses
-(extendedKeyUsage), name serverAuth, as every server certificate must
-with `tls_ca` or the system's authorities; so must every intermediate
-authority below the one trusted, and every certificate's names must be
-within the nameConstraints of the trusted authority and of those above
-it, as the Rust client enforces them. Only a
+address. Each certificate of a `tls_ca` file, or of the JVM's trusted
+authorities, is taken as the issuer of one in the server's chain: an
+intermediate authority alone will do, the server's own certificate alone
+will not unless it is self-signed. Every certificate below the trusted
+authority, the server's own included (a self-signed one is both), is
+then asked what the Rust client asks, where the JVM asks less: to be
+within its dates and of version 3; to mark critical no extension but
+keyUsage, subjectAltName, basicConstraints, nameConstraints,
+cRLDistributionPoints and extendedKeyUsage; if it names its uses
+(extendedKeyUsage), to name serverAuth itself, not anyExtendedKeyUsage
+or Server Gated Cryptography; to be signed with RSA (PKCS#1, or PSS as
+the Rust client encodes it) over SHA-256, -384 or -512, ECDSA over
+SHA-256 or -384, or Ed25519, by a key, the trusted authority's included,
+of RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519; to be an
+authority (basicConstraints CA:TRUE, within the pathLenConstraint of
+any intermediate above it) unless it is the server's own, and not to be
+one if it is;
+and to have names within the nameConstraints of the trusted authority
+and of every certificate above it. No certificate is looked up to be
+revoked, as the Rust client does not look, unless this Java is told to
+with `-Dcom.sun.net.ssl.checkRevocation=true`. Only a
 file's `CERTIFICATE` blocks are read, so a private key beside them is
 passed over; a file with none is refused. With `tls_cert` nobody's
 word is taken for the certificate, and its name and dates are not
@@ -471,7 +483,8 @@ mvn verify
   move that fails at each step.
 - `IntegrationTest`: every kind of request against a real server, in the
   clear, under TLS with the certificates of `protocol/fixtures/tls` and
-  over a Unix domain socket; roles made, granted and connected as; a
+  with ones `Pki` makes as each test runs, by `openssl` (3.x) on the
+  `PATH`, and over a Unix domain socket; roles made, granted and connected as; a
   server with an archive; and holding, moving, letting go of and asking
   for databases on servers started with a cluster of their own. Skipped
   if no server binary is found; `DATABASE_BIN` names one, and the tests
