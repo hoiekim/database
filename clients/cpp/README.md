@@ -301,10 +301,11 @@ certificate is of version 3, signed with RSA (PKCS#1 or PSS) and
 SHA-256, -384 or -512, with ECDSA and SHA-256 or -384, or with Ed25519,
 and has no critical extension but key usage, subject alternative name,
 basic and name constraints, CRL distribution points and extended key
-usage; every key in the chain is RSA of 2048 to 8192 bits, ECDSA on P-256
-or P-384, or Ed25519; the server's certificate is no authority, and each
-between it and the one trusted is one, by its basic constraints, within
-its path length; and the names an authority is limited to, the file's
+usage; every key in the chain is RSA of 2048 to 8192 bits with an odd
+public exponent of 3 to 2^33 - 1, ECDSA on P-256 or P-384 with its point
+uncompressed, or Ed25519; the server's certificate is no authority, and
+each between it and the one trusted is one, by its basic constraints,
+within its path length, and there are at most six of them; and the names an authority is limited to, the file's
 own included, hold below it. A certificate that is its own issuer and
 limits names is refused, as OpenSSL does not hold it to its own limits.
 With no name for the certificate (no host, the

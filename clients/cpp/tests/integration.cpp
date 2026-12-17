@@ -2635,6 +2635,89 @@ Chain own(const Extensions& extensions, const std::function<void(X509*)>& more =
     return chain;
 }
 
+/// Its key's EC point written compressed (0x02 or 0x03, then x alone), as
+/// OpenSSL reads it and ring does not: the key is the same.
+void compressed(X509* x) {
+    X509_PUBKEY* key = X509_get_X509_PUBKEY(x);
+    const unsigned char* point = nullptr;
+    int length = 0;
+    X509_ALGOR* algorithm = nullptr;
+    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, &point, &length, &algorithm, key) != 1 || length < 3 || point[0] != 0x04) {
+        check::fail("no uncompressed point to compress");
+    }
+    const int half = (length - 1) / 2;
+    int type = 0;
+    const void* curve = nullptr;
+    X509_ALGOR_get0(nullptr, &type, &curve, algorithm);
+    auto* shorter = static_cast<unsigned char*>(OPENSSL_malloc(static_cast<std::size_t>(half) + 1));
+    if (shorter == nullptr || type != V_ASN1_OBJECT) check::fail("cannot compress the point");
+    shorter[0] = (point[length - 1] & 1) != 0 ? 0x03 : 0x02;
+    std::memcpy(shorter + 1, point + 1, static_cast<std::size_t>(half));
+    if (X509_PUBKEY_set0_param(key, OBJ_nid2obj(NID_X9_62_id_ecPublicKey), V_ASN1_OBJECT,
+                               OBJ_nid2obj(OBJ_obj2nid(static_cast<const ASN1_OBJECT*>(curve))), shorter, half + 1) != 1) {
+        check::fail("cannot compress the point");
+    }
+}
+
+/// A new RSA key of `bits` with the public exponent `exponent`.
+Key rsa_key(int bits, std::uint64_t exponent) {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    std::unique_ptr<BIGNUM, decltype(&BN_free)> e(BN_new(), &BN_free);
+    EVP_PKEY* key = nullptr;
+    if (!ctx || !e || BN_set_word(e.get(), static_cast<BN_ULONG>(exponent)) != 1 || EVP_PKEY_keygen_init(ctx.get()) != 1 ||
+        EVP_PKEY_CTX_set_rsa_keygen_bits(ctx.get(), bits) != 1) {
+        check::fail("cannot make a key");
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    if (EVP_PKEY_CTX_set1_rsa_keygen_pubexp(ctx.get(), e.get()) != 1) check::fail("cannot make a key");
+#else
+    if (EVP_PKEY_CTX_set_rsa_keygen_pubexp(ctx.get(), e.get()) != 1) check::fail("cannot make a key");
+    e.release();  // the context's now
+#endif
+    if (EVP_PKEY_keygen(ctx.get(), &key) != 1) check::fail("cannot make a key");
+    return Key(key, &EVP_PKEY_free);
+}
+
+/// A key of RSA above 8192 bits, made once in a run, as making it is slow.
+Key rsa_8200() {
+    static Key key = new_key(EVP_PKEY_RSA, 8200);
+    if (EVP_PKEY_up_ref(key.get()) != 1) check::fail("cannot share a key");
+    return Key(key.get(), &EVP_PKEY_free);
+}
+
+/// The server's certificate issued by a trusted root of `root_key`, made
+/// with `root_extensions` and `root_more` and signed by itself
+/// `root_again` if given.
+Chain under(Key root_key, const Extensions& root_extensions, const std::function<void(X509*)>& root_more, const Again& root_again = {}) {
+    Chain chain;
+    chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, root_extensions, -3600, 30 * DAY, root_more));
+    if (root_again) root_again(chain.trusted[0].get(), root_key.get());
+    chain.key = new_key();
+    chain.served.push_back(make(chain.key.get(), "server", chain.trusted[0].get(), root_key.get(), SERVER));
+    return chain;
+}
+
+/// The server's certificate below `count` intermediate authorities, each
+/// issued by the one above it, the first by a trusted root.
+Chain below(int count) {
+    Chain chain;
+    Key root_key = new_key();
+    chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, AUTHORITY));
+    std::vector<Certificate> middles;
+    Key above = std::move(root_key);
+    X509* issuer = chain.trusted[0].get();
+    for (int i = 0; i < count; ++i) {
+        Key middle_key = new_key();
+        middles.push_back(make(middle_key.get(), "test intermediate " + std::to_string(i), issuer, above.get(), AUTHORITY));
+        issuer = middles.back().get();
+        above = std::move(middle_key);
+    }
+    chain.key = new_key();
+    chain.served.push_back(make(chain.key.get(), "server", issuer, above.get(), SERVER));
+    for (auto middle = middles.rbegin(); middle != middles.rend(); ++middle) chain.served.push_back(std::move(*middle));
+    return chain;
+}
+
 /// Writes the certificates to a new file, in order, and says where.
 std::string write_all(const std::string& path, const std::vector<Certificate>& certificates) {
     std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
@@ -2650,10 +2733,13 @@ std::string write_all(const std::string& path, const std::vector<Certificate>& c
 // below the trusted authority, every certificate is version 3, is signed
 // by one of the algorithms it verifies, has no critical extension it does
 // not read, and the server's is no authority while every one between is
-// one, within its path length; every key is one it verifies with; and a
-// certificate that is its own issuer is held to no name constraints of
-// its own (webpki holds it to them, OpenSSL does not: the client refuses
-// it). Where OpenSSL already refuses, the row guards it.
+// one, within its path length, and there are at most six of them; every
+// key is one it verifies with, as ring reads it (an EC point
+// uncompressed, an RSA exponent odd and of 3 to 2^33 - 1, RSA of at most
+// 8192 bits); the trusted root itself is not asked its signature, version
+// or extensions; and a certificate that is its own issuer is held to no
+// name constraints of its own (webpki holds it to them, OpenSSL does not:
+// the client refuses it). Where OpenSSL already refuses, the row guards it.
 TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
     if (!built_with_tls()) check::skip("this build of the client has no TLS");
     const std::string dir = harness::temp_dir();
@@ -2662,8 +2748,9 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         std::function<Chain()> chain;
         bool taken;
         // Served by OpenSSL, as the database server will not serve as its
-        // own a certificate webpki cannot read (of version 1, or with a
-        // critical extension it does not read).
+        // own a certificate webpki cannot read (of version 1, with a
+        // critical extension it does not read, or with its key's point
+        // compressed).
         bool by_openssl = false;
     };
     const Case cases[] = {
@@ -2677,6 +2764,7 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         {"server-ecdsa-sha384", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha384)); }, true},
         {"server-ecdsa-sha512", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha512)); }, false},
         {"server-key-ed25519", [] { return issued(new_key(), SERVER, {}, {}, new_key(EVP_PKEY_ED25519, 0)); }, true},
+        {"server-compressed", [] { return issued(new_key(), SERVER, compressed); }, false, true},
         // The key of the root that signed it.
         {"root-rsa-2048", [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER); }, true},
         {"root-rsa-2048-sha512", [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER, {}, with_digest(EVP_sha512)); }, true},
@@ -2689,12 +2777,23 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         {"root-p384-sha256", [] { return issued(new_key(EVP_PKEY_EC, NID_secp384r1), SERVER); }, true},
         {"root-p521", [] { return issued(new_key(EVP_PKEY_EC, NID_secp521r1), SERVER); }, false},
         {"root-ed25519", [] { return issued(new_key(EVP_PKEY_ED25519, 0), SERVER); }, true},
+        {"root-rsa-8200", [] { return issued(rsa_8200(), SERVER); }, false},
+        {"root-rsa-exponent-2^33-1", [] { return issued(rsa_key(2048, (std::uint64_t{1} << 33) - 1), SERVER); }, true},
+        {"root-rsa-exponent-2^33+1", [] { return issued(rsa_key(2048, (std::uint64_t{1} << 33) + 1), SERVER); }, false},
+        {"root-p256-compressed", [] { return under(new_key(), AUTHORITY, compressed); }, false},
+        {"root-p384-compressed", [] { return under(new_key(EVP_PKEY_EC, NID_secp384r1), AUTHORITY, compressed); }, false},
+        // The root itself is not asked its signature, version or extensions.
+        {"root-sha1", [] { return under(new_key(EVP_PKEY_RSA, 2048), AUTHORITY, {}, with_digest(EVP_sha1)); }, true},
+        {"root-version-1", [] { return under(new_key(), {}, version_1); }, true},
         // An intermediate authority between the server's and the root.
         {"intermediate-version-1", [] { return through(Extensions{}, version_1); }, false},
         {"intermediate-key-usage-alone", [] { return through({{NID_key_usage, "critical,keyCertSign,cRLSign"}}); }, false},
         {"intermediate-critical-policies", [] { return through(plus(AUTHORITY, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false},
         {"intermediate-ecdsa-sha512", [] { return through(AUTHORITY, {}, with_digest(EVP_sha512)); }, false},
         {"intermediate-p521", [] { return through(AUTHORITY, {}, {}, new_key(EVP_PKEY_EC, NID_secp521r1)); }, false},
+        {"intermediate-compressed", [] { return through(AUTHORITY, compressed); }, false},
+        {"six-intermediates", [] { return below(6); }, true},
+        {"seven-intermediates", [] { return below(7); }, false},
         {"intermediate-path-length-0",
          [] { return through({{NID_basic_constraints, "critical,CA:TRUE,pathlen:0"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}}); },
          true},

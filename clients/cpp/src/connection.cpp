@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -743,13 +744,33 @@ bool signature_rust_takes(X509* certificate) {
     return std::any_of(std::begin(taken), std::end(taken), [&](const char* one) { return id == one; });
 }
 
-/// Whether the Rust client verifies a signature with a certificate's key:
-/// RSA (rsaEncryption) of 2048 to 8192 bits, ECDSA on P-256 or P-384 (by
-/// a named curve), or Ed25519.
+/// The public exponent of an RSA key as it is encoded (an RSAPublicKey:
+/// the modulus, then the exponent), or 0 if it is not one of 64 bits or
+/// fewer and positive.
+std::uint64_t exponent_of(const unsigned char* key, int length) {
+    STACK_OF(ASN1_TYPE)* parts = d2i_ASN1_SEQUENCE_ANY(nullptr, &key, length);
+    std::uint64_t exponent = 0;
+    if (parts != nullptr && sk_ASN1_TYPE_num(parts) == 2) {
+        const ASN1_TYPE* part = sk_ASN1_TYPE_value(parts, 1);
+        if (part->type != V_ASN1_INTEGER || ASN1_INTEGER_get_uint64(&exponent, part->value.integer) != 1) {
+            exponent = 0;
+        }
+    }
+    sk_ASN1_TYPE_pop_free(parts, ASN1_TYPE_free);
+    ERR_clear_error();
+    return exponent;
+}
+
+/// Whether the Rust client verifies a signature with a certificate's key,
+/// as ring reads it: RSA (rsaEncryption) of 2048 to 8192 bits with an odd
+/// public exponent of 3 to 2^33 - 1, ECDSA on P-256 or P-384 (by a named
+/// curve) with its point uncompressed, or Ed25519.
 bool key_rust_takes(X509* certificate) {
     X509_ALGOR* algorithm = nullptr;
+    const unsigned char* point = nullptr;
+    int length = 0;
     X509_PUBKEY* key = X509_get_X509_PUBKEY(certificate);
-    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, nullptr, nullptr, &algorithm, key) != 1) {
+    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, &point, &length, &algorithm, key) != 1) {
         return false;
     }
     const std::string id = algorithm_of(algorithm);
@@ -757,9 +778,18 @@ bool key_rust_takes(X509* certificate) {
         EVP_PKEY* rsa = X509_get0_pubkey(certificate);
         const int bits = rsa != nullptr ? EVP_PKEY_bits(rsa) : 0;
         ERR_clear_error();
-        return bits >= 2048 && bits <= 8192;
+        const std::uint64_t exponent = exponent_of(point, length);
+        return bits >= 2048 && bits <= 8192 && exponent % 2 == 1 && exponent >= 3 && exponent <= (std::uint64_t{1} << 33) - 1;
     }
-    return id == "06072a8648ce3d020106082a8648ce3d030107" || id == "06072a8648ce3d020106052b81040022" || id == "06032b6570";
+    // An EC point: 0x04, then both coordinates in full.
+    const bool uncompressed = length > 0 && point[0] == 0x04;
+    if (id == "06072a8648ce3d020106082a8648ce3d030107") {
+        return uncompressed && length == 65;
+    }
+    if (id == "06072a8648ce3d020106052b81040022") {
+        return uncompressed && length == 97;
+    }
+    return id == "06032b6570";
 }
 
 /// Whether every critical extension of a certificate is one the Rust
@@ -798,6 +828,11 @@ int as_rust_reads(STACK_OF(X509)* chain) {
     const int length = chain != nullptr ? sk_X509_num(chain) : 0;
     if (length == 0) {
         return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    }
+    // At most six authorities between the server's certificate and the
+    // one trusted, as webpki goes no further.
+    if (length > 8) {
+        return X509_V_ERR_CERT_CHAIN_TOO_LONG;
     }
     const int below = length > 1 ? length - 1 : 1;
     if (length == 1) {
