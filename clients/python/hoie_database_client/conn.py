@@ -77,7 +77,13 @@ def _whole(text: str, most: int) -> Optional[int]:
     anything else."""
     if not _WHOLE.fullmatch(text):
         return None
-    n = int(text)
+    # Counted before it is read: Python reads no more than a few thousand
+    # digits (a ValueError past them), and a number of more digits than
+    # ``most`` has is larger than it, however many zeros lead it.
+    digits = text.lstrip("+").lstrip("0") or "0"
+    if len(digits) > len(str(most)):
+        return None
+    n = int(digits)
     return n if n <= most else None
 
 
@@ -242,23 +248,36 @@ def _issued_by_an_anchor(secured: ssl.SSLSocket, context: _Authorities) -> bool:
     the authorities, as a certificate must be: OpenSSL told to take an
     intermediate alone as an authority (``_PARTIAL_CHAIN``) also takes,
     as a last resort, the server's own certificate found among them, which
-    then vouches for itself. Only one that is its own issuer may."""
+    then vouches for itself, and with it whatever the server sent beside
+    it. Only one that is its own issuer may."""
     chain: Optional[List[bytes]] = None
     public = getattr(secured, "get_verified_chain", None)
     if public is not None:  # Python 3.13 on
-        chain = list(public())
+        chain = list(public() or [])
     else:
         private = getattr(getattr(secured, "_sslobj", None), "get_verified_chain", None)
         if private is not None:  # Python 3.10 to 3.12
             chain = [certificate.public_bytes(2) for certificate in private() or []]  # ssl's ENCODING_DER
-    leaf = secured.getpeercert(binary_form=True)
+    anchors = set(context.anchors)
     if chain is not None:
-        return len(chain) != 1 or _self_issued(chain[0])
+        if not chain:
+            # Nothing was verified that could be checked.
+            return False
+        if not context.path:
+            # The system's authorities: the chain ends at one of them,
+            # unless the certificate stood alone and is not its own issuer.
+            return len(chain) != 1 or _self_issued(chain[0])
+        # A certificate of the file stands in the chain as the issuer of
+        # the one before it, or is the server's own and its own issuer.
+        return any(certificate in anchors for certificate in chain[1:]) or (chain[0] in anchors and _self_issued(chain[0]))
     # Python 3.9 shows no chain: the certificate is taken for its own
-    # authority where it is among them and none of the others is its
-    # issuer (an intermediate the server sent may be, which this cannot
-    # see).
-    if leaf is None or leaf not in context.anchors or _self_issued(leaf):
+    # authority where it is among them and none of the others is named as
+    # its issuer (an intermediate the server sent may be, which this
+    # cannot see).
+    leaf = secured.getpeercert(binary_form=True)
+    if leaf is None:
+        return False
+    if leaf not in anchors or _self_issued(leaf):
         return True
     names = _names(leaf)
     return names is not None and any((_names(anchor) or (b"", b""))[1] == names[0] for anchor in context.anchors if anchor != leaf)
@@ -449,9 +468,10 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         raise failed("no answer in time") from None
     except ssl.SSLCertVerificationError as e:
         raise failed(e.verify_message or e) from None
-    except (ConnectionError, ssl.SSLEOFError) as e:
+    except (ConnectionError, ssl.SSLEOFError, ssl.SSLZeroReturnError) as e:
         # A server that does not serve TLS takes the handshake for a
-        # frame too large to be a greeting, and closes.
+        # frame too large to be a greeting, and closes (which Python 3.9
+        # reports as a TLS connection closed).
         raise failed(f"{e}: the server closed the connection, as one that does not serve TLS does") from None
     except (OSError, ValueError) as e:
         raise failed(e) from None

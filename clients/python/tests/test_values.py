@@ -12,7 +12,7 @@ import unittest
 import uuid
 from decimal import Decimal, getcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, List
 from unittest import mock
 
 from hoie_database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
@@ -223,6 +223,12 @@ class Urls(unittest.TestCase):
         self.assertEqual(Config.from_url(f"database://shop:pw@db?optimistic_runs={2**64 - 1}").optimistic_runs, 2**64 - 1)
         self.assertEqual(Config.from_url("database://shop:pw@db?pool=%2B4").pool_size, 4)
         self.assertEqual(Config.from_url("database://shop:pw@db:+6000").port, 6000)
+        # However many digits: zeros before them change nothing, and a
+        # number of more digits than the setting holds is too large.
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=%2B" + "0" * 5000 + "1").optimistic_runs, 1)
+        self.assertEqual(Config.from_url("database://shop:pw@db?pool=" + "0" * 5000 + "7").pool_size, 7)
+        self.assertEqual(Config.from_url("database://shop:pw@db:" + "0" * 5000 + "6000").port, 6000)
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=000").optimistic_runs, 0)
         self.assertIsNone(c.role)
         # A role is a setting, and the password before the host is then
         # the role's.
@@ -266,6 +272,9 @@ class Urls(unittest.TestCase):
             f"database://a:b@h/d?pool={2**64}",
             "database://a:b@h:²/d",
             "database://a:b@h:65536/d",
+            "database://a:b@h/d?optimistic_runs=" + "1" * 5000,
+            "database://a:b@h/d?pool=" + "9" * 5000,
+            "database://a:b@h:" + "1" * 5000 + "/d",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             # A role is a role of a database, and this URL names none.
@@ -291,35 +300,78 @@ class Certificates(unittest.TestCase):
         self.assertFalse(connection._self_issued(self.der("server.pem")[:40]))
 
     def test_the_servers_own_certificate_among_the_authorities_vouches_only_for_itself(self) -> None:
+        class Shown:
+            """A certificate as Python 3.10 to 3.12 shows one of the chain
+            it verified: ``_ssl.Certificate``, read with ``public_bytes``."""
+
+            def __init__(self, der: bytes) -> None:
+                self.der = der
+
+            def public_bytes(self, encoding: int) -> bytes:
+                assert encoding == 2  # ssl's ENCODING_DER
+                return self.der
+
+        class Inner:
+            def __init__(self, chain: Any) -> None:
+                self.get_verified_chain = lambda: None if chain is None else [Shown(c) for c in chain]
+
         class Secured:
             """A socket after the handshake, where Python shows the chain
-            it verified (3.10 on) or only the certificate (3.9)."""
+            it verified (3.13 on: ``get_verified_chain``; 3.10 to 3.12:
+            only its ``_sslobj``'s) or only the certificate (3.9)."""
 
-            def __init__(self, leaf: bytes, chain: Any) -> None:
+            def __init__(self, leaf: bytes, chain: Any, shown: str) -> None:
                 self.leaf = leaf
-                if chain is not None:
+                if shown == "public":
                     self.get_verified_chain = lambda: chain
+                elif shown == "private":
+                    self._sslobj = Inner(chain)
 
             def getpeercert(self, binary_form: bool) -> bytes:
                 return self.leaf
 
-        def issued(leaf: str, chain: Any, *anchors: str) -> bool:
+        def issued(leaf: str, chain: Any, *anchors: str, shown: str = "public") -> bool:
             context = connection._Authorities(connection.ssl.PROTOCOL_TLS_CLIENT)
+            # No file: the system's authorities.
             context.anchors = [self.der(a) for a in anchors]
-            return connection._issued_by_an_anchor(Secured(self.der(leaf), chain), context)  # type: ignore[arg-type]
+            context.path = "ca.pem" if anchors else ""
+            return connection._issued_by_an_anchor(Secured(self.der(leaf), chain, shown), context)  # type: ignore[arg-type]
 
         server, ca, own = self.der("server.pem"), self.der("ca.pem"), self.der("ca.pem")
-        # The chain verified: the certificate alone, or with its issuer.
-        self.assertFalse(issued("server.pem", [server], "server.pem"))
-        self.assertTrue(issued("server.pem", [server, ca], "server.pem", "ca.pem"))
-        self.assertTrue(issued("ca.pem", [own], "ca.pem"))
+        # The first certificate of intermediate.pem, the intermediate it
+        # sends beside it, and the intermediate's own authority.
+        leaf, intermediate, root = self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")
+        for shown in ("public", "private"):
+            with self.subTest(shown=shown):
+                # The chain verified: the certificate alone, or with its issuer.
+                self.assertFalse(issued("server.pem", [server], "server.pem", shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], "server.pem", "ca.pem", shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], "ca.pem", shown=shown))
+                self.assertTrue(issued("ca.pem", [own], "ca.pem", shown=shown))
+                # OpenSSL finds the server's own certificate among the
+                # authorities and reports what the server sent beside it:
+                # no certificate of the file issued one of the chain.
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], "intermediate.pem", shown=shown))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate, root], "intermediate.pem", "chain-ca.pem", shown=shown))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate], "intermediate-ca.pem", shown=shown))
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], "ca.pem", shown=shown))
+                # A chain that shows nothing proves nothing.
+                nothings: List[Any] = [None, []]
+                for nothing in nothings:
+                    self.assertFalse(issued("ca.pem", nothing, "ca.pem", shown=shown))
+                    self.assertFalse(issued("server.pem", nothing, shown=shown))
+                # The system's authorities: the chain ends at one of them.
+                self.assertFalse(issued("server.pem", [server], shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], shown=shown))
+                self.assertTrue(issued("ca.pem", [own], shown=shown))
         # No chain shown: the certificate among the authorities, with its
         # issuer beside it or without.
-        self.assertFalse(issued("server.pem", None, "server.pem"))
-        self.assertFalse(issued("server.pem", None, "server.pem", "stranger-ca.pem"))
-        self.assertTrue(issued("server.pem", None, "server.pem", "ca.pem"))
-        self.assertTrue(issued("server.pem", None, "ca.pem"))
-        self.assertTrue(issued("ca.pem", None, "ca.pem"))
+        self.assertFalse(issued("server.pem", None, "server.pem", shown="none"))
+        self.assertFalse(issued("server.pem", None, "server.pem", "stranger-ca.pem", shown="none"))
+        self.assertTrue(issued("server.pem", None, "server.pem", "ca.pem", shown="none"))
+        self.assertTrue(issued("server.pem", None, "ca.pem", shown="none"))
+        self.assertTrue(issued("ca.pem", None, "ca.pem", shown="none"))
+        self.assertTrue(issued("server.pem", None, shown="none"))
 
 
 class Results(unittest.TestCase):

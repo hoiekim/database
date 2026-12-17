@@ -10,6 +10,7 @@ import io
 import os
 import socket
 import ssl
+import sys
 import threading
 import time
 import unittest
@@ -1789,6 +1790,21 @@ class OverTls(unittest.TestCase):
         # certificate in the file changes nothing.
         both = self.file("both.pem", self.read(fixture("server.pem")) + self.read(fixture("ca.pem")))
         self.connect(self.url(self.required, "localhost", "tls_ca=" + quote(both, safe=""))).ping()
+        # The server's own certificate alone, the first of its file, is
+        # refused also where the server sends its intermediate beside it,
+        # which no certificate of the file issued; beside the
+        # intermediate's own authority, it is taken. Python 3.9 shows no
+        # verified chain and decides by the issuer's name, which the
+        # intermediate's is not: it refuses that pair (README).
+        leaf = self.read(fixture("intermediate.pem")).split(b"-----END CERTIFICATE-----")[0] + b"-----END CERTIFICATE-----\n"
+        alone = self.file("leaf.pem", leaf)
+        refused = self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", "tls_ca=" + quote(alone, safe="")))
+        self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{self.chained.port} failed: .")
+        with_its_authority = "tls_ca=" + quote(self.file("leaf-chain.pem", leaf + self.read(fixture("chain-ca.pem"))), safe="")
+        if sys.version_info >= (3, 10):
+            self.connect(self.url(self.chained, "localhost", with_its_authority)).ping()
+        else:
+            self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", with_its_authority))
 
     # R-O12: a certificate is for the names and addresses of its subject
     # alternative names, never for its common name, and a wildcard is a
