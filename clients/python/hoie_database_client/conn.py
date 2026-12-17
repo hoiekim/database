@@ -102,7 +102,7 @@ class Tls:
     #: The name the certificate must be for. ``None`` for the host the
     #: client connects to; set when that is not a name the certificate
     #: carries (an address, or a name that only resolves inside a
-    #: container network).
+    #: container network). An empty name is no name: it is refused.
     name: Optional[str] = None
     #: A PEM file whose first certificate the server must present, byte
     #: for byte, in place of one an authority signed: for a server with a
@@ -129,7 +129,10 @@ class Tls:
         # authority is trusted as itself, also one that an authority
         # trusted nowhere signed: an intermediate alone is enough.
         context.hostname_checks_common_name = False
-        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN)
+        # A certificate that names itself as its issuer and is taken as an
+        # authority must also be signed by its own key, which OpenSSL
+        # otherwise takes on its word.
+        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN | _CHECK_SS_SIGNATURE)
         if self.ca is None:
             try:
                 context.load_default_certs()
@@ -148,6 +151,8 @@ class Tls:
 
 #: OpenSSL's ``X509_V_FLAG_PARTIAL_CHAIN``, which Python names from 3.10.
 _PARTIAL_CHAIN = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+#: OpenSSL's ``X509_V_FLAG_CHECK_SS_SIGNATURE``, which Python does not name.
+_CHECK_SS_SIGNATURE = 0x4000
 
 
 class _Authorities(ssl.SSLContext):
@@ -209,38 +214,74 @@ def _pinned(path: str) -> _Pinned:
     return context
 
 
-def _names(der: bytes) -> Optional[Tuple[bytes, bytes]]:
-    """A certificate's issuer and subject, each as its DER bytes; ``None``
-    where the certificate cannot be read so far."""
+def _element(der: bytes, at: int) -> Tuple[int, int, int]:
+    """A DER element's tag's, contents' and next element's offsets."""
+    length = der[at + 1]
+    start = at + 2
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(der[start : start + count], "big")
+        start += count
+    return at, start, start + length
 
-    def element(at: int) -> Tuple[int, int, int]:
-        # The tag's, the contents' and the next element's offsets.
-        length = der[at + 1]
-        start = at + 2
-        if length & 0x80:
-            count = length & 0x7F
-            length = int.from_bytes(der[start : start + count], "big")
-            start += count
-        return at, start, start + length
 
+#: The DER of the object identifiers of the subject's and the authority's
+#: key identifiers.
+_SUBJECT_KEY_ID, _AUTHORITY_KEY_ID = b"\x06\x03\x55\x1d\x0e", b"\x06\x03\x55\x1d\x23"
+
+
+def _names(der: bytes) -> Optional[Tuple[bytes, bytes, Optional[bytes], Optional[bytes]]]:
+    """A certificate's issuer and subject, each as its DER bytes, and the
+    key identifiers of its subject and of its authority where it has them;
+    ``None`` where the certificate cannot be read so far."""
     try:
-        _, certificate, _ = element(0)
-        _, at, _ = element(certificate)  # into tbsCertificate
+        _, certificate, _ = _element(der, 0)
+        _, at, end = _element(der, certificate)  # into tbsCertificate
         if der[at] == 0xA0:  # the version
-            at = element(at)[2]
-        at = element(at)[2]  # the serial number
-        at = element(at)[2]  # the signature's algorithm
-        issuer = element(at)
-        validity = element(issuer[2])
-        subject = element(validity[2])
+            at = _element(der, at)[2]
+        at = _element(der, at)[2]  # the serial number
+        at = _element(der, at)[2]  # the signature's algorithm
+        issuer = _element(der, at)
+        validity = _element(der, issuer[2])
+        subject = _element(der, validity[2])
+        at = _element(der, subject[2])[2]  # past the public key
+        subject_key: Optional[bytes] = None
+        authority_key: Optional[bytes] = None
+        while at < end:
+            field = _element(der, at)
+            at = field[2]
+            if der[field[0]] != 0xA3:  # not the extensions
+                continue
+            _, extension, extensions_end = _element(der, field[1])
+            while extension < extensions_end:
+                _, inside, extension = _element(der, extension)
+                oid = _element(der, inside)
+                value = _element(der, oid[2])
+                if der[value[0]] == 0x01:  # critical
+                    value = _element(der, value[2])
+                if der[oid[0] : oid[2]] == _SUBJECT_KEY_ID:
+                    key = _element(der, value[1])
+                    subject_key = der[key[1] : key[2]]
+                elif der[oid[0] : oid[2]] == _AUTHORITY_KEY_ID:
+                    _, part, parts_end = _element(der, value[1])
+                    while part < parts_end:
+                        key = _element(der, part)
+                        part = key[2]
+                        if der[key[0]] == 0x80:  # [0] keyIdentifier
+                            authority_key = der[key[1] : key[2]]
     except IndexError:
         return None
-    return der[issuer[0] : issuer[2]], der[subject[0] : subject[2]]
+    return der[issuer[0] : issuer[2]], der[subject[0] : subject[2]], subject_key, authority_key
 
 
 def _self_issued(der: bytes) -> bool:
+    """Whether a certificate names itself as its issuer, as OpenSSL takes
+    one to: by its names, and by its key identifiers where it has both."""
     names = _names(der)
-    return names is not None and names[0] == names[1]
+    if names is None:
+        return False
+    issuer, subject, subject_key, authority_key = names
+    return issuer == subject and (subject_key is None or authority_key is None or subject_key == authority_key)
 
 
 def _issued_by_an_anchor(secured: ssl.SSLSocket, context: _Authorities) -> bool:
@@ -280,7 +321,7 @@ def _issued_by_an_anchor(secured: ssl.SSLSocket, context: _Authorities) -> bool:
     if leaf not in anchors or _self_issued(leaf):
         return True
     names = _names(leaf)
-    return names is not None and any((_names(anchor) or (b"", b""))[1] == names[0] for anchor in context.anchors if anchor != leaf)
+    return names is not None and any((_names(anchor) or (b"", b"", None, None))[1] == names[0] for anchor in context.anchors if anchor != leaf)
 
 
 @dataclass
@@ -568,8 +609,14 @@ def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
     if config.socket is not None:
         return _open_unix(config.socket, config.connect_timeout, where)
     host = config.host.strip("[]")
-    if config.tls is not None and context is None:
-        context = config.tls.context()
+    name = ""
+    if config.tls is not None:
+        if context is None:
+            context = config.tls.context()
+        # An empty name is not the host's: it is no name at all.
+        name = config.tls.name if config.tls.name is not None else host
+        if not name:
+            raise DbError(ErrorCode.CONNECTION, 'TLS cannot be set up: "" is not a name a certificate can be for')
     try:
         # A connect that has not succeeded within a day is not going to.
         sock = socket.create_connection((host, config.port), timeout=min(config.connect_timeout, _LONGEST_WAIT))
@@ -584,7 +631,7 @@ def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
         if config.tls is not None and context is not None:
             # Nothing is sent before the server is known to be the
             # server: the greeting carries the password.
-            sock = _secure(sock, context, config.tls.name or host, where)
+            sock = _secure(sock, context, name, where)
     except BaseException:
         sock.close()
         raise

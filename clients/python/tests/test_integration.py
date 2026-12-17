@@ -8,9 +8,12 @@ import dataclasses
 import datetime as dt
 import io
 import os
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -1834,6 +1837,62 @@ class OverTls(unittest.TestCase):
                 keyed = self.file("key.pem", note + self.read(fixture("intermediate.key")))
                 none = self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", f"{setting}=" + quote(keyed, safe="")))
                 self.assertEqual(none.message, f"TLS cannot be set up: {keyed} holds no certificate")
+
+    # R-O12: a certificate of tls_ca that names itself as its issuer is its
+    # own authority only where its own key signed it, as the server's own
+    # client takes one: by its names and, where it has both, its key
+    # identifiers, and then by its signature.
+    def test_a_certificate_that_names_itself_its_issuer_vouches_for_itself_only_if_it_signed_itself(self) -> None:
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            self.skipTest("no openssl to make the certificates with")
+        made = tempfile.mkdtemp(prefix="database-python-certificates-")
+        self.addCleanup(shutil.rmtree, made, True)
+
+        def run(*arguments: str) -> None:
+            subprocess.run([openssl, *arguments], cwd=made, check=True, capture_output=True)
+
+        subject, names = "/CN=self-issued.test", "subjectAltName=DNS:localhost,IP:127.0.0.1"
+        for key in ("own", "other"):
+            run("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", f"{key}.key")
+        # Signed by its own key; and two signed by another key under the
+        # same name, one whose key identifiers differ and one without any.
+        run("req", "-x509", "-new", "-key", "own.key", "-subj", subject, "-days", "3650", "-addext", names, "-addext", "basicConstraints=CA:FALSE", "-out", "self-signed.pem")
+        run("req", "-x509", "-new", "-key", "other.key", "-subj", subject, "-days", "3650", "-out", "other.pem")
+        run("req", "-new", "-key", "own.key", "-subj", subject, "-out", "own.csr")
+        for serial, (made_as, identifiers) in enumerate([("key-ids", "hash\nauthorityKeyIdentifier=keyid:always"), ("no-key-ids", "none\nauthorityKeyIdentifier=none")], 2):
+            with open(os.path.join(made, f"{made_as}.ext"), "w") as f:
+                f.write(f"{names}\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier={identifiers}\n")
+            run("x509", "-req", "-in", "own.csr", "-CA", "other.pem", "-CAkey", "other.key", "-set_serial", str(serial), "-days", "3650", "-extfile", f"{made_as}.ext", "-out", f"{made_as}.pem")
+        for made_as in ("self-signed", "key-ids", "no-key-ids"):
+            shutil.copy(os.path.join(made, "own.key"), os.path.join(made, f"{made_as}.key"))
+        for made_as, taken in [("self-signed", True), ("key-ids", False), ("no-key-ids", False)]:
+            with self.subTest(certificate=made_as):
+                to = Server("required", certificate=os.path.join(made, made_as))
+                self.addCleanup(to.stop)
+                to.client("test").close()
+                url = self.url(to, "localhost", "tls_ca=" + quote(os.path.join(made, f"{made_as}.pem"), safe=""))
+                if taken:
+                    self.connect(url).ping()
+                else:
+                    refused = self.code(ErrorCode.CONNECTION, url)
+                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .")
+                # Trusted exactly, each is taken: its key is the server's.
+                self.connect(self.url(to, "localhost", "tls_cert=" + quote(os.path.join(made, f"{made_as}.pem"), safe=""))).ping()
+
+    # R-O12: an empty name is no name a certificate can be for, whether it
+    # is given as the name or is the host's, and is refused before the
+    # client dials: it is not the host's in place of none.
+    def test_an_empty_name_is_refused_before_the_client_dials(self) -> None:
+        empty = 'TLS cannot be set up: "" is not a name a certificate can be for'
+        config = self.required.config("test")
+        for how in (Tls(), Tls(ca=fixture("ca.pem")), Tls(cert=fixture("server.pem"))):
+            for given in (dataclasses.replace(config, host="localhost", tls=dataclasses.replace(how, name="")), dataclasses.replace(config, host="", tls=how), dataclasses.replace(config, host="[]", tls=how)):
+                with self.subTest(host=given.host, tls=given.tls):
+                    self.assertEqual(self.code(ErrorCode.CONNECTION, given).message, empty)
+        for settings in ("tls=on", self.ca, "tls_cert=" + quote(fixture("server.pem"), safe="")):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.code(ErrorCode.CONNECTION, self.url(self.required, "[]", settings)).message, empty)
 
     @staticmethod
     def read(path: str) -> bytes:

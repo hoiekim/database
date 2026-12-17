@@ -248,15 +248,17 @@ its subject's common name, with a wildcard standing for the whole
 leftmost label only. Each certificate of the `tls_ca` file is trusted as
 the issuer of one the server presents: an intermediate authority's as
 well as a root's, but not the server's own certificate unless it is its
-own issuer. On Python 3.9, which shows no verified chain, a file holding
-the server's own certificate is taken only where another of its
-certificates is named as that one's issuer, so the server's certificate
-beside the authority of an intermediate the server sends is refused,
-though the server's own client takes it. Only the `CERTIFICATE` blocks of
-a `tls_ca` or `tls_cert` file are read, so it may hold a private key or
-other text beside them; a file that cannot be read, or holds no
-certificate, raises
-`CONNECTION` before anything is sent.
+own issuer: named so, by its names and, where it has both, its key
+identifiers, and signed by its own key. On Python 3.9, which shows no
+verified chain, a file holding the server's own certificate is taken
+only where another of its certificates is named as that one's issuer, so
+the server's certificate beside the authority of an intermediate the
+server sends is refused, though the server's own client takes it. Only
+the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it
+may hold a private key or other text beside them; a file that cannot be
+read, or holds no certificate, raises `CONNECTION` before anything is
+sent, as does an empty name (`Tls(name="")`, or an empty host with no
+name), which is never taken for the host's.
 
 ## Errors
 
