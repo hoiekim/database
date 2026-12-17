@@ -7,14 +7,19 @@ import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-/** Why the tests that make certificates cannot run here, or nothing if they can. */
+/**
+ * Why the tests that make certificates cannot run here, or nothing if they
+ * can: they take OpenSSL 3 or later, which LibreSSL (macOS's `openssl`) and
+ * OpenSSL 1 are not.
+ */
 export function noOpenssl(): string | false {
+  let version: string;
   try {
-    execFileSync("openssl", ["version"], { stdio: "pipe" });
-    return false;
+    version = execFileSync("openssl", ["version"], { stdio: "pipe", encoding: "utf8" });
   } catch {
     return "no openssl to make the certificates with";
   }
+  return /^OpenSSL [3-9]\./.test(version) ? false : `the certificates are made with OpenSSL 3 or later, not ${version.trim()}`;
 }
 
 /** How one certificate is made. */
