@@ -1743,8 +1743,29 @@ class Made:
                 f.write(extensions)
             extended = ["-extfile", f"{name}.ext"]
         self.run("req", "-new", "-key", f"{key}.key", "-subj", subject, "-out", f"{name}.csr")
+        if days < 0:
+            self.expired(name, key, issuer, serial, extended, signing)
+            return
         signer = ["-signkey", f"{key}.key"] if issuer is None else ["-CA", f"{issuer}.pem", "-CAkey", f"{self.keys[issuer]}.key"]
         self.run("x509", "-req", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), *extended, *signing, "-out", f"{name}.pem")
+
+    def expired(self, name: str, key: str, issuer: Optional[str], serial: int, extended: List[str], signing: Sequence[str]) -> None:
+        """``name.csr`` signed valid from two days ago to a day ago.
+        ``openssl x509`` takes ``-days -1`` in OpenSSL 3.0 but newer
+        versions refuse it, and 3.0 takes no start date there; ``openssl
+        ca`` takes both dates in each."""
+        if signing or not extended:
+            raise ValueError(f"{name}: an expired certificate has extensions and is signed with SHA-256 only")
+        with open(self.path(f"{name}.ca"), "w") as f:
+            f.write(f"[ca]\ndefault_ca = d\n[d]\ndatabase = {name}.index\nserial = {name}.serial\nnew_certs_dir = .\nunique_subject = no\npolicy = p\n[p]\ncommonName = optional\n")
+        with open(self.path(f"{name}.index"), "w"):
+            pass
+        with open(self.path(f"{name}.serial"), "w") as f:
+            f.write(f"{serial:02x}\n")
+        signer = ["-selfsign", "-keyfile", f"{key}.key"] if issuer is None else ["-cert", f"{issuer}.pem", "-keyfile", f"{self.keys[issuer]}.key"]
+        now = dt.datetime.now(dt.timezone.utc)
+        start, end = ((now - dt.timedelta(days=days)).strftime("%Y%m%d%H%M%SZ") for days in (2, 1))
+        self.run("ca", "-batch", "-notext", "-preserveDN", "-config", f"{name}.ca", "-in", f"{name}.csr", *signer, "-md", "sha256", "-startdate", start, "-enddate", end, *extended, "-out", f"{name}.pem")
 
     def chain(self, name: str, *certificates: str) -> None:
         """``name.pem``, the certificates in this order, and ``name.key``,
