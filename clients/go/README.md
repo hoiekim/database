@@ -272,17 +272,20 @@ spoken.
 The files and names are read as the Rust client reads them. Each
 certificate of a `tls_ca` file is taken as the issuer of one in the
 chain the server sends, so an intermediate authority alone will do, and
-the server's own certificate will not unless it is its own issuer. The
-name is looked for only among the certificate's DNS names and addresses,
-never its common name, and a `*` stands for one whole leftmost label
-(`*.example.com`, never `d*.example.com`). A certificate that says what
-it may be used for, the server's own or one above it but the authority
-given, must name serverAuth itself: one for any use
-(anyExtendedKeyUsage) will not do, with `tls=on` as with `tls_ca`. Of a
-PEM file only its certificates are read, so one that holds a key as
-well will do; one with none is an error of code `CodeConnection`. So is an empty name (no
-host, or the URL's host `[]`, and no `tls_name`), with any of the TLS
-settings, before anything is dialed.
+the server's own certificate will not unless it is its own issuer (named
+as its own issuer and signed with its own key), and even then its dates
+and uses are asked. The name is looked for only among the certificate's
+DNS names and addresses, never its common name, and a `*` stands for one
+whole leftmost label (`*.example.com`, never `d*.example.com`). A
+certificate that says what it may be used for, the server's own or one
+above it but the authority given, must name serverAuth itself: one for
+any use (anyExtendedKeyUsage), or one whose list names no use, will not
+do, with `tls=on` as with `tls_ca`. The names an authority may vouch for
+(nameConstraints) are kept, the given authority's as an intermediate's.
+Of a PEM file only its certificates are read, so one that holds a key as
+well will do; one with none is an error of code `CodeConnection`. So is
+an empty name (no host, or the URL's host `[]`, and no `tls_name`), with
+any of the TLS settings, before anything is dialed.
 
 An application on the server's own host can connect through the
 server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:

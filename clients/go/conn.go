@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
@@ -167,11 +169,16 @@ func verifyChain(chain []*x509.Certificate, authorities []*x509.Certificate, nam
 	return forServers(chains)
 }
 
+// extendedKeyUsage is the extension that says what a certificate may be
+// used for (RFC 5280, 4.2.1.12).
+var extendedKeyUsage = asn1.ObjectIdentifier{2, 5, 29, 37}
+
 // forServers is whether one of the chains Go verified is for a server
 // as the Rust client (webpki) reads one: each certificate in it but the
 // authority it ends in, and the server's own where it is that
 // authority, that says what it may be used for names serverAuth itself.
-// Go takes anyExtendedKeyUsage for any use; webpki does not.
+// Go takes anyExtendedKeyUsage for any use, and an extension that lists
+// no use at all for no limit; webpki takes neither.
 func forServers(chains [][]*x509.Certificate) error {
 	for _, chain := range chains {
 		below := chain
@@ -179,7 +186,9 @@ func forServers(chains [][]*x509.Certificate) error {
 			below = chain[:len(chain)-1]
 		}
 		if !slices.ContainsFunc(below, func(certificate *x509.Certificate) bool {
-			limited := len(certificate.ExtKeyUsage) > 0 || len(certificate.UnknownExtKeyUsage) > 0
+			limited := slices.ContainsFunc(certificate.Extensions, func(extension pkix.Extension) bool {
+				return extension.Id.Equal(extendedKeyUsage)
+			})
 			return limited && !slices.Contains(certificate.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 		}) {
 			return nil

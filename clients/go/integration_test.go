@@ -153,11 +153,12 @@ func TestAPooledConnectionFromBeforeARestartIsReplaced(t *testing.T) {
 }
 
 // R-O12, rule 17(d): with tls=on, a certificate for any use
-// (anyExtendedKeyUsage) is not one for a server, as the Rust client
-// reads it. The system's authorities are read once in a process, so the
-// client connects in a process of its own, whose SSL_CERT_FILE is the
-// authority here.
-func TestWithTheSystemsAuthoritiesACertificateForAnyUseIsNotForAServer(t *testing.T) {
+// (anyExtendedKeyUsage), or one whose list of uses names none, is not one
+// for a server, and an authority vouches only for the names it may, as
+// the Rust client reads them. The system's authorities are read once in
+// a process, so the client connects in a process of its own, whose
+// SSL_CERT_FILE is the authority here.
+func TestWithTheSystemsAuthoritiesCertificatesAreReadAsTheRustClientReadsThem(t *testing.T) {
 	if url := os.Getenv("DATABASE_TEST_SYSTEM_TLS_URL"); url != "" {
 		db, err := database.Connect(ctx, url)
 		must(t, err)
@@ -171,12 +172,11 @@ func TestWithTheSystemsAuthoritiesACertificateForAnyUseIsNotForAServer(t *testin
 	if os.Getenv("DATABASE_TEST_EMBEDDED") != "" {
 		t.Skip("with DATABASE_TEST_EMBEDDED there is no server")
 	}
-	authority := databasetest.IssueCertificate(t, nil, true)
-	// connect is whether a client of the system's authorities takes a
-	// server whose certificate is for usages, and what it said.
-	connect := func(usages ...x509.ExtKeyUsage) (*databasetest.Server, string, error) {
+	// connect is whether a client of the system's authorities, which
+	// are authority alone, takes a server whose certificate is leaf, and
+	// what it said.
+	connect := func(authority, leaf *databasetest.Issued) (*databasetest.Server, string, error) {
 		t.Helper()
-		leaf := databasetest.IssueCertificate(t, authority, false, usages...)
 		s := databasetest.NewServerServing(t, leaf.File, leaf.KeyFile)
 		s.Client(t, "test").Close()
 		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
@@ -187,13 +187,31 @@ func TestWithTheSystemsAuthoritiesACertificateForAnyUseIsNotForAServer(t *testin
 		output, err := child.CombinedOutput()
 		return s, string(output), err
 	}
-	if _, output, err := connect(x509.ExtKeyUsageServerAuth); err != nil {
+	authority := databasetest.IssueCertificate(t, nil, true)
+	if _, output, err := connect(authority, databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageServerAuth)); err != nil {
 		t.Fatalf("the system's authority was not taken: %v\n%s", err, output)
 	}
-	s, output, err := connect(x509.ExtKeyUsageAny)
-	refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*serverAuth", s.Port)
+	// A certificate for any use, or one whose list of uses names none.
+	for _, leaf := range []*databasetest.Issued{
+		databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageAny),
+		databasetest.IssueCertificateWith(t, authority, false, databasetest.NoUses),
+	} {
+		s, output, err := connect(authority, leaf)
+		refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*serverAuth", s.Port)
+		if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+			t.Fatalf("a certificate not for a server was taken: %v\n%s", err, output)
+		}
+	}
+	// An authority that may vouch only for names under example.test
+	// does not vouch for localhost.
+	constrained := databasetest.IssueCertificateWith(t, nil, true, func(template *x509.Certificate) {
+		template.PermittedDNSDomains = []string{".example.test"}
+		template.PermittedDNSDomainsCritical = true
+	})
+	s, output, err := connect(constrained, databasetest.IssueCertificate(t, constrained, false))
+	refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .", s.Port)
 	if err == nil || !regexp.MustCompile(refused).MatchString(output) {
-		t.Fatalf("a certificate for any use was taken: %v\n%s", err, output)
+		t.Fatalf("a name the authority may not vouch for was taken: %v\n%s", err, output)
 	}
 }
 

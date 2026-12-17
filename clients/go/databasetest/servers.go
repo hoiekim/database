@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -555,13 +556,64 @@ func overTLS(t *testing.T, h Harness) {
 		required := NewServer(e, "required")
 		required.Client(e, "test").Close()
 		refused(required, authority(Fixture("server.pem"), "localhost"))
-		// Beside its authority it does no harm.
+		// Beside its authority, the root or the intermediate, it does no harm.
 		accepted(required, authority(file("both.pem", read("server.pem"), read("ca.pem")), "localhost"))
+		accepted(chained, authority(file("leaf-and-intermediate.pem", pem.EncodeToMemory(block), read("intermediate-ca.pem")), "database.test"))
 		// A certificate that issued itself is its own authority.
 		certificate, key := selfIssuedCertificate(e)
 		selfIssued := NewServerServing(e, certificate, key)
 		selfIssued.Client(e, "test").Close()
 		accepted(selfIssued, authority(certificate, "localhost"))
+		// Its own authority, it is still asked its dates.
+		for _, from := range []time.Duration{-48 * time.Hour, 24 * time.Hour} {
+			outdated := IssueCertificateWith(e, nil, false, func(template *x509.Certificate) {
+				template.NotBefore, template.NotAfter = time.Now().Add(from), time.Now().Add(from+24*time.Hour)
+			}, x509.ExtKeyUsageServerAuth)
+			s := NewServerServing(e, outdated.File, outdated.KeyFile)
+			s.Client(e, "test").Close()
+			refused(s, authority(outdated.File, "localhost"))
+		}
+		// Named as its own issuer but signed with another's key, a
+		// certificate did not issue itself, whatever key identifiers
+		// it carries: alone it is no authority; beside the one that
+		// signed it, it does no harm.
+		signer := IssueCertificate(e, nil, true)
+		ownKey := []byte{1, 2, 3, 4}
+		directory, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 4, IsCompound: true, Bytes: signer.Certificate.RawSubject})
+		e.must(err)
+		otherSerial, err := asn1.Marshal(struct {
+			KeyID  []byte `asn1:"tag:0"`
+			Issuer asn1.RawValue
+			Serial *big.Int `asn1:"tag:2"`
+		}{signer.Certificate.SubjectKeyId, asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: directory}, new(big.Int).Add(signer.Certificate.SerialNumber, big.NewInt(1))})
+		e.must(err)
+		for _, identifiers := range []func(*x509.Certificate){
+			// None.
+			func(*x509.Certificate) {},
+			// The signer's, as the authority's.
+			func(template *x509.Certificate) {
+				template.SubjectKeyId, template.AuthorityKeyId = ownKey, signer.Certificate.SubjectKeyId
+			},
+			// Its own, as the authority's.
+			func(template *x509.Certificate) { template.SubjectKeyId, template.AuthorityKeyId = ownKey, ownKey },
+			// The signer's, with a serial number that is nobody's.
+			func(template *x509.Certificate) {
+				template.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 35}, Value: otherSerial}}
+			},
+		} {
+			named := IssueCertificateWith(e, signer, false, func(template *x509.Certificate) {
+				template.RawSubject = signer.Certificate.RawSubject
+				identifiers(template)
+			}, x509.ExtKeyUsageServerAuth)
+			s := NewServerServing(e, named.File, named.KeyFile)
+			s.Client(e, "test").Close()
+			own, err := os.ReadFile(named.File)
+			e.must(err)
+			authorities, err := os.ReadFile(signer.File)
+			e.must(err)
+			refused(s, authority(named.File, "localhost"))
+			accepted(s, authority(file("named-and-signer.pem", own, authorities), "localhost"))
+		}
 
 		// A certificate whose subject's common name is the name, with no
 		// names of its own, is for nothing; exactly that certificate is
@@ -587,19 +639,7 @@ func overTLS(t *testing.T, h Harness) {
 	// (anyExtendedKeyUsage) is not, whether it is the server's own or an
 	// intermediate's. Only the authority the chain ends in is not asked.
 	run("ACertificateForAnyUseIsNotForAServer", func(e *env) {
-		served := func(certificates ...*Issued) *Server {
-			var chain []byte
-			for _, certificate := range certificates {
-				text, err := os.ReadFile(certificate.File)
-				e.must(err)
-				chain = append(chain, text...)
-			}
-			path := filepath.Join(e.TempDir(), "chain.pem")
-			e.must(os.WriteFile(path, chain, 0o600))
-			s := NewServerServing(e, path, certificates[0].KeyFile)
-			s.Client(e, "test").Close()
-			return s
-		}
+		served := func(certificates ...*Issued) *Server { return servedChain(e, certificates...) }
 		accepted := func(to *Server, authority *Issued) {
 			e.Helper()
 			e.must(e.connect(TLSURL(to, "localhost", "tls_ca="+Escaped(authority.File))).Ping(ctx))
@@ -626,6 +666,52 @@ func overTLS(t *testing.T, h Harness) {
 		below := served(IssueCertificate(e, intermediate, false, serverAuth), intermediate)
 		refused(below, authority)
 		accepted(below, intermediate)
+
+		// A list of uses that names none is no more for a server: Go
+		// reads it as no limit, webpki refuses it. So for the server's
+		// own certificate, its own issuer or not, and for an
+		// intermediate's but where it is the authority given.
+		noUses := IssueCertificateWith(e, nil, false, NoUses)
+		refused(served(noUses), noUses)
+		refused(served(IssueCertificateWith(e, authority, false, NoUses)), authority)
+		unlisted := IssueCertificateWith(e, authority, true, NoUses)
+		belowUnlisted := served(IssueCertificate(e, unlisted, false, serverAuth), unlisted)
+		refused(belowUnlisted, authority)
+		accepted(belowUnlisted, unlisted)
+	})
+
+	// R-O12, rule 17(d): the names an authority may vouch for
+	// (nameConstraints) are kept, as the Rust client keeps them, both
+	// where the authority is the one given and where it is an
+	// intermediate below it.
+	run("TheNamesAnAuthorityMayVouchForAreKept", func(e *env) {
+		accepted := func(to *Server, authority *Issued, name string) {
+			e.Helper()
+			e.must(e.connect(TLSURL(to, "127.0.0.1", "tls_ca="+Escaped(authority.File)+"&tls_name="+name)).Ping(ctx))
+		}
+		refused := func(to *Server, authority *Issued, name string) {
+			e.Helper()
+			refused := e.refused(database.CodeConnection, TLSURL(to, "127.0.0.1", "tls_ca="+Escaped(authority.File)+"&tls_name="+name))
+			e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at 127.0.0.1:%d failed: .", to.Port))
+		}
+		constrained := func(template *x509.Certificate) {
+			template.PermittedDNSDomains = []string{".example.test"}
+			template.PermittedDNSDomainsCritical = true
+		}
+		inside := NamedFor("database.example.test")
+
+		root := IssueCertificateWith(e, nil, true, constrained)
+		refused(servedChain(e, IssueCertificate(e, root, false)), root, "localhost")
+		accepted(servedChain(e, IssueCertificateWith(e, root, false, inside)), root, "database.example.test")
+
+		free := IssueCertificate(e, nil, true)
+		intermediate := IssueCertificateWith(e, free, true, constrained)
+		outside := servedChain(e, IssueCertificate(e, intermediate, false), intermediate)
+		refused(outside, free, "localhost")
+		refused(outside, intermediate, "localhost")
+		within := servedChain(e, IssueCertificateWith(e, intermediate, false, inside), intermediate)
+		accepted(within, free, "database.example.test")
+		accepted(within, intermediate, "database.example.test")
 	})
 
 	// R-O12: a client told to use TLS never talks in the clear instead.
@@ -665,6 +751,23 @@ func overTLS(t *testing.T, h Harness) {
 	})
 }
 
+// servedChain is a server that serves certificates, the first its own
+// with its key, the others after it.
+func servedChain(e *env, certificates ...*Issued) *Server {
+	e.Helper()
+	var chain []byte
+	for _, certificate := range certificates {
+		text, err := os.ReadFile(certificate.File)
+		e.must(err)
+		chain = append(chain, text...)
+	}
+	path := filepath.Join(e.TempDir(), "chain.pem")
+	e.must(os.WriteFile(path, chain, 0o600))
+	s := NewServerServing(e, path, certificates[0].KeyFile)
+	s.Client(e, "test").Close()
+	return s
+}
+
 // selfIssuedCertificate writes a certificate for localhost that is its
 // own issuer and says it is no authority, and its key, and returns the
 // two files.
@@ -686,6 +789,13 @@ type Issued struct {
 // or by itself where issuer is nil, and its key. An authority may issue
 // others; usages are the uses it says it is for, none for any.
 func IssueCertificate(t testing.TB, issuer *Issued, authority bool, usages ...x509.ExtKeyUsage) *Issued {
+	t.Helper()
+	return IssueCertificateWith(t, issuer, authority, nil, usages...)
+}
+
+// IssueCertificateWith is IssueCertificate with change, where not nil,
+// made to the certificate before it is signed.
+func IssueCertificateWith(t testing.TB, issuer *Issued, authority bool, change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -712,6 +822,9 @@ func IssueCertificate(t testing.TB, issuer *Issued, authority bool, usages ...x5
 	} else if issuer != nil {
 		template.Subject.CommonName = "localhost"
 	}
+	if change != nil {
+		change(template)
+	}
 	parent, signer := template, key
 	if issuer != nil {
 		parent, signer = issuer.Certificate, issuer.key
@@ -737,4 +850,15 @@ func IssueCertificate(t testing.TB, issuer *Issued, authority bool, usages ...x5
 		t.Fatal(err)
 	}
 	return issued
+}
+
+// NoUses makes a certificate say what it may be used for, and name
+// nothing: an extendedKeyUsage extension with an empty list.
+func NoUses(template *x509.Certificate) {
+	template.ExtraExtensions = append(template.ExtraExtensions, pkix.Extension{Id: asn1.ObjectIdentifier{2, 5, 29, 37}, Value: []byte{0x30, 0x00}})
+}
+
+// NamedFor makes a certificate for names, and for no other.
+func NamedFor(names ...string) func(*x509.Certificate) {
+	return func(template *x509.Certificate) { template.DNSNames = names }
 }
