@@ -62,10 +62,13 @@ export {
   max,
   min,
   minutes,
+  Moment,
   node,
   now,
   old,
+  param,
   rank,
+  Rights,
   scalar,
   seconds,
   sum,
@@ -73,9 +76,10 @@ export {
   when,
 } from "./builders.js";
 export type { Arg } from "./builders.js";
-export { Admin, Client, Db, LockGuard, Row, Rows, Transaction } from "./client.js";
+export { Admin, Batch, Client, Db, Held, LockGuard, Prepared, Roles, Row, Rows, Transaction, moveDatabase } from "./client.js";
+export type { Explained, RoleRights, Statement } from "./client.js";
 export { MAX_FRAME, PROTOCOL_VERSION } from "./codec.js";
-export { DEFAULT_PORT, config, configFromUrl } from "./conn.js";
+export { DEFAULT_PORT, address, config, configFromUrl } from "./conn.js";
 export type { Config, Connector, Tls, Transport } from "./conn.js";
 export { DbError, ErrorCode, errorCodeName } from "./errors.js";
 export type { ErrorCodeName } from "./errors.js";

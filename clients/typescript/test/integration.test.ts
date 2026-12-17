@@ -3,11 +3,20 @@
 // held in this process, but for what only a server has.
 
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { execFile } from "node:child_process";
+import { X509Certificate, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import { createServer as createTlsServer } from "node:tls";
+import { promisify } from "node:util";
 
 import { Conn } from "../src/conn.js";
+import { dial, unlike } from "../src/socket.js";
 import {
+  Batch,
   Bound,
   CalendarDate,
   Client,
@@ -19,14 +28,18 @@ import {
   IndexDef,
   Insert,
   KeyRange,
+  Moment,
   PRIMARY,
+  Prepared,
   Query,
+  Rights,
   TableDef,
   Timestamp,
   Type,
   Update,
   Uuid,
   col,
+  configFromUrl,
   collect,
   concat,
   count,
@@ -37,20 +50,39 @@ import {
   json,
   list,
   max,
+  moveDatabase,
   old,
+  param,
   rank,
   scalar,
   sum,
   val,
   type Config,
   type Db,
+  type Tls,
   type Transaction,
   type ast,
 } from "../src/index.js";
+import { AUTHORITY, Certificates, Factored, SERVER, noOpenssl, type Made } from "./certificates.js";
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 import { ordersByTag } from "./summary.js";
 
 const path = binary();
+const run = promisify(execFile);
+/**
+ * Connects as the Config of `argv[2]` (JSON) says, with the package at
+ * `argv[1]`, and prints "accepted", or why not: run in a process of its
+ * own, whose system authorities NODE_EXTRA_CA_CERTS adds to.
+ */
+const ON_SYSTEM = `const { Client } = await import(process.argv[1]);
+try {
+  const db = await Client.connect(JSON.parse(process.argv[2]));
+  await db.ping();
+  db.close();
+  console.log("accepted");
+} catch (e) {
+  console.log(String(e));
+}`;
 const skip = path === null && !EMBEDDED ? "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN" : false;
 /** For what only a server has: passwords and roles, TLS, a dump, a restart, the frames on its socket. */
 const serverAlone = EMBEDDED ? "only a server has this, and with DATABASE_TEST_EMBEDDED there is none" : skip;
@@ -978,14 +1010,14 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await byConfig.ping();
   });
 
-  /** A database with users and orders, and a role `reader` that may read users. */
+  /** A database with users and orders, and a role `reader` that may read users, made by this client. */
   async function withReader(): Promise<[string, Client]> {
     const [name, db] = await fresh();
     await db.createTable(users());
     await db.createTable(orders());
     await db.insert(Insert.into("users").set("name", "ann"));
-    await server.role(["create", name, "reader"], "reader-password");
-    await server.role(["grant", name, "reader", "read", "users"]);
+    await db.roles.create("reader", "reader-password");
+    await db.roles.grant("reader", Rights.READ, "users");
     return [name, db];
   }
 
@@ -1029,7 +1061,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
   });
 
   test("a role connects with its own password and no other", { skip: serverAlone }, async () => {
-    const [name] = await withReader();
+    const [name, db] = await withReader();
     // R-A1: the password that opens a role's connection is the role's.
     (await asRole(name, "reader", "reader-password")).close();
     await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "not-the-password"), role: "reader" }));
@@ -1039,22 +1071,62 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // The role's password is not the database's.
     await code(ErrorCode.AccessDenied, Client.connect(server.config(name, "reader-password")));
     // A role that was dropped connects no more.
-    await server.role(["drop", name, "reader"]);
+    await db.roles.drop("reader");
     await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "reader-password"), role: "reader" }));
+    await code(ErrorCode.NotFound, db.roles.drop("reader"));
+    await db.roles.dropIfExists("reader");
+    // Made again, and its password changed: the connections it opens
+    // from then on take the new one.
+    await db.roles.create("reader", "reader-password");
+    await code(ErrorCode.AlreadyExists, db.roles.create("reader", "other"));
+    await db.roles.createIfNotExists("reader", "ignored");
+    const before = await asRole(name, "reader", "reader-password");
+    await db.roles.setPassword("reader", "new-password");
+    await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "reader-password"), role: "reader" }));
+    (await asRole(name, "reader", "new-password")).close();
+    // A connection opened before stays open.
+    await before.ping();
   });
 
   test("a revoke binds the next statement of a role already connected", { skip: serverAlone }, async () => {
-    const [name] = await withReader();
+    const [name, db] = await withReader();
     const reader = await asRole(name, "reader", "reader-password");
     assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
     // R-A4: the revoke is answered when the command returns, and the read
     // that begins after it goes over the connection made before it.
-    await server.role(["revoke", name, "reader", "read", "users"]);
+    await db.roles.revoke("reader", Rights.READ, "users");
     const refused = await code(ErrorCode.AccessDenied, reader.query(Query.table("users")));
     assert.match(refused.message, /role "reader"/);
-    await server.role(["grant", name, "reader", "read"]);
+    await db.roles.grantEverywhere("reader", Rights.READ);
     assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
     assert.equal((await reader.query(Query.table("orders"))).rows.length, 0);
+    // A right held on every table is not taken on one.
+    await code(ErrorCode.InvalidRequest, db.roles.revoke("reader", Rights.READ, "users"));
+    await db.roles.revokeEverywhere("reader", Rights.READ);
+    await code(ErrorCode.AccessDenied, reader.query(Query.table("orders")));
+  });
+
+  test("the roles of a database are listed with their rights", { skip: serverAlone }, async () => {
+    const [name, db] = await withReader();
+    await db.roles.create("writer", "writer-password");
+    await db.roles.grant("writer", Rights.WRITE | Rights.READ, "orders");
+    await db.roles.grantEverywhere("writer", Rights.SCHEMA);
+    assert.deepEqual(await db.roles.list(), [
+      { role: "reader", table: null, rights: Rights.NONE },
+      { role: "reader", table: "users", rights: Rights.READ },
+      { role: "writer", table: null, rights: Rights.SCHEMA },
+      { role: "writer", table: "orders", rights: Rights.READ | Rights.WRITE },
+    ]);
+    // A role makes no roles; nor does the administrator's password name a database to make them in.
+    const reader = await asRole(name, "reader", "reader-password");
+    await code(ErrorCode.AccessDenied, reader.roles.create("other", "pw"));
+    const admin = await server.admin();
+    opened.push(admin);
+    await code(ErrorCode.InvalidRequest, admin.roles.list());
+    // Rights that are not rights are not sent.
+    await assert.rejects(db.roles.grant("reader", 64, "users"), RangeError);
+    await assert.rejects(db.roles.grant("reader", Rights.READ, null as never), TypeError);
+    await assert.rejects(db.roles.revokeEverywhere("reader", -1), RangeError);
   });
 
   test("check, checkpoint, stats, dump and restore", { skip: serverAlone }, async () => {
@@ -1084,6 +1156,341 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
     await code(ErrorCode.InvalidRequest, admin.admin.restore(dump.subarray(0, written >> 1), true));
     assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
+  });
+
+  test("a prepared statement runs with the values it is given", async () => {
+    const [name, db] = await accounts();
+    const byId = new Prepared(Query.table("accounts").key([param(0)]));
+    assert.equal((await db.execute(byId, [1])).one().int("balance"), 100);
+    assert.equal((await db.execute(byId, [2n])).one().int("id"), 2);
+    assert.equal((await db.execute(byId, [3])).length, 0);
+    const open = new Prepared(Insert.into("accounts").set("id", param(0)).set("balance", param(1)).returning(["balance"]));
+    const inserted = await db.execute(open, [3, 7]);
+    assert.deepEqual([inserted.affected, inserted.one().int("balance")], [1, 7]);
+    const move = new Prepared(Update.table("accounts").key([param(0)]).set("balance", col("balance").add(param(1))));
+    assert.equal((await db.execute(move, [3, -2])).affected, 1);
+    const close = new Prepared(Delete.from("accounts").filter(col("balance").lt(param(0))));
+    assert.equal((await db.execute(close, [6])).affected, 1);
+    // A prepared statement runs in a transaction as any statement does,
+    // and the transaction can begin with it.
+    await db.exclusive(async (tx) => {
+      assert.equal((await tx.execute(byId, [1])).one().int("balance"), 100);
+      await tx.execute(move, [1, -10]);
+    });
+    assert.equal(await balance(db, 1), 90);
+    // A value is checked where it is used, and a missing one is an error
+    // of the request, which leaves the connection as it was.
+    await code(ErrorCode.TypeMismatch, db.execute(move, [1, "ten"]));
+    await code(ErrorCode.InvalidRequest, db.execute(byId, []));
+    assert.equal((await db.execute(byId, [1])).one().int("balance"), 90);
+    // The values are a list: one is written [value].
+    await assert.rejects(db.execute(byId, 1 as never), TypeError);
+    await assert.rejects(db.execute(byId, "1" as never), TypeError);
+    // The same with any client of the database: it belongs to none.
+    const other = await another(name);
+    assert.equal((await other.execute(byId, [2])).one().int("balance"), 100);
+  });
+
+  test("a connection sends a prepared statement once, and again when the server has let it go", async () => {
+    const [name] = await accounts();
+    // One connection, so that every request goes over the same.
+    const db = await another(name, { poolSize: 1 });
+    const prepared = new Prepared(Query.table("accounts").key([param(0)]).columns(["balance"]));
+    assert.equal((await db.execute(prepared, [1])).one().int("balance"), 100);
+    // Named again, it goes by its number alone: the server runs what it
+    // keeps, whatever the statement here has become meanwhile. A
+    // database held in this process keeps none, and each request brings
+    // the statement as it is.
+    const kept = prepared.statement;
+    (prepared as { statement: ast.Request }).statement = { kind: "query", query: Query.table("nothing").spec };
+    try {
+      if (EMBEDDED) {
+        await code(ErrorCode.NotFound, db.execute(prepared, [1]));
+      } else {
+        assert.equal((await db.execute(prepared, [1])).one().int("balance"), 100);
+        assert.equal((await db.explainPrepared(prepared, [1])).rowsReturned, 1);
+        assert.equal((await db.batch(new Batch().addPrepared(prepared, [2])))[0]!.one().int("balance"), 100);
+      }
+    } finally {
+      (prepared as { statement: ast.Request }).statement = kept;
+    }
+    // The server keeps 256 statements a connection: after more, it has
+    // let go of the first, says so, and is sent it again.
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    assert.equal((await db.execute(prepared, [2])).one().int("balance"), 100);
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    assert.equal((await db.batch(new Batch().addPrepared(prepared, [1]).addPrepared(prepared, [2]))).map((rows) => rows.one().int("balance")).join(), "100,100");
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    await db.exclusive(async (tx) => assert.equal((await tx.execute(prepared, [1])).one().int("balance"), 100));
+  });
+
+  test("a batch runs whole or not at all", async () => {
+    const [, db] = await accounts();
+    const transfer = (from: number, to: number, amount: number): Batch =>
+      new Batch()
+        .add(Update.table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance").sub(amount)))
+        .expect(1)
+        .add(Update.table("accounts").key([to]).set("balance", col("balance").add(amount)))
+        .expect(1)
+        .add(Query.table("accounts").columns(["id", "balance"]));
+    const [debit, credit, after] = await db.batch(transfer(1, 2, 30));
+    assert.deepEqual([debit!.affected, credit!.affected], [1, 1]);
+    assert.deepEqual(after!.objects(), [
+      { id: 1, balance: 70 },
+      { id: 2, balance: 130 },
+    ]);
+    // The debit affects no row: the batch stops there, and the credit
+    // before which it stopped never happened.
+    const unmet = await code(ErrorCode.Unmet, db.batch(transfer(1, 2, 1000)));
+    assert.match(unmet.message, /statement 1|first/);
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [70, 130]);
+    // A statement that fails undoes those before it.
+    await code(
+      ErrorCode.UniqueViolation,
+      db.batch(new Batch().add(Update.table("accounts").key([1]).set("balance", 0)).add(Insert.into("accounts").set("id", 2).set("balance", 0))),
+    );
+    assert.equal(await balance(db, 1), 70);
+    // With prepared statements in it, and nothing in it.
+    const add = new Prepared(Insert.into("accounts").set("id", param(0)).set("balance", param(1)));
+    const both = await db.batch(new Batch().addPrepared(add, [3, 1]).addPrepared(add, [4, 2]).expect(1));
+    assert.deepEqual(
+      both.map((rows) => rows.affected),
+      [1, 1],
+    );
+    assert.deepEqual(await db.batch(new Batch()), []);
+    await assert.rejects(db.batch([] as never), TypeError);
+  });
+
+  test("a query explained says what it read, and the way in", async () => {
+    const [, db] = await accounts();
+    for (let id = 3; id <= 10; id++) await db.insert(Insert.into("accounts").set("id", id).set("balance", id));
+    const one = await db.explain(Query.table("accounts").key([3]));
+    assert.deepEqual([one.indexEntries, one.rowsRead, one.rowsReturned], [0, 1, 1]);
+    assert.ok(one.took >= 0 && one.took < 60);
+    assert.match(one.way, /"accounts"/);
+    // The whole table, asked for as such, read in key order.
+    const whole = await db.explain(Query.table("accounts").whole().filter(col("balance").lt(5)));
+    assert.deepEqual([whole.rowsRead, whole.rowsReturned], [10, 2]);
+    assert.equal(whole.way, '"accounts" by the whole table');
+    assert.deepEqual((await db.query(Query.table("accounts").whole().filter(col("balance").lt(5)))).column("id"), [3, 4]);
+    const prepared = new Prepared(Query.table("accounts").key([param(0)]));
+    assert.equal((await db.explainPrepared(prepared, [4])).rowsReturned, 1);
+    // What is explained is a query.
+    await code(ErrorCode.InvalidRequest, db.explainPrepared(new Prepared(Delete.from("accounts").key([1])), []));
+    assert.equal(await balance(db, 1), 100);
+    // In a transaction too.
+    assert.equal(await db.read(async (tx) => (await tx.explain(Query.table("accounts"))).rowsReturned), 10);
+  });
+
+  test("a transaction begins with its first statement", { skip: serverAlone }, async () => {
+    const [name, db] = await accounts();
+    // Another writer whose wait for the write lock is short.
+    const other = await another(name, { lockWait: 0.2 });
+    const otherWrites = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([2]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    // Until its first statement, a transaction holds nothing: another
+    // writer goes before it.
+    const seen = await db.exclusive(async (tx) => {
+      const before = await otherWrites();
+      await tx.update(setBalance(1, 1));
+      // Now it holds the write lock, and the other waits in vain.
+      const after = await otherWrites();
+      return [before, after];
+    });
+    assert.deepEqual(seen, [true, false]);
+    // One that runs no statement sends nothing, and commits nothing.
+    assert.equal(await db.exclusive(async () => "nothing"), "nothing");
+    assert.equal(await db.transaction(async () => 7), 7);
+    assert.equal(await db.read(async () => 8), 8);
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [1, 101]);
+  });
+
+  test("over a server, serial begins with its first statement, as exclusive does", { skip: serverAlone }, async () => {
+    const [name, db] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    const otherWrites = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([2]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    // Before its first statement it holds nothing: another writer goes before it.
+    const seen = await db.serial(async (tx) => {
+      const before = await otherWrites();
+      await tx.update(setBalance(1, 1));
+      const after = await otherWrites();
+      return [before, after];
+    });
+    assert.deepEqual(seen, [true, false]);
+    assert.equal(await db.serial(async () => "nothing"), "nothing");
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [1, 101]);
+  });
+
+  test("a first statement refused before it was sent leaves the transaction to begin with the next", async () => {
+    const [, db] = await accounts();
+    const walk = Query.table("accounts").ancestors([[1]], "id").maxDepth(-1);
+    await assert.rejects(
+      db.exclusive(async (tx) => {
+        // Never sent: a depth below zero cannot be written.
+        await assert.rejects(tx.query(walk), RangeError);
+        // So this is the first statement, and the transaction begins with it.
+        await tx.insert(Insert.into("accounts").set("id", 3).set("balance", 3));
+        assert.equal(await balance(tx, 3), 3);
+        throw new Error("rolled back");
+      }),
+      /rolled back/,
+    );
+    assert.equal(await db.get("accounts", [3]), null);
+    // A first statement the server refused did begin the transaction, as
+    // the server holds it: dead, until it is rolled back.
+    await db
+      .exclusive(async (tx) => {
+        await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+        await code(ErrorCode.TransactionAborted, tx.insert(Insert.into("accounts").set("id", 3).set("balance", 3)));
+        throw new Error("rolled back");
+      })
+      .catch((e: unknown) => assert.match(String(e), /rolled back/));
+    assert.equal(await db.get("accounts", [3]), null);
+    const tx = await db.begin();
+    await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+    await code(ErrorCode.TransactionAborted, tx.commit());
+    assert.equal(await balance(db, 1), 100);
+  });
+
+  test("optimistic runs: as many as the setting says, then the write lock", { skip: serverAlone }, async () => {
+    const [name] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    // A run that holds the write lock keeps the other writer out; one
+    // beside the others does not. Account 3 is one no run reads.
+    await other.insert(Insert.into("accounts").set("id", 3).set("balance", 0));
+    const beside = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([3]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    /** Runs a transaction that conflicts on each of the first `conflicts` runs that are beside the others, and says how each run went. */
+    const runs = async (db: Client, conflicts: number): Promise<string[]> => {
+      const seen: string[] = [];
+      await db.transaction(async (tx) => {
+        const available = await balance(tx, 1);
+        const optimistic = await beside();
+        seen.push(optimistic ? "beside" : "locked");
+        if (optimistic && seen.length <= conflicts) await other.update(bump);
+        await tx.update(setBalance(2, available));
+      });
+      return seen;
+    };
+    const set = async (optimisticRuns: number): Promise<Client> => another(name, { optimisticRuns });
+    assert.deepEqual(await runs(await set(0), 1), ["locked"]);
+    assert.deepEqual(await runs(await set(1), 0), ["beside"]);
+    assert.deepEqual(await runs(await set(1), 1), ["beside", "locked"]);
+    assert.deepEqual(await runs(await set(2), 2), ["beside", "beside", "locked"]);
+    assert.deepEqual(await runs(await set(3), 2), ["beside", "beside", "beside"]);
+    // By URL too.
+    const byUrl = await Client.connect(`database://${name}:${PASSWORD}@127.0.0.1:${server.port}?optimistic_runs=0`);
+    opened.push(byUrl);
+    assert.deepEqual(await runs(byUrl, 0), ["locked"]);
+    await assert.rejects(another(name, { optimisticRuns: -1 }), RangeError);
+    await assert.rejects(another(name, { optimisticRuns: 1.5 }), RangeError);
+  });
+
+  /**
+   * Runs transactions whose first runs mostly conflict, and checks that
+   * the contention builds up and goes away as it should. `write` is the
+   * last statement of each: where its conflict shows, at the commit or
+   * in the statement itself, the count must be kept the same.
+   */
+  async function contention(write: (available: number) => Update): Promise<void> {
+    const [name] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    await other.insert(Insert.into("accounts").set("id", 3).set("balance", 0));
+    const beside = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([3]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    const db = await another(name);
+    const runs = async (conflicts: number): Promise<string> => {
+      const seen: string[] = [];
+      await db.transaction(async (tx) => {
+        const available = await balance(tx, 1);
+        const optimistic = await beside();
+        seen.push(optimistic ? "b" : "l");
+        if (optimistic && seen.length <= conflicts) await other.update(bump);
+        await tx.update(write(available));
+      });
+      return seen.join("");
+    };
+    // Each first run that conflicts counts 2, each that commits takes 1
+    // off: two commits for every conflict keep the count down.
+    for (let n = 0; n < 4; n++) {
+      assert.equal(await runs(1), "bb");
+      assert.equal(await runs(0), "b");
+      assert.equal(await runs(0), "b");
+    }
+    // Four conflicts more than commits: the database is contended. The
+    // fourth's second run is not made beside the others.
+    assert.deepEqual([await runs(1), await runs(1), await runs(1), await runs(1)], ["bb", "bb", "bb", "bl"]);
+    // Now one transaction in eight is run beside the others, and the
+    // seven after it go to the write lock at once.
+    assert.equal(await runs(1), "bl");
+    for (let n = 0; n < 7; n++) assert.equal(await runs(0), "l");
+    // The eighth is run beside the others, and its commit stands for
+    // eight: the contention is over.
+    assert.equal(await runs(0), "b");
+    assert.equal(await runs(1), "bb");
+  }
+
+  test("while most first runs conflict, a transaction goes to the write lock", { skip: serverAlone }, async () => {
+    // By key, the update is made on the transaction's own copy, and the
+    // conflict is found at the commit.
+    await contention((available) => setBalance(2, available));
+  });
+
+  test("a first run whose statement conflicts counts as one that conflicts", { skip: serverAlone }, async () => {
+    // By filter, the update takes the write lock, and the conflict fails
+    // the statement inside `work`, before any commit.
+    await contention((available) => Update.table("accounts").filter(col("id").eq(2)).set("balance", available));
+  });
+
+  test("a commit that fails for another reason than a conflict is not run again", { skip: serverAlone }, async () => {
+    const own = await Server.start(path!);
+    try {
+      const db = await own.client("dropped", { poolSize: 1 });
+      const admin = await own.admin();
+      await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+      let runs = 0;
+      // The database is dropped between the statement and the commit:
+      // the commit fails with `Unavailable`, which another run would not
+      // mend, so it is the transaction's error, and `work` ran once.
+      await code(
+        ErrorCode.Unavailable,
+        db.transaction(async (tx) => {
+          runs++;
+          await tx.insert(Insert.into("t").set("id", runs));
+          await admin.admin.dropDatabase("dropped");
+        }),
+      );
+      assert.equal(runs, 1);
+      db.close();
+      admin.close();
+    } finally {
+      await own.stop();
+    }
   });
 
   test("a pooled connection from before a restart is replaced", { skip: serverAlone }, async () => {
@@ -1240,6 +1647,530 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
   });
 
+  // R-O12, rule 17(d): with no name to verify the server for (no host, a
+  // host of `[]`, or an empty tls_name), TLS cannot be set up, whatever is
+  // trusted, and nothing is dialed, as the Rust client refuses it. The
+  // files are read first, as there.
+  test("an empty name is refused before anything is dialed", async () => {
+    const dialed: Socket[] = [];
+    const listener = createServer((socket) => dialed.push(socket));
+    await new Promise<void>((resolve) => listener.listen(0, resolve));
+    const port = (listener.address() as AddressInfo).port;
+    try {
+      const trusts: [string, Tls][] = [
+        ["tls=on", {}],
+        [`tls_ca=${encodeURIComponent(fixture("ca.pem"))}`, { ca: fixture("ca.pem") }],
+        [`tls_cert=${encodeURIComponent(fixture("server.pem"))}`, { cert: fixture("server.pem") }],
+      ];
+      for (const [settings, tls] of trusts) {
+        const base = { ...required.config("test"), port };
+        for (const [target, what] of [
+          [{ ...base, host: "", tls }, "no host"],
+          [`database://test:${PASSWORD}@[]:${port}?${settings}`, "host []"],
+          [{ ...base, host: "localhost", tls: { ...tls, name: "" } }, "tls_name empty"],
+        ] as [string | Config, string][]) {
+          const refused = await code(ErrorCode.Connection, Client.connect(target));
+          assert.equal(refused.message, 'TLS cannot be set up: "" is not a name a certificate can be for', `${settings}, ${what}`);
+          // A connection opened by itself, not by a client's pool.
+          const alone = await code(ErrorCode.Connection, Conn.open(typeof target === "string" ? configFromUrl(target) : target));
+          assert.equal(alone.message, refused.message, `${settings}, ${what}, alone`);
+        }
+      }
+      // A file that cannot be read is said first.
+      const unreadable: Config = { ...required.config("test"), port, host: "", tls: { ca: "/nowhere/ca.pem" } };
+      for (const attempt of [Client.connect(unreadable), Conn.open(unreadable)]) {
+        assert.match((await code(ErrorCode.Connection, attempt)).message, /TLS cannot be set up: .*\/nowhere\/ca\.pem/);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(dialed.length, 0);
+    } finally {
+      for (const socket of dialed) socket.destroy();
+      await new Promise((resolve) => listener.close(resolve));
+    }
+  });
+
+  // R-O12: a client given the server's certificate itself takes for the
+  // server whoever presents exactly that one and holds its key: no
+  // authority, name or date is asked.
+  test("a client given the server's certificate trusts that one and no other", async () => {
+    const cert = `tls_cert=${encodeURIComponent(fixture("server.pem"))}`;
+    for (const server of [required, optional]) {
+      const db = await connect(url(server, "127.0.0.1", `${cert}&tls_name=not-in-the-certificate.test`));
+      await db.ping();
+    }
+    const byConfig = await connect({ ...required.config("test"), tls: { cert: fixture("server.pem"), name: "elsewhere.test" } });
+    await byConfig.ping();
+    for (const other of ["renewed.pem", "stranger.pem", "ca.pem"]) {
+      const refused = await code(ErrorCode.Connection, Client.connect(url(required, "localhost", `tls_cert=${encodeURIComponent(fixture(other))}`)));
+      assert.match(refused.message, /the TLS handshake with the database at localhost:\d+ failed: the server presented a certificate other than the one given to trust/, other);
+    }
+    const empty = await code(ErrorCode.Connection, Client.connect(url(required, "localhost", `tls_cert=${encodeURIComponent(fixture("server.key"))}`)));
+    assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
+    // One of an authority and a certificate.
+    await code(ErrorCode.InvalidRequest, Client.connect({ ...required.config("test"), tls: { ca: fixture("ca.pem"), cert: fixture("server.pem") } }));
+    // To a server that serves no TLS, it says nothing in the clear either.
+    const clear = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", cert)));
+    assert.match(clear.message, /does not serve TLS/);
+  });
+
+  // R-O12, rule 17(d): the authorities of tls_ca and the names a
+  // certificate is for are read as the Rust client reads them. The
+  // fixtures' servers' certificates are issued by `intermediate-ca.pem`,
+  // itself issued by `chain-ca.pem`, and each server sends its own and the
+  // intermediate's; those that name themselves as their issuer are made
+  // here.
+  test("authorities and names are read as the Rust client reads them", async () => {
+    const own = await Promise.all(["intermediate", "common-name", "partial-wildcard"].map((certificate) => Server.start(path!, { tls: "required", certificate })));
+    const [chained, commonName, partial] = own as [Server, Server, Server];
+    for (const server of own) (await server.client("test")).close();
+    const files = mkdtempSync(join(tmpdir(), "database-typescript-tls-"));
+    const handshake = (server: Server): RegExp => new RegExp(`the TLS handshake with the database at 127\\.0\\.0\\.1:${server.port} failed: .`);
+    let made: Certificates | undefined;
+    try {
+      // An intermediate authority is one to trust by itself, without the
+      // root above it; the root is one too.
+      for (const authority of ["intermediate-ca.pem", "chain-ca.pem"]) {
+        for (const name of ["database.test", "127.0.0.1", "::1", "DATABASE.Test"]) {
+          const db = await connect({ ...chained.config("test"), tls: { ca: fixture(authority), name } });
+          await db.ping();
+        }
+      }
+      await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: fixture("ca.pem") } }));
+
+      // The server's own certificate is no authority: not the one alone,
+      // nor that of a chain without the intermediate above it.
+      const alone = await code(ErrorCode.Connection, Client.connect(url(required, "127.0.0.1", `tls_ca=${encodeURIComponent(fixture("server.pem"))}`)));
+      assert.match(alone.message, handshake(required));
+      const [leaf] = /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----\n/.exec(readFileSync(fixture("intermediate.pem"), "latin1"))!;
+      writeFileSync(join(files, "leaf.pem"), leaf);
+      const leafAlone = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: join(files, "leaf.pem"), name: "database.test" } }));
+      assert.match(leafAlone.message, handshake(chained));
+      // With the authority that issued it, the same file is one.
+      writeFileSync(join(files, "leaf-and-issuer.pem"), leaf + readFileSync(fixture("intermediate-ca.pem"), "latin1"));
+      await (await connect({ ...chained.config("test"), tls: { ca: join(files, "leaf-and-issuer.pem"), name: "database.test" } })).ping();
+
+      // A certificate whose subject's common name is the name, with no
+      // names of its own, is for nothing; exactly that certificate is
+      // still the server's.
+      for (const name of ["database.test", "127.0.0.1"]) {
+        const refused = await code(ErrorCode.Connection, Client.connect({ ...commonName.config("test"), tls: { ca: fixture("chain-ca.pem"), name } }));
+        assert.match(refused.message, handshake(commonName));
+      }
+      await (await connect({ ...commonName.config("test"), tls: { cert: fixture("common-name.pem"), name: "database.test" } })).ping();
+
+      // A wildcard is the whole leftmost label or nothing: `d*.example.test`
+      // is for no name.
+      for (const name of ["database.example.test", "d.example.test", "db.example.test"]) {
+        const refused = await code(ErrorCode.Connection, Client.connect({ ...partial.config("test"), tls: { ca: fixture("chain-ca.pem"), name } }));
+        assert.match(refused.message, new RegExp(`${handshake(partial).source}*not for ${name.replace(/\./g, "\\.")}`), name);
+      }
+
+      // A file of PEM blocks is read for its certificates alone: the key
+      // beside them, before or after, is passed over.
+      const key = readFileSync(fixture("intermediate.key"), "latin1");
+      const certificate = readFileSync(fixture("intermediate.pem"), "latin1");
+      writeFileSync(join(files, "key-first.pem"), key + certificate);
+      writeFileSync(join(files, "key-last.pem"), certificate + key);
+      for (const file of ["key-first.pem", "key-last.pem"]) {
+        await (await connect({ ...chained.config("test"), tls: { cert: join(files, file), name: "elsewhere.test" } })).ping();
+      }
+      writeFileSync(join(files, "authority-and-key.pem"), key + readFileSync(fixture("intermediate-ca.pem"), "latin1") + key);
+      await (await connect({ ...chained.config("test"), tls: { ca: join(files, "authority-and-key.pem"), name: "database.test" } })).ping();
+      // The file's first certificate is the one: the intermediate's,
+      // second in the file, is not the server's.
+      writeFileSync(join(files, "intermediate-first.pem"), readFileSync(fixture("intermediate-ca.pem"), "latin1") + certificate);
+      const other = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { cert: join(files, "intermediate-first.pem") } }));
+      assert.match(other.message, /a certificate other than the one given to trust/);
+      const keyOnly = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: fixture("intermediate.key") } }));
+      assert.match(keyOnly.message, /TLS cannot be set up: .*intermediate\.key holds no certificate$/);
+
+      // A certificate that names itself as its issuer is its own authority
+      // only where its own key signed it: not one signed by another key
+      // under the same name, whether it carries key identifiers, none, or
+      // an authority's identifier by a serial that is not its own; nor is
+      // one its own key signed under another's name.
+      if (noOpenssl() === false) {
+        made = new Certificates();
+        const subject = "/CN=self-issued.test";
+        made.make("other", { subject, extensions: AUTHORITY, serial: 1 });
+        // An authority by another name, of the same key.
+        made.make("another", { subject: "/CN=Another", extensions: AUTHORITY, key: "own" });
+        for (const [name, identifiers, by] of [
+          ["no-key-identifiers", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=none"], "other"],
+          ["key-identifiers", ["subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid:always"], "other"],
+          ["serial-identifier", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=issuer:always"], "other"],
+          ["under-another-name", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=none"], "another"],
+        ] as [string, string[], string][]) {
+          made.make(name, { subject, extensions: [...SERVER, ...identifiers], by, key: "own", serial: 2 });
+          const server = await Server.start(path!, { tls: "required", certificate: made.bundle(`${name}-served`, name) });
+          own.push(server);
+          (await server.client("test")).close();
+          const refused = await code(ErrorCode.Connection, Client.connect({ ...server.config("test"), host: "localhost", tls: { ca: made.path(`${name}.pem`) } }));
+          assert.match(refused.message, new RegExp(`^the TLS handshake with the database at localhost:${server.port} failed: .`), name);
+          // Exactly that certificate is still the server's.
+          await (await connect({ ...server.config("test"), host: "localhost", tls: { cert: made.path(`${name}.pem`) } })).ping();
+        }
+      }
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+      made?.remove();
+      await Promise.all(own.map((server) => server.stop()));
+    }
+  });
+
+  // 13. A key webpki distrusts (one of eMudhra's G3 authorities', which
+  // nobody here holds) refuses the chain wherever it is, the authority
+  // included.
+  test("a chain with a key webpki distrusts is refused", { skip: noOpenssl() }, () => {
+    const made = new Certificates();
+    try {
+      made.make("root", { subject: "/CN=Root", extensions: AUTHORITY });
+      made.make("ca", { subject: "/CN=Intermediate", extensions: AUTHORITY, by: "root" });
+      made.make("leaf", { subject: "/CN=leaf", extensions: SERVER, by: "ca" });
+      const names = ["leaf", "ca", "root"];
+      const chain = (): X509Certificate[] => names.map((name) => new X509Certificate(readFileSync(made.path(`${name}.pem`))));
+      assert.equal(unlike(chain()), undefined);
+      const distrusted = Buffer.from(
+        "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d44f91e15606b63ccedab468",
+        "hex",
+      );
+      for (const [at, name] of names.entries()) {
+        const original = readFileSync(made.path(`${name}.pem`));
+        made.withKey(name, names[at + 1] ?? name, distrusted);
+        assert.match(unlike(chain()) ?? "taken", /has a key webpki distrusts$/, name);
+        writeFileSync(made.path(`${name}.pem`), original);
+      }
+    } finally {
+      made.remove();
+    }
+  });
+
+  // R-O12, rule 17(d): a chain is verified as the Rust client (webpki)
+  // verifies it, against certificates made here: the server's own
+  // certificate is no authority unless it signed itself, and is still
+  // asked its dates and its uses; every certificate below the authority
+  // is asked its uses, its signature, its critical extensions and
+  // whether it is an authority, and every key its kind and size; and the
+  // names an authority or an intermediate is constrained to are kept.
+  test("a chain is verified as the Rust client verifies it", { skip: noOpenssl() }, async () => {
+    const made = new Certificates();
+    const servers = new Map<string, Server>();
+    try {
+      made.make("root", { subject: "/CN=Root", extensions: AUTHORITY });
+      const chain = (name: string, intermediate: string[], leaf: string[] = SERVER, root = "root"): string => {
+        made.make(`${name}-ca`, { subject: `/CN=${name} intermediate`, extensions: [...AUTHORITY, ...intermediate], by: root });
+        made.make(name, { subject: `/CN=${name}`, extensions: leaf, by: `${name}-ca` });
+        return made.bundle(`${name}-served`, name, `${name}-ca`);
+      };
+      const own = (name: string, extensions: string[], days?: number): string => {
+        made.make(name, { subject: `/CN=${name}`, extensions, ...(days === undefined ? {} : { days }) });
+        return made.bundle(`${name}-served`, name);
+      };
+      const files: Record<string, string> = {
+        chain: chain("chain", []),
+        // Signed by their own key, as the server's own.
+        self: own("self", SERVER),
+        "self-signing-only": own("self-signing-only", [...SERVER, "keyUsage=critical,digitalSignature"]),
+        "self-signing-only-expired": own("self-signing-only-expired", [...SERVER, "keyUsage=critical,digitalSignature"], -1),
+        "self-signing-only-for-clients": own("self-signing-only-for-clients", [...SERVER.slice(0, 2), "extendedKeyUsage=clientAuth", "keyUsage=critical,digitalSignature"]),
+        "self-expired": own("self-expired", SERVER, -1),
+        "self-for-clients": own("self-for-clients", [...SERVER.slice(0, 2), "extendedKeyUsage=clientAuth"]),
+        "self-for-any-use": own("self-for-any-use", [...SERVER.slice(0, 2), "extendedKeyUsage=anyExtendedKeyUsage"]),
+        // The uses of the server's own certificate, and of its intermediate.
+        "leaf-for-any-use": chain("leaf-for-any-use", [], [...SERVER.slice(0, 2), "extendedKeyUsage=anyExtendedKeyUsage"]),
+        "leaf-for-no-use": chain("leaf-for-no-use", [], [...SERVER.slice(0, 2), "2.5.29.37=DER:30:00"]),
+        "leaf-for-every-use": chain("leaf-for-every-use", [], SERVER.slice(0, 2)),
+        "under-servers": chain("under-servers", ["extendedKeyUsage=serverAuth"]),
+        "under-clients": chain("under-clients", ["extendedKeyUsage=clientAuth"]),
+        "under-any-use": chain("under-any-use", ["extendedKeyUsage=anyExtendedKeyUsage"]),
+        "under-no-use": chain("under-no-use", ["2.5.29.37=DER:30:00"]),
+        // The names an intermediate is constrained to.
+        "under-constrained": chain("under-constrained", ["nameConstraints=critical,permitted;DNS:.example.test"]),
+      };
+      // The names an authority is constrained to, which this server is not
+      // for, and those it is for.
+      made.make("constrained", { subject: "/CN=Constrained", extensions: [...AUTHORITY, "nameConstraints=critical,permitted;DNS:.example.test"] });
+      files["below-constrained"] = chain("below-constrained", [], SERVER, "constrained");
+      made.make("permitting", { subject: "/CN=Permitting", extensions: [...AUTHORITY, "nameConstraints=critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255"] });
+      files["below-permitting"] = chain("below-permitting", [], SERVER, "permitting");
+      await Promise.all(
+        Object.entries(files).map(async ([name, file]) => {
+          const server = await Server.start(path!, { tls: "required", certificate: file });
+          servers.set(name, server);
+          (await server.client("test")).close();
+        }),
+      );
+
+      const attempt = (name: string, ...authorities: string[]): Promise<Client> => {
+        const file = authorities.length === 1 ? made.path(`${authorities[0]}.pem`) : `${made.bundle(authorities.join("+"), ...authorities)}.pem`;
+        return Client.connect({ ...servers.get(name)!.config("test"), host: "localhost", tls: { ca: file } });
+      };
+      const accepted = async (name: string, ...authorities: string[]): Promise<void> => {
+        const db = await attempt(name, ...authorities).catch((e: unknown) => assert.fail(`${name} against ${authorities.join(", ")}: ${String(e)}`));
+        try {
+          await db.ping();
+        } finally {
+          db.close();
+        }
+      };
+      const refused = async (name: string, ...authorities: string[]): Promise<void> => {
+        const refusal = await code(ErrorCode.Connection, attempt(name, ...authorities));
+        assert.match(refusal.message, new RegExp(`^the TLS handshake with the database at localhost:${servers.get(name)!.port} failed: .`), `${name} against ${authorities.join(", ")}`);
+      };
+
+      // 1. The server's own certificate is no authority by itself, also
+      // where the server sends its intermediate after it; beside the root
+      // or the intermediate, it is.
+      await accepted("chain", "root");
+      await accepted("chain", "chain-ca");
+      await refused("chain", "chain");
+      await accepted("chain", "chain", "root");
+      await accepted("chain", "chain", "chain-ca");
+
+      // 2. One that signed itself is its own authority, whatever uses of
+      // its key it names; it is still asked its dates and its uses.
+      await accepted("self", "self");
+      await accepted("self-signing-only", "self-signing-only");
+      await refused("self-expired", "self-expired");
+      await refused("self-for-clients", "self-for-clients");
+      await refused("self-for-any-use", "self-for-any-use");
+      await refused("self-signing-only-expired", "self-signing-only-expired");
+      await refused("self-signing-only-for-clients", "self-signing-only-for-clients");
+
+      // 5. Where the server's own certificate, or its intermediate, names
+      // the uses of its key, serving is one of them: any use alone is
+      // not, and naming none is not either.
+      await accepted("leaf-for-every-use", "root");
+      await refused("leaf-for-any-use", "root");
+      await refused("leaf-for-no-use", "root");
+      await accepted("under-servers", "root");
+      for (const name of ["under-clients", "under-any-use", "under-no-use"]) {
+        await refused(name, "root");
+        // Also where the file holds the server's own certificate.
+        await refused(name, name, "root");
+      }
+
+      // 6. An authority's constraints on names are kept, as an
+      // intermediate's are, also where the file holds the server's own
+      // certificate.
+      await refused("below-constrained", "constrained");
+      await refused("below-constrained", "below-constrained", "constrained");
+      await accepted("below-permitting", "permitting");
+      await refused("under-constrained", "root");
+      await refused("under-constrained", "under-constrained", "root");
+      await refused("under-constrained", "under-constrained-ca");
+
+      // 6b-10. What else webpki asks of every certificate below the
+      // authority, and of the server's own where it is its own authority,
+      // where OpenSSL alone would take the chain (or does not, and the row
+      // guards it): each row is tried with its authority as tls_ca, and
+      // among the system's (tls=on). The server cannot serve a certificate
+      // webpki cannot read (of version 1, or with a critical extension it
+      // does not know), so those are served by a server that only shakes
+      // hands, and tried with tls_ca.
+      const RSA = (bits: number): string[] => ["-algorithm", "RSA", "-pkeyopt", `rsa_keygen_bits:${bits}`];
+      const EC = (curve: string): string[] => ["-algorithm", "EC", "-pkeyopt", `ec_paramgen_curve:${curve}`];
+      const PSS = (salt: string): string[] => ["-sha256", "-sigopt", "rsa_padding_mode:pss", "-sigopt", `rsa_pss_saltlen:${salt}`];
+      const below = (name: string, how: { ca?: Partial<Made>; leaf?: Partial<Made>; root?: string } = {}): Row => {
+        made.make(`${name}-ca`, { subject: `/CN=${name} intermediate`, extensions: AUTHORITY, by: how.root ?? "root", ...how.ca });
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by: `${name}-ca`, ...how.leaf });
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: how.root ?? "root" };
+      };
+      const alone = (name: string, how: Partial<Made> = {}): Row => {
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, ...how });
+        return { served: made.bundle(`${name}-served`, name), authority: name };
+      };
+      // One signed with RSA and SHA-256, signed again with the NULL
+      // parameters of that algorithm left out.
+      const withoutParameters = (name: string): Row => {
+        below(name, { ca: { keyType: RSA(2048) } });
+        made.withoutParameters(name, `${name}-ca`);
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
+      // Those signed again by hand as of a version but 3, their
+      // extensions kept: the server's own, or its intermediate.
+      const belowOfVersion = (name: string, which: "leaf" | "ca", version: 1 | 2): Row => {
+        below(name);
+        if (which === "leaf") made.version(name, `${name}-ca`, version);
+        else made.version(`${name}-ca`, "root", version);
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
+      const aloneOfVersion = (name: string, version: 1 | 2): Row => {
+        alone(name);
+        made.version(name, name, version);
+        return { served: made.bundle(`${name}-served`, name), authority: name };
+      };
+      // A chain of `count` intermediates, each signed by the one above.
+      const deeper = (name: string, count: number): Row => {
+        let by = "root";
+        const intermediates: string[] = [];
+        for (let at = 1; at <= count; at++) {
+          made.make(`${name}-ca${at}`, { subject: `/CN=${name} intermediate ${at}`, extensions: AUTHORITY, by });
+          intermediates.unshift((by = `${name}-ca${at}`));
+        }
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by });
+        return { served: made.bundle(`${name}-served`, name, ...intermediates), authority: "root" };
+      };
+      interface Row {
+        served: string;
+        authority: string;
+      }
+      made.make("weak-root", { subject: "/CN=Weak root", extensions: AUTHORITY, keyType: RSA(1024) });
+      // The authority is not asked its signature, its version or its
+      // extensions, only its key.
+      made.make("sha1-root", { subject: "/CN=SHA-1 root", extensions: AUTHORITY, keyType: RSA(2048), signing: ["-sha1"] });
+      made.make("version-1-root", { subject: "/CN=Version 1 root", extensions: [] });
+      made.make("huge-root", { subject: "/CN=Huge root", extensions: AUTHORITY, keyType: RSA(8200) });
+      made.make("compressed-root", { subject: "/CN=Compressed root", extensions: AUTHORITY, point: "compressed" });
+      const exponent = (e: number): string[] => [...RSA(2048), "-pkeyopt", `rsa_keygen_pubexp:${e}`];
+      // An intermediate whose key is `key` (signed again by the root), on a
+      // modulus whose primes are known, the server's certificate signed for
+      // that key by hand.
+      const factored = new Factored(65537n * 32769n);
+      const keyed = (name: string, e: bigint, written?: string): Row => {
+        below(name, { ca: { keyType: RSA(2048) } });
+        // An even exponent signs only what has a square root: made again until it has.
+        while (!made.signedBy(name, (encoded) => factored.sign(encoded, e))) made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by: `${name}-ca` });
+        made.withKey(`${name}-ca`, "root", factored.key(e, written));
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
+      made.make("deep-ca", { subject: "/CN=Deep top", extensions: [...AUTHORITY, "basicConstraints=critical,CA:TRUE,pathlen:0"], by: "root" });
+      made.make("deep-ca2", { subject: "/CN=Deep below", extensions: AUTHORITY, by: "deep-ca" });
+      made.make("deep", { subject: "/CN=deep", extensions: SERVER, by: "deep-ca2" });
+      const serving = SERVER.slice(0, 2);
+      const rows: [string, Row, boolean, "stand-in"?][] = [
+        // 7. Server Gated Cryptography is not serving.
+        ["leaf-ms-sgc", below("leaf-ms-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=msSGC"] } }), false],
+        ["leaf-ns-sgc", below("leaf-ns-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=nsSGC"] } }), false],
+        ["leaf-serving-and-sgc", below("leaf-serving-and-sgc", { leaf: { extensions: [...serving, "extendedKeyUsage=serverAuth,msSGC,nsSGC"] } }), true],
+        ["under-ms-sgc", below("under-ms-sgc", { ca: { extensions: [...AUTHORITY, "extendedKeyUsage=msSGC"] } }), false],
+        ["under-ns-sgc", below("under-ns-sgc", { ca: { extensions: [...AUTHORITY, "extendedKeyUsage=nsSGC"] } }), false],
+        ["self-ms-sgc", alone("self-ms-sgc", { extensions: [...serving, "extendedKeyUsage=msSGC"] }), false],
+        ["self-ns-sgc", alone("self-ns-sgc", { extensions: [...serving, "extendedKeyUsage=nsSGC"] }), false],
+        // 6b. One that is its own authority is held to its own constraints
+        // by webpki, which nothing here would hold it to.
+        ["self-constrained", alone("self-constrained", { extensions: [...SERVER, "nameConstraints=critical,permitted;DNS:.example.test"] }), false],
+        // 8. The algorithms of the signatures, and the keys that make them.
+        ["signed-rsa-sha256", below("signed-rsa-sha256", { ca: { keyType: RSA(2048) } }), true],
+        ["signed-rsa-sha512", below("signed-rsa-sha512", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha512"] } }), true],
+        ["signed-rsa-without-parameters", withoutParameters("signed-rsa-without-parameters"), true],
+        ["signed-rsa-sha1", below("signed-rsa-sha1", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha1"] } }), false],
+        ["signed-rsa-sha224", below("signed-rsa-sha224", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-sha224"] } }), false],
+        ["signed-rsa-md5", below("signed-rsa-md5", { ca: { keyType: RSA(2048) }, leaf: { signing: ["-md5"] } }), false],
+        ["signed-pss", below("signed-pss", { ca: { keyType: RSA(2048) }, leaf: { signing: PSS("digest") } }), true],
+        ["signed-pss-short-salt", below("signed-pss-short-salt", { ca: { keyType: RSA(2048) }, leaf: { signing: PSS("20") } }), false],
+        ["signed-p256-sha384", below("signed-p256-sha384", { leaf: { signing: ["-sha384"] } }), true],
+        ["signed-p384-sha256", below("signed-p384-sha256", { ca: { keyType: EC("P-384") } }), true],
+        ["signed-ecdsa-sha512", below("signed-ecdsa-sha512", { leaf: { signing: ["-sha512"] } }), false],
+        ["signed-ed25519", below("signed-ed25519", { ca: { keyType: ["-algorithm", "ED25519"] } }), true],
+        ["signed-rsa-1024", below("signed-rsa-1024", { ca: { keyType: RSA(1024) } }), false],
+        ["signed-p521", below("signed-p521", { ca: { keyType: EC("P-521") } }), false],
+        ["below-weak-root", below("below-weak-root", { root: "weak-root" }), false],
+        ["self-sha1", alone("self-sha1", { signing: ["-sha1"] }), false],
+        // 9. The server's certificate is no authority's; one above it is.
+        ["leaf-authority", below("leaf-authority", { leaf: { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "extendedKeyUsage=serverAuth"] } }), false],
+        ["self-authority", alone("self-authority", { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "extendedKeyUsage=serverAuth"] }), false],
+        ["under-no-basic-constraints", below("under-no-basic-constraints", { ca: { extensions: ["keyUsage=critical,keyCertSign,cRLSign"] } }), false],
+        ["under-netscape-authority", below("under-netscape-authority", { ca: { extensions: ["keyUsage=critical,keyCertSign,cRLSign", "nsCertType=sslCA"] } }), false],
+        ["under-version-1", below("under-version-1", { ca: { extensions: [] } }), false],
+        ["under-path-length", { served: made.bundle("deep-served", "deep", "deep-ca2", "deep-ca"), authority: "root" }, false],
+        ["leaf-version-1", below("leaf-version-1", { leaf: { extensions: [] } }), false, "stand-in"],
+        ["self-version-1", alone("self-version-1", { extensions: [] }), false, "stand-in"],
+        // Of version 2, or of 1 with extensions, the server's own or its intermediate.
+        ["leaf-version-2", belowOfVersion("leaf-version-2", "leaf", 2), false, "stand-in"],
+        ["leaf-version-1-extensions", belowOfVersion("leaf-version-1-extensions", "leaf", 1), false, "stand-in"],
+        ["under-version-2", belowOfVersion("under-version-2", "ca", 2), false],
+        ["under-version-1-extensions", belowOfVersion("under-version-1-extensions", "ca", 1), false],
+        ["self-version-2", aloneOfVersion("self-version-2", 2), false, "stand-in"],
+        ["self-version-1-extensions", aloneOfVersion("self-version-1-extensions", 1), false, "stand-in"],
+        // An authority by its basicConstraints though its key only signs.
+        ["leaf-authority-signing-only", below("leaf-authority-signing-only", { leaf: { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth"] } }), false],
+        ["self-authority-signing-only", alone("self-authority-signing-only", { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth"] }), false],
+        // 12. At most six intermediates.
+        ["six-intermediates", deeper("six-intermediates", 6), true],
+        ["seven-intermediates", deeper("seven-intermediates", 7), false],
+        // 11. Keys as ring reads them: an EC point uncompressed, an RSA
+        // exponent odd and of 3 to 2^33-1.
+        ["under-compressed-point", below("under-compressed-point", { ca: { point: "compressed" } }), false],
+        ["under-hybrid-point", below("under-hybrid-point", { ca: { point: "hybrid" } }), false],
+        ["leaf-compressed-point", below("leaf-compressed-point", { leaf: { point: "compressed" } }), false, "stand-in"],
+        ["below-compressed-root", below("below-compressed-root", { root: "compressed-root" }), false],
+        ["under-exponent-3", below("under-exponent-3", { ca: { keyType: exponent(3) } }), true],
+        ["under-exponent-largest", below("under-exponent-largest", { ca: { keyType: exponent(2 ** 33 - 1) } }), true],
+        ["under-exponent-too-large", below("under-exponent-too-large", { ca: { keyType: exponent(2 ** 33 + 1) } }), false],
+        ["under-exponent-signed-by-hand", keyed("under-exponent-signed-by-hand", 65537n), true],
+        ["under-exponent-1", keyed("under-exponent-1", 1n), false],
+        ["under-exponent-even", keyed("under-exponent-even", 65538n), false],
+        // 14. The same exponent with a needless leading zero.
+        ["under-exponent-padded", keyed("under-exponent-padded", 65537n, "00010001"), false],
+        // The authority's signature, version and extensions are its own.
+        ["below-sha1-root", below("below-sha1-root", { root: "sha1-root" }), true],
+        ["below-version-1-root", below("below-version-1-root", { root: "version-1-root" }), true],
+        ["below-huge-root", below("below-huge-root", { root: "huge-root" }), false],
+        // 10. No extension webpki does not know is critical.
+        ["under-critical-policies", below("under-critical-policies", { ca: { extensions: [...AUTHORITY, "certificatePolicies=critical,1.2.3.4"] } }), false],
+        ["leaf-critical-policies", below("leaf-critical-policies", { leaf: { extensions: [...SERVER, "certificatePolicies=critical,1.2.3.4"] } }), false, "stand-in"],
+        ["self-critical-policies", alone("self-critical-policies", { extensions: [...SERVER, "certificatePolicies=critical,1.2.3.4"] }), false, "stand-in"],
+        // What the server that only shakes hands serves is otherwise taken.
+        ["leaf-stand-in", below("leaf-stand-in"), true, "stand-in"],
+        ["self-stand-in", alone("self-stand-in"), true, "stand-in"],
+      ];
+      // Those that signed themselves, as the system's authorities.
+      const system = made.path("system.pem");
+      writeFileSync(system, ["root", "weak-root", "sha1-root", "version-1-root", "huge-root", "compressed-root", ...rows.filter(([name]) => name.startsWith("self-")).map(([name]) => name)].map((name) => readFileSync(made.path(`${name}.pem`), "latin1")).join(""));
+      const failures: string[] = [];
+      // A refusal is the handshake's, said as the client says it.
+      const refusal = (outcome: string): string | undefined => (/^DbError: the TLS handshake with the database at localhost:\d+ failed: ./.test(outcome) ? outcome : undefined);
+      for (const [name, { served, authority }, accepted, standIn] of rows) {
+        const ca = made.path(`${authority}.pem`);
+        if (standIn !== undefined) {
+          const listener = createTlsServer({ cert: readFileSync(`${served}.pem`), key: readFileSync(`${served}.key`), minVersion: "TLSv1.3" }, (socket) => socket.end());
+          listener.on("tlsClientError", () => {});
+          await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+          try {
+            const port = (listener.address() as AddressInfo).port;
+            const outcome = await dial({ ...required.config("test"), host: "localhost", port, tls: { ca } }).then(
+              (stream) => {
+                (stream as Socket).destroy();
+                return "accepted";
+              },
+              (e: unknown) => String(e),
+            );
+            if (outcome !== (accepted ? "accepted" : refusal(outcome))) failures.push(`${name}, tls_ca: ${outcome}`);
+          } finally {
+            await new Promise((resolve) => listener.close(resolve));
+          }
+          continue;
+        }
+        const server = await Server.start(path!, { tls: "required", certificate: served });
+        try {
+          (await server.client("test")).close();
+          const target = { ...server.config("test"), host: "localhost" };
+          const outcome = await Client.connect({ ...target, tls: { ca } }).then(
+            async (db) => {
+              await db.ping();
+              db.close();
+              return "accepted";
+            },
+            (e: unknown) => String(e),
+          );
+          if (outcome !== (accepted ? "accepted" : refusal(outcome))) failures.push(`${name}, tls_ca: ${outcome}`);
+          {
+            const { stdout } = await run(process.execPath, ["--input-type=module", "-e", ON_SYSTEM, new URL("../src/index.js", import.meta.url).href, JSON.stringify({ ...target, tls: {} })], { env: { ...process.env, NODE_EXTRA_CA_CERTS: system } });
+            const onSystem = stdout.trim();
+            if (onSystem !== (accepted ? "accepted" : refusal(onSystem))) failures.push(`${name}, tls=on: ${onSystem}`);
+          }
+        } finally {
+          await server.stop();
+        }
+      }
+      assert.deepEqual(failures, []);
+    } finally {
+      await Promise.all([...servers.values()].map((server) => server.stop()));
+      made.remove();
+    }
+  });
+
   // R-O12: a client told to use TLS never talks in the clear instead.
   test("a client asked for TLS does not talk to a server that serves none", async () => {
     const refused = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", ca)));
@@ -1247,5 +2178,456 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     // The same client without the setting is served: it was the TLS.
     const clear = await connect(open.config("test"));
     await clear.ping();
+  });
+});
+
+describe("against a server that listens on a Unix domain socket", { skip: process.platform === "win32" ? "no Unix domain sockets here" : serverAlone }, () => {
+  let server: Server;
+
+  before(async () => {
+    server = await Server.start(path!, { socket: true });
+    (await server.client("test")).close();
+  });
+
+  after(async () => {
+    await server?.stop();
+  });
+
+  test("a client connects through the socket, and runs everything through it", async () => {
+    const socket = encodeURIComponent(server.socket);
+    // The host and port are not used: those here reach nothing.
+    const db = await Client.connect(`database://test:${PASSWORD}@127.0.0.1:1?socket=${socket}&pool=2`);
+    try {
+      await db.createTable(new TableDef("notes").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text)).primaryKey(["id"]));
+      const body = "z".repeat(300_000);
+      for (let id = 0; id < 4; id++) await db.insert(Insert.into("notes").set("id", id).set("body", body));
+      assert.equal((await db.query(Query.table("notes"))).length, 4);
+      await db.transaction(async (tx) => {
+        await tx.update(Update.table("notes").key([1]).set("body", "short"));
+      });
+      assert.equal((await db.get("notes", [1]))?.get("body"), "short");
+    } finally {
+      db.close();
+    }
+    const byConfig = await Client.connect({ ...server.config("test"), port: 1, socket: server.socket });
+    await byConfig.ping();
+    byConfig.close();
+  });
+
+  test("a socket that is not there, and a socket under TLS, are refused", async () => {
+    const missing = join(server.directory, "nothing.sock");
+    const refused = await code(ErrorCode.Connection, Client.connect({ ...server.config("test"), socket: missing }));
+    assert.ok(refused.message.includes(`cannot reach the database at ${missing}`), refused.message);
+    const encrypted = await code(ErrorCode.InvalidRequest, Client.connect({ ...server.config("test"), socket: server.socket, tls: {} }));
+    assert.match(encrypted.message, /a Unix domain socket is not encrypted/);
+    await code(ErrorCode.InvalidRequest, Client.connect(`database://test:${PASSWORD}@localhost?socket=${encodeURIComponent(server.socket)}&tls=on`));
+  });
+});
+
+describe("against a server that keeps an archive", { skip: serverAlone }, () => {
+  let server: Server;
+  let plain: Server;
+  let archive: string;
+
+  before(async () => {
+    archive = mkdtempSync(join(tmpdir(), "database-typescript-archive-"));
+    [server, plain] = await Promise.all([Server.start(path!, { archive }), Server.start(path!)]);
+  });
+
+  after(async () => {
+    await Promise.all([server?.stop(), plain?.stop()]);
+    rmSync(archive, { recursive: true, force: true });
+  });
+
+  test("a database is recovered from the archive to a moment of its history", async () => {
+    const admin = await server.admin();
+    const db = await server.client("shop");
+    try {
+      await db.createTable(new TableDef("orders").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("item", Type.Text)).primaryKey(["id"]));
+      for (let id = 0; id < 5; id++) await db.insert(Insert.into("orders").set("id", id).set("item", "tea"));
+      assert.match(await admin.admin.base(["shop"]), /shop/);
+      await admin.admin.checkpoint();
+      const before = await db.now();
+      await db.delete(Delete.from("orders").filter(col("id").ge(3)));
+      await admin.admin.checkpoint();
+
+      // Each commit is listed with its position: the one before the
+      // delete is the moment to go back to.
+      assert.match(await admin.admin.archive("shop"), /shop/);
+      const listed = await admin.admin.archive("shop", true);
+      const positions = listed
+        .split("\n")
+        .filter((line) => line.includes(" bytes") && !line.includes("base"))
+        .map((line) => line.trim().split(/\s+/)[0]!);
+      assert.equal(positions.length, 7, `the table, five rows and the delete: ${listed}`);
+      const [generation, offset] = positions[5]!.split(":");
+      const beforeDelete = Moment.position(BigInt(generation!), BigInt(offset!));
+
+      // Only the administrator recovers; not over a database unasked;
+      // not to a name without a password; not from a history not there.
+      await code(ErrorCode.AccessDenied, db.admin.recover("shop", beforeDelete, "shop", true));
+      await code(ErrorCode.AlreadyExists, admin.admin.recover("shop", beforeDelete, "shop"));
+      assert.match((await code(ErrorCode.InvalidRequest, admin.admin.recover("shop", beforeDelete, "copy"))).message, /no password yet/);
+      await code(ErrorCode.NotFound, admin.admin.recover("none", beforeDelete, "copy", false, PASSWORD));
+      await assert.rejects(admin.admin.recover("shop", "end" as never, "copy", false, PASSWORD), TypeError);
+
+      const ids = async (name: string, password = PASSWORD): Promise<unknown[]> => {
+        const copy = await Client.connect(server.config(name, password));
+        try {
+          return (await copy.query(Query.table("orders"))).column("id");
+        } finally {
+          copy.close();
+        }
+      };
+      assert.match(await admin.admin.recover("shop", beforeDelete, "at_position", false, "copy-password"), /at_position/);
+      assert.deepEqual(await ids("at_position", "copy-password"), [0, 1, 2, 3, 4]);
+      await admin.admin.recover("shop", Moment.time(before), "at_time", false, PASSWORD);
+      assert.deepEqual(await ids("at_time"), [0, 1, 2, 3, 4]);
+      await admin.admin.recover("shop", Moment.End, "at_end", false, PASSWORD);
+      assert.deepEqual(await ids("at_end"), [0, 1, 2]);
+      // Over itself, keeping its password.
+      await admin.admin.recover("shop", beforeDelete, "shop", true);
+      await code(ErrorCode.Unavailable, db.query(Query.table("orders")));
+      assert.deepEqual(await ids("shop"), [0, 1, 2, 3, 4]);
+      // A base of every database at once.
+      assert.match(await admin.admin.base(), /at_end/);
+      await assert.rejects(admin.admin.base("shop" as never), TypeError);
+    } finally {
+      admin.close();
+      db.close();
+    }
+    // A server without an archive says so.
+    const without = await plain.admin();
+    try {
+      const refused = await code(ErrorCode.InvalidRequest, without.admin.base());
+      assert.match(refused.message, /DATABASE_ARCHIVE/);
+    } finally {
+      without.close();
+    }
+  });
+});
+
+/** Fails at once, saying why, where the server binary cannot hold, move or attach. */
+async function needsCluster(server: Server): Promise<void> {
+  const admin = await server.admin();
+  try {
+    await admin.admin.hold("nothing");
+  } catch (e) {
+    // The server's own message says how to build it; anything else (the
+    // database is not there) is the answer a cluster-built server gives.
+    if (e instanceof DbError && /without `cluster`/.test(e.message)) throw e;
+  } finally {
+    admin.close();
+  }
+}
+
+describe("between two servers, a database held and moved", { skip: serverAlone }, () => {
+  let from: Server;
+  let to: Server;
+  const opened: Client[] = [];
+
+  before(async () => {
+    [from, to] = await Promise.all([Server.start(path!), Server.start(path!)]);
+    await needsCluster(from);
+  });
+
+  after(async () => {
+    for (const client of opened) client.close();
+    await Promise.all([from?.stop(), to?.stop()]);
+  });
+
+  const admin = async (server: Server): Promise<Client> => {
+    const client = await server.admin();
+    opened.push(client);
+    return client;
+  };
+
+  const events = (): TableDef => new TableDef("events").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text).nullable()).primaryKey(["id"]);
+  const ids = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("events"))).column("id");
+
+  test("a held database takes no write until it is let go", async () => {
+    const db = await from.client("held");
+    opened.push(db);
+    await db.createTable(events());
+    await db.insert(Insert.into("events").set("id", 1));
+    const source = await admin(from);
+    const held = await source.admin.hold("held");
+    assert.equal(held.name, "held");
+    const refused = await code(ErrorCode.Unavailable, db.insert(Insert.into("events").set("id", 2)));
+    assert.match(refused.message, /being moved/);
+    await code(ErrorCode.Unavailable, db.batch(new Batch().add(Insert.into("events").set("id", 3))));
+    await code(ErrorCode.Unavailable, db.roles.create("reader", "pw"));
+    // Reads go on.
+    const reading = await from.client("held");
+    opened.push(reading);
+    assert.deepEqual(await ids(reading), [1]);
+    // Held once at a time; by the administrator alone; a database that is there.
+    await code(ErrorCode.Unavailable, (await admin(from)).admin.hold("held"));
+    await code(ErrorCode.AccessDenied, reading.admin.hold("held"));
+    await code(ErrorCode.NotFound, source.admin.hold("nothing"));
+    held.release();
+    held.release();
+    // Let go of, it takes writes again (a new connection: the ones the
+    // hold refused were told to go).
+    const again = await from.client("held");
+    opened.push(again);
+    await again.insert(Insert.into("events").set("id", 4));
+    assert.deepEqual(await ids(again), [1, 4]);
+    // Dropped through the hold, it is gone, and the guard holds nothing.
+    const dropping = await source.admin.hold("held");
+    await dropping.dropDatabase();
+    assert.ok(!(await source.admin.listDatabases()).includes("held"));
+    await code(ErrorCode.InvalidRequest, dropping.dropDatabase());
+  });
+
+  test("a database moves with everything it holds", async () => {
+    const shop = await from.client("shop");
+    opened.push(shop);
+    await shop.createTable(new TableDef("orders").column(new ColumnDef("id", Type.Int).autoIncrement()).column(new ColumnDef("item", Type.Text)).primaryKey(["id"]).index(new IndexDef("orders_item").on(["item"])));
+    await shop.insert(Insert.into("orders").set("item", "tea"));
+    await shop.insert(Insert.into("orders").set("item", "milk"));
+    await shop.roles.create("reporting", "role-password");
+    await shop.roles.grant("reporting", Rights.READ, "orders");
+    const stays = await from.client("stays");
+    opened.push(stays);
+    await stays.createTable(events());
+    await stays.insert(Insert.into("events").set("id", 7));
+
+    const bytes = await moveDatabase(await admin(from), await admin(to), "shop");
+    assert.ok(bytes > 0);
+    assert.ok(!(await (await admin(from)).admin.listDatabases()).includes("shop"));
+    assert.ok((await (await admin(to)).admin.listDatabases()).includes("shop"));
+    // The client of the source is told the database is gone.
+    await code(ErrorCode.Unavailable, shop.query(Query.table("orders")));
+    const moved = await to.client("shop");
+    opened.push(moved);
+    assert.deepEqual((await moved.query(Query.table("orders"))).column("item"), ["tea", "milk"]);
+    assert.deepEqual((await moved.query(Query.table("orders").index("orders_item", KeyRange.eq(["milk"])))).column("item"), ["milk"]);
+    // Its counters and its roles came along.
+    assert.equal((await moved.insert(Insert.into("orders").set("item", "jam").returning(["id"]))).one().int("id"), 3);
+    const reporting = await Client.connect({ ...to.config("shop", "role-password"), role: "reporting" });
+    opened.push(reporting);
+    assert.equal((await reporting.query(Query.table("orders"))).length, 3);
+    await code(ErrorCode.AccessDenied, reporting.insert(Insert.into("orders").set("item", "x")));
+    assert.deepEqual(await ids(stays), [7]);
+  });
+
+  // A dump that waited for a restore that had stopped would wait for ever.
+  test("a move that fails leaves the database where it was", { timeout: 60_000 }, async () => {
+    const shop = await from.client("kept");
+    opened.push(shop);
+    await shop.createTable(events());
+    await shop.insert(Insert.into("events").set("id", 1));
+    const other = await to.client("kept");
+    opened.push(other);
+    await other.createTable(events());
+    await other.insert(Insert.into("events").set("id", 99));
+
+    // The destination has a database of that name: it is not replaced.
+    const refused = await code(ErrorCode.AlreadyExists, moveDatabase(await admin(from), await admin(to), "kept"));
+    assert.match(refused.message, /nothing was moved/);
+    await code(ErrorCode.AlreadyExists, moveDatabase(await admin(from), await admin(from), "kept"));
+    await code(ErrorCode.NotFound, moveDatabase(await admin(from), await admin(to), "nothing"));
+    // A database's own password moves nothing.
+    const mine = await from.client("mine");
+    opened.push(mine);
+    await code(ErrorCode.AccessDenied, moveDatabase(mine, await admin(to), "mine"));
+    // Both are as they were, and the source takes writes.
+    await shop.insert(Insert.into("events").set("id", 2));
+    assert.deepEqual(await ids(shop), [1, 2]);
+    assert.deepEqual(await ids(other), [99]);
+
+    // A destination that does not take the copy: here one whose
+    // administrator's password is not this one. The source is let go
+    // of and nothing is left at the destination.
+    const big = await from.client("big");
+    opened.push(big);
+    await big.createTable(events());
+    const body = "x".repeat(4000);
+    for (let chunk = 0; chunk < 10; chunk++) {
+      let insert = Insert.into("events").columns(["id", "body"]);
+      for (let n = 0; n < 100; n++) insert = insert.values([chunk * 100 + n, body]);
+      await big.insert(insert);
+    }
+    const wrong = Client.lazy({ ...to.config(""), password: "not-the-password" });
+    opened.push(wrong);
+    await code(ErrorCode.AccessDenied, moveDatabase(await admin(from), wrong, "big"));
+    // And a destination whose restore stops half way, the dump stopping with it.
+    const shut = Client.lazy({ ...to.config(""), poolSize: 1 });
+    opened.push(shut);
+    const failing = Object.create(shut) as Client;
+    Object.defineProperty(failing, "admin", {
+      get: () => {
+        const real = shut.admin;
+        return Object.assign(Object.create(real) as typeof real, {
+          restore: async (source: AsyncIterable<Uint8Array>) => {
+            // Takes the first piece of the dump, then gives up.
+            for await (const _ of source) break;
+            throw new DbError(ErrorCode.Io, "the disk is full");
+          },
+        });
+      },
+    });
+    const halfway = await code(ErrorCode.Io, moveDatabase(await admin(from), failing, "big"));
+    assert.match(halfway.message, /database "big" was not moved: the destination did not take it: the disk is full/);
+    const names = (await (await admin(from)).admin.listDatabases()).sort();
+    assert.ok(names.includes("big") && names.includes("kept"));
+    await big.insert(Insert.into("events").set("id", -1));
+    assert.ok(!(await (await admin(to)).admin.listDatabases()).includes("big"));
+  });
+
+  // R-O15: a connection to the destination lost during the restore. The
+  // move cannot tell from here whether the restore's end reached the
+  // destination, which then put the database in place, so it says what to
+  // look at; this one is cut before the end, and the destination has none.
+  test("a move whose connection to the destination is lost says what to look at", { timeout: 60_000 }, async () => {
+    // Servers of its own, so that the destination has no database at all.
+    const [source, target] = await Promise.all([Server.start(path!), Server.start(path!)]);
+    // The destination reached through a forwarder that cuts a connection
+    // once it has carried 64 KiB to the server: part way through the dump
+    // of 400 KB, and long after the greeting.
+    const sockets = new Set<Socket>();
+    const forwarder = createServer((client) => {
+      sockets.add(client);
+      client.on("close", () => sockets.delete(client));
+      client.on("error", () => undefined);
+      client.pause();
+      const server = createConnection(target.port, "127.0.0.1", () => {
+        server.pipe(client);
+        let carried = 0;
+        client.on("data", (piece: Buffer) => {
+          if (carried >= 64 << 10) return;
+          server.write(piece);
+          carried += piece.length;
+          // Both ways closed, as a network cut leaves them.
+          if (carried >= 64 << 10) {
+            client.destroy();
+            server.destroy();
+          }
+        });
+        client.on("close", () => server.destroy());
+        client.resume();
+      });
+      sockets.add(server);
+      server.on("close", () => sockets.delete(server));
+      server.on("error", () => client.destroy());
+    });
+    await new Promise<void>((resolve) => forwarder.listen(0, "127.0.0.1", resolve));
+    const port = (forwarder.address() as AddressInfo).port;
+    const mine: Client[] = [];
+    try {
+      const shop = await source.client("shop");
+      mine.push(shop);
+      await shop.createTable(events());
+      const body = "x".repeat(4000);
+      let insert = Insert.into("events").columns(["id", "body"]);
+      for (let id = 0; id < 100; id++) insert = insert.values([id, body]);
+      await shop.insert(insert);
+      const from = await source.admin();
+      mine.push(from);
+      const destination = await Client.connect({ ...target.config(""), port });
+      mine.push(destination);
+
+      const lost = await code(ErrorCode.Connection, moveDatabase(from, destination, "shop"));
+      assert.ok(lost.message.startsWith('database "shop" was not moved: the connection to the destination was lost ('), lost.message);
+      assert.ok(lost.message.endsWith('); it takes writes again here; if the destination now has "shop" (`database list` there), drop it there'), lost.message);
+      // It is here, taking writes once the source has seen the holding
+      // connection close; and cut before its end, the restore kept
+      // nothing there.
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        try {
+          await shop.insert(Insert.into("events").set("id", 100));
+          break;
+        } catch (e) {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.Unavailable && Date.now() < deadline, String(e));
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+      assert.equal((await ids(shop)).length, 101);
+      const there = await target.admin();
+      mine.push(there);
+      assert.deepEqual(await there.admin.listDatabases(), []);
+    } finally {
+      for (const client of mine) client.close();
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => forwarder.close(resolve));
+      await Promise.all([source.stop(), target.stop()]);
+    }
+  });
+});
+
+describe("against the servers of a cluster", { skip: serverAlone }, () => {
+  let shared: string;
+  let nodes: Server[];
+  const opened: Client[] = [];
+
+  before(async () => {
+    shared = mkdtempSync(join(tmpdir(), "database-typescript-cluster-"));
+    const archive = join(shared, "archive");
+    const cluster = join(shared, "cluster");
+    nodes = await Promise.all([Server.start(path!, { archive, cluster }), Server.start(path!, { archive, cluster })]);
+    await needsCluster(nodes[0]!);
+  });
+
+  after(async () => {
+    for (const client of opened) client.close();
+    await Promise.all((nodes ?? []).map((node) => node.stop()));
+    rmSync(shared, { recursive: true, force: true });
+  });
+
+  test("a database is let go of by one server and taken by another", async () => {
+    const direct = await Promise.all(nodes.map((node) => node.admin()));
+    opened.push(...direct);
+    await direct[0]!.admin.createDatabase("shop", PASSWORD);
+    // Whichever server has it serves it; the other says so.
+    let holder = -1;
+    let shop: Client | null = null;
+    for (const [n, node] of nodes.entries()) {
+      try {
+        shop = await Client.connect(node.config("shop"));
+        holder = n;
+        break;
+      } catch (e) {
+        assert.ok(e instanceof DbError && e.code === ErrorCode.Unavailable, String(e));
+      }
+    }
+    assert.ok(shop !== null && holder >= 0);
+    opened.push(shop);
+    await shop.createTable(new TableDef("events").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+    await shop.insert(Insert.into("events").set("id", 1));
+    const elsewhere = 1 - holder;
+
+    // Let go of by hand, and asked for by hand on the other server.
+    await code(ErrorCode.NotFound, direct[elsewhere]!.admin.detach("shop"));
+    await direct[holder]!.admin.detach("shop");
+    await direct[elsewhere]!.admin.attach("shop");
+    await direct[elsewhere]!.admin.attach("shop", false);
+    // The server that does not have it says who does, and takes it only by force.
+    await code(ErrorCode.Unavailable, direct[holder]!.admin.attach("shop"));
+    const there = await Client.connect(nodes[elsewhere]!.config("shop"));
+    opened.push(there);
+    assert.deepEqual((await there.query(Query.table("events"))).column("id"), [1]);
+    await code(ErrorCode.Unavailable, Client.connect(nodes[holder]!.config("shop")));
+    // By force, it is taken from the server that has it.
+    await direct[holder]!.admin.attach("shop", true);
+    const back = await Client.connect(nodes[holder]!.config("shop"));
+    opened.push(back);
+    assert.deepEqual((await back.query(Query.table("events"))).column("id"), [1]);
+  });
+
+  test("a server that is not one of a cluster attaches nothing", async () => {
+    const alone = await Server.start(path!);
+    try {
+      const admin = await alone.admin();
+      try {
+        assert.match((await code(ErrorCode.InvalidRequest, admin.admin.attach("shop"))).message, /DATABASE_CLUSTER/);
+        assert.match((await code(ErrorCode.InvalidRequest, admin.admin.detach("shop"))).message, /DATABASE_CLUSTER/);
+      } finally {
+        admin.close();
+      }
+    } finally {
+      await alone.stop();
+    }
   });
 });

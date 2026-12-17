@@ -46,7 +46,7 @@ vocabulary; this package changes only where the client's requests go.
   `DbError` of `InvalidRequest`, and nothing is opened.
 - `here.database(name, settings?)` is a client of the database `name`,
   which is created if there is none. `settings` may set `poolSize`,
-  `statementTimeout` and `lockWait`, as in a `Config`. The client is of
+  `statementTimeout`, `lockWait` and `optimisticRuns`, as in a `Config`. The client is of
   the database as it is now: if the database is dropped, or restored
   over, the client is told so with `Unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and

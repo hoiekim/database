@@ -102,9 +102,10 @@ jobs:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
     steps:
       - uses: actions/checkout@v4
-      # With TLS, which both clients' tests ask of it.
+      # With TLS, which both clients' tests ask of it, and `cluster`, for
+      # the TypeScript client's tests of a hold, a move and a cluster.
       - name: Build the server
-        run: cargo build -p hoie-database --locked --features tls
+        run: cargo build -p hoie-database --locked --features tls,cluster
       - uses: actions/setup-node@v4
         with:
           node-version: 22

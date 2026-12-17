@@ -22,7 +22,7 @@ import { type NativeDatabase, type NativeDirectory, type NativeSettings, native 
 export * from "@hoie/database-client";
 
 /** What a client of `Embedded.database` may be given, as in a `Config`. Times are in seconds. */
-export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;
+export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait" | "optimisticRuns">>;
 
 /**
  * How a directory is opened: a server's settings (`docs/OPERATIONS.md`
@@ -168,6 +168,7 @@ export class Embedded {
         poolSize: settings.poolSize ?? base.poolSize,
         statementTimeout: settings.statementTimeout ?? base.statementTimeout,
         lockWait: settings.lockWait ?? base.lockWait,
+        optimisticRuns: settings.optimisticRuns ?? base.optimisticRuns,
       },
       () => database.connect(),
     );

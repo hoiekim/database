@@ -560,6 +560,9 @@ export function putExpr(w: Writer, e: ast.ExprNode): void {
       w.u8(21);
       w.u8(number(ast.SUBQUERY_KINDS, e.subquery, "subquery kind"));
       return putQuery(w, e.query);
+    case "param":
+      w.u8(22);
+      return w.varint(fits(e.n, 0xffff_ffff));
   }
 }
 
@@ -638,6 +641,11 @@ function getExprInner(r: Reader): ast.ExprNode {
       const subquery = named(SUBQUERY_BY_NUMBER, r.u8(), "subquery kind");
       return { kind: "subquery", subquery, query: getQuery(r) };
     }
+    case 22: {
+      const n = r.varint();
+      if (n > 0xffff_ffffn) throw new ProtocolError("parameter number too large");
+      return { kind: "param", n: Number(n) };
+    }
     default:
       throw new ProtocolError("unknown expression tag");
   }
@@ -707,6 +715,8 @@ function putAccess(w: Writer, a: ast.AccessSpec): void {
       putExprs(w, a.prefix);
       putExpr(w, a.query);
       return w.flag(a.matchPrefix);
+    case "whole":
+      return w.u8(5);
   }
 }
 
@@ -730,6 +740,8 @@ function getAccess(r: Reader): ast.AccessSpec {
     }
     case 4:
       return { kind: "search", index: r.text(), prefix: getExprs(r), query: getExpr(r), matchPrefix: r.flag() };
+    case 5:
+      return { kind: "whole" };
     default:
       throw new ProtocolError("unknown access");
   }
@@ -1058,6 +1070,68 @@ function putAdmin(w: Writer, a: ast.AdminRequest): void {
       return w.blob(a.bytes);
     case "restore_end":
       return w.u8(11);
+    case "create_role":
+      w.u8(12);
+      w.text(a.name);
+      w.text(a.password);
+      return w.flag(a.ifNotExists);
+    case "drop_role":
+      w.u8(13);
+      w.text(a.name);
+      return w.flag(a.ifExists);
+    case "set_role_password":
+      w.u8(14);
+      w.text(a.name);
+      return w.text(a.password);
+    case "grant":
+    case "revoke":
+      w.u8(a.kind === "grant" ? 15 : 16);
+      w.text(a.role);
+      w.optText(a.table);
+      return w.u8(fits(a.rights, RIGHTS_ALL));
+    case "list_roles":
+      return w.u8(17);
+    case "base":
+      w.u8(18);
+      return w.texts(a.databases);
+    case "archive":
+      w.u8(19);
+      w.text(a.history);
+      return w.flag(a.commits);
+    case "recover":
+      w.u8(20);
+      w.text(a.from);
+      putMoment(w, a.to);
+      w.text(a.target);
+      w.flag(a.replace);
+      return w.text(a.password);
+    case "hold":
+      w.u8(21);
+      return w.text(a.name);
+    case "attach":
+      w.u8(22);
+      w.text(a.name);
+      return w.flag(a.force);
+    case "detach":
+      w.u8(23);
+      return w.text(a.name);
+  }
+}
+
+/** Every right there is, as a byte of bits: read, insert, update, delete, schema. A bit beyond them is no right. */
+export const RIGHTS_ALL = 31;
+
+function putMoment(w: Writer, m: ast.MomentSpec): void {
+  switch (m.kind) {
+    case "end":
+      return w.u8(0);
+    case "time":
+      w.u8(1);
+      return w.zigzag(m.micros);
+    case "position":
+      w.u8(2);
+      w.varint(m.generation);
+      return w.varint(m.offset);
   }
 }
 
@@ -1069,6 +1143,16 @@ function putAdmin(w: Writer, a: ast.AdminRequest): void {
 export function encodeRequest(request: ast.Request, timeoutMs: number | bigint = 0): Uint8Array {
   const w = new Writer();
   w.varint(timeoutMs);
+  putRequest(w, request);
+  return w.bytes();
+}
+
+/**
+ * A request's tag and its fields, with no `timeout_ms`: as the frame
+ * holds it after its own, and as a request inside another (a prepared
+ * statement, a batch's statements) is written.
+ */
+function putRequest(w: Writer, request: ast.Request): void {
   switch (request.kind) {
     case "hello":
       w.u8(1);
@@ -1142,8 +1226,40 @@ export function encodeRequest(request: ast.Request, timeoutMs: number | bigint =
       w.u8(18);
       putAdmin(w, request.admin);
       break;
+    case "prepared":
+      w.u8(19);
+      w.varint(request.id);
+      if (request.statement === null) {
+        w.u8(0);
+      } else {
+        w.u8(1);
+        putRequest(w, request.statement);
+      }
+      w.list(request.params, putValue);
+      break;
+    case "begin_with":
+      w.u8(20);
+      w.u8(number(ast.TXN_KINDS, request.txn, "kind of transaction"));
+      w.varint(request.lockWaitMs);
+      putRequest(w, request.statement);
+      break;
+    case "batch":
+      w.u8(21);
+      w.list(request.items, (w, item) => {
+        putRequest(w, item.statement);
+        if (item.expect === null) {
+          w.u8(0);
+        } else {
+          w.u8(1);
+          w.varint(item.expect);
+        }
+      });
+      break;
+    case "explain":
+      w.u8(22);
+      putRequest(w, request.statement);
+      break;
   }
-  return w.bytes();
 }
 
 /** Reads the payload of one frame from the server. */
