@@ -8,6 +8,7 @@ import dataclasses
 import datetime as dt
 import io
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -1683,6 +1684,11 @@ class Made:
         openssl = shutil.which("openssl")
         if openssl is None:
             test.skipTest("no openssl to make the certificates with")
+        # OpenSSL 3 or later: LibreSSL (macOS's openssl) and OpenSSL 1 do
+        # not take what these are made with.
+        version = subprocess.run([openssl, "version"], capture_output=True, text=True).stdout.strip()
+        if not re.match(r"OpenSSL [3-9]\.", version):
+            test.skipTest(f"the certificates are made with OpenSSL 3 or later, not {version}")
         self.openssl = openssl
         self.test = test
         self.dir = tempfile.mkdtemp(prefix="database-python-certificates-")
