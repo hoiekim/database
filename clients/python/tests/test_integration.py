@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 from hoie_database_client import *
 from hoie_database_client import codec
+from hoie_database_client import conn as connections
 from hoie_database_client.conn import Conn, _Certificate, _element
 
 from .server import EMBEDDED, PASSWORD, SERVER_ALONE, InProcess, Server, fixture
@@ -2102,6 +2103,23 @@ class OverTls(unittest.TestCase):
                 # Trusted exactly, each is taken: its key is the server's.
                 self.connect(self.url(to, "localhost", "tls_cert=" + quote(made.path(f"{name}.pem"), safe=""))).ping()
 
+    # The server's own certificate found alone among the system's
+    # authorities is checked by a second handshake once: the client's
+    # later connections take it as it is, having found it signed itself.
+    def test_the_servers_own_certificate_among_the_systems_authorities_is_checked_once(self) -> None:
+        if sys.version_info < (3, 10):
+            self.skipTest("Python 3.9 shows no verified chain (README)")
+        made = Made(self)
+        made.certificate("self-signed", "/CN=self-signed.test", LEAF)
+        to = made.server("self-signed")
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": made.path("self-signed.pem"), "SSL_CERT_DIR": made.dir}), mock.patch.object(connections, "_dial", wraps=connections._dial) as dial:
+            client = self.connect(self.url(to, "localhost", "tls=on"))
+            client.ping()
+            self.assertEqual(dial.call_count, 2)
+            client._pool.clear()
+            client.ping()
+            self.assertEqual(dial.call_count, 3)
+
     # R-O12: the server's own certificate found among the system's
     # authorities makes nothing the server sent beside it an authority:
     # what it was issued by is not among them.
@@ -2312,6 +2330,7 @@ class OverTls(unittest.TestCase):
             ("an issuer of Ed448", [("/CN=leaf.test", LEAF, "root-ED448", ())], False, True),
             ("the server's, an authority's", [("/CN=leaf.test", LEAF.replace("CA:FALSE", "CA:TRUE"), "root-P-256", ())], False, True),
             ("an extension it does not read, holding no DER", [("/CN=leaf.test", LEAF + "1.2.3.4=DER:de:ad:be:ef\n", "root-P-256", ())], True, True),
+            ("keyUsage, its bits followed by more", [("/CN=leaf.test", LEAF + "keyUsage=critical,DER:03:02:05:a0:05:00\n", "root-P-256", ())], True, True),
             ("critical extensions it understands", [("/CN=leaf.test", "subjectAltName=critical,DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,serverAuth\n", "root-P-256", ())], True, True),
             ("an intermediate", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ())], True, True),
             ("an intermediate, a critical policy", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY + "certificatePolicies=critical,1.2.3.4\n", "root-P-256", ())], False, False),

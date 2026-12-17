@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, TypeVar, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Protocol, Set, Tuple, TypeVar, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
@@ -170,6 +170,10 @@ class _Authorities(ssl.SSLContext):
     #: Whether the signature of a certificate among the authorities that
     #: OpenSSL takes for self-signed was checked.
     checks_self_signatures = False
+    #: The server's certificates found alone among the system's
+    #: authorities whose own key was found to sign them, each taken again
+    #: without a second handshake.
+    signed_themselves: FrozenSet[bytes] = frozenset()
 
 
 def _only(certificate: bytes) -> _Authorities:
@@ -344,9 +348,9 @@ _SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
 #: The extensions whose OCTET STRING is read: the rest are left as they
 #: are, as the server's own client leaves an extension it does not read.
 _READ = {_SUBJECT_KEY_ID, _KEY_USAGE, _BASIC_CONSTRAINTS, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE}
-#: Of those, the ones the server's own client reads, which it refuses
-#: where their OCTET STRING holds more than one element.
-_READ_WHOLE = {_KEY_USAGE, _BASIC_CONSTRAINTS, _EXTENDED_KEY_USAGE}
+#: Of those, the ones the server's own client refuses where their OCTET
+#: STRING holds more than one element (it keeps keyUsage's as they are).
+_READ_WHOLE = {_BASIC_CONSTRAINTS, _EXTENDED_KEY_USAGE}
 #: The extensions the server's own client understands, which alone may be
 #: critical: keyUsage, subjectAltName, basicConstraints, nameConstraints,
 #: cRLDistributionPoints, extendedKeyUsage, and the list of signed
@@ -867,7 +871,7 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
     if isinstance(context, _Authorities):
         leaf = secured.getpeercert(binary_form=True) or b""
         chain = _verified_chain(secured)
-        if not context.path and not context.checks_self_signatures and chain is not None and len(chain) == 1:
+        if not context.path and not context.checks_self_signatures and chain is not None and len(chain) == 1 and chain[0] not in context.signed_themselves:
             secured.close()
             raise _SignatureUnchecked(chain[0])
         if not _issued_by_an_anchor(chain, leaf, context):
@@ -981,8 +985,12 @@ def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
     try:
         return _dial(config, host, context, name, where)
     except _SignatureUnchecked as unchecked:
-        # Once more, taking that certificate alone, its signature checked.
-        return _dial(config, host, _only(unchecked.certificate), name, where)
+        # Once more, taking that certificate alone, its signature checked;
+        # once checked, it is taken as it is the next time.
+        sock = _dial(config, host, _only(unchecked.certificate), name, where)
+        assert isinstance(context, _Authorities)
+        context.signed_themselves = context.signed_themselves | {unchecked.certificate}
+        return sock
 
 
 def _dial(config: Config, host: str, context: Optional[ssl.SSLContext], name: str, where: str) -> socket.socket:
