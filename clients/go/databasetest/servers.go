@@ -14,7 +14,9 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/url"
@@ -722,10 +724,11 @@ func overTLS(t *testing.T, h Harness) {
 	// chain, Go's check takes or not, is refused: of the server's
 	// certificate and each one above it but the authority given (and of
 	// the server's own where it is that authority), the ways it is
-	// signed, the keys that sign them, an authority's certificate as the
-	// server's, the extensions marked critical, the uses it is for, and
-	// the version; and the names a certificate that is its own authority
-	// may vouch for.
+	// signed, the keys that sign them and the server's own, an
+	// authority's certificate as the server's, the extensions marked
+	// critical, the uses it is for, and the version; how many stand
+	// between the server's and the authority; and the names a
+	// certificate that is its own authority may vouch for.
 	run("WhatTheRustClientRefusesOfAChainIsRefused", func(e *env) {
 		serverAuth, msSGC, nsSGC := x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageMicrosoftServerGatedCrypto, x509.ExtKeyUsageNetscapeServerGatedCrypto
 		rsaKey := func(bits int) crypto.Signer {
@@ -824,9 +827,9 @@ func overTLS(t *testing.T, h Harness) {
 		add("RSAPKCS1SHA256", "", rsaRoot, leafOf(rsaRoot, nil))
 		add("RSAPKCS1SHA384", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA384WithRSA)))
 		add("RSAPKCS1SHA512", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA512WithRSA)))
-		add("RSAPKCS1SHA256WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010b", crypto.SHA256, false))
-		add("RSAPKCS1SHA384WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010c", crypto.SHA384, false))
-		add("RSAPKCS1SHA512WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010d", crypto.SHA512, false))
+		add("RSAPKCS1SHA256WithoutParameters", "", rsaRoot, Resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010b", crypto.SHA256, false))
+		add("RSAPKCS1SHA384WithoutParameters", "", rsaRoot, Resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010c", crypto.SHA384, false))
+		add("RSAPKCS1SHA512WithoutParameters", "", rsaRoot, Resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010d", crypto.SHA512, false))
 		add("RSAPSSSHA256", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA256WithRSAPSS)))
 		add("RSAPSSSHA384", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA384WithRSAPSS)))
 		add("RSAPSSSHA512", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA512WithRSAPSS)))
@@ -836,13 +839,13 @@ func overTLS(t *testing.T, h Harness) {
 		ed25519Root := IssueCertificateKeyed(e, nil, true, ed25519Key, nil)
 		add("Ed25519", "", ed25519Root, leafOf(ed25519Root, nil))
 		add("ECDSASHA512", unsupported, root, leafOf(root, signedWith(x509.ECDSAWithSHA512)))
-		add("ECDSASHA256WithParameters", unsupported, root, resigned(e, leafOf(root, nil), root, "300c06082a8648ce3d0403020500", crypto.SHA256, false))
-		add("RSAPSSSHA256WithoutHashParameters", unsupported, rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot,
+		add("ECDSASHA256WithParameters", unsupported, root, Resigned(e, leafOf(root, nil), root, "300c06082a8648ce3d0403020500", crypto.SHA256, false))
+		add("RSAPSSSHA256WithoutHashParameters", unsupported, rsaRoot, Resigned(e, leafOf(rsaRoot, nil), rsaRoot,
 			"303d06092a864886f70d01010a3030a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a203020120",
 			&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}, false))
 		// SHA-1 and SHA-224 (Go refuses them too).
 		add("RSAPKCS1SHA1", ".", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA1WithRSA)))
-		add("RSAPKCS1SHA224", ".", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300d06092a864886f70d01010e0500", crypto.SHA224, false))
+		add("RSAPKCS1SHA224", ".", rsaRoot, Resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300d06092a864886f70d01010e0500", crypto.SHA224, false))
 		for _, bits := range []int{1024, 1536} {
 			small := IssueCertificateKeyed(e, nil, true, rsaKey(bits), nil)
 			add(fmt.Sprintf("AuthorityOfRSA%d", bits), weak, small, leafOf(small, nil))
@@ -857,6 +860,28 @@ func overTLS(t *testing.T, h Harness) {
 		add("AuthorityOfP521", weak, p521Root, leafOf(p521Root, signedWith(x509.ECDSAWithSHA256)))
 		p521Intermediate := IssueCertificateKeyed(e, root, true, p521, nil)
 		add("IntermediateOfP521", weak, root, leafOf(p521Intermediate, signedWith(x509.ECDSAWithSHA384)), p521Intermediate)
+		// The server's own key is asked too.
+		p521Leaf, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		e.must(err)
+		addByGo("LeafOfP521", weak, root, IssueCertificateKeyed(e, root, false, p521Leaf, nil, serverAuth))
+		// An RSA key's exponent, as ring reads it: odd, 3 to 2^33-1.
+		for _, exponent := range []struct {
+			name     string
+			exponent int
+			refused  string
+		}{{"3", 3, ""}, {"2^33-1", 1<<33 - 1, ""}, {"1", 1, weak}, {"Even", 2 * 65537, weak}, {"2^33+1", 1<<33 + 1, weak}} {
+			exponentRoot := IssueCertificateKeyed(e, nil, true, RSAKeyOfExponent(e, exponent.exponent), nil)
+			add("AuthorityOfRSAExponent"+exponent.name, exponent.refused, exponentRoot, leafOf(exponentRoot, nil))
+		}
+		// A point of P-256 written compressed or hybrid, as ring will not
+		// take it (Go does not read it; nor does the database's server
+		// serve it).
+		for _, hybrid := range []bool{false, true} {
+			how := map[bool]string{false: "Compressed", true: "Hybrid"}[hybrid]
+			addByGo("LeafOf"+how+"Point", "elliptic curve point", root, pointWritten(e, leafOf(root, nil), root, hybrid))
+			pointed := IssueCertificate(e, root, true)
+			addByGo("IntermediateOf"+how+"Point", "elliptic curve point", root, leafOf(pointed, nil), pointWritten(e, pointed, root, hybrid))
+		}
 
 		// An authority's certificate is not a server's, issued or its
 		// own authority.
@@ -874,10 +899,24 @@ func overTLS(t *testing.T, h Harness) {
 		// names, nor marks an authority).
 		ecdsaSHA256 := "300a06082a8648ce3d040302"
 		intermediate := IssueCertificate(e, root, true)
-		add("IntermediateOfVersion1", ".", root, leafOf(intermediate, nil), resigned(e, intermediate, root, ecdsaSHA256, crypto.SHA256, true))
-		addByGo("LeafOfVersion1", ".", root, resigned(e, leafOf(root, nil), root, ecdsaSHA256, crypto.SHA256, true))
+		add("IntermediateOfVersion1", ".", root, leafOf(intermediate, nil), Resigned(e, intermediate, root, ecdsaSHA256, crypto.SHA256, true))
+		// The authority given is not asked its version, nor how it
+		// signed itself.
+		add("AuthorityOfVersion1", "", Resigned(e, root, root, ecdsaSHA256, crypto.SHA256, true), leafOf(root, nil))
+		add("AuthoritySignedWithSHA1", "", Resigned(e, root, root, "300906072a8648ce3d0401", crypto.SHA1, false), leafOf(root, nil))
+		// At most six authorities between the server's certificate and
+		// the one given (Go takes any number).
+		for _, count := range []int{6, 7} {
+			chain := []*Issued{root}
+			for range count {
+				chain = append([]*Issued{IssueCertificate(e, chain[0], true)}, chain...)
+			}
+			chain = append([]*Issued{leafOf(chain[0], nil)}, chain[:count]...)
+			add(fmt.Sprintf("%dIntermediates", count), map[int]string{6: "", 7: "through more than 6 others"}[count], root, chain...)
+		}
+		addByGo("LeafOfVersion1", ".", root, Resigned(e, leafOf(root, nil), root, ecdsaSHA256, crypto.SHA256, true))
 		selfV3 := alone(nil)
-		selfV1 := resigned(e, selfV3, selfV3, ecdsaSHA256, crypto.SHA256, true)
+		selfV1 := Resigned(e, selfV3, selfV3, ecdsaSHA256, crypto.SHA256, true)
 		addByGo("ItsOwnAuthorityOfVersion1", ".", selfV1, selfV1)
 
 		// An extension marked critical that is not read: not of the
@@ -908,6 +947,14 @@ func overTLS(t *testing.T, h Harness) {
 				refused := e.refused(database.CodeConnection, target)
 				e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at 127.0.0.1:%d failed: .*%s", to.Port, row.refused))
 			})
+		}
+		// An authority given whose key is a point not written in full is
+		// not read (by Go, as ring would not take it).
+		to := servedChain(e, leafOf(root, nil))
+		for _, hybrid := range []bool{false, true} {
+			pointed := pointWritten(e, root, root, hybrid)
+			refused := e.refused(database.CodeConnection, TLSURL(to, "127.0.0.1", "tls_ca="+Escaped(pointed.File)+"&tls_name=localhost"))
+			e.matches(refused.Message, "TLS cannot be set up: .*elliptic curve point")
 		}
 	})
 
@@ -1027,7 +1074,21 @@ func IssueCertificateWith(t testing.TB, issuer *Issued, authority bool, change f
 }
 
 // IssueCertificateKeyed is IssueCertificateWith for a certificate of key.
+//
+// Where the key that signs is one of RSAKeyOfExponent's and cannot sign
+// the certificate, it is made again with another serial number.
 func IssueCertificateKeyed(t testing.TB, issuer *Issued, authority bool, key crypto.Signer, change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
+	t.Helper()
+	for {
+		if issued := issueCertificateOnce(t, issuer, authority, key, change, usages...); issued != nil {
+			return issued
+		}
+	}
+}
+
+// issueCertificateOnce is IssueCertificateKeyed's one try: nil where the
+// key that signs cannot sign what it is given.
+func issueCertificateOnce(t testing.TB, issuer *Issued, authority bool, key crypto.Signer, change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
 	t.Helper()
 	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
 	if err != nil {
@@ -1058,10 +1119,90 @@ func IssueCertificateKeyed(t testing.TB, issuer *Issued, authority bool, key cry
 		parent, signer = issuer.Certificate, issuer.key
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, parent, key.Public(), signer)
+	if errors.Is(err, errNoRoot) {
+		return nil
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	return written(t, der, key)
+}
+
+// errNoRoot is what a key of RSAKeyOfExponent's says of what it cannot
+// sign.
+var errNoRoot = errors.New("there is no root of this to sign with")
+
+// RSAKeyOfExponent is a key of RSA of 2048 bits whose public exponent is
+// exponent, which may be one no RSA key has (1, or twice an odd number):
+// it signs with PKCS#1 and SHA-256, by taking the exponent's root of
+// what it signs, and fails with errNoRoot where there is none (for an
+// even exponent, on three in four of what it is given).
+func RSAKeyOfExponent(t testing.TB, exponent int) crypto.Signer {
+	t.Helper()
+	odd := exponent
+	if odd%2 == 0 {
+		odd /= 2
+	}
+	if exponent <= 0 || odd%2 == 0 {
+		t.Fatalf("an exponent of %d is not one or twice an odd number", exponent)
+	}
+	one := big.NewInt(1)
+	prime := func() *big.Int {
+		for {
+			p, err := rand.Prime(rand.Reader, 1024)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 3 modulo 4, for its square roots, and the odd part of the
+			// exponent prime to p-1, for its roots of that.
+			if p.Bit(1) == 1 && new(big.Int).GCD(nil, nil, big.NewInt(int64(odd)), new(big.Int).Sub(p, one)).Cmp(one) == 0 {
+				return p
+			}
+		}
+	}
+	key := &exponentKey{exponent: exponent, odd: odd, p: prime(), q: prime()}
+	key.public = rsa.PublicKey{N: new(big.Int).Mul(key.p, key.q), E: exponent}
+	return key
+}
+
+type exponentKey struct {
+	public        rsa.PublicKey
+	exponent, odd int
+	p, q          *big.Int
+}
+
+func (key *exponentKey) Public() crypto.PublicKey { return &key.public }
+
+func (key *exponentKey) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	if opts.HashFunc() != crypto.SHA256 {
+		return nil, fmt.Errorf("%v is not SHA-256", opts.HashFunc())
+	}
+	// EMSA-PKCS1-v1_5 of SHA-256 (RFC 8017, 9.2), as long as the modulus.
+	size := (key.public.N.BitLen() + 7) / 8
+	prefix, _ := hex.DecodeString("3031300d060960864801650304020105000420")
+	encoded := append(append(append([]byte{0, 1}, bytes.Repeat([]byte{0xff}, size-3-len(prefix)-len(digest))...), 0), append(prefix, digest...)...)
+	message := new(big.Int).SetBytes(encoded)
+	one := big.NewInt(1)
+	// The root modulo each prime, then the one modulo both.
+	root := func(p *big.Int) *big.Int {
+		x := new(big.Int).Exp(message, new(big.Int).ModInverse(big.NewInt(int64(key.odd)), new(big.Int).Sub(p, one)), p)
+		if key.exponent != key.odd {
+			y := new(big.Int).Exp(x, new(big.Int).Rsh(new(big.Int).Add(p, one), 2), p)
+			if new(big.Int).Exp(y, big.NewInt(2), p).Cmp(x) != 0 {
+				return nil
+			}
+			x = y
+		}
+		return x
+	}
+	byP, byQ := root(key.p), root(key.q)
+	if byP == nil || byQ == nil {
+		return nil, errNoRoot
+	}
+	h := new(big.Int).Sub(byQ, byP)
+	h.Mul(h, new(big.Int).ModInverse(key.p, key.q)).Mod(h, key.q)
+	signature := h.Mul(h, key.p).Add(h, byP)
+	return signature.FillBytes(make([]byte, size)), nil
 }
 
 // written is the certificate der of key, written to files.
@@ -1071,26 +1212,88 @@ func written(t testing.TB, der []byte, key crypto.Signer) *Issued {
 	if err != nil {
 		t.Fatal(err)
 	}
+	issued := writtenUnread(t, der, key)
+	issued.Certificate = certificate
+	return issued
+}
+
+// writtenUnread is written for a certificate Go does not read: its
+// Certificate has only its Raw. A key of RSAKeyOfExponent's, which no
+// file can hold, is written to none (KeyFile is empty).
+func writtenUnread(t testing.TB, der []byte, key crypto.Signer) *Issued {
+	t.Helper()
+	dir := t.TempDir()
+	issued := &Issued{Certificate: &x509.Certificate{Raw: der}, key: key, File: filepath.Join(dir, "certificate.pem")}
+	if err := os.WriteFile(issued.File, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, unwritable := key.(*exponentKey); unwritable {
+		return issued
+	}
 	private, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	issued := &Issued{Certificate: certificate, key: key, File: filepath.Join(dir, "certificate.pem"), KeyFile: filepath.Join(dir, "certificate.key")}
-	if err := os.WriteFile(issued.File, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	issued.KeyFile = filepath.Join(dir, "certificate.key")
 	if err := os.WriteFile(issued.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return issued
 }
 
-// resigned is issued signed again by signer as opts says, with
+// Resigned is issued signed again by signer as opts says, with
 // algorithm (in hex) for its signatureAlgorithm, and where version1 is
 // set made a certificate of version 1, which has no extensions: what Go
 // will not write.
-func resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypto.SignerOpts, version1 bool) *Issued {
+func Resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypto.SignerOpts, version1 bool) *Issued {
+	t.Helper()
+	return written(t, rewritten(t, issued, signer, algorithm, opts, func(parts [][]byte) [][]byte {
+		if version1 {
+			return parts[1:7]
+		}
+		return parts
+	}), issued.key)
+}
+
+// pointWritten is issued, a certificate of a P-256 key, with that key's
+// point written compressed, or where hybrid is set hybrid, in place of
+// whole, signed again by signer (of P-256): what Go will not read.
+func pointWritten(t testing.TB, issued, signer *Issued, hybrid bool) *Issued {
+	t.Helper()
+	key := issued.Certificate.PublicKey.(*ecdsa.PublicKey)
+	point := elliptic.MarshalCompressed(key.Curve, key.X, key.Y)
+	if hybrid {
+		whole, err := key.ECDH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		point = whole.Bytes()
+		point[0] = 6 + byte(key.Y.Bit(0))
+	}
+	return writtenUnread(t, rewritten(t, issued, signer, "300a06082a8648ce3d040302", crypto.SHA256, func(parts [][]byte) [][]byte {
+		var spki struct {
+			Algorithm pkix.AlgorithmIdentifier
+			Key       asn1.BitString
+		}
+		if _, err := asn1.Unmarshal(parts[6], &spki); err != nil {
+			t.Fatal(err)
+		}
+		spki.Key = asn1.BitString{Bytes: point, BitLength: 8 * len(point)}
+		der, err := asn1.Marshal(spki)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts[6] = der
+		return parts
+	}), issued.key)
+}
+
+// rewritten is the certificate issued, its parts (version,
+// serialNumber, signature, issuer, validity, subject,
+// subjectPublicKeyInfo, extensions) as change makes them, and signed by
+// signer as opts says, with algorithm (in hex) for its
+// signatureAlgorithm.
+func rewritten(t testing.TB, issued, signer *Issued, algorithm string, opts crypto.SignerOpts, change func(parts [][]byte) [][]byte) []byte {
 	t.Helper()
 	identifier, err := hex.DecodeString(algorithm)
 	if err != nil {
@@ -1103,8 +1306,6 @@ func resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypt
 		}
 		return der
 	}
-	// version, serialNumber, signature, issuer, validity, subject,
-	// subjectPublicKeyInfo, extensions
 	var tbs asn1.RawValue
 	if _, err := asn1.Unmarshal(issued.Certificate.RawTBSCertificate, &tbs); err != nil {
 		t.Fatal(err)
@@ -1118,10 +1319,7 @@ func resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypt
 		parts = append(parts, part.FullBytes)
 	}
 	parts[2] = identifier
-	if version1 {
-		parts = parts[1:7]
-	}
-	certificate := sequence(parts...)
+	certificate := sequence(change(parts)...)
 	digest := certificate
 	if hash := opts.HashFunc(); hash != 0 {
 		writer := hash.New()
@@ -1136,7 +1334,7 @@ func resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypt
 	if err != nil {
 		t.Fatal(err)
 	}
-	return written(t, sequence(certificate, identifier, bits), issued.key)
+	return sequence(certificate, identifier, bits)
 }
 
 // NoUses makes a certificate say what it may be used for, and name

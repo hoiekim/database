@@ -179,6 +179,10 @@ func issuedItself(certificate *x509.Certificate) bool {
 		certificate.CheckSignature(certificate.SignatureAlgorithm, certificate.RawTBSCertificate, certificate.Signature) == nil
 }
 
+// maxIntermediates is how many authorities webpki takes between the
+// server's certificate and the one given (MAX_SUB_CA_COUNT).
+const maxIntermediates = 6
+
 var (
 	// extendedKeyUsage is the extension that says what a certificate
 	// may be used for (RFC 5280, 4.2.1.12), and nameConstraints the one
@@ -211,11 +215,18 @@ var (
 // certificate first and the authority it ends in last, is one the Rust
 // client (webpki) takes, and if none is, why the first is not.
 func forServers(chains [][]*x509.Certificate) error {
-	why := errors.New("the server's certificate leads to no authority")
+	var why error
 	for _, chain := range chains {
-		if why = notTaken(chain); why == nil {
+		err := notTaken(chain)
+		if err == nil {
 			return nil
 		}
+		if why == nil {
+			why = err
+		}
+	}
+	if why == nil {
+		return errors.New("the server's certificate leads to no authority")
 	}
 	return why
 }
@@ -229,9 +240,12 @@ func notTaken(chain []*x509.Certificate) error {
 	if len(chain) == 1 {
 		// Go takes a certificate the authorities hold for verified as
 		// it is: whoever issued it, and without holding it to the names
-		// it may vouch for, as webpki holds it as an authority.
+		// it may vouch for, as webpki holds it as an authority. Only the
+		// system's authorities can hold one that did not issue itself
+		// (verifyChain leaves it out of tls_ca's), and Go then looks no
+		// further, where webpki looks past it for its issuer.
 		if !issuedItself(own) {
-			return errors.New("the server's certificate is no authority: it did not issue itself")
+			return errors.New("the server's certificate is among the system's authorities, and did not issue itself: remove it from them, or give its authority as tls_ca")
 		}
 		if slices.ContainsFunc(own.Extensions, func(extension pkix.Extension) bool { return extension.Id.Equal(nameConstraints) }) {
 			return errors.New("the server's certificate is its own authority, and limits the names it may vouch for (nameConstraints), which are not read of it: give the authority that issued it")
@@ -240,6 +254,9 @@ func notTaken(chain []*x509.Certificate) error {
 	}
 	if own.IsCA {
 		return errors.New("the server's certificate is an authority's (CA:TRUE), not a server's")
+	}
+	if len(chain) > 2+maxIntermediates {
+		return fmt.Errorf("the server's certificate leads to its authority through more than %d others", maxIntermediates)
 	}
 	for _, certificate := range below {
 		for _, extension := range certificate.Extensions {
@@ -263,19 +280,23 @@ func notTaken(chain []*x509.Certificate) error {
 		}
 	}
 	// The key of each: each signs the certificate below it, and the
-	// server's own its side of the handshake.
+	// server's own its side of the handshake. An RSA key's exponent is
+	// as ring takes it (odd, 3 to 2^33-1), where Go takes any; a point
+	// of P-256 or P-384 not written in full (compressed or hybrid) Go
+	// does not read, as ring does not take it.
 	for _, certificate := range chain {
 		taken := false
 		switch key := certificate.PublicKey.(type) {
 		case *rsa.PublicKey:
-			taken = 2048 <= key.N.BitLen() && key.N.BitLen() <= 8192
+			taken = 2048 <= key.N.BitLen() && key.N.BitLen() <= 8192 &&
+				key.E%2 == 1 && 3 <= key.E && int64(key.E) <= 1<<33-1
 		case *ecdsa.PublicKey:
 			taken = key.Curve == elliptic.P256() || key.Curve == elliptic.P384()
 		case ed25519.PublicKey:
 			taken = true
 		}
 		if !taken {
-			return errors.New("the server's certificate, or one above it, has a key that is not taken: RSA of 2048 to 8192 bits, P-256, P-384 or Ed25519")
+			return errors.New("the server's certificate, or one above it, has a key that is not taken: RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, P-256, P-384 or Ed25519")
 		}
 	}
 	return nil

@@ -5,6 +5,9 @@ package database
 
 import (
 	"bytes"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"math"
 	"math/big"
@@ -491,5 +494,22 @@ func TestAnErrorCodeThisVersionDoesNotKnowIsInternal(t *testing.T) {
 	}
 	if !strings.Contains(CodeConflict.String(), "Conflict") {
 		t.Error(CodeConflict.String())
+	}
+}
+
+// R-O12: where Go verified more than one chain and the Rust client takes
+// none of them, the refusal says why it does not take the first.
+func TestWhyNoChainIsTakenIsSaidOfTheFirst(t *testing.T) {
+	authority := &x509.Certificate{}
+	first := []*x509.Certificate{{IsCA: true}, authority}
+	second := []*x509.Certificate{{Extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 32}, Critical: true}}}, authority}
+	for _, chains := range [][][]*x509.Certificate{{first, second}, {second, first}} {
+		why := forServers(chains)
+		if want := notTaken(chains[0]); why == nil || want == nil || why.Error() != want.Error() {
+			t.Errorf("%v, not %v", why, want)
+		}
+	}
+	if why := forServers(nil); why == nil || why.Error() != "the server's certificate leads to no authority" {
+		t.Error(why)
 	}
 }
