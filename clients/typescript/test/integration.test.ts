@@ -4,10 +4,14 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
 import { Conn } from "../src/conn.js";
 import {
+  Batch,
   Bound,
   CalendarDate,
   Client,
@@ -19,8 +23,11 @@ import {
   IndexDef,
   Insert,
   KeyRange,
+  Moment,
   PRIMARY,
+  Prepared,
   Query,
+  Rights,
   TableDef,
   Timestamp,
   Type,
@@ -37,7 +44,9 @@ import {
   json,
   list,
   max,
+  moveDatabase,
   old,
+  param,
   rank,
   scalar,
   sum,
@@ -978,14 +987,14 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await byConfig.ping();
   });
 
-  /** A database with users and orders, and a role `reader` that may read users. */
+  /** A database with users and orders, and a role `reader` that may read users, made by this client. */
   async function withReader(): Promise<[string, Client]> {
     const [name, db] = await fresh();
     await db.createTable(users());
     await db.createTable(orders());
     await db.insert(Insert.into("users").set("name", "ann"));
-    await server.role(["create", name, "reader"], "reader-password");
-    await server.role(["grant", name, "reader", "read", "users"]);
+    await db.roles.create("reader", "reader-password");
+    await db.roles.grant("reader", Rights.READ, "users");
     return [name, db];
   }
 
@@ -1029,7 +1038,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
   });
 
   test("a role connects with its own password and no other", { skip: serverAlone }, async () => {
-    const [name] = await withReader();
+    const [name, db] = await withReader();
     // R-A1: the password that opens a role's connection is the role's.
     (await asRole(name, "reader", "reader-password")).close();
     await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "not-the-password"), role: "reader" }));
@@ -1039,22 +1048,62 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // The role's password is not the database's.
     await code(ErrorCode.AccessDenied, Client.connect(server.config(name, "reader-password")));
     // A role that was dropped connects no more.
-    await server.role(["drop", name, "reader"]);
+    await db.roles.drop("reader");
     await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "reader-password"), role: "reader" }));
+    await code(ErrorCode.NotFound, db.roles.drop("reader"));
+    await db.roles.dropIfExists("reader");
+    // Made again, and its password changed: the connections it opens
+    // from then on take the new one.
+    await db.roles.create("reader", "reader-password");
+    await code(ErrorCode.AlreadyExists, db.roles.create("reader", "other"));
+    await db.roles.createIfNotExists("reader", "ignored");
+    const before = await asRole(name, "reader", "reader-password");
+    await db.roles.setPassword("reader", "new-password");
+    await code(ErrorCode.AccessDenied, Client.connect({ ...server.config(name, "reader-password"), role: "reader" }));
+    (await asRole(name, "reader", "new-password")).close();
+    // A connection opened before stays open.
+    await before.ping();
   });
 
   test("a revoke binds the next statement of a role already connected", { skip: serverAlone }, async () => {
-    const [name] = await withReader();
+    const [name, db] = await withReader();
     const reader = await asRole(name, "reader", "reader-password");
     assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
     // R-A4: the revoke is answered when the command returns, and the read
     // that begins after it goes over the connection made before it.
-    await server.role(["revoke", name, "reader", "read", "users"]);
+    await db.roles.revoke("reader", Rights.READ, "users");
     const refused = await code(ErrorCode.AccessDenied, reader.query(Query.table("users")));
     assert.match(refused.message, /role "reader"/);
-    await server.role(["grant", name, "reader", "read"]);
+    await db.roles.grantEverywhere("reader", Rights.READ);
     assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
     assert.equal((await reader.query(Query.table("orders"))).rows.length, 0);
+    // A right held on every table is not taken on one.
+    await code(ErrorCode.InvalidRequest, db.roles.revoke("reader", Rights.READ, "users"));
+    await db.roles.revokeEverywhere("reader", Rights.READ);
+    await code(ErrorCode.AccessDenied, reader.query(Query.table("orders")));
+  });
+
+  test("the roles of a database are listed with their rights", { skip: serverAlone }, async () => {
+    const [name, db] = await withReader();
+    await db.roles.create("writer", "writer-password");
+    await db.roles.grant("writer", Rights.WRITE | Rights.READ, "orders");
+    await db.roles.grantEverywhere("writer", Rights.SCHEMA);
+    assert.deepEqual(await db.roles.list(), [
+      { role: "reader", table: null, rights: Rights.NONE },
+      { role: "reader", table: "users", rights: Rights.READ },
+      { role: "writer", table: null, rights: Rights.SCHEMA },
+      { role: "writer", table: "orders", rights: Rights.READ | Rights.WRITE },
+    ]);
+    // A role makes no roles; nor does the administrator's password name a database to make them in.
+    const reader = await asRole(name, "reader", "reader-password");
+    await code(ErrorCode.AccessDenied, reader.roles.create("other", "pw"));
+    const admin = await server.admin();
+    opened.push(admin);
+    await code(ErrorCode.InvalidRequest, admin.roles.list());
+    // Rights that are not rights are not sent.
+    await assert.rejects(db.roles.grant("reader", 64, "users"), RangeError);
+    await assert.rejects(db.roles.grant("reader", Rights.READ, null as never), TypeError);
+    await assert.rejects(db.roles.revokeEverywhere("reader", -1), RangeError);
   });
 
   test("check, checkpoint, stats, dump and restore", { skip: serverAlone }, async () => {
@@ -1084,6 +1133,274 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
     await code(ErrorCode.InvalidRequest, admin.admin.restore(dump.subarray(0, written >> 1), true));
     assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
+  });
+
+  test("a prepared statement runs with the values it is given", async () => {
+    const [name, db] = await accounts();
+    const byId = new Prepared(Query.table("accounts").key([param(0)]));
+    assert.equal((await db.execute(byId, [1])).one().int("balance"), 100);
+    assert.equal((await db.execute(byId, [2n])).one().int("id"), 2);
+    assert.equal((await db.execute(byId, [3])).length, 0);
+    const open = new Prepared(Insert.into("accounts").set("id", param(0)).set("balance", param(1)).returning(["balance"]));
+    const inserted = await db.execute(open, [3, 7]);
+    assert.deepEqual([inserted.affected, inserted.one().int("balance")], [1, 7]);
+    const move = new Prepared(Update.table("accounts").key([param(0)]).set("balance", col("balance").add(param(1))));
+    assert.equal((await db.execute(move, [3, -2])).affected, 1);
+    const close = new Prepared(Delete.from("accounts").filter(col("balance").lt(param(0))));
+    assert.equal((await db.execute(close, [6])).affected, 1);
+    // A prepared statement runs in a transaction as any statement does,
+    // and the transaction can begin with it.
+    await db.exclusive(async (tx) => {
+      assert.equal((await tx.execute(byId, [1])).one().int("balance"), 100);
+      await tx.execute(move, [1, -10]);
+    });
+    assert.equal(await balance(db, 1), 90);
+    // A value is checked where it is used, and a missing one is an error
+    // of the request, which leaves the connection as it was.
+    await code(ErrorCode.TypeMismatch, db.execute(move, [1, "ten"]));
+    await code(ErrorCode.InvalidRequest, db.execute(byId, []));
+    assert.equal((await db.execute(byId, [1])).one().int("balance"), 90);
+    // The values are a list: one is written [value].
+    await assert.rejects(db.execute(byId, 1 as never), TypeError);
+    await assert.rejects(db.execute(byId, "1" as never), TypeError);
+    // The same with any client of the database: it belongs to none.
+    const other = await another(name);
+    assert.equal((await other.execute(byId, [2])).one().int("balance"), 100);
+  });
+
+  test("a connection sends a prepared statement once, and again when the server has let it go", async () => {
+    const [name] = await accounts();
+    // One connection, so that every request goes over the same.
+    const db = await another(name, { poolSize: 1 });
+    const prepared = new Prepared(Query.table("accounts").key([param(0)]).columns(["balance"]));
+    assert.equal((await db.execute(prepared, [1])).one().int("balance"), 100);
+    // Named again, it goes by its number alone: the server runs what it
+    // keeps, whatever the statement here has become meanwhile. A
+    // database held in this process keeps none, and each request brings
+    // the statement as it is.
+    const kept = prepared.statement;
+    (prepared as { statement: ast.Request }).statement = { kind: "query", query: Query.table("nothing").spec };
+    try {
+      if (EMBEDDED) {
+        await code(ErrorCode.NotFound, db.execute(prepared, [1]));
+      } else {
+        assert.equal((await db.execute(prepared, [1])).one().int("balance"), 100);
+        assert.equal((await db.explainPrepared(prepared, [1])).rowsReturned, 1);
+        assert.equal((await db.batch(new Batch().addPrepared(prepared, [2])))[0]!.one().int("balance"), 100);
+      }
+    } finally {
+      (prepared as { statement: ast.Request }).statement = kept;
+    }
+    // The server keeps 256 statements a connection: after more, it has
+    // let go of the first, says so, and is sent it again.
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    assert.equal((await db.execute(prepared, [2])).one().int("balance"), 100);
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    assert.equal((await db.batch(new Batch().addPrepared(prepared, [1]).addPrepared(prepared, [2]))).map((rows) => rows.one().int("balance")).join(), "100,100");
+    for (let n = 0; n < 300; n++) await db.execute(new Prepared(Query.table("accounts").key([n])), []);
+    await db.exclusive(async (tx) => assert.equal((await tx.execute(prepared, [1])).one().int("balance"), 100));
+  });
+
+  test("a batch runs whole or not at all", async () => {
+    const [, db] = await accounts();
+    const transfer = (from: number, to: number, amount: number): Batch =>
+      new Batch()
+        .add(Update.table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance").sub(amount)))
+        .expect(1)
+        .add(Update.table("accounts").key([to]).set("balance", col("balance").add(amount)))
+        .expect(1)
+        .add(Query.table("accounts").columns(["id", "balance"]));
+    const [debit, credit, after] = await db.batch(transfer(1, 2, 30));
+    assert.deepEqual([debit!.affected, credit!.affected], [1, 1]);
+    assert.deepEqual(after!.objects(), [
+      { id: 1, balance: 70 },
+      { id: 2, balance: 130 },
+    ]);
+    // The debit affects no row: the batch stops there, and the credit
+    // before which it stopped never happened.
+    const unmet = await code(ErrorCode.Unmet, db.batch(transfer(1, 2, 1000)));
+    assert.match(unmet.message, /statement 1|first/);
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [70, 130]);
+    // A statement that fails undoes those before it.
+    await code(
+      ErrorCode.UniqueViolation,
+      db.batch(new Batch().add(Update.table("accounts").key([1]).set("balance", 0)).add(Insert.into("accounts").set("id", 2).set("balance", 0))),
+    );
+    assert.equal(await balance(db, 1), 70);
+    // With prepared statements in it, and nothing in it.
+    const add = new Prepared(Insert.into("accounts").set("id", param(0)).set("balance", param(1)));
+    const both = await db.batch(new Batch().addPrepared(add, [3, 1]).addPrepared(add, [4, 2]).expect(1));
+    assert.deepEqual(
+      both.map((rows) => rows.affected),
+      [1, 1],
+    );
+    assert.deepEqual(await db.batch(new Batch()), []);
+    await assert.rejects(db.batch([] as never), TypeError);
+  });
+
+  test("a query explained says what it read, and the way in", async () => {
+    const [, db] = await accounts();
+    for (let id = 3; id <= 10; id++) await db.insert(Insert.into("accounts").set("id", id).set("balance", id));
+    const one = await db.explain(Query.table("accounts").key([3]));
+    assert.deepEqual([one.indexEntries, one.rowsRead, one.rowsReturned], [0, 1, 1]);
+    assert.ok(one.took >= 0 && one.took < 60);
+    assert.match(one.way, /"accounts"/);
+    // The whole table, asked for as such, read in key order.
+    const whole = await db.explain(Query.table("accounts").whole().filter(col("balance").lt(5)));
+    assert.deepEqual([whole.rowsRead, whole.rowsReturned], [10, 2]);
+    assert.match(whole.way, /"accounts" by the whole table/);
+    assert.deepEqual((await db.query(Query.table("accounts").whole().filter(col("balance").lt(5)))).column("id"), [3, 4]);
+    const prepared = new Prepared(Query.table("accounts").key([param(0)]));
+    assert.equal((await db.explainPrepared(prepared, [4])).rowsReturned, 1);
+    // What is explained is a query.
+    await code(ErrorCode.InvalidRequest, db.explainPrepared(new Prepared(Delete.from("accounts").key([1])), []));
+    assert.equal(await balance(db, 1), 100);
+    // In a transaction too.
+    assert.equal(await db.read(async (tx) => (await tx.explain(Query.table("accounts"))).rowsReturned), 10);
+  });
+
+  test("a transaction begins with its first statement", { skip: serverAlone }, async () => {
+    const [name, db] = await accounts();
+    // Another writer whose wait for the write lock is short.
+    const other = await another(name, { lockWait: 0.2 });
+    const otherWrites = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([2]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    // Until its first statement, a transaction holds nothing: another
+    // writer goes before it.
+    const seen = await db.exclusive(async (tx) => {
+      const before = await otherWrites();
+      await tx.update(setBalance(1, 1));
+      // Now it holds the write lock, and the other waits in vain.
+      const after = await otherWrites();
+      return [before, after];
+    });
+    assert.deepEqual(seen, [true, false]);
+    // One that runs no statement sends nothing, and commits nothing.
+    assert.equal(await db.exclusive(async () => "nothing"), "nothing");
+    assert.equal(await db.transaction(async () => 7), 7);
+    assert.equal(await db.read(async () => 8), 8);
+    assert.deepEqual([await balance(db, 1), await balance(db, 2)], [1, 101]);
+  });
+
+  test("a first statement refused before it was sent leaves the transaction to begin with the next", async () => {
+    const [, db] = await accounts();
+    const walk = Query.table("accounts").ancestors([[1]], "id").maxDepth(-1);
+    await assert.rejects(
+      db.exclusive(async (tx) => {
+        // Never sent: a depth below zero cannot be written.
+        await assert.rejects(tx.query(walk), RangeError);
+        // So this is the first statement, and the transaction begins with it.
+        await tx.insert(Insert.into("accounts").set("id", 3).set("balance", 3));
+        assert.equal(await balance(tx, 3), 3);
+        throw new Error("rolled back");
+      }),
+      /rolled back/,
+    );
+    assert.equal(await db.get("accounts", [3]), null);
+    // A first statement the server refused did begin the transaction, as
+    // the server holds it: dead, until it is rolled back.
+    await db
+      .exclusive(async (tx) => {
+        await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+        await code(ErrorCode.TransactionAborted, tx.insert(Insert.into("accounts").set("id", 3).set("balance", 3)));
+        throw new Error("rolled back");
+      })
+      .catch((e: unknown) => assert.match(String(e), /rolled back/));
+    assert.equal(await db.get("accounts", [3]), null);
+    const tx = await db.begin();
+    await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+    await code(ErrorCode.TransactionAborted, tx.commit());
+    assert.equal(await balance(db, 1), 100);
+  });
+
+  test("optimistic runs: as many as the setting says, then the write lock", { skip: serverAlone }, async () => {
+    const [name] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    // A run that holds the write lock keeps the other writer out; one
+    // beside the others does not. Account 3 is one no run reads.
+    await other.insert(Insert.into("accounts").set("id", 3).set("balance", 0));
+    const beside = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([3]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    /** Runs a transaction that conflicts on each of the first `conflicts` runs that are beside the others, and says how each run went. */
+    const runs = async (db: Client, conflicts: number): Promise<string[]> => {
+      const seen: string[] = [];
+      await db.transaction(async (tx) => {
+        const available = await balance(tx, 1);
+        const optimistic = await beside();
+        seen.push(optimistic ? "beside" : "locked");
+        if (optimistic && seen.length <= conflicts) await other.update(bump);
+        await tx.update(setBalance(2, available));
+      });
+      return seen;
+    };
+    const set = async (optimisticRuns: number): Promise<Client> => another(name, { optimisticRuns });
+    assert.deepEqual(await runs(await set(0), 1), ["locked"]);
+    assert.deepEqual(await runs(await set(1), 0), ["beside"]);
+    assert.deepEqual(await runs(await set(1), 1), ["beside", "locked"]);
+    assert.deepEqual(await runs(await set(2), 2), ["beside", "beside", "locked"]);
+    assert.deepEqual(await runs(await set(3), 2), ["beside", "beside", "beside"]);
+    // By URL too.
+    const byUrl = await Client.connect(`database://${name}:${PASSWORD}@127.0.0.1:${server.port}?optimistic_runs=0`);
+    opened.push(byUrl);
+    assert.deepEqual(await runs(byUrl, 0), ["locked"]);
+    await assert.rejects(another(name, { optimisticRuns: -1 }), RangeError);
+    await assert.rejects(another(name, { optimisticRuns: 1.5 }), RangeError);
+  });
+
+  test("while most first runs conflict, a transaction goes to the write lock", { skip: serverAlone }, async () => {
+    const [name] = await accounts();
+    const other = await another(name, { lockWait: 0.2 });
+    await other.insert(Insert.into("accounts").set("id", 3).set("balance", 0));
+    const beside = (): Promise<boolean> =>
+      other.exclusive((tx) => tx.update(Update.table("accounts").key([3]).set("balance", col("balance").add(1)))).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+          return false;
+        },
+      );
+    const db = await another(name);
+    const runs = async (conflicts: number): Promise<string> => {
+      const seen: string[] = [];
+      await db.transaction(async (tx) => {
+        const available = await balance(tx, 1);
+        const optimistic = await beside();
+        seen.push(optimistic ? "b" : "l");
+        if (optimistic && seen.length <= conflicts) await other.update(bump);
+        await tx.update(setBalance(2, available));
+      });
+      return seen.join("");
+    };
+    // Each first run that conflicts counts 2, each that commits takes 1
+    // off: two commits for every conflict keep the count down.
+    for (let n = 0; n < 4; n++) {
+      assert.equal(await runs(1), "bb");
+      assert.equal(await runs(0), "b");
+      assert.equal(await runs(0), "b");
+    }
+    // Four conflicts more than commits: the database is contended. The
+    // fourth's second run is not made beside the others.
+    assert.deepEqual([await runs(1), await runs(1), await runs(1), await runs(1)], ["bb", "bb", "bb", "bl"]);
+    // Now one transaction in eight is run beside the others, and the
+    // seven after it go to the write lock at once.
+    assert.equal(await runs(1), "bl");
+    for (let n = 0; n < 7; n++) assert.equal(await runs(0), "l");
+    // The eighth is run beside the others, and its commit stands for
+    // eight: the contention is over.
+    assert.equal(await runs(0), "b");
+    assert.equal(await runs(1), "bb");
   });
 
   test("a pooled connection from before a restart is replaced", { skip: serverAlone }, async () => {
@@ -1240,6 +1557,30 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
   });
 
+  // R-O12: a client given the server's certificate itself takes for the
+  // server whoever presents exactly that one and holds its key: no
+  // authority, name or date is asked.
+  test("a client given the server's certificate trusts that one and no other", async () => {
+    const cert = `tls_cert=${encodeURIComponent(fixture("server.pem"))}`;
+    for (const server of [required, optional]) {
+      const db = await connect(url(server, "127.0.0.1", `${cert}&tls_name=not-in-the-certificate.test`));
+      await db.ping();
+    }
+    const byConfig = await connect({ ...required.config("test"), tls: { cert: fixture("server.pem"), name: "elsewhere.test" } });
+    await byConfig.ping();
+    for (const other of ["renewed.pem", "stranger.pem", "ca.pem"]) {
+      const refused = await code(ErrorCode.Connection, Client.connect(url(required, "localhost", `tls_cert=${encodeURIComponent(fixture(other))}`)));
+      assert.match(refused.message, /the TLS handshake with the database at localhost:\d+ failed: the server presented a certificate other than the one given to trust/, other);
+    }
+    const empty = await code(ErrorCode.Connection, Client.connect(url(required, "localhost", `tls_cert=${encodeURIComponent(fixture("server.key"))}`)));
+    assert.match(empty.message, /TLS cannot be set up: .*server\.key holds no certificate/);
+    // One of an authority and a certificate.
+    await code(ErrorCode.InvalidRequest, Client.connect({ ...required.config("test"), tls: { ca: fixture("ca.pem"), cert: fixture("server.pem") } }));
+    // To a server that serves no TLS, it says nothing in the clear either.
+    const clear = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", cert)));
+    assert.match(clear.message, /does not serve TLS/);
+  });
+
   // R-O12: a client told to use TLS never talks in the clear instead.
   test("a client asked for TLS does not talk to a server that serves none", async () => {
     const refused = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", ca)));
@@ -1247,5 +1588,376 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     // The same client without the setting is served: it was the TLS.
     const clear = await connect(open.config("test"));
     await clear.ping();
+  });
+});
+
+describe("against a server that listens on a Unix domain socket", { skip: process.platform === "win32" ? "no Unix domain sockets here" : serverAlone }, () => {
+  let server: Server;
+
+  before(async () => {
+    server = await Server.start(path!, { socket: true });
+    (await server.client("test")).close();
+  });
+
+  after(async () => {
+    await server?.stop();
+  });
+
+  test("a client connects through the socket, and runs everything through it", async () => {
+    const socket = encodeURIComponent(server.socket);
+    // The host and port are not used: those here reach nothing.
+    const db = await Client.connect(`database://test:${PASSWORD}@127.0.0.1:1?socket=${socket}&pool=2`);
+    try {
+      await db.createTable(new TableDef("notes").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text)).primaryKey(["id"]));
+      const body = "z".repeat(300_000);
+      for (let id = 0; id < 4; id++) await db.insert(Insert.into("notes").set("id", id).set("body", body));
+      assert.equal((await db.query(Query.table("notes"))).length, 4);
+      await db.transaction(async (tx) => {
+        await tx.update(Update.table("notes").key([1]).set("body", "short"));
+      });
+      assert.equal((await db.get("notes", [1]))?.get("body"), "short");
+    } finally {
+      db.close();
+    }
+    const byConfig = await Client.connect({ ...server.config("test"), port: 1, socket: server.socket });
+    await byConfig.ping();
+    byConfig.close();
+  });
+
+  test("a socket that is not there, and a socket under TLS, are refused", async () => {
+    const missing = join(server.directory, "nothing.sock");
+    const refused = await code(ErrorCode.Connection, Client.connect({ ...server.config("test"), socket: missing }));
+    assert.ok(refused.message.includes(`cannot reach the database at ${missing}`), refused.message);
+    const encrypted = await code(ErrorCode.InvalidRequest, Client.connect({ ...server.config("test"), socket: server.socket, tls: {} }));
+    assert.match(encrypted.message, /a Unix domain socket is not encrypted/);
+    await code(ErrorCode.InvalidRequest, Client.connect(`database://test:${PASSWORD}@localhost?socket=${encodeURIComponent(server.socket)}&tls=on`));
+  });
+});
+
+describe("against a server that keeps an archive", { skip: serverAlone }, () => {
+  let server: Server;
+  let plain: Server;
+  let archive: string;
+
+  before(async () => {
+    archive = mkdtempSync(join(tmpdir(), "database-typescript-archive-"));
+    [server, plain] = await Promise.all([Server.start(path!, { archive }), Server.start(path!)]);
+  });
+
+  after(async () => {
+    await Promise.all([server?.stop(), plain?.stop()]);
+    rmSync(archive, { recursive: true, force: true });
+  });
+
+  test("a database is recovered from the archive to a moment of its history", async () => {
+    const admin = await server.admin();
+    const db = await server.client("shop");
+    try {
+      await db.createTable(new TableDef("orders").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("item", Type.Text)).primaryKey(["id"]));
+      for (let id = 0; id < 5; id++) await db.insert(Insert.into("orders").set("id", id).set("item", "tea"));
+      assert.match(await admin.admin.base(["shop"]), /shop/);
+      await admin.admin.checkpoint();
+      const before = await db.now();
+      await db.delete(Delete.from("orders").filter(col("id").ge(3)));
+      await admin.admin.checkpoint();
+
+      // Each commit is listed with its position: the one before the
+      // delete is the moment to go back to.
+      assert.match(await admin.admin.archive("shop"), /shop/);
+      const listed = await admin.admin.archive("shop", true);
+      const positions = listed
+        .split("\n")
+        .filter((line) => line.includes(" bytes") && !line.includes("base"))
+        .map((line) => line.trim().split(/\s+/)[0]!);
+      assert.equal(positions.length, 7, `the table, five rows and the delete: ${listed}`);
+      const [generation, offset] = positions[5]!.split(":");
+      const beforeDelete = Moment.position(BigInt(generation!), BigInt(offset!));
+
+      // Only the administrator recovers; not over a database unasked;
+      // not to a name without a password; not from a history not there.
+      await code(ErrorCode.AccessDenied, db.admin.recover("shop", beforeDelete, "shop", true));
+      await code(ErrorCode.AlreadyExists, admin.admin.recover("shop", beforeDelete, "shop"));
+      assert.match((await code(ErrorCode.InvalidRequest, admin.admin.recover("shop", beforeDelete, "copy"))).message, /no password yet/);
+      await code(ErrorCode.NotFound, admin.admin.recover("none", beforeDelete, "copy", false, PASSWORD));
+      await assert.rejects(admin.admin.recover("shop", "end" as never, "copy", false, PASSWORD), TypeError);
+
+      const ids = async (name: string, password = PASSWORD): Promise<unknown[]> => {
+        const copy = await Client.connect(server.config(name, password));
+        try {
+          return (await copy.query(Query.table("orders"))).column("id");
+        } finally {
+          copy.close();
+        }
+      };
+      assert.match(await admin.admin.recover("shop", beforeDelete, "at_position", false, "copy-password"), /at_position/);
+      assert.deepEqual(await ids("at_position", "copy-password"), [0, 1, 2, 3, 4]);
+      await admin.admin.recover("shop", Moment.time(before), "at_time", false, PASSWORD);
+      assert.deepEqual(await ids("at_time"), [0, 1, 2, 3, 4]);
+      await admin.admin.recover("shop", Moment.End, "at_end", false, PASSWORD);
+      assert.deepEqual(await ids("at_end"), [0, 1, 2]);
+      // Over itself, keeping its password.
+      await admin.admin.recover("shop", beforeDelete, "shop", true);
+      await code(ErrorCode.Unavailable, db.query(Query.table("orders")));
+      assert.deepEqual(await ids("shop"), [0, 1, 2, 3, 4]);
+      // A base of every database at once.
+      assert.match(await admin.admin.base(), /at_end/);
+      await assert.rejects(admin.admin.base("shop" as never), TypeError);
+    } finally {
+      admin.close();
+      db.close();
+    }
+    // A server without an archive says so.
+    const without = await plain.admin();
+    try {
+      const refused = await code(ErrorCode.InvalidRequest, without.admin.base());
+      assert.match(refused.message, /DATABASE_ARCHIVE/);
+    } finally {
+      without.close();
+    }
+  });
+});
+
+/** Fails at once, saying why, where the server binary cannot hold, move or attach. */
+async function needsCluster(server: Server): Promise<void> {
+  const admin = await server.admin();
+  try {
+    await admin.admin.hold("nothing");
+  } catch (e) {
+    // The server's own message says how to build it; anything else (the
+    // database is not there) is the answer a cluster-built server gives.
+    if (e instanceof DbError && /without `cluster`/.test(e.message)) throw e;
+  } finally {
+    admin.close();
+  }
+}
+
+describe("between two servers, a database held and moved", { skip: serverAlone }, () => {
+  let from: Server;
+  let to: Server;
+  const opened: Client[] = [];
+
+  before(async () => {
+    [from, to] = await Promise.all([Server.start(path!), Server.start(path!)]);
+    await needsCluster(from);
+  });
+
+  after(async () => {
+    for (const client of opened) client.close();
+    await Promise.all([from?.stop(), to?.stop()]);
+  });
+
+  const admin = async (server: Server): Promise<Client> => {
+    const client = await server.admin();
+    opened.push(client);
+    return client;
+  };
+
+  const events = (): TableDef => new TableDef("events").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text).nullable()).primaryKey(["id"]);
+  const ids = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("events"))).column("id");
+
+  test("a held database takes no write until it is let go", async () => {
+    const db = await from.client("held");
+    opened.push(db);
+    await db.createTable(events());
+    await db.insert(Insert.into("events").set("id", 1));
+    const source = await admin(from);
+    const held = await source.admin.hold("held");
+    assert.equal(held.name, "held");
+    const refused = await code(ErrorCode.Unavailable, db.insert(Insert.into("events").set("id", 2)));
+    assert.match(refused.message, /being moved/);
+    await code(ErrorCode.Unavailable, db.batch(new Batch().add(Insert.into("events").set("id", 3))));
+    await code(ErrorCode.Unavailable, db.roles.create("reader", "pw"));
+    // Reads go on.
+    const reading = await from.client("held");
+    opened.push(reading);
+    assert.deepEqual(await ids(reading), [1]);
+    // Held once at a time; by the administrator alone; a database that is there.
+    await code(ErrorCode.Unavailable, (await admin(from)).admin.hold("held"));
+    await code(ErrorCode.AccessDenied, reading.admin.hold("held"));
+    await code(ErrorCode.NotFound, source.admin.hold("nothing"));
+    held.release();
+    held.release();
+    // Let go of, it takes writes again (a new connection: the ones the
+    // hold refused were told to go).
+    const again = await from.client("held");
+    opened.push(again);
+    await again.insert(Insert.into("events").set("id", 4));
+    assert.deepEqual(await ids(again), [1, 4]);
+    // Dropped through the hold, it is gone, and the guard holds nothing.
+    const dropping = await source.admin.hold("held");
+    await dropping.dropDatabase();
+    assert.ok(!(await source.admin.listDatabases()).includes("held"));
+    await code(ErrorCode.InvalidRequest, dropping.dropDatabase());
+  });
+
+  test("a database moves with everything it holds", async () => {
+    const shop = await from.client("shop");
+    opened.push(shop);
+    await shop.createTable(new TableDef("orders").column(new ColumnDef("id", Type.Int).autoIncrement()).column(new ColumnDef("item", Type.Text)).primaryKey(["id"]).index(new IndexDef("orders_item").on(["item"])));
+    await shop.insert(Insert.into("orders").set("item", "tea"));
+    await shop.insert(Insert.into("orders").set("item", "milk"));
+    await shop.roles.create("reporting", "role-password");
+    await shop.roles.grant("reporting", Rights.READ, "orders");
+    const stays = await from.client("stays");
+    opened.push(stays);
+    await stays.createTable(events());
+    await stays.insert(Insert.into("events").set("id", 7));
+
+    const bytes = await moveDatabase(await admin(from), await admin(to), "shop");
+    assert.ok(bytes > 0);
+    assert.ok(!(await (await admin(from)).admin.listDatabases()).includes("shop"));
+    assert.ok((await (await admin(to)).admin.listDatabases()).includes("shop"));
+    // The client of the source is told the database is gone.
+    await code(ErrorCode.Unavailable, shop.query(Query.table("orders")));
+    const moved = await to.client("shop");
+    opened.push(moved);
+    assert.deepEqual((await moved.query(Query.table("orders"))).column("item"), ["tea", "milk"]);
+    assert.deepEqual((await moved.query(Query.table("orders").index("orders_item", KeyRange.eq(["milk"])))).column("item"), ["milk"]);
+    // Its counters and its roles came along.
+    assert.equal((await moved.insert(Insert.into("orders").set("item", "jam").returning(["id"]))).one().int("id"), 3);
+    const reporting = await Client.connect({ ...to.config("shop", "role-password"), role: "reporting" });
+    opened.push(reporting);
+    assert.equal((await reporting.query(Query.table("orders"))).length, 3);
+    await code(ErrorCode.AccessDenied, reporting.insert(Insert.into("orders").set("item", "x")));
+    assert.deepEqual(await ids(stays), [7]);
+  });
+
+  // A dump that waited for a restore that had stopped would wait for ever.
+  test("a move that fails leaves the database where it was", { timeout: 60_000 }, async () => {
+    const shop = await from.client("kept");
+    opened.push(shop);
+    await shop.createTable(events());
+    await shop.insert(Insert.into("events").set("id", 1));
+    const other = await to.client("kept");
+    opened.push(other);
+    await other.createTable(events());
+    await other.insert(Insert.into("events").set("id", 99));
+
+    // The destination has a database of that name: it is not replaced.
+    const refused = await code(ErrorCode.AlreadyExists, moveDatabase(await admin(from), await admin(to), "kept"));
+    assert.match(refused.message, /nothing was moved/);
+    await code(ErrorCode.AlreadyExists, moveDatabase(await admin(from), await admin(from), "kept"));
+    await code(ErrorCode.NotFound, moveDatabase(await admin(from), await admin(to), "nothing"));
+    // A database's own password moves nothing.
+    const mine = await from.client("mine");
+    opened.push(mine);
+    await code(ErrorCode.AccessDenied, moveDatabase(mine, await admin(to), "mine"));
+    // Both are as they were, and the source takes writes.
+    await shop.insert(Insert.into("events").set("id", 2));
+    assert.deepEqual(await ids(shop), [1, 2]);
+    assert.deepEqual(await ids(other), [99]);
+
+    // A destination that does not take the copy: here one whose
+    // administrator's password is not this one. The source is let go
+    // of and nothing is left at the destination.
+    const big = await from.client("big");
+    opened.push(big);
+    await big.createTable(events());
+    const body = "x".repeat(4000);
+    for (let chunk = 0; chunk < 10; chunk++) {
+      let insert = Insert.into("events").columns(["id", "body"]);
+      for (let n = 0; n < 100; n++) insert = insert.values([chunk * 100 + n, body]);
+      await big.insert(insert);
+    }
+    const wrong = Client.lazy({ ...to.config(""), password: "not-the-password" });
+    opened.push(wrong);
+    await code(ErrorCode.AccessDenied, moveDatabase(await admin(from), wrong, "big"));
+    // And a destination whose restore stops half way, the dump stopping with it.
+    const shut = Client.lazy({ ...to.config(""), poolSize: 1 });
+    opened.push(shut);
+    const failing = Object.create(shut) as Client;
+    Object.defineProperty(failing, "admin", {
+      get: () => {
+        const real = shut.admin;
+        return Object.assign(Object.create(real) as typeof real, {
+          restore: async (source: AsyncIterable<Uint8Array>) => {
+            // Takes the first piece of the dump, then gives up.
+            for await (const _ of source) break;
+            throw new DbError(ErrorCode.Io, "the disk is full");
+          },
+        });
+      },
+    });
+    const halfway = await code(ErrorCode.Io, moveDatabase(await admin(from), failing, "big"));
+    assert.match(halfway.message, /database "big" was not moved: the destination did not take it: the disk is full/);
+    const names = (await (await admin(from)).admin.listDatabases()).sort();
+    assert.ok(names.includes("big") && names.includes("kept"));
+    await big.insert(Insert.into("events").set("id", -1));
+    assert.ok(!(await (await admin(to)).admin.listDatabases()).includes("big"));
+  });
+});
+
+describe("against the servers of a cluster", { skip: serverAlone }, () => {
+  let shared: string;
+  let nodes: Server[];
+  const opened: Client[] = [];
+
+  before(async () => {
+    shared = mkdtempSync(join(tmpdir(), "database-typescript-cluster-"));
+    const archive = join(shared, "archive");
+    const cluster = join(shared, "cluster");
+    nodes = await Promise.all([Server.start(path!, { archive, cluster }), Server.start(path!, { archive, cluster })]);
+    await needsCluster(nodes[0]!);
+  });
+
+  after(async () => {
+    for (const client of opened) client.close();
+    await Promise.all((nodes ?? []).map((node) => node.stop()));
+    rmSync(shared, { recursive: true, force: true });
+  });
+
+  test("a database is let go of by one server and taken by another", async () => {
+    const direct = await Promise.all(nodes.map((node) => node.admin()));
+    opened.push(...direct);
+    await direct[0]!.admin.createDatabase("shop", PASSWORD);
+    // Whichever server has it serves it; the other says so.
+    let holder = -1;
+    let shop: Client | null = null;
+    for (const [n, node] of nodes.entries()) {
+      try {
+        shop = await Client.connect(node.config("shop"));
+        holder = n;
+        break;
+      } catch (e) {
+        assert.ok(e instanceof DbError && e.code === ErrorCode.Unavailable, String(e));
+      }
+    }
+    assert.ok(shop !== null && holder >= 0);
+    opened.push(shop);
+    await shop.createTable(new TableDef("events").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+    await shop.insert(Insert.into("events").set("id", 1));
+    const elsewhere = 1 - holder;
+
+    // Let go of by hand, and asked for by hand on the other server.
+    await code(ErrorCode.NotFound, direct[elsewhere]!.admin.detach("shop"));
+    await direct[holder]!.admin.detach("shop");
+    await direct[elsewhere]!.admin.attach("shop");
+    await direct[elsewhere]!.admin.attach("shop", false);
+    // The server that does not have it says who does, and takes it only by force.
+    await code(ErrorCode.Unavailable, direct[holder]!.admin.attach("shop"));
+    const there = await Client.connect(nodes[elsewhere]!.config("shop"));
+    opened.push(there);
+    assert.deepEqual((await there.query(Query.table("events"))).column("id"), [1]);
+    await code(ErrorCode.Unavailable, Client.connect(nodes[holder]!.config("shop")));
+    // By force, it is taken from the server that has it.
+    await direct[holder]!.admin.attach("shop", true);
+    const back = await Client.connect(nodes[holder]!.config("shop"));
+    opened.push(back);
+    assert.deepEqual((await back.query(Query.table("events"))).column("id"), [1]);
+  });
+
+  test("a server that is not one of a cluster attaches nothing", async () => {
+    const alone = await Server.start(path!);
+    try {
+      const admin = await alone.admin();
+      try {
+        assert.match((await code(ErrorCode.InvalidRequest, admin.admin.attach("shop"))).message, /DATABASE_CLUSTER/);
+        assert.match((await code(ErrorCode.InvalidRequest, admin.admin.detach("shop"))).message, /DATABASE_CLUSTER/);
+      } finally {
+        admin.close();
+      }
+    } finally {
+      await alone.stop();
+    }
   });
 });

@@ -3,7 +3,8 @@
 //
 // The binary is `$DATABASE_BIN` if that is set, and otherwise
 // `target/debug/database` of this repository (`cargo build -p hoie-database
-// --features tls`, since the tests ask TLS of it). With
+// --features tls,cluster`, since the tests ask TLS of it, and a hold, a
+// move and a cluster's attach and detach). With
 // neither there, the tests that need a server
 // are skipped; with `DATABASE_BIN` set to something that is not there,
 // they fail, so that CI cannot pass by testing nothing.
@@ -18,7 +19,7 @@
 // worker, kept in the origin private file system, here a stand-in for
 // those under Node (`bindings/wasm/test/page.ts`).
 
-import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
@@ -83,6 +84,18 @@ export function fixture(name: string): string {
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** What a server is started with besides its data and its port. */
+export interface Options {
+  /** With this, the server serves TLS with the fixtures' certificate, and connections in the clear only where TLS is `optional`. */
+  tls?: "required" | "optional" | null;
+  /** The server listens on a Unix domain socket too, at `Server.socket`. */
+  socket?: boolean;
+  /** A directory to keep the log in beyond its checkpoints (`DATABASE_ARCHIVE`). */
+  archive?: string;
+  /** A directory the servers of a cluster share (`DATABASE_CLUSTER`): the server is one of them, and named by its address. */
+  cluster?: string;
+}
+
 export class Server {
   private child!: ChildProcess;
   /** With `DATABASE_TEST_EMBEDDED`, the directory that stands in for the server. */
@@ -93,16 +106,28 @@ export class Server {
     private readonly dir: string,
     readonly port: number,
     private readonly tls: "required" | "optional" | null,
+    private readonly options: Options = {},
   ) {}
 
   /**
    * With `tls`, the server serves TLS with the fixtures' certificate, and
    * connections in the clear only where TLS is `optional`.
    */
-  static async start(path: string, tls: "required" | "optional" | null = null): Promise<Server> {
-    const server = new Server(path, mkdtempSync(join(tmpdir(), "database-typescript-test-")), await freePort(), tls);
+  static async start(path: string, tls: "required" | "optional" | null | Options = null): Promise<Server> {
+    const options = typeof tls === "object" && tls !== null ? tls : { tls };
+    const server = new Server(path, mkdtempSync(join(tmpdir(), "database-typescript-test-")), await freePort(), options.tls ?? null, options);
     await server.run();
     return server;
+  }
+
+  /** The Unix domain socket the server listens on, with `socket`. */
+  get socket(): string {
+    return join(this.dir, "database.sock");
+  }
+
+  /** The server's directory, where its data and its log are. */
+  get directory(): string {
+    return this.dir;
   }
 
   /** No server: the directory of one, held in this process by the package `@hoie/database`. */
@@ -125,6 +150,9 @@ export class Server {
       DATABASE_DATA: join(this.dir, "data"),
       DATABASE_LISTEN: `127.0.0.1:${this.port}`,
       ...(this.tls ? { DATABASE_TLS_CERT: fixture("server.pem"), DATABASE_TLS_KEY: fixture("server.key"), DATABASE_TLS: this.tls } : {}),
+      ...(this.options.socket ? { DATABASE_SOCKET: this.socket } : {}),
+      ...(this.options.archive ? { DATABASE_ARCHIVE: this.options.archive } : {}),
+      ...(this.options.cluster ? { DATABASE_CLUSTER: this.options.cluster, DATABASE_NODE: `127.0.0.1:${this.port}`, DATABASE_IDLE_SECONDS: "0" } : {}),
     };
   }
 
@@ -170,19 +198,6 @@ export class Server {
     await admin.admin.createDatabaseIfNotExists(database, PASSWORD);
     admin.close();
     return Client.connect({ ...this.config(database), ...settings });
-  }
-
-  /**
-   * Runs `database role <arguments>` against this server: this client
-   * does not send the requests that make a role or grant it anything. `password` is the new role's, for `create`.
-   */
-  role(arguments_: string[], password = ""): Promise<void> {
-    return new Promise((resolve, reject) => {
-      execFile(this.path, ["role", ...arguments_], { env: { ...this.environment(), DATABASE_PASSWORD: password }, timeout: 60_000 }, (e, _stdout, stderr) => {
-        if (e) reject(new Error(`database role ${arguments_.join(" ")} failed: ${stderr.trim() || e.message}`));
-        else resolve();
-      });
-    });
   }
 
   private async stopProcess(): Promise<void> {
