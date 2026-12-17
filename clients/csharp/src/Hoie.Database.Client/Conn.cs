@@ -761,6 +761,12 @@ internal sealed class Conn
                 {
                     throw new DbException(ErrorCode.Connection, $"cannot reach the database at {where}: {e.Message}", inner: e);
                 }
+                // A socket path the system cannot take (empty, or longer
+                // than it allows) is unreachable like one nobody listens on.
+                catch (ArgumentException e) when (config.Socket is not null)
+                {
+                    throw new DbException(ErrorCode.Connection, $"cannot reach the database at {where}: {e.Message}", inner: e);
+                }
             }
             // Requests are small and each waits for its answer: never delay
             // one to batch it with the next.

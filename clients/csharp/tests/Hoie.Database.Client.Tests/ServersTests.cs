@@ -3,9 +3,13 @@
 // held and moved to another server, and a cluster's attach and detach.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using Hoie.Database.Client.Ast;
 using Xunit;
@@ -250,6 +254,148 @@ public sealed class ServersTests
             again.Close();
             stays.Close();
         });
+    }
+
+    // R-O15: a move the caller cancels once the destination holds all of
+    // it still ends as a move does, not in a copy at the destination and the
+    // source taking writes again. The source's drop is held on the way to it
+    // until the caller has cancelled.
+    [Fact]
+    public async Task AMoveCancelledOnceTheCopyIsWholeStillEnds()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            DbClient shop = await from.ClientAsync("shop");
+            await shop.CreateTableAsync(Events());
+            await shop.InsertAsync(Insert.Into("events").Set("id", 1));
+            shop.Close();
+
+            Config direct = from.Config();
+            byte[] drop = Codec.EncodeRequest(new Request.Admin(new AdminRequest.DropDatabase("shop", false)), Durations.Millis(direct.StatementTimeout));
+            await using var gate = new DropGate(direct.Port, drop);
+            await using DbClient source = await DbClient.ConnectAsync(direct with { Port = gate.Port }), destination = await to.AdminAsync();
+            using var cancel = new CancellationTokenSource();
+            Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop", cancel.Token);
+            if (await Task.WhenAny(gate.Seen, moving) == moving)
+            {
+                await moving;
+                Assert.Fail("the move ended before it asked the source to drop the database");
+            }
+            // The copy is whole, and the source is being asked to drop it.
+            Assert.Equal(["shop"], await destination.Admin.ListDatabasesAsync());
+            cancel.Cancel();
+            gate.Release();
+
+            Assert.True(await moving > 0);
+            Assert.Empty(await source.Admin.ListDatabasesAsync());
+            await using DbClient moved = await DbClient.ConnectAsync(to.Config("shop"));
+            Assert.Equal(new long[] { 1L }, await IdsAsync(moved));
+        });
+    }
+
+    /// <summary>
+    /// A proxy in front of a server that passes everything on, except that
+    /// it holds the first frame equal to <c>held</c> until <see cref="Release"/>.
+    /// </summary>
+    private sealed class DropGate : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly int _target;
+        private readonly byte[] _held;
+        private readonly TaskCompletionSource _seen = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<TcpClient> _open = [];
+        private readonly Task _accepting;
+        private int _caught;
+
+        public DropGate(int target, byte[] held)
+        {
+            _target = target;
+            _held = held;
+            _listener.Start();
+            _accepting = AcceptAsync();
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        /// <summary>Done once the frame has arrived, and not passed on.</summary>
+        public Task Seen => _seen.Task;
+
+        public void Release() => _release.TrySetResult();
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    TcpClient client = await _listener.AcceptTcpClientAsync();
+                    var server = new TcpClient();
+                    await server.ConnectAsync(IPAddress.Loopback, _target);
+                    lock (_open)
+                    {
+                        _open.Add(client);
+                        _open.Add(server);
+                    }
+                    _ = PumpAsync(client.GetStream(), server.GetStream(), framed: true);
+                    _ = PumpAsync(server.GetStream(), client.GetStream(), framed: false);
+                }
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                // Stopped.
+            }
+        }
+
+        private async Task PumpAsync(NetworkStream from, NetworkStream to, bool framed)
+        {
+            try
+            {
+                if (!framed)
+                {
+                    await from.CopyToAsync(to);
+                    return;
+                }
+                byte[] length = new byte[4];
+                while (true)
+                {
+                    await from.ReadExactlyAsync(length);
+                    byte[] payload = new byte[BinaryPrimitives.ReadUInt32LittleEndian(length)];
+                    await from.ReadExactlyAsync(payload);
+                    if (payload.AsSpan().SequenceEqual(_held) && Interlocked.Exchange(ref _caught, 1) == 0)
+                    {
+                        _seen.TrySetResult();
+                        await _release.Task;
+                    }
+                    await to.WriteAsync(length);
+                    await to.WriteAsync(payload);
+                }
+            }
+            catch (Exception e) when (e is IOException or EndOfStreamException or ObjectDisposedException or SocketException)
+            {
+                // One side closed: so does the other.
+            }
+            finally
+            {
+                from.Close();
+                to.Close();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Release();
+            _listener.Stop();
+            await _accepting;
+            lock (_open)
+            {
+                foreach (TcpClient open in _open)
+                {
+                    open.Dispose();
+                }
+            }
+        }
     }
 
     // R-O17, R-O19: a server of a cluster lets a database go and asks for

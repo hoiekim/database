@@ -329,6 +329,12 @@ public sealed class Transaction : Db, IAsyncDisposable
     /// <summary>How to begin it, while it has not begun on the server: its first statement takes the begin along.</summary>
     private (TxnKind Kind, ulong LockWaitMs)? _pending;
 
+    /// <summary>A transaction already begun on the server as the database's only writer.</summary>
+    internal Transaction(Lease lease)
+        : this(lease, TxnKind.Exclusive)
+    {
+    }
+
     internal Transaction(Lease lease, TxnKind kind, (TxnKind Kind, ulong LockWaitMs)? pending = null)
     {
         _lease = lease;
@@ -1365,6 +1371,11 @@ public sealed class Admin
     /// is then not known here, and the error says so and what to look at.
     /// The copy at the destination is left alone.
     /// </para>
+    /// <para>
+    /// <paramref name="cancellationToken"/> stops the move while it copies,
+    /// as a failure does. Once the destination holds all of it, the source
+    /// is asked to drop it whatever the token says.
+    /// </para>
     /// </remarks>
     public static async Task<long> MoveDatabaseAsync(Client source, Client destination, string name, CancellationToken cancellationToken = default)
     {
@@ -1468,7 +1479,10 @@ public sealed class Admin
         }
         try
         {
-            await held.DropDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            // The copy is whole. Cancelled here, the move would leave a copy
+            // at the destination and the source taking writes again, or drop
+            // the source and say it did not: it is not cancelled from here on.
+            await held.DropDatabaseAsync(CancellationToken.None).ConfigureAwait(false);
             return bytes;
         }
         catch (DbException e) when (e.Code == ErrorCode.Connection)

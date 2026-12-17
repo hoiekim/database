@@ -691,6 +691,12 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
             string nowhere = Path.Combine(server.Dir, "nowhere.sock");
             var lost = await CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(new Config("localhost", 1, "shop", Server.Password) { Socket = nowhere }));
             Assert.Contains(nowhere, lost.Message, StringComparison.Ordinal);
+            // So is a path the system cannot take: longer than it allows, or none.
+            string tooLong = Path.Combine(server.Dir, new string('s', 200) + ".sock");
+            var unfit = await CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(new Config("localhost", 1, "shop", Server.Password) { Socket = tooLong }));
+            Assert.StartsWith($"cannot reach the database at {tooLong}: ", unfit.Message, StringComparison.Ordinal);
+            var none = await CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(new Config("localhost", 1, "shop", Server.Password) { Socket = "" }));
+            Assert.StartsWith("cannot reach the database at : ", none.Message, StringComparison.Ordinal);
             // A socket is never encrypted: asked for both, the client refuses.
             Assert.Equal(ErrorCode.InvalidRequest, Assert.Throws<DbException>(() => Config.FromUrl($"{url}&tls=on")).Code);
             await CodeAsync(ErrorCode.InvalidRequest, () => DbClient.ConnectAsync(new Config("localhost", 1, "shop", Server.Password) { Socket = socket, Tls = new Tls(Server.Fixture("ca.pem")) }));

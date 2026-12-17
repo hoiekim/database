@@ -296,7 +296,9 @@ server's Unix domain socket instead: `?socket=/run/database/database.sock`
 (the server's `DATABASE_SOCKET`), or `Config.Socket`. The host and port
 are then not used. A socket is never encrypted, so a URL that asks for
 it and for TLS is invalid, and a `Config` that does is refused with
-`InvalidRequest` before anything is connected to.
+`InvalidRequest` before anything is connected to. A path that nothing
+listens on, or that the system cannot take (empty, or longer than it
+allows), throws a `DbException` of code `Connection` that names it.
 
 ## Errors
 
@@ -353,9 +355,14 @@ between two servers, given a client on each with its administrator's
 password: the database takes no write from the start, its dump is
 passed to the destination one piece at a time, and it is dropped from
 the source only once the destination has all of it. A move that fails
-leaves it where it was. `HoldAsync(name)` is its first step by itself:
-it returns a `Held`, and the database takes writes again when that is
-released or disposed. In a cluster, `AttachAsync(name, force)` and
+leaves it where it was, and nothing at the destination; the one
+exception is a connection to the source lost as it is asked to drop the
+database, when whether it did is not known, and the `Connection` error
+says what to look at. Its `CancellationToken` stops it while it
+copies, as a failure does; once the destination has all of it, the
+source is asked to drop it whatever the token says. `HoldAsync(name)`
+is its first step by itself: it returns a `Held`, and the database
+takes writes again when that is released or disposed. In a cluster, `AttachAsync(name, force)` and
 `DetachAsync(name)` ask a server to have a database or to let it go.
 
 ## Roles
@@ -435,8 +442,9 @@ dotnet test
   a prepared query is run where it is asked and kept by no connection,
   so there the tests of a statement too large to keep are left out.
 - `ServersTests.cs`: servers of their own for the archive (base,
-  archive, recover), a hold and a move between two servers, and a
-  cluster's attach and detach.
+  archive, recover), a hold and a move between two servers (one of them
+  cancelled once the copy is whole, its drop held by a proxy until
+  then), and a cluster's attach and detach.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls`, and connecting as a role. `Server.cs` starts each server on a port of its own. The
