@@ -393,3 +393,84 @@ final class ResultTests: XCTestCase {
         XCTAssertEqual(error.description, "duplicate key (users_email)")
     }
 }
+
+/// Begins serial transactions, answers a greeting as a server does, a
+/// rollback with an error of `rollback`'s code (none: with OK), and every
+/// other request with OK. The kinds of the requests it is sent, and -1 for
+/// each serial transaction begun, go to `asked`.
+private final class SerialTransport: Transport {
+    let rollback: ErrorCode?
+    let asked: Collected<Int>
+
+    init(rollback: ErrorCode?, asked: Collected<Int>) {
+        self.rollback = rollback
+        self.asked = asked
+    }
+
+    private func framed(_ w: Writer) -> [UInt8] {
+        let length = UInt32(w.buf.count)
+        return [UInt8(length & 0xFF), UInt8(length >> 8 & 0xFF), UInt8(length >> 16 & 0xFF), UInt8(length >> 24)] + w.buf
+    }
+
+    func call(_ frame: [UInt8], timeout: Double?) throws -> [UInt8] {
+        let r = Reader(Array(frame[4...]))
+        _ = try r.varint()
+        let kind = try r.u8()
+        asked.add(Int(kind))
+        let w = Writer()
+        if kind == kHello {
+            w.u8(rHello)
+            w.u32(protocolVersion)
+            w.text("fake")
+        } else if kind == kRollback, let code = rollback {
+            w.u8(rError)
+            w.u8(UInt8(code.rawValue))
+            w.text("the disk failed")
+            w.optText(nil)
+            w.optText(nil)
+        } else {
+            w.u8(rOk)
+        }
+        return framed(w)
+    }
+
+    func beginSerial(lockWait: Double, timeout: Double?) throws -> [UInt8]? {
+        asked.add(-1)
+        let w = Writer()
+        w.u8(rOk)
+        return framed(w)
+    }
+
+    func close() {}
+}
+
+private struct InsufficientFunds: Error {}
+
+final class SerialWithoutServerTests: XCTestCase {
+    private func client(rollback: ErrorCode?, asked: Collected<Int>) throws -> Client {
+        var config = Config(host: "", port: 0, database: "shop")
+        config.poolSize = 1
+        return try Client.connect(config, connector: { SerialTransport(rollback: rollback, asked: asked) })
+    }
+
+    /// The rollback after work that throws waits for what the work read to
+    /// reach the disk: if that fails, the caller is told so, and not what
+    /// the work made of commits that may never have been.
+    func testTheRollbacksErrorIsThrownNotWorksWhenTheRollbackAfterWorkFails() throws {
+        let asked = Collected<Int>()
+        let db = try client(rollback: .io, asked: asked)
+        XCTAssertThrowsError(try db.serial { _ -> Int in throw InsufficientFunds() }) { error in
+            XCTAssertEqual((error as? DbError)?.code, .io, "\(error)")
+        }
+        XCTAssertEqual(Array(asked.all.suffix(2)), [-1, Int(kRollback)])
+    }
+
+    func testWorksErrorIsThrownWhenTheRollbackAfterItIsAnswered() throws {
+        let asked = Collected<Int>()
+        let db = try client(rollback: nil, asked: asked)
+        XCTAssertThrowsError(try db.serial { _ -> Int in throw InsufficientFunds() }) { error in
+            XCTAssertTrue(error is InsufficientFunds, "\(error)")
+        }
+        XCTAssertEqual(Array(asked.all.suffix(2)), [-1, Int(kRollback)])
+    }
+}

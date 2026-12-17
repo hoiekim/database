@@ -109,7 +109,10 @@ await here.close();
   is refused: a page has no directory to keep an archive in, beside the
   directory itself, that a server could restore from. This is the
   browser's limit; under Node the package keeps one where it is told.
-  A slow statement is written to the worker's console.
+  A slow statement is written to the worker's console. Here and under
+  Node, `cacheMb` is at most 4095: the module's memory is wasm32's, of
+  4 GiB at most, and a larger page cache is refused with a `DbError` of
+  `InvalidRequest` before anything is opened.
 - **In memory.** `open(path, { storage: "memory" })` holds a new,
   empty directory in the worker's memory instead, gone when it is
   closed: for a browser with no origin private file system (or none in

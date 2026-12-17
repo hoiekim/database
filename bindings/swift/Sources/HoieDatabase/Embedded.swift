@@ -208,7 +208,10 @@ public final class Embedded {
             throw DbError(.io, "the path \(path) holds a zero byte")
         }
         var settings = HoieDbSettings()
-        hoie_db_settings_default(&settings)
+        settings.size = MemoryLayout<HoieDbSettings>.size
+        guard hoie_db_settings_default(&settings) == HOIE_DB_OK else {
+            throw DbError(.internal, "the library did not fill the settings of the directory")
+        }
         if let cacheMB = cacheMB {
             guard cacheMB <= UInt64(Int.max) >> 20 else {
                 throw invalidSetting("a page cache of \(cacheMB) MB is more than this machine can address")

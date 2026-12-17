@@ -26,7 +26,7 @@ import { WASI } from "node:wasi";
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
 import { type Compiled, Instance, MOUNTED, compile } from "./module.js";
-import { type OpenSettings, readSettings } from "./settings.js";
+import { Coded, type OpenSettings, readSettings } from "./settings.js";
 
 export * from "@hoie/database-client";
 export type { OpenSettings } from "./settings.js";
@@ -47,6 +47,16 @@ export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "l
  * it: keep to one opening of a directory at a time.
  */
 export async function open(path: string, settings: OpenSettings = {}): Promise<Embedded> {
+  try {
+    return await opened(path, settings);
+  } catch (e) {
+    // A setting that cannot be, refused where `DbError` is not imported.
+    throw e instanceof Coded ? new DbError(e.code, e.message) : e;
+  }
+}
+
+/** `open`, with a setting that cannot be refused as a `Coded`. */
+async function opened(path: string, settings: OpenSettings): Promise<Embedded> {
   const read = readSettings(settings);
   mkdirSync(resolve(path), { recursive: true });
   // The module sees the archive where WASI gives it the directory.

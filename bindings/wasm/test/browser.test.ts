@@ -396,12 +396,39 @@ test("a page's directory is opened as its settings say, but for an archive", asy
   for (const [options, why] of [
     [{ archive: "archive" }, /a browser has no directory for an archive/],
     [{ cacheMb: -1 }, /cacheMb/],
+    [{ cacheMb: 4096 }, /more than this machine can address/],
     [{ cache: 3 }, /unknown setting, cache/],
   ] as [object, RegExp][]) {
     const refused = await code(ErrorCode.InvalidRequest, openIn(root, "refused", options));
     assert.match(refused.message, why);
   }
   assert.ok(!readdirSync(root).includes("refused"), "a directory was made for settings that were refused");
+});
+
+test("a setting the worker refuses reaches the page as a DbError", async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  serve(port1 as unknown as Port, host(origin(t)));
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  // A page whose settings the worker reads otherwise than the page did:
+  // the worker's own reading refuses them, with no `DbError` of its own.
+  const port = port2 as unknown as Peer;
+  const peer: Peer = {
+    postMessage: (message) => {
+      const asked = message as { op?: string; settings?: unknown };
+      port.postMessage(asked.op === "open" ? { ...asked, settings: { cacheMb: 4096 } } : message);
+    },
+    set onmessage(listener) {
+      port.onmessage = listener;
+    },
+    get onmessage() {
+      return port.onmessage;
+    },
+  };
+  const refused = await code(ErrorCode.InvalidRequest, over(peer, "data", { storage: "memory" }));
+  assert.match(refused.message, /invalid setting of the directory: a page cache of 4096 MB is more than this machine can address/);
 });
 
 test("serial begins a serial transaction in the worker", async (t) => {

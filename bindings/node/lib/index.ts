@@ -60,8 +60,11 @@ export interface OpenSettings {
 /** The longest an archive keeps commits for, short of for ever, in days. */
 const ARCHIVE_KEEP_DAYS = 36_500;
 
+/** How the message of a setting that cannot be begins, here and from the module. */
+const INVALID_SETTING = "invalid setting of the directory: ";
+
 function badSetting(why: string): DbError {
-  return new DbError(ErrorCode.InvalidRequest, `invalid setting of the directory: ${why}`);
+  return new DbError(ErrorCode.InvalidRequest, INVALID_SETTING + why);
 }
 
 /** `settings` as the module takes them, or a `DbError` for one that cannot be. */
@@ -107,7 +110,15 @@ function readSettings(settings: OpenSettings): NativeSettings {
  * process, or a server, cannot open it.
  */
 export async function open(path: string, settings: OpenSettings = {}): Promise<Embedded> {
-  return new Embedded(await native.open(path, readSettings(settings)));
+  const read = readSettings(settings);
+  try {
+    return new Embedded(await native.open(path, read));
+  } catch (e) {
+    // Settings only the module could tell cannot be, as a page cache
+    // larger than this machine can address.
+    if (e instanceof Error && e.message.startsWith(INVALID_SETTING)) throw new DbError(ErrorCode.InvalidRequest, e.message);
+    throw e;
+  }
 }
 
 /** The databases of one data directory, open in this process. */

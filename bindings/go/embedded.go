@@ -90,13 +90,16 @@ func Open(path string, options ...Option) (*Embedded, error) {
 		return nil, errors.New("a path with a zero byte in it")
 	}
 	var settings C.HoieDbSettings
-	C.hoie_db_settings_default(&settings)
+	settings.size = C.size_t(unsafe.Sizeof(settings))
+	if C.hoie_db_settings_default(&settings) != C.HOIE_DB_OK {
+		return nil, &database.DbError{Code: database.CodeInternal, Message: "the library did not fill the settings of the directory"}
+	}
 	o := &openSettings{c: &settings}
 	for _, option := range options {
 		option(o)
 	}
 	if o.refused != "" {
-		return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: "invalid setting of the directory: " + o.refused}
+		return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: invalidSetting + o.refused}
 	}
 	if o.archive != nil {
 		archive := C.CString(*o.archive)
@@ -108,12 +111,24 @@ func Open(path string, options ...Option) (*Embedded, error) {
 	var why *C.char
 	opened := C.hoie_db_open_with(text, &settings, &why)
 	if opened == nil {
-		return nil, errors.New(message(why))
+		refused := message(why)
+		// Settings only the library could tell cannot be.
+		if strings.HasPrefix(refused, invalidSetting) {
+			return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: refused}
+		}
+		return nil, errors.New(refused)
 	}
 	d := &directory{opened}
 	runtime.SetFinalizer(d, func(d *directory) { C.hoie_db_directory_free(d.c) })
 	return &Embedded{directory: d}, nil
 }
+
+// invalidSetting begins the message of a setting that cannot be.
+const invalidSetting = "invalid setting of the directory: "
+
+// LongestArchiveKeep is the longest an archive keeps commits for, short
+// of for ever (DATABASE_ARCHIVE_DAYS): 36500 days.
+const LongestArchiveKeep = 36_500 * 24 * time.Hour
 
 // Option is a setting of the directory, as a server takes it from its
 // environment (docs/OPERATIONS.md in the repository): each is a server's
@@ -138,7 +153,15 @@ func (o *openSettings) millis(what string, d time.Duration) C.uint64_t {
 
 // CacheMB is the memory for cached pages, shared by every database, in
 // MB (DATABASE_CACHE_MB): 32 unless given.
-func CacheMB(mb uint64) Option { return func(o *openSettings) { o.c.cache_mb = C.uint64_t(mb) } }
+func CacheMB(mb uint64) Option {
+	return func(o *openSettings) {
+		if mb > uint64(^uint(0)>>20) {
+			o.refused = fmt.Sprintf("a page cache of %d MB is more than this machine can address", mb)
+			return
+		}
+		o.c.cache_mb = C.uint64_t(mb)
+	}
+}
 
 // Sync is whether a commit waits for the disk: true unless given. False
 // is for tests: a crash can then lose the last moments of commits, never
@@ -189,9 +212,21 @@ func ArchiveEvery(d time.Duration) Option {
 
 // ArchiveKeep is, with an archive, how far back it restores to
 // (DATABASE_ARCHIVE_DAYS): 7 days unless given; 0 keeps everything, for
-// ever. At most 36500 days.
+// ever. At most LongestArchiveKeep.
 func ArchiveKeep(d time.Duration) Option {
-	return func(o *openSettings) { o.c.archive_keep_ms = o.millis("the archive's keep", d) }
+	return func(o *openSettings) {
+		if d > LongestArchiveKeep {
+			o.refused = "an archive keeps commits for at most 36500 days, or for ever (zero)"
+			return
+		}
+		o.c.archive_keep_ms = o.millis("the archive's keep", d)
+	}
+}
+
+// uncheckedArchiveKeep is ArchiveKeep as the library alone checks it: for
+// a test of what the library refuses.
+func uncheckedArchiveKeep(ms uint64) Option {
+	return func(o *openSettings) { o.c.archive_keep_ms = C.uint64_t(ms) }
 }
 
 func flag(on bool) C.int {

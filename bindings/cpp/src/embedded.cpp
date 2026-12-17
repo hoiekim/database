@@ -177,7 +177,10 @@ Embedded Embedded::open(const std::string& path, const DirectorySettings& settin
         throw DbError(ErrorCode::Io, "the path " + path + " holds a zero byte");
     }
     HoieDbSettings native;
-    hoie_db_settings_default(&native);
+    native.size = sizeof native;
+    if (hoie_db_settings_default(&native) != HOIE_DB_OK) {
+        throw DbError(ErrorCode::Internal, "the library did not fill the settings of the directory");
+    }
     if (settings.cache_mb) {
         if (*settings.cache_mb > (std::numeric_limits<std::size_t>::max() >> 20)) {
             throw invalid_setting("a page cache of " + std::to_string(*settings.cache_mb) + " MB is more than this machine can address");

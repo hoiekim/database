@@ -1,8 +1,13 @@
 // How a directory is opened: a server's settings, as `@hoie/database`
 // takes them, read the same way under Node (`index.ts`) and in a browser
 // (`browser.ts`), and handed to the module (`module.ts`).
+//
+// The worker loads this file, and a worker has no import map: it imports
+// nothing but this package's own files (`worker.ts`). So a setting that
+// cannot be is a `Coded`, which `index.ts` and `browser.ts` make the
+// `DbError` the application is given.
 
-import { DbError, ErrorCode } from "@hoie/database-client";
+import type { ErrorCode } from "@hoie/database-client";
 
 /**
  * How a directory is opened: a server's settings (`docs/OPERATIONS.md`
@@ -54,13 +59,35 @@ export interface Read {
 /** The longest an archive keeps commits for, short of for ever, in days. */
 const ARCHIVE_KEEP_DAYS = 36_500;
 
-export function badSetting(why: string): DbError {
-  return new DbError(ErrorCode.InvalidRequest, `invalid setting of the directory: ${why}`);
+/**
+ * The largest page cache the module can address, in MB: it is built for
+ * wasm32, whose memory is at most 4 GiB.
+ */
+const LARGEST_CACHE_MB = 4095;
+
+/** `ErrorCode.InvalidRequest`, whose value is not imported here: its type says it is that code. */
+export const INVALID_REQUEST: (typeof ErrorCode)["InvalidRequest"] = 8;
+
+/**
+ * An error that reaches the application as a `DbError` with `code`, made
+ * where `DbError` cannot be: in a file the worker loads.
+ */
+export class Coded extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export function badSetting(why: string): Coded {
+  return new Coded(INVALID_REQUEST, `invalid setting of the directory: ${why}`);
 }
 
 /**
  * `settings` with a server's defaults for what is not given, or a
- * `DbError` for a setting that cannot be. The keys in `others` are not
+ * `Coded` error for a setting that cannot be. The keys in `others` are not
  * settings of the directory, and are passed over.
  */
 export function readSettings(settings: OpenSettings, others: readonly string[] = []): Read {
@@ -71,6 +98,7 @@ export function readSettings(settings: OpenSettings, others: readonly string[] =
     switch (key) {
       case "cacheMb":
         if (!Number.isSafeInteger(value) || value < 0) throw badSetting(`cacheMb is not a whole number of megabytes from 0 up: ${String(value)}`);
+        if (value > LARGEST_CACHE_MB) throw badSetting(`a page cache of ${value} MB is more than this machine can address`);
         out.cacheMb = value;
         break;
       case "sync":

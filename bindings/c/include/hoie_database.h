@@ -50,11 +50,21 @@ typedef struct HoieDbConnection HoieDbConnection;
 HoieDbDirectory *hoie_db_open(const char *path, char **error);
 
 /* How a directory is opened, as a server's settings say it
-   (docs/OPERATIONS.md, "The server"): filled with a server's defaults by
-   hoie_db_settings_default, then changed where the caller likes. */
+   (docs/OPERATIONS.md, "The server"): its `size` set by the caller,
+   filled with a server's defaults by hoie_db_settings_default, then
+   changed where the caller likes:
+
+       HoieDbSettings settings;
+       settings.size = sizeof settings;
+       hoie_db_settings_default(&settings);
+       settings.cache_mb = 64;
+
+   Fields are only ever added at the end. A later library reads a caller's
+   settings for the fields the caller has, the rest being a server's
+   defaults; an earlier one reads its own fields alone. */
 typedef struct HoieDbSettings {
-    /* sizeof(HoieDbSettings) as the caller was built with it: set by
-       hoie_db_settings_default. */
+    /* sizeof(HoieDbSettings) as the caller was built with it, set by the
+       caller: the library writes and reads no byte past it. */
     size_t size;
     /* Memory for cached pages, shared by every database, in MB
        (DATABASE_CACHE_MB). */
@@ -89,14 +99,18 @@ typedef struct HoieDbSettings {
 /* Fills `settings` with a server's defaults, which hoie_db_open opens
    with: a 32 MB page cache, every commit synced, 30 seconds' wait for the
    write lock, no statement logged, queries planned, no archive (and, for
-   one, a copy within 60 seconds, kept 7 days). */
-void hoie_db_settings_default(HoieDbSettings *settings);
+   one, a copy within 60 seconds, kept 7 days). Only the fields within the
+   `size` the caller set, which is kept, are written. HOIE_DB_FAILED, with
+   nothing written, if `settings` is NULL or its `size` is less than any
+   version of the settings has. */
+int hoie_db_settings_default(HoieDbSettings *settings);
 
 /* Opens the data directory at `path` as hoie_db_open does, with
    `settings` (NULL: a server's defaults). Settings that cannot be, such as
-   an archive kept longer than 36500 days or settings not filled by
-   hoie_db_settings_default, are refused before anything is opened. NULL
-   if it cannot be opened. */
+   an archive kept longer than 36500 days, are refused before anything is
+   opened, with an `error` that begins "invalid setting of the directory:
+   "; so is a `size` less than any version of the settings has. NULL if it
+   cannot be opened. */
 HoieDbDirectory *hoie_db_open_with(const char *path, const HoieDbSettings *settings, char **error);
 
 /* The database `name`, created if there is none of that name. One that

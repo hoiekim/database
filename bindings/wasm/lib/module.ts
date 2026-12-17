@@ -4,9 +4,9 @@
 // (`index.ts`); in a browser, `wasi.ts` gives it one kept in the browser's
 // storage (`serve.ts`). Nothing here is Node's or a browser's.
 
-import { DbError, ErrorCode, type Transport } from "@hoie/database-client";
+import type { Transport } from "@hoie/database-client";
 
-import type { Read } from "./settings.js";
+import { Coded, INVALID_REQUEST, type Read } from "./settings.js";
 
 // What is used of the global `WebAssembly`, which the types of Node 22 do
 // not describe.
@@ -128,9 +128,9 @@ export class Instance {
     );
     if (directory === 0) {
       const reason = this.reason();
-      // Settings only the module could tell cannot be, as a page cache
-      // larger than it can address.
-      if (reason.startsWith("invalid setting of the directory: ")) throw new DbError(ErrorCode.InvalidRequest, reason);
+      // Settings only the module could tell cannot be: a `DbError` of
+      // `InvalidRequest` to the application, as `readSettings` refuses.
+      if (reason.startsWith("invalid setting of the directory: ")) throw new Coded(INVALID_REQUEST, reason);
       throw new Error(reason);
     }
     return directory;

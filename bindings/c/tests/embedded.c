@@ -119,7 +119,8 @@ static void settings_and_serial(const char *dir) {
     /* A server's defaults, until changed. */
     HoieDbSettings settings;
     memset(&settings, 0xff, sizeof settings);
-    hoie_db_settings_default(&settings);
+    settings.size = sizeof settings;
+    CHECK(hoie_db_settings_default(&settings) == HOIE_DB_OK);
     CHECK(settings.size == sizeof settings);
     CHECK(settings.cache_mb == 32 && settings.sync != 0 && settings.lock_wait_ms == 30000 && settings.slow_ms < 0);
     CHECK(settings.plan != 0 && settings.archive == NULL);
@@ -136,14 +137,42 @@ static void settings_and_serial(const char *dir) {
     refused.archive_keep_ms = 36500ull * 24 * 3600 * 1000 + 1;
     CHECK(hoie_db_open_with(path, &refused, &error) == NULL);
     CHECK(error != NULL && strstr(error, "36500 days") != NULL);
+    CHECK(strncmp(error, "invalid setting of the directory: ", 34) == 0);
     hoie_db_string_free(error);
+    /* Settings smaller than any version of them are refused, and not
+       filled. */
     refused = settings;
     refused.size = sizeof refused - 1;
     error = NULL;
     CHECK(hoie_db_open_with(path, &refused, &error) == NULL);
-    CHECK(error != NULL);
+    CHECK(error != NULL && strncmp(error, "invalid setting of the directory: ", 34) == 0);
     hoie_db_string_free(error);
+    memset(&refused, 0xab, sizeof refused);
+    refused.size = sizeof refused - 1;
+    CHECK(hoie_db_settings_default(&refused) == HOIE_DB_FAILED);
+    CHECK(refused.size == sizeof refused - 1 && refused.cache_mb == 0xababababababababull);
+    CHECK(hoie_db_settings_default(NULL) == HOIE_DB_FAILED);
     CHECK(access(path, F_OK) != 0);
+
+    /* A caller built with more settings than the library has, as one
+       built against a later header: the library writes and reads its own
+       alone, and keeps the caller's size. */
+    struct {
+        HoieDbSettings settings;
+        uint64_t later;
+    } larger;
+    memset(&larger, 0xab, sizeof larger);
+    larger.settings.size = sizeof larger;
+    CHECK(hoie_db_settings_default(&larger.settings) == HOIE_DB_OK);
+    CHECK(larger.settings.size == sizeof larger && larger.later == 0xababababababababull);
+    CHECK(larger.settings.cache_mb == 32 && larger.settings.archive == NULL);
+    char larger_path[512];
+    snprintf(larger_path, sizeof larger_path, "%s/larger", dir);
+    error = NULL;
+    HoieDbDirectory *opened = hoie_db_open_with(larger_path, &larger.settings, &error);
+    CHECK(opened != NULL && error == NULL);
+    CHECK(hoie_db_close(opened, NULL, &error) == HOIE_DB_OK);
+    hoie_db_directory_free(opened);
 
     settings.cache_mb = 3;
     settings.archive = archive;

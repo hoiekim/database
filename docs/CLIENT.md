@@ -104,8 +104,11 @@ db = here.database("shop")                 # a `Client` of hoie_database_client
 ```
 
 `here.admin()` and `here.close()` are as in Rust; `close` also closes
-the clients made from the directory. `bindings/node` and
-`bindings/python` have the rest.
+the clients made from the directory. `open` takes a server's settings
+as well (`OPERATIONS.md`, "The server": the page cache, sync, the lock
+wait, the slow-statement log, the planner and the archive), and the
+clients made from the directory have serial transactions (`serial`,
+below). `bindings/node` and `bindings/python` have the rest.
 
 The other languages hold it the same way, each around its own client:
 Java with its own native module (`bindings/java`), and Go, C#, C++ and
@@ -116,7 +119,9 @@ for, `@hoie/database-wasm` is the same built for WebAssembly
 (`bindings/wasm`): it runs on the application's own thread, and does not
 lock the directory against another process or thread. In a browser's
 page, the same package holds a directory in a worker, kept in the site's
-origin private file system and held against the site's other pages.
+origin private file system and held against the site's other pages;
+it opens with the same settings but an archive, which it has no
+directory for, and restores a dump as a server does.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how

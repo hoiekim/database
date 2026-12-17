@@ -47,7 +47,7 @@ vocabulary; this module changes only where the client's requests go.
   (true), `embedded.Archive(dir)` (none; a directory to keep the log in,
   for restoring to a moment), `embedded.ArchiveEvery(d)` (60 seconds) and
   `embedded.ArchiveKeep(d)` (7 days, at most 36500; 0 for ever). One that
-  cannot be is a `*client.DbError` of `CodeInvalidRequest`, and nothing
+  cannot be is a `*database.DbError` of `CodeInvalidRequest`, and nothing
   is opened.
 - `here.Database(ctx, name, settings...)` is a client of the database
   `name`, which is created if there is none; the settings are

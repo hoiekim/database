@@ -50,7 +50,7 @@ internal static partial class Native
     public static partial DirectoryHandle Open(string path, out IntPtr error);
 
     [LibraryImport(Library, EntryPoint = "hoie_db_settings_default")]
-    public static partial void SettingsDefault(out OpenSettings settings);
+    public static partial int SettingsDefault(ref OpenSettings settings);
 
     [LibraryImport(Library, EntryPoint = "hoie_db_open_with", StringMarshalling = StringMarshalling.Utf8)]
     public static partial DirectoryHandle OpenWith(string path, in OpenSettings settings, out IntPtr error);

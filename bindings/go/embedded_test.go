@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -548,17 +549,16 @@ func TestSettingsThatCannotBeAreRefusedBeforeAnythingIsOpened(t *testing.T) {
 		{embedded.SlowStatement(-time.Second), "negative"},
 		{embedded.ArchiveEvery(-time.Second), "negative"},
 		{embedded.Archive(""), "archive"},
+		{embedded.ArchiveKeep(embedded.LongestArchiveKeep + time.Millisecond), "36500 days"},
+		{embedded.CacheMB(math.MaxUint64), "more than this machine can address"},
+		// The library refuses it too, as the same error.
+		{embedded.UncheckedArchiveKeep(uint64((embedded.LongestArchiveKeep + time.Millisecond).Milliseconds())), "36500 days"},
 	} {
 		_, err := embedded.Open(path, c.option)
 		refused := code(t, database.CodeInvalidRequest, err)
-		if !strings.Contains(refused.Message, c.why) {
+		if !strings.HasPrefix(refused.Message, "invalid setting of the directory: ") || !strings.Contains(refused.Message, c.why) {
 			t.Fatal(refused.Message)
 		}
-	}
-	// What only the library knows is refused by it.
-	_, err := embedded.Open(path, embedded.ArchiveKeep(36500*24*time.Hour+time.Millisecond))
-	if err == nil || !strings.Contains(err.Error(), "36500 days") {
-		t.Fatalf("an archive kept too long was not refused: %v", err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("a directory was made for settings that were refused")

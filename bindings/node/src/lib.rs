@@ -23,16 +23,22 @@ pub struct Settings {
     pub archive_keep: Option<f64>,
 }
 
+/// A setting that cannot be: `lib/index.ts` makes it a `DbError` of
+/// `InvalidRequest` by the start of its message.
+fn invalid(why: impl std::fmt::Display) -> Error {
+    Error::from_reason(format!("invalid setting of the directory: {why}"))
+}
+
 /// `seconds` as a time, or why it is not one.
 fn seconds(seconds: f64, what: &str) -> Result<Duration> {
-    Duration::try_from_secs_f64(seconds).map_err(|_| Error::from_reason(format!("{what} is not a number of seconds from 0 up: {seconds}")))
+    Duration::try_from_secs_f64(seconds).map_err(|_| invalid(format!("{what} is not a number of seconds from 0 up: {seconds}")))
 }
 
 impl Settings {
     fn read(self) -> Result<hoie_database_frames::Settings> {
         let mut out = hoie_database_frames::Settings::default();
         if let Some(mb) = self.cache_mb {
-            out.cache_mb = u64::try_from(mb).map_err(|_| Error::from_reason(format!("cacheMb is not a number of megabytes from 0 up: {mb}")))?;
+            out.cache_mb = u64::try_from(mb).map_err(|_| invalid(format!("cacheMb is not a number of megabytes from 0 up: {mb}")))?;
         }
         out.sync = self.sync.unwrap_or(out.sync);
         if let Some(wait) = self.lock_wait {
@@ -58,7 +64,13 @@ impl Settings {
 #[napi]
 pub async fn open(path: String, settings: Option<Settings>) -> Result<Directory> {
     let settings = settings.map(Settings::read).transpose()?.unwrap_or_default();
-    Ok(Directory { inner: hoie_database_frames::Directory::open_with(path.into(), &settings).await? })
+    match hoie_database_frames::Directory::open_with(path.into(), &settings).await {
+        Ok(inner) => Ok(Directory { inner }),
+        // Settings only the frames could tell cannot be, as a page cache
+        // larger than this machine can address.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(invalid(e)),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[napi]

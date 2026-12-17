@@ -20,15 +20,16 @@
 //   { id, op: "close" }                       { id, value: null or { code, message } }
 //                                             { op: "closed" }  (the directory let go of)
 //
-// An error is `{ message, unavailable }`: `unavailable` where the page is
-// to answer with a `DbError` of `Unavailable`, the directory being in use
-// elsewhere.
+// An error is `{ message, unavailable, code }`: `unavailable` where the
+// page is to answer with a `DbError` of `Unavailable`, the directory being
+// in use elsewhere; `code` where with a `DbError` of that code, a setting
+// that cannot be (a `Coded`).
 
 import type { Transport } from "@hoie/database-client";
 
 import { type Compiled, Instance, MOUNTED, compile } from "./module.js";
 import { type DirectoryHandle, OpfsStore } from "./opfs.js";
-import { type Read, readSettings } from "./settings.js";
+import { Coded, type Read, readSettings } from "./settings.js";
 import { MemoryStore, type Store, Tree } from "./tree.js";
 import { Wasi } from "./wasi.js";
 
@@ -124,7 +125,7 @@ export function serve(port: Port, host: Host = browser): void {
   };
   const fail = (id: number, e: unknown): void => {
     const unavailable = e instanceof Unavailable || (e as { name?: unknown } | null)?.name === "NoModificationAllowedError";
-    port.postMessage({ id, error: { message: e instanceof Error ? e.message : String(e), unavailable } });
+    port.postMessage({ id, error: { message: e instanceof Error ? e.message : String(e), unavailable, code: e instanceof Coded ? e.code : undefined } });
   };
   /** Free slots made, if few are left, before a request that may want one. */
   const reserve = async (): Promise<void> => {

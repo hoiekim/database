@@ -48,15 +48,20 @@ hoie_db_directory_free(directory);
   creating it if it is not there and recovering each database as a
   server does when it starts; NULL, with a message, if it cannot.
   `hoie_db_open_with(path, &settings, &error)` opens it with a server's
-  settings (`docs/OPERATIONS.md`): a `HoieDbSettings` filled with their
-  defaults by `hoie_db_settings_default(&settings)`, then changed where
-  the caller likes: `cache_mb` (32), `sync` (1), `lock_wait_ms` (30000;
+  settings (`docs/OPERATIONS.md`): a `HoieDbSettings` whose `size` the
+  caller sets to `sizeof settings`, filled with their defaults by
+  `hoie_db_settings_default(&settings)`, then changed where the caller
+  likes: `cache_mb` (32), `sync` (1), `lock_wait_ms` (30000;
   a write that is not in a transaction), `slow_ms` (-1, none; statements
   this slow are written to standard error with what they read), `plan`
   (1), `archive` (NULL, none; a directory to keep the log in, for
   restoring to a moment), `archive_every_ms` (60000) and
   `archive_keep_ms` (7 days, at most 36500; 0 for ever). Settings that
-  cannot be are refused, with a message, before anything is opened.
+  cannot be are refused before anything is opened, with a message that
+  begins `invalid setting of the directory: `. Fields are only ever added
+  at the end of `HoieDbSettings`, and the library writes and reads none
+  past the caller's `size`: a program built against this header goes on
+  working with a later library.
 - `hoie_db_database(directory, name, &error)` is the database `name`,
   created if there is none, as its owner. One that cannot be had (a name
   no database may have, say) is still a handle: its connections answer

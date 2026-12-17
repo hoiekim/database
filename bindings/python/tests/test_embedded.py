@@ -199,10 +199,16 @@ with hoie_database.open({path!r}, plan={plan!r}, slow_statement={0 if slow else 
             (dict(plan=1), "plan"),
             (dict(archive=""), "archive"),
             (dict(archive_keep=36_500 * 86_400 + 1), "36500 days"),
+            # More than the module takes.
+            (dict(cache_mb=2**64), "more than this machine can address"),
+            # What only the module can tell: a page cache of 2^64 bytes or
+            # more, which no machine Python runs on can address.
+            (dict(cache_mb=2**44), "a page cache of 17592186044416 MB is more than this machine can address"),
         ]:
             with self.assertRaises(DbError) as refused:
                 hoie_database.open(path, **settings)  # type: ignore[arg-type]
             self.assertEqual(refused.exception.code, ErrorCode.INVALID_REQUEST)
+            self.assertTrue(refused.exception.message.startswith("invalid setting of the directory: "), refused.exception.message)
             self.assertIn(why, refused.exception.message)
         # One that is not a setting at all is refused as Python refuses it.
         with self.assertRaises(TypeError):

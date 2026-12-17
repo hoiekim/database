@@ -233,8 +233,12 @@ test("settings that cannot be are refused before anything is opened", async (t) 
     [{ archive: "" }, /archive/],
     [{ archiveKeep: 36_500 * 86_400 + 1 }, /36500 days/],
     [{ cache: 3 }, /unknown setting, cache/],
+    // What only the module can tell: a page cache of 2^64 bytes or more,
+    // which no machine Node runs on can address.
+    [{ cacheMb: 2 ** 44 }, /a page cache of 17592186044416 MB is more than this machine can address/],
   ] as [object, RegExp][]) {
     const refused = await code(ErrorCode.InvalidRequest, open(path, settings));
+    assert.match(refused.message, /^invalid setting of the directory: /);
     assert.match(refused.message, why);
   }
   assert.ok(!existsSync(path), "a directory was made for settings that were refused");

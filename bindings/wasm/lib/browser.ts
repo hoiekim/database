@@ -20,7 +20,7 @@
 
 import { Client, type Config, DbError, ErrorCode, type Transport, config } from "@hoie/database-client";
 
-import { type OpenSettings, badSetting, readSettings } from "./settings.js";
+import { Coded, type OpenSettings, badSetting, readSettings } from "./settings.js";
 
 export * from "@hoie/database-client";
 export type { OpenSettings } from "./settings.js";
@@ -66,6 +66,13 @@ export interface Peer {
 interface Failure {
   message: string;
   unavailable: boolean;
+  /** The code of the `DbError` it is, where the worker refused a setting (a `Coded`). */
+  code?: ErrorCode;
+}
+
+/** `e`, made the `DbError` it stands for if it is a `Coded`. */
+function made(e: unknown): unknown {
+  return e instanceof Coded ? new DbError(e.code, e.message) : e;
 }
 
 /** The worker, as the page asks it things. */
@@ -88,7 +95,9 @@ export class Remote {
       if (asked === undefined) return;
       this.asked.delete(message.id!);
       if (message.error === undefined) asked.answered(message.value);
-      else asked.failed(message.error.unavailable ? new DbError(ErrorCode.Unavailable, message.error.message) : new Error(message.error.message));
+      else if (message.error.unavailable) asked.failed(new DbError(ErrorCode.Unavailable, message.error.message));
+      else if (message.error.code !== undefined) asked.failed(new DbError(message.error.code, message.error.message));
+      else asked.failed(new Error(message.error.message));
     };
     peer.onerror = (event) => {
       this.end(new Error(`@hoie/database-wasm's worker failed${event.message ? `: ${event.message}` : ""}`));
@@ -144,7 +153,7 @@ export async function over(peer: Peer, path: string, options: Options = {}): Pro
     settings = readSettings(options, ["storage", "worker", "module"]);
   } catch (e) {
     peer.terminate?.();
-    throw e;
+    throw made(e);
   }
   const remote = new Remote(peer);
   try {

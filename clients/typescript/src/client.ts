@@ -543,9 +543,9 @@ export class Client extends Db {
    * did with what it read could be about a commit that, after a crash,
    * was never made. What the call returns is safe to act on.
    *
-   * Only a database held in this process (the package `@hoie/database`)
-   * has such transactions. Over a connection to a server this is
-   * `exclusive`.
+   * Only a database held in this process (the packages `@hoie/database`
+   * and `@hoie/database-wasm`, under Node and in a browser) has such
+   * transactions. Over a connection to a server this is `exclusive`.
    */
   async serial<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
     const lease = await this.pool.acquire();

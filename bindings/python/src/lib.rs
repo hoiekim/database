@@ -20,9 +20,13 @@ fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("hoie-database").build().expect("the runtime starts"))
 }
 
+/// How the message of a setting that cannot be begins, which
+/// `hoie_database.open` makes a `DbError` of `INVALID_REQUEST`.
+const INVALID_SETTING: &str = "invalid setting of the directory: ";
+
 /// `seconds` as a time, or why it is not one.
 fn seconds(seconds: f64, what: &str) -> PyResult<Duration> {
-    Duration::try_from_secs_f64(seconds).map_err(|_| PyValueError::new_err(format!("{what} is not a number of seconds from 0 up: {seconds}")))
+    Duration::try_from_secs_f64(seconds).map_err(|_| PyValueError::new_err(format!("{INVALID_SETTING}{what} is not a number of seconds from 0 up: {seconds}")))
 }
 
 /// Opens the data directory at `path`, creating it if it is not there,
@@ -63,7 +67,9 @@ fn open(
     let opened = py.detach(|| runtime().block_on(hoie_database_frames::Directory::open_with(path, &settings)));
     Ok(Directory {
         inner: opened.map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidInput => PyValueError::new_err(e.to_string()),
+            // Settings only the frames could tell cannot be: a `DbError` of
+            // `INVALID_REQUEST` by the start of its message.
+            std::io::ErrorKind::InvalidInput => PyValueError::new_err(format!("{INVALID_SETTING}{e}")),
             _ => PyOSError::new_err(e.to_string()),
         })?,
     })

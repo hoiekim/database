@@ -106,7 +106,11 @@ public sealed record DirectorySettings
     /// <summary>These settings as the library takes them, but for the archive's path, which the caller gives it.</summary>
     internal OpenSettings Native()
     {
-        global::Hoie.Database.Native.SettingsDefault(out OpenSettings native);
+        OpenSettings native = new() { Size = (nuint)Marshal.SizeOf<OpenSettings>() };
+        if (global::Hoie.Database.Native.SettingsDefault(ref native) != global::Hoie.Database.Native.Ok)
+        {
+            throw new DbException(ErrorCode.Internal, "the library did not fill the settings of the directory");
+        }
         if (CacheMb is ulong cacheMb)
         {
             if (cacheMb > (ulong)nuint.MaxValue >> 20)

@@ -40,8 +40,12 @@ __all__ = ["Embedded", *_client_names]
 _ARCHIVE_KEEP_DAYS = 36_500
 
 
+#: How the message of a setting that cannot be begins, here and from the module.
+_INVALID_SETTING = "invalid setting of the directory: "
+
+
 def _bad_setting(why: str) -> DbError:
-    return DbError(ErrorCode.INVALID_REQUEST, f"invalid setting of the directory: {why}")
+    return DbError(ErrorCode.INVALID_REQUEST, _INVALID_SETTING + why)
 
 
 def _seconds(name: str, value: Optional[float]) -> Optional[float]:
@@ -102,25 +106,34 @@ def open(
     raised before anything is opened."""
     if cache_mb is not None and (isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or cache_mb < 0):
         raise _bad_setting(f"cache_mb is not a whole number of megabytes from 0 up: {cache_mb!r}")
+    if cache_mb is not None and cache_mb >= 2**64:
+        # More than the module takes, and than any machine addresses.
+        raise _bad_setting(f"a page cache of {cache_mb} MB is more than this machine can address")
     keep = _seconds("archive_keep", archive_keep)
     if keep is not None and keep > _ARCHIVE_KEEP_DAYS * 86_400:
         raise _bad_setting(f"an archive keeps commits for at most {_ARCHIVE_KEEP_DAYS} days, or for ever (0): {keep} seconds")
     if archive is not None:
         if not isinstance(archive, (str, os.PathLike)) or os.fspath(archive) == "":
             raise _bad_setting("archive is not the path of a directory")
-    return Embedded(
-        _native.open(
-            path,
-            cache_mb=cache_mb,
-            sync=_flag("sync", sync),
-            lock_wait=_seconds("lock_wait", lock_wait),
-            slow_statement=_seconds("slow_statement", slow_statement),
-            plan=_flag("plan", plan),
-            archive=None if archive is None else os.fspath(archive),
-            archive_every=_seconds("archive_every", archive_every),
-            archive_keep=keep,
-        )
+    settings = dict(
+        cache_mb=cache_mb,
+        sync=_flag("sync", sync),
+        lock_wait=_seconds("lock_wait", lock_wait),
+        slow_statement=_seconds("slow_statement", slow_statement),
+        plan=_flag("plan", plan),
+        archive=None if archive is None else os.fspath(archive),
+        archive_every=_seconds("archive_every", archive_every),
+        archive_keep=keep,
     )
+    try:
+        directory = _native.open(path, **settings)
+    except ValueError as e:
+        # Settings only the module could tell cannot be, as a page cache
+        # larger than this machine can address.
+        if str(e).startswith(_INVALID_SETTING):
+            raise DbError(ErrorCode.INVALID_REQUEST, str(e)) from None
+        raise
+    return Embedded(directory)
 
 
 class Embedded:

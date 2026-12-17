@@ -341,17 +341,15 @@ test("settings that cannot be are refused before anything is opened", async (t) 
     [{ archive: "" }, /archive/],
     [{ archiveKeep: 36_500 * 86_400 + 1 }, /36500 days/],
     [{ cache: 3 }, /unknown setting, cache/],
+    // A page cache larger than the module's memory can address.
+    [{ cacheMb: 4096 }, /a page cache of 4096 MB is more than this machine can address/],
   ] as [object, RegExp][]) {
     const refused = await code(ErrorCode.InvalidRequest, open(path, settings));
     assert.match(refused.message, why);
   }
   assert.ok(!existsSync(path), "a directory was made for settings that were refused");
-  // What only the module can tell: a page cache larger than its memory
-  // can address.
-  const tooLarge = await code(ErrorCode.InvalidRequest, open(path, { cacheMb: 4096 }));
-  assert.match(tooLarge.message, /more than this machine can address/);
-  // The directory is let go of: it opens again.
-  await (await open(path)).close();
+  // The largest page cache the module can address opens.
+  await (await open(path, { cacheMb: 4095, sync: false })).close();
 });
 
 test("serial begins a serial transaction on the directory's connection", async (t) => {

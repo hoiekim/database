@@ -25,7 +25,28 @@ public sealed class PoolTests
         private readonly List<string> _asked = [];
         private int _closed;
 
-        public Scripted(Func<Request, Task<byte[]>> answer) => _answer = answer;
+        // Whether it begins serial transactions, as a connection of a
+        // directory held in the process does.
+        private readonly bool _serial;
+
+        public Scripted(Func<Request, Task<byte[]>> answer, bool serial = false)
+        {
+            _answer = answer;
+            _serial = serial;
+        }
+
+        Task<byte[]>? ITransport.BeginSerialAsync(TimeSpan lockWait)
+        {
+            if (!_serial)
+            {
+                return null;
+            }
+            lock (_asked)
+            {
+                _asked.Add("Serial");
+            }
+            return Task.FromResult(Answer("response.ok"));
+        }
 
         /// <summary>The requests asked, by the name of their kind, the greeting left out.</summary>
         public string[] Asked
@@ -72,10 +93,10 @@ public sealed class PoolTests
     private static readonly Func<Request, Task<byte[]>> Ok = _ => Task.FromResult(Answer("response.ok"));
 
     /// <summary>A client of one connection at most, over the transports it opens, which are kept in <paramref name="opened"/>.</summary>
-    private static DbClient Over(List<Scripted> opened, Func<Request, Task<byte[]>> answer) =>
+    private static DbClient Over(List<Scripted> opened, Func<Request, Task<byte[]>> answer, bool serial = false) =>
         DbClient.Lazy(new Config("", 0, "test", "") with { PoolSize = 1 }, _ =>
         {
-            var transport = new Scripted(answer);
+            var transport = new Scripted(answer, serial);
             opened.Add(transport);
             return Task.FromResult<ITransport>(transport);
         });
@@ -142,5 +163,30 @@ public sealed class PoolTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => db.PingAsync(cancel.Token));
         Assert.True(opened.Single().Closed);
         Assert.Empty(db.Pool.Idle());
+    }
+
+    [Fact]
+    public async Task SerialGivesTheRollbacksErrorNotTheWorksWhenTheRollbackAfterTheWorkFails()
+    {
+        // The rollback waits for what the work read to reach the disk: if
+        // that fails, the caller is told so, and not what the work made of
+        // commits that may never have been.
+        foreach (bool answered in new[] { false, true })
+        {
+            var opened = new List<Scripted>();
+            DbClient db = Over(opened, request => Task.FromResult(Answer(request is Request.Rollback && !answered ? "response.error.Io" : "response.ok")), serial: true);
+            Task Work(Transaction tx) => throw new InvalidOperationException("insufficient funds");
+            if (answered)
+            {
+                // Answered, the rollback leaves the work's error the caller's.
+                await Assert.ThrowsAsync<InvalidOperationException>(() => db.SerialAsync(Work));
+            }
+            else
+            {
+                DbException e = await Assert.ThrowsAsync<DbException>(() => db.SerialAsync(Work));
+                Assert.Equal(ErrorCode.Io, e.Code);
+            }
+            Assert.Equal(["Serial", "Rollback"], opened.Single().Asked);
+        }
     }
 }
