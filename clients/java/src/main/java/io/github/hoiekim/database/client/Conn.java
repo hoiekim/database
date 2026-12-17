@@ -214,7 +214,7 @@ final class Conn {
             // nothing is dialed. An empty one would otherwise have the JDK
             // check a name nobody gave.
             name = config.tls().name() != null ? config.tls().name() : host;
-            if (!Verifier.validDnsId(name.getBytes(StandardCharsets.UTF_8), false, false)
+            if (!Verifier.validDnsId(name.getBytes(StandardCharsets.UTF_8), Verifier.IdRole.REFERENCE, false)
                     && Verifier.address(name) == null) {
                 throw new DbException(ErrorCode.CONNECTION,
                         "TLS cannot be set up: " + Client.quoted(name) + " is not a name a certificate can be for");

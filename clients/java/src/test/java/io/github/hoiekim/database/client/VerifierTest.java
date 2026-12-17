@@ -114,4 +114,77 @@ class VerifierTest {
         Verifier self = Verifier.authorities("ca.pem", List.of(authority));
         assertSame(self.over(new X509Certificate[] {fixture("stranger.pem")}), self.over(new X509Certificate[] {authority}));
     }
+
+    // Its own issuer is a certificate named so and signed by its own key:
+    // one named so but signed by another is not taken for itself.
+    @Test
+    void aCertificateNamedItsOwnIssuerIsItsOwnIssuerOnlyIfItsKeySignedIt() throws Exception {
+        try (Pki pki = new Pki()) {
+            Pki.Cert signer = pki.root("/CN=Self");
+            X509Certificate named = pki.server("/CN=Self", signer).certificate();
+            assertEquals(named.getSubjectX500Principal(), named.getIssuerX500Principal());
+            Verifier alone = Verifier.authorities("named.pem", List.of(named));
+            CertificateException refused = assertThrows(CertificateException.class, () -> alone.over(new X509Certificate[] {named}));
+            assertTrue(refused.getMessage().contains("taken only as the issuer"), refused::getMessage);
+            X509Certificate self = pki.server("/CN=Self", null).certificate();
+            Verifier itself = Verifier.authorities("self.pem", List.of(self));
+            assertSame(itself.over(new X509Certificate[] {self}), itself.over(new X509Certificate[] {named}));
+        }
+    }
+
+    static boolean within(String presented, String constraint, boolean allowing) throws CertificateException {
+        return Verifier.dnsWithin(presented.getBytes(StandardCharsets.US_ASCII), constraint.getBytes(StandardCharsets.US_ASCII), allowing);
+    }
+
+    // Cases of webpki's own reasoning (subject_name/dns_name.rs) for a
+    // dNSName constraint.
+    @Test
+    void aDnsNameIsWithinAConstraintAsWebpkiDecides() throws Exception {
+        for (boolean allowing : List.of(true, false)) {
+            assertTrue(within("www.example.com", "example.com", allowing));
+            assertTrue(within("example.com", "example.com", allowing));
+            assertTrue(within("EXAMPLE.com", "example.COM", allowing));
+            assertFalse(within("badexample.com", "example.com", allowing));
+            assertTrue(within("www.example.com", ".example.com", allowing));
+            assertFalse(within("example.com", ".example.com", allowing));
+            assertFalse(within("badexample.com", ".example.com", allowing));
+            // The empty constraint is every name.
+            assertTrue(within("example.com", "", allowing));
+            assertFalse(within("example.org", "example.com", allowing));
+            assertThrows(CertificateException.class, () -> within("example.com", "example.com.", allowing));
+            assertThrows(CertificateException.class, () -> within("example..com", "example.com", allowing));
+        }
+        // A wildcard is within an allowed subtree only where its every name is,
+        // and within an excluded one where any of its names is.
+        assertTrue(within("*.example.com", "example.com", true));
+        assertFalse(within("*.example.com", "evil.example.com", true));
+        assertTrue(within("*.example.com", "evil.example.com", false));
+    }
+
+    @Test
+    void anAddressIsWithinAConstraintAsWebpkiDecides() throws Exception {
+        byte[] net = {(byte) 192, 0, 2, 0, (byte) 255, (byte) 255, (byte) 255, 0};
+        assertTrue(Verifier.addressWithin(new byte[] {(byte) 192, 0, 2, 1}, net));
+        assertFalse(Verifier.addressWithin(new byte[] {(byte) 192, 0, 3, 1}, net));
+        // An address of one family is never within a subtree of the other.
+        assertFalse(Verifier.addressWithin(new byte[16], net));
+        assertFalse(Verifier.addressWithin(new byte[] {(byte) 192, 0, 2, 1}, new byte[32]));
+        // A mask is ones and then zeros.
+        assertThrows(CertificateException.class,
+                () -> Verifier.addressWithin(new byte[4], new byte[] {0, 0, 0, 0, (byte) 255, 0, (byte) 255, 0}));
+        assertThrows(CertificateException.class,
+                () -> Verifier.addressWithin(new byte[4], new byte[] {0, 0, 0, 0, (byte) 0xf0, 0x0f, 0, 0}));
+        assertThrows(CertificateException.class, () -> Verifier.addressWithin(new byte[4], new byte[6]));
+        assertTrue(Verifier.addressWithin(new byte[4], new byte[8]));
+    }
+
+    // A name no certificate can be for is quoted in the message as Rust's
+    // {:?} quotes it (rustc writes these exact strings).
+    @Test
+    void aNameIsQuotedAsRustQuotesIt() {
+        assertEquals("\"no name\\n\"", Client.quoted("no name\n"));
+        assertEquals("\"a\\u{a0}b\\u{3000}c\\u{301}d\\u{20dd}e f\\u{2028}\"",
+                Client.quoted("a\u00a0b\u3000c\u0301d\u20dde f\u2028"));
+        assertEquals("\"\\\"\\\\\\0\\t\\u{7f}\\u{200b}é\"", Client.quoted("\"\\\0\t\u007f\u200b\u00e9"));
+    }
 }

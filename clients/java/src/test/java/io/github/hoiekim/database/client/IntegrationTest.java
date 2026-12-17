@@ -1601,17 +1601,17 @@ class IntegrationTest {
             }
         }
 
-        // tls=on: the system's authorities vouch, and the name is then
-        // looked for as with tls_ca. The JVM is pointed at a store holding
-        // the test authority, which a client's trust manager reads when the
-        // client is made.
-        @Test
-        void theSystemsAuthoritiesAreAskedForTheNameToo() throws Exception {
+        /**
+         * Runs {@code body} with the JVM pointed at a store holding only the
+         * authority of {@code caPem}, which a client's trust manager reads
+         * when the client is made: the system's authorities of tls=on.
+         */
+        void withSystemAuthority(String caPem, Executable body) throws Throwable {
             java.nio.file.Path file = java.nio.file.Files.createTempFile("database-java-truststore-", ".jks");
             later(() -> java.nio.file.Files.deleteIfExists(file));
             java.security.KeyStore store = java.security.KeyStore.getInstance("JKS");
             store.load(null, null);
-            try (java.io.InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Path.of(TestServer.fixture("ca.pem")))) {
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Path.of(caPem))) {
                 store.setCertificateEntry("ca", java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(in));
             }
             try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file)) {
@@ -1623,11 +1623,7 @@ class IntegrationTest {
             settings.keySet().forEach(name -> kept.put(name, System.getProperty(name)));
             try {
                 settings.forEach(System::setProperty);
-                connect(url(required, "localhost", "tls=on")).ping();
-                connect(url(required, "127.0.0.1", "tls=on&tls_name=database.test")).ping();
-                assertRefused(required, "localhost", "tls=on&tls_name=elsewhere.test");
-                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls=on&tls_name=elsewhere.test"));
-                assertTrue(refused.message().contains("is not for elsewhere.test"), refused::message);
+                body.execute();
             } finally {
                 kept.forEach((name, value) -> {
                     if (value == null) {
@@ -1637,8 +1633,162 @@ class IntegrationTest {
                     }
                 });
             }
+        }
+
+        // tls=on: the system's authorities vouch, and the name is then
+        // looked for as with tls_ca.
+        @Test
+        void theSystemsAuthoritiesAreAskedForTheNameToo() throws Throwable {
+            withSystemAuthority(TestServer.fixture("ca.pem"), () -> {
+                connect(url(required, "localhost", "tls=on")).ping();
+                connect(url(required, "127.0.0.1", "tls=on&tls_name=database.test")).ping();
+                assertRefused(required, "localhost", "tls=on&tls_name=elsewhere.test");
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls=on&tls_name=elsewhere.test"));
+                assertTrue(refused.message().contains("is not for elsewhere.test"), refused::message);
+            });
             // Back on the JVM's own authorities, which never signed it.
             assertRefused(required, "localhost", "tls=on");
+        }
+
+        /** A server serving this certificate and the authorities after it, where TLS is optional. */
+        TestServer serving(Pki pki, Pki.Cert certificate, Pki.Cert... chain) throws IOException {
+            Pki.Cert[] all = new Pki.Cert[chain.length + 1];
+            all[0] = certificate;
+            System.arraycopy(chain, 0, all, 1, chain.length);
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", pki.file(all), "DATABASE_TLS_KEY", certificate.key()));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        /** tls_ca of a file of these certificates. */
+        String authorities(Pki pki, Pki.Cert... certificates) throws IOException {
+            return "tls_ca=" + quote(pki.file(certificates));
+        }
+
+        /** Asserts the handshake fails, and says {@code why}. */
+        void assertRefused(TestServer to, String host, String settings, String why) {
+            assertRefused(to, host, settings);
+            DbException refused = refused(ErrorCode.CONNECTION, url(to, host, settings));
+            assertTrue(refused.message().contains(why), () -> settings + ": " + refused.message());
+        }
+
+        // As webpki takes tls_ca: the server's own certificate, which is not
+        // its own issuer, is no authority, also where the server sends the
+        // intermediate that signed it after it, and also where the file
+        // holds it issued again (same subject and key); beside the root or
+        // the intermediate it is passed over.
+        @Test
+        void theServersOwnCertificateIsNoAuthorityBesideItsChain() throws IOException {
+            Pki pki = later(new Pki());
+            Pki.Cert root = pki.root("/CN=Root");
+            Pki.Cert intermediate = pki.authority("/CN=Intermediate", root);
+            Pki.Cert leaf = pki.server("/CN=leaf", intermediate);
+            TestServer server = serving(pki, leaf, intermediate);
+            assertRefused(server, "localhost", authorities(pki, leaf), "taken only as the issuer");
+            assertRefused(server, "localhost", authorities(pki, pki.again(leaf, "/CN=leaf", intermediate)));
+            for (Pki.Cert authority : List.of(root, intermediate)) {
+                connect(url(server, "localhost", authorities(pki, leaf, authority))).ping();
+                connect(url(server, "localhost", authorities(pki, authority, leaf))).ping();
+            }
+        }
+
+        // Its own issuer is a certificate that is named so AND signed by its
+        // own key: one named so but signed by another key is no authority,
+        // whatever key identifiers it carries.
+        @Test
+        void aCertificateNamedItsOwnIssuerButSignedByAnotherKeyIsNoAuthority() throws IOException {
+            Pki pki = later(new Pki());
+            Pki.Cert signer = pki.root("/CN=Self");
+            List<String[]> identifiers = List.of(
+                    new String[] {"subjectKeyIdentifier = none", "authorityKeyIdentifier = none"},
+                    new String[] {"subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid:always"},
+                    // With the signer's name and serial number, not its own.
+                    new String[] {"subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid:always,issuer:always"});
+            for (String[] extensions : identifiers) {
+                Pki.Cert named = pki.server("/CN=Self", signer, extensions);
+                assertEquals(named.certificate().getSubjectX500Principal(), named.certificate().getIssuerX500Principal());
+                TestServer server = serving(pki, named);
+                assertRefused(server, "localhost", authorities(pki, named), "taken only as the issuer");
+                // The key that signed it vouches for it.
+                connect(url(server, "localhost", authorities(pki, named, signer))).ping();
+            }
+        }
+
+        // As webpki asks: every certificate below the authority, not only the
+        // server's own, has an extendedKeyUsage naming serverAuth if it has
+        // one at all; anyExtendedKeyUsage alone, or an empty one, will not
+        // do. The authority itself is not asked.
+        @Test
+        void everyCertificateBelowTheAuthorityIsAskedItsUse() throws Throwable {
+            Pki pki = later(new Pki());
+            Pki.Cert root = pki.root("/CN=Root");
+            for (String usage : List.of("extendedKeyUsage = anyExtendedKeyUsage", "extendedKeyUsage = clientAuth",
+                    "2.5.29.37 = DER:30:00")) {
+                Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, usage);
+                TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+                assertRefused(server, "localhost", authorities(pki, root), "not for a TLS server");
+                withSystemAuthority(root.pem(), () -> assertRefused(server, "localhost", "tls=on", "not for a TLS server"));
+                if (!usage.startsWith("2.5.29.37")) {
+                    connect(url(server, "localhost", authorities(pki, intermediate))).ping();
+                }
+            }
+            // Also where the JVM builds the path itself, from a chain out of order.
+            Pki.Cert any = pki.authority("/CN=Intermediate", root, "extendedKeyUsage = anyExtendedKeyUsage");
+            Pki.Cert stranger = pki.root("/CN=Stranger");
+            assertRefused(serving(pki, pki.server("/CN=leaf", any), stranger, any), "localhost", authorities(pki, root));
+            Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, "extendedKeyUsage = serverAuth,clientAuth");
+            TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+            connect(url(server, "localhost", authorities(pki, root))).ping();
+            connect(url(serving(pki, pki.server("/CN=leaf", intermediate), stranger, intermediate), "localhost", authorities(pki, root)))
+                    .ping();
+            withSystemAuthority(root.pem(), () -> connect(url(server, "localhost", "tls=on")).ping());
+            // The server's own, issued by an authority, is asked the same.
+            for (String usage : List.of("extendedKeyUsage = anyExtendedKeyUsage", "2.5.29.37 = DER:30:00")) {
+                TestServer leaf = serving(pki, pki.server("/CN=leaf", intermediate, usage), intermediate);
+                assertRefused(leaf, "localhost", authorities(pki, root), "not for a TLS server");
+            }
+        }
+
+        // As webpki enforces them: the nameConstraints of the authority (the
+        // tls_ca certificate, or the system's), which the JVM passes over,
+        // and of every certificate below it, hold for the names of every
+        // certificate further down.
+        @Test
+        void theNamesOfTheChainAreWithinItsAuthoritiesNameConstraints() throws Throwable {
+            Pki pki = later(new Pki());
+            String outside = "outside the nameConstraints";
+            Pki.Cert narrow = pki.root("/CN=Narrow", "nameConstraints = critical,permitted;DNS:.example.test");
+            TestServer local = serving(pki, pki.server("/CN=leaf", narrow));
+            for (String host : List.of("localhost", "127.0.0.1")) {
+                assertRefused(local, host, authorities(pki, narrow), outside);
+            }
+            withSystemAuthority(narrow.pem(), () -> assertRefused(local, "localhost", "tls=on", outside));
+            TestServer within = serving(pki, pki.server("/CN=db", narrow, "subjectAltName = DNS:db.example.test"));
+            connect(url(within, "127.0.0.1", authorities(pki, narrow) + "&tls_name=db.example.test")).ping();
+            withSystemAuthority(narrow.pem(), () -> connect(url(within, "127.0.0.1", "tls=on&tls_name=db.example.test")).ping());
+            // A self-signed certificate that is its own authority is held to its own.
+            Pki.Cert self = pki.server("/CN=leaf", null, "nameConstraints = critical,permitted;DNS:.example.test");
+            assertRefused(serving(pki, self), "localhost", authorities(pki, self), outside);
+            // Addresses: a name of another form is not held to them.
+            Pki.Cert loopback = pki.root("/CN=Loopback", "nameConstraints = critical,permitted;IP:127.0.0.0/255.0.0.0");
+            connect(url(serving(pki, pki.server("/CN=leaf", loopback)), "localhost", authorities(pki, loopback))).ping();
+            Pki.Cert notHere = pki.root("/CN=NotHere", "nameConstraints = critical,excluded;IP:127.0.0.1/255.255.255.255");
+            assertRefused(serving(pki, pki.server("/CN=leaf", notHere)), "localhost", authorities(pki, notHere), outside);
+            // webpki reads no directoryName constraint, and so allows no name.
+            Pki.Cert directory = pki.root("/CN=Directory", "nameConstraints = critical,permitted;dirName:allowed", "[allowed]",
+                    "CN = leaf");
+            assertRefused(serving(pki, pki.server("/CN=leaf", directory)), "localhost", authorities(pki, directory), outside);
+            // An intermediate's constraints hold below it, also where it is
+            // itself the authority.
+            Pki.Cert root = pki.root("/CN=Root");
+            for (String constraint : List.of("permitted;DNS:example.test", "permitted;dirName:allowed")) {
+                Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, "nameConstraints = critical," + constraint,
+                        "[allowed]", "CN = leaf");
+                TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+                assertRefused(server, "localhost", authorities(pki, root));
+                assertRefused(server, "localhost", authorities(pki, intermediate), outside);
+            }
         }
 
         // tls_cert: the server must present exactly this certificate, whose

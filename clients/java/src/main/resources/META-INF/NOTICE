@@ -1,9 +1,11 @@
 This library includes code ported from rustls-webpki
-(src/subject_name/dns_name.rs): the DNS name checks dnsMatches and
-validDnsId in io.github.hoiekim.database.client.Verifier. That code is
-under the following license:
+(src/subject_name/dns_name.rs, ip_address.rs and mod.rs): the name checks
+dnsMatches, validDnsId, within, dnsWithin and addressWithin in
+io.github.hoiekim.database.client.Verifier. That code is under the
+following license:
 
 Copyright 2015-2020 Brian Smith.
+Copyright 2022 Rafael Fernández López.
 
 Permission to use, copy, modify, and/or distribute this software for any
 purpose with or without fee is hereby granted, provided that the above

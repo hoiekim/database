@@ -298,7 +298,10 @@ one in the server's chain: an intermediate authority alone will do, the
 server's own certificate alone will not unless it is self-signed. Even
 a self-signed one must be within its dates and, if it names its uses
 (extendedKeyUsage), name serverAuth, as every server certificate must
-with `tls_ca` or the system's authorities. Only a
+with `tls_ca` or the system's authorities; so must every intermediate
+authority below the one trusted, and every certificate's names must be
+within the nameConstraints of the trusted authority and of those above
+it, as the Rust client enforces them. Only a
 file's `CERTIFICATE` blocks are read, so a private key beside them is
 passed over; a file with none is refused. With `tls_cert` nobody's
 word is taken for the certificate, and its name and dates are not

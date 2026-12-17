@@ -540,7 +540,13 @@ public final class Client extends Db implements AutoCloseable {
         return dumped[0];
     }
 
-    /** A name as Rust's {@code {:?}} writes it, as the other clients' messages do. */
+    /**
+     * A name as Rust's {@code {:?}} writes it, as the other clients' messages
+     * do: what Rust takes for unprintable, and the combining marks, escaped.
+     * Unlike Rust, the few other characters Unicode counts as extending a
+     * grapheme (such as U+09BE) are written as they are, and so is a
+     * character the two take from different versions of Unicode.
+     */
     static String quoted(String name) {
         StringBuilder out = new StringBuilder("\"");
         name.codePoints().forEach(c -> {
@@ -554,7 +560,9 @@ public final class Client extends Db implements AutoCloseable {
                     int type = Character.getType(c);
                     if (type == Character.CONTROL || type == Character.FORMAT || type == Character.UNASSIGNED
                             || type == Character.SURROGATE || type == Character.PRIVATE_USE
-                            || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR) {
+                            || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR
+                            || (type == Character.SPACE_SEPARATOR && c != ' ')
+                            || type == Character.NON_SPACING_MARK || type == Character.ENCLOSING_MARK) {
                         out.append("\\u{").append(Integer.toHexString(c)).append('}');
                     } else {
                         out.appendCodePoint(c);
