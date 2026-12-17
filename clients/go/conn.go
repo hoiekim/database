@@ -3,11 +3,16 @@ package database
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -118,8 +123,8 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 		}
 	} else {
 		// The system's authorities: Go has verified the chain and the
-		// name, and the uses the certificates are for are read here as
-		// the Rust client reads them.
+		// name, and what Go takes and the Rust client does not is
+		// refused here.
 		config.VerifyConnection = func(state tls.ConnectionState) error {
 			return forServers(state.VerifiedChains)
 		}
@@ -150,11 +155,9 @@ func verifyChain(chain []*x509.Certificate, authorities []*x509.Certificate, nam
 		return errors.New("the server presented no certificate")
 	}
 	own := chain[0]
-	issuedItself := bytes.Equal(own.RawIssuer, own.RawSubject) &&
-		own.CheckSignature(own.SignatureAlgorithm, own.RawTBSCertificate, own.Signature) == nil
 	roots := x509.NewCertPool()
 	for _, authority := range authorities {
-		if issuedItself || !bytes.Equal(authority.Raw, own.Raw) {
+		if issuedItself(own) || !bytes.Equal(authority.Raw, own.Raw) {
 			roots.AddCert(authority)
 		}
 	}
@@ -169,32 +172,113 @@ func verifyChain(chain []*x509.Certificate, authorities []*x509.Certificate, nam
 	return forServers(chains)
 }
 
-// extendedKeyUsage is the extension that says what a certificate may be
-// used for (RFC 5280, 4.2.1.12).
-var extendedKeyUsage = asn1.ObjectIdentifier{2, 5, 29, 37}
+// issuedItself is whether a certificate is named as its own issuer and
+// signed with its own key.
+func issuedItself(certificate *x509.Certificate) bool {
+	return bytes.Equal(certificate.RawIssuer, certificate.RawSubject) &&
+		certificate.CheckSignature(certificate.SignatureAlgorithm, certificate.RawTBSCertificate, certificate.Signature) == nil
+}
 
-// forServers is whether one of the chains Go verified is for a server
-// as the Rust client (webpki) reads one: each certificate in it but the
-// authority it ends in, and the server's own where it is that
-// authority, that says what it may be used for names serverAuth itself.
-// Go takes anyExtendedKeyUsage for any use, and an extension that lists
-// no use at all for no limit; webpki takes neither.
+var (
+	// extendedKeyUsage is the extension that says what a certificate
+	// may be used for (RFC 5280, 4.2.1.12), and nameConstraints the one
+	// that says what names an authority may vouch for (4.2.1.10).
+	extendedKeyUsage = asn1.ObjectIdentifier{2, 5, 29, 37}
+	nameConstraints  = asn1.ObjectIdentifier{2, 5, 29, 30}
+	// readWhereCritical are the extensions webpki reads, and so the only
+	// ones it takes marked critical: keyUsage, subjectAltName,
+	// basicConstraints, nameConstraints, cRLDistributionPoints and
+	// extendedKeyUsage.
+	readWhereCritical = []asn1.ObjectIdentifier{{2, 5, 29, 15}, {2, 5, 29, 17}, {2, 5, 29, 19}, nameConstraints, {2, 5, 29, 31}, extendedKeyUsage}
+	// signedAsTaken are the ways of signing a certificate the Rust client
+	// takes (rustls with ring), each a signatureAlgorithm byte for byte,
+	// in hex: RSA PKCS#1 with SHA-256, 384 and 512, its parameters NULL
+	// or absent; RSA-PSS with SHA-256, 384 and 512, MGF1 of the same
+	// hash and a salt as long as the hash; ECDSA with SHA-256 and 384;
+	// Ed25519.
+	signedAsTaken = []string{
+		"300d06092a864886f70d01010b0500", "300d06092a864886f70d01010c0500", "300d06092a864886f70d01010d0500",
+		"300b06092a864886f70d01010b", "300b06092a864886f70d01010c", "300b06092a864886f70d01010d",
+		"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+		"304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+		"304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+		"300a06082a8648ce3d040302", "300a06082a8648ce3d040303",
+		"300506032b6570",
+	}
+)
+
+// forServers is whether one of the chains Go verified, the server's
+// certificate first and the authority it ends in last, is one the Rust
+// client (webpki) takes, and if none is, why the first is not.
 func forServers(chains [][]*x509.Certificate) error {
+	why := errors.New("the server's certificate leads to no authority")
 	for _, chain := range chains {
-		below := chain
-		if len(chain) > 1 {
-			below = chain[:len(chain)-1]
-		}
-		if !slices.ContainsFunc(below, func(certificate *x509.Certificate) bool {
-			limited := slices.ContainsFunc(certificate.Extensions, func(extension pkix.Extension) bool {
-				return extension.Id.Equal(extendedKeyUsage)
-			})
-			return limited && !slices.Contains(certificate.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
-		}) {
+		if why = notTaken(chain); why == nil {
 			return nil
 		}
 	}
-	return errors.New("the server's certificate, or one above it, is not for a server's authentication (serverAuth)")
+	return why
+}
+
+// notTaken is what in a chain Go verified webpki does not take, where Go
+// does: the authority it ends in is not asked but for its key, unless the
+// server's certificate is that authority, which webpki takes only where
+// it issued itself.
+func notTaken(chain []*x509.Certificate) error {
+	own, below := chain[0], chain[:len(chain)-1]
+	if len(chain) == 1 {
+		// Go takes a certificate the authorities hold for verified as
+		// it is: whoever issued it, and without holding it to the names
+		// it may vouch for, as webpki holds it as an authority.
+		if !issuedItself(own) {
+			return errors.New("the server's certificate is no authority: it did not issue itself")
+		}
+		if slices.ContainsFunc(own.Extensions, func(extension pkix.Extension) bool { return extension.Id.Equal(nameConstraints) }) {
+			return errors.New("the server's certificate is its own authority, and limits the names it may vouch for (nameConstraints), which are not read of it: give the authority that issued it")
+		}
+		below = chain
+	}
+	if own.IsCA {
+		return errors.New("the server's certificate is an authority's (CA:TRUE), not a server's")
+	}
+	for _, certificate := range below {
+		for _, extension := range certificate.Extensions {
+			if extension.Critical && !slices.ContainsFunc(readWhereCritical, extension.Id.Equal) {
+				return fmt.Errorf("the server's certificate, or one above it, has an extension marked critical that is not read (%v)", extension.Id)
+			}
+		}
+		// Go takes anyExtendedKeyUsage for any use, and an extension
+		// that lists no use at all for no limit; webpki takes neither.
+		limited := slices.ContainsFunc(certificate.Extensions, func(extension pkix.Extension) bool { return extension.Id.Equal(extendedKeyUsage) })
+		if limited && !slices.Contains(certificate.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
+			return errors.New("the server's certificate, or one above it, is not for a server's authentication (serverAuth)")
+		}
+		var signed struct {
+			Certificate asn1.RawValue
+			Algorithm   asn1.RawValue
+			Signature   asn1.BitString
+		}
+		if _, err := asn1.Unmarshal(certificate.Raw, &signed); err != nil || !slices.Contains(signedAsTaken, hex.EncodeToString(signed.Algorithm.FullBytes)) {
+			return errors.New("the server's certificate, or one above it, is signed in a way that is not taken: RSA PKCS#1 or PSS with SHA-256, 384 or 512, ECDSA with SHA-256 or 384, or Ed25519")
+		}
+	}
+	// The key of each: each signs the certificate below it, and the
+	// server's own its side of the handshake.
+	for _, certificate := range chain {
+		taken := false
+		switch key := certificate.PublicKey.(type) {
+		case *rsa.PublicKey:
+			taken = 2048 <= key.N.BitLen() && key.N.BitLen() <= 8192
+		case *ecdsa.PublicKey:
+			taken = key.Curve == elliptic.P256() || key.Curve == elliptic.P384()
+		case ed25519.PublicKey:
+			taken = true
+		}
+		if !taken {
+			return errors.New("the server's certificate, or one above it, has a key that is not taken: RSA of 2048 to 8192 bits, P-256, P-384 or Ed25519")
+		}
+	}
+	return nil
 }
 
 // pemCertificates is the certificates of a PEM file, in order. Its other

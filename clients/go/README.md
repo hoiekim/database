@@ -269,23 +269,34 @@ server that cannot be verified, or that serves no TLS, is an error of
 code `CodeConnection` before the password is sent. Only TLS 1.3 is
 spoken.
 
-The files and names are read as the Rust client reads them. Each
-certificate of a `tls_ca` file is taken as the issuer of one in the
-chain the server sends, so an intermediate authority alone will do, and
-the server's own certificate will not unless it is its own issuer (named
-as its own issuer and signed with its own key), and even then its dates
-and uses are asked. The name is looked for only among the certificate's
-DNS names and addresses, never its common name, and a `*` stands for one
-whole leftmost label (`*.example.com`, never `d*.example.com`). A
-certificate that says what it may be used for, the server's own or one
-above it but the authority given, must name serverAuth itself: one for
-any use (anyExtendedKeyUsage), or one whose list names no use, will not
-do, with `tls=on` as with `tls_ca`. The names an authority may vouch for
-(nameConstraints) are kept, the given authority's as an intermediate's.
-Of a PEM file only its certificates are read, so one that holds a key as
-well will do; one with none is an error of code `CodeConnection`. So is
-an empty name (no host, or the URL's host `[]`, and no `tls_name`), with
-any of the TLS settings, before anything is dialed.
+The files and names are read as the Rust client reads them, with
+`tls=on` as with `tls_ca`. Each certificate of a `tls_ca` file (or of
+the system's authorities) is taken as the issuer of one in the chain the
+server sends, so an intermediate authority alone will do, and the
+server's own certificate will not unless it is its own issuer (named as
+its own issuer and signed with its own key), and even then it is asked
+all that the server's certificate is. The name is looked for only among
+the certificate's DNS names and addresses, never its common name, and a
+`*` stands for one whole leftmost label (`*.example.com`, never
+`d*.example.com`). A certificate that says what it may be used for, the
+server's own or one above it but the authority given, must name
+serverAuth itself: one for any use (anyExtendedKeyUsage), for Server
+Gated Cryptography, or whose list names no use, will not do. The names
+an authority may vouch for (nameConstraints) are kept, the given
+authority's as an intermediate's; a server's certificate that is its own
+authority and carries them is refused, as Go would not hold it to them.
+The server's certificate may not be an authority's (CA:TRUE), and it and
+each one above it but the authority given must be of version 3, carry no
+extension marked critical but keyUsage, subjectAltName,
+basicConstraints, nameConstraints, cRLDistributionPoints and
+extendedKeyUsage, and be signed with RSA (PKCS#1 or PSS) with SHA-256,
+384 or 512, ECDSA with SHA-256 or 384, or Ed25519, by a key, the
+authority's too, that is RSA of 2048 to 8192 bits, P-256, P-384 or
+Ed25519. Of a PEM file only its certificates are read, so one that
+holds a key as well will do; one with none is an error of code
+`CodeConnection`. So is an empty name (no host, or the URL's host `[]`,
+and no `tls_name`), with any of the TLS settings, before anything is
+dialed.
 
 An application on the server's own host can connect through the
 server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:

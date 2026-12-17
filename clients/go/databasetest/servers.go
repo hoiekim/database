@@ -2,13 +2,17 @@ package databasetest
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -714,6 +718,199 @@ func overTLS(t *testing.T, h Harness) {
 		accepted(within, intermediate, "database.example.test")
 	})
 
+	// R-O12, rule 17(d): what else the Rust client (webpki) refuses of a
+	// chain, Go's check takes or not, is refused: of the server's
+	// certificate and each one above it but the authority given (and of
+	// the server's own where it is that authority), the ways it is
+	// signed, the keys that sign them, an authority's certificate as the
+	// server's, the extensions marked critical, the uses it is for, and
+	// the version; and the names a certificate that is its own authority
+	// may vouch for.
+	run("WhatTheRustClientRefusesOfAChainIsRefused", func(e *env) {
+		serverAuth, msSGC, nsSGC := x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageMicrosoftServerGatedCrypto, x509.ExtKeyUsageNetscapeServerGatedCrypto
+		rsaKey := func(bits int) crypto.Signer {
+			key, err := rsa.GenerateKey(rand.Reader, bits)
+			e.must(err)
+			return key
+		}
+		p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		e.must(err)
+		p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		e.must(err)
+		_, ed25519Key, err := ed25519.GenerateKey(rand.Reader)
+		e.must(err)
+		// An RSA key of more than 8192 bits, of eight primes: two would
+		// take long to find.
+		large := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: big.NewInt(1), E: 65537}}
+		for large.D == nil {
+			large.N, large.Primes = big.NewInt(1), nil
+			totient := big.NewInt(1)
+			for range 8 {
+				prime, err := rand.Prime(rand.Reader, 1026)
+				e.must(err)
+				large.N.Mul(large.N, prime)
+				totient.Mul(totient, new(big.Int).Sub(prime, big.NewInt(1)))
+				large.Primes = append(large.Primes, prime)
+			}
+			large.D = new(big.Int).ModInverse(big.NewInt(int64(large.E)), totient)
+		}
+		large.Precompute()
+		signedWith := func(algorithm x509.SignatureAlgorithm) func(*x509.Certificate) {
+			return func(template *x509.Certificate) { template.SignatureAlgorithm = algorithm }
+		}
+		pathLenZero := func(template *x509.Certificate) { template.MaxPathLenZero = true }
+		markedAuthority := func(template *x509.Certificate) { template.IsCA = true }
+		noBasicConstraints := func(template *x509.Certificate) { template.BasicConstraintsValid, template.IsCA = false, false }
+		policies, err := asn1.Marshal([]struct{ Policy asn1.ObjectIdentifier }{{asn1.ObjectIdentifier{2, 5, 29, 32, 0}}})
+		e.must(err)
+		criticalPolicies := func(template *x509.Certificate) {
+			template.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 32}, Critical: true, Value: policies}}
+		}
+		constrained := func(template *x509.Certificate) {
+			template.PermittedDNSDomains = []string{".example.test"}
+			template.PermittedDNSDomainsCritical = true
+		}
+
+		root := IssueCertificate(e, nil, true)
+		rsaRoot := IssueCertificateKeyed(e, nil, true, rsaKey(2048), nil)
+		leafOf := func(issuer *Issued, change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
+			return IssueCertificateWith(e, issuer, false, change, append(usages, serverAuth)...)
+		}
+		alone := func(change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
+			if len(usages) == 0 {
+				usages = []x509.ExtKeyUsage{serverAuth}
+			}
+			return IssueCertificateWith(e, nil, false, change, usages...)
+		}
+		type row struct {
+			name string
+			// served is the chain the server sends, its own certificate
+			// first, and authority the tls_ca file.
+			served    []*Issued
+			authority *Issued
+			// refused is what the refusal says, empty where the chain
+			// is taken.
+			refused string
+			// byGo is where the database's server will not serve the
+			// certificate (webpki refuses it there too).
+			byGo bool
+		}
+		var rows []row
+		add := func(name, refused string, authority *Issued, served ...*Issued) {
+			rows = append(rows, row{name: name, served: served, authority: authority, refused: refused})
+		}
+		addByGo := func(name, refused string, authority *Issued, served ...*Issued) {
+			rows = append(rows, row{name: name, served: served, authority: authority, refused: refused, byGo: true})
+		}
+		unsupported := "signed in a way that is not taken"
+		weak := "has a key that is not taken"
+
+		add("taken", "", root, leafOf(root, nil))
+
+		// Its own authority, a certificate is not held here to the names
+		// it may vouch for, as webpki holds it: so it is refused.
+		selfConstrained := alone(constrained)
+		add("ItsOwnAuthorityLimitingItsNames", "nameConstraints", selfConstrained, selfConstrained)
+
+		// Server Gated Cryptography is not serverAuth (Go refuses it too).
+		add("LeafForMicrosoftSGC", "usage", root, IssueCertificate(e, root, false, msSGC))
+		add("LeafForNetscapeSGC", "usage", root, IssueCertificate(e, root, false, nsSGC))
+		sgcIntermediate := IssueCertificate(e, root, true, msSGC)
+		add("IntermediateForSGC", "usage", root, leafOf(sgcIntermediate, nil), sgcIntermediate)
+		selfSGC := alone(nil, nsSGC)
+		add("ItsOwnAuthorityForSGC", "usage", selfSGC, selfSGC)
+
+		// The ways of signing, and the keys that sign.
+		add("RSAPKCS1SHA256", "", rsaRoot, leafOf(rsaRoot, nil))
+		add("RSAPKCS1SHA384", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA384WithRSA)))
+		add("RSAPKCS1SHA512", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA512WithRSA)))
+		add("RSAPKCS1SHA256WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010b", crypto.SHA256, false))
+		add("RSAPKCS1SHA384WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010c", crypto.SHA384, false))
+		add("RSAPKCS1SHA512WithoutParameters", "", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300b06092a864886f70d01010d", crypto.SHA512, false))
+		add("RSAPSSSHA256", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA256WithRSAPSS)))
+		add("RSAPSSSHA384", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA384WithRSAPSS)))
+		add("RSAPSSSHA512", "", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA512WithRSAPSS)))
+		add("ECDSAP256SHA384", "", root, leafOf(root, signedWith(x509.ECDSAWithSHA384)))
+		p384Root := IssueCertificateKeyed(e, nil, true, p384, nil)
+		add("ECDSAP384SHA256", "", p384Root, leafOf(p384Root, signedWith(x509.ECDSAWithSHA256)))
+		ed25519Root := IssueCertificateKeyed(e, nil, true, ed25519Key, nil)
+		add("Ed25519", "", ed25519Root, leafOf(ed25519Root, nil))
+		add("ECDSASHA512", unsupported, root, leafOf(root, signedWith(x509.ECDSAWithSHA512)))
+		add("ECDSASHA256WithParameters", unsupported, root, resigned(e, leafOf(root, nil), root, "300c06082a8648ce3d0403020500", crypto.SHA256, false))
+		add("RSAPSSSHA256WithoutHashParameters", unsupported, rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot,
+			"303d06092a864886f70d01010a3030a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a203020120",
+			&rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256}, false))
+		// SHA-1 and SHA-224 (Go refuses them too).
+		add("RSAPKCS1SHA1", ".", rsaRoot, leafOf(rsaRoot, signedWith(x509.SHA1WithRSA)))
+		add("RSAPKCS1SHA224", ".", rsaRoot, resigned(e, leafOf(rsaRoot, nil), rsaRoot, "300d06092a864886f70d01010e0500", crypto.SHA224, false))
+		for _, bits := range []int{1024, 1536} {
+			small := IssueCertificateKeyed(e, nil, true, rsaKey(bits), nil)
+			add(fmt.Sprintf("AuthorityOfRSA%d", bits), weak, small, leafOf(small, nil))
+			smallIntermediate := IssueCertificateKeyed(e, root, true, rsaKey(bits), nil)
+			add(fmt.Sprintf("IntermediateOfRSA%d", bits), weak, root, leafOf(smallIntermediate, nil), smallIntermediate)
+		}
+		// (Go refuses one of more than 8192 bits in what the server
+		// sends, but not the authority given.)
+		largeRoot := IssueCertificateKeyed(e, nil, true, large, nil)
+		add("AuthorityOfRSAOver8192", weak, largeRoot, leafOf(largeRoot, nil))
+		p521Root := IssueCertificateKeyed(e, nil, true, p521, signedWith(x509.ECDSAWithSHA256))
+		add("AuthorityOfP521", weak, p521Root, leafOf(p521Root, signedWith(x509.ECDSAWithSHA256)))
+		p521Intermediate := IssueCertificateKeyed(e, root, true, p521, nil)
+		add("IntermediateOfP521", weak, root, leafOf(p521Intermediate, signedWith(x509.ECDSAWithSHA384)), p521Intermediate)
+
+		// An authority's certificate is not a server's, issued or its
+		// own authority.
+		add("LeafMarkedAuthority", "CA:TRUE", root, leafOf(root, markedAuthority))
+		selfAuthority := alone(markedAuthority)
+		add("ItsOwnAuthorityMarkedAuthority", "CA:TRUE", selfAuthority, selfAuthority)
+		// An intermediate not marked an authority, or one more than one
+		// above it may have below it (Go refuses them too).
+		unmarked := IssueCertificateWith(e, root, true, noBasicConstraints)
+		add("IntermediateNotMarkedAuthority", ".", root, leafOf(unmarked, nil), unmarked)
+		lengthZero := IssueCertificateWith(e, root, true, pathLenZero)
+		second := IssueCertificate(e, lengthZero, true)
+		add("IntermediatesPastThePathLength", ".", root, leafOf(second, nil), second, lengthZero)
+		// Version 1 (Go refuses them too: such a certificate carries no
+		// names, nor marks an authority).
+		ecdsaSHA256 := "300a06082a8648ce3d040302"
+		intermediate := IssueCertificate(e, root, true)
+		add("IntermediateOfVersion1", ".", root, leafOf(intermediate, nil), resigned(e, intermediate, root, ecdsaSHA256, crypto.SHA256, true))
+		addByGo("LeafOfVersion1", ".", root, resigned(e, leafOf(root, nil), root, ecdsaSHA256, crypto.SHA256, true))
+		selfV3 := alone(nil)
+		selfV1 := resigned(e, selfV3, selfV3, ecdsaSHA256, crypto.SHA256, true)
+		addByGo("ItsOwnAuthorityOfVersion1", ".", selfV1, selfV1)
+
+		// An extension marked critical that is not read: not of the
+		// authority given, but of each certificate below it.
+		critical := "marked critical"
+		addByGo("LeafWithCriticalPolicies", critical, root, leafOf(root, criticalPolicies))
+		criticalIntermediate := IssueCertificateWith(e, root, true, criticalPolicies)
+		add("IntermediateWithCriticalPolicies", critical, root, leafOf(criticalIntermediate, nil), criticalIntermediate)
+		selfCritical := alone(criticalPolicies)
+		addByGo("ItsOwnAuthorityWithCriticalPolicies", critical, selfCritical, selfCritical)
+		criticalRoot := IssueCertificateWith(e, nil, true, criticalPolicies)
+		add("AuthorityWithCriticalPolicies", "", criticalRoot, leafOf(criticalRoot, nil))
+
+		for _, row := range rows {
+			e.Run(row.name, func(t *testing.T) {
+				e := &env{T: t, h: e.h}
+				var to *Server
+				if row.byGo {
+					to = servedByGo(e, row.served...)
+				} else {
+					to = servedChain(e, row.served...)
+				}
+				target := TLSURL(to, "127.0.0.1", "tls_ca="+Escaped(row.authority.File)+"&tls_name=localhost")
+				if row.refused == "" {
+					e.must(e.connect(target).Ping(ctx))
+					return
+				}
+				refused := e.refused(database.CodeConnection, target)
+				e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at 127.0.0.1:%d failed: .*%s", to.Port, row.refused))
+			})
+		}
+	})
+
 	// R-O12: a client told to use TLS never talks in the clear instead.
 	run("AClientAskedForTLSDoesNotTalkToAServerThatServesNone", func(e *env) {
 		refused := e.refused(database.CodeConnection, TLSURL(shared, "127.0.0.1", ca))
@@ -768,6 +965,31 @@ func servedChain(e *env, certificates ...*Issued) *Server {
 	return s
 }
 
+// servedByGo is a TLS server of Go's own, that serves certificates as
+// servedChain's does, for a certificate the database's server will not
+// serve: it shakes hands, then hangs up.
+func servedByGo(e *env, certificates ...*Issued) *Server {
+	e.Helper()
+	served := tls.Certificate{PrivateKey: certificates[0].key}
+	for _, certificate := range certificates {
+		served.Certificate = append(served.Certificate, certificate.Certificate.Raw)
+	}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{served}})
+	e.must(err)
+	e.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.(*tls.Conn).Handshake()
+			conn.Close()
+		}
+	}()
+	return &Server{Port: listener.Addr().(*net.TCPAddr).Port}
+}
+
 // selfIssuedCertificate writes a certificate for localhost that is its
 // own issuer and says it is no authority, and its key, and returns the
 // two files.
@@ -781,7 +1003,7 @@ func selfIssuedCertificate(t testing.TB) (string, string) {
 // in KeyFile.
 type Issued struct {
 	Certificate   *x509.Certificate
-	key           *ecdsa.PrivateKey
+	key           crypto.Signer
 	File, KeyFile string
 }
 
@@ -801,6 +1023,12 @@ func IssueCertificateWith(t testing.TB, issuer *Issued, authority bool, change f
 	if err != nil {
 		t.Fatal(err)
 	}
+	return IssueCertificateKeyed(t, issuer, authority, key, change, usages...)
+}
+
+// IssueCertificateKeyed is IssueCertificateWith for a certificate of key.
+func IssueCertificateKeyed(t testing.TB, issuer *Issued, authority bool, key crypto.Signer, change func(*x509.Certificate), usages ...x509.ExtKeyUsage) *Issued {
+	t.Helper()
 	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
 	if err != nil {
 		t.Fatal(err)
@@ -829,10 +1057,16 @@ func IssueCertificateWith(t testing.TB, issuer *Issued, authority bool, change f
 	if issuer != nil {
 		parent, signer = issuer.Certificate, issuer.key
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, key.Public(), signer)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return written(t, der, key)
+}
+
+// written is the certificate der of key, written to files.
+func written(t testing.TB, der []byte, key crypto.Signer) *Issued {
+	t.Helper()
 	certificate, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatal(err)
@@ -850,6 +1084,59 @@ func IssueCertificateWith(t testing.TB, issuer *Issued, authority bool, change f
 		t.Fatal(err)
 	}
 	return issued
+}
+
+// resigned is issued signed again by signer as opts says, with
+// algorithm (in hex) for its signatureAlgorithm, and where version1 is
+// set made a certificate of version 1, which has no extensions: what Go
+// will not write.
+func resigned(t testing.TB, issued, signer *Issued, algorithm string, opts crypto.SignerOpts, version1 bool) *Issued {
+	t.Helper()
+	identifier, err := hex.DecodeString(algorithm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequence := func(parts ...[]byte) []byte {
+		der, err := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Bytes: bytes.Join(parts, nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return der
+	}
+	// version, serialNumber, signature, issuer, validity, subject,
+	// subjectPublicKeyInfo, extensions
+	var tbs asn1.RawValue
+	if _, err := asn1.Unmarshal(issued.Certificate.RawTBSCertificate, &tbs); err != nil {
+		t.Fatal(err)
+	}
+	var parts [][]byte
+	for rest := tbs.Bytes; len(rest) > 0; {
+		var part asn1.RawValue
+		if rest, err = asn1.Unmarshal(rest, &part); err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, part.FullBytes)
+	}
+	parts[2] = identifier
+	if version1 {
+		parts = parts[1:7]
+	}
+	certificate := sequence(parts...)
+	digest := certificate
+	if hash := opts.HashFunc(); hash != 0 {
+		writer := hash.New()
+		writer.Write(certificate)
+		digest = writer.Sum(nil)
+	}
+	signature, err := signer.key.Sign(rand.Reader, digest, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bits, err := asn1.Marshal(asn1.BitString{Bytes: signature, BitLength: 8 * len(signature)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return written(t, sequence(certificate, identifier, bits), issued.key)
 }
 
 // NoUses makes a certificate say what it may be used for, and name

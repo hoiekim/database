@@ -2,6 +2,8 @@ package database_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -204,14 +206,38 @@ func TestWithTheSystemsAuthoritiesCertificatesAreReadAsTheRustClientReadsThem(t 
 	}
 	// An authority that may vouch only for names under example.test
 	// does not vouch for localhost.
-	constrained := databasetest.IssueCertificateWith(t, nil, true, func(template *x509.Certificate) {
+	limitNames := func(template *x509.Certificate) {
 		template.PermittedDNSDomains = []string{".example.test"}
 		template.PermittedDNSDomainsCritical = true
-	})
+	}
+	constrained := databasetest.IssueCertificateWith(t, nil, true, limitNames)
 	s, output, err := connect(constrained, databasetest.IssueCertificate(t, constrained, false))
 	refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .", s.Port)
 	if err == nil || !regexp.MustCompile(refused).MatchString(output) {
 		t.Fatalf("a name the authority may not vouch for was taken: %v\n%s", err, output)
+	}
+	// Among the system's authorities, the server's own certificate is
+	// one only where it issued itself, and then not where it limits the
+	// names it may vouch for; and an authority's key of 1024 bits signs
+	// nothing the Rust client takes.
+	issued := databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageServerAuth)
+	selfConstrained := databasetest.IssueCertificateWith(t, nil, false, limitNames, x509.ExtKeyUsageServerAuth)
+	small, err := rsa.GenerateKey(rand.Reader, 1024)
+	must(t, err)
+	smallAuthority := databasetest.IssueCertificateKeyed(t, nil, true, small, nil)
+	for _, refusal := range []struct {
+		authority, leaf *databasetest.Issued
+		why             string
+	}{
+		{issued, issued, "did not issue itself"},
+		{selfConstrained, selfConstrained, "nameConstraints"},
+		{smallAuthority, databasetest.IssueCertificate(t, smallAuthority, false, x509.ExtKeyUsageServerAuth), "a key that is not taken"},
+	} {
+		s, output, err := connect(refusal.authority, refusal.leaf)
+		refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*%s", s.Port, refusal.why)
+		if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+			t.Fatalf("what the Rust client refuses was taken (%s): %v\n%s", refusal.why, err, output)
+		}
 	}
 }
 
