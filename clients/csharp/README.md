@@ -296,11 +296,22 @@ over); each certificate of `tls_ca` is trusted as the issuer of one in
 the server's chain, so an intermediate authority alone will do, and the
 server's own certificate only if it signed itself with its own key, its
 dates and its extendedKeyUsage still asked; the server's certificate and
-each intermediate, where they say what they are for, must say serverAuth;
-the authorities' nameConstraints are kept; and the name is
+each intermediate, where they say what they are for, must say serverAuth
+itself (Server Gated Cryptography does not count); the authorities'
+nameConstraints are kept; each certificate below the authority (and the
+server's own alone in the file) must be version 3, signed with an
+algorithm the Rust client takes (ECDSA with SHA-256 or SHA-384, Ed25519,
+RSA-PSS or PKCS#1 with SHA-256, SHA-384 or SHA-512) by a key it takes
+(RSA of 2048 to 8192 bits, P-256, P-384 or Ed25519), say it is an
+authority if and only if it is one, and mark no extension critical that
+webpki does not know; and the name is
 looked for among the certificate's subjectAltName names and addresses
 alone, never its common name, without regard to case, with `*` only as
-a whole leftmost label standing for exactly one. A client that asks for TLS always verifies the
+a whole leftmost label standing for exactly one. Two kinds of certificate are
+refused where the Rust client may take them: the server's own alone in
+`tls_ca` when it carries nameConstraints (webpki holds it to them, the
+system's verifier does not) or is signed with Ed25519 (which .NET cannot
+check). A client that asks for TLS always verifies the
 certificate and the name it is for: there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
@@ -477,8 +488,9 @@ dotnet test
   `protocol/fixtures/tls` (an intermediate authority, a certificate
   named only by its common name, a partial wildcard), and connecting as
   a role. `WebpkiRulesTests.cs`: webpki's rules for a chain (whose
-  certificate is an authority, what each is for, nameConstraints), each
-  against a server serving certificates the test makes.
+  certificate is an authority, what each is for, nameConstraints,
+  signatures and keys, basicConstraints, versions, critical extensions),
+  each against a server serving certificates the test makes.
   `Server.cs` starts each server on a port of its own. The
   server is `target/debug/database`, or the file `DATABASE_BIN` names;
   without the first these tests are skipped, and they fail if

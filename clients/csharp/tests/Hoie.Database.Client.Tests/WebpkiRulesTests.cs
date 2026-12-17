@@ -9,6 +9,7 @@ using System.Formats.Asn1;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -24,7 +25,10 @@ public sealed class WebpkiRulesTests
     private const string ServerAuth = "1.3.6.1.5.5.7.3.1";
     private const string ClientAuth = "1.3.6.1.5.5.7.3.2";
     private const string AnyUsage = "2.5.29.37.0";
+    private const string MsSgc = "1.3.6.1.4.1.311.10.3.3";
+    private const string NsSgc = "2.16.840.1.113730.4.1";
     private const string Name = "localhost";
+    private const string Policies = "2.5.29.32";
 
     private static readonly DateTimeOffset Now = DateTimeOffset.UtcNow;
     private static int s_serial;
@@ -32,11 +36,11 @@ public sealed class WebpkiRulesTests
     public WebpkiRulesTests() => ServerFixture.NeedServer();
 
     /// <summary>A certificate made here, with its key.</summary>
-    private sealed class Made(X509Certificate2 certificate, ECDsa key)
+    private sealed class Made(X509Certificate2 certificate, AsymmetricAlgorithm key)
     {
         public X509Certificate2 Certificate { get; } = certificate;
 
-        public ECDsa Key { get; } = key;
+        public AsymmetricAlgorithm Key { get; } = key;
 
         public string Pem => Certificate.ExportCertificatePem() + "\n";
     }
@@ -57,10 +61,90 @@ public sealed class WebpkiRulesTests
         public bool KeyIds { get; init; } = true;
 
         public DateTimeOffset? Until { get; init; }
+
+        /// <summary>Its version: 3, or 1 (which this writes with extensions all the same).</summary>
+        public int Version { get; init; } = 3;
+
+        /// <summary>Whether it has basicConstraints at all; with them, cA is <see cref="Authority"/> unless <see cref="Ca"/> says.</summary>
+        public bool Basic { get; init; } = true;
+
+        public bool? Ca { get; init; }
+
+        public int? PathLength { get; init; }
+
+        /// <summary>An extension marked critical besides the others, by its identifier.</summary>
+        public string? Critical { get; init; }
+
+        /// <summary>Its own key: of <see cref="Keys"/>.</summary>
+        public string Key { get; init; } = "p256";
+
+        /// <summary>How its issuer signs it: of <see cref="Algorithms"/>.</summary>
+        public string Signed { get; init; } = "ecdsa-sha256";
     }
 
     private static readonly Shape Leaf = new() { Usages = [ServerAuth] };
     private static readonly Shape Authority = new() { Authority = true };
+
+    private static readonly Dictionary<string, Func<AsymmetricAlgorithm>> Keys = new()
+    {
+        ["p256"] = () => ECDsa.Create(ECCurve.NamedCurves.nistP256),
+        ["p384"] = () => ECDsa.Create(ECCurve.NamedCurves.nistP384),
+        ["p521"] = () => ECDsa.Create(ECCurve.NamedCurves.nistP521),
+        ["rsa1024"] = () => RSA.Create(1024),
+        ["rsa2048"] = () => RSA.Create(2048),
+    };
+
+    private static Func<AsymmetricAlgorithm, byte[], byte[]> Ecdsa(HashAlgorithmName hash) =>
+        (key, data) => ((ECDsa)key).SignData(data, hash, DSASignatureFormat.Rfc3279DerSequence);
+
+    private static Func<AsymmetricAlgorithm, byte[], byte[]> Rsa(HashAlgorithmName hash, RSASignaturePadding padding) =>
+        (key, data) => ((RSA)key).SignData(data, hash, padding);
+
+    /// <summary>RSASSA-PSS with SHA-256, MGF1 with SHA-256 and a salt of 32, its hashes' parameters left out rather than NULL.</summary>
+    private static byte[] PssWithoutNulls()
+    {
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteObjectIdentifier("1.2.840.113549.1.1.10");
+            using (writer.PushSequence())
+            {
+                using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0)))
+                using (writer.PushSequence())
+                {
+                    writer.WriteObjectIdentifier("2.16.840.1.101.3.4.2.1");
+                }
+                using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 1)))
+                using (writer.PushSequence())
+                {
+                    writer.WriteObjectIdentifier("1.2.840.113549.1.1.8");
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteObjectIdentifier("2.16.840.1.101.3.4.2.1");
+                    }
+                }
+                using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 2)))
+                {
+                    writer.WriteInteger(32);
+                }
+            }
+        }
+        return writer.Encode();
+    }
+
+    /// <summary>How a certificate is signed: its AlgorithmIdentifier, as written, and the signature with the issuer's key.</summary>
+    private static readonly Dictionary<string, (byte[] Identifier, Func<AsymmetricAlgorithm, byte[], byte[]> Sign)> Algorithms = new()
+    {
+        ["ecdsa-sha256"] = (Convert.FromHexString("300a06082a8648ce3d040302"), Ecdsa(HashAlgorithmName.SHA256)),
+        ["ecdsa-sha384"] = (Convert.FromHexString("300a06082a8648ce3d040303"), Ecdsa(HashAlgorithmName.SHA384)),
+        ["ecdsa-sha512"] = (Convert.FromHexString("300a06082a8648ce3d040304"), Ecdsa(HashAlgorithmName.SHA512)),
+        ["ecdsa-sha1"] = (Convert.FromHexString("300906072a8648ce3d0401"), Ecdsa(HashAlgorithmName.SHA1)),
+        ["rsa-sha256"] = (Convert.FromHexString("300d06092a864886f70d01010b0500"), Rsa(HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)),
+        ["rsa-sha256-bare"] = (Convert.FromHexString("300b06092a864886f70d01010b"), Rsa(HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)),
+        ["rsa-sha1"] = (Convert.FromHexString("300d06092a864886f70d0101050500"), Rsa(HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1)),
+        ["pss-sha256"] = (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"), Rsa(HashAlgorithmName.SHA256, RSASignaturePadding.Pss)),
+        ["pss-sha256-bare"] = (PssWithoutNulls(), Rsa(HashAlgorithmName.SHA256, RSASignaturePadding.Pss)),
+    };
 
     /// <summary>
     /// A certificate with <paramref name="shape"/>, issued by
@@ -68,18 +152,23 @@ public sealed class WebpkiRulesTests
     /// </summary>
     private static Made Make(string subject, Shape shape, Made? issuer) => Make(subject, shape, issuer?.Certificate.SubjectName, issuer?.Key, issuer?.Certificate);
 
-    private static Made Make(string subject, Shape shape, X500DistinguishedName? issuerName, ECDsa? signer, X509Certificate2? issuer, Func<ECDsa, X509Extension>? authorityKeyId = null)
+    private static Made Make(string subject, Shape shape, X500DistinguishedName? issuerName, AsymmetricAlgorithm? signer, X509Certificate2? issuer, Func<AsymmetricAlgorithm, X509Extension>? authorityKeyId = null)
     {
-        var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var request = new CertificateRequest(subject, key, HashAlgorithmName.SHA256);
-        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(shape.Authority, false, 0, true));
-        request.CertificateExtensions.Add(new X509KeyUsageExtension(shape.Authority ? X509KeyUsageFlags.KeyCertSign : X509KeyUsageFlags.DigitalSignature, true));
+        AsymmetricAlgorithm key = Keys[shape.Key]();
+        var publicKey = new PublicKey(key);
+        var extensions = new List<X509Extension>();
+        if (shape.Basic)
+        {
+            bool ca = shape.Ca ?? shape.Authority;
+            extensions.Add(new X509BasicConstraintsExtension(ca, shape.PathLength is not null, shape.PathLength ?? 0, true));
+        }
+        extensions.Add(new X509KeyUsageExtension(shape.Authority ? X509KeyUsageFlags.KeyCertSign : X509KeyUsageFlags.DigitalSignature, true));
         if (!shape.Authority)
         {
             var names = new SubjectAlternativeNameBuilder();
             names.AddDnsName(Name);
             names.AddIpAddress(IPAddress.Loopback);
-            request.CertificateExtensions.Add(names.Build());
+            extensions.Add(names.Build());
         }
         if (shape.Usages is string[] usages)
         {
@@ -88,30 +177,77 @@ public sealed class WebpkiRulesTests
             {
                 oids.Add(new Oid(usage));
             }
-            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(oids, false));
+            extensions.Add(new X509EnhancedKeyUsageExtension(oids, false));
         }
         if (shape.Constraints is byte[] constraints)
         {
-            request.CertificateExtensions.Add(new X509Extension("2.5.29.30", constraints, true));
+            extensions.Add(new X509Extension("2.5.29.30", constraints, true));
+        }
+        if (shape.Critical is string critical)
+        {
+            // certificatePolicies of anyPolicy, or else a NULL.
+            extensions.Add(new X509Extension(critical, Convert.FromHexString(critical == Policies ? "300830060604551d2000" : "0500"), true));
         }
         if (shape.KeyIds)
         {
-            request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+            extensions.Add(new X509SubjectKeyIdentifierExtension(publicKey, false));
             if (authorityKeyId is not null)
             {
-                request.CertificateExtensions.Add(authorityKeyId(key));
+                extensions.Add(authorityKeyId(key));
             }
             else if (issuer is not null)
             {
-                request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, includeKeyIdentifier: true, includeIssuerAndSerial: false));
+                extensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(issuer, includeKeyIdentifier: true, includeIssuerAndSerial: false));
             }
         }
-        DateTimeOffset from = Now.AddDays(-2), until = shape.Until ?? Now.AddDays(30);
-        byte[] serial = BitConverter.GetBytes(Interlocked.Increment(ref s_serial) + 0x1000);
-        X509Certificate2 made = signer is null
-            ? request.Create(new X500DistinguishedName(subject), X509SignatureGenerator.CreateForECDsa(key), from, until, serial)
-            : request.Create(issuerName!, X509SignatureGenerator.CreateForECDsa(signer), from, until, serial);
-        return new Made(made, key);
+        (byte[] algorithm, Func<AsymmetricAlgorithm, byte[], byte[]> sign) = Algorithms[shape.Signed];
+        var name = new X500DistinguishedName(subject);
+        var tbs = new AsnWriter(AsnEncodingRules.DER);
+        using (tbs.PushSequence())
+        {
+            if (shape.Version == 3)
+            {
+                using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0)))
+                {
+                    tbs.WriteInteger(2);
+                }
+            }
+            tbs.WriteInteger(Interlocked.Increment(ref s_serial) + 0x1000);
+            tbs.WriteEncodedValue(algorithm);
+            tbs.WriteEncodedValue((issuerName ?? name).RawData);
+            using (tbs.PushSequence())
+            {
+                tbs.WriteUtcTime(Now.AddDays(-2));
+                tbs.WriteUtcTime(shape.Until ?? Now.AddDays(30));
+            }
+            tbs.WriteEncodedValue(name.RawData);
+            tbs.WriteEncodedValue(publicKey.ExportSubjectPublicKeyInfo());
+            using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 3)))
+            using (tbs.PushSequence())
+            {
+                foreach (X509Extension extension in extensions)
+                {
+                    using (tbs.PushSequence())
+                    {
+                        tbs.WriteObjectIdentifier(extension.Oid!.Value!);
+                        if (extension.Critical)
+                        {
+                            tbs.WriteBoolean(true);
+                        }
+                        tbs.WriteOctetString(extension.RawData);
+                    }
+                }
+            }
+        }
+        byte[] signed = tbs.Encode();
+        var whole = new AsnWriter(AsnEncodingRules.DER);
+        using (whole.PushSequence())
+        {
+            whole.WriteEncodedValue(signed);
+            whole.WriteEncodedValue(algorithm);
+            whole.WriteBitString(sign(signer ?? key, signed));
+        }
+        return new Made(new X509Certificate2(whole.Encode()), key);
     }
 
     /// <summary>nameConstraints that permit these DNS names and addresses (each with its mask) alone.</summary>
@@ -238,7 +374,7 @@ public sealed class WebpkiRulesTests
     {
         Made other = Make("CN=other", Authority, null);
         var impostor = new X500DistinguishedName("CN=impostor");
-        Func<ECDsa, X509Extension>? authorityKeyId = identifiers switch
+        Func<AsymmetricAlgorithm, X509Extension>? authorityKeyId = identifiers switch
         {
             // Its own key named as its issuer's, with another's serial.
             "serial" => key => X509AuthorityKeyIdentifierExtension.Create(
@@ -314,5 +450,171 @@ public sealed class WebpkiRulesTests
         Made middle = Make("CN=middle", Authority with { Constraints = constraints }, root);
         Made leaf = Make("CN=leaf", Leaf, middle);
         await CheckAsync([leaf, middle], accepted: [[root], [middle]], refused: []);
+    }
+
+    // 6b-10. The rules webpki holds each certificate below the authority
+    // to (the server's own, each intermediate, and one alone in tls_ca,
+    // which is its own authority): its own nameConstraints alone; serverAuth
+    // itself, and no Server Gated Cryptography in its place; the
+    // signatures and keys the Rust client takes; basicConstraints, its
+    // path length and version 3; no critical extension it does not know.
+    // The authority itself is not asked them. The server itself will not
+    // serve a certificate of its own that is not version 3, marks an
+    // extension critical that webpki does not know, or has a key it
+    // cannot sign with: an intermediate stands for it in those rows.
+    [Theory]
+    [InlineData("lone-constrained")]
+    [InlineData("leaf-ms-sgc")]
+    [InlineData("leaf-ns-sgc")]
+    [InlineData("middle-ms-sgc")]
+    [InlineData("lone-ms-sgc")]
+    [InlineData("leaf-ecdsa-sha1")]
+    [InlineData("leaf-ecdsa-sha512")]
+    [InlineData("leaf-rsa-sha1")]
+    [InlineData("leaf-pss-bare")]
+    [InlineData("middle-ecdsa-sha512")]
+    [InlineData("lone-ecdsa-sha512")]
+    [InlineData("root-rsa1024")]
+    [InlineData("root-p521")]
+    [InlineData("taken-pss-p384-sha256")]
+    [InlineData("taken-p256-sha384")]
+    [InlineData("taken-rsa-bare")]
+    [InlineData("taken-lone-rsa-bare")]
+    [InlineData("leaf-ca")]
+    [InlineData("lone-ca")]
+    [InlineData("middle-no-basic")]
+    [InlineData("middle-v1")]
+    [InlineData("path-length")]
+    [InlineData("taken-path-length")]
+    [InlineData("middle-critical")]
+    [InlineData("taken-root-critical")]
+    public async Task EachCertificateBelowTheAuthorityKeepsWebpkisRules(string row)
+    {
+        Made root = Make("CN=root", Authority, null);
+        Made rsa = Make("CN=root", Authority with { Key = "rsa2048", Signed = "rsa-sha256" }, null);
+        Made Lone(Shape shape) => Make("CN=self", shape, null);
+        Made LeafOf(Made issuer, Shape shape) => Make("CN=leaf", shape, issuer);
+        Task Refused(Made[] served, Made authority) => CheckAsync(served, accepted: [], refused: [[authority]]);
+        Task Accepted(Made[] served, Made authority) => CheckAsync(served, accepted: [[authority]], refused: []);
+        Made middle;
+        switch (row)
+        {
+            case "lone-constrained":
+                Made constrained = Lone(Leaf with { Constraints = Permitted([".example.test"], []) });
+                await Refused([constrained], constrained);
+                break;
+            case "leaf-ms-sgc":
+                await Refused([LeafOf(root, Leaf with { Usages = [MsSgc] })], root);
+                break;
+            case "leaf-ns-sgc":
+                await Refused([LeafOf(root, Leaf with { Usages = [NsSgc] })], root);
+                break;
+            case "middle-ms-sgc":
+                middle = Make("CN=middle", Authority with { Usages = [MsSgc] }, root);
+                await Refused([LeafOf(middle, Leaf), middle], root);
+                break;
+            case "lone-ms-sgc":
+                Made sgc = Lone(Leaf with { Usages = [MsSgc] });
+                await Refused([sgc], sgc);
+                break;
+            case "leaf-ecdsa-sha1":
+                await Refused([LeafOf(root, Leaf with { Signed = "ecdsa-sha1" })], root);
+                break;
+            case "leaf-ecdsa-sha512":
+                await Refused([LeafOf(root, Leaf with { Signed = "ecdsa-sha512" })], root);
+                break;
+            case "leaf-rsa-sha1":
+                await Refused([LeafOf(rsa, Leaf with { Signed = "rsa-sha1" })], rsa);
+                break;
+            case "leaf-pss-bare":
+                await Refused([LeafOf(rsa, Leaf with { Signed = "pss-sha256-bare" })], rsa);
+                break;
+            case "middle-ecdsa-sha512":
+                middle = Make("CN=middle", Authority with { Signed = "ecdsa-sha512" }, root);
+                // The authority is the first of the file above the server's
+                // certificate: the intermediate, beside the root too.
+                await CheckAsync([LeafOf(middle, Leaf), middle], accepted: [[middle], [root, middle]], refused: [[root]]);
+                break;
+            case "lone-ecdsa-sha512":
+                Made sha512 = Lone(Leaf with { Signed = "ecdsa-sha512" });
+                await Refused([sha512], sha512);
+                break;
+            case "root-rsa1024":
+                Made small = Make("CN=root", Authority with { Key = "rsa1024", Signed = "rsa-sha256" }, null);
+                await Refused([LeafOf(small, Leaf with { Signed = "rsa-sha256" })], small);
+                break;
+            case "root-p521":
+                Made p521 = Make("CN=root", Authority with { Key = "p521", Signed = "ecdsa-sha512" }, null);
+                await Refused([LeafOf(p521, Leaf with { Signed = "ecdsa-sha384" })], p521);
+                break;
+            case "taken-pss-p384-sha256":
+                middle = Make("CN=middle", Authority with { Key = "p384", Signed = "pss-sha256" }, rsa);
+                await Accepted([LeafOf(middle, Leaf), middle], rsa);
+                break;
+            case "taken-p256-sha384":
+                await Accepted([LeafOf(root, Leaf with { Signed = "ecdsa-sha384" })], root);
+                break;
+            case "taken-rsa-bare":
+                await Accepted([LeafOf(rsa, Leaf with { Signed = "rsa-sha256-bare" })], rsa);
+                break;
+            case "taken-lone-rsa-bare":
+                Made bare = Lone(Leaf with { Key = "rsa2048", Signed = "rsa-sha256-bare" });
+                await Accepted([bare], bare);
+                break;
+            case "leaf-ca":
+                await Refused([LeafOf(root, Leaf with { Ca = true })], root);
+                break;
+            case "lone-ca":
+                Made ca = Lone(Leaf with { Ca = true });
+                await Refused([ca], ca);
+                break;
+            case "middle-no-basic":
+                middle = Make("CN=middle", Authority with { Basic = false }, root);
+                await Refused([LeafOf(middle, Leaf), middle], root);
+                break;
+            case "middle-v1":
+                middle = Make("CN=middle", Authority with { Version = 1 }, root);
+                await Refused([LeafOf(middle, Leaf), middle], root);
+                break;
+            case "path-length":
+            case "taken-path-length":
+                Made upper = Make("CN=upper", Authority with { PathLength = row == "path-length" ? 0 : 1 }, root);
+                Made lower = Make("CN=lower", Authority, upper);
+                Made[] served = [LeafOf(lower, Leaf), lower, upper];
+                await (row == "path-length" ? Refused(served, root) : Accepted(served, root));
+                break;
+            case "middle-critical":
+                middle = Make("CN=middle", Authority with { Critical = Policies }, root);
+                await Refused([LeafOf(middle, Leaf), middle], root);
+                break;
+            case "taken-root-critical":
+                Made policies = Make("CN=root", Authority with { Critical = Policies }, null);
+                await Accepted([LeafOf(policies, Leaf)], policies);
+                break;
+            default:
+                throw new ArgumentException(row);
+        }
+    }
+
+    // With the system's authorities (tls=on) the same rules are kept: the
+    // chain is built here against a root the system would trust, since a
+    // test cannot add one to it.
+    [Fact]
+    public void WithTheSystemsAuthoritiesTheSameRulesAreKept()
+    {
+        Made root = Make("CN=root", Authority, null);
+        var context = new TlsContext(new Tls());
+        bool Trusted(Made leaf)
+        {
+            using var chain = new X509Chain();
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.CustomTrustStore.Add(root.Certificate);
+            Assert.True(chain.Build(leaf.Certificate));
+            return context.Trusted(chain, SslPolicyErrors.None);
+        }
+        Assert.True(Trusted(Make("CN=leaf", Leaf, root)));
+        Assert.False(Trusted(Make("CN=leaf", Leaf with { Signed = "ecdsa-sha512" }, root)));
+        Assert.False(Trusted(Make("CN=leaf", Leaf with { Ca = true }, root)));
     }
 }

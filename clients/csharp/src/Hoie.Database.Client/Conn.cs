@@ -750,7 +750,8 @@ internal sealed class TlsContext
     /// is trusted as the issuer of a certificate of the chain: an
     /// intermediate authority by itself, without the root above it, and
     /// the server's own certificate only where it issued itself (which the
-    /// system verifies as it verifies any root).
+    /// system verifies as it verifies any root). Either way, each
+    /// certificate below the authority keeps <see cref="KeepsWebpkisRules"/>.
     /// </summary>
     internal bool Trusted(X509Chain chain, SslPolicyErrors errors)
     {
@@ -759,24 +760,31 @@ internal sealed class TlsContext
             return false;
         }
         bool verified = (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0;
-        if (_authorities is null)
-        {
-            return verified;
-        }
         int count = chain.ChainElements.Count;
         if (count == 0)
         {
             return false;
         }
-        X509Certificate2 top = chain.ChainElements[count - 1].Certificate;
-        if (!_authorities.Any(authority => top.RawData.AsSpan().SequenceEqual(authority)))
+        if (_authorities is null)
+        {
+            return verified && KeepsWebpkisRules(chain.ChainElements, count - 1);
+        }
+        bool Given(int at) => _authorities.Any(authority => chain.ChainElements[at].Certificate.RawData.AsSpan().SequenceEqual(authority));
+        if (!Given(count - 1))
         {
             return false;
         }
         // The server's certificate by itself is its own authority only if
         // it signed itself: the system takes one that only names itself as
         // its issuer, as webpki does not.
-        if (count == 1 && !SignedBySelf(top))
+        if (count == 1 && !SignedBySelf(chain.ChainElements[0].Certificate))
+        {
+            return false;
+        }
+        // The authority is the first of the file above the server's
+        // certificate, as webpki looks for one before going on up.
+        int anchor = count == 1 ? 0 : Enumerable.Range(1, count - 1).First(Given);
+        if (!KeepsWebpkisRules(chain.ChainElements, anchor))
         {
             return false;
         }
@@ -787,57 +795,182 @@ internal sealed class TlsContext
     }
 
     /// <summary>
-    /// The signature algorithms the Rust client takes (rustls with ring),
-    /// each as webpki knows it: its AlgorithmIdentifier, byte for byte, with
-    /// the hash and, for RSA, the padding. Ed25519, which it takes too, is
-    /// left out, since this cannot check it.
+    /// The signature algorithms the Rust client takes, rustls's with ring
+    /// (its <c>SUPPORTED_SIG_ALGS</c>), each as webpki knows it: its
+    /// AlgorithmIdentifier, byte for byte, with the hash and, for RSA, the
+    /// padding. ECDSA with SHA-256 or SHA-384 (of a P-256 or P-384 key
+    /// alike), Ed25519, RSA-PSS with SHA-256, SHA-384 or SHA-512, and
+    /// PKCS#1 with them, its parameters NULL or left out. Ed25519 has no
+    /// hash: this cannot check its signatures itself, the system can.
     /// </summary>
-    private static readonly (byte[] Identifier, HashAlgorithmName Hash, RSASignaturePadding? Padding)[] s_signatures =
+    private static readonly (byte[] Identifier, HashAlgorithmName? Hash, RSASignaturePadding? Padding)[] s_signatures =
     [
         (Convert.FromHexString("300a06082a8648ce3d040302"), HashAlgorithmName.SHA256, null),
         (Convert.FromHexString("300a06082a8648ce3d040303"), HashAlgorithmName.SHA384, null),
+        (Convert.FromHexString("300506032b6570"), null, null),
         (Convert.FromHexString("300d06092a864886f70d01010b0500"), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1),
         (Convert.FromHexString("300d06092a864886f70d01010c0500"), HashAlgorithmName.SHA384, RSASignaturePadding.Pkcs1),
         (Convert.FromHexString("300d06092a864886f70d01010d0500"), HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("300b06092a864886f70d01010b"), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("300b06092a864886f70d01010c"), HashAlgorithmName.SHA384, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("300b06092a864886f70d01010d"), HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1),
         (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"), HashAlgorithmName.SHA256, RSASignaturePadding.Pss),
         (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130"), HashAlgorithmName.SHA384, RSASignaturePadding.Pss),
         (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140"), HashAlgorithmName.SHA512, RSASignaturePadding.Pss),
     ];
 
     /// <summary>
+    /// The keys the Rust client verifies signatures with, by their
+    /// AlgorithmIdentifier: RSA (of 2048 to 8192 bits), EC on P-256 or
+    /// P-384, and Ed25519.
+    /// </summary>
+    private static readonly byte[][] s_keys =
+    [
+        Convert.FromHexString("300d06092a864886f70d0101010500"),
+        Convert.FromHexString("301306072a8648ce3d020106082a8648ce3d030107"),
+        Convert.FromHexString("301006072a8648ce3d020106052b81040022"),
+        Convert.FromHexString("300506032b6570"),
+    ];
+
+    /// <summary>
+    /// The extensions webpki knows, which alone may be critical: keyUsage,
+    /// subjectAltName, basicConstraints, nameConstraints,
+    /// cRLDistributionPoints, extendedKeyUsage, and the list of signed
+    /// certificate timestamps.
+    /// </summary>
+    private static readonly HashSet<string> s_known = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2.5.29.31", "2.5.29.37", "1.3.6.1.4.1.11129.2.4.2"];
+
+    /// <summary>A certificate's parts: what is signed, how, and the signature.</summary>
+    private static (ReadOnlyMemory<byte> Signed, ReadOnlyMemory<byte> Algorithm, byte[] Signature) Parts(X509Certificate2 certificate)
+    {
+        var whole = new AsnReader(certificate.RawData, AsnEncodingRules.DER);
+        AsnReader parts = whole.ReadSequence();
+        whole.ThrowIfNotEmpty();
+        ReadOnlyMemory<byte> signed = parts.ReadEncodedValue();
+        ReadOnlyMemory<byte> algorithm = parts.ReadEncodedValue();
+        byte[] signature = parts.ReadBitString(out int unused);
+        parts.ThrowIfNotEmpty();
+        if (unused != 0)
+        {
+            throw new AsnContentException();
+        }
+        return (signed, algorithm, signature);
+    }
+
+    /// <summary>
     /// Whether a certificate's signature is made by its own key, with an
     /// algorithm of <see cref="s_signatures"/>. One whose signature this
-    /// cannot check, Ed25519 among them, is taken as not: refused, where
-    /// the Rust client might take it.
+    /// cannot check, Ed25519's, is taken as not: refused, where the Rust
+    /// client might take it.
     /// </summary>
     internal static bool SignedBySelf(X509Certificate2 certificate)
     {
         try
         {
-            var whole = new AsnReader(certificate.RawData, AsnEncodingRules.DER);
-            AsnReader parts = whole.ReadSequence();
-            whole.ThrowIfNotEmpty();
-            ReadOnlyMemory<byte> signed = parts.ReadEncodedValue();
-            ReadOnlyMemory<byte> algorithm = parts.ReadEncodedValue();
-            byte[] signature = parts.ReadBitString(out int unused);
-            parts.ThrowIfNotEmpty();
-            foreach ((byte[] identifier, HashAlgorithmName hash, RSASignaturePadding? padding) in s_signatures)
+            (ReadOnlyMemory<byte> signed, ReadOnlyMemory<byte> algorithm, byte[] signature) = Parts(certificate);
+            foreach ((byte[] identifier, HashAlgorithmName? hash, RSASignaturePadding? padding) in s_signatures)
             {
-                if (unused != 0 || !algorithm.Span.SequenceEqual(identifier))
+                if (hash is null || !algorithm.Span.SequenceEqual(identifier))
                 {
                     continue;
                 }
                 if (padding is null)
                 {
                     using ECDsa? key = certificate.GetECDsaPublicKey();
-                    return key is not null && key.VerifyData(signed.Span, signature, hash, DSASignatureFormat.Rfc3279DerSequence);
+                    return key is not null && key.VerifyData(signed.Span, signature, hash.Value, DSASignatureFormat.Rfc3279DerSequence);
                 }
                 using RSA? rsa = certificate.GetRSAPublicKey();
-                return rsa is not null && rsa.VerifyData(signed.Span, signature, hash, padding);
+                return rsa is not null && rsa.VerifyData(signed.Span, signature, hash.Value, padding);
             }
             return false;
         }
         catch (Exception e) when (e is AsnContentException or CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// What webpki asks of a chain besides what any verifier does, kept here
+    /// whatever the system's verifier keeps. The chain runs from the
+    /// server's certificate to <paramref name="anchor"/>, its authority,
+    /// which is the server's own where it is alone. Each key of them must be
+    /// one of <see cref="s_keys"/>, and each certificate below the authority
+    /// (the server's own also where it is alone) be version 3; be signed by
+    /// an algorithm of <see cref="s_signatures"/>; mark no extension
+    /// critical but those of <see cref="s_known"/>; say it is an authority
+    /// if and only if it is one; and, where it says what it is for, say
+    /// serverAuth itself (Server Gated Cryptography is not that). Path
+    /// lengths every verifier keeps. A certificate alone
+    /// is held to its own nameConstraints, which the system does not keep:
+    /// it carries none.
+    /// </summary>
+    internal static bool KeepsWebpkisRules(X509ChainElementCollection chain, int anchor)
+    {
+        try
+        {
+            for (int at = 0; at <= anchor; at++)
+            {
+                X509Certificate2 certificate = chain[at].Certificate;
+                var key = new AsnReader(certificate.PublicKey.ExportSubjectPublicKeyInfo(), AsnEncodingRules.DER).ReadSequence().ReadEncodedValue();
+                if (!s_keys.Any(taken => key.Span.SequenceEqual(taken)))
+                {
+                    return false;
+                }
+                if (key.Span.SequenceEqual(s_keys[0]))
+                {
+                    using RSA? rsa = certificate.GetRSAPublicKey();
+                    if (rsa is null || rsa.KeySize is < 2048 or > 8192)
+                    {
+                        return false;
+                    }
+                }
+                if (at == anchor && anchor > 0)
+                {
+                    break;
+                }
+                ReadOnlyMemory<byte> algorithm = Parts(certificate).Algorithm;
+                if (certificate.Version != 3 || !s_signatures.Any(signature => algorithm.Span.SequenceEqual(signature.Identifier)))
+                {
+                    return false;
+                }
+                bool authority = false;
+                foreach (X509Extension extension in certificate.Extensions)
+                {
+                    switch (extension.Oid?.Value)
+                    {
+                        case "2.5.29.19":
+                            authority = ((X509BasicConstraintsExtension)extension).CertificateAuthority;
+                            break;
+                        // The system's verifier here takes Server Gated
+                        // Cryptography for serverAuth no more than webpki,
+                        // but Apple's SSL policy does.
+                        case "2.5.29.37":
+                            if (!((X509EnhancedKeyUsageExtension)extension).EnhancedKeyUsages.Cast<Oid>().Any(usage => usage.Value == "1.3.6.1.5.5.7.3.1"))
+                            {
+                                return false;
+                            }
+                            break;
+                        case "2.5.29.30" when anchor == 0:
+                            return false;
+                        case string known when s_known.Contains(known):
+                            break;
+                        default:
+                            if (extension.Critical)
+                            {
+                                return false;
+                            }
+                            break;
+                    }
+                }
+                if (authority != (at > 0))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception e) when (e is AsnContentException or CryptographicException or InvalidCastException)
         {
             return false;
         }
