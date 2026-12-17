@@ -294,7 +294,10 @@ Files and names are read as the Rust client reads them: only the
 `CERTIFICATE` blocks of a PEM file count (a key beside them is passed
 over); each certificate of `tls_ca` is trusted as the issuer of one in
 the server's chain, so an intermediate authority alone will do, and the
-server's own certificate only if it issued itself; and the name is
+server's own certificate only if it signed itself with its own key, its
+dates and its extendedKeyUsage still asked; the server's certificate and
+each intermediate, where they say what they are for, must say serverAuth;
+the authorities' nameConstraints are kept; and the name is
 looked for among the certificate's subjectAltName names and addresses
 alone, never its common name, without regard to case, with `*` only as
 a whole leftmost label standing for exactly one. A client that asks for TLS always verifies the
@@ -473,7 +476,10 @@ dotnet test
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls` (an intermediate authority, a certificate
   named only by its common name, a partial wildcard), and connecting as
-  a role. `Server.cs` starts each server on a port of its own. The
+  a role. `WebpkiRulesTests.cs`: webpki's rules for a chain (whose
+  certificate is an authority, what each is for, nameConstraints), each
+  against a server serving certificates the test makes.
+  `Server.cs` starts each server on a port of its own. The
   server is `target/debug/database`, or the file `DATABASE_BIN` names;
   without the first these tests are skipped, and they fail if
   `DATABASE_BIN` names a file that is not there. With

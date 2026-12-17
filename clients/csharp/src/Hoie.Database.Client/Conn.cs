@@ -3,6 +3,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Formats.Asn1;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -666,7 +667,13 @@ internal sealed class TlsContext
         return name;
     }
 
-    /// <summary>A string quoted and escaped as Rust's <c>{:?}</c> writes one.</summary>
+    /// <summary>
+    /// A string quoted and escaped as Rust's <c>{:?}</c> writes one: what
+    /// it calls unprintable (controls, formats, private use, unassigned,
+    /// separators but the space) and the marks that extend the character
+    /// before them, as <c>\u{...}</c>. Characters assigned in a Unicode
+    /// newer than this runtime's are escaped as unassigned.
+    /// </summary>
     internal static string Debugged(string text)
     {
         var quoted = new StringBuilder("\"");
@@ -680,12 +687,34 @@ internal sealed class TlsContext
                 '\r' => "\\r",
                 '\t' => "\\t",
                 0 => "\\0",
-                _ when Rune.IsControl(rune) => $"\\u{{{rune.Value:x}}}",
+                _ when Escaped(rune) => $"\\u{{{rune.Value:x}}}",
                 _ => rune.ToString(),
             });
         }
         return quoted.Append('"').ToString();
     }
+
+    /// <summary>
+    /// The marks Unicode says extend the character before them that are
+    /// neither nonspacing nor enclosing: Rust escapes them with those.
+    /// </summary>
+    private static readonly HashSet<int> s_extending = (
+        "9BE 9D7 B3E B57 BBE BD7 CC0 CC2 CC7 CC8 CCA CCB CD5 CD6 D3E D57 DCF DDF 1715 1734 1B35 " +
+        "1B3B 1B3D 1B43 1B44 1BAA 1BF2 1BF3 302E 302F A953 A9C0 FF9E FF9F 111C0 11235 1133E 1134D " +
+        "11357 114B0 114BD 115AF 116B6 11930 1193D 11F41 16FF0 16FF1 1D165 1D166 1D16D 1D16E " +
+        "1D16F 1D170 1D171 1D172")
+        .Split(' ')
+        .Select(hex => int.Parse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture))
+        .ToHashSet();
+
+    private static bool Escaped(Rune rune) => Rune.GetUnicodeCategory(rune) switch
+    {
+        UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.PrivateUse
+            or UnicodeCategory.OtherNotAssigned or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+            or UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark => true,
+        UnicodeCategory.SpaceSeparator => rune.Value != ' ',
+        _ => s_extending.Contains(rune.Value),
+    };
 
     public SslClientAuthenticationOptions Options(string name)
     {
@@ -744,10 +773,74 @@ internal sealed class TlsContext
         {
             return false;
         }
+        // The server's certificate by itself is its own authority only if
+        // it signed itself: the system takes one that only names itself as
+        // its issuer, as webpki does not.
+        if (count == 1 && !SignedBySelf(top))
+        {
+            return false;
+        }
         // A chain that ends at an authority of the file that did not issue
         // itself is one the system calls partial: the only fault taken, and
         // only above the server's own certificate, which is no authority.
         return verified || (count > 1 && chain.ChainStatus.All(status => status.Status is X509ChainStatusFlags.NoError or X509ChainStatusFlags.PartialChain));
+    }
+
+    /// <summary>
+    /// The signature algorithms the Rust client takes (rustls with ring),
+    /// each as webpki knows it: its AlgorithmIdentifier, byte for byte, with
+    /// the hash and, for RSA, the padding. Ed25519, which it takes too, is
+    /// left out, since this cannot check it.
+    /// </summary>
+    private static readonly (byte[] Identifier, HashAlgorithmName Hash, RSASignaturePadding? Padding)[] s_signatures =
+    [
+        (Convert.FromHexString("300a06082a8648ce3d040302"), HashAlgorithmName.SHA256, null),
+        (Convert.FromHexString("300a06082a8648ce3d040303"), HashAlgorithmName.SHA384, null),
+        (Convert.FromHexString("300d06092a864886f70d01010b0500"), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("300d06092a864886f70d01010c0500"), HashAlgorithmName.SHA384, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("300d06092a864886f70d01010d0500"), HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1),
+        (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"), HashAlgorithmName.SHA256, RSASignaturePadding.Pss),
+        (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130"), HashAlgorithmName.SHA384, RSASignaturePadding.Pss),
+        (Convert.FromHexString("304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140"), HashAlgorithmName.SHA512, RSASignaturePadding.Pss),
+    ];
+
+    /// <summary>
+    /// Whether a certificate's signature is made by its own key, with an
+    /// algorithm of <see cref="s_signatures"/>. One whose signature this
+    /// cannot check, Ed25519 among them, is taken as not: refused, where
+    /// the Rust client might take it.
+    /// </summary>
+    internal static bool SignedBySelf(X509Certificate2 certificate)
+    {
+        try
+        {
+            var whole = new AsnReader(certificate.RawData, AsnEncodingRules.DER);
+            AsnReader parts = whole.ReadSequence();
+            whole.ThrowIfNotEmpty();
+            ReadOnlyMemory<byte> signed = parts.ReadEncodedValue();
+            ReadOnlyMemory<byte> algorithm = parts.ReadEncodedValue();
+            byte[] signature = parts.ReadBitString(out int unused);
+            parts.ThrowIfNotEmpty();
+            foreach ((byte[] identifier, HashAlgorithmName hash, RSASignaturePadding? padding) in s_signatures)
+            {
+                if (unused != 0 || !algorithm.Span.SequenceEqual(identifier))
+                {
+                    continue;
+                }
+                if (padding is null)
+                {
+                    using ECDsa? key = certificate.GetECDsaPublicKey();
+                    return key is not null && key.VerifyData(signed.Span, signature, hash, DSASignatureFormat.Rfc3279DerSequence);
+                }
+                using RSA? rsa = certificate.GetRSAPublicKey();
+                return rsa is not null && rsa.VerifyData(signed.Span, signature, hash, padding);
+            }
+            return false;
+        }
+        catch (Exception e) when (e is AsnContentException or CryptographicException)
+        {
+            return false;
+        }
     }
 }
 
@@ -792,11 +885,15 @@ internal static class CertificateNames
 
     /// <summary>
     /// An address, written as the Rust client reads one: four decimal
-    /// numbers without leading zeros, or an IPv6 address. Anything else
-    /// is a name.
+    /// numbers without leading zeros, or an IPv6 address, bare (no
+    /// brackets, port or zone). Anything else is a name.
     /// </summary>
     internal static IPAddress? Address(string name)
     {
+        if (name.AsSpan().IndexOfAny("[]%") >= 0)
+        {
+            return null;
+        }
         if (name.Contains(':', StringComparison.Ordinal))
         {
             return IPAddress.TryParse(name, out IPAddress? v6) && v6.AddressFamily == AddressFamily.InterNetworkV6 && v6.ScopeId == 0 ? v6 : null;
@@ -836,9 +933,10 @@ internal static class CertificateNames
     /// <summary>
     /// A DNS name as webpki takes one: labels of letters, digits, hyphens
     /// and underscores, none empty or longer than 63, none starting or
-    /// ending with a hyphen, the last not all digits; a wildcard only as a
-    /// whole first label with two more after it. A final dot is taken in
-    /// the name asked for, and a presented name that has one is for none.
+    /// ending with a hyphen, the last not a number (all digits, or 0x and
+    /// hexadecimal digits); a wildcard only as a whole first label with two
+    /// more after it. A final dot is taken in the name asked for, and a
+    /// presented name that has one is for none.
     /// </summary>
     internal static bool Valid(string name, bool wildcard)
     {
@@ -864,7 +962,8 @@ internal static class CertificateNames
                 return false;
             }
         }
-        return !labels[^1].All(char.IsAsciiDigit);
+        string last = labels[^1];
+        return !last.All(char.IsAsciiDigit) && !(last.Length >= 2 && last[0] == '0' && last[1] is 'x' or 'X' && last[2..].All(char.IsAsciiHexDigit));
     }
 }
 

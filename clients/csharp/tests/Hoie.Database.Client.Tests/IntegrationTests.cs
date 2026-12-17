@@ -1585,10 +1585,142 @@ public sealed class TlsReadingTests
     {
         Assert.Equal(System.Net.IPAddress.Loopback, CertificateNames.Address("127.0.0.1"));
         Assert.Equal(System.Net.IPAddress.IPv6Loopback, CertificateNames.Address("::1"));
-        foreach (string name in new[] { "1", "127.1", "01.2.3.4", "1.2.3.256", "database.test", "1.2.3.4.5", "fe80::1%2" })
+        foreach (string name in new[] { "1", "127.1", "01.2.3.4", "1.2.3.256", "database.test", "1.2.3.4.5", "fe80::1%2", "::1%0", "[::1]", "[::1]:80" })
         {
             Assert.Null(CertificateNames.Address(name));
         }
+    }
+
+    // What rustls-pki-types' ServerName::try_from takes, as the name a
+    // certificate must be for: a last label that is a number, decimal or
+    // 0x and hexadecimal digits, is none, nor is an address in brackets,
+    // with a port or with a zone.
+    [Theory]
+    [InlineData("0x1f", false)]
+    [InlineData("db.0xab", false)]
+    [InlineData("a.0X", false)]
+    [InlineData("0x", false)]
+    [InlineData("0X1F", false)]
+    [InlineData("0x7f000001", false)]
+    [InlineData("example.0x1f.", false)]
+    [InlineData("a.1", false)]
+    [InlineData("[::1]", false)]
+    [InlineData("[::1]:80", false)]
+    [InlineData("::1%0", false)]
+    [InlineData("fe80::1%2", false)]
+    [InlineData("0xg", true)]
+    [InlineData("a.0xg", true)]
+    [InlineData("example.0x1g", true)]
+    [InlineData("example.00x1", true)]
+    [InlineData("0x1f.example", true)]
+    [InlineData("0x.a", true)]
+    [InlineData("::1", true)]
+    [InlineData("1.2.3.4", true)]
+    [InlineData("localhost", true)]
+    public void ANameIsOneACertificateCanBeForAsRustlsReadsIt(string name, bool taken)
+    {
+        var context = new TlsContext(new Tls(Name: name));
+        if (taken)
+        {
+            Assert.Equal(name, context.NameFor("unused"));
+        }
+        else
+        {
+            var e = Assert.Throws<DbException>(() => context.NameFor("unused"));
+            Assert.Equal($"TLS cannot be set up: \"{name}\" is not a name a certificate can be for", e.Message);
+        }
+    }
+
+    // Its own issuer means signed by its own key, with an algorithm the
+    // Rust client takes: a certificate named as its own issuer and signed
+    // by another key is not, nor is one signed by an algorithm it does not
+    // take.
+    [Fact]
+    public void ACertificateSignedByItselfIsToldFromOneOnlyNamedSo()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var name = new X500DistinguishedName("CN=self");
+        using ECDsa ec = ECDsa.Create(ECCurve.NamedCurves.nistP256), otherEc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using RSA rsa = RSA.Create(2048), otherRsa = RSA.Create(2048);
+        X509Certificate2 Made(CertificateRequest request, X509SignatureGenerator signer) => request.Create(name, signer, now.AddDays(-1), now.AddDays(1), [1]);
+        foreach (HashAlgorithmName hash in new[] { HashAlgorithmName.SHA256, HashAlgorithmName.SHA384 })
+        {
+            using X509Certificate2 self = Made(new CertificateRequest(name, ec, hash), X509SignatureGenerator.CreateForECDsa(ec));
+            Assert.True(TlsContext.SignedBySelf(self));
+            using X509Certificate2 other = Made(new CertificateRequest(name, ec, hash), X509SignatureGenerator.CreateForECDsa(otherEc));
+            Assert.False(TlsContext.SignedBySelf(other));
+        }
+        // ECDSA with SHA-512 is not among them.
+        using (X509Certificate2 sha512 = Made(new CertificateRequest(name, ec, HashAlgorithmName.SHA512), X509SignatureGenerator.CreateForECDsa(ec)))
+        {
+            Assert.False(TlsContext.SignedBySelf(sha512));
+        }
+        foreach (HashAlgorithmName hash in new[] { HashAlgorithmName.SHA256, HashAlgorithmName.SHA384, HashAlgorithmName.SHA512 })
+        {
+            var request = new CertificateRequest(name, rsa, hash, RSASignaturePadding.Pkcs1);
+            using X509Certificate2 self = Made(request, X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pkcs1));
+            Assert.True(TlsContext.SignedBySelf(self), $"PKCS#1 {hash}");
+            using X509Certificate2 other = Made(request, X509SignatureGenerator.CreateForRSA(otherRsa, RSASignaturePadding.Pkcs1));
+            Assert.False(TlsContext.SignedBySelf(other), $"PKCS#1 {hash}");
+            // PSS with its parameters as webpki knows them; .NET's own
+            // leave out the NULL of each hash, which webpki does not take.
+            request = new CertificateRequest(name, rsa, hash, RSASignaturePadding.Pss);
+            using X509Certificate2 pss = Made(request, new WebpkiPss(rsa, hash));
+            Assert.True(TlsContext.SignedBySelf(pss), $"PSS {hash}");
+            using X509Certificate2 pssOther = Made(request, new WebpkiPss(otherRsa, hash));
+            Assert.False(TlsContext.SignedBySelf(pssOther), $"PSS {hash}");
+            using X509Certificate2 dotnet = Made(request, X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pss));
+            Assert.False(TlsContext.SignedBySelf(dotnet), $".NET's PSS {hash}");
+        }
+    }
+
+    /// <summary>RSA-PSS signatures, with the AlgorithmIdentifier webpki compares a certificate's with.</summary>
+    private sealed class WebpkiPss(RSA key, HashAlgorithmName hash) : X509SignatureGenerator
+    {
+        public override byte[] GetSignatureAlgorithmIdentifier(HashAlgorithmName hashAlgorithm)
+        {
+            (string oid, int length) = hash.Name switch
+            {
+                "SHA256" => ("2.16.840.1.101.3.4.2.1", 32),
+                "SHA384" => ("2.16.840.1.101.3.4.2.2", 48),
+                _ => ("2.16.840.1.101.3.4.2.3", 64),
+            };
+            void Hash(System.Formats.Asn1.AsnWriter writer)
+            {
+                using (writer.PushSequence())
+                {
+                    writer.WriteObjectIdentifier(oid);
+                    writer.WriteNull();
+                }
+            }
+            var writer = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
+            using (writer.PushSequence())
+            {
+                writer.WriteObjectIdentifier("1.2.840.113549.1.1.10");
+                using (writer.PushSequence())
+                {
+                    using (writer.PushSequence(new System.Formats.Asn1.Asn1Tag(System.Formats.Asn1.TagClass.ContextSpecific, 0, true)))
+                    {
+                        Hash(writer);
+                    }
+                    using (writer.PushSequence(new System.Formats.Asn1.Asn1Tag(System.Formats.Asn1.TagClass.ContextSpecific, 1, true)))
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteObjectIdentifier("1.2.840.113549.1.1.8");
+                        Hash(writer);
+                    }
+                    using (writer.PushSequence(new System.Formats.Asn1.Asn1Tag(System.Formats.Asn1.TagClass.ContextSpecific, 2, true)))
+                    {
+                        writer.WriteInteger(length);
+                    }
+                }
+            }
+            return writer.Encode();
+        }
+
+        public override byte[] SignData(byte[] data, HashAlgorithmName hashAlgorithm) => key.SignData(data, hash, RSASignaturePadding.Pss);
+
+        protected override PublicKey BuildPublicKey() => CreateForRSA(key, RSASignaturePadding.Pss).PublicKey;
     }
 
     // A chain that the system calls partial at an authority of the file
@@ -1688,8 +1820,8 @@ public sealed class TlsReadingTests
                 Assert.Equal(empty, byUrl.Message);
                 // Not empty, and still no name a certificate can be for:
                 // quoted as Rust quotes it.
-                var quoted = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(config with { Tls = tls with { Name = "a \"name\"\\\n" } }));
-                Assert.Equal("TLS cannot be set up: \"a \\\"name\\\"\\\\\\n\" is not a name a certificate can be for", quoted.Message);
+                var quoted = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(config with { Tls = tls with { Name = "a \"name\"\\\n\u00a0\u0301\u200b\u00e9\u0b3e" } }));
+                Assert.Equal("TLS cannot be set up: \"a \\\"name\\\"\\\\\\n\\u{a0}\\u{301}\\u{200b}\u00e9\\u{b3e}\" is not a name a certificate can be for", quoted.Message);
             }
             Assert.Equal(0, Volatile.Read(ref dialed));
             // Without TLS, an empty host is one nobody can reach.
