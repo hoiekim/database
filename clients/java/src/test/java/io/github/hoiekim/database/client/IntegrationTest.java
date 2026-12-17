@@ -1846,6 +1846,13 @@ class IntegrationTest {
          */
         record Chain(String what, Pki.Cert authority, List<Pki.Cert> served, String refused) {}
 
+        /** The server's certificate, then the authorities it serves after it. */
+        static List<Pki.Cert> concat(Pki.Cert server, List<Pki.Cert> authorities) {
+            List<Pki.Cert> all = new java.util.ArrayList<>(List.of(server));
+            all.addAll(authorities);
+            return all;
+        }
+
         // As webpki asks every certificate below the authority, the server's
         // own included, and a self-signed one that is its own authority
         // (rustls-webpki 0.103 with rustls's ring provider): each row with
@@ -1872,6 +1879,26 @@ class IntegrationTest {
             Pki.Cert rollover = pki.version1().authority("/CN=Root", root);
             Pki.Cert noLonger = pki.authority("/CN=PathLen0", root, "basicConstraints = critical,CA:TRUE,pathlen:0");
             Pki.Cert under = pki.authority("/CN=Intermediate", noLonger);
+            // 11: keys as ring reads them (an RSA key of 8200 bits, made once a run).
+            Pki.Cert compressed = pki.point("compressed").authority("/CN=Intermediate", root);
+            Pki.Cert hybrid = pki.point("hybrid").authority("/CN=Intermediate", root);
+            Pki.Cert exponent3 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:3").root("/CN=Exponent3");
+            Pki.Cert exponent2to33plus1 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:8589934593").root("/CN=Exponent");
+            Pki.Cert rsa8200 = pki.key("RSA", "rsa_keygen_bits:8200").root("/CN=RSA8200");
+            // 12: at most six authorities between the trusted one and the server's certificate.
+            List<Pki.Cert> between = new java.util.ArrayList<>();
+            for (Pki.Cert above = root; between.size() < 7;) {
+                above = pki.authority("/CN=Between" + (between.size() + 1), above);
+                between.add(0, above);
+            }
+            List<Pki.Cert> six = between.subList(1, 7);
+            List<Pki.Cert> sixUpward = new java.util.ArrayList<>(six);
+            java.util.Collections.reverse(sixUpward);
+            Pki.Cert belowSix = pki.server("/CN=leaf", six.get(0));
+            Pki.Cert belowSeven = pki.server("/CN=leaf", between.get(0));
+            // Guards: the trusted authority itself is not asked its signature or version.
+            Pki.Cert sha1Root = rsa.signed("-sha1").root("/CN=SHA1");
+            Pki.Cert version1Root = pki.version1().root("/CN=Version1");
             String pss = "rsa_padding_mode:pss";
             String unsigned = "is signed with";
             String unkeyed = "a key the Rust client does not take";
@@ -1913,6 +1940,23 @@ class IntegrationTest {
                     new Chain("RSA 1024 intermediate", root, List.of(pki.signed("-sha256").server("/CN=leaf", rsa1024Below), rsa1024Below),
                             "1024 bits"),
                     new Chain("RSA 4096 authority", rsa4096, List.of(pki.signed("-sha256").server("/CN=leaf", rsa4096)), null),
+                    // 11: keys as ring reads them. The JVM reads no EC point
+                    // but an uncompressed one, as ring takes none other.
+                    new Chain("compressed EC point, intermediate", root, List.of(pki.server("/CN=leaf", compressed), compressed), "Invalid EC key"),
+                    new Chain("hybrid EC point, intermediate", root, List.of(pki.server("/CN=leaf", hybrid), hybrid), "Invalid EC key"),
+                    new Chain("RSA exponent 3 authority", exponent3, List.of(pki.signed("-sha256").server("/CN=leaf", exponent3)), null),
+                    new Chain("RSA exponent 2^33+1 authority", exponent2to33plus1, List.of(pki.signed("-sha256")
+                            .server("/CN=leaf", exponent2to33plus1)), "exponent 8589934593"),
+                    new Chain("RSA 8200 authority", rsa8200, List.of(pki.signed("-sha256").server("/CN=leaf", rsa8200)), "8200 bits"),
+                    // 12: path length.
+                    new Chain("six intermediates", root, concat(belowSix, six), null),
+                    // Out of order, the JVM builds the path itself, where it would count five at most.
+                    new Chain("six intermediates, out of order", root, concat(belowSix, sixUpward), null),
+                    new Chain("seven intermediates", root, concat(belowSeven, between), "at most 6"),
+                    // Guards: the trusted authority is not asked its signature or version.
+                    new Chain("authority self-signed with SHA-1", sha1Root, List.of(pki.signed("-sha256").server("/CN=leaf", sha1Root)),
+                            null),
+                    new Chain("authority of version 1", version1Root, List.of(pki.server("/CN=leaf", version1Root)), null),
                     // 9: basicConstraints and version.
                     new Chain("server's CA:TRUE", root, List.of(pki.server("/CN=leaf", root, "basicConstraints = critical,CA:TRUE")),
                             "an authority's"),

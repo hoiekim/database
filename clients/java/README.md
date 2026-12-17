@@ -306,10 +306,12 @@ cRLDistributionPoints and extendedKeyUsage; if it names its uses
 or Server Gated Cryptography; to be signed with RSA (PKCS#1, or PSS as
 the Rust client encodes it) over SHA-256, -384 or -512, ECDSA over
 SHA-256 or -384, or Ed25519, by a key, the trusted authority's included,
-of RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519; to be an
+of RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, EC on
+P-256 or P-384 (an uncompressed point), or Ed25519; to be an
 authority (basicConstraints CA:TRUE, within the pathLenConstraint of
 any intermediate above it) unless it is the server's own, and not to be
-one if it is;
+one if it is, with at most six authorities between the trusted one and
+the server's own;
 and to have names within the nameConstraints of the trusted authority
 and of every certificate above it. No certificate is looked up to be
 revoked, as the Rust client does not look, unless this Java is told to

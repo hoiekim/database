@@ -32,18 +32,21 @@ final class Pki implements AutoCloseable {
     private final List<String> signing;
     /** Whether a certificate is made of version 1, without extensions. */
     private final boolean version1;
+    /** How a new EC key's point is written (openssl ec's -conv_form), or null as genpkey writes it. */
+    private final String point;
 
     Pki() throws IOException {
         this(Files.createTempDirectory("database-java-pki-"), new int[1],
-                List.of("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"), List.of(), false);
+                List.of("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"), List.of(), false, null);
     }
 
-    private Pki(Path dir, int[] made, List<String> key, List<String> signing, boolean version1) {
+    private Pki(Path dir, int[] made, List<String> key, List<String> signing, boolean version1, String point) {
         this.dir = dir;
         this.made = made;
         this.key = key;
         this.signing = signing;
         this.version1 = version1;
+        this.point = point;
     }
 
     /**
@@ -55,17 +58,26 @@ final class Pki implements AutoCloseable {
         for (String option : options) {
             arguments.addAll(List.of("-pkeyopt", option));
         }
-        return new Pki(dir, made, arguments, signing, version1);
+        return new Pki(dir, made, arguments, signing, version1, point);
     }
 
     /** Signs certificates with these arguments to openssl besides: {@code signed("-sha1")}. */
     Pki signed(String... arguments) {
-        return new Pki(dir, made, key, List.of(arguments), version1);
+        return new Pki(dir, made, key, List.of(arguments), version1, point);
     }
 
     /** Makes certificates of version 1, which carry no extension. */
     Pki version1() {
-        return new Pki(dir, made, key, signing, true);
+        return new Pki(dir, made, key, signing, true, point);
+    }
+
+    /**
+     * Makes certificates whose EC key's point is written {@code compressed}
+     * or {@code hybrid}: certificates the JVM cannot read, whose
+     * {@link Cert#certificate} is null.
+     */
+    Pki point(String form) {
+        return new Pki(dir, made, key, signing, version1, form);
     }
 
     /**
@@ -131,6 +143,11 @@ final class Pki implements AutoCloseable {
             generate.addAll(this.key);
             generate.addAll(List.of("-out", key.toString()));
             openssl(generate.toArray(String[]::new));
+            if (point != null) {
+                Path generated = dir.resolve(name + ".generated.key");
+                Files.move(key, generated);
+                openssl("ec", "-in", generated.toString(), "-conv_form", point, "-out", key.toString());
+            }
         }
         List<String> sign;
         if (issuer == null && !version1) {
@@ -154,6 +171,9 @@ final class Pki implements AutoCloseable {
                     .generateCertificate(new ByteArrayInputStream(Files.readAllBytes(pem)));
             return new Cert(pem.toString(), key.toString(), certificate);
         } catch (CertificateException e) {
+            if (point != null) {
+                return new Cert(pem.toString(), key.toString(), null);
+            }
             throw new IOException(e);
         }
     }

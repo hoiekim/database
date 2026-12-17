@@ -96,6 +96,10 @@ final class Verifier extends X509ExtendedTrustManager {
         // to be revoked (nor does the Rust client look), unless this Java
         // is told to look with -Dcom.sun.net.ssl.checkRevocation=true.
         parameters.setRevocationEnabled(Boolean.getBoolean("com.sun.net.ssl.checkRevocation"));
+        // Where the JVM builds the path itself (a chain served out of
+        // order), it takes at most five authorities below the trusted one,
+        // not counting self-issued ones; Below counts as webpki does.
+        parameters.setMaxPathLength(-1);
         parameters.addCertPathChecker(new Below(List.copyOf(authorities)));
         TrustManagerFactory factory = TrustManagerFactory.getInstance("PKIX");
         factory.init(new CertPathTrustManagerParameters(parameters));
@@ -175,14 +179,21 @@ final class Verifier extends X509ExtendedTrustManager {
      * JVM's PKIX check does not: what {@link #asked} asks, of it and of the
      * authority's key; and that its names are within the nameConstraints of
      * the authority (which the JVM passes over) and of every certificate
-     * above it. The JVM runs it over the path from the certificate the
-     * authority signed down to the server's; where the server's certificate
-     * is itself the authority, it is not run, and {@link #endEntity} asks.
+     * above it; and that no more than six authorities stand between the
+     * trusted one and the server's certificate (webpki's MAX_SUB_CA_COUNT),
+     * self-issued ones counted. The JVM runs it over the path from the
+     * certificate the authority signed down to the server's; where the
+     * server's certificate is itself the authority, it is not run, and
+     * {@link #endEntity} asks.
      */
     static final class Below extends PKIXCertPathChecker {
+        /** The most authorities webpki takes between the trusted one and the server's certificate. */
+        static final int BETWEEN = 6;
         private final List<X509Certificate> authorities;
         /** The nameConstraints over the next certificate, each with whose they are. */
         private List<Object[]> constraints;
+        /** How many certificates of the path have been checked. */
+        private int checked;
 
         Below(List<X509Certificate> authorities) {
             this.authorities = authorities;
@@ -194,6 +205,7 @@ final class Verifier extends X509ExtendedTrustManager {
                 throw new CertPathValidatorException("the path is checked from its authority down");
             }
             constraints = null;
+            checked = 0;
         }
 
         @Override
@@ -209,6 +221,11 @@ final class Verifier extends X509ExtendedTrustManager {
         @Override
         public void check(java.security.cert.Certificate given, Collection<String> unresolved) throws CertPathValidatorException {
             X509Certificate certificate = (X509Certificate) given;
+            // The path is the authorities below the trusted one, then the server's certificate.
+            if (++checked > BETWEEN + 1) {
+                throw new CertPathValidatorException("the server's chain has more than " + BETWEEN
+                        + " authorities between the trusted one and the server's certificate: the Rust client takes at most " + BETWEEN);
+            }
             try {
                 if (constraints == null) {
                     constraints = new ArrayList<>();
@@ -361,7 +378,10 @@ final class Verifier extends X509ExtendedTrustManager {
 
     /**
      * That a certificate's key is one webpki takes, to verify a signature
-     * with: RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519.
+     * with: RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1
+     * (as ring reads one), EC on P-256 or P-384, or Ed25519. (An EC point
+     * that is not uncompressed, which ring refuses too, the JVM does not
+     * read at all.)
      */
     private static void key(X509Certificate certificate, String which) throws CertificateException {
         String algorithm = HexFormat.of().formatHex(algorithms(certificate)[1]);
@@ -370,10 +390,16 @@ final class Verifier extends X509ExtendedTrustManager {
             String curve = key instanceof java.security.interfaces.ECPublicKey ec ? " on " + ec.getParams() : "";
             throw new CertificateException(which + " has a key the Rust client does not take: " + key.getAlgorithm() + curve);
         }
-        if (algorithm.equals(RSA) && key instanceof java.security.interfaces.RSAPublicKey rsa
-                && (rsa.getModulus().bitLength() < 2048 || rsa.getModulus().bitLength() > 8192)) {
-            throw new CertificateException(which + " has an RSA key of " + rsa.getModulus().bitLength()
-                    + " bits: the Rust client takes 2048 to 8192");
+        if (algorithm.equals(RSA) && key instanceof java.security.interfaces.RSAPublicKey rsa) {
+            if (rsa.getModulus().bitLength() < 2048 || rsa.getModulus().bitLength() > 8192) {
+                throw new CertificateException(which + " has an RSA key of " + rsa.getModulus().bitLength()
+                        + " bits: the Rust client takes 2048 to 8192");
+            }
+            java.math.BigInteger exponent = rsa.getPublicExponent();
+            if (!exponent.testBit(0) || exponent.compareTo(java.math.BigInteger.valueOf(3)) < 0 || exponent.bitLength() > 33) {
+                throw new CertificateException(which + " has an RSA key of exponent " + exponent
+                        + ": the Rust client takes an odd one of 3 to 2^33-1");
+            }
         }
     }
 
