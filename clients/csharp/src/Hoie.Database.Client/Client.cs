@@ -602,6 +602,103 @@ public sealed class Client : Db, IAsyncDisposable
             return true;
         }, cancellationToken);
 
+    /// <summary>
+    /// Runs <paramref name="work"/>, once, in a transaction that is the
+    /// database's only writer while it runs, as
+    /// <see cref="ExclusiveAsync{T}"/> does, but without first waiting for
+    /// the commits before it to reach the disk: for transactions that queue
+    /// for the same rows.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// An exclusive transaction shows the work only what is on disk, so
+    /// each begins by waiting for the sync of the one before it, and a queue
+    /// of them moves at one sync apiece. Here the work reads the newest
+    /// commit as it stands, which a crash in the next moment may still take
+    /// back, and nothing leaves this call until that cannot happen: the
+    /// value the work returns, or what it throws, is given to the caller
+    /// only once every commit the transaction read is on disk, and its own
+    /// with them. The transactions then follow each other as fast as they
+    /// run and share the syncs.
+    /// </para>
+    /// <para>
+    /// If that never comes to pass, because the disk fails first, the call
+    /// throws the disk's error whatever the work did: what the work made of
+    /// a commit that may never have been is nobody's to act on.
+    /// </para>
+    /// <para>
+    /// The price is a rule for the work: it must do nothing but talk to the
+    /// database through the transaction it is given. Whatever else it did
+    /// with what it read (a message sent, a line written) could be about a
+    /// commit that, after a crash, was never made. What it returns is safe
+    /// to act on, as with any other transaction.
+    /// </para>
+    /// <para>
+    /// Only a database held in this process (the package Hoie.Database) has
+    /// such transactions. Over a connection to a server this is
+    /// <see cref="ExclusiveAsync{T}"/>.
+    /// </para>
+    /// </remarks>
+    public async Task<T> SerialAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
+    {
+        Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        bool serial;
+        try
+        {
+            serial = await lease.Conn.BeginSerialAsync(Config.LockWait, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            lease.Release();
+            throw;
+        }
+        if (!serial)
+        {
+            lease.Release();
+            return await ExclusiveAsync(work, cancellationToken).ConfigureAwait(false);
+        }
+        lease.Held = true;
+        Transaction tx = new(lease);
+        T value;
+        try
+        {
+            value = await work(tx).ConfigureAwait(false);
+        }
+        catch
+        {
+            // What the work threw may rest on what it read, so it is the
+            // caller's only once that is on disk, which is what the rollback
+            // waits for. If the wait fails (the disk did, and the commit the
+            // work read may be one that never was), the caller is told that
+            // and not what the work made of the commit. A transaction the
+            // work ended itself has waited already.
+            if (!tx.Ended)
+            {
+                await tx.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            throw;
+        }
+        try
+        {
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            // A commit that was cancelled before it was sent left the
+            // transaction open, and its connection out of the pool.
+            await tx.AbandonAsync().ConfigureAwait(false);
+        }
+        return value;
+    }
+
+    /// <summary>The same for work that gives nothing back.</summary>
+    public Task SerialAsync(Func<Transaction, Task> work, CancellationToken cancellationToken = default) =>
+        SerialAsync(async tx =>
+        {
+            await work(tx).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
     /// <summary>The same for a transaction that only reads: <paramref name="work"/> sees one moment of the database.</summary>
     public async Task<T> ReadAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {

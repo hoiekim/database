@@ -703,6 +703,47 @@ class IntegrationTest {
             assertEquals(60, balance(1));
         }
 
+        /**
+         * Against a server {@code serial} is {@code exclusive}; against a
+         * directory held in this process ({@code DATABASE_TEST_EMBEDDED}) it
+         * begins a serial transaction, and the same holds of it.
+         */
+        @Test
+        void serialRunsItsWorkOnceAloneAndGivesTheCallerItsOutcome() {
+            int[] runs = {0};
+            long seen = db.serial(tx -> {
+                runs[0]++;
+                long before = balance(1, tx);
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", before - 30));
+                return before;
+            });
+            assertEquals(List.of(100L, 1), List.of(seen, runs[0]));
+            assertEquals(70, balance(1));
+            // What work throws is the caller's, and nothing of it is written.
+            IllegalStateException refused = assertThrows(IllegalStateException.class, () -> db.serial(tx -> {
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", 0));
+                throw new IllegalStateException("insufficient funds");
+            }));
+            assertEquals("insufficient funds", refused.getMessage());
+            assertEquals(70, balance(1));
+            // A statement that fails fails the call, and the rest goes with it.
+            code(ErrorCode.UNIQUE_VIOLATION, () -> db.serial(tx -> {
+                tx.update(Update.table("accounts").key(List.of(2)).set("balance", 0));
+                return tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0));
+            }));
+            assertEquals(100, balance(2));
+            // Work that ends the transaction itself: its rollback is kept, and what it throws given.
+            IllegalStateException byHand = assertThrows(IllegalStateException.class, () -> db.serial(tx -> {
+                tx.update(Update.table("accounts").key(List.of(2)).set("balance", 0));
+                tx.rollback();
+                throw new IllegalStateException("rolled back by hand");
+            }));
+            assertEquals("rolled back by hand", byHand.getMessage());
+            assertEquals(100, balance(2));
+            // The connection it ran on goes back to the pool holding nothing.
+            assertEquals(100L, (long) db.exclusive(tx -> balance(2, tx)));
+        }
+
         @Test
         void aFailedStatementEndsTheTransactionUnlessASavepointWasTaken() {
             Transaction tx = db.begin();

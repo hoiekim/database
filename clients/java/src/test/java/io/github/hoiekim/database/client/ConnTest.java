@@ -187,4 +187,59 @@ class ConnTest {
             db.ping();
         }
     }
+
+    /**
+     * A client of one connection that begins serial transactions and
+     * answers a rollback with {@code rollback}; the kinds of the requests it
+     * is sent, and -1 for each serial transaction begun, go to {@code asked}.
+     */
+    private static Client serialClient(byte[] rollback, List<Integer> asked) {
+        return Client.connect(new Config("", 0).withDatabase("shop").withPoolSize(1), () -> {
+            Scripted scripted = new Scripted(kind -> {
+                asked.add(kind);
+                return kind == Codec.ROLLBACK ? rollback : frames(ok());
+            });
+            return new Transport() {
+                @Override
+                public byte[] call(byte[] frame, Duration timeout) throws IOException {
+                    return scripted.call(frame, timeout);
+                }
+
+                @Override
+                public byte[] beginSerial(Duration lockWait, Duration timeout) {
+                    asked.add(-1);
+                    return frames(ok());
+                }
+
+                @Override
+                public void close() {
+                    scripted.close();
+                }
+            };
+        });
+    }
+
+    @Test
+    void serialGivesTheRollbacksErrorNotWorksWhenTheRollbackAfterWorkFails() {
+        // The rollback waits for what work read to reach the disk: if that
+        // fails, the caller is told so, and not what work made of commits
+        // that may never have been.
+        List<Integer> asked = new ArrayList<>();
+        try (Client db = serialClient(frames(error(ErrorCode.IO)), asked)) {
+            DbException e = assertThrows(DbException.class, () -> db.serial(tx -> {
+                throw new IllegalStateException("insufficient funds");
+            }));
+            assertEquals(ErrorCode.IO, e.code());
+            assertEquals(List.of(-1, Codec.ROLLBACK), asked.subList(asked.size() - 2, asked.size()));
+        }
+        // Answered, the rollback leaves work's error the caller's.
+        asked.clear();
+        try (Client db = serialClient(frames(ok()), asked)) {
+            IllegalStateException e = assertThrows(IllegalStateException.class, () -> db.serial(tx -> {
+                throw new IllegalStateException("insufficient funds");
+            }));
+            assertEquals("insufficient funds", e.getMessage());
+            assertEquals(List.of(-1, Codec.ROLLBACK), asked.subList(asked.size() - 2, asked.size()));
+        }
+    }
 }

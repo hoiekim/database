@@ -178,6 +178,13 @@ public:
     virtual void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) = 0;
     virtual void close() noexcept = 0;
     virtual bool encrypted() const noexcept { return false; }
+    /// Begins a serial transaction, its answer then read as a sent frame's
+    /// is; false, having done nothing, if the link has none (a socket).
+    virtual bool begin_serial(milliseconds lock_wait, Clock::time_point deadline) {
+        (void)lock_wait;
+        (void)deadline;
+        return false;
+    }
 };
 
 }  // namespace detail
@@ -244,10 +251,7 @@ public:
     ~TransportLink() override { close(); }
 
     void send(const Bytes& data, Clock::time_point deadline) override {
-        std::optional<milliseconds> timeout;
-        if (deadline != Clock::time_point::max()) {
-            timeout = milliseconds(poll_wait(deadline));
-        }
+        std::optional<milliseconds> timeout = left(deadline);
         Bytes answer;
         try {
             answer = transport_->call(data, timeout);
@@ -256,10 +260,23 @@ public:
         } catch (const std::exception& e) {
             throw lost(e.what());
         }
-        // What was not read yet stays in front of the new answer.
-        answer_.erase(answer_.begin(), answer_.begin() + static_cast<std::ptrdiff_t>(read_));
-        read_ = 0;
-        answer_.insert(answer_.end(), answer.begin(), answer.end());
+        take(answer);
+    }
+
+    bool begin_serial(milliseconds lock_wait, Clock::time_point deadline) override {
+        std::optional<Bytes> answer;
+        try {
+            answer = transport_->begin_serial(lock_wait, left(deadline));
+        } catch (const TimedOut&) {
+            throw lost("no answer in time");
+        } catch (const std::exception& e) {
+            throw lost(e.what());
+        }
+        if (!answer) {
+            return false;
+        }
+        take(*answer);
+        return true;
     }
 
     void read(std::uint8_t* into, std::size_t n, Clock::time_point) override {
@@ -282,6 +299,21 @@ public:
     }
 
 private:
+    /// What is left until `deadline`, as a transport is given it: none for no limit.
+    static std::optional<milliseconds> left(Clock::time_point deadline) {
+        if (deadline == Clock::time_point::max()) {
+            return std::nullopt;
+        }
+        return milliseconds(poll_wait(deadline));
+    }
+
+    /// Puts `answer` after what was not read yet, to be read next.
+    void take(const Bytes& answer) {
+        answer_.erase(answer_.begin(), answer_.begin() + static_cast<std::ptrdiff_t>(read_));
+        read_ = 0;
+        answer_.insert(answer_.end(), answer.begin(), answer.end());
+    }
+
     std::unique_ptr<Transport> transport_;
     Bytes answer_;
     std::size_t read_ = 0;
@@ -732,6 +764,28 @@ codec::Response Conn::exchange(const codec::Request& request, Clock::time_point 
 
 codec::Response Conn::call(const codec::Request& request) {
     return exchange(request, after(patience_));
+}
+
+bool Conn::begin_serial(milliseconds lock_wait) {
+    if (broken_) {
+        throw lost("an earlier request on this connection was abandoned before its answer was read");
+    }
+    broken_ = true;
+    const Clock::time_point deadline = after(patience_);
+    if (!link_->begin_serial(lock_wait, deadline)) {
+        broken_ = false;
+        return false;
+    }
+    const codec::Response response = receive(deadline);
+    if (const auto* error = std::get_if<codec::response::Error>(&response)) {
+        settle(error->error);
+        throw error->error;
+    }
+    settle();
+    if (!std::holds_alternative<codec::response::Ok>(response)) {
+        throw lost("unexpected answer to the beginning of a serial transaction");
+    }
+    return true;
 }
 
 }  // namespace hoie::database

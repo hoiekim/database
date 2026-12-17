@@ -520,6 +520,51 @@ class Transactions(Case):
         self.assertEqual(db.exclusive(lambda tx: tx.update(Update.table("accounts").key([1]).set("balance", 60)).affected), 1)
         self.assertEqual(self.balance(1), 60)
 
+    # Against a server ``serial`` is ``exclusive``; against a directory held
+    # in this process (DATABASE_TEST_EMBEDDED) it begins a serial
+    # transaction, and the same holds of it.
+    def test_serial_runs_its_work_once_alone_and_gives_the_caller_its_outcome(self) -> None:
+        db = self.db
+        runs: List[int] = []
+
+        def withdraw(tx: Transaction) -> int:
+            runs.append(1)
+            seen = self.balance(1, tx)
+            tx.update(Update.table("accounts").key([1]).set("balance", seen - 30))
+            return seen
+
+        self.assertEqual((db.serial(withdraw), len(runs)), (100, 1))
+        self.assertEqual(self.balance(1), 70)
+
+        # What ``work`` raises is the caller's, and nothing of it is written.
+        def refuse(tx: Transaction) -> None:
+            tx.update(Update.table("accounts").key([1]).set("balance", 0))
+            raise RuntimeError("insufficient funds")
+
+        with self.assertRaisesRegex(RuntimeError, "insufficient funds"):
+            db.serial(refuse)
+        self.assertEqual(self.balance(1), 70)
+
+        # A statement that fails fails the call, and the rest goes with it.
+        def duplicate(tx: Transaction) -> None:
+            tx.update(Update.table("accounts").key([2]).set("balance", 0))
+            tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0))
+
+        self.code(ErrorCode.UNIQUE_VIOLATION, db.serial, duplicate)
+        self.assertEqual(self.balance(2), 100)
+
+        # Work that ends the transaction itself: its rollback is kept, and its error given.
+        def by_hand(tx: Transaction) -> None:
+            tx.update(Update.table("accounts").key([2]).set("balance", 0))
+            tx.rollback()
+            raise RuntimeError("rolled back by hand")
+
+        with self.assertRaisesRegex(RuntimeError, "rolled back by hand"):
+            db.serial(by_hand)
+        self.assertEqual(self.balance(2), 100)
+        # The connection it ran on goes back to the pool holding nothing.
+        self.assertEqual(db.exclusive(lambda tx: self.balance(2, tx)), 100)
+
     def test_a_failed_statement_ends_the_transaction_unless_a_savepoint_was_taken(self) -> None:
         db = self.db
         tx = db.begin()

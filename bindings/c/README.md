@@ -47,6 +47,21 @@ hoie_db_directory_free(directory);
 - `hoie_db_open(path, &error)` opens the databases in the directory,
   creating it if it is not there and recovering each database as a
   server does when it starts; NULL, with a message, if it cannot.
+  `hoie_db_open_with(path, &settings, &error)` opens it with a server's
+  settings (`docs/OPERATIONS.md`): a `HoieDbSettings` whose `size` the
+  caller sets to `sizeof settings`, filled with their defaults by
+  `hoie_db_settings_default(&settings)`, then changed where the caller
+  likes: `cache_mb` (32), `sync` (1), `lock_wait_ms` (30000;
+  a write that is not in a transaction), `slow_ms` (-1, none; statements
+  this slow are written to standard error with what they read), `plan`
+  (1), `archive` (NULL, none; a directory to keep the log in, for
+  restoring to a moment), `archive_every_ms` (60000) and
+  `archive_keep_ms` (7 days, at most 36500; 0 for ever). Settings that
+  cannot be are refused before anything is opened, with a message that
+  begins `invalid setting of the directory: `. Fields are only ever added
+  at the end of `HoieDbSettings`, and the library writes and reads none
+  past the caller's `size`: a program built against this header goes on
+  working with a later library.
 - `hoie_db_database(directory, name, &error)` is the database `name`,
   created if there is none, as its owner. One that cannot be had (a name
   no database may have, say) is still a handle: its connections answer
@@ -68,6 +83,15 @@ hoie_db_directory_free(directory);
   `HOIE_DB_TIMED_OUT`, the request goes on to its end, and the
   connection is closed. `HOIE_DB_FAILED` is the connection's end, as a
   socket's error is.
+- `hoie_db_begin_serial(connection, lock_wait_ms, timeout_ms, &answer,
+  &answer_len, &error)` begins a serial transaction on the connection:
+  an exclusive one that reads the newest commit whether or not it is on
+  disk yet, and whose commit or rollback is answered only once
+  everything it read is. It is what a client's `serial` does on a
+  connection of the library, where over a socket it begins an exclusive
+  transaction (`docs/CLIENT.md`). The answer is the frame of `Ok`, or of
+  the error, that a server would write back to a request that began it;
+  its statements, commit and rollback are then sent with `hoie_db_call`.
 - `hoie_db_connection_close(connection)` ends a connection, at once or
   after the request it is answering: its transaction is rolled back and
   its named locks are let go of, as a server does when a socket closes.

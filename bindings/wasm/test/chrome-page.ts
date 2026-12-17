@@ -4,7 +4,8 @@
 // again: the second reads what the first kept, and leaves without
 // closing; the third opens what the second still held as it left.
 
-import { ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, open } from "../lib/browser.js";
+import { ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, Update, col, open } from "../lib/browser.js";
+import { dump } from "./dump.js";
 
 // A page's globals, which the types of Node do not describe.
 declare const location: { search: string; assign(url: string): void };
@@ -55,6 +56,31 @@ async function first(): Promise<void> {
   const again = await open("tests/shop-data", { storage: "memory" });
   check(same(await (await again.database("shop")).describe(), []), "a directory in memory was kept");
   await again.close();
+
+  // Opened with settings, it restores a dump, and begins serial
+  // transactions; a browser has no directory for an archive.
+  const set = await open("tests/restored", { storage: "memory", cacheMb: 4, sync: false, lockWait: 1 });
+  try {
+    const stats = await (await set.admin()).admin.stats();
+    check(stats.split("\n").some((line) => line.startsWith("cache: ") && line.includes(" of 512 pages")), `the page cache was not as set: ${stats}`);
+    await (await set.admin()).admin.restore(dump("shop", [[1, 10], [2, 20]]));
+    const restored = await set.database("shop");
+    check(same((await restored.query(Query.table("accounts"))).column("balance"), [10, 20]), "the dump was not restored");
+    const seen = await restored.serial(async (tx) => {
+      const seen = (await tx.get("accounts", [1]))!.int("balance");
+      await tx.update(Update.table("accounts").key([1]).set("balance", col("balance").add(5)));
+      return seen;
+    });
+    check(seen === 10, `a serial transaction saw ${seen}`);
+    check(same((await restored.query(Query.table("accounts"))).column("balance"), [15, 20]), "a serial transaction's commit was not kept");
+  } finally {
+    await set.close();
+  }
+  const archive = await open("tests/archived", { archive: "archive" } as Parameters<typeof open>[1]).then(
+    () => null,
+    (e: unknown) => e,
+  );
+  check(archive instanceof DbError && archive.code === ErrorCode.InvalidRequest, `an archive was not refused: ${String(archive)}`);
 
   await here.close();
   await refused(db.ping(), "a client of a closed directory");

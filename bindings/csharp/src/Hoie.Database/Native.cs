@@ -49,6 +49,12 @@ internal static partial class Native
     [LibraryImport(Library, EntryPoint = "hoie_db_open", StringMarshalling = StringMarshalling.Utf8)]
     public static partial DirectoryHandle Open(string path, out IntPtr error);
 
+    [LibraryImport(Library, EntryPoint = "hoie_db_settings_default")]
+    public static partial int SettingsDefault(ref OpenSettings settings);
+
+    [LibraryImport(Library, EntryPoint = "hoie_db_open_with", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial DirectoryHandle OpenWith(string path, in OpenSettings settings, out IntPtr error);
+
     [LibraryImport(Library, EntryPoint = "hoie_db_database", StringMarshalling = StringMarshalling.Utf8)]
     public static partial DatabaseHandle Database(DirectoryHandle directory, string name, out IntPtr error);
 
@@ -72,6 +78,9 @@ internal static partial class Native
 
     [LibraryImport(Library, EntryPoint = "hoie_db_call")]
     public static unsafe partial int Call(ConnectionHandle connection, byte* frame, nuint len, ulong timeoutMs, out IntPtr answer, out nuint answerLen, out IntPtr error);
+
+    [LibraryImport(Library, EntryPoint = "hoie_db_begin_serial")]
+    public static partial int BeginSerial(ConnectionHandle connection, ulong lockWaitMs, ulong timeoutMs, out IntPtr answer, out nuint answerLen, out IntPtr error);
 
     [LibraryImport(Library, EntryPoint = "hoie_db_connection_close")]
     public static partial void ConnectionClose(ConnectionHandle connection);
@@ -101,6 +110,21 @@ internal static partial class Native
             StringFree(error);
         }
     }
+}
+
+/// <summary>The library's <c>HoieDbSettings</c>, field for field.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct OpenSettings
+{
+    public nuint Size;
+    public ulong CacheMb;
+    public int Sync;
+    public ulong LockWaitMs;
+    public long SlowMs;
+    public int Plan;
+    public IntPtr Archive;
+    public ulong ArchiveEveryMs;
+    public ulong ArchiveKeepMs;
 }
 
 internal sealed class DirectoryHandle : SafeHandle

@@ -78,7 +78,17 @@ The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
 
 - `Embedded.open(path)` opens the databases in the directory, creating
   it if it is not there and recovering each database as a server does
-  when it starts.
+  when it starts. `Embedded.open(path, cacheMB:, sync:, lockWait:,
+  slowStatement:, plan:, archive:, archiveEvery:, archiveKeep:)` opens it
+  with a server's settings (`docs/OPERATIONS.md`), each its default where
+  it is nil: a 32 MB page cache, every commit synced, 30 seconds' wait
+  for the write lock (a write that is not in a transaction), no
+  statement logged as slow (one this slow is written to standard error
+  with what it read), queries planned, and no archive (a directory to
+  keep the log in, for restoring to a moment), copied to within 60
+  seconds and kept 7 days (at most `Embedded.longestArchiveKeep`; zero
+  for ever). Times are in seconds. A setting that cannot be is a
+  `DbError` with the code `.invalidRequest`, and nothing is opened.
 - `here.database(name, poolSize:, statementTimeout:, lockWait:)` is a
   client of the database `name`, which is created if there is none; the
   settings are a `Config`'s, each optional. The client is of the
@@ -86,6 +96,10 @@ The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
   the client is told so with `.unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A client's `serial(work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `exclusive`.
 - `here.close()` writes a checkpoint of every database and closes the
   clients made from it. Not calling it loses nothing: what was committed
   is in the log, and the next opening replays it, as after a crash. The

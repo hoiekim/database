@@ -43,9 +43,6 @@ server; this one says what differs from that package.
   refused, by any path to it, until it is closed and every connection
   its clients lent out, to a transaction or for a named lock, is closed
   too, or until its opening is collected unclosed.
-- **A restore is refused.** The server reads a restore on a thread of
-  its own, and the module has none: restore with `database restore` from
-  a server on the directory, or with `@hoie/database`.
 - **It runs on the application's thread.** The module has no threads:
   a request is answered while the client waits for it, and the event
   loop waits too. A request that waits, for a named lock or for its
@@ -69,7 +66,7 @@ package as a page has it. A bundler that follows the `browser` condition
 (Vite, webpack, esbuild, Rollup's node-resolve with `browser: true`)
 picks it for `@hoie/database-wasm` too, but TypeScript does so only with
 `customConditions: ["browser"]`: without it, it reads the types of Node's
-`open`, which takes no options.
+`open`, which takes no `storage`, `worker` or `module`.
 
 ```ts
 import { open, Query } from "@hoie/database-wasm/browser";
@@ -107,6 +104,15 @@ await here.close();
   engine's files, under its name. They are kept as long as the site's
   storage is: a browser can clear it when it runs short of room, unless
   the page asks it not to with `navigator.storage.persist()`.
+- **Settings.** `open(path, { cacheMb: 64 })` takes the settings of
+  `@hoie/database`'s `open`, read the same way, but for `archive`, which
+  is refused: a page has no directory to keep an archive in, beside the
+  directory itself, that a server could restore from. This is the
+  browser's limit; under Node the package keeps one where it is told.
+  A slow statement is written to the worker's console. Here and under
+  Node, `cacheMb` is at most 4095: the module's memory is wasm32's, of
+  4 GiB at most, and a larger page cache is refused with a `DbError` of
+  `InvalidRequest` before anything is opened.
 - **In memory.** `open(path, { storage: "memory" })` holds a new,
   empty directory in the worker's memory instead, gone when it is
   closed: for a browser with no origin private file system (or none in

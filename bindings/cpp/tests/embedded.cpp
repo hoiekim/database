@@ -9,9 +9,12 @@
 // one whose library has started threads may not run them.
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -71,8 +74,11 @@ struct Directory {
     /// Runs `what` (see `elsewhere` below) in a process of its own, on
     /// this directory: what it wrote, and whether it succeeded. It fails
     /// the test if it does not end of itself within a minute.
-    proc::Ran elsewhere(const std::string& what) const {
-        proc::Ran ran = proc::run(self, {"--elsewhere", what, path}, {});
+    proc::Ran elsewhere(const std::string& what) const { return elsewhere(what, path); }
+
+    /// The same, on the data directory `at`.
+    proc::Ran elsewhere(const std::string& what, const std::string& at) const {
+        proc::Ran ran = proc::run(self, {"--elsewhere", what, at}, {});
         while (!ran.output.empty() && (ran.output.back() == '\n' || ran.output.back() == ' ')) ran.output.pop_back();
         return ran;
     }
@@ -80,9 +86,24 @@ struct Directory {
 
 /// Another process's part: "insert" writes a row and ends without
 /// closing, as a process that is killed ends; "open" opens the directory
-/// and closes it; "list" writes the names of its databases.
+/// and closes it; "list" writes the names of its databases; "planned",
+/// "unplanned" and "quiet" make ten rows and query one of them by its key,
+/// the first two with every statement logged as slow and the query
+/// planned or not, the third with nothing logged.
 int elsewhere(const std::string& what, const std::string& path) {
     try {
+        if (what == "planned" || what == "unplanned" || what == "quiet") {
+            Embedded::DirectorySettings settings;
+            settings.plan = what != "unplanned";
+            if (what != "quiet") settings.slow_statement = std::chrono::milliseconds(0);
+            Embedded logged = Embedded::open(path, settings);
+            Client db = logged.database("shop");
+            db.create_table(TableDef("items").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+            for (int id = 1; id <= 10; ++id) db.insert(Insert::into("items").set("id", id));
+            db.query(Query::table("items").filter(col("id").eq(3)));
+            logged.close();
+            return 0;
+        }
         Embedded here = Embedded::open(path);
         if (what == "insert") {
             Client db = here.database("shop");
@@ -241,6 +262,166 @@ TEST(a_database_that_was_dropped_is_gone_for_those_who_held_it) {
     CODE(Unavailable, db.query(Query::table("accounts")));
     // Asked for again, it is a new one.
     CHECK(here.database("shop").describe().empty());
+    here.close();
+}
+
+namespace {
+
+/// The whole number in `report` just before ` <after>`, on its line that starts `line`.
+std::uint64_t number_before(const std::string& report, const std::string& line, const std::string& after) {
+    std::istringstream lines(report);
+    for (std::string each; std::getline(lines, each);) {
+        const std::size_t start = each.find_first_not_of(' ');
+        if (start == std::string::npos || each.compare(start, line.size(), line) != 0) continue;
+        const std::size_t end = each.find(" " + after);
+        if (end == std::string::npos) break;
+        const std::size_t space = each.rfind(' ', end - 1);
+        return std::stoull(each.substr(space + 1, end - space - 1));
+    }
+    check::fail("no \"" + line + "\" line with \"" + after + "\" in " + report);
+}
+
+}  // namespace
+
+TEST(a_directory_is_opened_as_its_settings_say) {
+    Directory d;
+    for (bool sync : {false, true}) {
+        const std::uint64_t cache_mb = sync ? 5 : 3;
+        const std::string archive = d.dir + "/archive-" + (sync ? "synced" : "unsynced");
+        Embedded::DirectorySettings settings;
+        settings.cache_mb = cache_mb;
+        settings.sync = sync;
+        settings.lock_wait = std::chrono::milliseconds(200);
+        settings.archive = archive;
+        Embedded here = Embedded::open(d.dir + "/data-" + (sync ? "synced" : "unsynced"), settings);
+        Client db = here.database("shop");
+        db.create_table(accounts());
+        const std::uint64_t before = number_before(db.admin().stats(), "database shop:", "syncs of the log");
+        for (int id = 1; id <= 5; ++id) db.insert(Insert::into("accounts").set("id", id).set("balance", 0));
+        const std::string report = db.admin().stats();
+        CHECK_EQ(number_before(report, "cache:", "pages"), cache_mb * (1 << 20) / 8192);
+        // Each of the five commits is synced, or none is.
+        const std::uint64_t synced = number_before(report, "database shop:", "syncs of the log") - before;
+        CHECK(sync ? synced >= 5 : synced == 0);
+        CHECK(contains(report, "\narchive of shop:"));
+        // A write waits for the write lock as long as the directory says.
+        {
+            Transaction tx = db.begin();
+            tx.update(Update::table("accounts").key({1}).set("balance", 1));
+            Client other = here.database("shop");
+            DbError waited = CODE(LockTimeout, other.insert(Insert::into("accounts").set("id", 9).set("balance", 0)));
+            CHECK(contains(waited.what(), "waited 200ms for the write lock"));
+        }
+        here.close();
+        CHECK(!std::filesystem::is_empty(archive));
+    }
+    // Unless changed, each setting is a server's.
+    Embedded here = Embedded::open(d.path, {});
+    CHECK_EQ(number_before(here.admin().admin().stats(), "cache:", "pages"), std::uint64_t{32} * (1 << 20) / 8192);
+    here.close();
+}
+
+TEST(a_directory_logs_its_slow_statements_and_plans_its_queries_as_its_settings_say) {
+    Directory d;
+    // The line the other process logged for its query.
+    auto slow_query = [&](const std::string& what) {
+        proc::Ran ran = d.elsewhere(what, d.dir + "/" + what);
+        CHECK_EQ(ran.status, 0);
+        std::istringstream lines(ran.output);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.rfind("database: slow:", 0) == 0 && contains(line, "query")) return line;
+        }
+        check::fail("no slow query in " + ran.output);
+    };
+    // Planned, the query reads the one row its key names; not, the whole table.
+    CHECK(contains(slow_query("planned"), "read 0 index entries and 1 rows; chose "));
+    const std::string unplanned = slow_query("unplanned");
+    const std::string whole = "read 0 index entries and 10 rows";
+    CHECK(unplanned.size() >= whole.size() && unplanned.compare(unplanned.size() - whole.size(), whole.size(), whole) == 0);
+    proc::Ran quiet = d.elsewhere("quiet", d.dir + "/quiet");
+    CHECK_EQ(quiet.status, 0);
+    CHECK(!contains(quiet.output, "database: slow:"));
+}
+
+TEST(settings_that_cannot_be_are_refused_before_anything_is_opened) {
+    Directory d;
+    std::vector<Embedded::DirectorySettings> refused(6);
+    refused[0].cache_mb = std::numeric_limits<std::uint64_t>::max();
+    refused[1].lock_wait = std::chrono::milliseconds(-1);
+    refused[2].slow_statement = std::chrono::milliseconds(-1);
+    refused[3].archive_every = std::chrono::milliseconds(-1);
+    refused[4].archive = "";
+    refused[5].archive_keep = Embedded::DirectorySettings::longest_archive_keep + std::chrono::milliseconds(1);
+    for (const Embedded::DirectorySettings& settings : refused) {
+        DbError why = CODE(InvalidRequest, Embedded::open(d.path, settings));
+        CHECK(std::string(why.what()).rfind("invalid setting of the directory: ", 0) == 0);
+    }
+    CHECK(!std::filesystem::exists(d.path));
+    // The longest an archive keeps is allowed.
+    Embedded::DirectorySettings longest;
+    longest.archive = d.dir + "/archive";
+    longest.archive_keep = Embedded::DirectorySettings::longest_archive_keep;
+    Embedded::open(d.path, longest).close();
+}
+
+namespace {
+
+/// A connection of the directory that counts the serial transactions it begins.
+class Counting : public Transport {
+public:
+    Counting(std::unique_ptr<Transport> inner, std::vector<std::chrono::milliseconds>& begun) : inner_(std::move(inner)), begun_(begun) {}
+
+    Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds> timeout) override { return inner_->call(written, timeout); }
+
+    std::optional<Bytes> begin_serial(std::chrono::milliseconds lock_wait, std::optional<std::chrono::milliseconds> timeout) override {
+        // None: the connection has none, and the client falls back to an exclusive one.
+        std::optional<Bytes> answer = inner_->begin_serial(lock_wait, timeout);
+        if (answer) begun_.push_back(lock_wait);
+        return answer;
+    }
+
+    void close() noexcept override { inner_->close(); }
+
+private:
+    std::unique_ptr<Transport> inner_;
+    std::vector<std::chrono::milliseconds>& begun_;
+};
+
+}  // namespace
+
+TEST(serial_begins_a_serial_transaction_on_the_directorys_connection) {
+    Directory d;
+    Embedded here = Embedded::open(d.path);
+    {
+        // A client of the directory as Embedded makes one, on connections
+        // that count the serial transactions they begin.
+        std::vector<std::chrono::milliseconds> begun;
+        Config config("", 0, "shop");
+        config.lock_wait = std::chrono::seconds(7);
+        Client db = Client::connect(config, [&] { return std::make_unique<Counting>(detail::connect(here, "shop"), begun); });
+        db.create_table(accounts());
+        db.insert(Insert::into("accounts").set("id", 1).set("balance", 100));
+        const std::int64_t seen = db.serial([](Transaction& tx) {
+            const std::int64_t before = (*tx.get("accounts", {1}))["balance"].get<std::int64_t>();
+            tx.update(Update::table("accounts").key({1}).set("balance", before - 30));
+            return before;
+        });
+        CHECK_EQ(seen, std::int64_t{100});
+        CHECK(begun == std::vector<std::chrono::milliseconds>{std::chrono::seconds(7)});
+        CHECK_EQ(balances(db), std::vector<Value>{70});
+        CHECK_THROWS(std::runtime_error, db.serial([](Transaction& tx) {
+            tx.update(Update::table("accounts").key({1}).set("balance", 0));
+            throw std::runtime_error("insufficient funds");
+        }));
+        CHECK_EQ(balances(db), std::vector<Value>{70});
+        CHECK_EQ(begun.size(), std::size_t{2});
+        db.close();
+    }
+    // A client of Embedded does the same.
+    Client held = here.database("other");
+    held.create_table(accounts());
+    held.serial([](Transaction& tx) { tx.insert(Insert::into("accounts").set("id", 1).set("balance", 5)); });
+    CHECK_EQ(balances(held), std::vector<Value>{5});
     here.close();
 }
 

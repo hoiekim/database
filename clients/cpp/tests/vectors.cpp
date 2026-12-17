@@ -11,11 +11,13 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "check.hpp"
 #include "describe.hpp"
+#include "hoie/database/client.hpp"
 #include "hoie/database/codec.hpp"
 #include "hoie/database/connection.hpp"
 
@@ -247,6 +249,89 @@ TEST(an_empty_frame_is_an_error_never_a_crash) {
     const db::Connector connector = [] { return std::make_unique<EmptyFrames>(); };
     db::DbError e = CHECK_THROWS(db::DbError, db::Conn(db::Config("", 0, "shop"), nullptr, &connector));
     CHECK_EQ(e.code(), db::ErrorCode::Connection);
+}
+
+namespace {
+
+/// The frame of the response of the golden vectors named `name`, its length first.
+db::Bytes answer(const std::string& name) {
+    for (const Node& v : vectors()) {
+        if (v["name"].text() != name) continue;
+        db::Bytes payload = tjson::unhex(v["hex"].text());
+        db::Bytes frame;
+        for (int i = 0; i < 4; ++i) frame.push_back(static_cast<std::uint8_t>(payload.size() >> (8 * i)));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        return frame;
+    }
+    throw std::runtime_error("no vector " + name);
+}
+
+constexpr int hello_tag = 1;
+constexpr int rollback_tag = 5;
+/// What `asked` holds for a serial transaction begun.
+constexpr int serial_begun = -1;
+
+/// A connection that begins serial transactions and answers a rollback
+/// with the response named `rollback`; the tags of the requests it is
+/// sent, and `serial_begun` for each serial transaction, go to `asked`.
+class Serial : public db::Transport {
+public:
+    Serial(std::string rollback, std::shared_ptr<std::vector<int>> asked) : rollback_(std::move(rollback)), asked_(std::move(asked)) {}
+
+    db::Bytes call(const db::Bytes& written, std::optional<std::chrono::milliseconds>) override {
+        // The tag is after the frame's length and its timeout_ms.
+        std::size_t at = 4;
+        while (written.at(at) & 0x80) ++at;
+        int tag = written.at(at + 1);
+        asked_->push_back(tag);
+        if (tag == hello_tag) return answer("response.hello");
+        return answer(tag == rollback_tag ? rollback_ : "response.ok");
+    }
+
+    std::optional<db::Bytes> begin_serial(std::chrono::milliseconds, std::optional<std::chrono::milliseconds>) override {
+        asked_->push_back(serial_begun);
+        return answer("response.ok");
+    }
+
+    void close() noexcept override {}
+
+private:
+    std::string rollback_;
+    std::shared_ptr<std::vector<int>> asked_;
+};
+
+struct InsufficientFunds : std::runtime_error {
+    InsufficientFunds() : std::runtime_error("insufficient funds") {}
+};
+
+db::Client serial_client(const std::string& rollback, const std::shared_ptr<std::vector<int>>& asked) {
+    db::Config config("", 0, "shop");
+    config.pool_size = 1;
+    return db::Client::connect(config, [rollback, asked] { return std::make_unique<Serial>(rollback, asked); });
+}
+
+}  // namespace
+
+// The rollback after work that throws waits for what the work read to
+// reach the disk: if that fails, the caller is told so, and not what the
+// work made of commits that may never have been.
+TEST(serial_throws_the_rollbacks_error_not_works_when_the_rollback_after_work_fails) {
+    auto asked = std::make_shared<std::vector<int>>();
+    db::Client client = serial_client("response.error.Io", asked);
+    db::DbError e = CHECK_THROWS(db::DbError, client.serial([](db::Transaction&) -> int { throw InsufficientFunds(); }));
+    CHECK_EQ(e.code(), db::ErrorCode::Io);
+    CHECK(asked->size() >= 2);
+    CHECK_EQ((*asked)[asked->size() - 2], serial_begun);
+    CHECK_EQ((*asked)[asked->size() - 1], rollback_tag);
+}
+
+TEST(serial_throws_works_error_when_the_rollback_after_it_is_answered) {
+    auto asked = std::make_shared<std::vector<int>>();
+    db::Client client = serial_client("response.ok", asked);
+    CHECK_THROWS(InsufficientFunds, client.serial([](db::Transaction&) { throw InsufficientFunds(); }));
+    CHECK(asked->size() >= 2);
+    CHECK_EQ((*asked)[asked->size() - 2], serial_begun);
+    CHECK_EQ((*asked)[asked->size() - 1], rollback_tag);
 }
 
 CHECK_MAIN

@@ -14,15 +14,17 @@
 //! on it from any thread at once, as the types of `hoie_database_frames`
 //! allow.
 
+use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use hoie_database_frames::{Connection, Database, Directory};
+use hoie_database_frames::{Connection, Database, Directory, Settings};
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::strings::{JNIStr, JNIString};
-use jni::sys::jlong;
+use jni::sys::{jboolean, jlong};
 use jni::{jni_str, Env, EnvUnowned};
 use tokio::runtime::Runtime;
 
@@ -68,15 +70,50 @@ fn plain<'caller, T: Default>(unowned: &mut EnvUnowned<'caller>, work: impl FnOn
     unowned.with_env(|_| -> jni::errors::Result<T> { Ok(work()) }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Opens the data directory at `path`, creating it if it is not there. An
-/// `IOException` if it cannot be opened, as when another process holds it.
+/// A setting of the directory given as nanoseconds: Java passes what
+/// fits in a `long`, saturated.
+fn duration(nanos: jlong) -> Duration {
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
+}
+
+/// Opens the data directory at `path`, creating it if it is not there,
+/// with the settings given (see `hoie_database_frames::Settings`; a
+/// negative `slow_nanos` and a null `archive` are none). An
+/// `IllegalArgumentException` if the settings cannot be, before anything
+/// is opened; an `IOException` if the directory cannot be opened, as when
+/// another process holds it.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_hoiekim_database_Native_open<'caller>(mut unowned: EnvUnowned<'caller>, _class: JClass<'caller>, path: JString<'caller>) -> jlong {
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_hoiekim_database_Native_open<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    path: JString<'caller>,
+    cache_mb: jlong,
+    sync: jboolean,
+    lock_wait_nanos: jlong,
+    slow_nanos: jlong,
+    plan: jboolean,
+    archive: JString<'caller>,
+    archive_every_nanos: jlong,
+    archive_keep_nanos: jlong,
+) -> jlong {
     unowned
         .with_env(|env| -> jni::errors::Result<jlong> {
             let path = PathBuf::from(path.try_to_string(env)?);
-            match runtime().block_on(Directory::open(path)) {
+            let archive = if archive.is_null() { None } else { Some(PathBuf::from(archive.try_to_string(env)?)) };
+            let settings = Settings {
+                cache_mb: u64::try_from(cache_mb).unwrap_or(0),
+                sync,
+                lock_wait: duration(lock_wait_nanos),
+                slow_statement: (slow_nanos >= 0).then(|| duration(slow_nanos)),
+                plan,
+                archive,
+                archive_every: duration(archive_every_nanos),
+                archive_keep: duration(archive_keep_nanos),
+            };
+            match runtime().block_on(Directory::open_with(path, &settings)) {
                 Ok(directory) => Ok(hand(directory)),
+                Err(e) if e.kind() == ErrorKind::InvalidInput => throw(env, jni_str!("java/lang/IllegalArgumentException"), e.to_string()).map(|()| 0),
                 Err(e) => throw(env, jni_str!("java/io/IOException"), e.to_string()).map(|()| 0),
             }
         })
@@ -169,29 +206,59 @@ pub extern "system" fn Java_io_github_hoiekim_database_Native_call<'caller>(
             let written = env.convert_byte_array(&frame)?;
             // SAFETY: Java holds the connection until it frees it.
             let connection = unsafe { held::<Connection>(connection) };
-            let answering = runtime().spawn(connection.call(written));
-            let patience = u64::try_from(timeout_nanos).ok().filter(|&nanos| nanos > 0).map(Duration::from_nanos);
-            let answer = runtime().block_on(async {
-                match patience {
-                    Some(patience) => tokio::time::timeout(patience, answering).await.ok(),
-                    None => Some(answering.await),
-                }
-            });
-            let failed = match answer {
-                Some(Ok(Ok(answer))) => return env.byte_array_from_slice(&answer),
-                None => {
-                    // The request goes on to its end, and the connection ends
-                    // with it: its transaction is rolled back and its named
-                    // locks are let go of, and it answers nothing more.
-                    connection.close();
-                    throw(env, jni_str!("java/net/SocketTimeoutException"), "no answer in time")
-                }
-                Some(Err(failed)) => throw(env, jni_str!("java/lang/IllegalStateException"), failed.to_string()),
-                Some(Ok(Err(e))) => throw(env, jni_str!("java/io/IOException"), e.to_string()),
-            };
-            failed.map(|()| JByteArray::null())
+            answered(env, connection, connection.call(written), timeout_nanos)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Begins a serial transaction on the connection, waiting up to
+/// `lock_wait_nanos` for the write lock: the frames of its answer, as
+/// `call` gives them, and with the same timeout.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_hoiekim_database_Native_beginSerial<'caller>(
+    mut unowned: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    connection: jlong,
+    lock_wait_nanos: jlong,
+    timeout_nanos: jlong,
+) -> JByteArray<'caller> {
+    unowned
+        .with_env(|env| -> jni::errors::Result<JByteArray<'caller>> {
+            // SAFETY: Java holds the connection until it frees it.
+            let connection = unsafe { held::<Connection>(connection) };
+            answered(env, connection, connection.begin_serial(duration(lock_wait_nanos)), timeout_nanos)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// The answer `answering` comes to on `connection`, as `call` gives it.
+fn answered<'caller>(
+    env: &mut Env<'caller>,
+    connection: &Connection,
+    answering: impl Future<Output = io::Result<Vec<u8>>> + Send + 'static,
+    timeout_nanos: jlong,
+) -> jni::errors::Result<JByteArray<'caller>> {
+    let answering = runtime().spawn(answering);
+    let patience = u64::try_from(timeout_nanos).ok().filter(|&nanos| nanos > 0).map(Duration::from_nanos);
+    let answer = runtime().block_on(async {
+        match patience {
+            Some(patience) => tokio::time::timeout(patience, answering).await.ok(),
+            None => Some(answering.await),
+        }
+    });
+    let failed = match answer {
+        Some(Ok(Ok(answer))) => return env.byte_array_from_slice(&answer),
+        None => {
+            // The request goes on to its end, and the connection ends
+            // with it: its transaction is rolled back and its named
+            // locks are let go of, and it answers nothing more.
+            connection.close();
+            throw(env, jni_str!("java/net/SocketTimeoutException"), "no answer in time")
+        }
+        Some(Err(failed)) => throw(env, jni_str!("java/lang/IllegalStateException"), failed.to_string()),
+        Some(Ok(Err(e))) => throw(env, jni_str!("java/io/IOException"), e.to_string()),
+    };
+    failed.map(|()| JByteArray::null())
 }
 
 /// Ends the connection, at once or after the request it is answering: its

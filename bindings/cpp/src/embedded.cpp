@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -54,16 +56,38 @@ public:
     Connection& operator=(const Connection&) = delete;
 
     Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds> timeout) override {
-        // The library waits forever for 0, so a time already up is the
-        // shortest wait it has.
-        std::uint64_t ms = 0;
-        if (timeout) {
-            ms = static_cast<std::uint64_t>(std::max<std::chrono::milliseconds::rep>(timeout->count(), 1));
+        return answered([&](std::uint8_t** bytes, std::size_t* len, char** error) {
+            return hoie_db_call(handle_, written.data(), written.size(), library_wait(timeout), bytes, len, error);
+        });
+    }
+
+    std::optional<Bytes> begin_serial(std::chrono::milliseconds lock_wait, std::optional<std::chrono::milliseconds> timeout) override {
+        const auto wait = static_cast<std::uint64_t>(std::max<std::chrono::milliseconds::rep>(lock_wait.count(), 0));
+        return answered([&](std::uint8_t** bytes, std::size_t* len, char** error) {
+            return hoie_db_begin_serial(handle_, wait, library_wait(timeout), bytes, len, error);
+        });
+    }
+
+    void close() noexcept override { hoie_db_connection_close(handle_); }
+
+private:
+    /// A timeout as the library takes it: it waits forever for 0, so a
+    /// time already up is the shortest wait it has.
+    static std::uint64_t library_wait(std::optional<std::chrono::milliseconds> timeout) {
+        if (!timeout) {
+            return 0;
         }
+        return static_cast<std::uint64_t>(std::max<std::chrono::milliseconds::rep>(timeout->count(), 1));
+    }
+
+    /// What a call of the library answered, its copy freed; or the
+    /// connection's end, thrown.
+    template <class Call>
+    static Bytes answered(Call&& call) {
         std::uint8_t* answer = nullptr;
         std::size_t len = 0;
         char* error = nullptr;
-        const int status = hoie_db_call(handle_, written.data(), written.size(), ms, &answer, &len, &error);
+        const int status = call(&answer, &len, &error);
         std::string message = take(error);
         if (status == HOIE_DB_OK) {
             Bytes out(answer, answer + len);
@@ -76,9 +100,6 @@ public:
         throw std::runtime_error(message.empty() ? "the connection ended" : message);
     }
 
-    void close() noexcept override { hoie_db_connection_close(handle_); }
-
-private:
     std::shared_ptr<NativeDatabase> database_;
     HoieDbConnection* handle_;
 };
@@ -129,14 +150,65 @@ Embedded::~Embedded() {
     }
 }
 
+namespace {
+
+DbError invalid_setting(const std::string& why) {
+    return DbError(ErrorCode::InvalidRequest, "invalid setting of the directory: " + why);
+}
+
+/// A time of the settings in milliseconds, as the library takes it.
+std::uint64_t millis(std::chrono::milliseconds time, const char* name) {
+    if (time.count() < 0) {
+        throw invalid_setting(std::string(name) + " is a negative time");
+    }
+    return static_cast<std::uint64_t>(time.count());
+}
+
+}  // namespace
+
 Embedded Embedded::open(const std::string& path) {
+    return open(path, DirectorySettings{});
+}
+
+Embedded Embedded::open(const std::string& path, const DirectorySettings& settings) {
     // The library reads the path up to its first zero byte, so one with a
     // zero byte in it would be another path.
     if (path.find('\0') != std::string::npos) {
         throw DbError(ErrorCode::Io, "the path " + path + " holds a zero byte");
     }
+    HoieDbSettings native;
+    native.size = sizeof native;
+    if (hoie_db_settings_default(&native) != HOIE_DB_OK) {
+        throw DbError(ErrorCode::Internal, "the library did not fill the settings of the directory");
+    }
+    if (settings.cache_mb) {
+        if (*settings.cache_mb > (std::numeric_limits<std::size_t>::max() >> 20)) {
+            throw invalid_setting("a page cache of " + std::to_string(*settings.cache_mb) + " MB is more than this machine can address");
+        }
+        native.cache_mb = *settings.cache_mb;
+    }
+    if (settings.sync) native.sync = *settings.sync ? 1 : 0;
+    if (settings.lock_wait) native.lock_wait_ms = millis(*settings.lock_wait, "the lock wait");
+    if (settings.slow_statement) {
+        native.slow_ms = static_cast<std::int64_t>(std::min<std::uint64_t>(millis(*settings.slow_statement, "the slow statement"),
+                                                                           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())));
+    }
+    if (settings.plan) native.plan = *settings.plan ? 1 : 0;
+    if (settings.archive) {
+        if (settings.archive->empty() || settings.archive->find('\0') != std::string::npos) {
+            throw invalid_setting("the archive is not the path of a directory");
+        }
+        native.archive = settings.archive->c_str();
+    }
+    if (settings.archive_every) native.archive_every_ms = millis(*settings.archive_every, "the archive's wait");
+    if (settings.archive_keep) {
+        if (*settings.archive_keep > DirectorySettings::longest_archive_keep) {
+            throw invalid_setting("an archive keeps commits for at most 36500 days, or for ever (zero)");
+        }
+        native.archive_keep_ms = millis(*settings.archive_keep, "the archive's keep");
+    }
     char* error = nullptr;
-    HoieDbDirectory* directory = hoie_db_open(path.c_str(), &error);
+    HoieDbDirectory* directory = hoie_db_open_with(path.c_str(), &native, &error);
     std::string message = take(error);
     if (directory == nullptr) {
         throw DbError(ErrorCode::Io, message.empty() ? "the directory " + path + " cannot be opened" : message);
@@ -187,6 +259,20 @@ Client Embedded::client(std::string_view name, bool admin, const Settings& setti
     list.erase(std::remove_if(list.begin(), list.end(), [](const auto& entry) { return !entry.first.lock(); }), list.end());
     list.emplace_back(WeakClient(made), database);
     return made;
+}
+
+std::unique_ptr<Transport> detail::connect(Embedded& here, std::string_view name) {
+    if (!here.state_) {
+        throw DbError(ErrorCode::Unavailable, "the directory was moved from");
+    }
+    char* error = nullptr;
+    const std::string named(name);
+    HoieDbDatabase* handle = hoie_db_database(here.state_->directory, named.c_str(), &error);
+    std::string message = take(error);
+    if (handle == nullptr) {
+        throw DbError(ErrorCode::InvalidRequest, message);
+    }
+    return std::make_unique<Connection>(std::make_shared<NativeDatabase>(handle));
 }
 
 void Embedded::close() {

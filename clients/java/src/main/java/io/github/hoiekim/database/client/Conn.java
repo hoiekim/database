@@ -325,12 +325,7 @@ final class Conn {
         try {
             if (transport != null) {
                 long left = Math.max(1_000_000L, deadline - System.nanoTime());
-                byte[] more = transport.call(frame, Duration.ofNanos(left));
-                byte[] rest = Arrays.copyOfRange(answer, answerAt, answer.length);
-                answer = new byte[rest.length + more.length];
-                System.arraycopy(rest, 0, answer, 0, rest.length);
-                System.arraycopy(more, 0, answer, rest.length, more.length);
-                answerAt = 0;
+                answered(transport.call(frame, Duration.ofNanos(left)));
             } else {
                 out.write(frame);
                 out.flush();
@@ -347,6 +342,60 @@ final class Conn {
 
     void send(Request request) {
         send(request, System.nanoTime() + patienceNanos);
+    }
+
+    /** Adds what the transport answered to what is still to be read. */
+    private void answered(byte[] more) {
+        byte[] rest = Arrays.copyOfRange(answer, answerAt, answer.length);
+        answer = new byte[rest.length + more.length];
+        System.arraycopy(rest, 0, answer, 0, rest.length);
+        System.arraycopy(more, 0, answer, rest.length, more.length);
+        answerAt = 0;
+    }
+
+    /**
+     * Begins a serial transaction on the connection, as
+     * {@link Transport#beginSerial} does: false, having done nothing, if the
+     * connection is a socket or its transport has none. An error from the
+     * database is thrown and leaves the connection usable.
+     */
+    boolean beginSerial(Duration lockWait) {
+        if (transport == null) {
+            return false;
+        }
+        if (broken) {
+            throw lost("an earlier request on this connection was abandoned before its answer was read");
+        }
+        broken = true;
+        long deadline = System.nanoTime() + patienceNanos;
+        byte[] more;
+        try {
+            more = transport.beginSerial(lockWait, Duration.ofNanos(Math.max(1_000_000L, deadline - System.nanoTime())));
+        } catch (SocketTimeoutException e) {
+            close();
+            throw lost("the request could not be sent in time");
+        } catch (IOException e) {
+            throw lost(e.getMessage());
+        }
+        if (more == null) {
+            broken = false;
+            return false;
+        }
+        answered(more);
+        Response response = receive(deadline);
+        if (response.kind == Codec.R_ERROR) {
+            settle();
+            DbException error = (DbException) response.value;
+            if (error.code() == ErrorCode.UNAVAILABLE) {
+                gone = true;
+            }
+            throw error;
+        }
+        if (response.kind != Codec.R_OK) {
+            throw lost("the database answered with something other than the answer to the request");
+        }
+        settle();
+        return true;
     }
 
     /**

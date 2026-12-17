@@ -203,6 +203,75 @@ public final class Client extends Db implements AutoCloseable {
         return value;
     }
 
+    /**
+     * Runs {@code work.apply(tx)}, once, in a transaction that is the
+     * database's only writer while it runs, as {@link #exclusive} does, but
+     * without first waiting for the commits before it to reach the disk: for
+     * transactions that queue for the same rows.
+     *
+     * <p>An {@code exclusive} transaction shows {@code work} only what is on
+     * disk, so each begins by waiting for the sync of the one before it, and
+     * a queue of them moves at one sync apiece. Here {@code work} reads the
+     * newest commit as it stands, which a crash in the next moment may still
+     * take back, and nothing leaves this call until that cannot happen: the
+     * value {@code work} returns, or what it throws, is given to the caller
+     * only once every commit the transaction read is on disk, and its own
+     * with them. The transactions then follow each other as fast as they run
+     * and share the syncs.
+     *
+     * <p>If that never comes to pass, because the disk fails first, the call
+     * throws the disk's error whatever {@code work} did: what {@code work}
+     * made of a commit that may never have been is nobody's to act on.
+     *
+     * <p>The price is a rule for {@code work}: it must do nothing but talk to
+     * the database through the transaction it is given. Whatever else it did
+     * with what it read (a message sent, a line written) could be about a
+     * commit that, after a crash, was never made. What it returns is safe to
+     * act on, as with any other transaction.
+     *
+     * <p>Only a database held in this process ({@code kim.hoie:database}) has
+     * such transactions. Over a connection to a server this is
+     * {@code exclusive}.
+     */
+    public <T> T serial(Function<Transaction, T> work) {
+        Lease lease = pool.acquire();
+        boolean serial;
+        try {
+            serial = lease.conn().beginSerial(config.lockWait());
+        } catch (RuntimeException | Error e) {
+            lease.release();
+            throw e;
+        }
+        if (!serial) {
+            lease.release();
+            return exclusive(work);
+        }
+        lease.held = true;
+        Transaction tx = new Transaction(lease);
+        T value;
+        try {
+            value = work.apply(tx);
+        } catch (RuntimeException | Error e) {
+            // What work threw may rest on what it read, so it is the
+            // caller's only once that is on disk, which is what the rollback
+            // waits for. If the wait fails (the disk did, and the commit
+            // work read may be one that never was), the caller is told that
+            // and not what work made of the commit. A transaction work ended
+            // itself has waited already.
+            if (!tx.isEnded()) {
+                try {
+                    tx.rollback();
+                } catch (RuntimeException lost) {
+                    lost.addSuppressed(e);
+                    throw lost;
+                }
+            }
+            throw e;
+        }
+        tx.commit();
+        return value;
+    }
+
     /** The same for a transaction that only reads: {@code work} sees one moment of the database. */
     public <T> T read(Function<Transaction, T> work) {
         try (Transaction tx = beginRead()) {

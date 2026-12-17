@@ -30,7 +30,16 @@ where the client's requests go.
 - `Embedded::open(path)` opens the databases in the directory, creating
   it if it is not there and recovering each database as a server does
   when it starts. A directory that cannot be opened is a `DbError` of
-  code `Io`, whose message says why.
+  code `Io`, whose message says why. `Embedded::open(path, settings)`
+  opens it with a server's settings (`docs/OPERATIONS.md`), each its
+  default where `Embedded::DirectorySettings` leaves it out: `cache_mb`
+  (32), `sync` (true), `lock_wait` (30 seconds; a write that is not in a
+  transaction), `slow_statement` (none; statements this slow are written
+  to standard error with what they read), `plan` (true), `archive`
+  (none; a directory to keep the log in, for restoring to a moment),
+  `archive_every` (60 seconds) and `archive_keep` (7 days, at most
+  `longest_archive_keep`; zero for ever). A setting that cannot be is a
+  `DbError` of code `InvalidRequest`, and nothing is opened.
 - `here.database(name, settings)` is a client of the database `name`,
   which is created if there is none. `Embedded::Settings` holds what of
   a `Config` may be given: `pool_size`, `statement_timeout` and
@@ -39,6 +48,10 @@ where the client's requests go.
   `Unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A client's `serial(work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `exclusive`.
 - `here.close()` writes a checkpoint of every database and closes the
   clients made from it: their requests fail with `Unavailable` from then
   on. An `Embedded` destroyed without it is closed then, and an error

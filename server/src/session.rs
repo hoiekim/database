@@ -191,6 +191,49 @@ enum Txn {
 
 type RestoreTask = tokio::task::JoinHandle<DbResult<Vec<(String, Vec<u8>)>>>;
 
+/// Reads a restore from what the connection sends, on a thread of its
+/// own: the chunks come in on `incoming`, and the databases are put in
+/// place when it closes.
+#[cfg(not(target_family = "wasm"))]
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Vec<u8>>) -> RestoreTask {
+    crate::spawn_blocking(move || {
+        let mut restore = Restore::new(&state.engine, replace);
+        while let Some(chunk) = incoming.blocking_recv() {
+            restore.feed(&chunk).map_err(|e| e.into_db())?;
+        }
+        restored(&state, restore)
+    })
+}
+
+/// The same built for WebAssembly, which has no thread to read it on: a
+/// task of the module's runtime, which takes each chunk as it comes, while
+/// the request that sent it is being answered.
+#[cfg(target_family = "wasm")]
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Vec<u8>>) -> RestoreTask {
+    tokio::spawn(async move {
+        let mut restore = Restore::new(&state.engine, replace);
+        while let Some(chunk) = incoming.recv().await {
+            restore.feed(&chunk).map_err(|e| e.into_db())?;
+        }
+        restored(&state, restore)
+    })
+}
+
+/// Puts a restore read whole in place, with its databases' passwords.
+fn restored(state: &Arc<State>, restore: Restore<'_>) -> DbResult<Vec<(String, Vec<u8>)>> {
+    let restored = restore.finish().map_err(|e| e.into_db())?;
+    // The passwords come back with the databases.
+    {
+        let mut access = state.access.lock().unwrap();
+        for (name, note) in &restored {
+            access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+        }
+    }
+    #[cfg(feature = "cluster")]
+    crate::cluster::note_local(state)?;
+    Ok(restored)
+}
+
 pub(crate) struct Session {
     id: u64,
     state: Arc<State>,
@@ -2238,33 +2281,11 @@ impl Session {
                 Ok(vec![Response::Text(report)])
             }
             Admin::RestoreBegin { replace } => {
-                // A restore reads what the connection sends on a thread
-                // of its own, and WebAssembly has no threads.
-                if cfg!(target_family = "wasm") {
-                    return Err(DbError::invalid("a restore is read on a thread of its own, and this build, for WebAssembly, has none: restore with `database restore` from a server on the same directory, or with a native package"));
-                }
                 if self.restore.is_some() {
                     return Err(DbError::invalid("a restore is already under way on this connection"));
                 }
-                let (chunks, mut incoming) = mpsc::channel::<Vec<u8>>(4);
-                let task = crate::spawn_blocking(move || {
-                    let mut restore = Restore::new(&state.engine, replace);
-                    while let Some(chunk) = incoming.blocking_recv() {
-                        restore.feed(&chunk).map_err(|e| e.into_db())?;
-                    }
-                    let restored = restore.finish().map_err(|e| e.into_db())?;
-                    // The passwords come back with the databases.
-                    {
-                        let mut access = state.access.lock().unwrap();
-                        for (name, note) in &restored {
-                            access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                        }
-                    }
-                    #[cfg(feature = "cluster")]
-                    crate::cluster::note_local(&state)?;
-                    Ok(restored)
-                });
-                self.restore = Some((chunks, task));
+                let (chunks, incoming) = mpsc::channel::<Vec<u8>>(4);
+                self.restore = Some((chunks, restore(state, replace, incoming)));
                 Ok(vec![Response::Ok])
             }
             Admin::RestoreChunk(bytes) => {

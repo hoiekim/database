@@ -33,6 +33,7 @@ import "C"
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -78,22 +79,161 @@ type directory struct{ c *C.HoieDbDirectory }
 
 // Open opens the databases of the directory at path, creating it if it
 // is not there and recovering each database, as a server does when it
-// starts. One process has a directory at a time: while this one holds
-// it, another process, or a server, cannot open it.
-func Open(path string) (*Embedded, error) {
+// starts, with a server's settings unless options say otherwise. One
+// process has a directory at a time: while this one holds it, another
+// process, or a server, cannot open it.
+//
+// Options that cannot be, such as a negative time, are refused with a
+// *database.DbError of CodeInvalidRequest, before anything is opened.
+func Open(path string, options ...Option) (*Embedded, error) {
 	if strings.ContainsRune(path, 0) {
 		return nil, errors.New("a path with a zero byte in it")
+	}
+	var settings C.HoieDbSettings
+	settings.size = C.size_t(unsafe.Sizeof(settings))
+	if C.hoie_db_settings_default(&settings) != C.HOIE_DB_OK {
+		return nil, &database.DbError{Code: database.CodeInternal, Message: "the library did not fill the settings of the directory"}
+	}
+	o := &openSettings{c: &settings}
+	for _, option := range options {
+		option(o)
+	}
+	if o.refused != "" {
+		return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: invalidSetting + o.refused}
+	}
+	if o.archive != nil {
+		archive := C.CString(*o.archive)
+		defer C.free(unsafe.Pointer(archive))
+		settings.archive = archive
 	}
 	text := C.CString(path)
 	defer C.free(unsafe.Pointer(text))
 	var why *C.char
-	opened := C.hoie_db_open(text, &why)
+	opened := C.hoie_db_open_with(text, &settings, &why)
 	if opened == nil {
-		return nil, errors.New(message(why))
+		refused := message(why)
+		// Settings only the library could tell cannot be.
+		if strings.HasPrefix(refused, invalidSetting) {
+			return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: refused}
+		}
+		return nil, errors.New(refused)
 	}
 	d := &directory{opened}
 	runtime.SetFinalizer(d, func(d *directory) { C.hoie_db_directory_free(d.c) })
 	return &Embedded{directory: d}, nil
+}
+
+// invalidSetting begins the message of a setting that cannot be.
+const invalidSetting = "invalid setting of the directory: "
+
+// LongestArchiveKeep is the longest an archive keeps commits for, short
+// of for ever (DATABASE_ARCHIVE_DAYS): 36500 days.
+const LongestArchiveKeep = 36_500 * 24 * time.Hour
+
+// Option is a setting of the directory, as a server takes it from its
+// environment (docs/OPERATIONS.md in the repository): each is a server's
+// default unless given.
+type Option func(*openSettings)
+
+type openSettings struct {
+	c       *C.HoieDbSettings
+	archive *string
+	// refused is why an option cannot be, if one cannot.
+	refused string
+}
+
+// millis is d in milliseconds, with why it cannot be a time if it cannot.
+func (o *openSettings) millis(what string, d time.Duration) C.uint64_t {
+	if d < 0 {
+		o.refused = fmt.Sprintf("%s is a negative time, %v", what, d)
+		return 0
+	}
+	return C.uint64_t(d.Milliseconds())
+}
+
+// CacheMB is the memory for cached pages, shared by every database, in
+// MB (DATABASE_CACHE_MB): 32 unless given.
+func CacheMB(mb uint64) Option {
+	return func(o *openSettings) {
+		if mb > uint64(^uint(0)>>20) {
+			o.refused = fmt.Sprintf("a page cache of %d MB is more than this machine can address", mb)
+			return
+		}
+		o.c.cache_mb = C.uint64_t(mb)
+	}
+}
+
+// Sync is whether a commit waits for the disk: true unless given. False
+// is for tests: a crash can then lose the last moments of commits, never
+// corrupt them.
+func Sync(sync bool) Option {
+	return func(o *openSettings) { o.c.sync = flag(sync) }
+}
+
+// WriteLockWait is how long a write that is not in a transaction waits
+// for the database's write lock: 30 seconds unless given. A client's own
+// LockWait is how long its transactions wait.
+func WriteLockWait(d time.Duration) Option {
+	return func(o *openSettings) { o.c.lock_wait_ms = o.millis("the write lock wait", d) }
+}
+
+// SlowStatement has a statement that takes d or longer written to the
+// process's standard error, with what it read (DATABASE_SLOW_MS). None
+// is unless given.
+func SlowStatement(d time.Duration) Option {
+	return func(o *openSettings) { o.c.slow_ms = C.int64_t(o.millis("the slow statement", d)) }
+}
+
+// Plan is whether a query that names no way in has one chosen for it
+// (DATABASE_PLAN): true unless given. False: it reads its whole table.
+func Plan(plan bool) Option {
+	return func(o *openSettings) { o.c.plan = flag(plan) }
+}
+
+// Archive is a directory to keep the log in beyond its checkpoints, so
+// that a database can be restored as it stood at a moment
+// (DATABASE_ARCHIVE). None is kept unless given.
+func Archive(path string) Option {
+	return func(o *openSettings) {
+		if path == "" || strings.ContainsRune(path, 0) {
+			o.refused = "the archive is not the path of a directory"
+			return
+		}
+		o.archive = &path
+	}
+}
+
+// ArchiveEvery is, with an archive, the longest a commit waits before
+// its log file is copied there (DATABASE_ARCHIVE_SECONDS): 60 seconds
+// unless given; 0 leaves it to the ordinary checkpoints.
+func ArchiveEvery(d time.Duration) Option {
+	return func(o *openSettings) { o.c.archive_every_ms = o.millis("the archive's copy", d) }
+}
+
+// ArchiveKeep is, with an archive, how far back it restores to
+// (DATABASE_ARCHIVE_DAYS): 7 days unless given; 0 keeps everything, for
+// ever. At most LongestArchiveKeep.
+func ArchiveKeep(d time.Duration) Option {
+	return func(o *openSettings) {
+		if d > LongestArchiveKeep {
+			o.refused = "an archive keeps commits for at most 36500 days, or for ever (zero)"
+			return
+		}
+		o.c.archive_keep_ms = o.millis("the archive's keep", d)
+	}
+}
+
+// uncheckedArchiveKeep is ArchiveKeep as the library alone checks it: for
+// a test of what the library refuses.
+func uncheckedArchiveKeep(ms uint64) Option {
+	return func(o *openSettings) { o.c.archive_keep_ms = C.uint64_t(ms) }
+}
+
+func flag(on bool) C.int {
+	if on {
+		return 1
+	}
+	return 0
 }
 
 // Setting changes the configuration of a client made here: of its
@@ -120,6 +260,15 @@ func LockWait(d time.Duration) Setting { return func(c *database.Config) { c.Loc
 // Each call makes a client of its own, which is kept until Close: ask
 // once for each database, and share the client.
 func (e *Embedded) Database(ctx context.Context, name string, settings ...Setting) (*database.Client, error) {
+	db, err := e.database(name)
+	if err != nil {
+		return nil, err
+	}
+	return e.client(ctx, db, name, settings)
+}
+
+// database is the library's handle of the database name.
+func (e *Embedded) database(name string) (*handle, error) {
 	if strings.ContainsRune(name, 0) {
 		return nil, &database.DbError{Code: database.CodeInvalidRequest, Message: "a database name with a zero byte in it"}
 	}
@@ -131,7 +280,7 @@ func (e *Embedded) Database(ctx context.Context, name string, settings ...Settin
 	if db == nil {
 		return nil, errors.New(message(why))
 	}
-	return e.client(ctx, newHandle(db), name, settings)
+	return newHandle(db), nil
 }
 
 // Admin is a client on no database: for creating, dropping and listing
@@ -273,6 +422,11 @@ type answer struct {
 // ctx is done is not kept waiting: the connection is then closed, and
 // the request goes on to its end.
 func (c *connection) Call(ctx context.Context, frame []byte) ([]byte, error) {
+	return c.ask(ctx, func(timeoutMs C.uint64_t) answer { return c.call(frame, timeoutMs) })
+}
+
+// ask runs calling, a call of the library, as Call runs one.
+func (c *connection) ask(ctx context.Context, calling func(timeoutMs C.uint64_t) answer) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		// Nothing is asked of the library for a caller already gone.
 		return nil, err
@@ -291,7 +445,7 @@ func (c *connection) Call(ctx context.Context, frame []byte) ([]byte, error) {
 	}
 	done := make(chan answer, 1)
 	go func() {
-		done <- c.call(frame, timeoutMs)
+		done <- calling(timeoutMs)
 	}()
 	select {
 	case got := <-done:
@@ -303,15 +457,35 @@ func (c *connection) Call(ctx context.Context, frame []byte) ([]byte, error) {
 }
 
 func (c *connection) call(frame []byte, timeoutMs C.uint64_t) answer {
+	return c.answer(func(data **C.uint8_t, length *C.size_t, why **C.char) C.int {
+		var start *C.uint8_t
+		if len(frame) > 0 {
+			start = (*C.uint8_t)(unsafe.Pointer(&frame[0]))
+		}
+		return C.hoie_db_call(c.c, start, C.size_t(len(frame)), timeoutMs, data, length, why)
+	})
+}
+
+// BeginSerial begins a serial transaction on the connection, waiting up
+// to lockWait for the write lock: the frame of its answer, as Call gives
+// it, and with the same waiting for ctx.
+func (c *connection) BeginSerial(ctx context.Context, lockWait time.Duration) ([]byte, error) {
+	lockWaitMs := C.uint64_t(max(lockWait.Milliseconds(), 0))
+	return c.ask(ctx, func(timeoutMs C.uint64_t) answer {
+		return c.answer(func(data **C.uint8_t, length *C.size_t, why **C.char) C.int {
+			return C.hoie_db_begin_serial(c.c, lockWaitMs, timeoutMs, data, length, why)
+		})
+	})
+}
+
+// answer is what the library's call gives, with the connection's call
+// ended.
+func (c *connection) answer(calling func(data **C.uint8_t, length *C.size_t, why **C.char) C.int) answer {
 	defer c.done()
 	var data *C.uint8_t
 	var length C.size_t
 	var why *C.char
-	var start *C.uint8_t
-	if len(frame) > 0 {
-		start = (*C.uint8_t)(unsafe.Pointer(&frame[0]))
-	}
-	switch C.hoie_db_call(c.c, start, C.size_t(len(frame)), timeoutMs, &data, &length, &why) {
+	switch calling(&data, &length, &why) {
 	case C.HOIE_DB_OK:
 		defer C.hoie_db_bytes_free(data, length)
 		bytes := make([]byte, length)

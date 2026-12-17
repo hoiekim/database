@@ -156,7 +156,8 @@ pub struct Wal {
     synced: Mutex<Synced>,
     wake: Condvar,
     /// Syncs of the log made for commits: how many commits each covered
-    /// is the commits over this.
+    /// is the commits over this. None are made, and none counted, while
+    /// `sync` is false.
     pub syncs: AtomicU64,
     /// When false, `sync_to` returns at once: commits are then only as
     /// durable as the operating system makes them.
@@ -392,7 +393,9 @@ impl Wal {
             };
             let result = if self.sync { file.sync() } else { Ok(()) };
             drop(syncing);
-            self.syncs.fetch_add(1, Ordering::Relaxed);
+            if self.sync {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+            }
             synced = self.synced();
             synced.syncing = false;
             match result {
@@ -1182,6 +1185,19 @@ mod tests {
         })
         .unwrap();
         assert_eq!(none, 0);
+    }
+
+    // `stats` reports these: a log that makes no syncs counts none.
+    #[test]
+    fn the_syncs_counted_are_the_syncs_made() {
+        for sync in [true, false] {
+            let wal = Wal::create(Arc::new(MemVfs::new()), Path::new("/d"), "t", UUID, 1, 0, sync).unwrap();
+            for version in 1..=3 {
+                wal.append(version, b"record").unwrap();
+                assert_eq!(wal.sync_to(version).unwrap(), version);
+            }
+            assert_eq!(wal.syncs.load(Ordering::Relaxed), if sync { 3 } else { 0 }, "with sync {sync}");
+        }
     }
 
     #[test]

@@ -121,6 +121,15 @@ public:
     /// Ends the connection: its transaction is rolled back and its named
     /// locks are let go of, as a server does when a socket closes.
     virtual void close() noexcept = 0;
+    /// Begins a serial transaction on the connection (see the client's
+    /// `serial`), waiting up to `lock_wait` for the write lock: the frame
+    /// that answers, as `call` gives it. None, as here, if the connection
+    /// has no such transactions; the client's `serial` is then `exclusive`.
+    virtual std::optional<Bytes> begin_serial(std::chrono::milliseconds lock_wait, std::optional<std::chrono::milliseconds> timeout) {
+        (void)lock_wait;
+        (void)timeout;
+        return std::nullopt;
+    }
 };
 
 /// Opens a `Transport` for each connection a client makes, in place of a
@@ -170,6 +179,10 @@ public:
     /// in several put together. An error from the server is thrown, and
     /// leaves the connection usable.
     codec::Response call(const codec::Request& request);
+    /// Begins a serial transaction, waiting up to `lock_wait` for the
+    /// write lock, if the connection is a `Transport` that has them; false,
+    /// having done nothing, if not. An error from the database is thrown.
+    bool begin_serial(std::chrono::milliseconds lock_wait);
     void close() noexcept;
 
     /// Set while the stream cannot be trusted to be between two requests:

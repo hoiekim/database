@@ -20,8 +20,20 @@ export interface NativeDatabase {
   release(): void;
 }
 
+/** How the module is told to open a directory: `Settings`, read. Times in seconds. */
+export interface NativeSettings {
+  cacheMb?: number;
+  sync?: boolean;
+  lockWait?: number;
+  slowStatement?: number;
+  plan?: boolean;
+  archive?: string;
+  archiveEvery?: number;
+  archiveKeep?: number;
+}
+
 interface Native {
-  open(path: string): Promise<NativeDirectory>;
+  open(path: string, settings?: NativeSettings): Promise<NativeDirectory>;
 }
 
 function load(): Native {

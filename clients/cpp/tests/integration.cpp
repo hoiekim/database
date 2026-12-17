@@ -647,6 +647,45 @@ TEST(commit_and_rollback) {
     CHECK_EQ(balance(db, 1), std::int64_t{60});
 }
 
+TEST(serial_runs_its_work_once_alone_and_gives_the_caller_its_outcome) {
+    // Over a server this is `exclusive`; on a directory held in this
+    // process (DATABASE_TEST_EMBEDDED) it begins a serial transaction. The
+    // outcome is the same.
+    Transactions c;
+    Client& db = c.db;
+    int runs = 0;
+    const std::int64_t seen = db.serial([&](Transaction& tx) {
+        ++runs;
+        const std::int64_t before = balance(tx, 1);
+        tx.update(set_balance(1, before - 30));
+        return before;
+    });
+    CHECK_EQ(seen, std::int64_t{100});
+    CHECK_EQ(runs, 1);
+    CHECK_EQ(balance(db, 1), std::int64_t{70});
+    // What the work throws is the caller's, and nothing of it is written.
+    CHECK_THROWS(std::runtime_error, db.serial([](Transaction& tx) {
+        tx.update(set_balance(1, 0));
+        throw std::runtime_error("insufficient funds");
+    }));
+    CHECK_EQ(balance(db, 1), std::int64_t{70});
+    // A statement that fails fails the call, and the rest goes with it.
+    CODE(UniqueViolation, db.serial([](Transaction& tx) {
+        tx.update(set_balance(2, 0));
+        tx.insert(Insert::into("accounts").set("id", 1).set("balance", 0));
+    }));
+    CHECK_EQ(balance(db, 2), std::int64_t{100});
+    // Work that ends the transaction itself: its rollback is kept, and what it throws given.
+    CHECK_THROWS(std::logic_error, db.serial([](Transaction& tx) {
+        tx.update(set_balance(2, 0));
+        tx.rollback();
+        throw std::logic_error("rolled back by hand");
+    }));
+    CHECK_EQ(balance(db, 2), std::int64_t{100});
+    // The connection it ran on goes back to the pool holding nothing.
+    CHECK_EQ(db.exclusive([](Transaction& tx) { return balance(tx, 2); }), std::int64_t{100});
+}
+
 TEST(a_failed_statement_ends_the_transaction_unless_a_savepoint_was_taken) {
     Transactions c;
     Client& db = c.db;

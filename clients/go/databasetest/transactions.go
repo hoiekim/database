@@ -96,6 +96,63 @@ var transactions = []test{
 		e.same(affected, uint64(1))
 		e.same(e.balance(db, 1), int64(60))
 	}),
+	// Against a server Serial is Exclusive; against a directory held in
+	// this process (the package embedded) it begins a serial transaction,
+	// and the same holds of it.
+	withAccounts("SerialRunsItsWorkOnceAloneAndGivesTheCallerItsOutcome", func(e *env) {
+		db := e.db
+		runs := 0
+		var seen int64
+		e.must(db.Serial(ctx, func(tx *database.Transaction) error {
+			runs++
+			seen = e.balance(tx, 1)
+			return update(tx, setBalance(1, seen-30))
+		}))
+		e.same([]int64{seen, int64(runs)}, []int64{100, 1})
+		e.same(e.balance(db, 1), int64(70))
+		// What work returns is the caller's, and nothing of it is written.
+		err := db.Serial(ctx, func(tx *database.Transaction) error {
+			if err := update(tx, setBalance(1, 0)); err != nil {
+				return err
+			}
+			return errChangedMyMind
+		})
+		if !errors.Is(err, errChangedMyMind) {
+			e.Fatalf("expected the work's own error, got %v", err)
+		}
+		e.same(e.balance(db, 1), int64(70))
+		// A statement that fails fails the call, and the rest goes with it.
+		e.code(database.CodeUniqueViolation, db.Serial(ctx, func(tx *database.Transaction) error {
+			if err := update(tx, setBalance(2, 0)); err != nil {
+				return err
+			}
+			_, err := tx.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 0))
+			return err
+		}))
+		e.same(e.balance(db, 2), int64(100))
+		// Work that ends the transaction itself: its rollback is kept, and
+		// its error given.
+		err = db.Serial(ctx, func(tx *database.Transaction) error {
+			if err := update(tx, setBalance(2, 0)); err != nil {
+				return err
+			}
+			if err := tx.Rollback(ctx); err != nil {
+				return err
+			}
+			return errChangedMyMind
+		})
+		if !errors.Is(err, errChangedMyMind) {
+			e.Fatalf("expected the work's own error, got %v", err)
+		}
+		e.same(e.balance(db, 2), int64(100))
+		// The connection it ran on goes back to the pool holding nothing.
+		var after int64
+		e.must(db.Exclusive(ctx, func(tx *database.Transaction) error {
+			after = e.balance(tx, 2)
+			return nil
+		}))
+		e.same(after, int64(100))
+	}),
 	withAccounts("AFailedStatementEndsTheTransactionUnlessASavepointWasTaken", func(e *env) {
 		db := e.db
 		tx, err := db.Begin(ctx)

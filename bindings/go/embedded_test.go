@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,11 +87,36 @@ func TestMain(m *testing.M) {
 
 // act is what the other process does with the directory at path.
 func act(action, path string) error {
-	here, err := embedded.Open(path)
+	var options []embedded.Option
+	switch action {
+	case "planned", "unplanned":
+		options = []embedded.Option{embedded.Plan(action == "planned"), embedded.SlowStatement(0)}
+	case "quiet":
+		options = []embedded.Option{embedded.Plan(true)}
+	}
+	here, err := embedded.Open(path, options...)
 	if err != nil {
 		return err
 	}
 	switch action {
+	case "planned", "unplanned", "quiet":
+		// Ten rows, and one of them queried by its key.
+		db, err := here.Database(ctx, "shop")
+		if err != nil {
+			return err
+		}
+		if err := db.CreateTable(ctx, database.NewTable("items").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")); err != nil {
+			return err
+		}
+		for id := 1; id <= 10; id++ {
+			if _, err := db.Insert(ctx, database.InsertInto("items").Set("id", id)); err != nil {
+				return err
+			}
+		}
+		if _, err := db.Query(ctx, database.QueryTable("items").Filter(database.Col("id").Eq(3))); err != nil {
+			return err
+		}
+		return here.Close()
 	case "open":
 		return nil
 	case "insert":
@@ -122,6 +148,14 @@ func act(action, path string) error {
 // process does not end of itself within a minute.
 func elsewhere(t *testing.T, path, action string) (string, error) {
 	t.Helper()
+	out, _, err := elsewhereWithErrors(t, path, action)
+	return out, err
+}
+
+// elsewhereWithErrors is elsewhere, with what the process wrote to its
+// standard error.
+func elsewhereWithErrors(t *testing.T, path, action string) (string, string, error) {
+	t.Helper()
 	run, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(run, os.Args[0])
@@ -133,9 +167,9 @@ func elsewhere(t *testing.T, path, action string) (string, error) {
 		t.Fatalf("the other process did not end: %v", run.Err())
 	}
 	if err != nil {
-		return out.String(), fmt.Errorf("%v: %s", err, errOut.String())
+		return out.String(), errOut.String(), fmt.Errorf("%v: %s", err, errOut.String())
 	}
-	return out.String(), nil
+	return out.String(), errOut.String(), nil
 }
 
 func must(t testing.TB, err error) {
@@ -395,4 +429,198 @@ func TestAClientDroppedWithoutClosingLetsGoOfTheDirectory(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// numberBefore is the number in report right before after, on the line
+// that begins with line.
+func numberBefore(t testing.TB, report, line, after string) int64 {
+	t.Helper()
+	for _, l := range strings.Split(report, "\n") {
+		if strings.HasPrefix(l, line) && strings.Contains(l, after) {
+			words := strings.FieldsFunc(l[:strings.Index(l, after)], func(r rune) bool { return r == ' ' || r == ',' })
+			var n int64
+			if _, err := fmt.Sscan(words[len(words)-1], &n); err != nil {
+				t.Fatalf("no number before %q in %q", after, l)
+			}
+			return n
+		}
+	}
+	t.Fatalf("no line %s in %s", line, report)
+	return 0
+}
+
+func TestADirectoryIsOpenedAsItsSettingsSay(t *testing.T) {
+	for _, c := range []struct {
+		cacheMB uint64
+		sync    bool
+	}{{3, false}, {5, true}} {
+		dir := t.TempDir()
+		archive := filepath.Join(dir, "archive")
+		here, err := embedded.Open(filepath.Join(dir, "data"), embedded.CacheMB(c.cacheMB), embedded.Sync(c.sync),
+			embedded.WriteLockWait(200*time.Millisecond), embedded.Archive(archive))
+		must(t, err)
+		db, err := here.Database(ctx, "shop")
+		must(t, err)
+		must(t, db.CreateTable(ctx, accounts()))
+		stats := func() string {
+			report, err := db.Admin().Stats(ctx)
+			must(t, err)
+			return report
+		}
+		before := numberBefore(t, stats(), "database shop:", "syncs of the log")
+		for id := 1; id <= 5; id++ {
+			_, err := db.Insert(ctx, database.InsertInto("accounts").Set("id", id).Set("balance", 0))
+			must(t, err)
+		}
+		report := stats()
+		same(t, numberBefore(t, report, "cache:", "pages"), int64(c.cacheMB*(1<<20)/8192))
+		// Each of the five commits is synced, or none is.
+		synced := numberBefore(t, report, "database shop:", "syncs of the log") - before
+		if c.sync && synced < 5 || !c.sync && synced != 0 {
+			t.Fatalf("%d syncs of the log for five commits, with sync %v", synced, c.sync)
+		}
+		if !strings.Contains(report, "\narchive of shop:") {
+			t.Fatalf("no archive in %s", report)
+		}
+		// A write waits for the write lock as long as the directory says.
+		tx, err := db.Begin(ctx)
+		must(t, err)
+		_, err = tx.Update(ctx, database.UpdateTable("accounts").Key(1).Set("balance", 1))
+		must(t, err)
+		other, err := here.Database(ctx, "shop")
+		must(t, err)
+		_, err = other.Insert(ctx, database.InsertInto("accounts").Set("id", 9).Set("balance", 0))
+		waited := code(t, database.CodeLockTimeout, err)
+		if !strings.Contains(waited.Message, "waited 200ms for the write lock") {
+			t.Fatal(waited.Message)
+		}
+		must(t, tx.Rollback(ctx))
+		must(t, here.Close())
+		archived, err := os.ReadDir(archive)
+		must(t, err)
+		if len(archived) == 0 {
+			t.Fatalf("nothing was archived in %s", archive)
+		}
+	}
+	// Unless given, each setting is a server's.
+	here := open(t, directory(t))
+	defer func() { must(t, here.Close()) }()
+	admin, err := here.Admin(ctx)
+	must(t, err)
+	report, err := admin.Admin().Stats(ctx)
+	must(t, err)
+	same(t, numberBefore(t, report, "cache:", "pages"), int64(32*(1<<20)/8192))
+}
+
+func TestADirectoryLogsItsSlowStatementsAndPlansItsQueriesAsItsSettingsSay(t *testing.T) {
+	query := func(action string) string {
+		t.Helper()
+		_, log, err := elsewhereWithErrors(t, directory(t), action)
+		must(t, err)
+		for _, line := range strings.Split(log, "\n") {
+			if strings.HasPrefix(line, "database: slow:") && strings.Contains(line, "query") {
+				return line
+			}
+		}
+		t.Fatalf("no slow query in %s", log)
+		return ""
+	}
+	// Planned, the query reads the one row its key names; not, the whole table.
+	if line := query("planned"); !strings.Contains(line, "read 0 index entries and 1 rows; chose ") {
+		t.Fatal(line)
+	}
+	if line := query("unplanned"); !strings.HasSuffix(line, "read 0 index entries and 10 rows") {
+		t.Fatal(line)
+	}
+	_, log, err := elsewhereWithErrors(t, directory(t), "quiet")
+	must(t, err)
+	if strings.Contains(log, "database: slow:") {
+		t.Fatal(log)
+	}
+}
+
+func TestSettingsThatCannotBeAreRefusedBeforeAnythingIsOpened(t *testing.T) {
+	path := directory(t)
+	for _, c := range []struct {
+		option embedded.Option
+		why    string
+	}{
+		{embedded.WriteLockWait(-time.Second), "negative"},
+		{embedded.SlowStatement(-time.Second), "negative"},
+		{embedded.ArchiveEvery(-time.Second), "negative"},
+		{embedded.Archive(""), "archive"},
+		{embedded.ArchiveKeep(embedded.LongestArchiveKeep + time.Millisecond), "36500 days"},
+		{embedded.CacheMB(math.MaxUint64), "more than this machine can address"},
+		// The library refuses it too, as the same error.
+		{embedded.UncheckedArchiveKeep(uint64((embedded.LongestArchiveKeep + time.Millisecond).Milliseconds())), "36500 days"},
+	} {
+		_, err := embedded.Open(path, c.option)
+		refused := code(t, database.CodeInvalidRequest, err)
+		if !strings.HasPrefix(refused.Message, "invalid setting of the directory: ") || !strings.Contains(refused.Message, c.why) {
+			t.Fatal(refused.Message)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("a directory was made for settings that were refused")
+	}
+}
+
+// counted is a connection of the directory that counts the serial
+// transactions it begins.
+type counted struct {
+	database.SerialTransport
+	begun *[]time.Duration
+}
+
+func (c counted) BeginSerial(ctx context.Context, lockWait time.Duration) ([]byte, error) {
+	*c.begun = append(*c.begun, lockWait)
+	return c.SerialTransport.BeginSerial(ctx, lockWait)
+}
+
+func TestSerialBeginsASerialTransactionOnTheDirectorysConnection(t *testing.T) {
+	here := open(t, directory(t))
+	defer func() { must(t, here.Close()) }()
+	connect, err := embedded.ConnectorOf(here, "shop")
+	must(t, err)
+	var begun []time.Duration
+	config := database.NewConfig("", 0, "shop", "")
+	config.LockWait = 7 * time.Second
+	config.Connector = func() (database.Transport, error) {
+		t, err := connect()
+		if err != nil {
+			return nil, err
+		}
+		return counted{t.(database.SerialTransport), &begun}, nil
+	}
+	db, err := database.ConnectConfig(ctx, config)
+	must(t, err)
+	defer db.Close()
+	must(t, db.CreateTable(ctx, accounts()))
+	_, err = db.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 100))
+	must(t, err)
+	var seen int64
+	must(t, db.Serial(ctx, func(tx *database.Transaction) error {
+		row, _, err := tx.Get(ctx, "accounts", 1)
+		if err != nil {
+			return err
+		}
+		seen = row.Get("balance").(int64)
+		_, err = tx.Update(ctx, database.UpdateTable("accounts").Key(1).Set("balance", database.Col("balance").Sub(30)))
+		return err
+	}))
+	same(t, seen, int64(100))
+	same(t, begun, []time.Duration{7 * time.Second})
+	same(t, balances(t, db), []any{int64(70)})
+	refused := errors.New("insufficient funds")
+	err = db.Serial(ctx, func(tx *database.Transaction) error {
+		if _, err := tx.Update(ctx, database.UpdateTable("accounts").Key(1).Set("balance", 0)); err != nil {
+			return err
+		}
+		return refused
+	})
+	if !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	same(t, balances(t, db), []any{int64(70)})
+	same(t, len(begun), 2)
 }

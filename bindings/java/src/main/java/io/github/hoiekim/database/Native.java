@@ -91,8 +91,16 @@ final class Native {
         }
     }
 
-    /** Opens the directory at {@code path}, creating it if it is not there. */
-    static native long open(String path) throws IOException;
+    /**
+     * Opens the directory at {@code path}, creating it if it is not there,
+     * with the settings given: times in nanoseconds, a negative
+     * {@code slowNanos} for none, a null {@code archive} for none.
+     *
+     * @throws IllegalArgumentException if the settings cannot be, before
+     *     anything is opened
+     */
+    static native long open(String path, long cacheMb, boolean sync, long lockWaitNanos, long slowNanos, boolean plan,
+            String archive, long archiveEveryNanos, long archiveKeepNanos) throws IOException;
 
     /** The database {@code name} of the directory, created if there is none of that name. */
     static native long database(long directory, String name);
@@ -124,6 +132,13 @@ final class Native {
      * @throws IOException if the connection is lost
      */
     static native byte[] call(long connection, byte[] frame, long timeoutNanos) throws IOException;
+
+    /**
+     * Begins a serial transaction on the connection, waiting up to
+     * {@code lockWaitNanos} for the write lock: the frames of its answer, as
+     * {@link #call} gives them, with the same timeout.
+     */
+    static native byte[] beginSerial(long connection, long lockWaitNanos, long timeoutNanos) throws IOException;
 
     /** Ends the connection, at once or after the request it is answering. */
     static native void closeConnection(long connection);

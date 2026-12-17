@@ -20,12 +20,20 @@
 
 import { Client, type Config, DbError, ErrorCode, type Transport, config } from "@hoie/database-client";
 
+import { Coded, type OpenSettings, badSetting, readSettings } from "./settings.js";
+
 export * from "@hoie/database-client";
+export type { OpenSettings } from "./settings.js";
 
 /** What a client of `Embedded.database` may be given, as in a `Config`. Times are in seconds. */
 export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;
 
-export interface Options {
+/**
+ * Where the directory is kept, and how it is opened: a server's settings,
+ * as under Node, but for the archive, which a browser has no directory
+ * for.
+ */
+export interface Options extends Omit<OpenSettings, "archive"> {
   /**
    * Where the directory is kept: `"opfs"`, the origin private file
    * system, from one visit of the page to the next (the default); or
@@ -58,6 +66,13 @@ export interface Peer {
 interface Failure {
   message: string;
   unavailable: boolean;
+  /** The code of the `DbError` it is, where the worker refused a setting (a `Coded`). */
+  code?: ErrorCode;
+}
+
+/** `e`, made the `DbError` it stands for if it is a `Coded`. */
+function made(e: unknown): unknown {
+  return e instanceof Coded ? new DbError(e.code, e.message) : e;
 }
 
 /** The worker, as the page asks it things. */
@@ -80,7 +95,9 @@ export class Remote {
       if (asked === undefined) return;
       this.asked.delete(message.id!);
       if (message.error === undefined) asked.answered(message.value);
-      else asked.failed(message.error.unavailable ? new DbError(ErrorCode.Unavailable, message.error.message) : new Error(message.error.message));
+      else if (message.error.unavailable) asked.failed(new DbError(ErrorCode.Unavailable, message.error.message));
+      else if (message.error.code !== undefined) asked.failed(new DbError(message.error.code, message.error.message));
+      else asked.failed(new Error(message.error.message));
     };
     peer.onerror = (event) => {
       this.end(new Error(`@hoie/database-wasm's worker failed${event.message ? `: ${event.message}` : ""}`));
@@ -128,9 +145,19 @@ export async function open(path: string, options: Options = {}): Promise<Embedde
 
 /** `open`, over a worker already made, or a test's `MessagePort`: what `serve` serves. */
 export async function over(peer: Peer, path: string, options: Options = {}): Promise<Embedded> {
+  let settings;
+  try {
+    // An archive is a directory the module copies the log to, and a
+    // browser's origin private file system is the module's one directory.
+    if ((options as OpenSettings).archive != null) throw badSetting("a browser has no directory for an archive: keep one under Node");
+    settings = readSettings(options, ["storage", "worker", "module"]);
+  } catch (e) {
+    peer.terminate?.();
+    throw made(e);
+  }
   const remote = new Remote(peer);
   try {
-    await remote.ask({ op: "open", path, storage: options.storage ?? "opfs", module: options.module === undefined ? null : moduleUrl(options.module) });
+    await remote.ask({ op: "open", path, storage: options.storage ?? "opfs", module: options.module === undefined ? null : moduleUrl(options.module), settings });
   } catch (e) {
     remote.end(e instanceof Error ? e : new Error(String(e)));
     throw e;
@@ -188,7 +215,7 @@ export class Embedded {
     return this.client((await this.remote.ask({ op: "database", name })) as number, name, settings);
   }
 
-  /** A client on no database: for creating, dropping and listing them. (A restore is refused: README.md.) */
+  /** A client on no database: for creating, dropping and listing them, and restoring. */
   async admin(): Promise<Client> {
     return this.client((await this.remote.ask({ op: "database", name: null })) as number, "", {});
   }
@@ -225,6 +252,8 @@ export class Embedded {
       const held: Connection = { remote: this.remote, connection, open: true };
       const transport: Transport = {
         call: (frame: Uint8Array): Promise<Uint8Array> => (held.open ? (this.remote.ask({ op: "call", connection, frame }) as Promise<Uint8Array>) : Promise.reject(new Error("the connection was closed"))),
+        beginSerial: (lockWaitMs: number): Promise<Uint8Array> =>
+          held.open ? (this.remote.ask({ op: "serial", connection, lockWaitMs }) as Promise<Uint8Array>) : Promise.reject(new Error("the connection was closed")),
         close: (): void => disconnect(held),
       };
       dropped.register(transport, held);

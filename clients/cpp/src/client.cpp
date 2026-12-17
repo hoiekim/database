@@ -507,6 +507,15 @@ Transaction Client::begin() {
     return begin_kind(TxnKind::Exclusive);
 }
 
+std::optional<Transaction> Client::begin_serial() {
+    detail::Lease lease = pool_->acquire();
+    if (!lease.conn().begin_serial(config().lock_wait)) {
+        return std::nullopt;
+    }
+    lease.held = true;
+    return Transaction(std::move(lease));
+}
+
 Transaction Client::begin_optimistic() {
     return begin_kind(TxnKind::Optimistic);
 }

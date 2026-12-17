@@ -370,6 +370,16 @@ type Transport interface {
 	Close() error
 }
 
+// SerialTransport is a Transport whose database has serial transactions
+// (see Client.Serial): the database held in the application's process.
+type SerialTransport interface {
+	Transport
+	// BeginSerial begins a serial transaction on the connection, waiting
+	// up to lockWait for the write lock, and answers as Call does: the
+	// frame of an ok, or of the error that stopped it.
+	BeginSerial(ctx context.Context, lockWait time.Duration) ([]byte, error)
+}
+
 // Connector opens a Transport for each connection a client makes, in
 // place of a socket to a server.
 type Connector func() (Transport, error)
@@ -690,6 +700,51 @@ func (c *conn) exchange(ctx context.Context, req request) (response, error) {
 		}
 		return res, nil
 	}
+}
+
+// beginSerial begins a serial transaction on the connection, as
+// SerialTransport.BeginSerial does: false, having done nothing, if the
+// connection is a socket or its Transport has none. An error from the
+// database is returned and leaves the connection usable.
+func (c *conn) beginSerial(ctx context.Context, lockWait time.Duration) (bool, error) {
+	s, ok := c.s.(*transportStream)
+	if !ok {
+		return false, nil
+	}
+	t, ok := s.t.(SerialTransport)
+	if !ok {
+		return false, nil
+	}
+	if c.broken {
+		return false, lost("an earlier request on this connection was abandoned before its answer was read", nil)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.patience)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return false, failure(ctx, err, "the request could not be sent in time")
+	}
+	c.broken = true
+	answer, err := t.BeginSerial(ctx, lockWait)
+	if err != nil {
+		return false, failure(ctx, err, "the request could not be sent in time")
+	}
+	s.answer = append(s.answer, answer...)
+	res, err := c.receive(ctx)
+	if err != nil {
+		return false, err
+	}
+	switch res.tag {
+	case resOk:
+		c.settle()
+		return true, nil
+	case resError:
+		c.settle()
+		if res.err.Code == CodeUnavailable {
+			c.gone = true
+		}
+		return false, res.err
+	}
+	return false, lost("the database answered with something other than the answer to the request", nil)
 }
 
 // call sends a request and reads its whole answer. An error from the

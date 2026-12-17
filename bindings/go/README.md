@@ -36,9 +36,19 @@ vocabulary; this module changes only where the client's requests go.
 
 ## The directory
 
-- `embedded.Open(path)` opens the databases in the directory, creating
-  it if it is not there and recovering each database as a server does
-  when it starts.
+- `embedded.Open(path, options...)` opens the databases in the
+  directory, creating it if it is not there and recovering each database
+  as a server does when it starts. The options are a server's settings
+  (`docs/OPERATIONS.md`), each its default where it is not given:
+  `embedded.CacheMB(n)` (32), `embedded.Sync(b)` (true),
+  `embedded.WriteLockWait(d)` (30 seconds; a write that is not in a
+  transaction), `embedded.SlowStatement(d)` (none; statements this slow
+  are written to standard error with what they read), `embedded.Plan(b)`
+  (true), `embedded.Archive(dir)` (none; a directory to keep the log in,
+  for restoring to a moment), `embedded.ArchiveEvery(d)` (60 seconds) and
+  `embedded.ArchiveKeep(d)` (7 days, at most 36500; 0 for ever). One that
+  cannot be is a `*database.DbError` of `CodeInvalidRequest`, and nothing
+  is opened.
 - `here.Database(ctx, name, settings...)` is a client of the database
   `name`, which is created if there is none; the settings are
   `embedded.PoolSize(n)`, `embedded.StatementTimeout(d)` and
@@ -49,6 +59,10 @@ vocabulary; this module changes only where the client's requests go.
   client, which is safe to share between goroutines.
 - `here.Admin(ctx)` is a client on no database, for creating, dropping
   and listing databases and restoring.
+- A client's `Serial(ctx, work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `Exclusive`.
 - `here.Close()` writes a checkpoint of every database and ends the
   clients made from it: their requests are answered with
   `CodeUnavailable` from then on. Not calling it loses nothing: what was
