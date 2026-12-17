@@ -1,7 +1,7 @@
 # The TypeScript client
 
 A client for the database server on Node's standard library alone
-(`node:net`, `node:tls`): no runtime dependency. Node 20.18 or a later 20, or Node 22.9 or later; an ES module.
+(`node:net`, `node:tls`): no runtime dependency. Node 20 or later; an ES module.
 
 ```sh
 npm install @hoie/database-client
@@ -275,12 +275,13 @@ verified, or that serves no TLS, rejects with a `DbError` of code
 Certificates are read as the Rust client reads them. Each certificate
 in the `tls_ca` file is an authority by itself, as the issuer of one in
 the server's chain: an intermediate alone is enough, but the server's own
-certificate is none unless it issued itself. The name (`tls_name`, or
-the host) must be one of the certificate's subjectAltName names or
-addresses, never its common name, and a `*` matches one whole leftmost
-label (`*.example.com`, never `d*.example.com`). Only the CERTIFICATE
-blocks of a `tls_ca` or `tls_cert` file are read, so it may hold the key
-too.
+certificate is none unless it issued itself. An intermediate alone as
+`tls_ca` needs Node 20.18 or 22.9 and later; an older Node refuses it.
+The name (`tls_name`, or the host) must be one of the certificate's
+subjectAltName names or addresses, never its common name, and a `*`
+matches one whole leftmost label (`*.example.com`, never
+`d*.example.com`). Only the CERTIFICATE blocks of a `tls_ca` or
+`tls_cert` file are read, so it may hold the key too.
 
 ## A Unix domain socket
 

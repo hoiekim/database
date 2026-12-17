@@ -56,7 +56,8 @@ export function tlsContext(how: Tls): SecureContext {
     const authorities = certificates(how.ca, invalid);
     // Authorities given here replace the ones Node trusts, and each is
     // one by itself: an intermediate is trusted without the root above it
-    // (Node 22.9 and 20.18 on, as package.json's engines ask).
+    // (Node 22.9 and 20.18 on; an older Node ignores the option and
+    // refuses a chain that ends at an intermediate).
     const ca = authorities.map((authority) => authority.toString());
     return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3", ca, allowPartialTrustChain: true }), certificate: null, authorities });
   } catch (e) {
