@@ -1248,7 +1248,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // The whole table, asked for as such, read in key order.
     const whole = await db.explain(Query.table("accounts").whole().filter(col("balance").lt(5)));
     assert.deepEqual([whole.rowsRead, whole.rowsReturned], [10, 2]);
-    assert.match(whole.way, /"accounts" by the whole table/);
+    assert.equal(whole.way, '"accounts" by the whole table');
     assert.deepEqual((await db.query(Query.table("accounts").whole().filter(col("balance").lt(5)))).column("id"), [3, 4]);
     const prepared = new Prepared(Query.table("accounts").key([param(0)]));
     assert.equal((await db.explainPrepared(prepared, [4])).rowsReturned, 1);
@@ -1359,7 +1359,13 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await assert.rejects(another(name, { optimisticRuns: 1.5 }), RangeError);
   });
 
-  test("while most first runs conflict, a transaction goes to the write lock", { skip: serverAlone }, async () => {
+  /**
+   * Runs transactions whose first runs mostly conflict, and checks that
+   * the contention builds up and goes away as it should. `write` is the
+   * last statement of each: where its conflict shows, at the commit or
+   * in the statement itself, the count must be kept the same.
+   */
+  async function contention(write: (available: number) => Update): Promise<void> {
     const [name] = await accounts();
     const other = await another(name, { lockWait: 0.2 });
     await other.insert(Insert.into("accounts").set("id", 3).set("balance", 0));
@@ -1379,7 +1385,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
         const optimistic = await beside();
         seen.push(optimistic ? "b" : "l");
         if (optimistic && seen.length <= conflicts) await other.update(bump);
-        await tx.update(setBalance(2, available));
+        await tx.update(write(available));
       });
       return seen.join("");
     };
@@ -1401,6 +1407,44 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // eight: the contention is over.
     assert.equal(await runs(0), "b");
     assert.equal(await runs(1), "bb");
+  }
+
+  test("while most first runs conflict, a transaction goes to the write lock", { skip: serverAlone }, async () => {
+    // By key, the update is made on the transaction's own copy, and the
+    // conflict is found at the commit.
+    await contention((available) => setBalance(2, available));
+  });
+
+  test("a first run whose statement conflicts counts as one that conflicts", { skip: serverAlone }, async () => {
+    // By filter, the update takes the write lock, and the conflict fails
+    // the statement inside `work`, before any commit.
+    await contention((available) => Update.table("accounts").filter(col("id").eq(2)).set("balance", available));
+  });
+
+  test("a commit that fails for another reason than a conflict is not run again", { skip: serverAlone }, async () => {
+    const own = await Server.start(path!);
+    try {
+      const db = await own.client("dropped", { poolSize: 1 });
+      const admin = await own.admin();
+      await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
+      let runs = 0;
+      // The database is dropped between the statement and the commit:
+      // the commit fails with `Unavailable`, which another run would not
+      // mend, so it is the transaction's error, and `work` ran once.
+      await code(
+        ErrorCode.Unavailable,
+        db.transaction(async (tx) => {
+          runs++;
+          await tx.insert(Insert.into("t").set("id", runs));
+          await admin.admin.dropDatabase("dropped");
+        }),
+      );
+      assert.equal(runs, 1);
+      db.close();
+      admin.close();
+    } finally {
+      await own.stop();
+    }
   });
 
   test("a pooled connection from before a restart is replaced", { skip: serverAlone }, async () => {

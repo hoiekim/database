@@ -1,7 +1,9 @@
 // The requests of protocol versions 3 to 10 that the golden vectors do
-// not hold, written with this client's builders and compared with the
-// bytes docs/PROTOCOL.md gives for them, byte by byte. And what the
-// builders refuse before anything is sent.
+// not hold, written with this client's builders and compared byte by
+// byte: with the example docs/PROTOCOL.md gives, where it gives one (a
+// prepared statement, a transaction's first statement, a batch, explain,
+// a grant), and otherwise with bytes written out from the layout its
+// tables give. And what the builders refuse before anything is sent.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";

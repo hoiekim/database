@@ -409,9 +409,10 @@ npm test
   inserts, updates and deletes.
 - `test/requests.test.ts`: the requests the golden vectors do not hold
   (prepared statements, a transaction's first statement, batches,
-  explain, roles, the archive, a move) against the bytes
-  `docs/PROTOCOL.md` gives for them, what the builders refuse, and what
-  a browser refuses.
+  explain, roles, the archive, a move), byte by byte: against the
+  example `docs/PROTOCOL.md` gives where it gives one, and otherwise
+  against bytes written out from the layout its tables give; what the
+  builders refuse, and what a browser refuses.
 - `test/values.test.ts`: JavaScript values, URLs and rows, without a server.
 - `test/integration.test.ts`: every kind of request against a real
   server, in the clear, under TLS with the certificates of
