@@ -77,7 +77,13 @@ async function freePort(): Promise<number> {
   throw new Error(`no port between ${FIRST_PORT} and ${FIRST_PORT + PORTS} is free`);
 }
 
-/** A file of `protocol/fixtures/tls`: the test authority `ca.pem`, the server's `server.pem` and `server.key` signed by it, and a stranger's. */
+/**
+ * A file of `protocol/fixtures/tls`: the test authority `ca.pem`, the
+ * server's `server.pem` and `server.key` signed by it, and a stranger's;
+ * and `chain-ca.pem`, which issued `intermediate-ca.pem`, which issued
+ * `intermediate`, `common-name` and `partial-wildcard` (each `.pem` holds
+ * the intermediate's certificate after its own).
+ */
 export function fixture(name: string): string {
   return join(REPOSITORY, "protocol", "fixtures", "tls", name);
 }
@@ -88,6 +94,8 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export interface Options {
   /** With this, the server serves TLS with the fixtures' certificate, and connections in the clear only where TLS is `optional`. */
   tls?: "required" | "optional" | null;
+  /** With `tls`, the fixtures' certificate and key the server serves with (`intermediate` for `intermediate.pem` and `intermediate.key`) in place of `server`; the server's own clients then trust exactly that certificate. */
+  certificate?: string;
   /** The server listens on a Unix domain socket too, at `Server.socket`. */
   socket?: boolean;
   /** A directory to keep the log in beyond its checkpoints (`DATABASE_ARCHIVE`). */
@@ -120,6 +128,16 @@ export class Server {
     return server;
   }
 
+  /** The certificate the server serves with, under TLS, as `Options.certificate` names it. */
+  private get certificate(): string {
+    return this.options.certificate ?? "server";
+  }
+
+  /** What its clients trust by default: the fixtures' authority, or exactly the certificate `Options.certificate` names. */
+  private get trust(): Tls {
+    return this.options.certificate === undefined ? { ca: fixture("ca.pem") } : { cert: fixture(`${this.certificate}.pem`) };
+  }
+
   /** The Unix domain socket the server listens on, with `socket`. */
   get socket(): string {
     return join(this.dir, "database.sock");
@@ -149,7 +167,7 @@ export class Server {
       DATABASE_ADMIN_PASSWORD: ADMIN_PASSWORD,
       DATABASE_DATA: join(this.dir, "data"),
       DATABASE_LISTEN: `127.0.0.1:${this.port}`,
-      ...(this.tls ? { DATABASE_TLS_CERT: fixture("server.pem"), DATABASE_TLS_KEY: fixture("server.key"), DATABASE_TLS: this.tls } : {}),
+      ...(this.tls ? { DATABASE_TLS_CERT: fixture(`${this.certificate}.pem`), DATABASE_TLS_KEY: fixture(`${this.certificate}.key`), DATABASE_TLS: this.tls } : {}),
       ...(this.options.socket ? { DATABASE_SOCKET: this.socket } : {}),
       ...(this.options.archive ? { DATABASE_ARCHIVE: this.options.archive } : {}),
       ...(this.options.cluster ? { DATABASE_CLUSTER: this.options.cluster, DATABASE_NODE: `127.0.0.1:${this.port}`, DATABASE_IDLE_SECONDS: "0" } : {}),
@@ -182,7 +200,7 @@ export class Server {
    * Over TLS, verified against the fixtures' authority, if the server
    * serves it; `tls` says otherwise, and `null` is in the clear.
    */
-  config(database = "", password = PASSWORD, tls: Tls | null = this.tls ? { ca: fixture("ca.pem") } : null): Config {
+  config(database = "", password = PASSWORD, tls: Tls | null = this.tls ? this.trust : null): Config {
     return { ...config("127.0.0.1", this.port, database, database === "" ? ADMIN_PASSWORD : password), ...(tls ? { tls } : {}) };
   }
 

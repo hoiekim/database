@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -1646,6 +1646,80 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     // To a server that serves no TLS, it says nothing in the clear either.
     const clear = await code(ErrorCode.Connection, Client.connect(url(open, "127.0.0.1", cert)));
     assert.match(clear.message, /does not serve TLS/);
+  });
+
+  // R-O12, rule 17(d): the authorities of tls_ca and the names a
+  // certificate is for are read as the Rust client reads them. These
+  // servers' certificates are issued by `intermediate-ca.pem`, itself
+  // issued by `chain-ca.pem`, and each server sends its own and the
+  // intermediate's.
+  test("authorities and names are read as the Rust client reads them", async () => {
+    const own = await Promise.all(["intermediate", "common-name", "partial-wildcard"].map((certificate) => Server.start(path!, { tls: "required", certificate })));
+    const [chained, commonName, partial] = own as [Server, Server, Server];
+    for (const server of own) (await server.client("test")).close();
+    const files = mkdtempSync(join(tmpdir(), "database-typescript-tls-"));
+    const handshake = (server: Server): RegExp => new RegExp(`the TLS handshake with the database at 127\\.0\\.0\\.1:${server.port} failed: .`);
+    try {
+      // An intermediate authority is one to trust by itself, without the
+      // root above it; the root is one too.
+      for (const authority of ["intermediate-ca.pem", "chain-ca.pem"]) {
+        for (const name of ["database.test", "127.0.0.1", "::1", "DATABASE.Test"]) {
+          const db = await connect({ ...chained.config("test"), tls: { ca: fixture(authority), name } });
+          await db.ping();
+        }
+      }
+      await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: fixture("ca.pem") } }));
+
+      // The server's own certificate is no authority: not the one alone,
+      // nor that of a chain without the intermediate above it.
+      const alone = await code(ErrorCode.Connection, Client.connect(url(required, "127.0.0.1", `tls_ca=${encodeURIComponent(fixture("server.pem"))}`)));
+      assert.match(alone.message, handshake(required));
+      const [leaf] = /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----\n/.exec(readFileSync(fixture("intermediate.pem"), "latin1"))!;
+      writeFileSync(join(files, "leaf.pem"), leaf);
+      const leafAlone = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: join(files, "leaf.pem"), name: "database.test" } }));
+      assert.match(leafAlone.message, handshake(chained));
+      // With the authority that issued it, the same file is one.
+      writeFileSync(join(files, "leaf-and-issuer.pem"), leaf + readFileSync(fixture("intermediate-ca.pem"), "latin1"));
+      await (await connect({ ...chained.config("test"), tls: { ca: join(files, "leaf-and-issuer.pem"), name: "database.test" } })).ping();
+
+      // A certificate whose subject's common name is the name, with no
+      // names of its own, is for nothing; exactly that certificate is
+      // still the server's.
+      for (const name of ["database.test", "127.0.0.1"]) {
+        const refused = await code(ErrorCode.Connection, Client.connect({ ...commonName.config("test"), tls: { ca: fixture("chain-ca.pem"), name } }));
+        assert.match(refused.message, handshake(commonName));
+      }
+      await (await connect({ ...commonName.config("test"), tls: { cert: fixture("common-name.pem"), name: "database.test" } })).ping();
+
+      // A wildcard is the whole leftmost label or nothing: `d*.example.test`
+      // is for no name.
+      for (const name of ["database.example.test", "d.example.test", "db.example.test"]) {
+        const refused = await code(ErrorCode.Connection, Client.connect({ ...partial.config("test"), tls: { ca: fixture("chain-ca.pem"), name } }));
+        assert.match(refused.message, new RegExp(`${handshake(partial).source}*not for ${name.replace(/\./g, "\\.")}`), name);
+      }
+
+      // A file of PEM blocks is read for its certificates alone: the key
+      // beside them, before or after, is passed over.
+      const key = readFileSync(fixture("intermediate.key"), "latin1");
+      const certificate = readFileSync(fixture("intermediate.pem"), "latin1");
+      writeFileSync(join(files, "key-first.pem"), key + certificate);
+      writeFileSync(join(files, "key-last.pem"), certificate + key);
+      for (const file of ["key-first.pem", "key-last.pem"]) {
+        await (await connect({ ...chained.config("test"), tls: { cert: join(files, file), name: "elsewhere.test" } })).ping();
+      }
+      writeFileSync(join(files, "authority-and-key.pem"), key + readFileSync(fixture("intermediate-ca.pem"), "latin1") + key);
+      await (await connect({ ...chained.config("test"), tls: { ca: join(files, "authority-and-key.pem"), name: "database.test" } })).ping();
+      // The file's first certificate is the one: the intermediate's,
+      // second in the file, is not the server's.
+      writeFileSync(join(files, "intermediate-first.pem"), readFileSync(fixture("intermediate-ca.pem"), "latin1") + certificate);
+      const other = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { cert: join(files, "intermediate-first.pem") } }));
+      assert.match(other.message, /a certificate other than the one given to trust/);
+      const keyOnly = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: fixture("intermediate.key") } }));
+      assert.match(keyOnly.message, /TLS cannot be set up: .*intermediate\.key holds no certificate$/);
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+      await Promise.all(own.map((server) => server.stop()));
+    }
   });
 
   // R-O12: a client told to use TLS never talks in the clear instead.

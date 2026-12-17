@@ -17,6 +17,25 @@ import { DbError, ErrorCode } from "./errors.js";
 const LONGEST_TIMER_MS = 0x7fff_ffff;
 
 /**
+ * The certificates of a PEM file, in its order: only its CERTIFICATE
+ * blocks are read, so the file may hold others too, such as
+ * the key, as the Rust client reads it.
+ */
+function certificates(path: string, invalid: (what: string) => DbError): X509Certificate[] {
+  const text = readFileSync(path, "latin1");
+  const found: X509Certificate[] = [];
+  for (const block of text.matchAll(/-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]*)-----END CERTIFICATE-----/g)) {
+    try {
+      found.push(new X509Certificate(Buffer.from(block[1]!.replace(/\s/g, ""), "base64")));
+    } catch (e) {
+      throw invalid(`${path}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  if (found.length === 0) throw invalid(`${path} holds no certificate`);
+  return found;
+}
+
+/**
  * What a client's connections are verified against when it asks for TLS:
  * made once for the client, so the authorities are read once. The server
  * speaks TLS 1.3 and nothing older.
@@ -26,40 +45,95 @@ export function tlsContext(how: Tls): SecureContext {
   try {
     if (how.ca !== undefined && how.cert !== undefined) throw new DbError(ErrorCode.InvalidRequest, "TLS takes one of ca and cert, not both");
     if (how.cert !== undefined) {
-      // The one certificate the server may present: no authority, name
-      // or date is looked at, only that it is this certificate and that
-      // the server holds its key, which the handshake proves.
-      const pem = /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/.exec(readFileSync(how.cert, "latin1"));
-      if (!pem) throw invalid(`${how.cert} holds no certificate`);
-      let certificate: Buffer;
-      try {
-        certificate = new X509Certificate(pem[0]).raw;
-      } catch (e) {
-        throw invalid(`${how.cert}: ${e instanceof Error ? e.message : String(e)}`);
-      }
-      return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3" }), certificate });
+      // The one certificate the server may present, the file's first: no
+      // authority, name or date is looked at, only that it is this
+      // certificate and that the server holds its key, which the
+      // handshake proves.
+      const certificate = certificates(how.cert, invalid)[0]!.raw;
+      return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3" }), certificate, authorities: null });
     }
-    if (how.ca === undefined) return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3" }), certificate: null });
-    const ca = readFileSync(how.ca);
-    // Node takes a file without a certificate for no authorities at all,
-    // and every handshake then fails without a word about the file.
-    if (!ca.includes("-----BEGIN CERTIFICATE-----")) throw invalid(`${how.ca} holds no certificate`);
-    // Authorities given here replace the ones Node trusts.
-    return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3", ca }), certificate: null });
+    if (how.ca === undefined) return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3" }), certificate: null, authorities: null });
+    const authorities = certificates(how.ca, invalid);
+    // Authorities given here replace the ones Node trusts, and each is
+    // one by itself: an intermediate is trusted without the root above it
+    // (Node 22.9 and 20.18 on, as package.json's engines ask).
+    const ca = authorities.map((authority) => authority.toString());
+    return opaque({ context: tls.createSecureContext({ minVersion: "TLSv1.3", ca, allowPartialTrustChain: true }), certificate: null, authorities });
   } catch (e) {
     throw e instanceof DbError ? e : invalid(e instanceof Error ? e.message : String(e));
   }
 }
 
-/** What a connection is verified against: the authorities in `context`, or, when `certificate` is given, that certificate alone. */
+/**
+ * What a connection is verified against: the authorities in `context`
+ * (`authorities` being those of tls_ca), or, when `certificate` is given,
+ * that certificate alone.
+ */
 interface Trust {
   context: tls.SecureContext;
   certificate: Buffer | null;
+  authorities: X509Certificate[] | null;
 }
 
 /** The context as the rest of the client holds it, unnamed. */
 function opaque(trust: Trust): SecureContext {
   return trust as unknown as SecureContext;
+}
+
+/**
+ * Why a certificate verified against authorities is not for `name`, or
+ * nothing if it is: only its subjectAltName names and addresses count,
+ * never its subject's common name; a `*` is the whole leftmost label and
+ * stands for exactly one label, and is never for an address. As the
+ * Rust client (webpki) reads a certificate.
+ */
+function notFor(name: string, raw: Buffer): string | undefined {
+  const certificate = new X509Certificate(raw);
+  const matched = net.isIP(name)
+    ? certificate.checkIP(name)
+    : certificate.checkHost(name, { subject: "never", wildcards: true, partialWildcards: false, multiLabelWildcards: false, singleLabelSubdomains: false });
+  return matched === undefined ? `the server's certificate is not for ${name}: only the names and addresses of its subjectAltName are` : undefined;
+}
+
+/** Whether `issuer` issued `certificate`: its name, and its key's signature. */
+function issued(certificate: X509Certificate, issuer: X509Certificate): boolean {
+  return certificate.checkIssued(issuer) && certificate.verify(issuer.publicKey);
+}
+
+/**
+ * Why a chain the authorities of tls_ca verified is not one, or nothing
+ * if it is. Each certificate of the file is trusted only as the issuer
+ * of one in the chain: Node, told to trust a certificate by itself,
+ * takes the server's own for verified when the file holds it, where the
+ * Rust client still asks for its issuer.
+ */
+function unanchored(chain: X509Certificate[], authorities: X509Certificate[]): string | undefined {
+  const leaf = chain[0];
+  if (leaf === undefined) return "the server presented no certificate";
+  if (!authorities.some((authority) => authority.raw.equals(leaf.raw))) return undefined;
+  // The server's own certificate is in the file: it is verified only if
+  // an authority of the file issued it, or one the server presented
+  // above it that one issued.
+  let current = leaf;
+  for (const seen = new Set<X509Certificate>([leaf]); ; ) {
+    if (authorities.some((authority) => issued(current, authority))) return undefined;
+    const above = chain.find((candidate) => !seen.has(candidate) && issued(current, candidate));
+    if (above === undefined) return "the server's own certificate is no authority: none of the file issued it";
+    seen.add(above);
+    current = above;
+  }
+}
+
+/** The certificates the server presented, its own first, as Node links them. */
+function presented(socket: tls.TLSSocket): X509Certificate[] {
+  const chain: X509Certificate[] = [];
+  // A certificate that issued itself is its own issuer here.
+  for (let at: tls.DetailedPeerCertificate | undefined = socket.getPeerCertificate(true); at?.raw; at = at.issuerCertificate) {
+    const raw = at.raw;
+    if (chain.some((certificate) => certificate.raw.equals(raw))) break;
+    chain.push(new X509Certificate(raw));
+  }
+  return chain;
 }
 
 /** The handshake, over a connection just opened. Resolves once the server's certificate and its name are verified. */
@@ -78,6 +152,13 @@ function secure(socket: net.Socket, config: Config, how: Tls, context: SecureCon
       host: name,
       ...(net.isIP(name) ? {} : { servername: name }),
       rejectUnauthorized: trust.certificate === null,
+      // Node's own check takes a subject's common name, and a wildcard
+      // within a label; a certificate given to trust is for any name.
+      checkServerIdentity: (_host: string, certificate: tls.PeerCertificate) => {
+        if (trust.certificate !== null) return undefined;
+        const why = notFor(name, certificate.raw);
+        return why === undefined ? undefined : new Error(why);
+      },
     });
     const settle = (): void => {
       clearTimeout(timer);
@@ -96,6 +177,8 @@ function secure(socket: net.Socket, config: Config, how: Tls, context: SecureCon
       if (trust.certificate !== null && !trust.certificate.equals(secured.getPeerCertificate().raw ?? Buffer.alloc(0))) {
         return fail("the server presented a certificate other than the one given to trust");
       }
+      const unverified = trust.authorities !== null ? unanchored(presented(secured), trust.authorities) : undefined;
+      if (unverified !== undefined) return fail(unverified);
       settle();
       resolve(secured);
     };
