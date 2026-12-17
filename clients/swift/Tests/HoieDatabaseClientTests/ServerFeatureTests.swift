@@ -508,6 +508,24 @@ final class UnixSocketTests: OwnServerCase {
 }
 
 final class TlsTests: OwnServerCase {
+    /// The first certificate of `intermediate.pem`, the server's own
+    /// without the intermediate it is sent with, as PEM.
+    private func intermediateServersOwn() throws -> String {
+        let text = try String(contentsOfFile: tlsFixture("intermediate.pem"), encoding: .utf8)
+        let first = try XCTUnwrap(text.range(of: "-----END CERTIFICATE-----"))
+        return String(text[..<first.upperBound]) + "\n"
+    }
+
+    /// A file holding `text`, removed when the test ends.
+    private func temporaryFile(_ text: String) throws -> String {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("database-swift-tls-\(UUID().uuidString).pem")
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return url.path
+    }
+
     private func refused(_ config: Config, _ said: String, file: StaticString = #filePath, line: UInt = #line) {
         let error = failure(.connection, file: file, line: line) { try Client.connect(config) }
         XCTAssertTrue(error?.message.contains(said) ?? false, "\(String(describing: error))", file: file, line: line)
@@ -594,15 +612,9 @@ final class TlsTests: OwnServerCase {
         refused(with(chained, Tls.authority(tlsFixture("ca.pem"))), handshake)
         // The server's own certificate is none, the intermediate it sends
         // above it being in no file.
-        let text = try String(contentsOfFile: tlsFixture("intermediate.pem"), encoding: .utf8)
-        let first = try XCTUnwrap(text.range(of: "-----END CERTIFICATE-----"))
-        let alone = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("database-swift-leaf-\(UUID().uuidString).pem")
-        try (String(text[..<first.upperBound]) + "\n").write(to: alone, atomically: true, encoding: .utf8)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: alone)
-        }
-        XCTAssertEqual(try pemCertificates(file: alone.path), [try pemCertificates(file: tlsFixture("intermediate.pem"))[0]])
-        refused(with(chained, Tls.authority(alone.path, name: "database.test")), handshake)
+        let alone = try temporaryFile(intermediateServersOwn())
+        XCTAssertEqual(try pemCertificates(file: alone), [try pemCertificates(file: tlsFixture("intermediate.pem"))[0]])
+        refused(with(chained, Tls.authority(alone, name: "database.test")), handshake)
 
         // A certificate whose subject's common name is the name, with no
         // names of its own, is for nothing.
@@ -617,6 +629,34 @@ final class TlsTests: OwnServerCase {
         for name in ["database.example.test", "d.example.test"] {
             refused(with(partial, Tls.authority(tlsFixture("chain-ca.pem"), name: name)), handshake)
         }
+    }
+
+    /// The server's own certificate in a file of `tls_ca`, beside an
+    /// authority above it, is in the way of nothing: the chain is the one
+    /// the Rust client takes, to that authority, on macOS as on Linux.
+    func testTheServersOwnCertificateBesideItsAuthorityInTheFileIsNoHindrance() throws {
+        var options = ServerOptions(tls: "required")
+        options.certificate = "intermediate"
+        let chained = try own(options)
+        func with(_ tls: Tls) -> Config {
+            var config = chained.config()
+            config.tls = tls
+            return config
+        }
+        let serversOwn = try intermediateServersOwn()
+        // Beside the root above the intermediate it sends, and beside that
+        // intermediate.
+        for authority in ["chain-ca.pem", "intermediate-ca.pem"] {
+            let above = try String(contentsOfFile: tlsFixture(authority), encoding: .utf8)
+            let both = try temporaryFile(serversOwn + above)
+            XCTAssertEqual(try pemCertificates(file: both).count, 2)
+            for name in ["database.test", "127.0.0.1"] {
+                try Client.connect(with(Tls.authority(both, name: name))).close()
+            }
+        }
+        // Alone it is still none.
+        let alone = try temporaryFile(serversOwn)
+        refused(with(Tls.authority(alone, name: "database.test")), "the TLS handshake with the database at ")
     }
 
     /// A client asked for TLS never talks in the clear instead.

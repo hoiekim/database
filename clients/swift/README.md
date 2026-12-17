@@ -245,10 +245,11 @@ greeting, which carries the password, is sent; only TLS 1.3 is spoken;
 and a connection that cannot be verified fails with `.connection`, never
 going on in the clear. `tls=on` takes the authorities the system trusts,
 `tls_ca` those of that PEM file and no other (an intermediate
-authority's as well as a root's, though not the server's own certificate
-unless it is its own issuer), `tls_name` the name the certificate must
-be for when it is not the host, and `tls_cert` exactly the first
-certificate of that file, whatever it is for. A file that cannot be
+authority's as well as a root's; the server's own certificate, unless it
+is its own issuer, is none, and beside them is passed over), `tls_name`
+the name the certificate must be for when it is not the host, and
+`tls_cert` exactly the first certificate of that file, whatever it is
+for. A file that cannot be
 read, or holds no certificate, is told as that before anything is sent.
 TLS and `socket` together are refused.
 

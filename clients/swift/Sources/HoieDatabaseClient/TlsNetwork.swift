@@ -53,8 +53,20 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
     if anchors.isEmpty {
         _ = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, name as CFString))
     } else {
+        // The server's own certificate, where the file holds it, is no
+        // authority unless it names itself as its issuer: left among the
+        // anchors, the system's TLS may end the chain at it rather than
+        // at the authority of the file above it, and that chain is
+        // refused below, where the Rust client takes the longer one.
+        let authorities = anchors.filter { anchor in
+            let der = SecCertificateCopyData(anchor) as Data
+            return der != shown || namesItselfAsIssuer([UInt8](der))
+        }
+        if authorities.isEmpty {
+            return notIssuedByTheFile
+        }
         _ = SecTrustSetPolicies(trust, SecPolicyCreateBasicX509())
-        _ = SecTrustSetAnchorCertificates(trust, anchors as CFArray)
+        _ = SecTrustSetAnchorCertificates(trust, authorities as CFArray)
         _ = SecTrustSetAnchorCertificatesOnly(trust, true)
     }
     var error: CFError? = nil
@@ -67,7 +79,8 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
     }
     // The chain as evaluated, the anchor it ends at included: one that
     // ends at the server's own certificate, the file holding it, vouches
-    // for nothing.
+    // for nothing. Taken out of the anchors above, it can no longer end
+    // one; this is kept as the check of that, whatever the system does.
     var chain: [[UInt8]] = []
     for index in 0..<SecTrustGetCertificateCount(trust) {
         guard let certificate = SecTrustGetCertificateAtIndex(trust, index) else {
