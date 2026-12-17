@@ -315,6 +315,20 @@ extension TlsFileTests {
         XCTAssertEqual(chainRefusal([try certificate(noUseServerCertificate)]),
                        "the server's certificate is not one for serving TLS")
     }
+
+    /// An RSA key's exponent must be odd, as the Rust client (ring) reads
+    /// it. No tool makes such a key, so one byte of a certificate's is
+    /// changed: its signature is not checked here.
+    func testAnRsaKeyWithAnEvenExponentIsRefused() throws {
+        let der = try certificate(selfSignedRsaCertificate)
+        XCTAssertNil(chainRefusal([der]))
+        // The exponent, 65537, as DER.
+        let exponent: [UInt8] = [0x02, 0x03, 0x01, 0x00, 0x01]
+        let at = try XCTUnwrap((0...(der.count - exponent.count)).first { der[$0..<($0 + exponent.count)].elementsEqual(exponent) })
+        var even = der
+        even[at + 4] = 0x02
+        XCTAssertEqual(chainRefusal([even]), "a key of the chain is of a kind, size or form the Rust client does not take")
+    }
 }
 
 /// Self-signed, for DNS:*.wild.test and DNS:Exact.Test, to serve TLS and

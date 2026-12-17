@@ -260,10 +260,12 @@ list serving TLS itself where they say what they are for (Server Gated
 Cryptography is not that), are critical in no extension the Rust
 client does not read, and are signed with ECDSA (SHA-256 or SHA-384),
 Ed25519, or RSA (PKCS #1 v1.5 or PSS, SHA-256 to SHA-512); every key of
-the chain is EC on P-256 or P-384, Ed25519, or RSA of 2048 to 8192
-bits; and the server's certificate is no authority's, while each
-between says it is one. A file that cannot be
-read, or holds no certificate, is told as that before anything is sent.
+the chain is EC on P-256 or P-384 (its point uncompressed), Ed25519, or
+RSA of 2048 to 8192 bits (its exponent odd, from 3 to 2^33 - 1); the
+server's certificate is no authority's, while each between says it is
+one; and no more than six authorities stand between the two. A file
+that cannot be read, or holds no certificate, is told as that before
+anything is sent.
 TLS and `socket` together are refused.
 
 On Linux the TLS is the system's OpenSSL (1.1.1 or later), and the

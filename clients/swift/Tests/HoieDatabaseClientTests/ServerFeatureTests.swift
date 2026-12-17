@@ -731,8 +731,16 @@ final class TlsTests: OwnServerCase {
     ///   `leaf-ipathlen`, issued by `inter-below` under `inter-pathlen`,
     ///   which allows no authority below it; and `leaf-ipolicy`, issued by
     ///   `inter-policy`, critical in its certificate policies.
-    /// - `rsa1024`, `rsa2048` and `p521`, roots with keys of those kinds,
-    ///   and `leaf-rsa1024`, `leaf-rsa2048` and `leaf-p521` under them.
+    /// - `rsa1024`, `rsa2048`, `rsa8200` and `p521`, roots with keys of
+    ///   those kinds, and `leaf-rsa1024` to `leaf-p521` under them.
+    /// - Under `root` too: `leaf-icompressed`, issued by `inter-compressed`,
+    ///   whose key's point is compressed; `leaf-ie3`, `leaf-ie8589934591`
+    ///   and `leaf-ie8589934593`, issued by authorities with RSA keys of
+    ///   those exponents (3, 2^33 - 1, 2^33 + 1); and `leaf-deep6` and
+    ///   `leaf-deep7`, below six and seven authorities (`inter-d1` to
+    ///   `inter-d7`, each issued by the one before).
+    /// - `root-sha1`, a root self-signed with SHA-1, and `root-v1`, one of
+    ///   version 1, and `leaf-rootsha1` and `leaf-rootv1` under them.
     /// - `self-sha1`, self-signed with SHA-1, and `self-ca`, self-signed
     ///   and an authority's.
     ///
@@ -781,13 +789,20 @@ final class TlsTests: OwnServerCase {
         ]
         try sections.joined().write(toFile: "\(directory)/made.cnf", atomically: true, encoding: .utf8)
 
-        // A key on P-256, or of the kind named: `p521`, or `rsa` and its
-        // size in bits.
+        // A key on P-256, or of the kind named: `p521`; `compressed`, on
+        // P-256 with its point compressed; `e=` and the exponent of an RSA
+        // key of 2048 bits; or `rsa` and its size in bits.
         func key(_ name: String, _ kind: String = "p256") throws {
             switch kind {
             case "p256", "p521":
                 let curve = kind == "p256" ? "prime256v1" : "secp521r1"
                 try runOpenSSL(openssl, ["ecparam", "-name", curve, "-genkey", "-noout", "-out", "\(name).key"], in: directory)
+            case "compressed":
+                try runOpenSSL(openssl, ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "\(name).p.key"], in: directory)
+                try runOpenSSL(openssl, ["ec", "-in", "\(name).p.key", "-conv_form", "compressed", "-out", "\(name).key"], in: directory)
+            case _ where kind.hasPrefix("e="):
+                try runOpenSSL(openssl, ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+                                         "-pkeyopt", "rsa_keygen_pubexp:\(kind.dropFirst(2))", "-out", "\(name).key"], in: directory)
             default:
                 try runOpenSSL(openssl, ["genrsa", "-out", "\(name).key", String(kind.dropFirst(3))], in: directory)
             }
@@ -799,15 +814,15 @@ final class TlsTests: OwnServerCase {
         }
         var serial = 1
         // `name`, issued by `issuer` with the extensions of `section`, its
-        // key the one of `keyOf` where that is given, and followed in its
-        // file by its issuer (and what follows that in its file) where that
-        // is no root; signed with `digest`.
-        func issue(_ name: String, by issuer: String, _ section: String, keyOf: String? = nil, subject: String? = nil, withIssuer: Bool = false,
-                   digest: String = "-sha256") throws {
+        // key the one of `keyOf` where that is given and else a new one of
+        // `kind`, and followed in its file by its issuer (and what follows
+        // that in its file) where that is no root; signed with `digest`.
+        func issue(_ name: String, by issuer: String, _ section: String, keyOf: String? = nil, kind: String = "p256", subject: String? = nil,
+                   withIssuer: Bool = false, digest: String = "-sha256") throws {
             if let keyOf = keyOf {
                 try FileManager.default.copyItem(atPath: "\(directory)/\(keyOf).key", toPath: "\(directory)/\(name).key")
             } else {
-                try key(name)
+                try key(name, kind)
             }
             try runOpenSSL(openssl, ["req", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-config", "made.cnf", "-out", "\(name).csr"], in: directory)
             serial += 1
@@ -848,13 +863,33 @@ final class TlsTests: OwnServerCase {
         try issue("leaf-ipathlen", by: "inter-below", "leaf", withIssuer: true)
         try issue("inter-policy", by: "root", "inter_policy")
         try issue("leaf-ipolicy", by: "inter-policy", "leaf", withIssuer: true)
-        for kind in ["rsa1024", "rsa2048", "p521"] {
+        for kind in ["rsa1024", "rsa2048", "rsa8200", "p521"] {
             // P-521 signs with SHA-384, an algorithm the Rust client takes.
             try selfSigned(kind, "root", kind: kind, digest: kind == "p521" ? "-sha384" : "-sha256")
             try issue("leaf-\(kind)", by: kind, "leaf", digest: kind == "p521" ? "-sha384" : "-sha256")
         }
         try selfSigned("self-sha1", "leaf", subject: "self-sha1.test", digest: "-sha1")
         try selfSigned("self-ca", "leaf_ca", subject: "self-ca.test")
+        try issue("inter-compressed", by: "root", "root", kind: "compressed")
+        try issue("leaf-icompressed", by: "inter-compressed", "leaf", withIssuer: true)
+        for exponent in ["3", "8589934591", "8589934593"] {
+            try issue("inter-e\(exponent)", by: "root", "root", kind: "e=\(exponent)")
+            try issue("leaf-ie\(exponent)", by: "inter-e\(exponent)", "leaf", withIssuer: true)
+        }
+        try issue("inter-d1", by: "root", "root")
+        for depth in 2...7 {
+            try issue("inter-d\(depth)", by: "inter-d\(depth - 1)", "root", withIssuer: true)
+        }
+        try issue("leaf-deep6", by: "inter-d6", "leaf", withIssuer: true)
+        try issue("leaf-deep7", by: "inter-d7", "leaf", withIssuer: true)
+        try selfSigned("root-sha1", "root", digest: "-sha1")
+        try issue("leaf-rootsha1", by: "root-sha1", "leaf")
+        // Signed by its own key with no extensions, as version 1.
+        try key("root-v1")
+        try runOpenSSL(openssl, ["req", "-new", "-key", "root-v1.key", "-subj", "/CN=root-v1", "-config", "made.cnf", "-out", "root-v1.csr"], in: directory)
+        try runOpenSSL(openssl, ["x509", "-req", "-in", "root-v1.csr", "-signkey", "root-v1.key", "-days", "3650", "-sha256", "-out", "root-v1.pem"],
+                       in: directory)
+        try issue("leaf-rootv1", by: "root-v1", "leaf")
         return directory
     }
 
@@ -873,8 +908,14 @@ final class TlsTests: OwnServerCase {
     /// is no authority's and those between are (R9); and none of these is
     /// critical in an extension that client does not read (R10). The
     /// server refuses to serve a certificate of its own that is, so only
-    /// an authority's is tried. On Linux, the same with `tls=on`, the
-    /// system's authorities being the root alone (`SSL_CERT_FILE`).
+    /// an authority's is tried. Keys are read as ring reads them, EC
+    /// points uncompressed and RSA exponents odd from 3 to 2^33 - 1 (R11),
+    /// and no more than six authorities stand between the server's
+    /// certificate and the file's (R12); the authority of the file is
+    /// asked none of these but its key, so one signed with SHA-1 or of
+    /// version 1 is taken. On Linux, the same with `tls=on`, the
+    /// system's authorities being `root`, `root-sha1` and `root-v1`
+    /// (`SSL_CERT_FILE`).
     func testMadeCertificatesAreTakenOrRefusedAsTheRustClientTakesThem() throws {
         if embeddedRun {
             throw XCTSkip(serverAlone)
@@ -909,6 +950,15 @@ final class TlsTests: OwnServerCase {
             ("leaf-inoca", "root", false),
             ("leaf-ipathlen", "root", false),
             ("leaf-ipolicy", "root", false),
+            ("leaf-icompressed", "root", false),
+            ("leaf-ie3", "root", true),
+            ("leaf-ie8589934591", "root", true),
+            ("leaf-ie8589934593", "root", false),
+            ("leaf-rsa8200", "rsa8200", false),
+            ("leaf-deep6", "root", true),
+            ("leaf-deep7", "root", false),
+            ("leaf-rootsha1", "root-sha1", true),
+            ("leaf-rootv1", "root-v1", true),
         ]
         var servers: [String: Server] = [:]
         for (served, authority, taken) in cases {
@@ -935,7 +985,9 @@ final class TlsTests: OwnServerCase {
         }
         #if !canImport(Network)
         let before = ProcessInfo.processInfo.environment["SSL_CERT_FILE"]
-        setenv("SSL_CERT_FILE", "\(made)/root.pem", 1)
+        let roots = try ["root", "root-sha1", "root-v1"].map { try String(contentsOfFile: "\(made)/\($0).pem", encoding: .utf8) }.joined()
+        try roots.write(toFile: "\(made)/system.pem", atomically: true, encoding: .utf8)
+        setenv("SSL_CERT_FILE", "\(made)/system.pem", 1)
         defer {
             if let before = before {
                 setenv("SSL_CERT_FILE", before, 1)
@@ -944,7 +996,8 @@ final class TlsTests: OwnServerCase {
             }
         }
         for (served, taken) in [("leaf-server", true), ("leaf-mssgc", false), ("leaf-imssgc", false), ("leaf-sha512", false),
-                                ("leaf-ca", false), ("leaf-ipolicy", false)] {
+                                ("leaf-ca", false), ("leaf-ipolicy", false), ("leaf-icompressed", false), ("leaf-ie8589934593", false),
+                                ("leaf-deep6", true), ("leaf-deep7", false), ("leaf-rootsha1", true), ("leaf-rootv1", true)] {
             for name in ["localhost", "127.0.0.1"] {
                 var config = try XCTUnwrap(servers[served]).config()
                 config.tls = Tls(name: name)
