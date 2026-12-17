@@ -1752,8 +1752,8 @@ class OverTls(unittest.TestCase):
                 self.assertRegex(refused.message, f"the TLS handshake with the database at localhost:{self.required.port} failed: its certificate is not the one in .*{other}")
         unread = self.code(ErrorCode.CONNECTION, self.url(self.required, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"))
         self.assertRegex(unread.message, "TLS cannot be set up: /nowhere/server.pem: .")
-        none = self.code(ErrorCode.INVALID_REQUEST, self.url(self.required, "localhost", "tls_cert=" + quote(fixture("server.key"), safe="")))
-        self.assertRegex(none.message, r"server\.key holds no certificate")
+        none = self.code(ErrorCode.CONNECTION, self.url(self.required, "localhost", "tls_cert=" + quote(fixture("server.key"), safe="")))
+        self.assertRegex(none.message, r"^TLS cannot be set up: .*server\.key holds no certificate$")
         both = self.code(ErrorCode.INVALID_REQUEST, dataclasses.replace(self.required.config("test"), tls=Tls(ca=fixture("ca.pem"), cert=fixture("server.pem"))))
         self.assertIn("not both", both.message)
 

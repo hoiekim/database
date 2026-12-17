@@ -47,8 +47,11 @@ requests go.
   are in seconds. A setting that cannot be is a `DbError` of
   `INVALID_REQUEST`, and nothing is opened.
 - `here.database(name, *, pool_size=None, statement_timeout=None,
-  lock_wait=None)` is a client of the database `name`, which is created
-  if there is none; the settings are a `Config`'s. The client is of the
+  lock_wait=None, optimistic_runs=None)` is a client of the database
+  `name`, which is created if there is none; the settings are a
+  `Config`'s, each its default where it is `None` (`optimistic_runs` is
+  how many times `transaction` runs its work beside other writers before
+  it takes the write lock, 2 unless set). The client is of the
   database as it is now: if the database is dropped, or restored over,
   the client is told so with `UNAVAILABLE`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and

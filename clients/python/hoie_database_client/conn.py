@@ -134,7 +134,7 @@ def _pinned(path: str) -> _Pinned:
     start = pem.find(begin)
     stop = pem.find(end, start)
     if start == -1 or stop == -1:
-        raise DbError(ErrorCode.INVALID_REQUEST, f"{path} holds no certificate")
+        raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path} holds no certificate")
     try:
         der = ssl.PEM_cert_to_DER_cert(pem[start : stop + len(end)])
     except ValueError as e:
