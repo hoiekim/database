@@ -10,12 +10,15 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "hoie/database/errors.hpp"
@@ -23,8 +26,12 @@
 #if HOIE_DATABASE_TLS
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+#include "tls.hpp"
 #endif
 
 namespace hoie::database {
@@ -161,6 +168,52 @@ std::unique_ptr<Socket> open_socket(const std::string& host, std::uint16_t port,
     throw DbError(ErrorCode::Connection, "cannot reach the database at " + where + ": " + why);
 }
 
+/// A Unix domain socket to the server, connected, without blocking.
+std::unique_ptr<Socket> open_unix(const std::string& path, Clock::time_point deadline) {
+    const auto unreachable = [&](const std::string& why) { return DbError(ErrorCode::Connection, "cannot reach the database at " + path + ": " + why); };
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    // A NUL would end the path early, or name an abstract socket.
+    if (path.empty() || path.size() >= sizeof address.sun_path || path.find('\0') != std::string::npos) {
+        throw unreachable("the path is not one a Unix domain socket can have");
+    }
+    std::memcpy(address.sun_path, path.data(), path.size());
+    auto sock = std::make_unique<Socket>(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (sock->fd() < 0) {
+        throw unreachable(os_error(errno));
+    }
+    const int flags = ::fcntl(sock->fd(), F_GETFL);
+    if (flags < 0 || ::fcntl(sock->fd(), F_SETFL, flags | O_NONBLOCK) < 0 || ::fcntl(sock->fd(), F_SETFD, FD_CLOEXEC) < 0) {
+        throw unreachable(os_error(errno));
+    }
+#ifdef SO_NOSIGPIPE
+    const int no_sigpipe = 1;
+    ::setsockopt(sock->fd(), SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+#endif
+    if (::connect(sock->fd(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0) {
+        // A connect in progress, or one a signal broke off (it goes on by
+        // itself), is waited for. Anything else is final: a listener whose
+        // queue is full answers EAGAIN on Linux, which leaves this socket
+        // unconnected, so it is a database that cannot be reached now, as
+        // the Rust client says too.
+        if (errno != EINPROGRESS && errno != EINTR) {
+            throw unreachable(os_error(errno));
+        }
+        if (!wait_for(sock->fd(), POLLOUT, deadline)) {
+            throw DbError(ErrorCode::Connection, "timed out connecting to the database at " + path);
+        }
+        int error = 0;
+        socklen_t len = sizeof error;
+        if (::getsockopt(sock->fd(), SOL_SOCKET, SO_ERROR, &error, &len) != 0) {
+            error = errno;
+        }
+        if (error != 0) {
+            throw unreachable(os_error(error));
+        }
+    }
+    return sock;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------- links
@@ -178,6 +231,11 @@ public:
     virtual void read(std::uint8_t* into, std::size_t n, Clock::time_point deadline) = 0;
     virtual void close() noexcept = 0;
     virtual bool encrypted() const noexcept { return false; }
+    /// Whether what is at the other end keeps the prepared statements it
+    /// is sent, to be named again by number: a server does; the database
+    /// held in this process (a Transport) keeps none, as the Rust client's
+    /// connection to it never holds a statement back.
+    virtual bool keeps_statements() const noexcept { return true; }
     /// Begins a serial transaction, its answer then read as a sent frame's
     /// is; false, having done nothing, if the link has none (a socket).
     virtual bool begin_serial(milliseconds lock_wait, Clock::time_point deadline) {
@@ -249,6 +307,7 @@ public:
     }
 
     ~TransportLink() override { close(); }
+    bool keeps_statements() const noexcept override { return false; }
 
     void send(const Bytes& data, Clock::time_point deadline) override {
         std::optional<milliseconds> timeout = left(deadline);
@@ -333,8 +392,14 @@ public:
     explicit TlsContext(SSL_CTX* ctx) noexcept : ctx(ctx) {}
     TlsContext(const TlsContext&) = delete;
     TlsContext& operator=(const TlsContext&) = delete;
-    ~TlsContext() { SSL_CTX_free(ctx); }
+    ~TlsContext() {
+        SSL_CTX_free(ctx);
+        X509_free(pinned);
+    }
     SSL_CTX* ctx;
+    /// For `Tls::cert`: the certificate the server must present, byte
+    /// for byte.
+    X509* pinned = nullptr;
 };
 
 }  // namespace detail
@@ -443,7 +508,11 @@ public:
         BIO_set_data(bio, sock_.get());
         // The SSL owns the BIO from here, and frees it with itself.
         SSL_set_bio(ssl_.get(), bio, bio);
-        // The certificate must be for the name, or for the address.
+        // The certificate must be for the name, or for the address, as the
+        // Rust client (webpki) has it: in its subject alternative names
+        // alone, never its common name, and with a wildcard only as a whole
+        // first label (`*.example.test`, never `d*.example.test`).
+        SSL_set_hostflags(ssl_.get(), X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         bool named;
         if (is_address(name)) {
             named = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_.get()), name.c_str()) == 1;
@@ -547,14 +616,421 @@ private:
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, &SSL_free};
 };
 
+/// The DER encoding of a certificate; empty if it has none.
+std::vector<unsigned char> der_of(X509* certificate) {
+    const int len = i2d_X509(certificate, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::vector<unsigned char> out(static_cast<std::size_t>(len));
+    unsigned char* at = out.data();
+    i2d_X509(certificate, &at);
+    return out;
+}
+
+using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;
+
+/// The certificates of a PEM file, in order, read as the Rust client reads
+/// them: its CERTIFICATE blocks alone, whatever else the file holds (the
+/// server's private key, say). A file that cannot be read, a block that is
+/// not PEM, a certificate that cannot be read, or no certificate at all
+/// is a `Connection` error.
+std::vector<Certificate> certificates_of(const std::string& path) {
+    const auto refused = [&](const std::string& fallback) { return DbError(ErrorCode::Connection, "TLS cannot be set up: " + path + ": " + openssl_error(fallback)); };
+    ERR_clear_error();
+    std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(path.c_str(), "r"), &BIO_free);
+    if (!in) {
+        throw refused("the file cannot be read");
+    }
+    std::vector<Certificate> certificates;
+    for (;;) {
+        char* name = nullptr;
+        char* header = nullptr;
+        unsigned char* data = nullptr;
+        long length = 0;
+        if (PEM_read_bio(in.get(), &name, &header, &data, &length) != 1) {
+            const unsigned long last = ERR_peek_last_error();
+            if (ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE) {
+                // No block after the last one.
+                ERR_clear_error();
+                break;
+            }
+            throw refused("the file is not PEM");
+        }
+        const bool certificate = std::strcmp(name, PEM_STRING_X509) == 0;
+        X509* read = nullptr;
+        if (certificate) {
+            const unsigned char* at = data;
+            read = d2i_X509(nullptr, &at, length);
+            if (read != nullptr && at != data + length) {
+                // Bytes after the certificate, which the Rust client
+                // refuses: the block is not a certificate alone.
+                X509_free(read);
+                read = nullptr;
+            }
+        }
+        OPENSSL_free(name);
+        OPENSSL_free(header);
+        OPENSSL_free(data);
+        if (certificate) {
+            if (read == nullptr) {
+                throw refused("a certificate in the file cannot be read");
+            }
+            certificates.emplace_back(read, &X509_free);
+        }
+    }
+    if (certificates.empty()) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: " + path + " holds no certificate");
+    }
+    return certificates;
+}
+
+/// Whether a certificate is its own issuer, as webpki takes a trust anchor
+/// to be one: its issuer is its subject, and its own key signed it. Its
+/// key usage is not looked at, as webpki does not look at an anchor's.
+bool own_issuer(X509* certificate) {
+    EVP_PKEY* key = X509_get0_pubkey(certificate);
+    const bool own = X509_NAME_cmp(X509_get_subject_name(certificate), X509_get_issuer_name(certificate)) == 0 && key != nullptr &&
+                     X509_verify(certificate, key) == 1;
+    ERR_clear_error();
+    return own;
+}
+
+/// Whether a certificate is one of those in a store, byte for byte.
+bool in_store(X509_STORE* store, X509* certificate) {
+    STACK_OF(X509_OBJECT)* objects = X509_STORE_get0_objects(store);
+    for (int i = 0; i < sk_X509_OBJECT_num(objects); ++i) {
+        X509* held = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects, i));
+        if (held != nullptr && X509_cmp(held, certificate) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Bytes in hexadecimal.
+std::string hex(const unsigned char* from, const unsigned char* to) {
+    static const char digits[] = "0123456789abcdef";
+    std::string written;
+    for (; from != to; ++from) {
+        written += digits[*from >> 4];
+        written += digits[*from & 0x0f];
+    }
+    return written;
+}
+
+/// The contents of an AlgorithmIdentifier as it is encoded (what follows
+/// its SEQUENCE's tag and length), in hexadecimal; empty if it has none.
+std::string algorithm_of(const X509_ALGOR* algorithm) {
+    unsigned char* der = nullptr;
+    const int length = algorithm != nullptr ? i2d_X509_ALGOR(const_cast<X509_ALGOR*>(algorithm), &der) : 0;
+    std::string id;
+    if (length >= 2) {
+        // The tag, then the length: in one byte, or in the bytes the first names.
+        const int header = 2 + ((der[1] & 0x80) != 0 ? (der[1] & 0x7f) : 0);
+        id = hex(der + header, der + length);
+    }
+    OPENSSL_free(der);
+    return id;
+}
+
+/// The signatures the Rust client (webpki with ring) verifies on a
+/// certificate, as their AlgorithmIdentifiers are encoded, and nothing
+/// else (rustls' SUPPORTED_SIG_ALGS, with rustls-pki-types' alg_id): RSA
+/// PKCS#1 with SHA-256, -384 and -512 (with NULL parameters, or none),
+/// RSA-PSS with the same (MGF1 of the same hash, salt as long as the
+/// hash), ECDSA with SHA-256 and -384, and Ed25519.
+bool signature_rust_takes(X509* certificate) {
+    static const char* const taken[] = {
+        "06092a864886f70d01010b0500",
+        "06092a864886f70d01010c0500",
+        "06092a864886f70d01010d0500",
+        "06092a864886f70d01010b",
+        "06092a864886f70d01010c",
+        "06092a864886f70d01010d",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+        "06082a8648ce3d040302",
+        "06082a8648ce3d040303",
+        "06032b6570",
+    };
+    const X509_ALGOR* algorithm = nullptr;
+    X509_get0_signature(nullptr, &algorithm, certificate);
+    const std::string id = algorithm_of(algorithm);
+    return std::any_of(std::begin(taken), std::end(taken), [&](const char* one) { return id == one; });
+}
+
+/// The public exponent of an RSA key as it is encoded (an RSAPublicKey:
+/// the modulus, then the exponent), or 0 if it is not one of 64 bits or
+/// fewer and positive, or the key is not written as ring reads it: both
+/// INTEGERs non-empty, without a needless leading zero (which OpenSSL's
+/// reading of the sequence refuses, where its reading of the key takes it),
+/// and neither negative (which OpenSSL takes of a modulus), with nothing
+/// after the sequence (which OpenSSL's reading of the sequence leaves
+/// unread).
+std::uint64_t exponent_of(const unsigned char* key, int length) {
+    const unsigned char* const start = key;
+    STACK_OF(ASN1_TYPE)* parts = d2i_ASN1_SEQUENCE_ANY(nullptr, &key, length);
+    std::uint64_t exponent = 0;
+    if (parts != nullptr && key == start + length && sk_ASN1_TYPE_num(parts) == 2) {
+        const ASN1_TYPE* modulus = sk_ASN1_TYPE_value(parts, 0);
+        const ASN1_TYPE* part = sk_ASN1_TYPE_value(parts, 1);
+        if (modulus->type != V_ASN1_INTEGER || ASN1_STRING_type(modulus->value.integer) != V_ASN1_INTEGER || part->type != V_ASN1_INTEGER ||
+            ASN1_INTEGER_get_uint64(&exponent, part->value.integer) != 1) {
+            exponent = 0;
+        }
+    }
+    sk_ASN1_TYPE_pop_free(parts, ASN1_TYPE_free);
+    ERR_clear_error();
+    return exponent;
+}
+
+/// Whether the Rust client verifies a signature with a certificate's key,
+/// as ring reads it: RSA (rsaEncryption) of 2048 to 8192 bits with an odd
+/// public exponent of 3 to 2^33 - 1, ECDSA on P-256 or P-384 (by a named
+/// curve) with its point uncompressed, or Ed25519.
+bool key_rust_takes(X509* certificate) {
+    X509_ALGOR* algorithm = nullptr;
+    const unsigned char* point = nullptr;
+    int length = 0;
+    X509_PUBKEY* key = X509_get_X509_PUBKEY(certificate);
+    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, &point, &length, &algorithm, key) != 1) {
+        return false;
+    }
+    const std::string id = algorithm_of(algorithm);
+    if (id == "06092a864886f70d0101010500") {
+        EVP_PKEY* rsa = X509_get0_pubkey(certificate);
+        const int bits = rsa != nullptr ? EVP_PKEY_bits(rsa) : 0;
+        ERR_clear_error();
+        const std::uint64_t exponent = exponent_of(point, length);
+        return bits >= 2048 && bits <= 8192 && exponent % 2 == 1 && exponent >= 3 && exponent <= (std::uint64_t{1} << 33) - 1;
+    }
+    // An EC point: 0x04, then both coordinates in full.
+    const bool uncompressed = length > 0 && point[0] == 0x04;
+    if (id == "06072a8648ce3d020106082a8648ce3d030107") {
+        return uncompressed && length == 65;
+    }
+    if (id == "06072a8648ce3d020106052b81040022") {
+        return uncompressed && length == 97;
+    }
+    return id == "06032b6570";
+}
+
+/// Whether a certificate's key is one the Rust client (webpki) refuses
+/// wherever it is in a chain, the anchor included (verify_cert.rs
+/// DISTRUSTED_SPKIS, eMudhra's G3 authorities): by the SHA-256 of its
+/// whole SubjectPublicKeyInfo.
+bool distrusted(X509* certificate) {
+    static const char* const keys[] = {
+        "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+        "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+        "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+        "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+        "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+        "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+        "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+        "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+    };
+    unsigned char* der = nullptr;
+    const int length = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(certificate), &der);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    const bool hashed = length > 0 && EVP_Digest(der, static_cast<std::size_t>(length), digest, &size, EVP_sha256(), nullptr) == 1;
+    OPENSSL_free(der);
+    ERR_clear_error();
+    const std::string hash = hashed ? hex(digest, digest + size) : std::string();
+    return std::any_of(std::begin(keys), std::end(keys), [&](const char* one) { return hash == one; });
+}
+
+/// Whether every critical extension of a certificate is one the Rust
+/// client (webpki) reads: key usage, subject alternative name, basic
+/// constraints, name constraints, CRL distribution points and extended
+/// key usage. OpenSSL reads more (certificate policies, say).
+bool critical_extensions_rust_reads(X509* certificate) {
+    for (int i = 0; i < X509_get_ext_count(certificate); ++i) {
+        X509_EXTENSION* extension = X509_get_ext(certificate, i);
+        if (X509_EXTENSION_get_critical(extension) == 0) {
+            continue;
+        }
+        switch (OBJ_obj2nid(X509_EXTENSION_get_object(extension))) {
+            case NID_key_usage:
+            case NID_subject_alt_name:
+            case NID_basic_constraints:
+            case NID_name_constraints:
+            case NID_crl_distribution_points:
+            case NID_ext_key_usage:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+/// What the Rust client (webpki) asks of a chain that OpenSSL verified,
+/// beyond what OpenSSL asks: X509_V_OK, or why the chain is refused. Its
+/// top is the anchor, which webpki takes as it is (but for the key, which
+/// verifies the signature below it, and is no key webpki distrusts, as no
+/// key of the chain may be); every certificate below it is asked
+/// the rest. One certificate alone is the anchor and the server's own at
+/// once, and asked both: it must be its own issuer, and, as webpki holds
+/// it to its own name constraints and OpenSSL does not, it may have none.
+int as_rust_reads(STACK_OF(X509)* chain) {
+    const int length = chain != nullptr ? sk_X509_num(chain) : 0;
+    if (length == 0) {
+        return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    }
+    // At most six authorities between the server's certificate and the
+    // one trusted, as webpki goes no further.
+    if (length > 8) {
+        return X509_V_ERR_CERT_CHAIN_TOO_LONG;
+    }
+    const int below = length > 1 ? length - 1 : 1;
+    if (length == 1) {
+        X509* alone = sk_X509_value(chain, 0);
+        if (!own_issuer(alone)) {
+            return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+        }
+        if (X509_get_ext_by_NID(alone, NID_name_constraints, -1) >= 0) {
+            return X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE;
+        }
+    }
+    for (int i = 0; i < length; ++i) {
+        X509* certificate = sk_X509_value(chain, i);
+        if (distrusted(certificate)) {
+            return X509_V_ERR_CERT_REJECTED;
+        }
+        // Every key verifies a signature: the server's that of the handshake.
+        if (!key_rust_takes(certificate)) {
+            return i == 0 ? X509_V_ERR_EE_KEY_TOO_SMALL : X509_V_ERR_CA_KEY_TOO_SMALL;
+        }
+        if (i >= below) {
+            continue;
+        }
+        if (X509_get_version(certificate) != 2) {
+            return X509_V_ERR_APPLICATION_VERIFICATION;
+        }
+        if (!signature_rust_takes(certificate)) {
+            return X509_V_ERR_CA_MD_TOO_WEAK;
+        }
+        if (!critical_extensions_rust_reads(certificate)) {
+            return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
+        }
+        // An extended key usage, where there is one, lists the server's
+        // use itself: Server Gated Cryptography, which OpenSSL takes for
+        // it, is not it. None at all is all of them.
+        if ((X509_get_extended_key_usage(certificate) & XKU_SSL_SERVER) == 0) {
+            return X509_V_ERR_INVALID_PURPOSE;
+        }
+        const bool authority = (X509_get_extension_flags(certificate) & EXFLAG_CA) != 0;
+        if (i == 0 && authority) {
+            // An authority is not the server.
+            return X509_V_ERR_INVALID_PURPOSE;
+        }
+        if (i > 0) {
+            // Only basic constraints make an authority (OpenSSL 1.1.1 takes
+            // a key usage for signing certificates alone), and its path
+            // length counts every authority below it (OpenSSL passes over
+            // those whose issuer is their subject).
+            if (!authority) {
+                return X509_V_ERR_INVALID_CA;
+            }
+            const long most = X509_get_pathlen(certificate);
+            if (most >= 0 && i - 1 > most) {
+                return X509_V_ERR_PATH_LENGTH_EXCEEDED;
+            }
+        }
+    }
+    return X509_V_OK;
+}
+
+/// OpenSSL's verification with what the Rust client asks beyond it
+/// (as_rust_reads), for `tls=on`, once the whole chain is verified.
+int as_rust(int verified, X509_STORE_CTX* store) {
+    if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
+        const int refused = as_rust_reads(X509_STORE_CTX_get0_chain(store));
+        if (refused != X509_V_OK) {
+            X509_STORE_CTX_set_error(store, refused);
+            return 0;
+        }
+    }
+    return verified;
+}
+
+/// OpenSSL's verification, for `Tls::ca`, with each certificate of the
+/// file trusted only as the issuer of one in the chain, as the Rust client
+/// (webpki) trusts it. With X509_V_FLAG_PARTIAL_CHAIN, OpenSSL also takes
+/// the server's own certificate found in the file as trusted by itself,
+/// whether its chain is then that certificate alone or that certificate
+/// and the authorities the server sent after it, none of them in the
+/// file. So the chain is taken only if its top is a certificate of the
+/// file, and, when that top is the server's own certificate, only if it
+/// is its own issuer (as_rust_reads): else nothing in the file issued it.
+int as_issuers(int verified, X509_STORE_CTX* store) {
+    if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
+        STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
+        const int length = chain != nullptr ? sk_X509_num(chain) : 0;
+        X509* top = length > 0 ? sk_X509_value(chain, length - 1) : nullptr;
+        if (top == nullptr || !in_store(X509_STORE_CTX_get0_store(store), top)) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+            return 0;
+        }
+    }
+    return as_rust(verified, store);
+}
+
+/// In place of OpenSSL's verification, for `Tls::cert`: the server's
+/// certificate must be the one given, byte for byte. Nobody's signature
+/// on it, its names and its dates are not looked at. That the server
+/// holds its key is still proved, by the handshake's own signature,
+/// which OpenSSL checks against the certificate whatever is said here.
+int exactly(X509_STORE_CTX* store, void* pinned) {
+    X509* presented = X509_STORE_CTX_get0_cert(store);
+    if (presented != nullptr && der_of(presented) == der_of(static_cast<X509*>(pinned))) {
+        X509_STORE_CTX_set_error(store, X509_V_OK);
+        return 1;
+    }
+    X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+    return 0;
+}
+
 }  // namespace
+
+namespace detail {
+
+int chain_refusal(const std::vector<Bytes>& chain) {
+    STACK_OF(X509)* certificates = sk_X509_new_null();
+    int refused = X509_V_ERR_UNSPECIFIED;
+    bool read = certificates != nullptr;
+    for (const Bytes& der : chain) {
+        const unsigned char* at = der.data();
+        X509* certificate = read ? d2i_X509(nullptr, &at, static_cast<long>(der.size())) : nullptr;
+        if (certificate == nullptr || sk_X509_push(certificates, certificate) == 0) {
+            X509_free(certificate);
+            read = false;
+        }
+    }
+    if (read) {
+        refused = as_rust_reads(certificates);
+    }
+    sk_X509_pop_free(certificates, X509_free);
+    ERR_clear_error();
+    return refused;
+}
+
+}  // namespace detail
 
 bool built_with_tls() noexcept {
     return true;
 }
 
 std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
-    const std::string where = tls.ca ? *tls.ca + ": " : "";
+    if (tls.ca && tls.cert) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: give one of a file of authorities (ca) and the server's certificate (cert), not both");
+    }
+    const std::optional<std::string>& file = tls.cert ? tls.cert : tls.ca;
+    const std::string where = file ? *file + ": " : "";
     const auto refused = [&](const std::string& fallback) { return DbError(ErrorCode::Connection, "TLS cannot be set up: " + where + openssl_error(fallback)); };
     ERR_clear_error();
     // This kind of context verifies the certificate and its name, and
@@ -563,16 +1039,41 @@ std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
     if (ctx == nullptr) {
         throw refused("out of memory");
     }
-    auto context = std::make_shared<const detail::TlsContext>(ctx);
+    auto context = std::make_shared<detail::TlsContext>(ctx);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
     // The server speaks TLS 1.3 and nothing older.
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1) {
         throw refused("TLS 1.3 is not available");
     }
-    const int loaded = tls.ca ? SSL_CTX_load_verify_locations(ctx, tls.ca->c_str(), nullptr) : SSL_CTX_set_default_verify_paths(ctx);
-    if (loaded != 1) {
-        throw refused(tls.ca ? "no certificates could be read from the file" : "the system's certificate authorities cannot be read");
+    if (tls.cert) {
+        // The first certificate of the file, whatever comes before or
+        // after it.
+        context->pinned = certificates_of(*tls.cert).front().release();
+        SSL_CTX_set_cert_verify_callback(ctx, exactly, context->pinned);
+        return context;
     }
+    if (!tls.ca) {
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            throw refused("the system's certificate authorities cannot be read");
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, as_rust);
+        return context;
+    }
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+    for (const Certificate& certificate : certificates_of(*tls.ca)) {
+        if (X509_STORE_add_cert(store, certificate.get()) != 1) {
+            throw refused("a certificate of the file cannot be trusted");
+        }
+    }
+    // Every certificate in the file is trusted as an issuer, as the Rust
+    // client trusts it: an authority that is itself signed by another (an
+    // intermediate) ends the chain, and the one above it need not be
+    // there; the server's own certificate is trusted only if it is its
+    // own issuer (as_issuers).
+    if (X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN) != 1) {
+        throw refused("the authorities cannot be set up");
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, as_issuers);
     return context;
 }
 
@@ -602,6 +1103,12 @@ std::unique_ptr<detail::Link> open_link(const Config& config, std::shared_ptr<co
     if (connector != nullptr && *connector) {
         return std::make_unique<TransportLink>((*connector)());
     }
+    if (config.socket) {
+        if (config.tls) {
+            throw DbError(ErrorCode::InvalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both");
+        }
+        return std::make_unique<PlainLink>(open_unix(*config.socket, after(config.connect_timeout)));
+    }
     const std::string where = config.host + ":" + std::to_string(config.port);
     std::string host = config.host;
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
@@ -609,6 +1116,14 @@ std::unique_ptr<detail::Link> open_link(const Config& config, std::shared_ptr<co
     }
     if (config.tls && !context) {
         context = tls_context(*config.tls);
+    }
+    // An empty name (no host, the URL's host `[]`, or an empty tls_name)
+    // is no name a certificate can be for: refused before anything is
+    // dialed, as the Rust client refuses it, and not left to OpenSSL,
+    // which refuses it only once the server is dialed, as a name it
+    // cannot send.
+    if (config.tls && config.tls->name.value_or(host).empty()) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: \"\" is not a name a certificate can be for");
     }
     const Clock::time_point deadline = after(config.connect_timeout);
     std::unique_ptr<Socket> sock = open_socket(host, config.port, where, deadline);
@@ -681,6 +1196,8 @@ bool Conn::encrypted() const noexcept {
 }
 
 void Conn::send(const codec::Request& request, std::optional<Clock::time_point> deadline) {
+    // Until the frame is on its way, nothing of the request has left.
+    unsent_ = true;
     Bytes payload = codec::encode_request(request, statement_timeout_ms_);
     if (payload.size() > codec::MAX_FRAME) {
         throw DbError(ErrorCode::InvalidRequest,
@@ -691,6 +1208,7 @@ void Conn::send(const codec::Request& request, std::optional<Clock::time_point> 
         // the next answer read would be that one.
         throw lost("an earlier request on this connection was abandoned before its answer was read");
     }
+    unsent_ = false;
     broken_ = true;
     Bytes frame;
     frame.reserve(4 + payload.size());
@@ -732,8 +1250,7 @@ void Conn::settle(const DbError& answered) {
     }
 }
 
-codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
-    send(request, deadline);
+codec::Response Conn::answer(Clock::time_point deadline) {
     std::optional<codec::RowSet> merged;
     for (;;) {
         codec::Response response = receive(deadline);
@@ -750,20 +1267,173 @@ codec::Response Conn::exchange(const codec::Request& request, Clock::time_point 
             if (rows->more) {
                 continue;
             }
-            settle();
             return codec::response::Rows{std::move(*merged), false};
         }
         if (auto* error = std::get_if<codec::response::Error>(&response)) {
             settle(error->error);
             throw error->error;
         }
-        settle();
         return response;
     }
 }
 
+codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
+    send(request, deadline);
+    codec::Response response = answer(deadline);
+    settle();
+    return response;
+}
+
+std::vector<codec::Response> Conn::exchange_batch(const codec::Request& request, std::size_t statements, Clock::time_point deadline) {
+    send(request, deadline);
+    std::vector<codec::Response> answers;
+    answers.reserve(statements);
+    // A batch that failed is answered with its error and nothing else,
+    // which `answer` throws.
+    for (std::size_t i = 0; i < statements; ++i) {
+        answers.push_back(answer(deadline));
+    }
+    settle();
+    return answers;
+}
+
+namespace {
+
+/// How many statements a connection remembers having sent the server to
+/// keep before it forgets them all and sends each again when next used.
+/// The server keeps 256, and says so when asked for one it let go.
+constexpr std::size_t REMEMBERED_STATEMENTS = 4 * 256;
+
+/// Calls `f` with each prepared statement a request holds: itself, a
+/// transaction's first statement, an explained one, the statements of a
+/// batch.
+template <class F>
+void each_prepared(const codec::Request& request, F&& f) {
+    if (const auto* prepared = std::get_if<codec::request::Prepared>(&request)) {
+        f(*prepared);
+    } else if (const auto* begin = std::get_if<codec::request::BeginWith>(&request)) {
+        if (begin->statement) each_prepared(begin->statement->request, f);
+    } else if (const auto* explain = std::get_if<codec::request::Explain>(&request)) {
+        if (explain->statement) each_prepared(explain->statement->request, f);
+    } else if (const auto* batch = std::get_if<codec::request::Batch>(&request)) {
+        for (const codec::request::BatchItem& item : batch->items) {
+            if (item.statement) each_prepared(item.statement->request, f);
+        }
+    }
+}
+
+/// The request with the statement of each prepared one that `kept` names
+/// taken out; none if it holds no such statement.
+std::optional<codec::Request> without(const codec::Request& request, const std::unordered_set<std::uint64_t>& kept) {
+    namespace rq = codec::request;
+    if (const auto* prepared = std::get_if<rq::Prepared>(&request)) {
+        if (!prepared->statement || kept.count(prepared->id) == 0) return std::nullopt;
+        rq::Prepared named = *prepared;
+        named.statement = nullptr;
+        return codec::Request(std::move(named));
+    }
+    if (const auto* begin = std::get_if<rq::BeginWith>(&request)) {
+        if (!begin->statement) return std::nullopt;
+        std::optional<codec::Request> inner = without(begin->statement->request, kept);
+        if (!inner) return std::nullopt;
+        return codec::Request(rq::BeginWith{begin->kind, begin->lock_wait_ms, codec::boxed(std::move(*inner))});
+    }
+    if (const auto* explain = std::get_if<rq::Explain>(&request)) {
+        if (!explain->statement) return std::nullopt;
+        std::optional<codec::Request> inner = without(explain->statement->request, kept);
+        if (!inner) return std::nullopt;
+        return codec::Request(rq::Explain{codec::boxed(std::move(*inner))});
+    }
+    if (const auto* batch = std::get_if<rq::Batch>(&request)) {
+        rq::Batch out;
+        bool changed = false;
+        for (const rq::BatchItem& item : batch->items) {
+            std::optional<codec::Request> inner = item.statement ? without(item.statement->request, kept) : std::nullopt;
+            if (inner) {
+                out.items.push_back(rq::BatchItem{codec::boxed(std::move(*inner)), item.expect});
+                changed = true;
+            } else {
+                out.items.push_back(item);
+            }
+        }
+        if (!changed) return std::nullopt;
+        return codec::Request(std::move(out));
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<codec::Request> Conn::hold_back(const codec::Request& request) const {
+    if (kept_.empty()) return std::nullopt;
+    return without(request, kept_);
+}
+
+void Conn::give_back(const codec::Request& request) {
+    each_prepared(request, [&](const codec::request::Prepared& prepared) {
+        if (prepared.statement) kept_.erase(prepared.id);
+    });
+}
+
+void Conn::note_kept(const codec::Request& request, const DbError* error) {
+    // Nothing is kept where nothing keeps it: every request goes whole.
+    if (!link_ || !link_->keeps_statements()) return;
+    // A request refused as it stood, before its statements were looked
+    // at, proves nothing.
+    if (error != nullptr) {
+        switch (error->code()) {
+            case ErrorCode::Connection:
+            case ErrorCode::InvalidRequest:
+            case ErrorCode::NotPrepared:
+            case ErrorCode::Unavailable:
+                return;
+            default:
+                break;
+        }
+    }
+    each_prepared(request, [&](const codec::request::Prepared& prepared) {
+        if (!prepared.statement) return;
+        if (kept_.size() >= REMEMBERED_STATEMENTS) kept_.clear();
+        kept_.insert(prepared.id);
+    });
+}
+
+template <class Answer, class Run>
+Answer Conn::kept_statements(const codec::Request& request, Run run) {
+    const std::optional<codec::Request> held = hold_back(request);
+    // What was sent last: what the server kept, if anything, is what it
+    // was sent. A statement held back was kept already.
+    const codec::Request* sent = held ? &*held : &request;
+    try {
+        Answer answer = [&] {
+            if (held) {
+                try {
+                    return run(*held);
+                } catch (const DbError& e) {
+                    if (e.code() != ErrorCode::NotPrepared) throw;
+                }
+                // The server keeps fewer statements than this connection
+                // thought: it is sent them again.
+                give_back(request);
+                sent = &request;
+            }
+            return run(request);
+        }();
+        note_kept(*sent, nullptr);
+        return answer;
+    } catch (const DbError& e) {
+        note_kept(*sent, &e);
+        throw;
+    }
+}
+
 codec::Response Conn::call(const codec::Request& request) {
-    return exchange(request, after(patience_));
+    return kept_statements<codec::Response>(request, [&](const codec::Request& sent) { return exchange(sent, after(patience_)); });
+}
+
+std::vector<codec::Response> Conn::call_batch(const codec::Request& request, std::size_t statements) {
+    return kept_statements<std::vector<codec::Response>>(request,
+                                                          [&](const codec::Request& sent) { return exchange_batch(sent, statements, after(patience_)); });
 }
 
 bool Conn::begin_serial(milliseconds lock_wait) {

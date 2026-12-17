@@ -160,13 +160,13 @@ its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
 host and is not encrypted. The Go client takes all four settings, and
 with `tls=on` trusts the system's authorities as Go reads them, once
-for the process (on macOS, through the system's own verifier). The
-TypeScript, Python, Java, C# and C++ clients take the first three, and
-with `tls=on` each trusts what its language does: Node its own list of
-authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities,
-and the others the system's. The Swift
-client has no TLS: it reads the three settings and refuses them with
-`Connection`, rather than talk in the clear.
+for the process (on macOS, through the system's own verifier). The C++
+client takes all four too. The TypeScript, Python, Java and C# clients
+take the first three, and with `tls=on` each of them and the C++ client
+trusts what its language does: Node its own list of authorities and
+`NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities, and the others
+the system's. The Swift client has no TLS: it reads the three settings
+and refuses them with `Connection`, rather than talk in the clear.
 
 ## Tables
 
@@ -1027,7 +1027,10 @@ step by itself; `admin().attach(name, force)` and
 or to let it go. The Go client has them with no feature to turn on:
 `database.MoveDatabase(ctx, source, destination, name)`,
 `Admin().Hold(ctx, name)`, `Admin().Attach(ctx, name, force)` and
-`Admin().Detach(ctx, name)`.
+`Admin().Detach(ctx, name)`. The C++ client has the same, with no
+feature to turn on: `move_database(source, destination, name)`, and
+`hold`, `attach` and `detach` on its `Admin`; the server is still to be
+built with its `cluster` feature.
 
 ## Not here
 

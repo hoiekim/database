@@ -6,6 +6,7 @@
 // `KeyRange::within`, `returning` and the rest mean the same in both.
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <map>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include "check.hpp"
 #include "describe.hpp"
 #include "hoie/database/builders.hpp"
+#include "hoie/database/client.hpp"
 #include "hoie/database/codec.hpp"
 #include "summary.hpp"
 
@@ -304,6 +306,97 @@ TEST(schema) {
     check::part("create_index summary", [] { same("ddl.create_index.summary", rq::Ddl{rq::CreateIndex{"orders", summary::orders_by_tag().spec(), true}}); });
     check::part("add_column keep_start",
                 [] { same("ddl.add_column.keep_start", rq::Ddl{rq::AddColumn{"t", ColumnDef("body", Type::Text).nullable().keep_start(200).spec(), false}}); });
+}
+
+// The requests of versions 3 to 7, as docs/PROTOCOL.md writes them out
+// byte by byte: there are no vectors of them in protocol/fixtures.
+namespace {
+
+std::string spaced(std::string text) {
+    text.erase(std::remove(text.begin(), text.end(), ' '), text.end());
+    return text;
+}
+
+std::string encoded(const codec::Request& request) {
+    return tjson::hex(codec::encode_request(request, 1000));
+}
+
+// `Query::table("t").key([param(0)])`, 27 bytes.
+const char* const KEYED_BY_PARAM = "09 01 74 00 01 00 01 01 01 16 00 01 01 16 00 00 00 00 00 00 00 00 00 00 00 00 00";
+
+codec::Request keyed_by_param() {
+    return rq::Query{Query::table("t").key({param(0)}).spec()};
+}
+
+}  // namespace
+
+TEST(prepared_statements_come_out_as_the_protocol_writes_them) {
+    check::part("the statement", [] { CHECK_EQ(encoded(keyed_by_param()).substr(4), spaced(KEYED_BY_PARAM)); });
+    check::part("with its statement", [] {
+        CHECK_EQ(encoded(rq::Prepared{7, codec::boxed(keyed_by_param()), {Value(5)}}), spaced(std::string("e8 07 13 07 01 ") + KEYED_BY_PARAM + " 01 03 0a"));
+    });
+    check::part("by its number", [] { CHECK_EQ(encoded(rq::Prepared{7, nullptr, {Value(5)}}), spaced("e8 07 13 07 00 01 03 0a")); });
+    check::part("as a transaction's first", [] {
+        rq::BeginWith begin{TxnKind::Optimistic, 5000, codec::boxed(rq::Prepared{7, nullptr, {Value(5)}})};
+        CHECK_EQ(encoded(begin), spaced("e8 07 14 02 88 27 13 07 00 01 03 0a"));
+    });
+    check::part("explained", [] { CHECK_EQ(encoded(rq::Explain{codec::boxed(rq::Prepared{7, nullptr, {Value(5)}})}), spaced("e8 07 16 13 07 00 01 03 0a")); });
+    check::part("what Prepared::run gives", [] {
+        Prepared prepared(Query::table("t").key({param(0)}));
+        rq::Prepared run = prepared.run({5});
+        CHECK_EQ(run.id, prepared.id());
+        CHECK(run.statement != nullptr);
+        CHECK_EQ(encoded(run.statement->request), encoded(keyed_by_param()));
+        CHECK_EQ(run.params.size(), std::size_t{1});
+        CHECK(Prepared(Query::table("t")).id() != prepared.id());
+    });
+    check::part("a prepared statement with nothing in it", [] {
+        CHECK_THROWS(std::invalid_argument, codec::encode_request(rq::Explain{nullptr}, 0));
+        CHECK_THROWS(std::invalid_argument, codec::encode_request(rq::BeginWith{TxnKind::Read, 0, nullptr}, 0));
+    });
+}
+
+TEST(a_parameter_is_its_number) {
+    CHECK_EQ(bytes_of(param(0)), "1600");
+    CHECK_EQ(bytes_of(param(300)), "16ac02");
+    CHECK_EQ(bytes_of(param(4294967295)), "16ffffffff0f");
+    CHECK_THROWS(std::out_of_range, param(-1));
+    CHECK_THROWS(std::out_of_range, param(std::int64_t{1} << 32));
+}
+
+TEST(a_batch_comes_out_as_the_protocol_writes_it) {
+    Prepared prepared(Query::table("t").key({param(0)}));
+    CHECK(prepared.id() < 128);
+    char id[3];
+    std::snprintf(id, sizeof id, "%02x", static_cast<unsigned>(prepared.id()));
+    Batch batch = Batch().add(Update::rows(Query::table("t").key({1})).set("a", col("a") - 1)).expect(1).add_prepared(prepared, {5});
+    CHECK_EQ(batch.size(), std::size_t{2});
+    // The prepared statement goes with its statement here: what a
+    // connection has sent before it leaves out when it sends the batch.
+    rq::Batch sent = rq::Batch{batch.items()};
+    sent.items[1].statement = codec::boxed(rq::Prepared{prepared.id(), nullptr, {Value(5)}});
+    CHECK_EQ(encoded(sent), spaced(std::string("e8 07 15 02 0b 01 74 00 01 00 01 01 01 01 03 02 01 01 01 03 02 00 00 00 00 00 00 00 00 00 00 00 00"
+                                               " 01 01 61 0e 01 02 00 01 61 01 03 02 00 01 01 13 ") +
+                                   id + " 00 01 03 0a 00"));
+    check::part("expect", [&] {
+        CHECK(!batch.items()[1].expect.has_value());
+        CHECK_EQ(*batch.items()[0].expect, std::uint64_t{1});
+        CHECK_EQ(*batch.expect(0).items()[1].expect, std::uint64_t{0});
+        CHECK(!batch.items()[1].expect.has_value());
+        CHECK_THROWS(std::out_of_range, batch.expect(-1));
+        CHECK(Batch().expect(3).empty());
+    });
+}
+
+TEST(explaining_the_whole_table_comes_out_as_the_protocol_writes_it) {
+    CHECK_EQ(encoded(rq::Explain{codec::boxed(rq::Query{Query::table("t").whole().spec()})}),
+             spaced("e8 07 16 09 01 74 00 05 00 00 00 00 00 00 00 00 00 00 00"));
+    CHECK(std::holds_alternative<ast::Whole>(Query::table("t").whole().reverse().spec().access));
+}
+
+TEST(a_grant_comes_out_as_the_protocol_writes_it) {
+    CHECK_EQ(encoded(rq::Admin{rq::Grant{"reader", std::string("orders"), Rights::READ | Rights::INSERT}}),
+             spaced("e8 07 12 0f 06 72 65 61 64 65 72 01 06 6f 72 64 65 72 73 03"));
 }
 
 CHECK_MAIN

@@ -192,14 +192,19 @@ enum Txn {
 type RestoreTask = tokio::task::JoinHandle<DbResult<Vec<(String, Vec<u8>)>>>;
 
 /// Reads a restore from what the connection sends, on a thread of its
-/// own: the chunks come in on `incoming`, and the databases are put in
-/// place when it closes.
+/// own: the chunks come in on `incoming` as `Some`, and the databases are
+/// put in place when `None`, its end, comes, which `RestoreEnd` alone
+/// sends. A way that closes with no end keeps nothing.
 #[cfg(not(target_family = "wasm"))]
-fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Vec<u8>>) -> RestoreTask {
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Option<Vec<u8>>>) -> RestoreTask {
     crate::spawn_blocking(move || {
         let mut restore = Restore::new(&state.engine, replace);
-        while let Some(chunk) = incoming.blocking_recv() {
-            restore.feed(&chunk).map_err(|e| e.into_db())?;
+        loop {
+            match incoming.blocking_recv() {
+                Some(Some(chunk)) => restore.feed(&chunk).map_err(|e| e.into_db())?,
+                Some(None) => break,
+                None => return Err(cut_off()),
+            }
         }
         restored(&state, restore)
     })
@@ -209,14 +214,25 @@ fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Vec<u8
 /// task of the module's runtime, which takes each chunk as it comes, while
 /// the request that sent it is being answered.
 #[cfg(target_family = "wasm")]
-fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Vec<u8>>) -> RestoreTask {
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Option<Vec<u8>>>) -> RestoreTask {
     tokio::spawn(async move {
         let mut restore = Restore::new(&state.engine, replace);
-        while let Some(chunk) = incoming.recv().await {
-            restore.feed(&chunk).map_err(|e| e.into_db())?;
+        loop {
+            match incoming.recv().await {
+                Some(Some(chunk)) => restore.feed(&chunk).map_err(|e| e.into_db())?,
+                Some(None) => break,
+                None => return Err(cut_off()),
+            }
         }
         restored(&state, restore)
     })
+}
+
+/// Why a restore whose connection ended without asking for its end keeps
+/// nothing: what was built is removed as the `Restore` is dropped,
+/// however whole the dump was.
+fn cut_off() -> DbError {
+    DbError::invalid("the restore was cut off before its end was asked for: nothing of it is kept")
 }
 
 /// Puts a restore read whole in place, with its databases' passwords.
@@ -267,7 +283,10 @@ pub(crate) struct Session {
     read: Read,
     /// The named locks this connection holds.
     held: Vec<String>,
-    restore: Option<(mpsc::Sender<Vec<u8>>, RestoreTask)>,
+    /// A restore under way: the way to its loader, which is sent the
+    /// dump's bytes and then `None`, its end, by `RestoreEnd` alone. A
+    /// loader whose way closes with no end keeps nothing.
+    restore: Option<(mpsc::Sender<Option<Vec<u8>>>, RestoreTask)>,
     /// Whether the connection is one the application made in its own
     /// process (`embedded.rs`): its requests come as values, never as
     /// bytes, and it is the owner of what it holds.
@@ -2284,13 +2303,13 @@ impl Session {
                 if self.restore.is_some() {
                     return Err(DbError::invalid("a restore is already under way on this connection"));
                 }
-                let (chunks, incoming) = mpsc::channel::<Vec<u8>>(4);
+                let (chunks, incoming) = mpsc::channel::<Option<Vec<u8>>>(4);
                 self.restore = Some((chunks, restore(state, replace, incoming)));
                 Ok(vec![Response::Ok])
             }
             Admin::RestoreChunk(bytes) => {
                 let Some((chunks, _)) = &self.restore else { return Err(DbError::invalid("no restore is under way")) };
-                if chunks.send(bytes).await.is_err() {
+                if chunks.send(Some(bytes)).await.is_err() {
                     // The loader stopped: it has the reason.
                     let (_, task) = self.restore.take().unwrap();
                     return Err(task.await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.err().unwrap_or_else(|| DbError::new(ErrorCode::Internal, "the restore stopped early")));
@@ -2299,7 +2318,8 @@ impl Session {
             }
             Admin::RestoreEnd => {
                 let Some((chunks, task)) = self.restore.take() else { return Err(DbError::invalid("no restore is under way")) };
-                drop(chunks);
+                // A loader that stopped took no end, and has the reason.
+                let _ = chunks.send(None).await;
                 task.await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
                 Ok(vec![Response::Ok])
             }

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hoie/database/client.hpp"
@@ -62,18 +63,41 @@ public:
     virtual void stop() = 0;
 };
 
+/// How a server of a test is started, beyond its data and its port.
+struct Options {
+    /// "required" or "optional": the server serves TLS with the fixtures'
+    /// certificate, and connections in the clear only where TLS is
+    /// optional.
+    std::optional<std::string> tls;
+    /// With `tls`, the certificate file (a chain may follow it) and key
+    /// the server serves in place of the fixtures'. Its clients then take
+    /// exactly that certificate (`Tls::cert`), whatever names it carries.
+    std::optional<std::pair<std::string, std::string>> certificate;
+    /// The server listens on a Unix domain socket as well (`socket_path`).
+    bool socket = false;
+    /// A directory for the server's archive (`DATABASE_ARCHIVE`).
+    std::optional<std::string> archive;
+    /// A directory the servers of a cluster share (`DATABASE_CLUSTER`),
+    /// with `archive` as the cluster's archive. The server lets go of no
+    /// database for being idle.
+    std::optional<std::string> cluster;
+};
+
 class Server : public Place {
 public:
     /// With `tls`, "required" or "optional", the server serves TLS with
     /// the fixtures' certificate, and connections in the clear only where
     /// TLS is optional. Without a binary, the test that asked is skipped.
     explicit Server(std::optional<std::string> tls = std::nullopt);
+    explicit Server(Options options);
     ~Server() override;
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
 
     std::uint16_t port() const noexcept { return port_; }
-    const std::optional<std::string>& tls() const noexcept { return tls_; }
+    const std::optional<std::string>& tls() const noexcept { return options_.tls; }
+    /// The Unix domain socket the server listens on, with `Options::socket`.
+    std::string socket_path() const { return dir_ + "/database.sock"; }
 
     /// Over TLS, verified against the fixtures' authority, if the server
     /// serves it and `clear` does not say otherwise. Without a database,
@@ -81,10 +105,6 @@ public:
     db::Config config(const std::string& database = "", const std::string& password = PASSWORD, bool clear = false) const;
     db::Client admin() override;
     db::Client client(const std::string& database, const Settings& settings = {}) override;
-
-    /// Runs `database role <arguments>` against this server: this client
-    /// does not send the requests that make a role or grant it anything. `password` is the new role's, for `create`.
-    void role(const std::vector<std::string>& arguments, const std::string& password = "");
 
     /// Stops the server and starts it again on the same files and port:
     /// every connection made before is closed.
@@ -97,7 +117,7 @@ private:
     void stop_process();
     std::string log() const;
 
-    std::optional<std::string> tls_;
+    Options options_;
     std::string binary_;
     std::string dir_;
     std::uint16_t port_ = 0;
@@ -114,6 +134,13 @@ Server& shared_server();
 /// Servers of their own for a group of tests, made once and stopped by
 /// `stop_all`.
 Server& own_server(const std::string& key, std::optional<std::string> tls = std::nullopt);
+Server& own_server(const std::string& key, Options options);
+/// A directory of its own, removed by `stop_all`.
+std::string temp_dir();
+/// Skips the test that asks unless the server's binary was built with
+/// its `cluster` feature, which `Admin::hold` and a cluster need; with
+/// DATABASE_TEST_CLUSTER set, as CI sets it, fails instead.
+void need_cluster(Server& server);
 /// Stops whatever was started.
 void stop_all();
 
