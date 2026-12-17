@@ -684,17 +684,33 @@ bool own_issuer(X509* certificate) {
     return own;
 }
 
+/// Whether a certificate is one of those in a store, byte for byte.
+bool in_store(X509_STORE* store, X509* certificate) {
+    STACK_OF(X509_OBJECT)* objects = X509_STORE_get0_objects(store);
+    for (int i = 0; i < sk_X509_OBJECT_num(objects); ++i) {
+        X509* held = X509_OBJECT_get0_X509(sk_X509_OBJECT_value(objects, i));
+        if (held != nullptr && X509_cmp(held, certificate) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// OpenSSL's verification, for `Tls::ca`, with each certificate of the
 /// file trusted only as the issuer of one in the chain, as the Rust client
 /// (webpki) trusts it. With X509_V_FLAG_PARTIAL_CHAIN, OpenSSL also takes
 /// the server's own certificate found in the file as trusted by itself,
-/// and its chain is then that certificate alone: unless it is its own
-/// issuer, nothing in the file issued it, and it is refused.
+/// whether its chain is then that certificate alone or that certificate
+/// and the authorities the server sent after it, none of them in the
+/// file. So the chain is taken only if its top is a certificate of the
+/// file, and, when that top is the server's own certificate, only if it
+/// is its own issuer: else nothing in the file issued it.
 int as_issuers(int verified, X509_STORE_CTX* store) {
     if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
         STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
-        X509* server = X509_STORE_CTX_get_current_cert(store);
-        if (chain != nullptr && sk_X509_num(chain) == 1 && server != nullptr && !own_issuer(server)) {
+        const int length = chain != nullptr ? sk_X509_num(chain) : 0;
+        X509* top = length > 0 ? sk_X509_value(chain, length - 1) : nullptr;
+        if (top == nullptr || !in_store(X509_STORE_CTX_get0_store(store), top) || (length == 1 && !own_issuer(top))) {
             X509_STORE_CTX_set_error(store, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
             return 0;
         }

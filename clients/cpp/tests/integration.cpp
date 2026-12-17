@@ -2180,6 +2180,20 @@ TEST(a_file_of_authorities_trusts_issuers_and_reads_only_its_certificates) {
     Client::connect(url(signed_by_root, "localhost", "tls_ca=" + percent(write_certificates(dir + "/root.pem", {root.get()})))).ping();
     Client::connect(url(signed_by_root, "localhost", "tls_cert=" + percent(leaf_file))).ping();
 
+    // So it is when the server sends its intermediate authority after it:
+    // nothing in the file issued it. Beside an authority that is above it,
+    // the file is trusted through that authority.
+    Key middle_key = new_key();
+    Certificate middle = certify(middle_key.get(), "test intermediate", true, "", root.get(), root_key.get());
+    Key below_key = new_key();
+    Certificate below = certify(below_key.get(), "server", false, "DNS:localhost", middle.get(), middle_key.get());
+    harness::Server& chained = serving("leaf-and-intermediate", write_certificates(dir + "/chain.pem", {below.get(), middle.get()}),
+                                       write_key(dir + "/below.key", below_key.get()));
+    handshake_refused(chained, "localhost", "tls_ca=" + percent(write_certificates(dir + "/below.pem", {below.get()})));
+    Client::connect(url(chained, "localhost", "tls_ca=" + percent(write_certificates(dir + "/below-and-root.pem", {below.get(), root.get()})))).ping();
+    Client::connect(url(chained, "localhost", "tls_ca=" + percent(write_certificates(dir + "/root-and-below.pem", {root.get(), below.get()})))).ping();
+    Client::connect(url(chained, "localhost", "tls_ca=" + percent(write_certificates(dir + "/below-and-middle.pem", {below.get(), middle.get()})))).ping();
+
     // A certificate that is its own issuer is trusted alone, whatever its
     // key usage says (webpki does not look at an anchor's).
     Key own_key = new_key();

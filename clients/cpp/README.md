@@ -287,7 +287,9 @@ certificate, whose name is then not looked at. Each certificate in the
 chain, as the Rust client trusts it: the file may hold the root
 authority, an intermediate authority alone, or a server certificate that
 is its own issuer (self-signed), but the server's own certificate alone,
-issued by an authority that is not in the file, is refused. Only the
+issued by an authority that is not in the file, is refused, even when
+the server sends that authority after it; beside the root authority
+above it, it is trusted through that root. Only the
 `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it may
 hold the private key too; a file with no certificate throws a `DbError`
 of code `Connection`, `TLS cannot be set up: <file> holds no
