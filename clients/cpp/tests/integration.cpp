@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -2635,28 +2636,101 @@ Chain own(const Extensions& extensions, const std::function<void(X509*)>& more =
     return chain;
 }
 
+/// Its key's bytes (what its BIT STRING holds) as `rewrite` writes them
+/// again, under the same algorithm.
+void rewrite_key(X509* x, const std::function<std::vector<unsigned char>(const std::vector<unsigned char>&)>& rewrite) {
+    X509_PUBKEY* key = X509_get_X509_PUBKEY(x);
+    const unsigned char* bits = nullptr;
+    int length = 0;
+    X509_ALGOR* algorithm = nullptr;
+    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, &bits, &length, &algorithm, key) != 1) check::fail("no key to write again");
+    const std::vector<unsigned char> now = rewrite(std::vector<unsigned char>(bits, bits + length));
+    const ASN1_OBJECT* object = nullptr;
+    int type = 0;
+    const void* parameter = nullptr;
+    X509_ALGOR_get0(&object, &type, &parameter, algorithm);
+    void* curve = type == V_ASN1_OBJECT ? OBJ_nid2obj(OBJ_obj2nid(static_cast<const ASN1_OBJECT*>(parameter))) : nullptr;
+    auto* copy = static_cast<unsigned char*>(OPENSSL_malloc(now.size()));
+    if (copy == nullptr) check::fail("cannot write the key again");
+    std::memcpy(copy, now.data(), now.size());
+    if (X509_PUBKEY_set0_param(key, OBJ_nid2obj(OBJ_obj2nid(object)), type, curve, copy, static_cast<int>(now.size())) != 1) {
+        check::fail("cannot write the key again");
+    }
+}
+
 /// Its key's EC point written compressed (0x02 or 0x03, then x alone), as
 /// OpenSSL reads it and ring does not: the key is the same.
 void compressed(X509* x) {
-    X509_PUBKEY* key = X509_get_X509_PUBKEY(x);
-    const unsigned char* point = nullptr;
-    int length = 0;
-    X509_ALGOR* algorithm = nullptr;
-    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, &point, &length, &algorithm, key) != 1 || length < 3 || point[0] != 0x04) {
-        check::fail("no uncompressed point to compress");
+    rewrite_key(x, [](std::vector<unsigned char> point) {
+        if (point.size() < 3 || point[0] != 0x04) check::fail("no uncompressed point to compress");
+        const std::size_t half = (point.size() - 1) / 2;
+        point[0] = (point.back() & 1) != 0 ? 0x03 : 0x02;
+        point.resize(half + 1);
+        return point;
+    });
+}
+
+/// Its key's EC point written hybrid (0x06 or 0x07, then x and y), as
+/// OpenSSL reads it and ring does not: as long as an uncompressed one.
+void hybrid(X509* x) {
+    rewrite_key(x, [](std::vector<unsigned char> point) {
+        if (point.size() < 3 || point[0] != 0x04) check::fail("no uncompressed point to write hybrid");
+        point[0] = (point.back() & 1) != 0 ? 0x07 : 0x06;
+        return point;
+    });
+}
+
+using Integer = std::vector<unsigned char>;
+
+/// The contents of the DER element of `tag` at `at`, which is moved past it.
+Integer element(const std::vector<unsigned char>& der, std::size_t& at, unsigned char tag) {
+    if (at + 2 > der.size() || der[at] != tag) check::fail("not the element expected");
+    std::size_t length = der[at + 1];
+    at += 2;
+    if ((length & 0x80) != 0) {
+        const std::size_t count = length & 0x7f;
+        length = 0;
+        for (std::size_t i = 0; i < count && at < der.size(); ++i) length = length << 8 | der[at++];
     }
-    const int half = (length - 1) / 2;
-    int type = 0;
-    const void* curve = nullptr;
-    X509_ALGOR_get0(nullptr, &type, &curve, algorithm);
-    auto* shorter = static_cast<unsigned char*>(OPENSSL_malloc(static_cast<std::size_t>(half) + 1));
-    if (shorter == nullptr || type != V_ASN1_OBJECT) check::fail("cannot compress the point");
-    shorter[0] = (point[length - 1] & 1) != 0 ? 0x03 : 0x02;
-    std::memcpy(shorter + 1, point + 1, static_cast<std::size_t>(half));
-    if (X509_PUBKEY_set0_param(key, OBJ_nid2obj(NID_X9_62_id_ecPublicKey), V_ASN1_OBJECT,
-                               OBJ_nid2obj(OBJ_obj2nid(static_cast<const ASN1_OBJECT*>(curve))), shorter, half + 1) != 1) {
-        check::fail("cannot compress the point");
+    if (length > der.size() - at) check::fail("an element longer than what holds it");
+    const Integer contents(der.begin() + static_cast<std::ptrdiff_t>(at), der.begin() + static_cast<std::ptrdiff_t>(at + length));
+    at += length;
+    return contents;
+}
+
+/// A DER element of `tag` holding `contents`.
+std::vector<unsigned char> written(unsigned char tag, const std::vector<unsigned char>& contents) {
+    std::vector<unsigned char> der{tag};
+    if (contents.size() < 0x80) {
+        der.push_back(static_cast<unsigned char>(contents.size()));
+    } else {
+        std::vector<unsigned char> length;
+        for (std::size_t n = contents.size(); n != 0; n >>= 8) length.insert(length.begin(), static_cast<unsigned char>(n & 0xff));
+        der.push_back(static_cast<unsigned char>(0x80 | length.size()));
+        der.insert(der.end(), length.begin(), length.end());
     }
+    der.insert(der.end(), contents.begin(), contents.end());
+    return der;
+}
+
+/// Its RSA key written again, its modulus and exponent (the contents of
+/// their INTEGERs) as `change` leaves them: the same values written
+/// otherwise, as OpenSSL may read them and ring does not.
+std::function<void(X509*)> rsa_written(const std::function<void(Integer& modulus, Integer& exponent)>& change) {
+    return [change](X509* x) {
+        rewrite_key(x, [&](const std::vector<unsigned char>& key) {
+            std::size_t at = 0;
+            const std::vector<unsigned char> sequence = element(key, at, 0x30);
+            at = 0;
+            Integer modulus = element(sequence, at, 0x02);
+            Integer exponent = element(sequence, at, 0x02);
+            change(modulus, exponent);
+            std::vector<unsigned char> both = written(0x02, modulus);
+            const std::vector<unsigned char> second = written(0x02, exponent);
+            both.insert(both.end(), second.begin(), second.end());
+            return written(0x30, both);
+        });
+    };
 }
 
 /// A new RSA key of `bits` with the public exponent `exponent`.
@@ -2736,7 +2810,8 @@ std::string write_all(const std::string& path, const std::vector<Certificate>& c
 // one, within its path length, and there are at most six of them; every
 // key is one it verifies with, as ring reads it (an EC point
 // uncompressed, an RSA exponent odd and of 3 to 2^33 - 1, RSA of at most
-// 8192 bits); the trusted root itself is not asked its signature, version
+// 8192 bits, its INTEGERs written as DER writes them); the trusted root
+// itself is not asked its signature, version
 // or extensions; and a certificate that is its own issuer is held to no
 // name constraints of its own (webpki holds it to them, OpenSSL does not:
 // the client refuses it). Where OpenSSL already refuses, the row guards it.
@@ -2782,6 +2857,7 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         {"root-rsa-exponent-2^33+1", [] { return issued(rsa_key(2048, (std::uint64_t{1} << 33) + 1), SERVER); }, false},
         {"root-p256-compressed", [] { return under(new_key(), AUTHORITY, compressed); }, false},
         {"root-p384-compressed", [] { return under(new_key(EVP_PKEY_EC, NID_secp384r1), AUTHORITY, compressed); }, false},
+        {"root-p256-hybrid", [] { return under(new_key(), AUTHORITY, hybrid); }, false},
         // The root itself is not asked its signature, version or extensions.
         {"root-sha1", [] { return under(new_key(EVP_PKEY_RSA, 2048), AUTHORITY, {}, with_digest(EVP_sha1)); }, true},
         {"root-version-1", [] { return under(new_key(), {}, version_1); }, true},
@@ -2792,6 +2868,25 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         {"intermediate-ecdsa-sha512", [] { return through(AUTHORITY, {}, with_digest(EVP_sha512)); }, false},
         {"intermediate-p521", [] { return through(AUTHORITY, {}, {}, new_key(EVP_PKEY_EC, NID_secp521r1)); }, false},
         {"intermediate-compressed", [] { return through(AUTHORITY, compressed); }, false},
+        // An RSA key of the same values, its INTEGERs written as ring does
+        // not read them: with a needless leading zero (e = 65537 as 00 01
+        // 00 01), or the modulus without the zero that keeps it positive.
+        {"intermediate-rsa-written-again", [] { return through(AUTHORITY, rsa_written([](Integer&, Integer&) {}), {}, new_key(EVP_PKEY_RSA, 2048)); }, true},
+        {"intermediate-rsa-exponent-padded",
+         [] { return through(AUTHORITY, rsa_written([](Integer&, Integer& e) { e.insert(e.begin(), 0x00); }), {}, new_key(EVP_PKEY_RSA, 2048)); },
+         false},
+        {"intermediate-rsa-modulus-padded",
+         [] { return through(AUTHORITY, rsa_written([](Integer& n, Integer&) { n.insert(n.begin(), 0x00); }), {}, new_key(EVP_PKEY_RSA, 2048)); },
+         false},
+        {"intermediate-rsa-modulus-negative",
+         [] {
+             return through(AUTHORITY, rsa_written([](Integer& n, Integer&) {
+                                if (n.size() < 2 || n[0] != 0x00 || (n[1] & 0x80) == 0) check::fail("no zero before the modulus");
+                                n.erase(n.begin());
+                            }),
+                            {}, new_key(EVP_PKEY_RSA, 2048));
+         },
+         false},
         {"six-intermediates", [] { return below(6); }, true},
         {"seven-intermediates", [] { return below(7); }, false},
         {"intermediate-path-length-0",
@@ -2862,6 +2957,51 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
             } else {
                 verified(serving(name, served, key), trusted, c.taken);
             }
+        });
+    }
+}
+
+// A key webpki distrusts (verify_cert.rs DISTRUSTED_SPKIS, eMudhra's G3
+// authorities) is refused wherever it is in a chain, the anchor included.
+// Nobody here holds such a key, so no handshake can show it: the chain
+// check is asked of the certificates, the key put in place of each one's
+// in turn.
+TEST(a_chain_with_a_key_webpki_distrusts_is_refused) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    // EMDVTLSCAG3B.spki.der, after its SEQUENCE's tag and length.
+    const std::string spki_hex =
+        "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e3b812fc9859e1e67afb04e2"
+        "f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d44f91e15606b63ccedab468";
+    Bytes spki;
+    for (std::size_t i = 0; i + 1 < spki_hex.size(); i += 2) spki.push_back(static_cast<std::uint8_t>(std::stoi(spki_hex.substr(i, 2), nullptr, 16)));
+    const unsigned char* at = spki.data();
+    Key distrusted(d2i_PUBKEY(nullptr, &at, static_cast<long>(spki.size())), &EVP_PKEY_free);
+    if (!distrusted) check::fail("cannot read the distrusted key");
+    auto der = [](auto write, auto* of) {
+        unsigned char* out = nullptr;
+        const int length = write(of, &out);
+        if (length <= 0) check::fail("cannot write DER");
+        Bytes bytes(out, out + length);
+        OPENSSL_free(out);
+        return bytes;
+    };
+    const Chain chain = through(AUTHORITY);
+    X509* const certificates[] = {chain.served[0].get(), chain.served[1].get(), chain.trusted[0].get()};
+    std::vector<Bytes> taken;
+    for (X509* certificate : certificates) taken.push_back(der(i2d_X509, certificate));
+    CHECK_EQ(detail::chain_refusal(taken), X509_V_OK);
+    const char* const where[] = {"server", "intermediate", "anchor"};
+    for (int i = 0; i < 3; ++i) {
+        check::part(where[i], [&] {
+            Certificate changed(X509_dup(certificates[i]), &X509_free);
+            if (!changed || X509_set_pubkey(changed.get(), distrusted.get()) != 1) check::fail("cannot put the key in");
+            // Signed again, by any key, so that it is written again: the
+            // check does not look at the signatures of a chain this long.
+            sign(changed.get(), chain.key.get(), EVP_sha256());
+            CHECK(der(i2d_X509_PUBKEY, X509_get_X509_PUBKEY(changed.get())) == spki);
+            std::vector<Bytes> chain_of = taken;
+            chain_of[static_cast<std::size_t>(i)] = der(i2d_X509, changed.get());
+            CHECK_EQ(detail::chain_refusal(chain_of), X509_V_ERR_CERT_REJECTED);
         });
     }
 }

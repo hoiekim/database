@@ -26,6 +26,7 @@
 #if HOIE_DATABASE_TLS
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -698,23 +699,30 @@ bool in_store(X509_STORE* store, X509* certificate) {
     return false;
 }
 
+/// Bytes in hexadecimal.
+std::string hex(const unsigned char* from, const unsigned char* to) {
+    static const char digits[] = "0123456789abcdef";
+    std::string written;
+    for (; from != to; ++from) {
+        written += digits[*from >> 4];
+        written += digits[*from & 0x0f];
+    }
+    return written;
+}
+
 /// The contents of an AlgorithmIdentifier as it is encoded (what follows
 /// its SEQUENCE's tag and length), in hexadecimal; empty if it has none.
 std::string algorithm_of(const X509_ALGOR* algorithm) {
     unsigned char* der = nullptr;
     const int length = algorithm != nullptr ? i2d_X509_ALGOR(const_cast<X509_ALGOR*>(algorithm), &der) : 0;
-    std::string hex;
+    std::string id;
     if (length >= 2) {
         // The tag, then the length: in one byte, or in the bytes the first names.
         const int header = 2 + ((der[1] & 0x80) != 0 ? (der[1] & 0x7f) : 0);
-        static const char digits[] = "0123456789abcdef";
-        for (int i = header; i < length; ++i) {
-            hex += digits[der[i] >> 4];
-            hex += digits[der[i] & 0x0f];
-        }
+        id = hex(der + header, der + length);
     }
     OPENSSL_free(der);
-    return hex;
+    return id;
 }
 
 /// The signatures the Rust client (webpki with ring) verifies on a
@@ -746,13 +754,18 @@ bool signature_rust_takes(X509* certificate) {
 
 /// The public exponent of an RSA key as it is encoded (an RSAPublicKey:
 /// the modulus, then the exponent), or 0 if it is not one of 64 bits or
-/// fewer and positive.
+/// fewer and positive, or the key is not written as ring reads it: both
+/// INTEGERs non-empty, without a needless leading zero (which OpenSSL's
+/// reading of the sequence refuses, where its reading of the key takes it),
+/// and neither negative (which OpenSSL takes of a modulus).
 std::uint64_t exponent_of(const unsigned char* key, int length) {
     STACK_OF(ASN1_TYPE)* parts = d2i_ASN1_SEQUENCE_ANY(nullptr, &key, length);
     std::uint64_t exponent = 0;
     if (parts != nullptr && sk_ASN1_TYPE_num(parts) == 2) {
+        const ASN1_TYPE* modulus = sk_ASN1_TYPE_value(parts, 0);
         const ASN1_TYPE* part = sk_ASN1_TYPE_value(parts, 1);
-        if (part->type != V_ASN1_INTEGER || ASN1_INTEGER_get_uint64(&exponent, part->value.integer) != 1) {
+        if (modulus->type != V_ASN1_INTEGER || ASN1_STRING_type(modulus->value.integer) != V_ASN1_INTEGER || part->type != V_ASN1_INTEGER ||
+            ASN1_INTEGER_get_uint64(&exponent, part->value.integer) != 1) {
             exponent = 0;
         }
     }
@@ -792,6 +805,32 @@ bool key_rust_takes(X509* certificate) {
     return id == "06032b6570";
 }
 
+/// Whether a certificate's key is one the Rust client (webpki) refuses
+/// wherever it is in a chain, the anchor included (verify_cert.rs
+/// DISTRUSTED_SPKIS, eMudhra's G3 authorities): by the SHA-256 of its
+/// whole SubjectPublicKeyInfo.
+bool distrusted(X509* certificate) {
+    static const char* const keys[] = {
+        "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+        "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+        "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+        "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+        "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+        "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+        "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+        "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+    };
+    unsigned char* der = nullptr;
+    const int length = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(certificate), &der);
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int size = 0;
+    const bool hashed = length > 0 && EVP_Digest(der, static_cast<std::size_t>(length), digest, &size, EVP_sha256(), nullptr) == 1;
+    OPENSSL_free(der);
+    ERR_clear_error();
+    const std::string hash = hashed ? hex(digest, digest + size) : std::string();
+    return std::any_of(std::begin(keys), std::end(keys), [&](const char* one) { return hash == one; });
+}
+
 /// Whether every critical extension of a certificate is one the Rust
 /// client (webpki) reads: key usage, subject alternative name, basic
 /// constraints, name constraints, CRL distribution points and extended
@@ -820,7 +859,8 @@ bool critical_extensions_rust_reads(X509* certificate) {
 /// What the Rust client (webpki) asks of a chain that OpenSSL verified,
 /// beyond what OpenSSL asks: X509_V_OK, or why the chain is refused. Its
 /// top is the anchor, which webpki takes as it is (but for the key, which
-/// verifies the signature below it); every certificate below it is asked
+/// verifies the signature below it, and is no key webpki distrusts, as no
+/// key of the chain may be); every certificate below it is asked
 /// the rest. One certificate alone is the anchor and the server's own at
 /// once, and asked both: it must be its own issuer, and, as webpki holds
 /// it to its own name constraints and OpenSSL does not, it may have none.
@@ -846,6 +886,9 @@ int as_rust_reads(STACK_OF(X509)* chain) {
     }
     for (int i = 0; i < length; ++i) {
         X509* certificate = sk_X509_value(chain, i);
+        if (distrusted(certificate)) {
+            return X509_V_ERR_CERT_REJECTED;
+        }
         // Every key verifies a signature: the server's that of the handshake.
         if (!key_rust_takes(certificate)) {
             return i == 0 ? X509_V_ERR_EE_KEY_TOO_SMALL : X509_V_ERR_CA_KEY_TOO_SMALL;
@@ -941,6 +984,30 @@ int exactly(X509_STORE_CTX* store, void* pinned) {
 }
 
 }  // namespace
+
+namespace detail {
+
+int chain_refusal(const std::vector<Bytes>& chain) {
+    STACK_OF(X509)* certificates = sk_X509_new_null();
+    int refused = X509_V_ERR_UNSPECIFIED;
+    bool read = certificates != nullptr;
+    for (const Bytes& der : chain) {
+        const unsigned char* at = der.data();
+        X509* certificate = read ? d2i_X509(nullptr, &at, static_cast<long>(der.size())) : nullptr;
+        if (certificate == nullptr || sk_X509_push(certificates, certificate) == 0) {
+            X509_free(certificate);
+            read = false;
+        }
+    }
+    if (read) {
+        refused = as_rust_reads(certificates);
+    }
+    sk_X509_pop_free(certificates, X509_free);
+    ERR_clear_error();
+    return refused;
+}
+
+}  // namespace detail
 
 bool built_with_tls() noexcept {
     return true;
