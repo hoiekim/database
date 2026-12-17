@@ -351,28 +351,43 @@ extension TlsFileTests {
         let key = try XCTUnwrap(derElements(bits.content.dropFirst())?.first)
         let numbers = try XCTUnwrap(derElements(key.content))
         XCTAssertEqual(numbers.count, 2)
-        // `der` with a 0x00 before the contents of `number`, the length of
-        // each element that holds it one more, in the form it has.
-        func padded(_ number: DerElement) -> [UInt8] {
-            var grown = der
-            for element in [outer, signed, info, bits, key, number] {
+        // `der` with `byte` put in at `index`, the length of each element
+        // of `holding` one more, in the form it has.
+        func grown(_ holding: [DerElement], inserting byte: UInt8, at index: Int) -> [UInt8] {
+            var changed = der
+            for element in holding {
                 let start = element.content.startIndex
                 let count = element.content.count
                 XCTAssertFalse([0x7f, 0xff, 0xffff].contains(count), "a length that changes form")
                 if count < 0x100 {
-                    grown[start - 1] = UInt8(count + 1)
+                    changed[start - 1] = UInt8(count + 1)
                 } else {
-                    grown[start - 2] = UInt8((count + 1) >> 8)
-                    grown[start - 1] = UInt8((count + 1) & 0xff)
+                    changed[start - 2] = UInt8((count + 1) >> 8)
+                    changed[start - 1] = UInt8((count + 1) & 0xff)
                 }
             }
-            grown.insert(0x00, at: number.content.startIndex)
-            return grown
+            changed.insert(byte, at: index)
+            return changed
+        }
+        // `der` with a 0x00 before the contents of `number`.
+        func padded(_ number: DerElement) -> [UInt8] {
+            grown([outer, signed, info, bits, key, number], inserting: 0x00, at: number.content.startIndex)
         }
         let exponent = padded(numbers[1])
         let at = numbers[1].content.startIndex
         XCTAssertEqual(Array(exponent[(at - 2)..<(at + 4)]), [0x02, 0x04, 0x00, 0x01, 0x00, 0x01])
         XCTAssertEqual(chainRefusal([exponent]), refused)
+        // The exponent's length in the long form, in more bytes than it
+        // needs: ring refuses it.
+        let longForm = grown([outer, signed, info, bits, key], inserting: 0x81, at: at - 1)
+        XCTAssertEqual(Array(longForm[(at - 2)..<(at + 4)]), [0x02, 0x81, 0x03, 0x01, 0x00, 0x01])
+        XCTAssertEqual(chainRefusal([longForm]), refused)
+        // The modulus's length, 0x101, with a 0x00 before it.
+        let modulusAt = numbers[0].content.startIndex
+        var zeroFirst = grown([outer, signed, info, bits, key], inserting: 0x00, at: modulusAt - 2)
+        zeroFirst[modulusAt - 3] = 0x83
+        XCTAssertEqual(Array(zeroFirst[(modulusAt - 4)..<(modulusAt + 2)]), [0x02, 0x83, 0x00, 0x01, 0x01, 0x00])
+        XCTAssertEqual(chainRefusal([zeroFirst]), refused)
         XCTAssertEqual(chainRefusal([padded(numbers[0])]), refused)
         XCTAssertEqual(numbers[0].content.first, 0x00)
         var negative = der

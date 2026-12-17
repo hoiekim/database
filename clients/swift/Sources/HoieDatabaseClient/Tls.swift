@@ -159,10 +159,18 @@ func derElements(_ bytes: ArraySlice<UInt8>) -> [DerElement]? {
             guard count >= 1 && count <= 4 && bytes.endIndex - at >= count else {
                 return nil
             }
+            // In its fewest bytes, as the Rust client (ring) reads it: no
+            // 0x00 first, and none that the short form could hold.
+            guard bytes[at] != 0 else {
+                return nil
+            }
             length = 0
             for _ in 0..<count {
                 length = length << 8 | Int(bytes[at])
                 at += 1
+            }
+            guard length >= 0x80 else {
+                return nil
             }
         }
         guard length <= bytes.endIndex - at else {
