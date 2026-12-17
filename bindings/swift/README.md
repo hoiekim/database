@@ -6,7 +6,10 @@ SQLite. The client is the one of `HoieDatabaseClient`
 (`clients/swift`), which connects to the database's server; here it is
 given a data directory the application holds itself, and nothing else
 changes: the same statements, transactions and answers, and a commit on
-disk before it is answered. Swift 5.9 or later, on Linux and macOS.
+disk before it is answered. Swift 5.9 or later, on Linux and macOS. On
+Linux, building it needs OpenSSL's headers (the package `libssl-dev`, or
+`openssl-devel`), with which `HoieDatabaseClient` makes TLS, though a
+directory held here is reached by none; on macOS nothing is needed.
 
 ```swift
 // Package.swift
@@ -45,7 +48,9 @@ requests go.
 
 The database itself is the C library of `bindings/c`,
 `libhoie_database_embedded`, which is Rust and built with Cargo; this
-package links it, and the linker must be told where it is:
+package links it, and the linker must be told where it is. On Linux,
+OpenSSL's headers must be there as well (`sudo apt-get install
+libssl-dev`, or `sudo dnf install openssl-devel`):
 
 ```sh
 cargo build --release --manifest-path bindings/Cargo.toml -p hoie-database-c
@@ -132,7 +137,8 @@ well: a query on its own is answered on the thread that asked.
 
 ## Tests
 
-From the repository's root, where `Package.swift` is:
+From the repository's root, where `Package.swift` is, with OpenSSL's
+headers there on Linux as above:
 
 ```sh
 cargo build --release --manifest-path bindings/Cargo.toml -p hoie-database-c

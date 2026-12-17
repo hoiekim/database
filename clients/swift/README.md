@@ -253,7 +253,15 @@ that before anything is sent. TLS and `socket` together are refused.
 On Linux the TLS is the system's OpenSSL (1.1.1 or later), and the
 authorities the system trusts are those of the first of the usual
 bundle files there is, or of `SSL_CERT_FILE`. On macOS it is the
-Network framework, and the system's keychain.
+Network framework, and the system's keychains. There `tls=on` is held to
+the system's own rules for a TLS server's certificate; with `tls_ca` the
+chain is verified to the file's authorities, and the names and use of
+the server's certificate are read as the other clients read them, so a
+private authority's certificate need not follow the system's added rules
+(such as no more than 825 days between its dates).
+
+The connect timeout holds for the Unix domain socket too: a server too
+busy to take the connection is waited for until then.
 
 ## On the same host
 
@@ -386,7 +394,10 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   answers as a script says, which requests the client sends: prepared
   statements held back and sent again, transactions begun with their
   first statement, the runs `transaction` makes beside other writers as
-  conflicts come and go, and batches.
+  conflicts come and go (at the commit, or inside the work), and
+  batches. Also, without a server: what the macOS client reads from a
+  server's certificate, and, on Linux, a Unix domain socket whose queue
+  is full, waited for until the connect timeout.
 - `IntegrationTests.swift` and `ServerFeatureTests.swift`: every kind of
   request against a real server, connecting as a role, the archive,
   holding and moving a database (skipped where the server was built

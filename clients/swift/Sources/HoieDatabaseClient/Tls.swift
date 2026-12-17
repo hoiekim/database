@@ -111,11 +111,164 @@ func certificateName(_ tls: Tls, host: String) throws -> String {
     return name
 }
 
+/// The bytes of `name` if it is an IPv4 address (4) or an IPv6 address
+/// (16), as a certificate holds them; nil if it is a host name.
+func addressBytes(_ name: String) -> [UInt8]? {
+    var buffer = [UInt8](repeating: 0, count: 16)
+    if inet_pton(AF_INET, name, &buffer) == 1 {
+        return Array(buffer[0..<4])
+    }
+    if inet_pton(AF_INET6, name, &buffer) == 1 {
+        return buffer
+    }
+    return nil
+}
+
 /// Whether `name` is an IPv4 or IPv6 address, which a certificate names
 /// apart from host names and which is sent in no handshake.
 func isAddress(_ name: String) -> Bool {
-    var buffer = [UInt8](repeating: 0, count: 16)
-    return inet_pton(AF_INET, name, &buffer) == 1 || inet_pton(AF_INET6, name, &buffer) == 1
+    return addressBytes(name) != nil
+}
+
+// The server's own certificate, read as the Rust client's verifier
+// (webpki) reads it where the system's TLS does not: for the names it is
+// for and what it may be used for. Only these few parts of DER are read.
+
+/// One element of DER: its tag and its contents.
+struct DerElement {
+    let tag: UInt8
+    let content: ArraySlice<UInt8>
+}
+
+/// The elements of `bytes`, one after another; nil if they are not DER.
+/// Tags are of one byte, as every tag read here is.
+func derElements(_ bytes: ArraySlice<UInt8>) -> [DerElement]? {
+    var found: [DerElement] = []
+    var at = bytes.startIndex
+    while at < bytes.endIndex {
+        let tag = bytes[at]
+        at += 1
+        guard at < bytes.endIndex else {
+            return nil
+        }
+        var length = Int(bytes[at])
+        at += 1
+        if length >= 0x80 {
+            let count = length & 0x7f
+            guard count >= 1 && count <= 4 && bytes.endIndex - at >= count else {
+                return nil
+            }
+            length = 0
+            for _ in 0..<count {
+                length = length << 8 | Int(bytes[at])
+                at += 1
+            }
+        }
+        guard length <= bytes.endIndex - at else {
+            return nil
+        }
+        found.append(DerElement(tag: tag, content: bytes[at..<(at + length)]))
+        at += length
+    }
+    return found
+}
+
+/// The one SEQUENCE that `bytes` holds, as its elements.
+private func derSequence(_ bytes: ArraySlice<UInt8>) -> [DerElement]? {
+    guard let outer = derElements(bytes), outer.count == 1, outer[0].tag == 0x30 else {
+        return nil
+    }
+    return derElements(outer[0].content)
+}
+
+/// The identifiers (OIDs, their bytes) of the extensions read here.
+private let subjectAltNameId: [UInt8] = [0x55, 0x1d, 0x11]
+private let extendedKeyUsageId: [UInt8] = [0x55, 0x1d, 0x25]
+private let serverAuthId: [UInt8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+/// The extensions of a certificate, each as its identifier and the
+/// contents of its value; nil if the certificate cannot be read.
+private func certificateExtensions(_ der: [UInt8]) -> [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)]? {
+    guard let certificate = derSequence(der[...]), let tbs = certificate.first, tbs.tag == 0x30,
+          let fields = derElements(tbs.content) else {
+        return nil
+    }
+    // [3], after every other field of the certificate, and optional.
+    guard let wrapped = fields.first(where: { $0.tag == 0xa3 }) else {
+        return []
+    }
+    guard let list = derSequence(wrapped.content) else {
+        return nil
+    }
+    var found: [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)] = []
+    for item in list {
+        // The identifier, whether it is critical, and the value.
+        guard item.tag == 0x30, let parts = derElements(item.content), parts.count >= 2,
+              parts[0].tag == 0x06, let value = parts.last, value.tag == 0x04 else {
+            return nil
+        }
+        found.append((id: parts[0].content, value: value.content))
+    }
+    return found
+}
+
+/// Whether the DNS name `pattern` of a certificate covers `name`, both
+/// already in lower case: the same name, or `*.` and a name of at least
+/// two labels standing for the leftmost label of `name`.
+private func dnsNameCovers(_ pattern: String, _ name: String) -> Bool {
+    if pattern == name {
+        return true
+    }
+    guard pattern.hasPrefix("*.") else {
+        return false
+    }
+    let parent = pattern.dropFirst(2)
+    guard parent.contains("."), !parent.contains("*"), let dot = name.firstIndex(of: ".") else {
+        return false
+    }
+    return dot > name.startIndex && name[name.index(after: dot)...] == parent
+}
+
+/// Why the server's certificate `der` is not one to serve TLS for `name`
+/// with, or nil if it is: it must be for that name (a host name among its
+/// DNS names, an address among its IP addresses; the subject's common
+/// name is not read), and if it says what it may be used for, serving
+/// TLS must be among those uses. The authority and the dates are
+/// checked apart.
+func certificateRefusal(_ der: [UInt8], name: String) -> String? {
+    let unreadable = "the server's certificate cannot be read"
+    guard let extensions = certificateExtensions(der) else {
+        return unreadable
+    }
+    if let usage = extensions.first(where: { $0.id.elementsEqual(extendedKeyUsageId) }) {
+        guard let purposes = derSequence(usage.value) else {
+            return unreadable
+        }
+        if !purposes.contains(where: { $0.tag == 0x06 && $0.content.elementsEqual(serverAuthId) }) {
+            return "the server's certificate is not one for serving TLS"
+        }
+    }
+    var names: [DerElement] = []
+    if let alternative = extensions.first(where: { $0.id.elementsEqual(subjectAltNameId) }) {
+        guard let general = derSequence(alternative.value) else {
+            return unreadable
+        }
+        names = general
+    }
+    let covered: Bool
+    if let address = addressBytes(name) {
+        // [7], an IP address: 4 bytes or 16.
+        covered = names.contains { $0.tag == 0x87 && $0.content.elementsEqual(address) }
+    } else {
+        // [2], a DNS name, in ASCII; neither side's final dot counts.
+        func plain(_ text: String) -> String {
+            let lower = text.lowercased()
+            return lower.hasSuffix(".") ? String(lower.dropLast()) : lower
+        }
+        let wanted = plain(name)
+        covered = names.contains { $0.tag == 0x82 && dnsNameCovers(plain(String(decoding: $0.content, as: UTF8.self)), wanted) }
+    }
+    return covered ? nil : "the server's certificate is not for \(name)"
 }
 
 /// A stream under TLS to the server of `config`, verified as `tls` says:

@@ -7,8 +7,9 @@ import Foundation
 import Network
 import Security
 
-/// A value set on the framework's queue and read on the caller's.
-private final class Box<T> {
+/// A value set on the framework's queue and read on the caller's, under
+/// its lock.
+private final class Box<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T?
 
@@ -33,25 +34,35 @@ private func until(_ deadline: Double) -> DispatchTime {
 }
 
 /// Why the server's certificate is refused, or nil if it is taken.
+///
+/// With the system's authorities, the system's own policy for a TLS
+/// server decides, name included. With authorities of `tls_ca`, the
+/// chain is verified to them as X.509 alone (signatures, dates,
+/// constraints) and the name and use are read from the certificate as the
+/// other clients read them: the system's policy for a TLS server adds
+/// rules of its own, such as a certificate valid for no more than 825
+/// days, which a private authority's certificate need not follow.
 private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate], exact: (der: Data, path: String)?) -> String? {
+    guard SecTrustGetCertificateCount(trust) > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
+        return "the server showed no certificate"
+    }
+    let shown = SecCertificateCopyData(leaf) as Data
     if let exact = exact {
-        guard SecTrustGetCertificateCount(trust) > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
-            return "the server showed no certificate"
-        }
-        let shown = SecCertificateCopyData(leaf) as Data
         return shown == exact.der ? nil : "the server's certificate is not the one in \(exact.path)"
     }
-    _ = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, name as CFString))
-    if !anchors.isEmpty {
+    if anchors.isEmpty {
+        _ = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, name as CFString))
+    } else {
+        _ = SecTrustSetPolicies(trust, SecPolicyCreateBasicX509())
         _ = SecTrustSetAnchorCertificates(trust, anchors as CFArray)
         _ = SecTrustSetAnchorCertificatesOnly(trust, true)
     }
     var error: CFError? = nil
-    if SecTrustEvaluateWithError(trust, &error) {
-        return nil
+    if !SecTrustEvaluateWithError(trust, &error) {
+        let why = error.map { CFErrorCopyDescription($0) as String } ?? "it is not trusted"
+        return "the server's certificate was refused: \(why)"
     }
-    let why = error.map { CFErrorCopyDescription($0) as String } ?? "it is not trusted"
-    return "the server's certificate was refused: \(why)"
+    return anchors.isEmpty ? nil : certificateRefusal([UInt8](shown), name: name)
 }
 
 /// A connection under TLS through the Network framework.
@@ -147,7 +158,7 @@ final class NetworkStream: ByteStream {
             let closed = status == errSSLClosedAbort || status == errSSLClosedNoNotify || status == errSSLClosedGraceful
             throw tlsHandshakeError(address, closed ? "\(error): \(notServingTls)" : "\(error)")
         }
-        if case .posix(let code) = error, code == .ECONNRESET || code == .ECONNABORTED || code == .EPIPE || code == .ENOTCONN {
+        if case .posix(let code) = error, code == .ECONNRESET || code == .ECONNABORTED || code == .EPIPE || code == .ENOTCONN || code == .ENODATA {
             // Made, then closed under the handshake.
             throw tlsHandshakeError(address, "\(error): \(notServingTls)")
         }

@@ -340,3 +340,21 @@ jobs:
         run: >
           swift test --scratch-path .build/embedded
           -Xlinker -L${{ github.workspace }}/bindings/target/release
+
+  # The same client on macOS, where its TLS is Apple's Network framework
+  # (which no Linux runner compiles), against a server built here. The
+  # build compiles `HoieDatabase` too; its tests, which need the library,
+  # run on Linux alone.
+  swift-macos:
+    runs-on: macos-latest
+    env:
+      DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the server
+        run: cargo build -p hoie-database --locked --features tls,cluster
+      - name: Client
+        run: |
+          swift --version
+          swift build
+          swift test --filter HoieDatabaseClientTests

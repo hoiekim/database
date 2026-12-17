@@ -6,6 +6,9 @@
 import Foundation
 import XCTest
 @testable import HoieDatabaseClient
+#if canImport(Glibc)
+import Glibc
+#endif
 
 private func bytes(_ text: String) -> [UInt8] {
     let digits = Array(text.filter { !$0.isWhitespace })
@@ -162,7 +165,131 @@ final class TlsFileTests: XCTestCase {
         XCTAssertTrue(isAddress("::1"))
         XCTAssertFalse(isAddress("localhost"))
     }
+
+    /// What the macOS client reads from the server's certificate where it
+    /// trusts the authorities of `tls_ca`: the names it is for, and that
+    /// it is for serving TLS.
+    func testWhatACertificateIsFor() throws {
+        let server = try pemCertificates(file: tlsFixture("server.pem"))[0]
+        for name in ["localhost", "LocalHost.", "database.test", "127.0.0.1", "::1"] {
+            XCTAssertNil(certificateRefusal(server, name: name), name)
+        }
+        for name in ["elsewhere.test", "server", "10.0.0.1", "::2"] {
+            XCTAssertEqual(certificateRefusal(server, name: name), "the server's certificate is not for \(name)")
+        }
+        // An authority's own names nothing.
+        let authority = try pemCertificates(file: tlsFixture("ca.pem"))[0]
+        XCTAssertEqual(certificateRefusal(authority, name: "localhost"), "the server's certificate is not for localhost")
+        // A wildcard stands for the leftmost label, and only that.
+        let wild = try XCTUnwrap(pemCertificates(in: wildcardCertificate)?.first)
+        for name in ["a.wild.test", "A.Wild.Test", "exact.test"] {
+            XCTAssertNil(certificateRefusal(wild, name: name), name)
+        }
+        for name in ["wild.test", "a.b.wild.test", ".wild.test"] {
+            XCTAssertEqual(certificateRefusal(wild, name: name), "the server's certificate is not for \(name)")
+        }
+        // A certificate for the right names, but only for a client.
+        let client = try XCTUnwrap(pemCertificates(in: clientCertificate)?.first)
+        XCTAssertEqual(certificateRefusal(client, name: "localhost"), "the server's certificate is not one for serving TLS")
+        XCTAssertEqual(certificateRefusal([0x30, 0x03, 0x02, 0x01], name: "localhost"), "the server's certificate cannot be read")
+    }
 }
+
+/// Self-signed, for DNS:*.wild.test and DNS:Exact.Test, to serve TLS and
+/// to be a client.
+private let wildcardCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBujCCAWCgAwIBAgIUEyhPiNp2U8bwzTmgVuLrWBYV3F8wCgYIKoZIzj0EAwIw
+DzENMAsGA1UEAwwEd2lsZDAgFw0yNjEyMTcwNzAzNDRaGA8yMTI2MTEyMzA3MDM0
+NFowDzENMAsGA1UEAwwEd2lsZDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABKwe
+Az7uF4K9t0cY+/F7mspV2nCPeOwamBCvYO1NbLR2/7vZ6PBsGm0s+PJnSBAmKZgD
+sV0y9j2+u1M1zmvmmDSjgZcwgZQwHQYDVR0OBBYEFMjqPplQq3ROtQfPFIIw8mjR
+w9A4MB8GA1UdIwQYMBaAFMjqPplQq3ROtQfPFIIw8mjRw9A4MA8GA1UdEwEB/wQF
+MAMBAf8wIgYDVR0RBBswGYILKi53aWxkLnRlc3SCCkV4YWN0LlRlc3QwHQYDVR0l
+BBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMAoGCCqGSM49BAMCA0gAMEUCIDYda5gb
+TvSL/K/qC2YsH9jG6sAEn2qFvB6GuqmqmTWJAiEAxi4vxN05bcmaGAbuUR5ZWK2q
+1XhLeI09JOVgyxAxIoc=
+-----END CERTIFICATE-----
+"""
+
+/// Self-signed, for DNS:localhost and IP:127.0.0.1, to be a client alone.
+private let clientCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBsTCCAVigAwIBAgIUU0CVAjUVVkzsVhZxLT6Av9eDE/8wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNzA3MDM0NFoYDzIxMjYxMTIz
+MDcwMzQ0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQJQ3cpyVR8Op8GMRoilEFJhpnnoU+gBJFfo4+MkGE74ZBgIskQ5vBa
+uO+3PIHcm0lIR5hNw1pamTMZNldznE9bo4GFMIGCMB0GA1UdDgQWBBQCK7b27I3Y
+7rI2MQj5JktJmBolNDAfBgNVHSMEGDAWgBQCK7b27I3Y7rI2MQj5JktJmBolNDAP
+BgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATATBgNV
+HSUEDDAKBggrBgEFBQcDAjAKBggqhkjOPQQDAgNHADBEAiA9Oa8MiZrbPJFHos7P
+l6hJcspOCsdPUpespEuBoskR0gIgavlZBcPgT4UcFdNlRp+dqJBW6s8eSYzEbVHG
+xVX/Jto=
+-----END CERTIFICATE-----
+"""
+
+#if os(Linux)
+/// A Unix domain socket whose server accepts nothing: Linux keeps one
+/// connection waiting, and answers each after it, from a socket that does
+/// not wait, with EAGAIN.
+final class FullSocketTests: XCTestCase {
+    func testAConnectionToAFullSocketEndsAtTheConnectTimeout() throws {
+        let path = "/tmp/database-swift-full-\(ProcessInfo.processInfo.processIdentifier).sock"
+        unlink(path)
+        let stream = Int32(SOCK_STREAM.rawValue)
+        let listener = socket(AF_UNIX, stream, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        var held: [Int32] = [listener]
+        defer {
+            for fd in held {
+                close(fd)
+            }
+            unlink(path)
+        }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (i, byte) in bytes.enumerated() {
+                raw[i] = byte
+            }
+        }
+        let length = socklen_t(MemoryLayout<sockaddr_un>.size)
+        let bound: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                return bind(listener, raw, length)
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(listener, 0), 0)
+        // Connections that do not wait, until the queue is full.
+        var full = false
+        for _ in 0..<64 {
+            let fd = socket(AF_UNIX, stream, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            held.append(fd)
+            _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+            let made: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+                return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                    return connect(fd, raw, length)
+                }
+            }
+            if made != 0 && errno == EAGAIN {
+                full = true
+                break
+            }
+        }
+        XCTAssertTrue(full)
+        var config = Config(host: "nowhere.invalid", port: 1, database: "test", password: testPassword)
+        config.socket = path
+        config.connectTimeout = 0.2
+        XCTAssertThrowsError(try Client.connect(config)) { error in
+            XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
+            XCTAssertEqual((error as? DbError)?.message, "timed out connecting to the database at \(path)")
+        }
+    }
+}
+#endif
 
 // MARK: - A transport that answers as a script says
 
@@ -289,20 +416,31 @@ private func scriptedClient(_ transport: Scripted, optimisticRuns: Int = 2) thro
     return try Client.connect(config, connector: { transport })
 }
 
-/// Answers statements with no rows, and commits with `conflict` while
-/// `conflicting` is set and the transaction is optimistic.
+/// Answers statements with no rows, and with `conflict` while
+/// `conflicting` is set and the transaction is optimistic: its commit, or
+/// with `inWork` its second statement, inside the work.
 private final class Writers {
     var conflicting = true
+    let inWork: Bool
     private var kind: String = ""
+
+    init(inWork: Bool = false) {
+        self.inWork = inWork
+    }
+
     lazy var transport = Scripted { [unowned self] what in
         if what.hasPrefix("begin") {
             self.kind = what
         }
+        let conflict = self.conflicting && self.kind.hasPrefix("begin 2")
         if what == "commit" {
-            return [self.conflicting && self.kind.hasPrefix("begin 2") ? errorFrame(.conflict, "changed meanwhile") : okFrame()]
+            return [conflict && !self.inWork ? errorFrame(.conflict, "changed meanwhile") : okFrame()]
         }
         if what == "rollback" || what == "ping" {
             return [okFrame()]
+        }
+        if what == "query" && conflict && self.inWork {
+            return [errorFrame(.conflict, "changed meanwhile")]
         }
         return [rowsFrame()]
     }
@@ -379,11 +517,23 @@ final class ScriptedTests: XCTestCase {
     }
 
     func testRunsBesideTheOthersFollowTheConflicts() throws {
-        let writers = Writers()
+        try followTheConflicts(Writers())
+    }
+
+    /// The same where the conflict is not the commit's but the answer to
+    /// a statement inside the work, which then throws.
+    func testRunsBesideTheOthersFollowTheConflictsInsideTheWork() throws {
+        let writers = Writers(inWork: true)
+        try followTheConflicts(writers)
+        XCTAssertTrue(writers.transport.sent.contains("rollback"))
+    }
+
+    private func followTheConflicts(_ writers: Writers) throws {
         let db = try scriptedClient(writers.transport)
         func run() throws -> [UInt8] {
             let before = writers.transport.begun.count
             try db.transaction { tx in
+                _ = try tx.query(Query.table("t"))
                 _ = try tx.query(Query.table("t"))
             }
             return Array(writers.transport.begun[before...])

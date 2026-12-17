@@ -77,7 +77,7 @@ func openSocket(_ config: Config, host: String, deadline: Double) throws -> Sock
     let address = config.address
     do {
         if let path = config.socket {
-            return try Socket.open(path: path)
+            return try Socket.open(path: path, deadline: deadline)
         }
         return try Socket.open(host: host, port: config.port, deadline: deadline)
     } catch ConnectFailure.timedOut {

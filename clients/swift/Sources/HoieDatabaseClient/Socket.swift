@@ -169,9 +169,12 @@ final class Socket: ByteStream {
         throw ConnectFailure.failed(lastError)
     }
 
-    /// A connection to the Unix domain socket at `path`. Connecting to one
-    /// does not wait on a network: the server is there or it is not.
-    static func open(path: String) throws -> Socket {
+    /// A connection to the Unix domain socket at `path`, made before
+    /// `deadline`. A server whose queue of connections still to accept is
+    /// full keeps a connection waiting: Linux then answers a socket that
+    /// does not wait with EAGAIN, which is not a connection under way but
+    /// one to ask for again.
+    static func open(path: String, deadline: Double) throws -> Socket {
         var address = sockaddr_un()
         let room = MemoryLayout.size(ofValue: address.sun_path)
         let bytes = Array(path.utf8)
@@ -194,26 +197,64 @@ final class Socket: ByteStream {
         if fd < 0 {
             throw ConnectFailure.failed(systemError())
         }
-        #if canImport(Darwin)
-        var noSignal: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
-        #endif
-        let connected: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
-            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
-                return connect(fd, raw, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        if connected != 0 {
-            let why = systemError()
-            closeDescriptor(fd)
-            throw ConnectFailure.failed(why)
-        }
         guard setNonBlocking(fd) else {
             let why = systemError()
             closeDescriptor(fd)
             throw ConnectFailure.failed(why)
         }
-        return Socket(fd: fd)
+        #if canImport(Darwin)
+        var noSignal: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+        while true {
+            let connected: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+                return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                    return connect(fd, raw, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            if connected == 0 {
+                return Socket(fd: fd)
+            }
+            let failure = errno
+            if failure == EINTR {
+                continue
+            }
+            if failure == EAGAIN || failure == EWOULDBLOCK {
+                // Nothing under way: ask again, a moment later, until the
+                // deadline.
+                let left = deadline - monotonicSeconds()
+                if left <= 0 {
+                    closeDescriptor(fd)
+                    throw ConnectFailure.timedOut
+                }
+                usleep(useconds_t(min(left, 0.005) * 1_000_000))
+                continue
+            }
+            if failure != EINPROGRESS && failure != EALREADY {
+                closeDescriptor(fd)
+                throw ConnectFailure.failed(String(cString: strerror(failure)))
+            }
+            // Under way: done when the socket can be written to.
+            let ready: Bool
+            do {
+                ready = try waitFor(fd, Int32(POLLOUT), deadline: deadline)
+            } catch let broken as SocketError {
+                closeDescriptor(fd)
+                throw ConnectFailure.failed(broken.message)
+            }
+            if !ready {
+                closeDescriptor(fd)
+                throw ConnectFailure.timedOut
+            }
+            var problem: Int32 = 0
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &problem, &size) != 0 || problem != 0 {
+                let why = problem != 0 ? String(cString: strerror(problem)) : systemError()
+                closeDescriptor(fd)
+                throw ConnectFailure.failed(why)
+            }
+            return Socket(fd: fd)
+        }
     }
 
     /// Writes every byte, or throws: `SocketError`, or `TransportTimeout`
