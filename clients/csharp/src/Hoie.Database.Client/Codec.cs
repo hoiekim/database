@@ -628,6 +628,10 @@ internal static class Codec
                 w.Choice(s.Kind);
                 PutQuery(w, s.Query);
                 break;
+            case ExprNode.Param p:
+                w.U8(22);
+                w.Varint(p.N);
+                break;
             default:
                 throw new ArgumentException($"{e} is not an expression the wire carries");
         }
@@ -733,6 +737,11 @@ internal static class Codec
                     SubqueryKind kind = r.Choice<SubqueryKind>("subquery kind");
                     return new ExprNode.Subquery(kind, GetQuery(r));
                 }
+            case 22:
+                {
+                    ulong n = r.Varint();
+                    return n <= uint.MaxValue ? new ExprNode.Param((uint)n) : throw new ProtocolException("parameter number too large");
+                }
             default:
                 throw new ProtocolException("unknown expression tag");
         }
@@ -826,6 +835,9 @@ internal static class Codec
                 PutExpr(w, s.Query);
                 w.Flag(s.MatchPrefix);
                 break;
+            case AccessSpec.Whole:
+                w.U8(5);
+                break;
             default:
                 throw new ArgumentException($"{a} is not an access the wire carries");
         }
@@ -864,6 +876,8 @@ internal static class Codec
                     ExprNode query = GetExpr(r);
                     return new AccessSpec.Search(index, prefix, query, r.Flag());
                 }
+            case 5:
+                return new AccessSpec.Whole();
             default:
                 throw new ProtocolException("unknown access");
         }
@@ -1327,8 +1341,90 @@ internal static class Codec
             case AdminRequest.RestoreEnd:
                 w.U8(11);
                 break;
+            case AdminRequest.CreateRole c:
+                w.U8(12);
+                w.Text(c.Name);
+                w.Text(c.Password);
+                w.Flag(c.IfNotExists);
+                break;
+            case AdminRequest.DropRole c:
+                w.U8(13);
+                w.Text(c.Name);
+                w.Flag(c.IfExists);
+                break;
+            case AdminRequest.SetRolePassword c:
+                w.U8(14);
+                w.Text(c.Name);
+                w.Text(c.Password);
+                break;
+            case AdminRequest.Grant c:
+                w.U8(15);
+                w.Text(c.Role);
+                w.OptText(c.Table);
+                w.U8(c.Rights.Bits);
+                break;
+            case AdminRequest.Revoke c:
+                w.U8(16);
+                w.Text(c.Role);
+                w.OptText(c.Table);
+                w.U8(c.Rights.Bits);
+                break;
+            case AdminRequest.ListRoles:
+                w.U8(17);
+                break;
+            case AdminRequest.Base c:
+                w.U8(18);
+                w.Texts(c.Databases);
+                break;
+            case AdminRequest.Archive c:
+                w.U8(19);
+                w.Text(c.History);
+                w.Flag(c.Commits);
+                break;
+            case AdminRequest.Recover c:
+                w.U8(20);
+                w.Text(c.From);
+                PutMoment(w, c.To);
+                w.Text(c.Target);
+                w.Flag(c.Replace);
+                w.Text(c.Password);
+                break;
+            case AdminRequest.Hold c:
+                w.U8(21);
+                w.Text(c.Name);
+                break;
+            case AdminRequest.Attach c:
+                w.U8(22);
+                w.Text(c.Name);
+                w.Flag(c.Force);
+                break;
+            case AdminRequest.Detach c:
+                w.U8(23);
+                w.Text(c.Name);
+                break;
             default:
                 throw new ArgumentException($"{a} is not an administrative request the wire carries");
+        }
+    }
+
+    private static void PutMoment(Writer w, Moment m)
+    {
+        switch (m)
+        {
+            case Moment.End:
+                w.U8(0);
+                break;
+            case Moment.Time t:
+                w.U8(1);
+                w.Zigzag(t.Micros);
+                break;
+            case Moment.Position p:
+                w.U8(2);
+                w.Varint(p.Generation);
+                w.Varint(p.Offset);
+                break;
+            default:
+                throw new ArgumentException($"{m} is not a moment the wire carries");
         }
     }
 
@@ -1341,6 +1437,13 @@ internal static class Codec
     {
         var w = new Writer();
         w.Varint(timeoutMs);
+        PutRequest(w, request);
+        return w.ToArray();
+    }
+
+    /// <summary>A request without a timeout of its own: the whole of one, or one inside another (a batch's statements, a prepared statement's).</summary>
+    public static void PutRequest(Writer w, Request request)
+    {
         switch (request)
         {
             case Request.Hello h:
@@ -1415,10 +1518,49 @@ internal static class Codec
                 w.U8(18);
                 PutAdmin(w, a.Command);
                 break;
+            case Request.Prepared p:
+                w.U8(19);
+                w.Varint(p.Id);
+                if (p.Statement is null)
+                {
+                    w.U8(0);
+                }
+                else
+                {
+                    w.U8(1);
+                    PutRequest(w, p.Statement);
+                }
+                w.List(p.Params, PutValue);
+                break;
+            case Request.BeginWith b:
+                w.U8(20);
+                w.Choice(b.Txn);
+                w.Varint(b.LockWaitMs);
+                PutRequest(w, b.Statement);
+                break;
+            case Request.Batch b:
+                w.U8(21);
+                w.List(b.Items, static (w, item) =>
+                {
+                    PutRequest(w, item.Statement);
+                    if (item.Expect is ulong rows)
+                    {
+                        w.U8(1);
+                        w.Varint(rows);
+                    }
+                    else
+                    {
+                        w.U8(0);
+                    }
+                });
+                break;
+            case Request.Explain e:
+                w.U8(22);
+                PutRequest(w, e.Statement);
+                break;
             default:
                 throw new ArgumentException($"{request} is not a request the wire carries");
         }
-        return w.ToArray();
     }
 
     /// <summary>Reads the payload of one frame from the server.</summary>

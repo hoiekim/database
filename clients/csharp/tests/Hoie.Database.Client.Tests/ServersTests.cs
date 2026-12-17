@@ -1,0 +1,304 @@
+// What an administrator does with servers of their own, against servers
+// started for each test: the archive (base, archive, recover), a database
+// held and moved to another server, and a cluster's attach and detach.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using Hoie.Database.Client.Ast;
+using Xunit;
+using static Hoie.Database.Client.Expr;
+using DbClient = Hoie.Database.Client.Client;
+
+namespace Hoie.Database.Client.Tests;
+
+[Collection("server")]
+public sealed class ServersTests
+{
+    private static Task<DbException> CodeAsync(ErrorCode expected, Func<Task> attempt) => Check.CodeAsync(expected, attempt);
+
+    private static TableDef Events() =>
+        new TableDef("events").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("body", ColumnType.Text).Default("")).PrimaryKey(["id"]);
+
+    private static async Task<long[]> IdsAsync(Db db) => (await db.QueryAsync(Query.Table("events"))).Column("id").Cast<long>().ToArray();
+
+    /// <summary>Starts the servers, runs <paramref name="test"/> on them, and stops them whatever happens.</summary>
+    private static async Task WithServersAsync(IEnumerable<Func<string, Task<Server>>> starts, Func<Server[], Task> test)
+    {
+        string path = ServerFixture.NeedServer();
+        var started = new List<Server>();
+        try
+        {
+            foreach (Func<string, Task<Server>> start in starts)
+            {
+                started.Add(await start(path));
+            }
+            await test([.. started]);
+        }
+        finally
+        {
+            foreach (Server server in started)
+            {
+                await server.StopAsync();
+            }
+        }
+    }
+
+    private static Func<string, Task<Server>> Plain => path => Server.StartAsync(path);
+
+    // R-O8, R-O9: what the archive holds of a database is listed commit by
+    // commit, and the database is restored from it to any of them.
+    [Fact]
+    public async Task ADatabaseIsRestoredFromTheArchiveToAMomentOfItsHistory()
+    {
+        Func<string, Task<Server>> archived = path => Server.StartAsync(path, at =>
+        {
+            string archive = Path.Combine(at.Dir, "archive");
+            Directory.CreateDirectory(archive);
+            return new Dictionary<string, string> { ["DATABASE_ARCHIVE"] = archive };
+        });
+        await WithServersAsync([archived, Plain], async servers =>
+        {
+            Server server = servers[0];
+            await using DbClient admin = await server.AdminAsync();
+            DbClient db = await server.ClientAsync("shop");
+            await db.CreateTableAsync(new TableDef("orders").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("item", ColumnType.Text)).PrimaryKey(["id"]));
+            for (int id = 0; id < 10; id++)
+            {
+                await db.InsertAsync(Insert.Into("orders").Set("id", id).Set("item", "tea"));
+            }
+            await admin.Admin.CheckpointAsync();
+            Timestamp beforeDelete = await db.NowAsync();
+            await db.DeleteAsync(Delete.From("orders").Filter(Col("id").Ge(5)));
+            await admin.Admin.CheckpointAsync();
+            string based = await admin.Admin.BaseAsync(["shop"]);
+            Assert.Contains("shop", based, StringComparison.Ordinal);
+            Assert.False(string.IsNullOrWhiteSpace(await admin.Admin.BaseAsync()));
+
+            // Each commit is listed with its position: the moment before the
+            // rows are deleted is the commit before the delete.
+            string listed = await admin.Admin.ArchiveAsync("shop", commits: true);
+            string[] positions = listed.Split('\n').Where(line => line.Contains(" bytes", StringComparison.Ordinal) && !line.Contains("base", StringComparison.Ordinal)).Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries)[0]).ToArray();
+            Assert.True(positions.Length >= 12, listed);
+            string[] at = positions[^2].Split(':');
+            Moment before = new Moment.Position(ulong.Parse(at[0], System.Globalization.CultureInfo.InvariantCulture), ulong.Parse(at[1], System.Globalization.CultureInfo.InvariantCulture));
+            // Without the commits, the report is shorter.
+            Assert.True((await admin.Admin.ArchiveAsync("shop")).Length < listed.Length);
+            Assert.False(string.IsNullOrEmpty(await admin.Admin.ArchiveAsync()));
+
+            // Only the administrator restores; not over a database unasked;
+            // not to a name without a password; not from a history that is
+            // not there.
+            await CodeAsync(ErrorCode.AccessDenied, () => db.Admin.RecoverAsync("shop", before, "shop", true, ""));
+            await CodeAsync(ErrorCode.AlreadyExists, () => admin.Admin.RecoverAsync("shop", before, "shop", false, ""));
+            Assert.Contains("no password yet", (await Assert.ThrowsAsync<DbException>(() => admin.Admin.RecoverAsync("shop", before, "copy", false, ""))).Message, StringComparison.Ordinal);
+            await CodeAsync(ErrorCode.NotFound, () => admin.Admin.RecoverAsync("none", before, "copy", false, Server.Password));
+            Assert.Equal(["shop"], await admin.Admin.ListDatabasesAsync());
+
+            // To each kind of moment, as a new database.
+            Assert.Contains("restored from", await admin.Admin.RecoverAsync("shop", Moment.Latest, "latest", false, Server.Password), StringComparison.Ordinal);
+            await admin.Admin.RecoverAsync("shop", Moment.At(beforeDelete), "then", false, Server.Password);
+            await admin.Admin.RecoverAsync("shop", before, "position", false, Server.Password);
+            foreach ((string name, int rows) in new[] { ("latest", 5), ("then", 10), ("position", 10) })
+            {
+                await using DbClient copy = await DbClient.ConnectAsync(server.Config(name));
+                Assert.Equal(rows, (await copy.QueryAsync(Query.Table("orders"))).Count);
+            }
+
+            // Restored over itself: connections to the old one are told, and
+            // a new one, with the password the database had, finds the ten rows.
+            await admin.Admin.RecoverAsync("shop", before, "shop", true, "");
+            await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("orders")));
+            await using DbClient again = await DbClient.ConnectAsync(server.Config("shop"));
+            Assert.Equal(10, (await again.QueryAsync(Query.Table("orders"))).Count);
+            db.Close();
+
+            // A server without an archive says so.
+            await using DbClient plain = await servers[1].AdminAsync();
+            Assert.Contains("DATABASE_ARCHIVE", (await Assert.ThrowsAsync<DbException>(() => plain.Admin.BaseAsync())).Message, StringComparison.Ordinal);
+        });
+    }
+
+    // R-O15: a held database takes no write until it is let go of, and goes
+    // on answering reads.
+    [Fact]
+    public async Task AHeldDatabaseTakesNoWriteUntilItIsLetGo()
+    {
+        await WithServersAsync([Plain], async servers =>
+        {
+            Server server = servers[0];
+            DbClient db = await server.ClientAsync("shop");
+            await db.CreateTableAsync(Events());
+            await db.InsertAsync(Insert.Into("events").Set("id", 1));
+            await using DbClient admin = await server.AdminAsync();
+            Held held = await admin.Admin.HoldAsync("shop");
+            Assert.Equal("shop", held.Name);
+
+            var refused = await CodeAsync(ErrorCode.Unavailable, () => db.InsertAsync(Insert.Into("events").Set("id", 3)));
+            Assert.Contains("being moved", refused.Message, StringComparison.Ordinal);
+            await CodeAsync(ErrorCode.Unavailable, () => db.BatchAsync(new Batch().Add(Insert.Into("events").Set("id", 4))));
+            await CodeAsync(ErrorCode.Unavailable, () => db.Roles.CreateAsync("reader", "role-password"));
+            Assert.Equal(new long[] { 1L }, await IdsAsync(db));
+
+            // One holder at a time, and only the administrator.
+            await using DbClient other = await server.AdminAsync();
+            await CodeAsync(ErrorCode.Unavailable, () => other.Admin.HoldAsync("shop"));
+            await CodeAsync(ErrorCode.AccessDenied, () => db.Admin.HoldAsync("shop"));
+            await CodeAsync(ErrorCode.NotFound, () => admin.Admin.HoldAsync("nothing"));
+
+            // Let go of, by closing its connection: the server takes writes
+            // again once it has seen the connection close.
+            await held.DisposeAsync();
+            Assert.Throws<DbException>(() => held.DropDatabaseAsync().GetAwaiter().GetResult());
+            bool taken = false;
+            for (int tries = 0; tries < 500 && !taken; tries++)
+            {
+                try
+                {
+                    await db.InsertAsync(Insert.Into("events").Set("id", 3));
+                    taken = true;
+                }
+                catch (DbException e) when (e.Code == ErrorCode.Unavailable)
+                {
+                    await Task.Delay(10);
+                }
+            }
+            Assert.True(taken, "a database let go of takes writes again");
+            Assert.Equal(new long[] { 1L, 3L }, await IdsAsync(db));
+            // And can be held again.
+            (await other.Admin.HoldAsync("shop")).Release();
+            db.Close();
+        });
+    }
+
+    // R-O15: a database moves to another server with everything it holds,
+    // in pieces passed on one at a time; a move that cannot be made moves
+    // nothing.
+    [Fact]
+    public async Task ADatabaseMovesWithEverythingItHolds()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            await using DbClient source = await from.AdminAsync(), destination = await to.AdminAsync();
+            DbClient stays = await from.ClientAsync("stays");
+            await stays.CreateTableAsync(Events());
+            await stays.InsertAsync(Insert.Into("events").Set("id", 7));
+
+            DbClient shop = await from.ClientAsync("shop");
+            await shop.CreateTableAsync(new TableDef("orders").Column(new ColumnDef("id", ColumnType.Int).AutoIncrement()).Column(new ColumnDef("item", ColumnType.Text)).PrimaryKey(["id"]).Index(new IndexDef("orders_item").On(["item"])));
+            foreach (string item in new[] { "tea", "milk", "bread" })
+            {
+                await shop.InsertAsync(Insert.Into("orders").Set("item", item));
+            }
+            await shop.DeleteAsync(Delete.From("orders").Key([3]));
+            await shop.Roles.CreateAsync("reporting", "role-password");
+            await shop.Roles.GrantAsync("reporting", Rights.Read, "orders");
+            // Several megabytes, which the dump gives in many pieces.
+            await shop.CreateTableAsync(Events());
+            string body = new('x', 4000);
+            for (int chunk = 0; chunk < 10; chunk++)
+            {
+                Insert insert = Insert.Into("events").Columns(["id", "body"]);
+                for (int n = 0; n < 100; n++)
+                {
+                    insert = insert.Values([(chunk * 100) + n, body]);
+                }
+                await shop.InsertAsync(insert);
+            }
+
+            long bytes = await Admin.MoveDatabaseAsync(source, destination, "shop");
+            Assert.True(bytes > 4_000_000, $"{bytes}");
+            Assert.Equal(["stays"], await source.Admin.ListDatabasesAsync());
+            Assert.Equal(["shop"], await destination.Admin.ListDatabasesAsync());
+            await destination.Admin.CheckAsync();
+
+            // The client that was connected is told so, once.
+            await CodeAsync(ErrorCode.Unavailable, () => shop.QueryAsync(Query.Table("orders")));
+            await CodeAsync(ErrorCode.AccessDenied, () => shop.QueryAsync(Query.Table("orders")));
+            shop.Close();
+            await using DbClient moved = await DbClient.ConnectAsync(to.Config("shop"));
+            Assert.Equal(["tea", "milk"], (await moved.QueryAsync(Query.Table("orders"))).Column("item"));
+            Assert.Equal(["milk"], (await moved.QueryAsync(Query.Table("orders").Index("orders_item", KeyRange.Eq(["milk"])))).Column("item"));
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+            // The counter goes on from where it was, past the row that was deleted.
+            Assert.Equal(4L, (await moved.InsertAsync(Insert.Into("orders").Set("item", "jam").Returning(["id"]))).One()["id"]);
+            // The role came too, with its password and its rights.
+            await using DbClient reporting = await DbClient.ConnectAsync(to.Config("shop", "role-password") with { Role = "reporting" });
+            Assert.Equal(3, (await reporting.QueryAsync(Query.Table("orders"))).Count);
+            await CodeAsync(ErrorCode.AccessDenied, () => reporting.InsertAsync(Insert.Into("orders").Set("item", "x")));
+            // What was not moved is where it was, untouched.
+            Assert.Equal(new long[] { 7L }, await IdsAsync(stays));
+
+            // The destination has a database of that name: it is not replaced.
+            var refused = await CodeAsync(ErrorCode.AlreadyExists, () => Admin.MoveDatabaseAsync(destination, destination, "shop"));
+            Assert.Contains("nothing was moved", refused.Message, StringComparison.Ordinal);
+            DbClient again = await from.ClientAsync("shop");
+            await again.CreateTableAsync(Events());
+            await CodeAsync(ErrorCode.AlreadyExists, () => Admin.MoveDatabaseAsync(source, destination, "shop"));
+            // A database the source does not have.
+            await CodeAsync(ErrorCode.NotFound, () => Admin.MoveDatabaseAsync(source, destination, "nothing"));
+            // A database's own password moves nothing.
+            await CodeAsync(ErrorCode.AccessDenied, () => Admin.MoveDatabaseAsync(stays, destination, "stays"));
+            // Both are as they were, and the source takes writes.
+            await again.InsertAsync(Insert.Into("events").Set("id", 2));
+            Assert.Equal(new long[] { 2L }, await IdsAsync(again));
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(["shop", "stays"], (await source.Admin.ListDatabasesAsync()).Order());
+            again.Close();
+            stays.Close();
+        });
+    }
+
+    // R-O17, R-O19: a server of a cluster lets a database go and asks for
+    // one; another server that has it keeps it unless forced.
+    [Fact]
+    public async Task AServerOfAClusterAttachesAndDetachesADatabase()
+    {
+        string shared = Directory.CreateTempSubdirectory("database-csharp-cluster-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(shared, "archive"));
+            Func<string, Task<Server>> node = path => Server.StartAsync(path, at => new Dictionary<string, string>
+            {
+                ["DATABASE_ARCHIVE"] = Path.Combine(shared, "archive"),
+                ["DATABASE_CLUSTER"] = Path.Combine(shared, "cluster"),
+                ["DATABASE_NODE"] = $"127.0.0.1:{at.Port}",
+                ["DATABASE_IDLE_SECONDS"] = "0",
+            });
+            await WithServersAsync([node, node], async servers =>
+            {
+                await using DbClient a = await servers[0].AdminAsync(), b = await servers[1].AdminAsync();
+                await a.Admin.CreateDatabaseAsync("shop", Server.Password);
+                DbClient onA = await DbClient.ConnectAsync(servers[0].Config("shop"));
+                await onA.CreateTableAsync(Events());
+                await onA.InsertAsync(Insert.Into("events").Set("id", 1));
+
+                // Let go by hand, and asked for by hand on the other server.
+                await CodeAsync(ErrorCode.NotFound, () => b.Admin.DetachAsync("shop"));
+                await a.Admin.DetachAsync("shop");
+                await CodeAsync(ErrorCode.Connection, () => onA.QueryAsync(Query.Table("events")));
+                onA.Close();
+                await b.Admin.AttachAsync("shop");
+                await b.Admin.AttachAsync("shop");
+                await using (DbClient onB = await DbClient.ConnectAsync(servers[1].Config("shop")))
+                {
+                    Assert.Equal(new long[] { 1L }, await IdsAsync(onB));
+                    await onB.InsertAsync(Insert.Into("events").Set("id", 2));
+                }
+                // The server that does not have it takes it only by force.
+                await CodeAsync(ErrorCode.Unavailable, () => a.Admin.AttachAsync("shop"));
+                await b.Admin.CheckpointAsync();
+                await a.Admin.AttachAsync("shop", force: true);
+                await using DbClient forced = await DbClient.ConnectAsync(servers[0].Config("shop"));
+                Assert.Contains(1L, await IdsAsync(forced));
+            });
+        }
+        finally
+        {
+            Directory.Delete(shared, recursive: true);
+        }
+    }
+}

@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -34,7 +35,14 @@ namespace Hoie.Database.Client;
 /// connects to; set when that is not a name the certificate carries (an
 /// address, or a name that only resolves inside a container network).
 /// </param>
-public sealed record Tls(string? Ca = null, string? Name = null);
+/// <param name="Cert">
+/// A file of PEM certificates whose first the server must present, byte
+/// for byte, in place of <paramref name="Ca"/>: nobody else's word is
+/// taken, and the certificate's name and dates are not looked at. Holding
+/// the file is knowing the server; the server still proves it holds the
+/// certificate's key. A setting with both is refused.
+/// </param>
+public sealed record Tls(string? Ca = null, string? Name = null, string? Cert = null);
 
 /// <summary>Where the server is and how to talk to it.</summary>
 public sealed record Config
@@ -52,6 +60,14 @@ public sealed record Config
     public string Host { get; init; }
 
     public int Port { get; init; }
+
+    /// <summary>
+    /// A Unix domain socket the server listens on (its DATABASE_SOCKET):
+    /// connections go there instead of to <see cref="Host"/> and
+    /// <see cref="Port"/>. Such a connection is never encrypted, so a
+    /// configuration with both this and <see cref="Tls"/> is refused.
+    /// </summary>
+    public string? Socket { get; init; }
 
     /// <summary>
     /// Whether connections are encrypted, and how the server is then known
@@ -88,6 +104,23 @@ public sealed record Config
     /// <summary>Sent to the server in the greeting.</summary>
     public string Name { get; init; } = "";
 
+    private readonly int _optimisticRuns = 2;
+
+    /// <summary>
+    /// How many times <see cref="Client.TransactionAsync{T}"/> runs its work
+    /// beside other writers before it runs it as the database's only
+    /// writer: 2 unless set. 0 runs every transaction as the only writer
+    /// from the start. A negative number is refused.
+    /// </summary>
+    public int OptimisticRuns
+    {
+        get => _optimisticRuns;
+        init => _optimisticRuns = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), $"{value} is not a number of runs");
+    }
+
+    /// <summary>Where connections go, for messages: the socket's path, or the host and port.</summary>
+    internal string Address => Socket ?? $"{Host}:{Port}";
+
     /// <summary>What stands between a database's name and a role's in the greeting: <c>shop/reader</c>.</summary>
     private const string RoleSeparator = "/";
 
@@ -99,6 +132,7 @@ public sealed record Config
     private static readonly Regex BadEscape = new("%(?![0-9a-fA-F]{2})", RegexOptions.CultureInvariant);
     private static readonly Regex PortText = new(@"^[0-9]{1,5}$", RegexOptions.CultureInvariant);
     private static readonly Regex PoolText = new(@"^[0-9]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex RunsText = new(@"^\+?[0-9]+$", RegexOptions.CultureInvariant);
     private static readonly Regex SecondsText = new(@"^[+]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$", RegexOptions.CultureInvariant);
 
     private static string Decode(string text)
@@ -136,13 +170,17 @@ public sealed record Config
     /// <summary>
     /// Reads <c>database://&lt;database&gt;:&lt;password&gt;@&lt;host&gt;[:&lt;port&gt;][/&lt;database&gt;]</c>
     /// with optional <c>?pool=8&amp;connect_timeout=10&amp;statement_timeout=60&amp;lock_wait=30&amp;name=app</c>
-    /// (times in seconds), and <c>&amp;role=reader</c> to connect as a role of the
+    /// (times in seconds), <c>&amp;socket=/run/database/database.sock</c> to
+    /// connect through the server's Unix domain socket instead of the host
+    /// and port, <c>&amp;optimistic_runs=1</c> (see <see cref="OptimisticRuns"/>),
+    /// and <c>&amp;role=reader</c> to connect as a role of the
     /// database, with the role's password in the password's place.
     /// <c>&amp;tls=on</c> encrypts the connection and verifies the server
     /// against the authorities the system trusts; <c>&amp;tls_ca=&lt;file&gt;</c>
-    /// against the authorities in that file instead; <c>&amp;tls_name=&lt;name&gt;</c>
+    /// against the authorities in that file instead; <c>&amp;tls_cert=&lt;file&gt;</c>
+    /// by its being exactly that certificate; <c>&amp;tls_name=&lt;name&gt;</c>
     /// names what the certificate must be for, where that is not the host.
-    /// Each of the last two turns TLS on by itself, and <c>&amp;tls=off</c> is
+    /// Each of the last three turns TLS on by itself, and <c>&amp;tls=off</c> is
     /// the default: see <see cref="Tls"/>. The database may be named before
     /// the password or as the path; an administrator's URL names none
     /// (<c>database://&lt;password&gt;@&lt;host&gt;</c>), and so can name no role.
@@ -195,6 +233,7 @@ public sealed record Config
         var config = new Config(host, port, Decode(path.Length == 0 ? user : path), Decode(password));
         bool? on = null;
         string? ca = null;
+        string? cert = null;
         string? name = null;
         foreach (string pair in query.Split('&'))
         {
@@ -237,6 +276,21 @@ public sealed record Config
                 case "lock_wait":
                     config = config with { LockWait = Seconds() };
                     break;
+                case "optimistic_runs":
+                    // As a count is read in Rust: digits, a + before them at most.
+                    if (!RunsText.IsMatch(value) || !ulong.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out ulong runs))
+                    {
+                        throw Bad("optimistic_runs must be a number");
+                    }
+                    config = config with { OptimisticRuns = (int)Math.Min(runs, int.MaxValue) };
+                    break;
+                case "socket":
+                    if (value.Length == 0)
+                    {
+                        throw Bad("socket must be a path");
+                    }
+                    config = config with { Socket = value };
+                    break;
                 case "name":
                     config = config with { Name = value };
                     break;
@@ -248,11 +302,19 @@ public sealed record Config
                     on = value == "on";
                     break;
                 case "tls_ca":
-                    if (value.Length == 0)
+                case "tls_cert":
+                    if (value.Length == 0 || ca is not null || cert is not null)
                     {
-                        throw Bad("tls_ca must be a path");
+                        throw Bad("one of tls_ca and tls_cert, which must be a path");
                     }
-                    ca = value;
+                    if (key == "tls_ca")
+                    {
+                        ca = value;
+                    }
+                    else
+                    {
+                        cert = value;
+                    }
                     break;
                 case "tls_name":
                     if (value.Length == 0)
@@ -274,14 +336,18 @@ public sealed record Config
         }
         // A setting that says how to verify the server is not one to drop
         // quietly: with tls=off beside it, the URL contradicts itself.
-        bool verifies = ca is not null || name is not null;
+        bool verifies = ca is not null || cert is not null || name is not null;
         if (on == false && verifies)
         {
             throw Bad("tls=off beside a setting that only TLS uses");
         }
         if (on == true || verifies)
         {
-            config = config with { Tls = new Tls(ca, name) };
+            config = config with { Tls = new Tls(ca, name, cert) };
+        }
+        if (config.Tls is not null && config.Socket is not null)
+        {
+            throw Bad("a Unix domain socket is not encrypted: give socket or TLS, not both");
         }
         return config;
     }
@@ -508,29 +574,27 @@ internal sealed class Answered : Stream
 internal sealed class TlsContext
 {
     private readonly X509ChainPolicy? _policy;
+    /// <summary>With <see cref="Tls.Cert"/>: the certificate the server must present, as its bytes.</summary>
+    private readonly byte[]? _exactly;
 
     public TlsContext(Tls how)
     {
         How = how;
+        if (how.Ca is not null && how.Cert is not null)
+        {
+            throw new DbException(ErrorCode.InvalidRequest, "TLS takes a file of authorities or a certificate, not both");
+        }
+        if (how.Cert is not null)
+        {
+            // The first certificate of the file, and nobody's word for it.
+            _exactly = Certificates(how.Cert)[0].RawData;
+            return;
+        }
         if (how.Ca is null)
         {
             return;
         }
-        var authorities = new X509Certificate2Collection();
-        try
-        {
-            authorities.ImportFromPemFile(how.Ca);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
-        {
-            throw Invalid(e.Message);
-        }
-        // A file without a certificate would trust no authority at all, and
-        // every handshake would then fail without a word about the file.
-        if (authorities.Count == 0)
-        {
-            throw Invalid($"{how.Ca} holds no certificate");
-        }
+        X509Certificate2Collection authorities = Certificates(how.Ca);
         // Authorities given here replace the ones the system trusts.
         _policy = new X509ChainPolicy
         {
@@ -544,13 +608,48 @@ internal sealed class TlsContext
 
     private static DbException Invalid(string what) => new(ErrorCode.Connection, $"TLS cannot be set up: {what}");
 
-    public SslClientAuthenticationOptions Options(string name) => new()
+    /// <summary>The certificates of a PEM file. A file without one would trust nobody, and every handshake would then fail without a word about the file.</summary>
+    private static X509Certificate2Collection Certificates(string path)
     {
-        TargetHost = name,
-        EnabledSslProtocols = SslProtocols.Tls13,
-        CertificateChainPolicy = _policy?.Clone(),
-        CertificateRevocationCheckMode = _policy is null ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
-    };
+        var certificates = new X509Certificate2Collection();
+        try
+        {
+            certificates.ImportFromPemFile(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
+        {
+            throw Invalid(e.Message);
+        }
+        if (certificates.Count == 0)
+        {
+            throw Invalid($"{path} holds no certificate");
+        }
+        return certificates;
+    }
+
+    public SslClientAuthenticationOptions Options(string name)
+    {
+        if (_exactly is byte[] exactly)
+        {
+            return new SslClientAuthenticationOptions
+            {
+                TargetHost = name,
+                EnabledSslProtocols = SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
+                // Byte for byte the one given, whatever its name and dates.
+                // The handshake has the server prove it holds its key.
+                RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+                    certificate is not null && certificate.GetRawCertData().AsSpan().SequenceEqual(exactly),
+            };
+        }
+        return new SslClientAuthenticationOptions
+        {
+            TargetHost = name,
+            EnabledSslProtocols = SslProtocols.Tls13,
+            CertificateChainPolicy = _policy?.Clone(),
+            CertificateRevocationCheckMode = _policy is null ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
+        };
+    }
 }
 
 /// <summary>One connection: a socket, or an <see cref="ITransport"/>, that carries one request at a time.</summary>
@@ -592,18 +691,51 @@ internal sealed class Conn
 
     public long LastUsed { get; set; } = Environment.TickCount64;
 
+    /// <summary>
+    /// How many prepared statements a connection remembers having sent the
+    /// server to keep before it forgets them all and sends each again when
+    /// next used. The server keeps fewer (256), and says so when asked for
+    /// one it let go.
+    /// </summary>
+    internal const int RememberedStatements = 4 * 256;
+
+    /// <summary>The prepared statements the server keeps for this connection, by number: named again, one is sent without the statement itself.</summary>
+    private readonly HashSet<ulong> _kept = [];
+
+    /// <summary>The numbers of the statements the server keeps for this connection, as far as it knows.</summary>
+    internal IReadOnlyCollection<ulong> Kept => _kept;
+
+    /// <summary>
+    /// Whether the last request never left this side: it was refused here,
+    /// before a byte of it was written. The server knows nothing of it, and
+    /// the connection is as it was before.
+    /// </summary>
+    public bool NeverLeft { get; private set; }
+
     private static string Unbracketed(string host) => host.StartsWith('[') && host.EndsWith(']') ? host[1..^1] : host;
+
+    /// <summary>A configuration that asks for TLS over a Unix domain socket, which is never encrypted, is refused before anything is connected to.</summary>
+    public static void CheckSocket(Config config)
+    {
+        if (config.Socket is not null && config.Tls is not null)
+        {
+            throw new DbException(ErrorCode.InvalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both");
+        }
+    }
 
     /// <summary><paramref name="context"/> is what TLS was set up with, for a caller that opens more than one connection.</summary>
     public static async Task<Conn> OpenAsync(Config config, TlsContext? context, CancellationToken cancellationToken)
     {
-        string where = $"{config.Host}:{config.Port}";
+        CheckSocket(config);
+        string where = config.Address;
         if (config.Tls is not null)
         {
             context ??= new TlsContext(config.Tls);
         }
         Deadline deadline = Deadline.After(config.ConnectTimeout);
-        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        Socket socket = config.Socket is null
+            ? new Socket(SocketType.Stream, ProtocolType.Tcp)
+            : new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
         Stream? stream = null;
         try
         {
@@ -612,7 +744,14 @@ internal sealed class Conn
             {
                 try
                 {
-                    await socket.ConnectAsync(Unbracketed(config.Host), config.Port, timed.Token).ConfigureAwait(false);
+                    if (config.Socket is string path)
+                    {
+                        await socket.ConnectAsync(new UnixDomainSocketEndPoint(path), timed.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await socket.ConnectAsync(Unbracketed(config.Host), config.Port, timed.Token).ConfigureAwait(false);
+                    }
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -625,7 +764,10 @@ internal sealed class Conn
             }
             // Requests are small and each waits for its answer: never delay
             // one to batch it with the next.
-            socket.NoDelay = true;
+            if (config.Socket is null)
+            {
+                socket.NoDelay = true;
+            }
             stream = new NetworkStream(socket, ownsSocket: true);
             // Nothing is sent before the server is known to be the server: the
             // greeting carries the password.
@@ -649,7 +791,7 @@ internal sealed class Conn
     /// <summary>The handshake, over a connection just opened. Returns once the server's certificate and its name are verified.</summary>
     private static async Task<Stream> SecureAsync(Stream plain, Config config, TlsContext context, Deadline deadline, CancellationToken cancellationToken)
     {
-        string where = $"{config.Host}:{config.Port}";
+        string where = config.Address;
         string name = context.How.Name ?? Unbracketed(config.Host);
         DbException Failed(string why, Exception? inner = null) =>
             new(ErrorCode.Connection, $"the TLS handshake with the database at {where} failed: {why}", inner: inner);
@@ -755,6 +897,7 @@ internal sealed class Conn
 
     public async Task SendAsync(Request request, CancellationToken cancellationToken)
     {
+        NeverLeft = true;
         byte[] payload = Codec.EncodeRequest(request, _statementTimeoutMs);
         if (payload.Length > Protocol.MaxFrame)
         {
@@ -767,6 +910,7 @@ internal sealed class Conn
             throw _failure ?? DbException.Lost("an earlier request on this connection was abandoned before its answer was read");
         }
         Broken = true;
+        NeverLeft = false;
         byte[] frame = new byte[4 + payload.Length];
         BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)payload.Length);
         payload.CopyTo(frame, 4);
@@ -815,9 +959,14 @@ internal sealed class Conn
         LastUsed = Environment.TickCount64;
     }
 
-    private async Task<Response> ExchangeAsync(Request request, Deadline deadline, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads one whole answer: a result that came in several frames is put
+    /// back together. An error from the server is given as the answer, and
+    /// the connection is not settled: the caller does that once it has read
+    /// all it will.
+    /// </summary>
+    private async Task<Response> AnswerAsync(Deadline deadline, CancellationToken cancellationToken)
     {
-        await SendAsync(request, cancellationToken).ConfigureAwait(false);
         Response.Rows? first = null;
         List<object?[]>? rows = null;
         while (true)
@@ -839,20 +988,41 @@ internal sealed class Conn
                 {
                     continue;
                 }
-                Settle();
                 return new Response.Rows(false, first.Set with { Values = rows! });
             }
-            Settle();
-            if (response is Response.Error error)
+            if (response is Response.Error { Exception.Code: ErrorCode.Unavailable })
             {
-                if (error.Exception.Code == ErrorCode.Unavailable)
-                {
-                    Gone = true;
-                }
-                throw error.Exception;
+                Gone = true;
             }
             return response;
         }
+    }
+
+    private async Task<Response> ExchangeAsync(Request request, Deadline deadline, CancellationToken cancellationToken)
+    {
+        await SendAsync(request, cancellationToken).ConfigureAwait(false);
+        Response response = await AnswerAsync(deadline, cancellationToken).ConfigureAwait(false);
+        Settle();
+        return response is Response.Error error ? throw error.Exception : response;
+    }
+
+    private async Task<Response[]> ExchangeBatchAsync(Request request, int statements, Deadline deadline, CancellationToken cancellationToken)
+    {
+        await SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var answers = new Response[statements];
+        for (int i = 0; i < statements; i++)
+        {
+            Response answer = await AnswerAsync(deadline, cancellationToken).ConfigureAwait(false);
+            // A batch that failed is answered with its error and nothing else.
+            if (answer is Response.Error error)
+            {
+                Settle();
+                throw error.Exception;
+            }
+            answers[i] = answer;
+        }
+        Settle();
+        return answers;
     }
 
     /// <summary>
@@ -907,7 +1077,129 @@ internal sealed class Conn
     /// is thrown and leaves the connection usable.
     /// </summary>
     public Task<Response> CallAsync(Request request, CancellationToken cancellationToken) =>
-        ExchangeAsync(request, Deadline.After(_patience), cancellationToken);
+        KeepingAsync(request, sent => ExchangeAsync(sent, Deadline.After(_patience), cancellationToken));
+
+    /// <summary>Sends a batch and reads the answer of each of its <paramref name="statements"/>.</summary>
+    public Task<Response[]> CallBatchAsync(Request request, int statements, CancellationToken cancellationToken) =>
+        KeepingAsync(request, sent => ExchangeBatchAsync(sent, statements, Deadline.After(_patience), cancellationToken));
+
+    /// <summary>
+    /// Runs one exchange with the prepared statements the server keeps for
+    /// this connection taken out of the request. If the server has let one
+    /// go meanwhile, the request is sent again whole.
+    /// </summary>
+    private async Task<T> KeepingAsync<T>(Request request, Func<Request, Task<T>> exchange)
+    {
+        var held = new List<ulong>();
+        Request sent = HoldBack(request, held);
+        DbException? failed = null;
+        bool answered = false;
+        try
+        {
+            try
+            {
+                T result = await exchange(sent).ConfigureAwait(false);
+                answered = true;
+                return result;
+            }
+            catch (DbException e) when (held.Count > 0 && e.Code == ErrorCode.NotPrepared)
+            {
+                // The server keeps fewer statements than this connection thought.
+                foreach (ulong id in held)
+                {
+                    _kept.Remove(id);
+                }
+                sent = request;
+                T result = await exchange(sent).ConfigureAwait(false);
+                answered = true;
+                return result;
+            }
+        }
+        catch (DbException e)
+        {
+            failed = e;
+            answered = true;
+            throw;
+        }
+        finally
+        {
+            if (answered)
+            {
+                NoteKept(sent, failed);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The request with <paramref name="f"/> applied to each prepared
+    /// statement it holds, once each: itself, a transaction's first
+    /// statement, the statements of a batch.
+    /// </summary>
+    private static Request Prepared(Request request, Func<Request.Prepared, Request.Prepared> f)
+    {
+        switch (request)
+        {
+            case Request.Prepared p:
+                return f(p);
+            case Request.BeginWith b:
+                {
+                    Request inner = Prepared(b.Statement, f);
+                    return ReferenceEquals(inner, b.Statement) ? b : b with { Statement = inner };
+                }
+            case Request.Explain e:
+                {
+                    Request inner = Prepared(e.Statement, f);
+                    return ReferenceEquals(inner, e.Statement) ? e : e with { Statement = inner };
+                }
+            case Request.Batch b:
+                return b with { Items = b.Items.Select(item => item with { Statement = Prepared(item.Statement, f) }).ToArray() };
+            default:
+                return request;
+        }
+    }
+
+    /// <summary>The request with the statements the server keeps for this connection left out: their numbers are enough.</summary>
+    private Request HoldBack(Request request, List<ulong> held)
+    {
+        if (_kept.Count == 0)
+        {
+            return request;
+        }
+        return Prepared(request, p =>
+        {
+            if (p.Statement is null || !_kept.Contains(p.Id))
+            {
+                return p;
+            }
+            held.Add(p.Id);
+            return p with { Statement = null };
+        });
+    }
+
+    /// <summary>
+    /// Remembers which statements the server now keeps: those sent with a
+    /// request that it took in. A request refused as it stood, before its
+    /// statements were looked at, proves nothing.
+    /// </summary>
+    private void NoteKept(Request sent, DbException? failed)
+    {
+        if (failed?.Code is ErrorCode.Connection or ErrorCode.InvalidRequest or ErrorCode.NotPrepared or ErrorCode.Unavailable)
+        {
+            return;
+        }
+        Prepared(sent, p =>
+        {
+            if (p.Statement is not null)
+            {
+                if (_kept.Count >= RememberedStatements)
+                {
+                    _kept.Clear();
+                }
+                _kept.Add(p.Id);
+            }
+            return p;
+        });
+    }
 }
 
 /// <summary>
@@ -981,11 +1273,73 @@ internal sealed class Pool
             ITransport transport = await _connector(cancellationToken).ConfigureAwait(false);
             return await Conn.OverAsync(transport, Config, cancellationToken).ConfigureAwait(false);
         }
+        // Refused before TLS is set up, and before anything is connected to.
+        Conn.CheckSocket(Config);
         if (Config.Tls is not null)
         {
             _context ??= new TlsContext(Config.Tls);
         }
         return await Conn.OpenAsync(Config, _context, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Where <see cref="_conflicts"/> stops rising, and from where it counts as contention.</summary>
+    private const int ConflictsMost = 16;
+    private const int ConflictsMany = 8;
+
+    /// <summary>While conflicts are the rule, one transaction in this many is still run beside the others first.</summary>
+    internal const int ProbeEvery = 8;
+
+    /// <summary>How often transactions have lately conflicted on their first run: see <see cref="Contended"/>.</summary>
+    private int _conflicts;
+
+    /// <summary>Counts the transactions begun while conflicts were the rule: see <see cref="FirstRun"/>.</summary>
+    private int _begunContended;
+
+    internal int Conflicts => Volatile.Read(ref _conflicts);
+
+    /// <summary>
+    /// Notes how a transaction's first run beside other writers ended. A
+    /// conflict counts for two commits, so that the count rises while more
+    /// than a third of the transactions conflict. A commit counts for the
+    /// transactions the run <paramref name="stoodFor"/>: one, or those that
+    /// went straight to the lock around it (<see cref="FirstRun"/>).
+    /// </summary>
+    public void NoteFirstRun(bool conflicted, int stoodFor)
+    {
+        while (true)
+        {
+            int n = Volatile.Read(ref _conflicts);
+            int next = conflicted ? Math.Min(n + 2, ConflictsMost) : Math.Max(n - stoodFor, 0);
+            if (Interlocked.CompareExchange(ref _conflicts, next, n) == n)
+            {
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether conflicts have lately been the rule. A transaction that
+    /// conflicts then is not run beside the others a second time, where it
+    /// would conflict again: it goes straight to the write lock.
+    /// </summary>
+    public bool Contended => Volatile.Read(ref _conflicts) >= ConflictsMany;
+
+    /// <summary>
+    /// Whether a transaction that begins now is run beside the other
+    /// writers first, and how many transactions that run then stands for:
+    /// always, and for itself, unless conflicts have lately been the rule.
+    /// Then one in <see cref="ProbeEvery"/> still is, so that the client
+    /// goes on learning how such runs end and notices when the conflicts
+    /// are over, and the others go straight to the write lock (null).
+    /// </summary>
+    public int? FirstRun()
+    {
+        if (!Contended)
+        {
+            return 1;
+        }
+        uint begun = unchecked((uint)Interlocked.Increment(ref _begunContended) - 1);
+        return begun % ProbeEvery == 0 ? ProbeEvery : null;
     }
 
     public async Task<Lease> AcquireAsync(CancellationToken cancellationToken)

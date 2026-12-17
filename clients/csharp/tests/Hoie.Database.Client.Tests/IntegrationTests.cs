@@ -1039,8 +1039,8 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await db.CreateTableAsync(Users());
         await db.CreateTableAsync(Orders());
         await db.InsertAsync(Insert.Into("users").Set("name", "ann"));
-        await Server.RoleAsync(["create", name, "reader"], "reader-password");
-        await Server.RoleAsync(["grant", name, "reader", "read", "users"]);
+        await db.Roles.CreateAsync("reader", "reader-password");
+        await db.Roles.GrantAsync("reader", Rights.Read, "users");
         return (name, db);
     }
 
@@ -1099,7 +1099,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         // The role's password is not the database's.
         await CodeAsync(ErrorCode.AccessDenied, () => DbClient.ConnectAsync(Server.Config(name, "reader-password")));
         // A role that was dropped connects no more.
-        await Server.RoleAsync(["drop", name, "reader"]);
+        await _fixture.Keep(await Server.ClientAsync(name)).Roles.DropAsync("reader");
         await CodeAsync(ErrorCode.AccessDenied, () => DbClient.ConnectAsync(Server.Config(name, "reader-password") with { Role = "reader" }));
     }
 
@@ -1107,15 +1107,15 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
     public async Task ARevokeBindsTheNextStatementOfARoleAlreadyConnected()
     {
         ServerFixture.NeedServer();
-        var (name, _) = await WithReaderAsync();
+        var (name, db) = await WithReaderAsync();
         DbClient reader = await AsRoleAsync(name, "reader", "reader-password");
         Assert.Single(await reader.QueryAsync(Query.Table("users")));
-        // R-A4: the revoke is answered when the command returns, and the read
+        // R-A4: the revoke is answered when the call returns, and the read
         // that begins after it goes over the connection made before it.
-        await Server.RoleAsync(["revoke", name, "reader", "read", "users"]);
+        await db.Roles.RevokeAsync("reader", Rights.Read, "users");
         var refused = await CodeAsync(ErrorCode.AccessDenied, () => reader.QueryAsync(Query.Table("users")));
         Assert.Contains("role \"reader\"", refused.Message, StringComparison.Ordinal);
-        await Server.RoleAsync(["grant", name, "reader", "read"]);
+        await db.Roles.GrantEverywhereAsync("reader", Rights.Read);
         Assert.Single(await reader.QueryAsync(Query.Table("users")));
         Assert.Empty(await reader.QueryAsync(Query.Table("orders")));
     }
@@ -1397,6 +1397,32 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         Assert.Matches("TLS cannot be set up: .*/nowhere/ca\\.pem", unread.Message);
         var empty = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(Url(Required, "localhost", $"tls_ca={Uri.EscapeDataString(Server.Fixture("server.key"))}")));
         Assert.Matches("TLS cannot be set up: .*server\\.key holds no certificate", empty.Message);
+    }
+
+    // R-O12: a client given the server's certificate takes that one and no
+    // other, whoever signed the other and whatever name it carries.
+    [Fact]
+    public async Task AClientGivenTheCertificateTakesExactlyThatOne()
+    {
+        string Cert(string file) => $"tls_cert={Uri.EscapeDataString(Server.Fixture(file))}";
+
+        // No name is compared: the address is not asked to be in it.
+        DbClient byAddress = await _servers.ConnectAsync(Url(Required, "127.0.0.1", $"{Cert("server.pem")}&tls_name=not-in-the-certificate.test"));
+        await byAddress.PingAsync();
+        DbClient byConfig = await _servers.ConnectAsync(Required.Config("test") with { Host = "127.0.0.1", Tls = new Tls(Cert: Server.Fixture("server.pem")) });
+        await byConfig.PingAsync();
+        // Signed by the same authority, or by another, or the authority
+        // itself: not the certificate, so not the server.
+        foreach (string other in new[] { "renewed.pem", "stranger.pem", "ca.pem" })
+        {
+            var refused = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(Url(Required, "localhost", Cert(other))));
+            Assert.Matches($"the TLS handshake with the database at localhost:{Required.Port} failed: .", refused.Message);
+        }
+        var empty = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(Url(Required, "localhost", Cert("server.key"))));
+        Assert.Matches("TLS cannot be set up: .*server\\.key holds no certificate", empty.Message);
+        // A file of authorities and a certificate are two ways to trust; the
+        // client takes one.
+        await Check.CodeAsync(ErrorCode.InvalidRequest, () => DbClient.ConnectAsync(Required.Config("test") with { Tls = new Tls(Server.Fixture("ca.pem"), Cert: Server.Fixture("server.pem")) }));
     }
 
     // R-O12: a client told to use TLS never talks in the clear instead.

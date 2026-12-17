@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Hoie.Database.Client.Ast;
 
@@ -135,6 +136,37 @@ public sealed class Rows : IReadOnlyList<Row>
 }
 
 /// <summary>
+/// What a query made the server read: the answer of <see cref="Db.ExplainAsync"/>.
+/// A query reads the range it names, in order, and filters what that
+/// gives; one that names none reads a range the server chose from its
+/// filter, or the whole table. What can be wrong with either is that far
+/// more is read than the query returns, and these figures say so, with
+/// the way in that was taken.
+/// </summary>
+/// <param name="IndexEntries">Entries read from indexes: those of an ordered index's range, the children a tree walk found, a search's hits.</param>
+/// <param name="RowsRead">Rows read from tables: in key order, through an index, and by joins and subqueries.</param>
+/// <param name="RowsReturned">Rows the query returned.</param>
+/// <param name="Took">How long the server took over it.</param>
+/// <param name="Way">
+/// The way into each table: the query's own if it named one, then each the
+/// server chose, for the query or for a join or subquery of it, marked
+/// <c>chosen</c>. For example <c>"mails" by index "mails_user_date", chosen</c>.
+/// </param>
+public sealed record Explained(long IndexEntries, long RowsRead, long RowsReturned, TimeSpan Took, string Way)
+{
+    private static readonly string[] Columns = ["index_entries", "rows_read", "rows_returned", "micros"];
+
+    internal static Explained Of(Response response)
+    {
+        Row row = Db.RowsOf(response).One();
+        long Figure(int n) => Math.Max(0, row.Get<long>(Columns[n]));
+        long micros = Figure(3);
+        TimeSpan took = micros >= TimeSpan.MaxValue.Ticks / TimeSpan.TicksPerMicrosecond ? TimeSpan.MaxValue : TimeSpan.FromTicks(micros * TimeSpan.TicksPerMicrosecond);
+        return new Explained(Figure(0), Figure(1), Figure(2), took, row.Get<string>("way"));
+    }
+}
+
+/// <summary>
 /// What a <see cref="Client"/> and a <see cref="Transaction"/> have in
 /// common, so code that reads and writes can be handed either. On a
 /// Client each statement is its own transaction: it takes effect whole or
@@ -188,6 +220,37 @@ public abstract class Db
 
     public async Task<Rows> DeleteAsync(Delete delete, CancellationToken cancellationToken = default) =>
         RowsOf(await CallAsync(new Request.Delete(delete.Spec), cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// Runs a prepared statement with a value for each of its params, in
+    /// order: see <see cref="Prepared"/>. The result is what the statement
+    /// gives when run as it is: a query's rows, or what a write returns.
+    /// </summary>
+    public async Task<Rows> ExecuteAsync(Prepared prepared, IEnumerable<object?> parameters, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        Request request = prepared.Run(parameters);
+        return RowsOf(await CallAsync(request, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Runs a query and says what it made the server read, instead of
+    /// giving its rows: see <see cref="Explained"/>. For finding out why a
+    /// query is slow, or whether one will be when the table has grown.
+    /// </summary>
+    public async Task<Explained> ExplainAsync(Query query, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        return Explained.Of(await CallAsync(new Request.Explain(new Request.Query(query.Spec)), cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>The same for a prepared query run with these values.</summary>
+    public async Task<Explained> ExplainPreparedAsync(Prepared prepared, IEnumerable<object?> parameters, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        Request request = new Request.Explain(prepared.Run(parameters));
+        return Explained.Of(await CallAsync(request, cancellationToken).ConfigureAwait(false));
+    }
 
     private async Task SchemaAsync(Ddl change, CancellationToken cancellationToken) =>
         Ok(await CallAsync(new Request.Schema(change), cancellationToken).ConfigureAwait(false));
@@ -263,8 +326,21 @@ public sealed class Transaction : Db, IAsyncDisposable
     private readonly SemaphoreSlim _turn = new(1, 1);
     private Lease? _lease;
     private volatile bool _conflicted;
+    /// <summary>How to begin it, while it has not begun on the server: its first statement takes the begin along.</summary>
+    private (TxnKind Kind, ulong LockWaitMs)? _pending;
 
-    internal Transaction(Lease lease) => _lease = lease;
+    internal Transaction(Lease lease, TxnKind kind, (TxnKind Kind, ulong LockWaitMs)? pending = null)
+    {
+        _lease = lease;
+        Kind = kind;
+        _pending = pending;
+    }
+
+    /// <summary>How the transaction stands, or will stand, to the database's writers.</summary>
+    internal TxnKind Kind { get; }
+
+    /// <summary>Whether it has yet to begin on the server: no statement has been sent.</summary>
+    internal bool Pending => _pending is not null;
 
     /// <summary>
     /// Whether the server has ended the transaction because a commit made
@@ -297,13 +373,49 @@ public sealed class Transaction : Db, IAsyncDisposable
     }
 
     public override Task<Response> CallAsync(Request request, CancellationToken cancellationToken = default) =>
-        InTurnAsync(() => (_lease ?? throw EndedAlready()).Conn.CallAsync(request, cancellationToken), cancellationToken);
+        InTurnAsync(async () =>
+        {
+            Lease lease = _lease ?? throw EndedAlready();
+            (TxnKind Kind, ulong LockWaitMs)? begin = _pending;
+            _pending = null;
+            Request sent = request;
+            if (begin is (TxnKind kind, ulong lockWaitMs))
+            {
+                // Its first statement: the server begins the transaction and
+                // runs the statement in it. Whatever it answers, the
+                // connection then carries a transaction that has to be ended.
+                lease.Held = true;
+                sent = new Request.BeginWith(kind, lockWaitMs, request);
+            }
+            try
+            {
+                return await lease.Conn.CallAsync(sent, cancellationToken).ConfigureAwait(false);
+            }
+            catch when (begin is not null && lease.Conn.NeverLeft)
+            {
+                // Refused here, before it was sent (it was too large to send,
+                // say): the server has begun nothing. The transaction is still
+                // to begin, with whatever statement comes next; were it taken
+                // for begun, that statement would go out alone.
+                _pending = begin;
+                lease.Held = false;
+                throw;
+            }
+        }, cancellationToken);
 
     private Task FinishAsync(Request request, CancellationToken cancellationToken) =>
         InTurnAsync(async () =>
         {
             Lease lease = _lease ?? throw EndedAlready();
             _lease = null;
+            if (_pending is not null)
+            {
+                // It ran no statement, so it never began: there is nothing on
+                // the server to end.
+                _pending = null;
+                lease.Release();
+                return true;
+            }
             try
             {
                 // Whatever the answer, the server has ended the transaction: an
@@ -409,9 +521,6 @@ public sealed class LockGuard : IAsyncDisposable
 /// <summary>A handle on the database. It keeps a small pool of connections and opens them as they are needed.</summary>
 public sealed class Client : Db, IAsyncDisposable
 {
-    /// <summary>How many times TransactionAsync runs its work beside other writers before it runs it as the only one.</summary>
-    private const int OptimisticRuns = 2;
-
     /// <summary>How long one request to take a named lock waits, so that a statement timeout cannot cut a longer wait.</summary>
     private const ulong LockSliceMillis = 5_000;
 
@@ -485,7 +594,18 @@ public sealed class Client : Db, IAsyncDisposable
             throw;
         }
         lease.Held = true;
-        return new Transaction(lease);
+        return new Transaction(lease, kind);
+    }
+
+    /// <summary>
+    /// A transaction that begins on the server with its first statement:
+    /// the two travel as one request. Until then nothing has been sent, and
+    /// it reads and holds nothing.
+    /// </summary>
+    private async Task<Transaction> BeginLaterAsync(TxnKind kind, CancellationToken cancellationToken)
+    {
+        Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        return new Transaction(lease, kind, (kind, Durations.Millis(Config.LockWait)));
     }
 
     /// <summary>
@@ -517,20 +637,48 @@ public sealed class Client : Db, IAsyncDisposable
     /// had written while it ran.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// <paramref name="work"/> may be called more than once. It runs first
-    /// beside other writers (see <see cref="BeginOptimisticAsync"/>). If
+    /// beside other writers (see <see cref="BeginOptimisticAsync"/>), so that
+    /// it holds nobody up while it waits for its statements' answers. If
     /// another writer's commit then proves to have changed something it
     /// read, that run is undone whole and the work is called again: once
     /// more the same way, and after that as the database's only writer,
     /// which cannot fail so. The work should therefore do nothing but talk
     /// to the database through the transaction it is given; use
     /// <see cref="ExclusiveAsync{T}"/> for work that must run exactly once.
+    /// </para>
+    /// <para>
+    /// How many runs it gets beside the others is
+    /// <see cref="Config.OptimisticRuns"/>, 2 unless set. While more than a
+    /// third of this client's transactions conflict on their first run, a
+    /// second such run would mostly conflict again, and a transaction that
+    /// conflicts goes straight to the write lock instead; and only one
+    /// transaction in eight is then run beside the others at all, which is
+    /// enough to notice when the conflicts are over.
+    /// </para>
+    /// <para>
+    /// The transaction begins on the server with its first statement, not
+    /// when the work is called: the two are sent as one request. What it
+    /// sees of the database is as of that statement. (For statements that
+    /// need no answers from each other, <see cref="BatchAsync"/> sends the
+    /// whole transaction as one.)
+    /// </para>
     /// </remarks>
     public async Task<T> TransactionAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {
-        for (int run = 0; run < OptimisticRuns; run++)
+        ArgumentNullException.ThrowIfNull(work);
+        // Where conflicts are the rule, a run beside the others mostly
+        // conflicts: a second such run is not made, and of the first runs
+        // only enough to notice when that is over.
+        int? first = _pool.FirstRun();
+        for (int run = 0; run < Config.OptimisticRuns; run++)
         {
-            Transaction tx = await BeginOptimisticAsync(cancellationToken).ConfigureAwait(false);
+            if (run == 0 ? first is null : _pool.Contended)
+            {
+                break;
+            }
+            Transaction tx = await BeginLaterAsync(TxnKind.Optimistic, cancellationToken).ConfigureAwait(false);
             T value;
             try
             {
@@ -540,20 +688,31 @@ public sealed class Client : Db, IAsyncDisposable
             {
                 bool conflicted = tx.Conflicted;
                 await tx.AbandonAsync().ConfigureAwait(false);
-                if (conflicted)
+                if (!conflicted)
                 {
-                    continue;
+                    throw;
                 }
-                throw;
+                if (run == 0)
+                {
+                    _pool.NoteFirstRun(true, 1);
+                }
+                continue;
             }
             try
             {
                 await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                if (run == 0)
+                {
+                    _pool.NoteFirstRun(false, first ?? 1);
+                }
                 return value;
             }
             catch (DbException e) when (e.Code == ErrorCode.Conflict)
             {
-                // Run again.
+                if (run == 0)
+                {
+                    _pool.NoteFirstRun(true, 1);
+                }
             }
             finally
             {
@@ -576,10 +735,13 @@ public sealed class Client : Db, IAsyncDisposable
     /// <summary>
     /// Runs <paramref name="work"/>, once, in a transaction that is the
     /// database's only writer while it runs (see <see cref="BeginAsync"/>).
+    /// It becomes the writer with its first statement, which is when it
+    /// begins on the server.
     /// </summary>
     public async Task<T> ExclusiveAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {
-        Transaction tx = await BeginAsync(cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(work);
+        Transaction tx = await BeginLaterAsync(TxnKind.Exclusive, cancellationToken).ConfigureAwait(false);
         try
         {
             T value = await work(tx).ConfigureAwait(false);
@@ -658,7 +820,8 @@ public sealed class Client : Db, IAsyncDisposable
             return await ExclusiveAsync(work, cancellationToken).ConfigureAwait(false);
         }
         lease.Held = true;
-        Transaction tx = new(lease);
+        // Begun already, on the server, as the database's only writer.
+        Transaction tx = new(lease, TxnKind.Exclusive);
         T value;
         try
         {
@@ -699,10 +862,11 @@ public sealed class Client : Db, IAsyncDisposable
             return true;
         }, cancellationToken);
 
-    /// <summary>The same for a transaction that only reads: <paramref name="work"/> sees one moment of the database.</summary>
+    /// <summary>The same for a transaction that only reads: <paramref name="work"/> sees one moment of the database, that of its first statement.</summary>
     public async Task<T> ReadAsync<T>(Func<Transaction, Task<T>> work, CancellationToken cancellationToken = default)
     {
-        Transaction tx = await BeginReadAsync(cancellationToken).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(work);
+        Transaction tx = await BeginLaterAsync(TxnKind.Read, cancellationToken).ConfigureAwait(false);
         try
         {
             return await work(tx).ConfigureAwait(false);
@@ -711,6 +875,34 @@ public sealed class Client : Db, IAsyncDisposable
         {
             await tx.AbandonAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Runs the statements of <paramref name="batch"/> as one transaction, in
+    /// one request: all of them take effect or none does, nothing else is
+    /// written between them, and they are on disk when this returns. Gives
+    /// one result for each statement, in order.
+    /// </summary>
+    /// <remarks>
+    /// This is for a transaction whose statements need nothing from each
+    /// other's answers. Where <see cref="TransactionAsync{T}"/> talks to the
+    /// server once per statement and may be run again after a conflict, a
+    /// batch is one round trip and runs once, as the database's only writer
+    /// for the moment it takes. A statement can still be made a condition of
+    /// the rest: see <see cref="Batch.Expect"/>. A batch of queries alone
+    /// reads one moment of the database and holds nobody up. An empty batch
+    /// sends nothing.
+    /// </remarks>
+    public async Task<IReadOnlyList<Rows>> BatchAsync(Batch batch, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        int statements = batch.Count;
+        if (statements == 0)
+        {
+            return [];
+        }
+        Response[] answers = await _pool.WithAsync(conn => conn.CallBatchAsync(new Request.Batch(batch.Items), statements, cancellationToken), cancellationToken).ConfigureAwait(false);
+        return answers.Select(RowsOf).ToArray();
     }
 
     // ---- named locks
@@ -763,7 +955,112 @@ public sealed class Client : Db, IAsyncDisposable
     }
 
     /// <summary>Server-wide operations. Most need the administrator's password.</summary>
-    public Admin Admin => new(_pool);
+    public Admin Admin => new(this);
+
+    /// <summary>
+    /// The roles of this client's database: who else may connect to it, and
+    /// what they may do. For a client that connected with the database's
+    /// own password or the administrator's, not as a role.
+    /// </summary>
+    public Roles Roles => new(this);
+}
+
+/// <summary>What a role of the database may do: one entry of <see cref="Roles.ListAsync"/>.</summary>
+/// <param name="Role">The role's name.</param>
+/// <param name="Table">The table the rights are on; null for the rights the role holds on every table, which every role is listed with, held or not.</param>
+/// <param name="Rights">What it may do there.</param>
+public sealed record RoleRights(string Role, string? Table, Rights Rights);
+
+/// <summary>
+/// The roles of a database. See <see cref="Client.Roles"/>. A role is a name
+/// with a password of its own and rights on tables. A client connects as
+/// one by naming it (<see cref="Config.Role"/>, <c>?role=</c> in the URL)
+/// with the role's password, and each of its statements is then refused
+/// unless the role holds the right for everything the statement would read
+/// or change.
+/// </summary>
+public sealed class Roles
+{
+    private readonly Client _client;
+
+    internal Roles(Client client) => _client = client;
+
+    private async Task CallAsync(AdminRequest command, CancellationToken cancellationToken) =>
+        Db.Ok(await _client.CallAsync(new Request.Admin(command), cancellationToken).ConfigureAwait(false));
+
+    private static string Named(string name, string what) =>
+        name ?? throw new ArgumentNullException(what);
+
+    /// <summary>Makes a role, which may do nothing until it is granted rights.</summary>
+    public Task CreateAsync(string name, string password, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.CreateRole(Named(name, nameof(name)), Named(password, nameof(password)), false), cancellationToken);
+
+    /// <summary>Makes a role unless there is one of that name, which is left as it is, password and rights.</summary>
+    public Task CreateIfNotExistsAsync(string name, string password, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.CreateRole(Named(name, nameof(name)), Named(password, nameof(password)), true), cancellationToken);
+
+    /// <summary>Removes a role and its rights. Its connections are refused from their next statement on.</summary>
+    public Task DropAsync(string name, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.DropRole(Named(name, nameof(name)), false), cancellationToken);
+
+    public Task DropIfExistsAsync(string name, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.DropRole(Named(name, nameof(name)), true), cancellationToken);
+
+    /// <summary>Changes a role's password. Connections already open stay open.</summary>
+    public Task SetPasswordAsync(string name, string password, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.SetRolePassword(Named(name, nameof(name)), Named(password, nameof(password))), cancellationToken);
+
+    /// <summary>Gives a role rights on one table.</summary>
+    public Task GrantAsync(string role, Rights rights, string table, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.Grant(Named(role, nameof(role)), Named(table, nameof(table)), rights), cancellationToken);
+
+    /// <summary>
+    /// Gives a role rights on every table of the database, those made later
+    /// included. <see cref="Rights.Schema"/> so given is also the right to
+    /// create tables.
+    /// </summary>
+    public Task GrantEverywhereAsync(string role, Rights rights, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.Grant(Named(role, nameof(role)), null, rights), cancellationToken);
+
+    /// <summary>
+    /// Takes rights on one table from a role. Fails, having changed nothing,
+    /// if the role holds one of them on every table: such a right is taken
+    /// with <see cref="RevokeEverywhereAsync"/>.
+    /// </summary>
+    public Task RevokeAsync(string role, Rights rights, string table, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.Revoke(Named(role, nameof(role)), Named(table, nameof(table)), rights), cancellationToken);
+
+    /// <summary>
+    /// Takes rights from a role on every table, however they were granted.
+    /// When this returns, no statement that begins runs by them.
+    /// </summary>
+    public Task RevokeEverywhereAsync(string role, Rights rights, CancellationToken cancellationToken = default) =>
+        CallAsync(new AdminRequest.Revoke(Named(role, nameof(role)), null, rights), cancellationToken);
+
+    /// <summary>Every role and what it may do, by role and then by table.</summary>
+    public async Task<IReadOnlyList<RoleRights>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        Response response = await _client.CallAsync(new Request.Admin(new AdminRequest.ListRoles()), cancellationToken).ConfigureAwait(false);
+        if (response is not Response.Rows rows)
+        {
+            throw DbException.Unexpected("list roles");
+        }
+        var listed = new List<RoleRights>(rows.Set.Values.Count);
+        foreach (object?[] row in rows.Set.Values)
+        {
+            if (row is not [string role, var table, object?[] names] || table is not (null or string))
+            {
+                throw DbException.Unexpected("list roles");
+            }
+            Rights rights = Rights.None;
+            foreach (object? name in names)
+            {
+                rights |= name is string text ? Rights.Parse(text) : throw DbException.Unexpected("list roles");
+            }
+            listed.Add(new RoleRights(role, (string?)table, rights));
+        }
+        return listed;
+    }
 }
 
 /// <summary>Server-wide operations. See <see cref="Client.Admin"/>.</summary>
@@ -772,12 +1069,22 @@ public sealed class Admin
     /// <summary>The most bytes of a dump sent in one request of a restore.</summary>
     private const int RestoreChunk = 1 << 20;
 
+    private readonly Client _client;
     private readonly Pool _pool;
 
-    internal Admin(Pool pool) => _pool = pool;
+    internal Admin(Client client)
+    {
+        _client = client;
+        _pool = client.Pool;
+    }
 
     private Task<Response> CallAsync(AdminRequest command, CancellationToken cancellationToken) =>
-        _pool.WithAsync(conn => conn.CallAsync(new Request.Admin(command), cancellationToken), cancellationToken);
+        _client.CallAsync(new Request.Admin(command), cancellationToken);
+
+    private async Task<string> TextAsync(AdminRequest command, string what, CancellationToken cancellationToken) =>
+        await CallAsync(command, cancellationToken).ConfigureAwait(false) is Response.Text text
+            ? text.Value
+            : throw DbException.Unexpected(what);
 
     public async Task CreateDatabaseAsync(string name, string password, CancellationToken cancellationToken = default) =>
         Db.Ok(await CallAsync(new AdminRequest.CreateDatabase(name, password, false), cancellationToken).ConfigureAwait(false));
@@ -818,6 +1125,100 @@ public sealed class Admin
         await CallAsync(new AdminRequest.Stats(), cancellationToken).ConfigureAwait(false) is Response.Text text
             ? text.Value
             : throw DbException.Unexpected("stats");
+
+    /// <summary>
+    /// Writes a base of the named databases, or of all of them when none is
+    /// named, to the server's archive: the data file as of a checkpoint,
+    /// which the archived log after it brings to any later moment. The
+    /// server writes one by itself where the archive has none; a newer one
+    /// makes a restore shorter, and lets what is older be removed from the
+    /// archive. Returns a line for each base.
+    /// </summary>
+    public Task<string> BaseAsync(IEnumerable<string>? databases = null, CancellationToken cancellationToken = default) =>
+        TextAsync(new AdminRequest.Base(databases?.Select(d => d ?? throw new ArgumentNullException(nameof(databases))).ToArray() ?? []), "base", cancellationToken);
+
+    /// <summary>
+    /// Reads the server's archive and reports what it holds of the
+    /// histories <paramref name="history"/> names: a database's name, one
+    /// history's name, or "" for all of them. An error if one is not whole:
+    /// a base or a log file is damaged or missing. With
+    /// <paramref name="commits"/>, the report has a line for every commit:
+    /// its position in the log, as <see cref="Moment.Position"/> takes it,
+    /// and its time.
+    /// </summary>
+    public Task<string> ArchiveAsync(string history = "", bool commits = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(history);
+        return TextAsync(new AdminRequest.Archive(history, commits), "archive", cancellationToken);
+    }
+
+    /// <summary>
+    /// Makes the database <paramref name="target"/> what
+    /// <paramref name="from"/> held at the moment <paramref name="to"/>, from
+    /// the server's archive. <paramref name="from"/> is a database's name, or
+    /// the name of one history in the archive. <paramref name="target"/> must
+    /// not exist unless <paramref name="replace"/> is given; replaced, it
+    /// keeps its password, and new, it takes <paramref name="password"/>. The
+    /// server is as it was if this fails.
+    /// </summary>
+    public Task<string> RecoverAsync(string from, Moment to, string target, bool replace, string password, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(from);
+        ArgumentNullException.ThrowIfNull(to);
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(password);
+        return TextAsync(new AdminRequest.Recover(from, to, target, replace, password), "recover", cancellationToken);
+    }
+
+    /// <summary>
+    /// Holds the named database for a move to another server: once this
+    /// returns it takes no write, and a dump taken from then on holds every
+    /// commit it ever acknowledged. Reads go on. The hold lasts as long as
+    /// the guard: released or disposed, or lost with its connection or with
+    /// the server, the database takes writes again. See <see cref="MoveDatabaseAsync"/>.
+    /// Needs a server built with the <c>cluster</c> feature.
+    /// </summary>
+    public async Task<Held> HoldAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
+        // Closed when the guard goes, never used again by another.
+        lease.Held = true;
+        try
+        {
+            Db.Ok(await lease.Conn.CallAsync(new Request.Admin(new AdminRequest.Hold(name)), cancellationToken).ConfigureAwait(false));
+        }
+        catch
+        {
+            lease.Release();
+            throw;
+        }
+        return new Held(lease, name);
+    }
+
+    /// <summary>
+    /// Asks a server of a cluster to have the named database, restoring it
+    /// from the cluster's archive if no server has it. With
+    /// <paramref name="force"/>, also when another server has it: for a
+    /// server that is gone for good, at the price of what it committed since
+    /// its last log file reached the archive.
+    /// </summary>
+    public async Task AttachAsync(string name, bool force = false, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        Db.Ok(await CallAsync(new AdminRequest.Attach(name, force), cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <summary>
+    /// Asks a server of a cluster to let the named database go: all of it is
+    /// then in the cluster's archive, and the next connection to it has it
+    /// restored on whichever server is given it.
+    /// </summary>
+    public async Task DetachAsync(string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        Db.Ok(await CallAsync(new AdminRequest.Detach(name), cancellationToken).ConfigureAwait(false));
+    }
 
     /// <summary>
     /// Hands a dump of the named databases, or of all of them when none is
@@ -936,5 +1337,211 @@ public sealed class Admin
         {
             lease.Release();
         }
+    }
+
+    private static string Quoted(string name) => "\"" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+
+    /// <summary>
+    /// Moves a database from one server to another, with everything it
+    /// holds: tables, rows, counters, roles and its password.
+    /// <paramref name="source"/> and <paramref name="destination"/> are
+    /// clients with each server's administrator's password. Returns the
+    /// bytes copied. The source needs a server built with the <c>cluster</c> feature.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The database takes no write from the moment the move begins: a write
+    /// is answered <see cref="ErrorCode.Unavailable"/>, and reads go on. It is
+    /// then copied as it stands, piece by piece, each piece passed on to the
+    /// destination before the next is read, and dropped from the source only
+    /// once the destination holds all of it. So every commit acknowledged
+    /// before the move is at the destination after it, and none was
+    /// acknowledged during it. A move that fails leaves the database on the
+    /// source, taking writes again, and nothing at the destination.
+    /// </para>
+    /// <para>
+    /// The one outcome that is not one of those two: the connection to the
+    /// source is lost while it is asked to drop the database. Whether it did
+    /// is then not known here, and the error says so and what to look at.
+    /// The copy at the destination is left alone.
+    /// </para>
+    /// </remarks>
+    public static async Task<long> MoveDatabaseAsync(Client source, Client destination, string name, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(destination);
+        ArgumentNullException.ThrowIfNull(name);
+        if ((await destination.Admin.ListDatabasesAsync(cancellationToken).ConfigureAwait(false)).Contains(name))
+        {
+            throw new DbException(ErrorCode.AlreadyExists, $"the destination already has a database {Quoted(name)}: nothing was moved");
+        }
+        Held held = await source.Admin.HoldAsync(name, cancellationToken).ConfigureAwait(false);
+        long bytes;
+        try
+        {
+            // One piece at a time between the two: the dump reads the next
+            // only once the restore has taken the last.
+            Channel<ReadOnlyMemory<byte>> pipe = Channel.CreateBounded<ReadOnlyMemory<byte>>(new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
+            async Task<long> Dump()
+            {
+                try
+                {
+                    return await source.Admin.DumpAsync(
+                        async (piece, token) =>
+                        {
+                            try
+                            {
+                                await pipe.Writer.WriteAsync(piece, token).ConfigureAwait(false);
+                            }
+                            catch (ChannelClosedException)
+                            {
+                                throw new DbException(ErrorCode.Io, "writing the dump: the destination stopped reading it");
+                            }
+                        },
+                        [name],
+                        cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // The end of the stream, which the restore waits for.
+                    pipe.Writer.TryComplete();
+                }
+            }
+            async Task Restore()
+            {
+                try
+                {
+                    await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    // When this ends early, the dump stops at its next piece
+                    // instead of waiting for a reader.
+                    pipe.Writer.TryComplete();
+                }
+            }
+            Task<long> dumping = Dump();
+            Task restoring = Restore();
+            try
+            {
+                await Task.WhenAll(dumping, restoring).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Each is looked at below.
+            }
+            // A restore that failed stopped the dump too: its reason is the one.
+            if (restoring.IsFaulted || restoring.IsCanceled)
+            {
+                Exception failed = restoring.Exception?.InnerException ?? new OperationCanceledException(cancellationToken);
+                if (failed is not DbException e)
+                {
+                    throw failed;
+                }
+                throw new DbException(e.Code, $"database {Quoted(name)} was not moved: the destination did not take it: {e.Message}", e.Constraint, e.Table, e);
+            }
+            if (dumping.IsFaulted || dumping.IsCanceled)
+            {
+                Exception failed = dumping.Exception?.InnerException ?? new OperationCanceledException(cancellationToken);
+                // The restore ended on a stream that did: it loaded nothing,
+                // or it would have failed. Nothing is left to chance.
+                try
+                {
+                    await destination.Admin.DropDatabaseIfExistsAsync(name, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (DbException)
+                {
+                    // The move's own error is the one to give.
+                }
+                if (failed is not DbException e)
+                {
+                    throw failed;
+                }
+                throw new DbException(e.Code, $"database {Quoted(name)} was not moved: the source did not give it whole: {e.Message}", e.Constraint, e.Table, e);
+            }
+            bytes = dumping.Result;
+        }
+        catch
+        {
+            held.Release();
+            throw;
+        }
+        try
+        {
+            await held.DropDatabaseAsync(cancellationToken).ConfigureAwait(false);
+            return bytes;
+        }
+        catch (DbException e) when (e.Code == ErrorCode.Connection)
+        {
+            throw new DbException(
+                ErrorCode.Connection,
+                $"database {Quoted(name)} was copied to the destination, and the connection to the source was lost as it was asked to drop it: {e.Message}. Look at the source (`database list`). If it no longer has {Quoted(name)}, the move is done. If it has, it takes writes again and is the one to keep: drop the copy at the destination",
+                inner: e);
+        }
+        catch (DbException e)
+        {
+            // The source refused, and keeps the database: the copy goes.
+            string copy;
+            try
+            {
+                await destination.Admin.DropDatabaseAsync(name, CancellationToken.None).ConfigureAwait(false);
+                copy = "the copy at the destination was removed";
+            }
+            catch (DbException cleaning)
+            {
+                copy = $"the copy at the destination could not be removed ({cleaning.Message}): drop it there";
+            }
+            throw new DbException(e.Code, $"database {Quoted(name)} was not moved: the source would not drop it ({e.Message}); it takes writes again, and {copy}", e.Constraint, e.Table, e);
+        }
+    }
+}
+
+/// <summary>
+/// A database held for a move: see <see cref="Admin.HoldAsync"/>. Released
+/// or disposed, its connection is closed, and the database takes writes again.
+/// </summary>
+public sealed class Held : IAsyncDisposable, IDisposable
+{
+    private Lease? _lease;
+
+    internal Held(Lease lease, string name)
+    {
+        _lease = lease;
+        Name = name;
+    }
+
+    public string Name { get; }
+
+    /// <summary>
+    /// Drops the held database, on the connection that holds it. If the hold
+    /// was lost meanwhile (the server restarted, the connection broke), so
+    /// was the connection, and nothing is dropped: a database that took
+    /// writes since it was copied is never removed by this. The hold ends
+    /// either way.
+    /// </summary>
+    public async Task DropDatabaseAsync(CancellationToken cancellationToken = default)
+    {
+        Lease lease = Interlocked.Exchange(ref _lease, null) ?? throw new DbException(ErrorCode.InvalidRequest, $"the hold on \"{Name}\" has already ended");
+        try
+        {
+            Db.Ok(await lease.Conn.CallAsync(new Request.Admin(new AdminRequest.DropDatabase(Name, false)), cancellationToken).ConfigureAwait(false));
+        }
+        finally
+        {
+            lease.Release();
+        }
+    }
+
+    /// <summary>Lets go of the database, which takes writes again: its connection is closed.</summary>
+    public void Release() => Interlocked.Exchange(ref _lease, null)?.Release();
+
+    /// <summary>The same as <see cref="Release"/>.</summary>
+    public void Dispose() => Release();
+
+    /// <summary>The same as <see cref="Release"/>.</summary>
+    public ValueTask DisposeAsync()
+    {
+        Release();
+        return ValueTask.CompletedTask;
     }
 }

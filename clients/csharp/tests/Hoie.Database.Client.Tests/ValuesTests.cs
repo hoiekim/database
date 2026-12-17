@@ -306,6 +306,19 @@ public class ValuesTests
         Assert.Equal("night reader", Config.FromUrl("database://rolepw@db/shop?role=night%20reader").Role);
         // A time beyond what a TimeSpan holds is held as the longest one.
         Assert.Equal(TimeSpan.MaxValue, Config.FromUrl("database://a:b@h/d?statement_timeout=1e18").StatementTimeout);
+        // A socket in place of the host and port, and the runs a transaction
+        // gets beside other writers: absent, none and 2.
+        Assert.Equal((null, 2, "db:6000"), (c.Socket, c.OptimisticRuns, Config.FromUrl("database://shop:s3cr%40t@db:6000").Address));
+        var local = Config.FromUrl("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1");
+        Assert.Equal(("/run/database/database.sock", 1, "/run/database/database.sock"), (local.Socket, local.OptimisticRuns, local.Address));
+        // Read as Rust reads a count: a + before the digits, and none at all.
+        Assert.Equal(0, Config.FromUrl("database://a:b@h/d?optimistic_runs=0").OptimisticRuns);
+        Assert.Equal(3, Config.FromUrl("database://a:b@h/d?optimistic_runs=%2B3").OptimisticRuns);
+        Assert.Equal(int.MaxValue, Config.FromUrl("database://a:b@h/d?optimistic_runs=18446744073709551615").OptimisticRuns);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Config("h") { OptimisticRuns = -1 });
+        // The server known by its certificate alone, which turns TLS on.
+        Assert.Equal(new Tls(Cert: "server.pem"), Config.FromUrl("database://shop:pw@db?tls_cert=server.pem").Tls);
+        Assert.Equal(new Tls(Name: "db", Cert: "server.pem"), Config.FromUrl("database://shop:pw@db?tls=on&tls_cert=server.pem&tls_name=db").Tls);
         foreach (string bad in new[]
         {
             "database://a:b@h/d?statement_timeout=-1",
@@ -330,7 +343,20 @@ public class ValuesTests
             "database://a:b@h/d?tls_name=db&tls=off",
             "database://a:b@h/d?tls_ca=",
             "database://a:b@h/d?tls_name=",
-            "database://a:b@h/d?tls_cert=server.pem",
+            "database://a:b@h/d?tls_cert=",
+            "database://a:b@h/d?tls_ca=a&tls_cert=b",
+            "database://a:b@h/d?tls_cert=b&tls_ca=a",
+            "database://a:b@h/d?tls_cert=a&tls_cert=b",
+            "database://a:b@h/d?tls=off&tls_cert=b",
+            "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_cert=b",
+            "database://a:b@h/d?socket=",
+            "database://a:b@h/d?optimistic_runs=two",
+            "database://a:b@h/d?optimistic_runs=",
+            "database://a:b@h/d?optimistic_runs=-1",
+            "database://a:b@h/d?optimistic_runs=%201",
+            "database://a:b@h/d?optimistic_runs=1.0",
+            "database://a:b@h/d?optimistic_runs=18446744073709551616",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             // A role is a role of a database, and this URL names none.

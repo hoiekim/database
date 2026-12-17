@@ -3,7 +3,8 @@
 //
 // The binary is $DATABASE_BIN if that is set, and otherwise
 // target/debug/database of this repository (`cargo build -p hoie-database
-// --features tls`, since the tests ask TLS of it). With neither there, the
+// --features tls,cluster`, since the tests ask TLS of it, and holds and
+// moves, which only a server built for a cluster has). With neither there, the
 // tests that need a server are skipped; with DATABASE_BIN set to something
 // that is not there, they fail, so that CI cannot pass by testing nothing.
 //
@@ -47,19 +48,24 @@ internal sealed class Server
     private readonly string _path;
     private readonly string _dir;
     private readonly TlsMode _tls;
+    private readonly IReadOnlyDictionary<string, string> _environment;
     private Process? _child;
     // With DATABASE_TEST_EMBEDDED, the directory that stands in for the server.
     private Hoie.Database.Embedded? _here;
 
-    private Server(string path, string dir, int port, TlsMode tls)
+    private Server(string path, string dir, int port, TlsMode tls, IReadOnlyDictionary<string, string>? environment = null)
     {
         _path = path;
         _dir = dir;
         Port = port;
         _tls = tls;
+        _environment = environment ?? new Dictionary<string, string>();
     }
 
     public int Port { get; }
+
+    /// <summary>The server's own directory, which holds its data and is removed when it stops: a place for its socket or its archive.</summary>
+    public string Dir => _dir;
 
     /// <summary>The server binary, or null if there is none to test against.</summary>
     public static string? Binary()
@@ -110,9 +116,18 @@ internal sealed class Server
     /// With <paramref name="tls"/>, the server serves TLS with the fixtures'
     /// certificate, and connections in the clear only where TLS is optional.
     /// </summary>
-    public static async Task<Server> StartAsync(string path, TlsMode tls = TlsMode.None)
+    public static async Task<Server> StartAsync(string path, TlsMode tls = TlsMode.None) => await StartAsync(path, _ => new Dictionary<string, string>(), tls);
+
+    /// <summary>
+    /// The same with more of the server's settings: <paramref name="environment"/>
+    /// is given the server's directory and port, and says what to add to its
+    /// environment (DATABASE_SOCKET, DATABASE_ARCHIVE and the like).
+    /// </summary>
+    public static async Task<Server> StartAsync(string path, Func<(string Dir, int Port), IReadOnlyDictionary<string, string>> environment, TlsMode tls = TlsMode.None)
     {
-        var server = new Server(path, TempDir(), FreePort(), tls);
+        string dir = TempDir();
+        int port = FreePort();
+        var server = new Server(path, dir, port, tls, environment((dir, port)));
         await server.RunAsync();
         return server;
     }
@@ -135,6 +150,10 @@ internal sealed class Server
             start.Environment["DATABASE_TLS_CERT"] = Fixture("server.pem");
             start.Environment["DATABASE_TLS_KEY"] = Fixture("server.key");
             start.Environment["DATABASE_TLS"] = _tls == TlsMode.Required ? "required" : "optional";
+        }
+        foreach ((string key, string value) in _environment)
+        {
+            start.Environment[key] = value;
         }
     }
 
@@ -211,40 +230,6 @@ internal sealed class Server
         return await DbClient.ConnectAsync(settings(Config(database)));
     }
 
-    /// <summary>
-    /// Runs `database role arguments` against this server: this client does
-    /// not send the requests that make a role or grant it anything. <paramref name="password"/> is the new role's, for create.
-    /// </summary>
-    public async Task RoleAsync(IEnumerable<string> arguments, string password = "")
-    {
-        var start = new ProcessStartInfo(_path)
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        start.ArgumentList.Add("role");
-        foreach (string argument in arguments)
-        {
-            start.ArgumentList.Add(argument);
-        }
-        Environ(start);
-        start.Environment["DATABASE_PASSWORD"] = password;
-        using Process process = Process.Start(start)!;
-        Task<string> output = process.StandardOutput.ReadToEndAsync();
-        Task<string> error = process.StandardError.ReadToEndAsync();
-        Task exited = process.WaitForExitAsync();
-        if (await Task.WhenAny(exited, Task.Delay(TimeSpan.FromSeconds(60))) != exited)
-        {
-            process.Kill();
-            throw new TimeoutException($"database role {string.Join(" ", arguments)} did not end within a minute");
-        }
-        await output;
-        if (process.ExitCode != 0)
-        {
-            throw new InvalidOperationException($"database role {string.Join(" ", arguments)} failed: {(await error).Trim()}");
-        }
-    }
-
     private async Task StopProcessAsync()
     {
         Process? child = _child;
@@ -299,7 +284,7 @@ internal sealed class Server
 /// </summary>
 public sealed class ServerFixture : IAsyncLifetime
 {
-    private const string NoBinary = "no server binary: run `cargo build -p hoie-database --features tls`, or set DATABASE_BIN";
+    private const string NoBinary = "no server binary: run `cargo build -p hoie-database --features tls,cluster`, or set DATABASE_BIN";
     private const string NoServer = "only a server has this, and with DATABASE_TEST_EMBEDDED there is none";
 
     private readonly List<DbClient> _opened = [];
