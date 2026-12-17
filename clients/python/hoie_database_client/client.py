@@ -1333,13 +1333,20 @@ def move_database(source: Client, destination: Client, name: str) -> int:
     stands, and dropped from the source only once the destination holds
     all of it. So every commit acknowledged before the move is at the
     destination after it, and none was acknowledged during it. A move
-    that fails leaves the database on the source, taking writes again,
-    and nothing at the destination.
+    that fails, or is cut off, before the destination has been sent the
+    end of the restore leaves the database on the source, taking writes
+    again, and nothing at the destination.
 
-    The one outcome that is not one of those two: the connection to the
-    source is lost while it is asked to drop the database. Whether it did
-    is then not known here, and the error says so and what to look at.
-    The copy at the destination is left alone."""
+    The outcomes that are not one of those two come after that. The
+    connection to the source lost while it is asked to drop the
+    database: whether it did is then not known here. The connection to
+    the destination lost once it has been sent the end of the restore:
+    whether the destination put the database in place is not known
+    here. Either error says so and what to look at, and nothing is
+    removed. And a move cut off once the destination has been sent that
+    end (this call interrupted, or its process or the source killed)
+    may leave the database on both; the source's then takes writes
+    again and is the one to keep."""
     if name in destination.admin.list_databases():
         raise DbError(ErrorCode.ALREADY_EXISTS, f"the destination already has a database {name!r}: nothing was moved")
     held = source.admin.hold(name)
@@ -1363,6 +1370,14 @@ def move_database(source: Client, destination: Client, name: str) -> int:
             # instead of waiting for a reader.
             destination.admin.restore(pipe, replace=False)
         except DbError as e:
+            if e.code == ErrorCode.CONNECTION:
+                # Lost on the way, the restore's end may have reached the
+                # destination, which then put the database in place.
+                raise DbError(
+                    e.code,
+                    f"database {name!r} was not moved: the connection to the destination was lost ({e.message}); it takes writes again here; "
+                    f"if the destination now has {name!r} (`database list` there), drop it there",
+                ) from None
             raise DbError(e.code, f"database {name!r} was not moved: the destination did not take it: {e.message}") from None
         finally:
             pipe.end_reading()

@@ -1582,6 +1582,83 @@ class Moving(unittest.TestCase):
         self.assertEqual(shop.query(Query.table("events")).column(), [1, 2])
         self.assertEqual(there.query(Query.table("events")).column(), [99])
 
+    def test_a_move_whose_connection_to_the_destination_is_lost_says_what_to_look_at(self) -> None:
+        # R-O15: whether the restore's end reached the destination, which
+        # then put the database in place, cannot be told from here, so the
+        # error says what to look at. This one is cut before the end, and
+        # the destination has none.
+        source = self.client(self.source.admin())
+        name = "shop"
+        shop = self.client(self.source.client(name))
+        shop.create_table(TableDef("events").column(ColumnDef("id", Type.INT)).column(ColumnDef("body", Type.TEXT).nullable()).primary_key(["id"]))
+        insert = Insert.into("events").columns(["id", "body"])
+        for id in range(100):
+            insert = insert.values([id, "x" * 4000])
+        shop.insert(insert)
+
+        # The destination reached through a forwarder that cuts a
+        # connection once it has carried 64 KiB to the server: part way
+        # through the dump of 400 KB, and long after the greeting.
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        port = listener.getsockname()[1]
+
+        def back(server: socket.socket, client: socket.socket) -> None:
+            try:
+                while True:
+                    data = server.recv(8192)
+                    if not data:
+                        break
+                    client.sendall(data)
+            except OSError:
+                pass
+
+        def forward(client: socket.socket) -> None:
+            try:
+                server = socket.create_connection(("127.0.0.1", self.destination.port))
+            except OSError:
+                client.close()
+                return
+            threading.Thread(target=back, args=(server, client), daemon=True).start()
+            carried = 0
+            try:
+                while carried < 64 << 10:
+                    data = client.recv(8192)
+                    if not data:
+                        break
+                    server.sendall(data)
+                    carried += len(data)
+            except OSError:
+                pass
+            # Both ways closed, as a network cut leaves them.
+            for end in (client, server):
+                try:
+                    end.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                end.close()
+
+        def accept() -> None:
+            while True:
+                try:
+                    client, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=forward, args=(client,), daemon=True).start()
+
+        threading.Thread(target=accept, daemon=True).start()
+        destination = self.client(Client.connect(dataclasses.replace(self.destination.config(), port=port)))
+
+        lost = self.code(ErrorCode.CONNECTION, move_database, source, destination, name)
+        self.assertTrue(lost.message.startswith("database 'shop' was not moved: the connection to the destination was lost ("), lost.message)
+        self.assertTrue(lost.message.endswith("); it takes writes again here; if the destination now has 'shop' (`database list` there), drop it there"), lost.message)
+        # It is here, taking writes once the source has seen the holding
+        # connection close; and cut before its end, the restore kept
+        # nothing there.
+        self.takes_writes_again(shop, 100)
+        self.assertEqual(len(shop.query(Query.table("events")).column()), 101)
+        self.assertNotIn(name, self.client(self.destination.admin()).admin.list_databases())
+
     def test_a_server_that_is_not_one_of_a_cluster_attaches_and_detaches_nothing(self) -> None:
         admin = self.client(self.source.admin())
         for call, args in ((admin.admin.attach, ("shop",)), (admin.admin.attach, ("shop", True)), (admin.admin.detach, ("shop",))):
