@@ -604,6 +604,10 @@ void put_expr(Writer& w, const ast::Expr& e) {
             w.u8(static_cast<std::uint8_t>(n.kind));
             put_query(w, *n.query);
         }
+        void operator()(const ast::Param& n) const {
+            w.u8(22);
+            w.varint(n.n);
+        }
     };
     w.enter();
     std::visit(Visitor{w}, e.node);
@@ -715,6 +719,12 @@ ast::ExprPtr get_expr(Reader& r) {
             e = make({ast::Subquery{make_query(get_query(r)), kind}});
             break;
         }
+        case 22: {
+            const std::uint64_t n = r.varint();
+            if (n > 0xFFFFFFFFu) throw ProtocolError("a parameter's number does not fit 32 bits");
+            e = make({ast::Param{static_cast<std::uint32_t>(n)}});
+            break;
+        }
         default:
             throw ProtocolError("unknown expression tag");
     }
@@ -796,6 +806,8 @@ void put_access(Writer& w, const ast::Access& a) {
             throw std::out_of_range(std::to_string(walk->max_depth) + " is not a whole number from 0 to 4294967295");
         }
         w.u32(static_cast<std::uint64_t>(walk->max_depth));
+    } else if (std::holds_alternative<ast::Whole>(a)) {
+        w.u8(5);
     } else {
         const auto& s = std::get<ast::Search>(a);
         w.u8(4);
@@ -836,6 +848,8 @@ ast::Access get_access(Reader& r) {
             search.match_prefix = r.flag();
             return search;
         }
+        case 5:
+            return ast::Whole{};
         default:
             throw ProtocolError("unknown access");
     }
@@ -1258,15 +1272,76 @@ void put_admin(Writer& w, const request::Admin& admin) {
         void operator()(const request::RestoreBegin& a) const { w.flag(a.replace); }
         void operator()(const request::RestoreChunk& a) const { w.blob(a.chunk); }
         void operator()(const request::RestoreEnd&) const {}
+        void operator()(const request::CreateRole& a) const {
+            w.text(a.name);
+            w.text(a.password);
+            w.flag(a.if_not_exists);
+        }
+        void operator()(const request::DropRole& a) const {
+            w.text(a.name);
+            w.flag(a.if_exists);
+        }
+        void operator()(const request::SetRolePassword& a) const {
+            w.text(a.name);
+            w.text(a.password);
+        }
+        void operator()(const request::Grant& a) const {
+            w.text(a.role);
+            w.opt_text(a.table);
+            w.u8(a.rights.bits);
+        }
+        void operator()(const request::Revoke& a) const {
+            w.text(a.role);
+            w.opt_text(a.table);
+            w.u8(a.rights.bits);
+        }
+        void operator()(const request::ListRoles&) const {}
+        void operator()(const request::Base& a) const { w.texts(a.databases); }
+        void operator()(const request::Archive& a) const {
+            w.text(a.history);
+            w.flag(a.commits);
+        }
+        void operator()(const request::Recover& a) const {
+            w.text(a.from);
+            w.u8(static_cast<std::uint8_t>(a.to.kind));
+            switch (a.to.kind) {
+                case Moment::Kind::End:
+                    break;
+                case Moment::Kind::Time:
+                    w.zigzag(a.to.micros);
+                    break;
+                case Moment::Kind::Position:
+                    w.varint(a.to.generation);
+                    w.varint(a.to.offset);
+                    break;
+            }
+            w.text(a.target);
+            w.flag(a.replace);
+            w.text(a.password);
+        }
+        void operator()(const request::Hold& a) const { w.text(a.name); }
+        void operator()(const request::Attach& a) const {
+            w.text(a.name);
+            w.flag(a.force);
+        }
+        void operator()(const request::Detach& a) const { w.text(a.name); }
     };
     std::visit(Visitor{w}, admin.action);
 }
 
-}  // namespace
+void put_request(Writer& w, const Request& request);
 
-Bytes encode_request(const Request& request, std::uint64_t timeout_ms) {
-    Writer w;
-    w.varint(timeout_ms);
+/// A request inside another: one the request holds, which must be there.
+void put_inner(Writer& w, const RequestPtr& inner) {
+    if (!inner) {
+        throw std::invalid_argument("a request that holds another was made without it");
+    }
+    w.enter();
+    put_request(w, inner->request);
+    w.leave();
+}
+
+void put_request(Writer& w, const Request& request) {
     w.u8(request.index() + 1);
     struct Visitor {
         Writer& w;
@@ -1299,8 +1374,41 @@ Bytes encode_request(const Request& request, std::uint64_t timeout_ms) {
         void operator()(const request::Unlock& r) const { w.text(r.name); }
         void operator()(const request::Now&) const {}
         void operator()(const request::Admin& r) const { put_admin(w, r); }
+        void operator()(const request::Prepared& r) const {
+            w.varint(r.id);
+            w.flag(r.statement != nullptr);
+            if (r.statement) put_inner(w, r.statement);
+            w.varint(r.params.size());
+            for (const Value& v : r.params) put_value(w, v);
+        }
+        void operator()(const request::BeginWith& r) const {
+            w.u8(static_cast<std::uint8_t>(r.kind));
+            w.count(r.lock_wait_ms);
+            put_inner(w, r.statement);
+        }
+        void operator()(const request::Batch& r) const {
+            w.varint(r.items.size());
+            for (const request::BatchItem& item : r.items) {
+                put_inner(w, item.statement);
+                w.flag(item.expect.has_value());
+                if (item.expect) w.varint(*item.expect);
+            }
+        }
+        void operator()(const request::Explain& r) const { put_inner(w, r.statement); }
     };
     std::visit(Visitor{w}, request);
+}
+
+}  // namespace
+
+RequestPtr boxed(Request request) {
+    return std::make_shared<const Boxed>(Boxed{std::move(request)});
+}
+
+Bytes encode_request(const Request& request, std::uint64_t timeout_ms) {
+    Writer w;
+    w.varint(timeout_ms);
+    put_request(w, request);
     return std::move(w.buf);
 }
 

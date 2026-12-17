@@ -115,6 +115,12 @@ public:
     explicit ProtocolError(std::string_view what);
 };
 
+namespace detail {
+/// Text in double quotes, escaped as the server and the Rust client quote
+/// names in their messages: `"orders"`.
+std::string quoted(std::string_view text);
+}  // namespace detail
+
 }  // namespace hoie::database
 
 #endif

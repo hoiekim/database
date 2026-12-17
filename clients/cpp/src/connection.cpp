@@ -10,6 +10,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #if HOIE_DATABASE_TLS
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #endif
@@ -159,6 +161,48 @@ std::unique_ptr<Socket> open_socket(const std::string& host, std::uint16_t port,
         return sock;
     }
     throw DbError(ErrorCode::Connection, "cannot reach the database at " + where + ": " + why);
+}
+
+/// A Unix domain socket to the server, connected, without blocking.
+std::unique_ptr<Socket> open_unix(const std::string& path, Clock::time_point deadline) {
+    const auto unreachable = [&](const std::string& why) { return DbError(ErrorCode::Connection, "cannot reach the database at " + path + ": " + why); };
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (path.empty() || path.size() >= sizeof address.sun_path) {
+        throw unreachable("the path is not one a Unix domain socket can have");
+    }
+    std::memcpy(address.sun_path, path.data(), path.size());
+    auto sock = std::make_unique<Socket>(::socket(AF_UNIX, SOCK_STREAM, 0));
+    if (sock->fd() < 0) {
+        throw unreachable(os_error(errno));
+    }
+    const int flags = ::fcntl(sock->fd(), F_GETFL);
+    if (flags < 0 || ::fcntl(sock->fd(), F_SETFL, flags | O_NONBLOCK) < 0 || ::fcntl(sock->fd(), F_SETFD, FD_CLOEXEC) < 0) {
+        throw unreachable(os_error(errno));
+    }
+#ifdef SO_NOSIGPIPE
+    const int no_sigpipe = 1;
+    ::setsockopt(sock->fd(), SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+#endif
+    if (::connect(sock->fd(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0) {
+        // A listener whose queue is full answers EAGAIN on Linux, where a
+        // TCP connect would wait: wait here the same way.
+        if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
+            throw unreachable(os_error(errno));
+        }
+        if (!wait_for(sock->fd(), POLLOUT, deadline)) {
+            throw DbError(ErrorCode::Connection, "timed out connecting to the database at " + path);
+        }
+        int error = 0;
+        socklen_t len = sizeof error;
+        if (::getsockopt(sock->fd(), SOL_SOCKET, SO_ERROR, &error, &len) != 0) {
+            error = errno;
+        }
+        if (error != 0) {
+            throw unreachable(os_error(error));
+        }
+    }
+    return sock;
 }
 
 }  // namespace
@@ -333,8 +377,14 @@ public:
     explicit TlsContext(SSL_CTX* ctx) noexcept : ctx(ctx) {}
     TlsContext(const TlsContext&) = delete;
     TlsContext& operator=(const TlsContext&) = delete;
-    ~TlsContext() { SSL_CTX_free(ctx); }
+    ~TlsContext() {
+        SSL_CTX_free(ctx);
+        X509_free(pinned);
+    }
     SSL_CTX* ctx;
+    /// For `Tls::cert`: the certificate the server must present, byte
+    /// for byte.
+    X509* pinned = nullptr;
 };
 
 }  // namespace detail
@@ -547,6 +597,33 @@ private:
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl_{nullptr, &SSL_free};
 };
 
+/// The DER encoding of a certificate; empty if it has none.
+std::vector<unsigned char> der_of(X509* certificate) {
+    const int len = i2d_X509(certificate, nullptr);
+    if (len <= 0) {
+        return {};
+    }
+    std::vector<unsigned char> out(static_cast<std::size_t>(len));
+    unsigned char* at = out.data();
+    i2d_X509(certificate, &at);
+    return out;
+}
+
+/// In place of OpenSSL's verification, for `Tls::cert`: the server's
+/// certificate must be the one given, byte for byte. Nobody's signature
+/// on it, its names and its dates are not looked at. That the server
+/// holds its key is still proved, by the handshake's own signature,
+/// which OpenSSL checks against the certificate whatever is said here.
+int exactly(X509_STORE_CTX* store, void* pinned) {
+    X509* presented = X509_STORE_CTX_get0_cert(store);
+    if (presented != nullptr && der_of(presented) == der_of(static_cast<X509*>(pinned))) {
+        X509_STORE_CTX_set_error(store, X509_V_OK);
+        return 1;
+    }
+    X509_STORE_CTX_set_error(store, X509_V_ERR_APPLICATION_VERIFICATION);
+    return 0;
+}
+
 }  // namespace
 
 bool built_with_tls() noexcept {
@@ -554,7 +631,11 @@ bool built_with_tls() noexcept {
 }
 
 std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
-    const std::string where = tls.ca ? *tls.ca + ": " : "";
+    if (tls.ca && tls.cert) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: give one of a file of authorities (ca) and the server's certificate (cert), not both");
+    }
+    const std::optional<std::string>& file = tls.cert ? tls.cert : tls.ca;
+    const std::string where = file ? *file + ": " : "";
     const auto refused = [&](const std::string& fallback) { return DbError(ErrorCode::Connection, "TLS cannot be set up: " + where + openssl_error(fallback)); };
     ERR_clear_error();
     // This kind of context verifies the certificate and its name, and
@@ -563,11 +644,25 @@ std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
     if (ctx == nullptr) {
         throw refused("out of memory");
     }
-    auto context = std::make_shared<const detail::TlsContext>(ctx);
+    auto context = std::make_shared<detail::TlsContext>(ctx);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
     // The server speaks TLS 1.3 and nothing older.
     if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1) {
         throw refused("TLS 1.3 is not available");
+    }
+    if (tls.cert) {
+        std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(tls.cert->c_str(), "r"), &BIO_free);
+        if (!in) {
+            throw refused("the file cannot be read");
+        }
+        X509* pinned = PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr);
+        if (pinned == nullptr) {
+            ERR_clear_error();
+            throw DbError(ErrorCode::Connection, "TLS cannot be set up: " + *tls.cert + " holds no certificate");
+        }
+        context->pinned = pinned;
+        SSL_CTX_set_cert_verify_callback(ctx, exactly, pinned);
+        return context;
     }
     const int loaded = tls.ca ? SSL_CTX_load_verify_locations(ctx, tls.ca->c_str(), nullptr) : SSL_CTX_set_default_verify_paths(ctx);
     if (loaded != 1) {
@@ -601,6 +696,12 @@ namespace {
 std::unique_ptr<detail::Link> open_link(const Config& config, std::shared_ptr<const detail::TlsContext> context, const Connector* connector) {
     if (connector != nullptr && *connector) {
         return std::make_unique<TransportLink>((*connector)());
+    }
+    if (config.socket) {
+        if (config.tls) {
+            throw DbError(ErrorCode::InvalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both");
+        }
+        return std::make_unique<PlainLink>(open_unix(*config.socket, after(config.connect_timeout)));
     }
     const std::string where = config.host + ":" + std::to_string(config.port);
     std::string host = config.host;
@@ -681,6 +782,8 @@ bool Conn::encrypted() const noexcept {
 }
 
 void Conn::send(const codec::Request& request, std::optional<Clock::time_point> deadline) {
+    // Until the frame is on its way, nothing of the request has left.
+    unsent_ = true;
     Bytes payload = codec::encode_request(request, statement_timeout_ms_);
     if (payload.size() > codec::MAX_FRAME) {
         throw DbError(ErrorCode::InvalidRequest,
@@ -691,6 +794,7 @@ void Conn::send(const codec::Request& request, std::optional<Clock::time_point> 
         // the next answer read would be that one.
         throw lost("an earlier request on this connection was abandoned before its answer was read");
     }
+    unsent_ = false;
     broken_ = true;
     Bytes frame;
     frame.reserve(4 + payload.size());
@@ -732,8 +836,7 @@ void Conn::settle(const DbError& answered) {
     }
 }
 
-codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
-    send(request, deadline);
+codec::Response Conn::answer(Clock::time_point deadline) {
     std::optional<codec::RowSet> merged;
     for (;;) {
         codec::Response response = receive(deadline);
@@ -750,20 +853,171 @@ codec::Response Conn::exchange(const codec::Request& request, Clock::time_point 
             if (rows->more) {
                 continue;
             }
-            settle();
             return codec::response::Rows{std::move(*merged), false};
         }
         if (auto* error = std::get_if<codec::response::Error>(&response)) {
             settle(error->error);
             throw error->error;
         }
-        settle();
         return response;
     }
 }
 
+codec::Response Conn::exchange(const codec::Request& request, Clock::time_point deadline) {
+    send(request, deadline);
+    codec::Response response = answer(deadline);
+    settle();
+    return response;
+}
+
+std::vector<codec::Response> Conn::exchange_batch(const codec::Request& request, std::size_t statements, Clock::time_point deadline) {
+    send(request, deadline);
+    std::vector<codec::Response> answers;
+    answers.reserve(statements);
+    // A batch that failed is answered with its error and nothing else,
+    // which `answer` throws.
+    for (std::size_t i = 0; i < statements; ++i) {
+        answers.push_back(answer(deadline));
+    }
+    settle();
+    return answers;
+}
+
+namespace {
+
+/// How many statements a connection remembers having sent the server to
+/// keep before it forgets them all and sends each again when next used.
+/// The server keeps 256, and says so when asked for one it let go.
+constexpr std::size_t REMEMBERED_STATEMENTS = 4 * 256;
+
+/// Calls `f` with each prepared statement a request holds: itself, a
+/// transaction's first statement, an explained one, the statements of a
+/// batch.
+template <class F>
+void each_prepared(const codec::Request& request, F&& f) {
+    if (const auto* prepared = std::get_if<codec::request::Prepared>(&request)) {
+        f(*prepared);
+    } else if (const auto* begin = std::get_if<codec::request::BeginWith>(&request)) {
+        if (begin->statement) each_prepared(begin->statement->request, f);
+    } else if (const auto* explain = std::get_if<codec::request::Explain>(&request)) {
+        if (explain->statement) each_prepared(explain->statement->request, f);
+    } else if (const auto* batch = std::get_if<codec::request::Batch>(&request)) {
+        for (const codec::request::BatchItem& item : batch->items) {
+            if (item.statement) each_prepared(item.statement->request, f);
+        }
+    }
+}
+
+/// The request with the statement of each prepared one that `kept` names
+/// taken out; none if it holds no such statement.
+std::optional<codec::Request> without(const codec::Request& request, const std::unordered_set<std::uint64_t>& kept) {
+    namespace rq = codec::request;
+    if (const auto* prepared = std::get_if<rq::Prepared>(&request)) {
+        if (!prepared->statement || kept.count(prepared->id) == 0) return std::nullopt;
+        rq::Prepared named = *prepared;
+        named.statement = nullptr;
+        return codec::Request(std::move(named));
+    }
+    if (const auto* begin = std::get_if<rq::BeginWith>(&request)) {
+        if (!begin->statement) return std::nullopt;
+        std::optional<codec::Request> inner = without(begin->statement->request, kept);
+        if (!inner) return std::nullopt;
+        return codec::Request(rq::BeginWith{begin->kind, begin->lock_wait_ms, codec::boxed(std::move(*inner))});
+    }
+    if (const auto* explain = std::get_if<rq::Explain>(&request)) {
+        if (!explain->statement) return std::nullopt;
+        std::optional<codec::Request> inner = without(explain->statement->request, kept);
+        if (!inner) return std::nullopt;
+        return codec::Request(rq::Explain{codec::boxed(std::move(*inner))});
+    }
+    if (const auto* batch = std::get_if<rq::Batch>(&request)) {
+        rq::Batch out;
+        bool changed = false;
+        for (const rq::BatchItem& item : batch->items) {
+            std::optional<codec::Request> inner = item.statement ? without(item.statement->request, kept) : std::nullopt;
+            if (inner) {
+                out.items.push_back(rq::BatchItem{codec::boxed(std::move(*inner)), item.expect});
+                changed = true;
+            } else {
+                out.items.push_back(item);
+            }
+        }
+        if (!changed) return std::nullopt;
+        return codec::Request(std::move(out));
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<codec::Request> Conn::hold_back(const codec::Request& request) const {
+    if (kept_.empty()) return std::nullopt;
+    return without(request, kept_);
+}
+
+void Conn::give_back(const codec::Request& request) {
+    each_prepared(request, [&](const codec::request::Prepared& prepared) {
+        if (prepared.statement) kept_.erase(prepared.id);
+    });
+}
+
+void Conn::note_kept(const codec::Request& request, const DbError* error) {
+    // A request refused as it stood, before its statements were looked
+    // at, proves nothing.
+    if (error != nullptr) {
+        switch (error->code()) {
+            case ErrorCode::Connection:
+            case ErrorCode::InvalidRequest:
+            case ErrorCode::NotPrepared:
+            case ErrorCode::Unavailable:
+                return;
+            default:
+                break;
+        }
+    }
+    each_prepared(request, [&](const codec::request::Prepared& prepared) {
+        if (!prepared.statement) return;
+        if (kept_.size() >= REMEMBERED_STATEMENTS) kept_.clear();
+        kept_.insert(prepared.id);
+    });
+}
+
+template <class Answer, class Run>
+Answer Conn::kept_statements(const codec::Request& request, Run run) {
+    const std::optional<codec::Request> held = hold_back(request);
+    // What was sent last: what the server kept, if anything, is what it
+    // was sent. A statement held back was kept already.
+    const codec::Request* sent = held ? &*held : &request;
+    try {
+        Answer answer = [&] {
+            if (held) {
+                try {
+                    return run(*held);
+                } catch (const DbError& e) {
+                    if (e.code() != ErrorCode::NotPrepared) throw;
+                }
+                // The server keeps fewer statements than this connection
+                // thought: it is sent them again.
+                give_back(request);
+                sent = &request;
+            }
+            return run(request);
+        }();
+        note_kept(*sent, nullptr);
+        return answer;
+    } catch (const DbError& e) {
+        note_kept(*sent, &e);
+        throw;
+    }
+}
+
 codec::Response Conn::call(const codec::Request& request) {
-    return exchange(request, after(patience_));
+    return kept_statements<codec::Response>(request, [&](const codec::Request& sent) { return exchange(sent, after(patience_)); });
+}
+
+std::vector<codec::Response> Conn::call_batch(const codec::Request& request, std::size_t statements) {
+    return kept_statements<std::vector<codec::Response>>(request,
+                                                          [&](const codec::Request& sent) { return exchange_batch(sent, statements, after(patience_)); });
 }
 
 bool Conn::begin_serial(milliseconds lock_wait) {

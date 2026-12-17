@@ -78,16 +78,9 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   greeting with `ProtocolMismatch`, which the connection throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `serial(work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `exclusive` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `keep_start(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
+- `serial(work)` begins a serial transaction on a directory held in the
+  application's process, and is `exclusive` over a server
+  (`docs/CLIENT.md`).
 - **Calls block.** A `Client` may be shared between threads, and copied:
   the copies share one pool of connections (8 by default, `?pool=n` in
   the URL), whose idle connections are closed when the last copy is
@@ -95,10 +88,7 @@ rest; `ast.hpp` holds what the builders build, as plain data.
 - **Times are `std::chrono`:** a `Config`'s timeouts are milliseconds;
   in a URL they are seconds, as in every client (`?statement_timeout=2.5`).
 - **A transaction is rolled back when it is destroyed open**, so one
-  that an exception leaves is undone. `db.transaction(work)` is the one
-  that runs `work` again after a conflict, as in the Rust client: twice
-  beside other writers, then as the database's only writer. A lock is
-  held by its guard.
+  that an exception leaves is undone. A lock is held by its guard.
 
 ```cpp
 {
@@ -115,6 +105,80 @@ rest; `ast.hpp` holds what the builders build, as plain data.
 `Client` and `Transaction` both derive from `Db`, which has the
 statements, so a function that only reads and writes takes a `Db&` and
 works inside a transaction or outside one.
+
+## Transactions
+
+`db.transaction(work)` runs `work` beside the other writers and commits;
+if a commit made meanwhile changed what it read, it runs `work` again,
+up to `optimistic_runs` times in all (2 by default; `Config::optimistic_runs`,
+`?optimistic_runs=n` in the URL), then once more as the database's only
+writer, where it cannot conflict. `optimistic_runs=0` runs every
+transaction as the only writer. Where conflicts are the rule, as in the
+Rust client, a transaction that conflicts goes to the write lock without
+a second run beside the others, and only one in eight is run beside them
+first, until those commit again: the client counts, per pool, how its
+first runs end. Only a conflict runs `work` again; any other error, the
+work's own included, is thrown once.
+
+`transaction`, `exclusive(work)` and `read(work)` begin on the server
+with their first statement, in one request (`BeginWith`): a transaction
+that sends nothing sends nothing at all, a reading one sees the database
+as of its first statement, and an exclusive one waits for the write lock
+then. A statement that could not be sent (a value refused as it was
+encoded) begins nothing, and the next one begins the transaction.
+`begin()`, `begin_optimistic()` and `begin_read()` begin it there and
+then.
+
+## Prepared statements
+
+A statement run often is prepared once, with `param(n)` where its values
+go, and run with the values in order:
+
+```cpp
+Prepared by_token(Query::table("sessions").key({param(0)}));
+std::optional<Row> session = db.execute(by_token, {token_hash}).opt();
+Prepared pay(Update::table("accounts").key({param(0)}).set("balance", col("balance") - param(1)));
+db.transaction([&](Transaction& tx) { tx.execute(pay, {account, amount}); });
+```
+
+Each connection sends the statement once and names it by its number
+after that; a statement the server has let go of (it keeps 256 per
+connection) is sent again by itself. `Prepared` is made from a `Query`,
+`Insert`, `Update` or `Delete`, and may be kept and shared between
+threads. `param(n)` takes 0 to 4294967295; another number throws
+`std::out_of_range`.
+
+## Batches
+
+A batch is statements run as one transaction in one request: all take
+effect or none does, nothing else is written between them, and they are
+on disk when `batch` returns, with one `Rows` for each statement. It
+runs once, as the database's only writer, and is for statements that
+need nothing from each other's answers. `expect(n)` says how many rows
+the statement added last must affect (a query: return); any other number
+stops the batch with `ErrorCode::Unmet`, and nothing of it takes effect:
+
+```cpp
+std::vector<Rows> done = db.batch(Batch()
+    .add(Update::table("accounts").key({from}).set("balance", col("balance") - 30).filter(col("balance").ge(30)))
+    .expect(1)
+    .add(Update::table("accounts").key({to}).set("balance", col("balance") + 30))
+    .add(Insert::into("transfers").set("from", from).set("to", to).set("amount", 30)));
+```
+
+A failed statement's error, or `Unmet`, names it by its place in the
+batch, from 1. A batch of no statements sends nothing and returns no
+results; `expect` with a negative number throws `std::out_of_range`.
+
+## Explain
+
+`db.explain(query)` runs a query for what it read in place of its rows:
+`Explained` has `index_entries`, `rows_read`, `rows_returned`, `took`
+(`std::chrono::microseconds`) and `way`, the way into each table, as
+`"mails" by index "mails_user_date"` or `"mails" by the whole table,
+chosen`. `explain_prepared(prepared, values)` explains a prepared query.
+A query that is meant to read every row says so with `whole()`, and
+`way` then shows it as its own way in and not as one chosen.
 
 ## Summary indexes
 
@@ -205,16 +269,17 @@ Client::connect("database://shop:secret@database.example.com?tls=on");
 | `tls=on` | `Tls{}` | TLS, the server verified against the system's certificate authorities |
 | `tls_ca=<file>` | `Tls{ca}` | verified against the authorities in that PEM file, and no other |
 | `tls_name=<name>` | `Tls{std::nullopt, name}` | the name or address the certificate must be for, where that is not the host |
+| `tls_cert=<file>` | `Tls{std::nullopt, std::nullopt, file}` | the server must present exactly the first certificate in that PEM file; no authority is asked, and its name and dates are not looked at |
 | `tls=off` | `std::nullopt` | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
+`tls=off` beside any of them is an invalid URL, as are `tls_ca` and
+`tls_cert` together (a `Tls` with both is refused when it connects). A client that asks for TLS always verifies the
 certificate and the name it is for: there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
 `DbError` of code `Connection` before the password is sent. Only
-TLS 1.3 is spoken. The Rust client's `tls_cert`, which takes one exact
-certificate for the server's, is not here.
+TLS 1.3 is spoken.
 
 TLS is OpenSSL's, 1.1.1 or later. The CMake option `HOIE_DATABASE_TLS`
 is on wherever OpenSSL is found; built without it
@@ -222,6 +287,15 @@ is on wherever OpenSSL is found; built without it
 system's, and a connection that asks for TLS is refused with a
 `DbError` of code `Connection` that says so, never made in the clear.
 `built_with_tls()` tells which build an application has.
+
+## A Unix domain socket
+
+On the server's own machine a client can connect over the socket the
+server was started with (`DATABASE_SOCKET`): `?socket=/run/database.sock`
+in the URL, or `Config::socket`. The host and port are then not used.
+Nothing on a socket is encrypted, so a socket and TLS together are
+refused: an invalid URL, or a `DbError` of code `InvalidRequest` from a
+`Config`.
 
 ## Errors
 
@@ -259,6 +333,27 @@ all but `checkpoint`, `check`, `stats` and a dump of the connection's
 own database need the administrator's password
 (`Client::connect("database://<admin password>@host")`).
 
+On a server with an archive (`DATABASE_ARCHIVE`, `docs/OPERATIONS.md`),
+`base(databases)` writes a base of each to it, `archive(history,
+commits)` reports what it holds, with each commit's position when
+`commits` is set, and `recover(from, to, target, replace, password)`
+makes `target` what `from` held at the `Moment` `to`:
+`Moment::end()`, `Moment::time(timestamp)` or
+`Moment::position(generation, offset)` as `archive` lists it.
+
+`hold(name)` holds a database for a move: it takes no write while the
+returned `Held` lasts, and reads go on; `Held::drop_database()` drops it
+on the connection that holds it, and `release()` or its destruction lets
+it go. `move_database(source, destination, name)` moves a database from
+one server's administrator client to another's with everything it
+holds, its roles included, and returns the bytes it copied; the
+database takes no write from when the move begins, and a move that
+fails leaves it where it was. On a server of a cluster
+(`docs/OPERATIONS.md`, "A cluster"), `attach(name, force)` asks it to
+have the database and `detach(name)` to let it go to the cluster's
+archive. `hold`, and so `move_database`, need a server built with its
+`cluster` feature.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -277,10 +372,25 @@ throws `DbError` with the same code, and a message that names the role
 and the table: `role "reader" may not read table "orders"`. A revoke
 binds the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+Roles are made and granted on a client of the database's own password,
+with `db.roles()`:
+
+```cpp
+db.roles().create("reader", "<role password>");
+db.roles().grant("reader", Rights::READ, "orders");
+db.roles().grant_everywhere("reader", Rights::READ | Rights::INSERT);   // every table, later ones too
+db.roles().revoke("reader", Rights::INSERT, "orders");
+std::vector<RoleRights> rights = db.roles().list();   // role, table (none: every table), rights
+db.roles().drop("reader");
+```
+
+`Rights` are `READ`, `INSERT`, `UPDATE`, `DELETE` and `SCHEMA`, with
+`WRITE` for the middle three and `ALL`, combined with `|`;
+`Rights::parse("read, insert")` reads them from their names. A right a
+role holds on every table is taken with `revoke_everywhere`: `revoke`
+on one table refuses it with `InvalidRequest`, having changed nothing.
+`create_if_not_exists`, `drop_if_exists` and `set_password` are there
+too.
 
 ## In the application's process
 
@@ -305,7 +415,7 @@ functions.
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS and a cluster of it
 cmake -S clients/cpp -B clients/cpp/build -DHOIE_DATABASE_WERROR=ON
 cmake --build clients/cpp/build
 ctest --test-dir clients/cpp/build --output-on-failure
@@ -326,12 +436,19 @@ has no server to run against is reported as skipped.
   makes it on a server, describes it back as sent, and reads its totals
   after inserts, updates and deletes.
 - `tests/values.cpp`: values, URLs and rows, without a server.
+- `tests/transport.cpp`: what a connection sends, seen by a server played
+  by a `Transport`: when a prepared statement goes with its text and
+  when by its number, and that a transaction's beginning goes with its
+  first statement that is sent, and not otherwise.
 - `tests/integration.cpp`: every kind of request against a real server,
-  in the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role (the roles
-  themselves are made with the server binary's `database role`
-  commands). Skipped if no server binary is found; `DATABASE_BIN` names
-  one, and a test fails if it names one that is not there. With
+  in the clear, under TLS with the certificates of
+  `protocol/fixtures/tls` and over a Unix domain socket; connecting as a
+  role; the archive, holds, moves and two servers of a cluster.
+  Skipped if no server binary is found; `DATABASE_BIN` names
+  one, and a test fails if it names one that is not there. The tests of
+  holds, moves and clusters are skipped when the binary was built
+  without `cluster`, and fail then with `DATABASE_TEST_CLUSTER` set, as
+  CI sets it. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by `bindings/cpp`, but for those about what only
   a server has; CTest runs it so as `integration_embedded` when the

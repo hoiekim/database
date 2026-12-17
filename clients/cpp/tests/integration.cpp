@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <limits>
 #include <mutex>
 #include <regex>
@@ -1044,15 +1045,15 @@ TEST(check_checkpoint_stats_dump_and_restore) {
 namespace {
 /// A database with users and orders, and a role `reader` that may read
 /// users.
-struct Roles : Case {
+struct RoleCase : Case {
     harness::Server& server;
 
-    Roles() : server(static_cast<harness::Server&>(place)) {
+    RoleCase() : server(static_cast<harness::Server&>(place)) {
         db.create_table(users());
         db.create_table(orders());
         db.insert(Insert::into("users").set("name", "ann"));
-        server.role({"create", name, "reader"}, "reader-password");
-        server.role({"grant", name, "reader", "read", "users"});
+        db.roles().create("reader", "reader-password");
+        db.roles().grant("reader", Rights::READ, "users");
     }
 
     Config config(std::optional<std::string> role, const std::string& password) const {
@@ -1066,7 +1067,7 @@ struct Roles : Case {
 
 TEST(a_role_does_what_it_was_granted_and_nothing_else) {
     harness::shared_server();
-    Roles c;
+    RoleCase c;
     // The role is named in the greeting's database, which this client's
     // protocol version has like every other.
     Client reader = Client::connect(c.config("reader", "reader-password"));
@@ -1099,7 +1100,7 @@ TEST(a_role_does_what_it_was_granted_and_nothing_else) {
 
 TEST(a_role_connects_with_its_own_password_and_no_other) {
     harness::shared_server();
-    Roles c;
+    RoleCase c;
     Client::connect(c.config("reader", "reader-password")).close();
     CODE(AccessDenied, Client::connect(c.config("reader", "not-the-password")));
     CODE(AccessDenied, Client::connect(c.config("reader", PASSWORD)));
@@ -1108,23 +1109,491 @@ TEST(a_role_connects_with_its_own_password_and_no_other) {
     // The role's password is not the database's.
     CODE(AccessDenied, Client::connect(c.config(std::nullopt, "reader-password")));
     // A role that was dropped connects no more.
-    c.server.role({"drop", c.name, "reader"});
+    c.db.roles().drop("reader");
     CODE(AccessDenied, Client::connect(c.config("reader", "reader-password")));
 }
 
 TEST(a_revoke_binds_the_next_statement_of_a_role_already_connected) {
     harness::shared_server();
-    Roles c;
+    RoleCase c;
     Client reader = Client::connect(c.config("reader", "reader-password"));
     CHECK_EQ(reader.query(Query::table("users")).size(), std::size_t{1});
-    // The revoke is answered when the command returns, and the read that
-    // begins after it goes over the connection made before it.
-    c.server.role({"revoke", c.name, "reader", "read", "users"});
+    // The revoke is answered when it is done, and the read that begins
+    // after it goes over the connection made before it.
+    c.db.roles().revoke("reader", Rights::READ, "users");
     DbError refused = CODE(AccessDenied, reader.query(Query::table("users")));
     CHECK(contains(refused.message(), "role \"reader\""));
-    c.server.role({"grant", c.name, "reader", "read"});
+    c.db.roles().grant_everywhere("reader", Rights::READ);
     CHECK_EQ(reader.query(Query::table("users")).size(), std::size_t{1});
     CHECK_EQ(reader.query(Query::table("orders")).size(), std::size_t{0});
+}
+
+// ------------------------------------------------------ prepared statements
+
+TEST(a_prepared_statement_runs_with_the_values_it_is_given) {
+    Transactions c;
+    Client& db = c.db;
+    Prepared by_id(Query::table("accounts").key({param(0)}).columns({"balance"}));
+    CHECK_EQ(db.execute(by_id, {1}).column("balance"), ints({100}));
+    CHECK_EQ(db.execute(by_id, {3}).size(), std::size_t{0});
+    Prepared open(Insert::into("accounts").set("id", param(0)).set("balance", param(1)));
+    CHECK_EQ(db.execute(open, {3, 30}).affected(), std::uint64_t{1});
+    Prepared pay(Update::table("accounts").key({param(0)}).set("balance", col("balance") - param(1)));
+    db.transaction([&](Transaction& tx) {
+        tx.execute(pay, {1, 10});
+        tx.execute(pay, {3, 10});
+        CHECK_EQ(tx.execute(by_id, {3}).column("balance"), ints({20}));
+    });
+    CHECK_EQ(balance(db, 1), std::int64_t{90});
+    CHECK_EQ(balance(db, 3), std::int64_t{20});
+    Prepared close(Delete::from("accounts").key({param(0)}));
+    CHECK_EQ(db.execute(close, {3}).affected(), std::uint64_t{1});
+    // A value is checked where it is used, as one written in would be;
+    // a parameter no value was given for is refused.
+    CODE(UniqueViolation, db.execute(open, {1, 0}));
+    CODE(InvalidRequest, db.execute(by_id));
+    CHECK_THROWS(std::out_of_range, param(-1));
+    CHECK_THROWS(std::out_of_range, param(std::int64_t{1} << 32));
+}
+
+TEST(a_connection_sends_a_statement_once_and_names_it_by_its_number_after) {
+    harness::Server& server = harness::shared_server();
+    Transactions c;
+    namespace rq = codec::request;
+    auto count = [](const codec::Response& r) { return std::get<codec::response::Rows>(r).rows.rows.size(); };
+    const rq::Prepared every{1, codec::boxed(rq::Query{Query::table("accounts").spec()}), {}};
+    const rq::Prepared nothing{1, codec::boxed(rq::Query{Query::table("nothing").spec()}), {}};
+    Conn conn(server.config(c.name));
+    CHECK_EQ(count(conn.call(every)), std::size_t{2});
+    // Number 1 is kept, so its statement is not sent again: here the
+    // server runs the one it kept, which reads a table that is there.
+    CHECK_EQ(count(conn.call(nothing)), std::size_t{2});
+    // A connection that kept nothing is sent the statement.
+    Conn fresh(server.config(c.name));
+    CODE(NotFound, fresh.call(nothing));
+    CODE(NotPrepared, fresh.call(rq::Prepared{77, nullptr, {}}));
+}
+
+TEST(a_statement_the_server_let_go_of_is_sent_again) {
+    Transactions c;
+    harness::Settings one;
+    one.pool_size = 1;
+    Client db = c.place.client(c.name, one);
+    Prepared first(Query::table("accounts").key({param(0)}));
+    // More statements than a connection keeps, used after `first`: the
+    // server lets go of `first`, and the client finds out when it next
+    // names it.
+    auto crowd = [&] {
+        for (std::int64_t n = 1; n <= 300; ++n) db.execute(Prepared(Query::table("accounts").key({param(0)}).limit(n)), {1});
+    };
+    CHECK_EQ(db.execute(first, {1}).size(), std::size_t{1});
+    crowd();
+    CHECK_EQ(db.execute(first, {1}).size(), std::size_t{1});
+    crowd();
+    CHECK_EQ(db.batch(Batch().add_prepared(first, {2})).at(0).size(), std::size_t{1});
+    crowd();
+    CHECK_EQ(db.read([&](Transaction& tx) { return tx.execute(first, {2}).size(); }), std::size_t{1});
+    crowd();
+    CHECK_EQ(db.explain_prepared(first, {2}).rows_returned, std::uint64_t{1});
+}
+
+// ------------------------------------------- transactions begun with a statement
+
+namespace {
+/// Whether a writer could begin now: one that waits a tenth of a second
+/// for the write lock begins, and is rolled back.
+struct Probe {
+    Client client;
+    explicit Probe(harness::Place& place, const std::string& name) : client(place.client(name, hurried())) {}
+
+    static harness::Settings hurried() {
+        harness::Settings s;
+        s.lock_wait = std::chrono::milliseconds(100);
+        return s;
+    }
+
+    bool free() {
+        try {
+            client.begin().rollback();
+            return true;
+        } catch (const DbError& e) {
+            if (e.code() != ErrorCode::LockTimeout) throw;
+            return false;
+        }
+    }
+};
+}  // namespace
+
+TEST(a_transaction_run_by_the_client_begins_with_its_first_statement) {
+    Transactions c;
+    Client& db = c.db;
+    Probe probe(c.place, c.name);
+    db.exclusive([&](Transaction& tx) {
+        CHECK(probe.free());
+        balance(tx, 1);
+        CHECK(!probe.free());
+        tx.update(set_balance(1, 5));
+    });
+    CHECK(probe.free());
+    // A statement that could not be sent begins nothing: the next does.
+    db.exclusive([&](Transaction& tx) {
+        CHECK_THROWS(std::out_of_range, tx.query(Query::table("accounts").offset(-1)));
+        CHECK(probe.free());
+        tx.update(set_balance(2, 6));
+        CHECK(!probe.free());
+    });
+    CHECK_EQ(balance(db, 1), std::int64_t{5});
+    CHECK_EQ(balance(db, 2), std::int64_t{6});
+    // A reading transaction sees the moment of its first statement.
+    db.read([&](Transaction& tx) {
+        db.update(set_balance(1, 7));
+        CHECK_EQ(balance(tx, 1), std::int64_t{7});
+        db.update(set_balance(1, 8));
+        CHECK_EQ(balance(tx, 1), std::int64_t{7});
+        return 0;
+    });
+    // A first statement that ran and failed leaves the transaction as any
+    // failed statement does.
+    CODE(TransactionAborted, db.exclusive([&](Transaction& tx) {
+        CODE(NotFound, tx.query(Query::table("nothing")));
+        CODE(TransactionAborted, balance(tx, 1));
+    }));
+    // One that could not begin leaves a transaction that runs nothing,
+    // whose commit answers why.
+    Transaction holder = probe.client.begin();
+    Client waiting = c.place.client(c.name, Probe::hurried());
+    CODE(LockTimeout, waiting.exclusive([&](Transaction& tx) {
+        CODE(LockTimeout, tx.update(set_balance(1, 0)));
+        CODE(TransactionAborted, balance(tx, 2));
+    }));
+    holder.rollback();
+    CHECK_EQ(balance(db, 1), std::int64_t{8});
+    // Explained, a first statement begins it too.
+    CHECK_EQ(db.read([&](Transaction& tx) { return tx.explain(Query::table("accounts").key({1})).rows_returned; }), std::uint64_t{1});
+}
+
+namespace {
+/// Runs `db.transaction` once, and gives each run it made: `o` beside the
+/// other writers, `e` as the only one. A run beside the others conflicts,
+/// made to by another writer's commit, unless `commits`.
+std::string runs_of(Client& db, Probe& probe, bool commits) {
+    std::string runs;
+    db.transaction([&](Transaction& tx) {
+        balance(tx, 1);
+        std::unique_ptr<Transaction> other;
+        try {
+            other = std::make_unique<Transaction>(probe.client.begin());
+        } catch (const DbError& e) {
+            if (e.code() != ErrorCode::LockTimeout) throw;
+        }
+        runs += other ? 'o' : 'e';
+        if (other) {
+            if (!commits) other->update(set_balance(1, col("balance") + 1));
+            other->commit();
+        }
+        tx.update(set_balance(2, col("balance") + 1));
+    });
+    return runs;
+}
+}  // namespace
+
+TEST(a_client_where_conflicts_are_the_rule_goes_straight_to_the_write_lock) {
+    Transactions c;
+    Probe probe(c.place, c.name);
+    // A client of its own, whose count of conflicts begins at none.
+    Client db = c.place.client(c.name);
+    // Each first run that conflicts counts two, and from eight on the
+    // client is contended: a conflicted transaction is not run beside the
+    // others a second time.
+    for (int n = 0; n < 3; ++n) CHECK_EQ(runs_of(db, probe, false), "ooe");
+    CHECK_EQ(runs_of(db, probe, false), "oe");
+    // Contended, one transaction in eight is still run beside the others
+    // first, and the rest go straight to the write lock.
+    CHECK_EQ(runs_of(db, probe, false), "oe");
+    for (int n = 0; n < 7; ++n) CHECK_EQ(runs_of(db, probe, false), "e");
+    // That one commits, and counts for the eight: the client is no longer
+    // contended, and a conflicted transaction is run beside the others
+    // twice again.
+    CHECK_EQ(runs_of(db, probe, true), "o");
+    CHECK_EQ(runs_of(db, probe, false), "ooe");
+}
+
+TEST(optimistic_runs_says_how_many_runs_are_made_beside_the_others) {
+    harness::Server& server = harness::shared_server();
+    Transactions c;
+    Probe probe(c.place, c.name);
+    for (std::size_t n : {0, 1, 2, 3}) {
+        Config config = server.config(c.name);
+        config.optimistic_runs = n;
+        Client db = Client::connect(config);
+        CHECK_EQ(runs_of(db, probe, false), std::string(n, 'o') + "e");
+    }
+    Client by_url = Client::connect("database://" + c.name + ":" + PASSWORD + "@127.0.0.1:" + std::to_string(server.port()) + "?optimistic_runs=1");
+    CHECK_EQ(by_url.config().optimistic_runs, std::size_t{1});
+    CHECK_EQ(runs_of(by_url, probe, false), "oe");
+}
+
+// ------------------------------------------------------------------ batches
+
+TEST(a_batch_runs_whole_or_not_at_all) {
+    Transactions c;
+    Client& db = c.db;
+    Prepared by_id(Query::table("accounts").key({param(0)}));
+    std::vector<Rows> results = db.batch(Batch()
+                                             .add(set_balance(1, col("balance") - 30).filter(col("balance").ge(30)))
+                                             .expect(1)
+                                             .add(set_balance(2, col("balance") + 30))
+                                             .expect(1)
+                                             .add(Insert::into("accounts").set("id", 3).set("balance", 0).returning({"id"}))
+                                             .add_prepared(by_id, {1})
+                                             .add(Query::table("accounts"))
+                                             .add(Delete::from("accounts").key({3})));
+    CHECK_EQ(results.size(), std::size_t{6});
+    CHECK_EQ(results[0].affected(), std::uint64_t{1});
+    CHECK_EQ(results[2].column("id"), ints({3}));
+    CHECK_EQ(results[3].column("balance"), ints({70}));
+    CHECK_EQ(results[4].size(), std::size_t{3});
+    CHECK_EQ(results[5].affected(), std::uint64_t{1});
+    CHECK_EQ(balance(db, 2), std::int64_t{130});
+
+    // A statement that does not affect as many rows as expected stops the
+    // batch, and nothing of it takes effect.
+    DbError unmet = CODE(Unmet, db.batch(Batch().add(set_balance(2, 0)).add(set_balance(1, col("balance") - 100).filter(col("balance").ge(100))).expect(1)));
+    CHECK(contains(unmet.message(), "2"));
+    CHECK_EQ(balance(db, 2), std::int64_t{130});
+    // Nor does a statement's own failure.
+    DbError failed = CODE(UniqueViolation, db.batch(Batch().add(set_balance(2, 0)).add(Insert::into("accounts").set("id", 1).set("balance", 0))));
+    CHECK(contains(failed.message(), "2"));
+    CHECK_EQ(balance(db, 2), std::int64_t{130});
+    // A query's expect is the rows it returns.
+    CODE(Unmet, db.batch(Batch().add(Query::table("accounts")).expect(1)));
+    CHECK_EQ(db.batch(Batch().add(Query::table("accounts")).expect(2)).at(0).size(), std::size_t{2});
+    // A batch of nothing sends nothing.
+    CHECK(Client::lazy("database://a:b@127.0.0.1:1").batch(Batch()).empty());
+    CHECK_THROWS(std::out_of_range, Batch().add(Query::table("accounts")).expect(-1));
+}
+
+// ------------------------------------------------------------------ explain
+
+TEST(explain_says_what_a_query_read_and_which_way) {
+    Transactions c;
+    Client& db = c.db;
+    Explained one = db.explain(Query::table("accounts").key({1}));
+    CHECK_EQ(one.rows_read, std::uint64_t{1});
+    CHECK_EQ(one.rows_returned, std::uint64_t{1});
+    CHECK_EQ(one.index_entries, std::uint64_t{0});
+    CHECK_EQ(one.way, std::string("\"accounts\" by its primary key"));
+    // The whole table, asked for and chosen.
+    Explained whole = db.explain(Query::table("accounts").whole());
+    CHECK_EQ(whole.rows_returned, std::uint64_t{2});
+    CHECK_EQ(whole.way, std::string("\"accounts\" by the whole table"));
+    CHECK_EQ(db.explain(Query::table("accounts")).way, std::string("\"accounts\" by the whole table, chosen"));
+    CHECK_EQ(db.explain(Query::table("accounts").filter(col("id").lt(2))).way, std::string("\"accounts\" by its primary key, chosen"));
+    CHECK_EQ(db.query(Query::table("accounts").whole().filter(col("balance").eq(100))).size(), std::size_t{2});
+    Prepared by_id(Query::table("accounts").key({param(0)}));
+    CHECK_EQ(db.explain_prepared(by_id, {2}).rows_returned, std::uint64_t{1});
+    CODE(NotFound, db.explain(Query::table("nothing")));
+}
+
+// ------------------------------------------------------------- roles, by API
+
+TEST(roles_are_made_granted_listed_and_dropped) {
+    harness::Server& server = harness::shared_server();
+    Case c;
+    c.db.create_table(users());
+    c.db.insert(Insert::into("users").set("name", "ann"));
+    Roles roles = c.db.roles();
+    roles.create("clerk", "first");
+    CODE(AlreadyExists, roles.create("clerk", "other"));
+    roles.create_if_not_exists("clerk", "ignored");
+    roles.grant("clerk", Rights::READ | Rights::INSERT, "users");
+    roles.grant_everywhere("clerk", Rights::READ);
+    std::vector<RoleRights> listed = roles.list();
+    CHECK_EQ(listed.size(), std::size_t{2});
+    CHECK(listed.at(0) == (RoleRights{"clerk", std::nullopt, Rights::READ}));
+    CHECK(listed.at(1) == (RoleRights{"clerk", std::string("users"), Rights::READ | Rights::INSERT}));
+    // A right held on every table is not taken on one.
+    CODE(InvalidRequest, roles.revoke("clerk", Rights::READ, "users"));
+    roles.revoke("clerk", Rights::INSERT, "users");
+
+    auto as_clerk = [&](const std::string& password) {
+        Config config = server.config(c.name, password);
+        config.role = "clerk";
+        return Client::connect(config);
+    };
+    Client clerk = as_clerk("first");
+    CHECK_EQ(clerk.query(Query::table("users")).size(), std::size_t{1});
+    CODE(AccessDenied, clerk.insert(Insert::into("users").set("name", "bob")));
+    // A role manages no roles.
+    CODE(AccessDenied, clerk.roles().create("other", "x"));
+    roles.set_password("clerk", "second");
+    CODE(AccessDenied, as_clerk("first"));
+    as_clerk("second").close();
+    roles.revoke_everywhere("clerk", Rights::ALL);
+    CODE(AccessDenied, clerk.query(Query::table("users")));
+    CHECK(roles.list() == (std::vector<RoleRights>{{"clerk", std::nullopt, Rights::NONE}}));
+    roles.drop("clerk");
+    CODE(NotFound, roles.drop("clerk"));
+    roles.drop_if_exists("clerk");
+    CHECK(roles.list().empty());
+}
+
+// ------------------------------------------------------------ the archive
+
+TEST(the_archive_brings_a_database_back_as_of_any_commit) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    harness::Server& own = harness::own_server("archive", options);
+    Client admin = own.admin();
+    Client db = own.client("shop");
+    db.create_table(TableDef("orders").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    CHECK(contains(admin.admin().base({"shop"}), "shop"));
+    for (int id = 0; id < 5; ++id) db.insert(Insert::into("orders").set("id", id));
+    admin.admin().checkpoint();
+    const Timestamp between = db.now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    db.delete_(Delete::from("orders").filter(col("id").ge(3)));
+    admin.admin().checkpoint();
+    // Each commit is listed with its position: the one before the
+    // delete is the moment to go back to.
+    std::string listed = admin.admin().archive("shop", true);
+    CHECK(contains(admin.admin().archive(), "whole"));
+    std::vector<std::string> positions;
+    std::istringstream lines(listed);
+    for (std::string line; std::getline(lines, line);) {
+        if (contains(line, " bytes") && !contains(line, "base")) positions.push_back(line.substr(0, line.find(' ')));
+    }
+    CHECK_EQ(positions.size(), std::size_t{7});
+    const std::string& at = positions.at(5);
+    const Moment before = Moment::position(std::stoull(at.substr(0, at.find(':'))), std::stoull(at.substr(at.find(':') + 1)));
+
+    CODE(AccessDenied, db.admin().recover("shop", before, "shop", true, ""));
+    CODE(AlreadyExists, admin.admin().recover("shop", before, "shop", false, ""));
+    CHECK(contains(CODE(InvalidRequest, admin.admin().recover("shop", before, "copy", false, "")).message(), "no password yet"));
+    CODE(NotFound, admin.admin().recover("none", before, "copy", false, PASSWORD));
+
+    CHECK(contains(admin.admin().recover("shop", before, "copy", false, "copy-password"), "restored from"));
+    Client copy = Client::connect(own.config("copy", "copy-password"));
+    CHECK_EQ(copy.query(Query::table("orders")).size(), std::size_t{5});
+    // As of a time: the database's, or one before what the archive
+    // holds of it.
+    admin.admin().recover("shop", Moment::time(between), "then", false, PASSWORD);
+    CHECK_EQ(Client::connect(own.config("then")).query(Query::table("orders")).size(), std::size_t{5});
+    DbError early = CODE(InvalidRequest, admin.admin().recover("shop", Moment::time(std::int64_t{0}), "early", false, PASSWORD));
+    CHECK(contains(early.message(), "cannot be restored to that moment"));
+    // Over itself, to its end: the connections it had are told.
+    admin.admin().recover("shop", Moment::end(), "shop", true, "");
+    CODE(Unavailable, db.query(Query::table("orders")));
+    CHECK_EQ(db.query(Query::table("orders")).size(), std::size_t{3});
+
+    // A server without an archive says so.
+    DbError plain = CODE(InvalidRequest, harness::shared_server().admin().admin().base());
+    CHECK(contains(plain.message(), "DATABASE_ARCHIVE"));
+}
+
+// ----------------------------------------------------------- moving, clusters
+
+TEST(a_held_database_takes_no_write_until_it_is_let_go) {
+    harness::Server& server = harness::shared_server();
+    harness::need_cluster(server);
+    Transactions c;
+    Client& db = c.db;
+    Client admin = server.admin();
+    {
+        Held held = admin.admin().hold(c.name);
+        CHECK_EQ(held.name(), c.name);
+        DbError refused = CODE(Unavailable, db.update(set_balance(1, 0)));
+        CHECK(contains(refused.message(), "being moved"));
+        CODE(Unavailable, db.batch(Batch().add(set_balance(1, 0))));
+        CHECK_EQ(balance(db, 1), std::int64_t{100});
+        // One holder at a time, and only the administrator.
+        CODE(Unavailable, server.admin().admin().hold(c.name));
+        CODE(AccessDenied, db.admin().hold(c.name));
+        CODE(NotFound, admin.admin().hold("nothing"));
+    }
+    // Gone, the hold's connection closes, and the server lets go when it
+    // sees that.
+    bool taken = false;
+    for (int n = 0; n < 200 && !taken; ++n) {
+        try {
+            db.update(set_balance(1, 1));
+            taken = true;
+        } catch (const DbError& e) {
+            if (e.code() != ErrorCode::Unavailable) throw;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    CHECK(taken);
+    Held again = admin.admin().hold(c.name);
+    again.release();
+    again.release();
+    CHECK(contains(CODE(InvalidRequest, again.drop_database()).message(), "let go of already"));
+    Held last = admin.admin().hold(c.name);
+    last.drop_database();
+    std::vector<std::string> names = admin.admin().list_databases();
+    CHECK(std::find(names.begin(), names.end(), c.name) == names.end());
+}
+
+TEST(a_database_moves_to_another_server_with_everything_it_holds) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    harness::Server& from = harness::own_server("move-from");
+    harness::need_cluster(from);
+    harness::Server& to = harness::own_server("move-to");
+    Client shop = from.client("shop");
+    shop.create_table(users());
+    for (const char* name : {"ann", "bob"}) shop.insert(Insert::into("users").set("name", name));
+    shop.roles().create("reporting", "role-password");
+    shop.roles().grant("reporting", Rights::READ, "users");
+    Client stays = from.client("stays");
+    stays.create_table(users());
+
+    CHECK(move_database(from.admin(), to.admin(), "shop") > 0);
+    CHECK_EQ(from.admin().admin().list_databases(), std::vector<std::string>{"stays"});
+    CHECK_EQ(to.admin().admin().list_databases(), std::vector<std::string>{"shop"});
+    CODE(Unavailable, shop.query(Query::table("users")));
+    Client moved = Client::connect(to.config("shop"));
+    CHECK_EQ(moved.query(Query::table("users").columns({"name"})).column(), (std::vector<Value>{"ann", "bob"}));
+    Config reporting = to.config("shop", "role-password");
+    reporting.role = "reporting";
+    CHECK_EQ(Client::connect(reporting).query(Query::table("users")).size(), std::size_t{2});
+
+    // A move that cannot be made changes nothing.
+    from.client("shop");
+    DbError there = CODE(AlreadyExists, move_database(from.admin(), to.admin(), "shop"));
+    CHECK(contains(there.message(), "the destination already has a database \"shop\": nothing was moved"));
+    CODE(AlreadyExists, move_database(from.admin(), from.admin(), "stays"));
+    CODE(NotFound, move_database(from.admin(), to.admin(), "nothing"));
+    CODE(AccessDenied, move_database(stays, to.admin(), "stays"));
+    stays.insert(Insert::into("users").set("name", "cat"));
+    CHECK_EQ(to.admin().admin().list_databases(), std::vector<std::string>{"shop"});
+}
+
+TEST(servers_of_a_cluster_hand_a_database_on) {
+    // A binary without `cluster` would not start as one of a cluster.
+    harness::need_cluster(harness::shared_server());
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    options.cluster = harness::temp_dir();
+    harness::Server& one = harness::own_server("cluster-one", options);
+    harness::Server& two = harness::own_server("cluster-two", options);
+    Client db = one.client("shop");
+    db.create_table(users());
+    db.insert(Insert::into("users").set("name", "ann"));
+    // The server that does not have it takes it only by force; it lets
+    // go of none it does not have.
+    CODE(Unavailable, two.admin().admin().attach("shop"));
+    CODE(NotFound, two.admin().admin().detach("shop"));
+    one.admin().admin().detach("shop");
+    two.admin().admin().attach("shop");
+    two.admin().admin().attach("shop");
+    CHECK_EQ(Client::connect(two.config("shop")).query(Query::table("users")).size(), std::size_t{1});
+    two.admin().admin().detach("shop");
+    one.admin().admin().attach("shop");
+    CHECK_EQ(Client::connect(one.config("shop")).query(Query::table("users")).size(), std::size_t{1});
+    // A server of no cluster has nothing to attach.
+    DbError alone = CODE(InvalidRequest, harness::shared_server().admin().admin().attach("shop"));
+    CHECK(contains(alone.message(), "not one of a cluster"));
 }
 
 // ---------------------------------------------------------------- restarts
@@ -1346,6 +1815,68 @@ TEST(a_client_without_tls_refuses_to_connect_in_the_clear) {
     config.tls = Tls{};
     DbError e = REFUSED(Connection, config);
     CHECK(contains(e.message(), "built without OpenSSL"));
+}
+
+// A certificate given is the only one taken: neither an authority nor
+// the name is asked after.
+TEST(a_client_given_the_servers_certificate_takes_that_one_and_no_other) {
+    harness::Server& to = required();
+    const std::string cert = "tls_cert=" + percent(harness::fixture("server.pem"));
+    Client pinned = Client::connect(url(to, "localhost", cert));
+    pinned.create_table(TableDef("pinned").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    pinned.insert(Insert::into("pinned").set("id", 1));
+    // Not the name: the certificate is the server.
+    CHECK_EQ(Client::connect(url(to, "127.0.0.1", cert + "&tls_name=elsewhere.test")).query(Query::table("pinned")).size(), std::size_t{1});
+    Config config = to.config("test");
+    config.tls = Tls{std::nullopt, std::nullopt, harness::fixture("server.pem")};
+    CHECK_EQ(Client::connect(config).query(Query::table("pinned")).size(), std::size_t{1});
+    // Any other certificate is refused: the authority's, a stranger's, and
+    // one the same authority signed for the same names.
+    for (const char* other : {"ca.pem", "stranger.pem", "renewed.pem"}) {
+        check::part(other, [&] {
+            DbError e = REFUSED(Connection, url(to, "localhost", "tls_cert=" + percent(harness::fixture(other))));
+            matches(e.message(), "the TLS handshake with the database at localhost:" + std::to_string(to.port()) + " failed: .");
+        });
+    }
+    DbError none = REFUSED(Connection, url(to, "localhost", "tls_cert=" + percent(harness::fixture("server.key"))));
+    matches(none.message(), "TLS cannot be set up: .*server\\.key holds no certificate");
+    DbError unread = REFUSED(Connection, url(to, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"));
+    matches(unread.message(), "TLS cannot be set up: /nowhere/server.pem: .");
+    Config both = to.config("test");
+    both.tls = Tls{harness::fixture("ca.pem"), std::nullopt, harness::fixture("server.pem")};
+    DbError rejected = REFUSED(Connection, both);
+    CHECK(contains(rejected.message(), "not both"));
+}
+
+// Over a Unix domain socket, on the same machine as the server.
+TEST(a_client_connects_over_a_unix_domain_socket) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    harness::Options options;
+    options.socket = true;
+    harness::Server& own = harness::own_server("socket", options);
+    Client by_tcp = own.client("test");
+    by_tcp.create_table(TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
+    by_tcp.insert(Insert::into("t").set("id", 1));
+    // The host and port are not used.
+    Config config = own.config("test");
+    config.host = "nowhere.invalid";
+    config.port = 1;
+    config.socket = own.socket_path();
+    Client by_socket = Client::connect(config);
+    CHECK_EQ(by_socket.query(Query::table("t")).column(), ints({1}));
+    by_socket.transaction([](Transaction& tx) { tx.insert(Insert::into("t").set("id", 2)); });
+    CHECK_EQ(by_tcp.query(Query::table("t")).column(), ints({1, 2}));
+    Client by_url = Client::connect("database://test:" + PASSWORD + "@nowhere.invalid?socket=" + percent(own.socket_path()));
+    CHECK_EQ(by_url.query(Query::table("t")).column(), ints({1, 2}));
+
+    Config missing = config;
+    missing.socket = own.socket_path() + ".none";
+    DbError gone = REFUSED(Connection, missing);
+    CHECK(contains(gone.message(), *missing.socket));
+    Config encrypted = config;
+    encrypted.tls = Tls{harness::fixture("ca.pem"), std::nullopt};
+    DbError both = REFUSED(InvalidRequest, encrypted);
+    CHECK(contains(both.message(), "not encrypted"));
 }
 
 #if HOIE_DATABASE_TEST_TLS
