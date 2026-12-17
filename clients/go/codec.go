@@ -31,6 +31,9 @@ type encodeError struct{ err error }
 type writer struct {
 	buf   []byte
 	depth int
+	// omit is the prepared statements written as their number alone:
+	// those the connection keeps.
+	omit map[uint64]bool
 }
 
 func (w *writer) fail(format string, args ...any) {
@@ -590,6 +593,9 @@ func putExpr(w *writer, e ast.Node) {
 		w.u8(21)
 		w.u8(uint8(x.Kind))
 		putQuery(w, x.Query)
+	case ast.Param:
+		w.u8(22)
+		w.varint(uint64(x.N))
 	case nil:
 		w.fail("an expression is missing")
 	default:
@@ -679,6 +685,12 @@ func getExpr(r *reader) ast.Node {
 	case 21:
 		kind := enum(r, ast.SubqueryList+1, "subquery kind")
 		e = ast.Subquery{Query: getQuery(r), Kind: kind}
+	case 22:
+		n := r.varint()
+		if n > math.MaxUint32 {
+			r.fail("parameter number too large")
+		}
+		e = ast.Param{N: uint32(n)}
 	default:
 		r.fail("unknown expression tag")
 	}
@@ -768,6 +780,8 @@ func putAccess(w *writer, a ast.Access) {
 		putExprs(w, x.Prefix)
 		putExpr(w, x.Query)
 		w.flag(x.MatchPrefix)
+	case ast.Whole:
+		w.u8(5)
 	default:
 		w.fail("not a way into a table: %T", a)
 	}
@@ -799,6 +813,8 @@ func getAccess(r *reader) ast.Access {
 		a.Query = getExpr(r)
 		a.MatchPrefix = r.flag()
 		return a
+	case 5:
+		return ast.Whole{}
 	}
 	r.fail("unknown access")
 	return nil
@@ -1183,6 +1199,10 @@ const (
 	reqUnlock
 	reqNow
 	reqAdmin
+	reqPrepared
+	reqBeginWith
+	reqBatch
+	reqExplain
 )
 
 // The schema changes, in a DDL request.
@@ -1208,6 +1228,18 @@ const (
 	adminRestoreBegin
 	adminRestoreChunk
 	adminRestoreEnd
+	adminCreateRole
+	adminDropRole
+	adminSetRolePassword
+	adminGrant
+	adminRevoke
+	adminListRoles
+	adminBase
+	adminArchive
+	adminRecover
+	adminHold
+	adminAttach
+	adminDetach
 )
 
 // The response tags.
@@ -1228,16 +1260,29 @@ const (
 type request struct {
 	tag    uint8
 	fields func(w *writer)
+	// prepared is the numbers of the prepared statements the request
+	// holds: itself, a transaction's first statement, the statements of
+	// a batch. Each goes whole, unless the writer is told to omit it
+	// because the connection keeps it.
+	prepared []uint64
+}
+
+// putRequest writes a request held inside another.
+func putRequest(w *writer, req request) {
+	w.u8(req.tag)
+	if req.fields != nil {
+		req.fields(w)
+	}
 }
 
 func plain(tag uint8) request { return request{tag: tag} }
 
 func named(tag uint8, name string) request {
-	return request{tag, func(w *writer) { w.text(name) }}
+	return request{tag: tag, fields: func(w *writer) { w.text(name) }}
 }
 
 func helloRequest(version uint32, database, password, client string) request {
-	return request{reqHello, func(w *writer) {
+	return request{tag: reqHello, fields: func(w *writer) {
 		w.u32(version)
 		w.text(database)
 		w.text(password)
@@ -1246,7 +1291,7 @@ func helloRequest(version uint32, database, password, client string) request {
 }
 
 func beginRequest(kind ast.TxnKind, lockWaitMs uint64) request {
-	return request{reqBegin, func(w *writer) {
+	return request{tag: reqBegin, fields: func(w *writer) {
 		if kind > ast.TxnOptimistic {
 			w.fail("no transaction kind has the number %d", kind)
 		}
@@ -1256,30 +1301,30 @@ func beginRequest(kind ast.TxnKind, lockWaitMs uint64) request {
 }
 
 func lockRequest(name string, waitMs uint64) request {
-	return request{reqLock, func(w *writer) {
+	return request{tag: reqLock, fields: func(w *writer) {
 		w.text(name)
 		w.varint(waitMs)
 	}}
 }
 
 func queryRequest(q ast.QuerySpec) request {
-	return request{reqQuery, func(w *writer) { putQuery(w, q) }}
+	return request{tag: reqQuery, fields: func(w *writer) { putQuery(w, q) }}
 }
 
 func insertRequest(i ast.InsertSpec) request {
-	return request{reqInsert, func(w *writer) { putInsert(w, i) }}
+	return request{tag: reqInsert, fields: func(w *writer) { putInsert(w, i) }}
 }
 
 func updateRequest(u ast.UpdateSpec) request {
-	return request{reqUpdate, func(w *writer) { putUpdate(w, u) }}
+	return request{tag: reqUpdate, fields: func(w *writer) { putUpdate(w, u) }}
 }
 
 func deleteRequest(d ast.DeleteSpec) request {
-	return request{reqDelete, func(w *writer) { putDelete(w, d) }}
+	return request{tag: reqDelete, fields: func(w *writer) { putDelete(w, d) }}
 }
 
 func ddlRequest(sub uint8, fields func(w *writer)) request {
-	return request{reqDDL, func(w *writer) {
+	return request{tag: reqDDL, fields: func(w *writer) {
 		w.u8(sub)
 		fields(w)
 	}}
@@ -1332,7 +1377,7 @@ func dropIndexRequest(table, index string, ifExists bool) request {
 }
 
 func adminRequest(sub uint8, fields func(w *writer)) request {
-	return request{reqAdmin, func(w *writer) {
+	return request{tag: reqAdmin, fields: func(w *writer) {
 		w.u8(sub)
 		if fields != nil {
 			fields(w)
@@ -1374,11 +1419,158 @@ func restoreChunkRequest(chunk []byte) request {
 	return adminRequest(adminRestoreChunk, func(w *writer) { w.blob(chunk) })
 }
 
+func createRoleRequest(name, password string, ifNotExists bool) request {
+	return adminRequest(adminCreateRole, func(w *writer) {
+		w.text(name)
+		w.text(password)
+		w.flag(ifNotExists)
+	})
+}
+
+func dropRoleRequest(name string, ifExists bool) request {
+	return adminRequest(adminDropRole, func(w *writer) {
+		w.text(name)
+		w.flag(ifExists)
+	})
+}
+
+func setRolePasswordRequest(name, password string) request {
+	return adminRequest(adminSetRolePassword, func(w *writer) {
+		w.text(name)
+		w.text(password)
+	})
+}
+
+// rightsRequest is a grant or a revoke: on one table, or on every table
+// when table is nil.
+func rightsRequest(sub uint8, role string, table *string, rights Rights) request {
+	return adminRequest(sub, func(w *writer) {
+		if rights&^RightsAll != 0 {
+			// As the server's own reading of the byte refuses it.
+			panic(encodeError{dbError(CodeInvalidRequest, "%d names a right that does not exist", uint8(rights))})
+		}
+		w.text(role)
+		w.optText(table)
+		w.u8(uint8(rights))
+	})
+}
+
+func baseRequest(databases []string) request {
+	return adminRequest(adminBase, func(w *writer) { w.texts(databases) })
+}
+
+func archiveRequest(history string, commits bool) request {
+	return adminRequest(adminArchive, func(w *writer) {
+		w.text(history)
+		w.flag(commits)
+	})
+}
+
+func recoverRequest(from string, to Moment, target string, replace bool, password string) request {
+	return adminRequest(adminRecover, func(w *writer) {
+		w.text(from)
+		w.u8(to.kind)
+		switch to.kind {
+		case momentEnd:
+		case momentTime:
+			w.zigzag(int64(to.time))
+		case momentPosition:
+			w.varint(to.generation)
+			w.varint(to.offset)
+		default:
+			w.fail("no moment has the kind %d", to.kind)
+		}
+		w.text(target)
+		w.flag(replace)
+		w.text(password)
+	})
+}
+
+func holdRequest(name string) request {
+	return adminRequest(adminHold, func(w *writer) { w.text(name) })
+}
+
+func attachRequest(name string, force bool) request {
+	return adminRequest(adminAttach, func(w *writer) {
+		w.text(name)
+		w.flag(force)
+	})
+}
+
+func detachRequest(name string) request {
+	return adminRequest(adminDetach, func(w *writer) { w.text(name) })
+}
+
+// preparedRequest runs a prepared statement with values for its params.
+// The statement goes along, unless the connection keeps it.
+func preparedRequest(p *Prepared, params []any) request {
+	values := make([]any, len(params))
+	for i, v := range params {
+		values[i] = normalize(v)
+	}
+	if p == nil || p.statement.tag == 0 {
+		return request{tag: reqPrepared, fields: func(w *writer) { w.fail("no prepared statement: make one with NewPrepared") }}
+	}
+	return request{tag: reqPrepared, fields: func(w *writer) {
+		w.varint(p.id)
+		if w.omit[p.id] {
+			w.u8(0)
+		} else {
+			w.u8(1)
+			putRequest(w, p.statement)
+		}
+		putList(w, values, putValue)
+	}, prepared: []uint64{p.id}}
+}
+
+// beginWithRequest begins a transaction with its first statement.
+func beginWithRequest(kind ast.TxnKind, lockWaitMs uint64, statement request) request {
+	return request{tag: reqBeginWith, fields: func(w *writer) {
+		if kind > ast.TxnOptimistic {
+			w.fail("no transaction kind has the number %d", kind)
+		}
+		w.u8(uint8(kind))
+		w.varint(lockWaitMs)
+		putRequest(w, statement)
+	}, prepared: statement.prepared}
+}
+
+// batchItem is one statement of a batch, and how many rows it must
+// affect if that is said.
+type batchItem struct {
+	statement request
+	expect    *uint64
+}
+
+func batchRequest(items []batchItem) request {
+	var prepared []uint64
+	for _, item := range items {
+		prepared = append(prepared, item.statement.prepared...)
+	}
+	return request{tag: reqBatch, fields: func(w *writer) {
+		w.count(len(items))
+		for _, item := range items {
+			putRequest(w, item.statement)
+			if item.expect == nil {
+				w.u8(0)
+			} else {
+				w.u8(1)
+				w.varint(*item.expect)
+			}
+		}
+	}, prepared: prepared}
+}
+
+func explainRequest(statement request) request {
+	return request{tag: reqExplain, fields: func(w *writer) { putRequest(w, statement) }, prepared: statement.prepared}
+}
+
 // encodeRequest is a request as the payload of one frame: how long the
 // server may spend on it, in milliseconds (0 for no limit beyond the
-// server's own), then the request. What cannot be written is an error
-// that is not a *DbError, since nothing was sent.
-func encodeRequest(req request, timeoutMs uint64) (payload []byte, err error) {
+// server's own), then the request. The prepared statements in omit go
+// as their number alone. What cannot be written is an error that is not
+// a *DbError, since nothing was sent.
+func encodeRequest(req request, timeoutMs uint64, omit map[uint64]bool) (payload []byte, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			e, ok := p.(encodeError)
@@ -1388,7 +1580,7 @@ func encodeRequest(req request, timeoutMs uint64) (payload []byte, err error) {
 			payload, err = nil, e.err
 		}
 	}()
-	w := &writer{}
+	w := &writer{omit: omit}
 	w.varint(timeoutMs)
 	w.u8(req.tag)
 	if req.fields != nil {

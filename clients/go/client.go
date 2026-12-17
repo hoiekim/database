@@ -14,7 +14,8 @@ import (
 // The client: statements, transactions, named locks, administration.
 
 // OptimisticRuns is how many times Client.Transaction runs its work
-// beside other writers before it runs it as the only one.
+// beside other writers before it runs it as the only one, unless
+// Config.OptimisticRuns says otherwise.
 const OptimisticRuns = 2
 
 // lockSlice is how long one LOCK request waits, so that a statement
@@ -217,6 +218,17 @@ type Db interface {
 	// NowMicros is the server's clock, in microseconds since
 	// 1970-01-01T00:00:00Z.
 	NowMicros(ctx context.Context) (int64, error)
+	// Execute runs a prepared statement with a value for each of its
+	// Params, in order: see Prepared. The result is what the statement
+	// gives when run as it is: a query's rows, or what a write returns.
+	Execute(ctx context.Context, p *Prepared, params ...any) (*Rows, error)
+	// Explain runs a query and says what it made the server read,
+	// instead of giving its rows: see Explained. For finding out why a
+	// query is slow, or whether one will be when the table has grown.
+	Explain(ctx context.Context, q Query) (Explained, error)
+	// ExplainPrepared is Explain for a prepared query run with these
+	// values.
+	ExplainPrepared(ctx context.Context, p *Prepared, params ...any) (Explained, error)
 }
 
 // statements is Db over a way to call: a Client's pool, or a
@@ -370,9 +382,18 @@ type Transaction struct {
 	statements
 	mu    sync.Mutex
 	lease *lease
+	// pending is how to begin the transaction while it has not begun on
+	// the server: its first statement takes the begin along.
+	pending *beginning
 	// conflicted is whether the server has ended the transaction because
 	// a commit made beside it changed something it had read.
 	conflicted bool
+}
+
+// beginning is a transaction's begin, still to be sent.
+type beginning struct {
+	kind       ast.TxnKind
+	lockWaitMs uint64
 }
 
 var _ Db = (*Transaction)(nil)
@@ -392,10 +413,28 @@ func (tx *Transaction) note(err error) {
 func (tx *Transaction) call(ctx context.Context, req request) (response, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	if tx.lease == nil {
+	l := tx.lease
+	if l == nil {
 		return response{}, ended()
 	}
-	res, err := tx.lease.conn.call(ctx, req)
+	begin := tx.pending
+	if begin != nil {
+		// Its first statement: the server begins the transaction and
+		// runs the statement in it. Whatever it answers, the connection
+		// then carries a transaction that has to be ended.
+		tx.pending = nil
+		l.held = true
+		req = beginWithRequest(begin.kind, begin.lockWaitMs, req)
+	}
+	res, err := l.conn.call(ctx, req)
+	if err != nil && begin != nil && l.conn.unsent {
+		// Refused here, before it was sent: the server has begun
+		// nothing. The transaction is still to begin, with whatever
+		// statement comes next; were it taken for begun, that statement
+		// would go out alone.
+		tx.pending = begin
+		l.held = false
+	}
 	tx.note(err)
 	return res, err
 }
@@ -408,6 +447,13 @@ func (tx *Transaction) finish(ctx context.Context, tag uint8) error {
 		return ended()
 	}
 	tx.lease = nil
+	if tx.pending != nil {
+		// It ran no statement, so it never began: there is nothing on
+		// the server to end.
+		tx.pending = nil
+		l.release()
+		return nil
+	}
 	// Whatever the answer, the server has ended the transaction: an
 	// error on commit means it was rolled back.
 	res, err := l.conn.call(ctx, plain(tag))
@@ -588,6 +634,19 @@ func (c *Client) begin(ctx context.Context, kind ast.TxnKind) (*Transaction, err
 	return newTransaction(l), nil
 }
 
+// beginLater is a transaction that begins on the server with its first
+// statement: the two travel as one request. Until then nothing has been
+// sent, and it reads and holds nothing.
+func (c *Client) beginLater(ctx context.Context, kind ast.TxnKind) (*Transaction, error) {
+	l, err := c.pool.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx := newTransaction(l)
+	tx.pending = &beginning{kind, millis(c.config.LockWait)}
+	return tx, nil
+}
+
 // Begin starts a transaction that is the database's only writer until it
 // ends. It waits for any other writer to finish, and every other writer
 // then waits for it: keep it short. Its commit cannot conflict.
@@ -616,29 +675,58 @@ func (c *Client) BeginRead(ctx context.Context) (*Transaction, error) {
 // nothing else had written while it ran.
 //
 // work may be called more than once. It runs first beside other writers
-// (see BeginOptimistic). If another writer's commit then proves to have
-// changed something it read, that run is undone whole and work is called
-// again: once more the same way, and after that as the database's only
-// writer, which cannot fail so. work should therefore do nothing but talk
-// to the database through the transaction it is given; use Exclusive for
-// work that must run exactly once.
+// (see BeginOptimistic), so that it holds nobody up while it waits for
+// its statements' answers. If another writer's commit then proves to
+// have changed something it read, that run is undone whole and work is
+// called again: once more the same way, and after that as the
+// database's only writer, which cannot fail so. work should therefore do
+// nothing but talk to the database through the transaction it is given;
+// use Exclusive for work that must run exactly once.
+//
+// How many runs it gets beside the others is Config.OptimisticRuns, 2
+// unless set. While more than a third of this client's transactions
+// conflict on their first run, a second such run would mostly conflict
+// again, and a transaction that conflicts goes straight to the write
+// lock instead; and only one transaction in eight is then run beside the
+// others at all, which is enough to notice when the conflicts are over.
+//
+// The transaction begins on the server with its first statement, not
+// when work is called: the two are sent as one request. What it sees of
+// the database is as of that statement. (For statements that need no
+// answers from each other, Batch sends the whole transaction as one.)
 func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) error) error {
-	for range OptimisticRuns {
-		tx, err := c.BeginOptimistic(ctx)
+	// Where conflicts are the rule, a run beside the others mostly
+	// conflicts: a second such run is not made, and of the first runs
+	// only enough to notice when that is over.
+	standsFor, first := c.pool.firstRun()
+	for attempt := range c.config.OptimisticRuns {
+		if attempt == 0 && !first || attempt > 0 && c.pool.contended() {
+			break
+		}
+		tx, err := c.beginLater(ctx, ast.TxnOptimistic)
 		if err != nil {
 			return err
 		}
 		if err := run(tx, work); err != nil {
 			conflicted := tx.Conflicted()
 			tx.abandon()
-			if conflicted {
-				continue
+			if !conflicted {
+				return err
 			}
-			return err
+		} else {
+			err = tx.Commit(ctx)
+			if err == nil {
+				if attempt == 0 {
+					c.pool.noteFirstRun(false, standsFor)
+				}
+				return nil
+			}
+			if !isCode(err, CodeConflict) {
+				return err
+			}
 		}
-		err = tx.Commit(ctx)
-		if code, isDb := CodeOf(err); err == nil || !isDb || code != CodeConflict {
-			return err
+		if attempt == 0 {
+			c.pool.noteFirstRun(true, 1)
 		}
 	}
 	return c.Exclusive(ctx, work)
@@ -658,9 +746,10 @@ func run(tx *Transaction, work func(tx *Transaction) error) error {
 }
 
 // Exclusive runs work, once, in a transaction that is the database's
-// only writer while it runs (see Begin).
+// only writer while it runs (see Begin). It becomes the writer with its
+// first statement, which is when it begins on the server.
 func (c *Client) Exclusive(ctx context.Context, work func(tx *Transaction) error) error {
-	tx, err := c.Begin(ctx)
+	tx, err := c.beginLater(ctx, ast.TxnExclusive)
 	if err != nil {
 		return err
 	}
@@ -733,9 +822,9 @@ func (c *Client) Serial(ctx context.Context, work func(tx *Transaction) error) e
 }
 
 // Read runs work in a transaction that only reads: work sees one moment
-// of the database.
+// of the database, that of its first statement.
 func (c *Client) Read(ctx context.Context, work func(tx *Transaction) error) error {
-	tx, err := c.BeginRead(ctx)
+	tx, err := c.beginLater(ctx, ast.TxnRead)
 	if err != nil {
 		return err
 	}

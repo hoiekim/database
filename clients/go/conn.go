@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -46,6 +48,12 @@ type TLS struct {
 	// taken for the server's certificate, and no other. Empty for the
 	// authorities this system trusts.
 	CA string
+	// Cert, in place of CA, is a file of PEM certificates whose first
+	// the server must present, byte for byte. Nobody else's word is
+	// taken, and the certificate's name and dates are not looked at:
+	// holding the file is knowing the server. The server still proves
+	// that it holds the certificate's key.
+	Cert string
 	// Name is the name the certificate must be for. Empty for the host
 	// the client connects to; set when that is not a name the certificate
 	// carries (an address, or a name that only resolves inside a
@@ -63,6 +71,23 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 	}
 	if t.Name != "" {
 		config.ServerName = t.Name
+	}
+	if t.Cert != "" {
+		want, err := firstCertificate(t.Cert)
+		if err != nil {
+			return nil, err
+		}
+		// The chain and the name are not what is checked: the
+		// certificate itself is. The handshake still checks the
+		// server's signature with that certificate's key.
+		config.InsecureSkipVerify = true
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) == 0 || !bytes.Equal(state.PeerCertificates[0].Raw, want) {
+				return fmt.Errorf("the server's certificate is not the one in %s", t.Cert)
+			}
+			return nil
+		}
+		return config, nil
 	}
 	if t.CA != "" {
 		pem, err := os.ReadFile(t.CA)
@@ -82,12 +107,41 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 	return config, nil
 }
 
+// firstCertificate is the DER bytes of the first certificate of a PEM file.
+func firstCertificate(path string) ([]byte, error) {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return nil, dbError(CodeConnection, "TLS cannot be set up: %s: %v", path, err)
+	}
+	for {
+		var block *pem.Block
+		block, text = pem.Decode(text)
+		if block == nil {
+			return nil, dbError(CodeConnection, "TLS cannot be set up: %s: no certificate in it", path)
+		}
+		if block.Type == "CERTIFICATE" {
+			return block.Bytes, nil
+		}
+	}
+}
+
 // Config is where the server is and how to talk to it. Make one with
 // NewConfig or ParseURL, which fill in the defaults, and change what
 // should differ.
 type Config struct {
 	Host string
 	Port int
+	// Socket is a Unix domain socket the server listens on (its
+	// DATABASE_SOCKET). When set, connections go through it and Host and
+	// Port are not used: for a client on the server's own host, where it
+	// saves each request the trip through the network stack. Such a
+	// socket is never encrypted, so a configuration with both this and
+	// TLS is refused.
+	Socket string
 	// Database is empty for a connection that only administers the server.
 	Database string
 	Password string
@@ -104,6 +158,15 @@ type Config struct {
 	// LockWait is how long a write waits for the database's write lock
 	// before it fails with CodeLockTimeout.
 	LockWait time.Duration
+	// OptimisticRuns is how many times Client.Transaction runs its work
+	// beside other writers before it runs it as the database's only
+	// writer: OptimisticRuns, 2, in what NewConfig and ParseURL make.
+	// With 1 a transaction goes straight to the write lock after its
+	// first conflict, which is right where conflicts are the rule (many
+	// transactions changing the same row): a second run beside the
+	// others would only conflict again. With 0 every transaction takes
+	// the lock from the start.
+	OptimisticRuns int
 	// Name is sent to the server in the greeting.
 	Name string
 	// Role is the role of the database to connect as, if any: Password
@@ -111,21 +174,22 @@ type Config struct {
 	// granted and nothing else. Empty connects with the database's own
 	// password, which may do anything in it.
 	Role string
-	// TLS says whether connections are encrypted, and how the server is
-	// then known to be the server. Nil sends everything in the clear,
+	// TLS says whether connections over TCP are encrypted, and how the
+	// server is then known to be the server. Nil sends everything in the clear,
 	// the password included, which is right only on a network nobody
 	// else can listen on. A server may refuse such a connection (its
 	// DATABASE_TLS).
 	TLS *TLS
 	// Connector, when set, opens each connection in place of a socket to
 	// a server: the database held in this process, as the module
-	// github.com/hoiekim/database/bindings/go gives it. Host, Port and
-	// TLS are then not used.
+	// github.com/hoiekim/database/bindings/go gives it. Host, Port,
+	// Socket and TLS are then not used.
 	Connector Connector
 }
 
 // NewConfig is a configuration with the defaults: a pool of 8, 10
-// seconds to connect, 60 for a statement, 30 for the write lock.
+// seconds to connect, 60 for a statement, 30 for the write lock, and two
+// runs of a transaction beside other writers.
 func NewConfig(host string, port int, database, password string) Config {
 	return Config{
 		Host:             host,
@@ -136,6 +200,7 @@ func NewConfig(host string, port int, database, password string) Config {
 		ConnectTimeout:   10 * time.Second,
 		StatementTimeout: 60 * time.Second,
 		LockWait:         30 * time.Second,
+		OptimisticRuns:   OptimisticRuns,
 	}
 }
 
@@ -171,15 +236,19 @@ func unescape(text string) (string, error) {
 
 // ParseURL reads database://<database>:<password>@<host>[:<port>][/<database>]
 // with optional ?pool=8&connect_timeout=10&statement_timeout=60&lock_wait=30&name=app
-// (times in seconds), and &role=reader to connect as a role of the
-// database, with the role's password in the password's place.
+// (times in seconds), &socket=/run/database/database.sock to connect
+// through the server's Unix domain socket instead of the host and port,
+// &optimistic_runs=1 (see Config.OptimisticRuns), and &role=reader to
+// connect as a role of the database, with the role's password in the
+// password's place.
 //
 // &tls=on encrypts the connection and verifies the server against the
 // system's certificate authorities; &tls_ca=<file> against the
-// authorities in that file instead; &tls_name=<name> names what the
-// certificate must be for, where that is not the host. Each of the last
-// two turns TLS on by itself, and &tls=off is the default: see
-// Config.TLS. The database may be named before the password or as the
+// authorities in that file instead; &tls_cert=<file> by its being
+// exactly the first certificate in that file; &tls_name=<name> names
+// what the certificate must be for, where that is not the host. Each of
+// the last three turns TLS on by itself, and &tls=off is the default:
+// see Config.TLS. The database may be named before the password or as the
 // path; an administrator's URL names none (database://<password>@<host>),
 // and so can name no role. Percent-encoding is decoded in the database,
 // the password and the settings.
@@ -260,6 +329,17 @@ func ParseURL(url string) (Config, error) {
 			default:
 				config.LockWait = d
 			}
+		case "optimistic_runs":
+			n, err := strconv.Atoi(value)
+			if err != nil || value == "" || strings.Trim(value, "0123456789") != "" {
+				return Config{}, badURL("optimistic_runs must be a number")
+			}
+			config.OptimisticRuns = n
+		case "socket":
+			if value == "" {
+				return Config{}, badURL("socket must be a path")
+			}
+			config.Socket = value
 		case "name":
 			config.Name = value
 		case "tls":
@@ -268,11 +348,16 @@ func ParseURL(url string) (Config, error) {
 			}
 			v := value == "on"
 			on = &v
-		case "tls_ca":
-			if value == "" {
-				return Config{}, badURL("tls_ca must be a path")
+		case "tls_ca", "tls_cert":
+			if value == "" || how.CA != "" || how.Cert != "" {
+				return Config{}, badURL("one of tls_ca and tls_cert, which must be a path")
 			}
-			how.CA, verifies = value, true
+			if key == "tls_ca" {
+				how.CA = value
+			} else {
+				how.Cert = value
+			}
+			verifies = true
 		case "tls_name":
 			if value == "" {
 				return Config{}, badURL("tls_name must be a name")
@@ -294,6 +379,9 @@ func ParseURL(url string) (Config, error) {
 	}
 	if (on != nil && *on) || verifies {
 		config.TLS = &how
+	}
+	if config.TLS != nil && config.Socket != "" {
+		return Config{}, badURL("a Unix domain socket is not encrypted: give socket or TLS, not both")
 	}
 	return config, nil
 }
@@ -317,8 +405,22 @@ func (c *Config) check() error {
 		return dbError(CodeInvalidRequest, "the pool size %d is negative", c.PoolSize)
 	case c.ConnectTimeout < 0 || c.StatementTimeout < 0 || c.LockWait < 0:
 		return dbError(CodeInvalidRequest, "a time in the configuration is negative")
+	case c.OptimisticRuns < 0:
+		return dbError(CodeInvalidRequest, "the optimistic runs %d are negative", c.OptimisticRuns)
+	case c.Connector == nil && c.Socket != "" && c.TLS != nil:
+		return dbError(CodeInvalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both")
+	case c.TLS != nil && c.TLS.CA != "" && c.TLS.Cert != "":
+		return dbError(CodeInvalidRequest, "TLS takes one of CA and Cert, not both")
 	}
 	return nil
+}
+
+// address is where connections go, for messages.
+func (c *Config) address() string {
+	if c.Socket != "" {
+		return c.Socket
+	}
+	return fmt.Sprintf("%s:%d", c.Host, c.Port)
 }
 
 // greetingDatabase is what the greeting names: the database, and the
@@ -525,16 +627,32 @@ type conn struct {
 	lastUsed time.Time
 	// secured is whether the socket is under TLS.
 	secured bool
+	// kept is the prepared statements the server keeps for this
+	// connection, by number: named again, one is sent without the
+	// statement itself.
+	kept map[uint64]bool
+	// unsent is whether the last request ended without having left: it
+	// was refused here, before a byte of it was written.
+	unsent bool
 }
+
+// rememberedStatements is how many statements a connection remembers
+// having sent the server to keep before it forgets them all and sends
+// each again when next used. The server keeps 256, fewer, and says so
+// when asked for one it let go.
+const rememberedStatements = 4 * 256
 
 // dial opens a socket to the server, secured if the configuration asks
 // for TLS: nothing is sent before the server is known to be the server,
 // since the greeting carries the password.
 func dial(ctx context.Context, config *Config, tlsConfig *tls.Config) (net.Conn, error) {
-	where := fmt.Sprintf("%s:%d", config.Host, config.Port)
-	host := strings.Trim(config.Host, "[]")
+	where := config.address()
 	var dialer net.Dialer
-	c, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(config.Port)))
+	network, address := "tcp", net.JoinHostPort(strings.Trim(config.Host, "[]"), strconv.Itoa(config.Port))
+	if config.Socket != "" {
+		network, address = "unix", config.Socket
+	}
+	c, err := dialer.DialContext(ctx, network, address)
 	if err != nil {
 		switch {
 		case errors.Is(ctx.Err(), context.Canceled):
@@ -544,7 +662,7 @@ func dial(ctx context.Context, config *Config, tlsConfig *tls.Config) (net.Conn,
 		}
 		return nil, &DbError{Code: CodeConnection, Message: fmt.Sprintf("cannot reach the database at %s: %v", where, err), cause: err}
 	}
-	if config.TLS == nil {
+	if config.TLS == nil || config.Socket != "" {
 		return c, nil
 	}
 	secured := tls.Client(c, tlsConfig)
@@ -591,7 +709,7 @@ func openConn(ctx context.Context, config *Config, tlsConfig *tls.Config) (*conn
 		}
 		c.s = &transportStream{t: t}
 	} else {
-		if config.TLS != nil && tlsConfig == nil {
+		if config.TLS != nil && config.Socket == "" && tlsConfig == nil {
 			var err error
 			if tlsConfig, err = config.TLS.clientConfig(strings.Trim(config.Host, "[]")); err != nil {
 				return nil, err
@@ -602,9 +720,9 @@ func openConn(ctx context.Context, config *Config, tlsConfig *tls.Config) (*conn
 			return nil, err
 		}
 		c.s = &socketStream{socket}
-		c.secured = config.TLS != nil
+		c.secured = config.TLS != nil && config.Socket == ""
 	}
-	answer, err := c.exchange(ctx, helloRequest(ProtocolVersion, config.greetingDatabase(), config.Password, config.Name))
+	answer, err := c.exchange(ctx, helloRequest(ProtocolVersion, config.greetingDatabase(), config.Password, config.Name), nil)
 	if err == nil && answer.tag != resHello {
 		err = lost("unexpected answer to the greeting", nil)
 	}
@@ -620,8 +738,13 @@ func (c *conn) close() {
 	c.s.close()
 }
 
-func (c *conn) send(ctx context.Context, req request) error {
-	payload, err := encodeRequest(req, c.timeoutMs)
+func (c *conn) send(ctx context.Context, req request) error { return c.sendOmitting(ctx, req, nil) }
+
+// sendOmitting sends a request, the prepared statements in omit as their
+// number alone.
+func (c *conn) sendOmitting(ctx context.Context, req request, omit map[uint64]bool) error {
+	c.unsent = true
+	payload, err := encodeRequest(req, c.timeoutMs, omit)
 	if err != nil {
 		return err
 	}
@@ -639,6 +762,7 @@ func (c *conn) send(ctx context.Context, req request) error {
 		return failure(ctx, err, "the request could not be sent in time")
 	}
 	c.broken = true
+	c.unsent = false
 	frame := binary.LittleEndian.AppendUint32(make([]byte, 0, 4+len(payload)), uint32(len(payload)))
 	if err := c.s.send(ctx, append(frame, payload...)); err != nil {
 		return failure(ctx, err, "the request could not be sent in time")
@@ -665,39 +789,31 @@ func (c *conn) settle() {
 	c.lastUsed = time.Now()
 }
 
-func (c *conn) exchange(ctx context.Context, req request) (response, error) {
-	if err := c.send(ctx, req); err != nil {
-		return response{}, err
-	}
+// answer reads one whole answer: a result that came in several frames
+// is put back together. The error is the connection's; an error the
+// server answered with is the response's.
+func (c *conn) answer(ctx context.Context) (response, error) {
 	var merged *rowSet
 	for {
 		res, err := c.receive(ctx)
 		if err != nil {
 			return response{}, err
 		}
-		if res.tag == resRows {
-			rows := res.rows
-			if merged != nil {
-				// A result in several frames: the first frame's head,
-				// every frame's rows.
-				merged.rows = append(merged.rows, rows.rows...)
-				rows = merged
-			}
-			if res.more {
-				merged = rows
-				continue
-			}
-			c.settle()
-			res.rows, res.more = rows, false
+		if res.tag != resRows {
 			return res, nil
 		}
-		c.settle()
-		if res.tag == resError {
-			if res.err.Code == CodeUnavailable {
-				c.gone = true
-			}
-			return res, res.err
+		rows := res.rows
+		if merged != nil {
+			// A result in several frames: the first frame's head,
+			// every frame's rows.
+			merged.rows = append(merged.rows, rows.rows...)
+			rows = merged
 		}
+		if res.more {
+			merged = rows
+			continue
+		}
+		res.rows, res.more = rows, false
 		return res, nil
 	}
 }
@@ -747,12 +863,137 @@ func (c *conn) beginSerial(ctx context.Context, lockWait time.Duration) (bool, e
 	return false, lost("the database answered with something other than the answer to the request", nil)
 }
 
+// refused is the server's error in an answer, noting what it says of the
+// connection's database.
+func (c *conn) refused(res response) error {
+	if res.err.Code == CodeUnavailable {
+		c.gone = true
+	}
+	return res.err
+}
+
+func (c *conn) exchange(ctx context.Context, req request, omit map[uint64]bool) (response, error) {
+	if err := c.sendOmitting(ctx, req, omit); err != nil {
+		return response{}, err
+	}
+	res, err := c.answer(ctx)
+	if err != nil {
+		return response{}, err
+	}
+	c.settle()
+	if res.tag == resError {
+		return res, c.refused(res)
+	}
+	return res, nil
+}
+
+// exchangeBatch sends a batch and reads the answer of each of its
+// statements. A batch that failed is answered with its error alone.
+func (c *conn) exchangeBatch(ctx context.Context, req request, omit map[uint64]bool, statements int) ([]response, error) {
+	if err := c.sendOmitting(ctx, req, omit); err != nil {
+		return nil, err
+	}
+	answers := make([]response, 0, statements)
+	for range statements {
+		res, err := c.answer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if res.tag == resError {
+			c.settle()
+			return nil, c.refused(res)
+		}
+		answers = append(answers, res)
+	}
+	c.settle()
+	return answers, nil
+}
+
 // call sends a request and reads its whole answer. An error from the
 // server is returned and leaves the connection usable.
 func (c *conn) call(ctx context.Context, req request) (response, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.patience)
-	defer cancel()
-	return c.exchange(ctx, req)
+	var res response
+	err := c.sendingPrepared(req, func(omit map[uint64]bool) error {
+		ctx, cancel := context.WithTimeout(ctx, c.patience)
+		defer cancel()
+		var err error
+		res, err = c.exchange(ctx, req, omit)
+		return err
+	})
+	return res, err
+}
+
+// callBatch sends a batch and reads the answers of its statements.
+func (c *conn) callBatch(ctx context.Context, req request, statements int) ([]response, error) {
+	var answers []response
+	err := c.sendingPrepared(req, func(omit map[uint64]bool) error {
+		ctx, cancel := context.WithTimeout(ctx, c.patience)
+		defer cancel()
+		var err error
+		answers, err = c.exchangeBatch(ctx, req, omit, statements)
+		return err
+	})
+	return answers, err
+}
+
+// sendingPrepared runs one exchange of a request that may hold prepared
+// statements: those the server keeps for the connection go as their
+// number alone. If the server let one of them go meanwhile, it says so
+// having run nothing, and the request is sent again with them whole.
+func (c *conn) sendingPrepared(req request, exchange func(omit map[uint64]bool) error) error {
+	held := c.holdBack(req)
+	err := exchange(held)
+	if len(held) > 0 && isCode(err, CodeNotPrepared) {
+		for id := range held {
+			delete(c.kept, id)
+		}
+		held = nil
+		err = exchange(nil)
+	}
+	c.noteKept(req, held, err)
+	return err
+}
+
+func isCode(err error, code ErrorCode) bool {
+	got, isDb := CodeOf(err)
+	return isDb && got == code
+}
+
+// holdBack is the prepared statements of a request that the server keeps
+// for this connection: their numbers are enough.
+func (c *conn) holdBack(req request) map[uint64]bool {
+	var held map[uint64]bool
+	for _, id := range req.prepared {
+		if c.kept[id] {
+			if held == nil {
+				held = make(map[uint64]bool)
+			}
+			held[id] = true
+		}
+	}
+	return held
+}
+
+// noteKept remembers which statements the server now keeps: those sent
+// whole with a request that it took in. A request refused as it stood,
+// before its statements were looked at, proves nothing; nor does one
+// that never left.
+func (c *conn) noteKept(req request, held map[uint64]bool, err error) {
+	if err != nil {
+		code, isDb := CodeOf(err)
+		if !isDb || code == CodeConnection || code == CodeInvalidRequest || code == CodeNotPrepared || code == CodeUnavailable {
+			return
+		}
+	}
+	for _, id := range req.prepared {
+		if held[id] {
+			continue
+		}
+		if c.kept == nil || len(c.kept) >= rememberedStatements {
+			c.kept = make(map[uint64]bool)
+		}
+		c.kept[id] = true
+	}
 }
 
 // ------------------------------------------------------------------- pool
@@ -790,6 +1031,64 @@ type pool struct {
 	// one is closed when it comes back.
 	generation uint64
 	tls        *tls.Config
+
+	// conflicts is how often transactions have lately conflicted on
+	// their first run: see contended.
+	conflicts atomic.Uint32
+	// begunContended counts the transactions begun while conflicts were
+	// the rule: see firstRun.
+	begunContended atomic.Uint32
+}
+
+// conflictsMost is where pool.conflicts stops rising, and conflictsMany
+// where it counts as contention. While conflicts are the rule, one
+// transaction in probeEvery is still run beside the others first.
+const (
+	conflictsMost = 16
+	conflictsMany = 8
+	probeEvery    = 8
+)
+
+// noteFirstRun notes how a transaction's first run beside other writers
+// ended. A conflict counts for two commits, so that the count rises
+// while more than a third of the transactions conflict. A commit counts
+// for the transactions the run stood for: one, or those that went
+// straight to the lock around it (firstRun).
+func (p *pool) noteFirstRun(conflicted bool, stoodFor uint32) {
+	for {
+		n := p.conflicts.Load()
+		next := min(n+2, conflictsMost)
+		if !conflicted {
+			next = n - min(n, stoodFor)
+		}
+		if p.conflicts.CompareAndSwap(n, next) {
+			return
+		}
+	}
+}
+
+// contended is whether conflicts have lately been the rule. A
+// transaction that conflicts then is not run beside the others a second
+// time, where it would conflict again: it goes straight to the write lock.
+func (p *pool) contended() bool { return p.conflicts.Load() >= conflictsMany }
+
+// firstRun is whether a transaction that begins now is run beside the
+// other writers first, and how many transactions that run then stands
+// for: always, and for itself, unless conflicts have lately been the
+// rule. Then one in probeEvery still is, so that the client goes on
+// learning how such runs end and notices when the conflicts are over,
+// and the others go straight to the write lock: a first run that
+// conflicts costs its statements twice, once on the server at its
+// commit, and that second time is spent holding the turn every other
+// writer waits for.
+func (p *pool) firstRun() (standsFor uint32, run bool) {
+	if !p.contended() {
+		return 1, true
+	}
+	if (p.begunContended.Add(1)-1)%probeEvery == 0 {
+		return probeEvery, true
+	}
+	return 0, false
 }
 
 func newPool(config Config) *pool {
@@ -837,7 +1136,7 @@ func (p *pool) acquire(ctx context.Context) (*lease, error) {
 
 // tlsConfig is the client's TLS configuration, made on first use.
 func (p *pool) tlsConfig() (*tls.Config, error) {
-	if p.config.TLS == nil || p.config.Connector != nil {
+	if p.config.TLS == nil || p.config.Socket != "" || p.config.Connector != nil {
 		return nil, nil
 	}
 	p.mu.Lock()

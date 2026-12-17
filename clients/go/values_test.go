@@ -276,7 +276,7 @@ func TestJSONIsWrittenCompactlyAndReadAsItsText(t *testing.T) {
 func TestTextMustBeUTF8(t *testing.T) {
 	refusedValue(t, "a\xffb")
 	refusedValue(t, []any{"ok", "\xed\xa0\x80"})
-	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Spec()), 0); err == nil {
+	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Spec()), 0, nil); err == nil {
 		t.Error("a table name that is not UTF-8 was written")
 	}
 }
@@ -310,8 +310,19 @@ func TestReadsAURL(t *testing.T) {
 	if err != nil || c.Host != "db" || c.Port != 6000 || c.Database != "shop" || c.Password != "s3cr@t" || c.PoolSize != 3 || c.StatementTimeout != 1500*time.Millisecond || c.Name != "shop-1" {
 		t.Errorf("%+v %v", c, err)
 	}
-	if c.ConnectTimeout != 10*time.Second || c.LockWait != 30*time.Second {
+	if c.ConnectTimeout != 10*time.Second || c.LockWait != 30*time.Second || c.OptimisticRuns != 2 || c.Socket != "" {
 		t.Errorf("the defaults: %+v", c)
+	}
+	// Through the server's Unix domain socket: the host is then only a name.
+	local, err := ParseURL("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1")
+	if err != nil || local.Socket != "/run/database/database.sock" || local.OptimisticRuns != 1 || local.address() != "/run/database/database.sock" || local.TLS != nil {
+		t.Errorf("%+v %v", local, err)
+	}
+	if never, _ := ParseURL("database://shop:pw@localhost?optimistic_runs=0&tls=off&socket=s"); never.OptimisticRuns != 0 || never.Socket != "s" {
+		t.Errorf("%+v", never)
+	}
+	if c, _ := ParseURL("database://shop:pw@db?tls=on&tls_cert=server.pem"); c.TLS == nil || *c.TLS != (TLS{Cert: "server.pem"}) || c.address() != "db:5454" {
+		t.Errorf("%+v", c.TLS)
 	}
 	if c, _ := ParseURL("database://anything:pw@localhost/blog"); c.Port != DefaultPort || c.Database != "blog" {
 		t.Errorf("%+v", c)
@@ -372,8 +383,18 @@ func TestReadsAURL(t *testing.T) {
 		"database://a:b@h/d?tls_name=db&tls=off",
 		"database://a:b@h/d?tls_ca=",
 		"database://a:b@h/d?tls_name=",
-		"database://a:b@h/d?tls_cert=server.pem",
-		"database://a:b@h/d?socket=%2Ftmp%2Fs",
+		"database://a:b@h/d?tls_ca=a&tls_cert=b",
+		"database://a:b@h/d?tls_cert=a&tls_cert=b",
+		"database://a:b@h/d?tls_ca=a&tls_ca=b",
+		"database://a:b@h/d?tls_cert=",
+		"database://a:b@h/d?tls=off&tls_cert=server.pem",
+		"database://a:b@h/d?socket=",
+		"database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+		"database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_cert=server.pem",
+		"database://a:b@h/d?optimistic_runs=two",
+		"database://a:b@h/d?optimistic_runs=-1",
+		"database://a:b@h/d?optimistic_runs=+1",
+		"database://a:b@h/d?optimistic_runs=",
 		"database://a:b@h/d?role=",
 		"database://a:b@h/d?role",
 		// A role is a role of a database, and this URL names none.
@@ -389,6 +410,18 @@ func TestReadsAURL(t *testing.T) {
 	}
 	if _, err := LazyConfig(Config{Host: "h", StatementTimeout: -time.Second}); err == nil {
 		t.Error("a negative time was taken")
+	}
+	// What a URL cannot say, a configuration can: it is refused when the
+	// client is made.
+	for _, bad := range []Config{
+		{Host: "h", OptimisticRuns: -1},
+		{Host: "h", Socket: "/run/db.sock", TLS: &TLS{}},
+		{Host: "h", TLS: &TLS{CA: "ca.pem", Cert: "server.pem"}},
+	} {
+		_, err := LazyConfig(bad)
+		if code, isDb := CodeOf(err); !isDb || code != CodeInvalidRequest {
+			t.Errorf("%+v: %v", bad, err)
+		}
 	}
 }
 

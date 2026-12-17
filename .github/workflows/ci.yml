@@ -193,9 +193,11 @@ jobs:
       # The module links the library from where CGO_LDFLAGS says, a
       # directory with the static library alone, as an application gives
       # it the release's archive.
+      # The client's tests of holding, moving, attaching and detaching a
+      # database need a server built with `cluster`.
       - name: Build the server and the library
         run: |
-          cargo build -p hoie-database --locked --features tls
+          cargo build -p hoie-database --locked --features tls,cluster
           cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
           mkdir -p bindings/target/static
           cp bindings/target/release/libhoie_database_embedded.a bindings/target/static/

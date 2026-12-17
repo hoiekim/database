@@ -157,15 +157,15 @@ var administration = []test{
 // ------------------------------------------------------------------ roles
 
 // withReader is a test on a database with users and orders, and a role
-// reader that may read users.
+// reader that may read users, made by the database's owner.
 func withReader(name string, run func(e *env, s *Server)) test {
 	return test{name, func(e *env) {
 		s := e.server()
 		e.must(e.db.CreateTable(ctx, users()))
 		e.must(e.db.CreateTable(ctx, orders()))
 		e.rows(e.db.Insert(ctx, database.InsertInto("users").Set("name", "ann")))
-		s.Role(e, "reader-password", "create", e.name, "reader")
-		s.Role(e, "", "grant", e.name, "reader", "read", "users")
+		e.must(e.db.Roles().Create(ctx, "reader", "reader-password"))
+		e.must(e.db.Roles().Grant(ctx, "reader", database.RightsRead, "users"))
 		run(e, s)
 	}}
 }
@@ -227,21 +227,118 @@ var roles = []test{
 		// The role's password is not the database's.
 		e.refused(database.CodeAccessDenied, roleConfig(e, s, "", "reader-password"))
 		// A role that was dropped connects no more.
-		s.Role(e, "", "drop", e.name, "reader")
+		e.must(e.db.Roles().Drop(ctx, "reader"))
 		e.refused(database.CodeAccessDenied, roleConfig(e, s, "reader", "reader-password"))
 	}),
 	withReader("ARevokeBindsTheNextStatementOfARoleAlreadyConnected", func(e *env, s *Server) {
 		reader := e.connect(roleConfig(e, s, "reader", "reader-password"))
 		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
-		// R-A4: the revoke is answered when the command returns, and the
-		// read that begins after it goes over the connection made before it.
-		s.Role(e, "", "revoke", e.name, "reader", "read", "users")
+		// R-A4: the revoke is answered when it returns, and the read that
+		// begins after it goes over the connection made before it.
+		e.must(e.db.Roles().Revoke(ctx, "reader", database.RightsRead, "users"))
 		_, err := reader.Query(ctx, database.QueryTable("users"))
 		e.contains(e.code(database.CodeAccessDenied, err).Message, `role "reader"`)
-		s.Role(e, "", "grant", e.name, "reader", "read")
+		e.must(e.db.Roles().GrantEverywhere(ctx, "reader", database.RightsRead))
 		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
 		e.same(e.rows(reader.Query(ctx, database.QueryTable("orders"))).Len(), 0)
+		// The operator's command and the client change the same roles.
+		s.Role(e, "", "revoke", e.name, "reader", "read")
+		_, err = reader.Query(ctx, database.QueryTable("orders"))
+		e.code(database.CodeAccessDenied, err)
+		listed, err := e.db.Roles().List(ctx)
+		e.must(err)
+		e.same(listed, []database.RoleRights{{Role: "reader", Rights: database.RightsNone}})
 	}),
+	{"RolesAreMadeGrantedAndListedByTheDatabasesOwner", func(e *env) {
+		s := e.server()
+		db := e.db
+		e.must(db.CreateTable(ctx, users()))
+		e.must(db.CreateTable(ctx, orders()))
+		roles := db.Roles()
+		listed := func() []database.RoleRights {
+			e.Helper()
+			listed, err := roles.List(ctx)
+			e.must(err)
+			return listed
+		}
+		e.same(len(listed()), 0)
+
+		e.must(roles.Create(ctx, "chief", "p"))
+		e.code(database.CodeAlreadyExists, roles.Create(ctx, "chief", "p"))
+		e.must(roles.CreateIfNotExists(ctx, "chief", "ignored"))
+		e.must(roles.GrantEverywhere(ctx, "chief", database.RightsAll))
+		e.same(listed(), []database.RoleRights{{Role: "chief", Rights: database.RightsAll}})
+		// The password is the first one: the second create did nothing.
+		chief := e.connect(roleConfig(e, s, "chief", "p"))
+		e.rows(chief.Insert(ctx, database.InsertInto("users").Set("name", "cy")))
+		e.must(roles.SetPassword(ctx, "chief", "q"))
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "chief", "p"))
+		e.connect(roleConfig(e, s, "chief", "q"))
+
+		// What the requests answer where there is nothing to act on.
+		e.code(database.CodeNotFound, roles.Drop(ctx, "nobody"))
+		e.must(roles.DropIfExists(ctx, "nobody"))
+		e.code(database.CodeNotFound, roles.Grant(ctx, "nobody", database.RightsRead, "users"))
+		e.code(database.CodeNotFound, roles.Grant(ctx, "chief", database.RightsRead, "no_table"))
+		e.code(database.CodeNotFound, roles.SetPassword(ctx, "nobody", "p"))
+		// Names are held to what a greeting carries, and a password is
+		// never empty.
+		for _, bad := range []string{"", "Reader", "a/b", "a b", "a.b"} {
+			e.code(database.CodeInvalidRequest, roles.Create(ctx, bad, "p"))
+		}
+		e.code(database.CodeInvalidRequest, roles.Create(ctx, "empty", ""))
+		e.code(database.CodeInvalidRequest, roles.SetPassword(ctx, "chief", ""))
+
+		// Rights add up grant by grant and are taken away revoke by
+		// revoke, table by table and on every table; a table with none
+		// left is not listed.
+		e.must(roles.Create(ctx, "clerk", "p"))
+		e.must(roles.Grant(ctx, "clerk", database.RightsRead|database.RightsInsert, "users"))
+		e.must(roles.Grant(ctx, "clerk", database.RightsUpdate, "users"))
+		e.must(roles.Grant(ctx, "clerk", database.RightsRead, "orders"))
+		e.must(roles.Revoke(ctx, "clerk", database.RightsInsert|database.RightsDelete, "users"))
+		e.must(roles.Revoke(ctx, "clerk", database.RightsRead, "orders"))
+		e.must(roles.GrantEverywhere(ctx, "clerk", database.RightsSchema))
+		var clerk []database.RoleRights
+		for _, each := range listed() {
+			if each.Role == "clerk" {
+				clerk = append(clerk, each)
+			}
+		}
+		e.same(clerk, []database.RoleRights{
+			{Role: "clerk", Rights: database.RightsSchema},
+			{Role: "clerk", Table: "users", Rights: database.RightsRead | database.RightsUpdate},
+		})
+		e.same(clerk[1].Rights.Names(), []string{"read", "update"})
+		e.must(roles.RevokeEverywhere(ctx, "clerk", database.RightsSchema))
+		clerkDb := e.connect(roleConfig(e, s, "clerk", "p"))
+		e.same(e.rows(clerkDb.Query(ctx, database.QueryTable("users").Columns("name"))).ColumnAt(0), []any{"cy"})
+		e.must(update(clerkDb, database.UpdateTable("users").Filter(database.Col("name").Eq("cy")).Set("age", 2)))
+		_, err := clerkDb.Insert(ctx, database.InsertInto("users").Set("name", "dee"))
+		e.code(database.CodeAccessDenied, err)
+		e.code(database.CodeAccessDenied, clerkDb.DropTable(ctx, "orders"))
+		// Nor does a role change roles, its own or any other.
+		e.code(database.CodeAccessDenied, clerkDb.Roles().GrantEverywhere(ctx, "clerk", database.RightsAll))
+		_, err = clerkDb.Roles().List(ctx)
+		e.code(database.CodeAccessDenied, err)
+
+		// A right the server has no name for is refused before anything
+		// is sent.
+		e.contains(e.code(database.CodeInvalidRequest, roles.Grant(ctx, "clerk", database.Rights(64), "users")).Message, "64 names a right that does not exist")
+		e.code(database.CodeInvalidRequest, roles.RevokeEverywhere(ctx, "clerk", database.RightsAll+1))
+		parsed, err := database.ParseRights("read")
+		e.must(err)
+		e.same(parsed, database.RightsRead)
+		_, err = database.ParseRights("drop")
+		e.code(database.CodeInvalidRequest, err)
+		// The administrator connected to no database has no roles to list.
+		_, err = s.Admin(e).Roles().List(ctx)
+		e.code(database.CodeInvalidRequest, err)
+
+		e.must(roles.Drop(ctx, "clerk"))
+		e.refused(database.CodeAccessDenied, roleConfig(e, s, "clerk", "p"))
+		e.same(listed(), []database.RoleRights{{Role: "chief", Rights: database.RightsAll}})
+	}},
 }
 
 // --------------------------------------------------------------- restarts
@@ -340,6 +437,32 @@ func overTLS(t *testing.T, h Harness) {
 		e.matches(unread.Message, "TLS cannot be set up: /nowhere/ca.pem: .")
 		empty := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_ca="+Escaped(Fixture("server.key"))))
 		e.matches(empty.Message, `TLS cannot be set up: .*server\.key: .`)
+	})
+
+	// R-O12: a client given the server's certificate takes that one and
+	// no other, whoever signed the other and whatever name it carries.
+	run("AClientGivenTheCertificateTakesExactlyThatOne", func(e *env) {
+		certificate := "tls_cert=" + Escaped(Fixture("server.pem"))
+		for _, to := range []*Server{required, optional} {
+			// No name is compared: neither the address nor a name the
+			// certificate does not carry stands in the way.
+			for _, settings := range []string{certificate, certificate + "&tls_name=not-in-the-certificate.test"} {
+				e.must(e.connect(TLSURL(to, "127.0.0.1", settings)).Ping(ctx))
+			}
+			config := to.Config("test")
+			config.TLS = &database.TLS{Cert: Fixture("server.pem")}
+			e.must(e.connect(config).Ping(ctx))
+			for _, other := range []string{"renewed.pem", "stranger.pem", "ca.pem"} {
+				refused := e.refused(database.CodeConnection, TLSURL(to, "localhost", "tls_cert="+Escaped(Fixture(other))))
+				e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*not the one in .*%s", to.Port, regexp.QuoteMeta(other)))
+			}
+		}
+		unread := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"))
+		e.matches(unread.Message, "TLS cannot be set up: /nowhere/server.pem: .")
+		empty := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_cert="+Escaped(Fixture("server.key"))))
+		e.matches(empty.Message, `TLS cannot be set up: .*server\.key: no certificate in it`)
+		// A server that serves no TLS is not talked to in the clear either.
+		e.refused(database.CodeConnection, TLSURL(shared, "127.0.0.1", certificate))
 	})
 
 	// R-O12: a client told to use TLS never talks in the clear instead.

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -111,16 +112,28 @@ type Server struct {
 	// and connections in the clear only where it is optional.
 	TLS  string
 	Port int
-	path string
-	dir  string
-	log  *os.File
-	cmd  *exec.Cmd
-	exit chan struct{}
+	// settings are set in the server's environment besides the usual,
+	// each NAME=value.
+	settings []string
+	path     string
+	dir      string
+	log      *os.File
+	cmd      *exec.Cmd
+	exit     chan struct{}
 }
 
 // NewServer starts a server, stopped when the test ends. Without a
 // server binary the test is skipped.
 func NewServer(t testing.TB, tls string) *Server {
+	t.Helper()
+	return NewServerWith(t, tls)
+}
+
+// NewServerWith is NewServer with settings in the server's environment
+// as well, each NAME=value: DATABASE_SOCKET, DATABASE_ARCHIVE and the
+// like, with {port} in a value standing for the server's port. They
+// hold when it restarts too.
+func NewServerWith(t testing.TB, tls string, settings ...string) *Server {
 	t.Helper()
 	path := binary(t)
 	if path == "" {
@@ -138,7 +151,7 @@ func NewServer(t testing.TB, tls string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{TLS: tls, Port: port, path: path, dir: dir, log: log}
+	s := &Server{TLS: tls, Port: port, settings: settings, path: path, dir: dir, log: log}
 	t.Cleanup(s.Stop)
 	s.start(t)
 	return s
@@ -152,6 +165,9 @@ func (s *Server) environment(extra ...string) []string {
 	)
 	if s.TLS != "" {
 		env = append(env, "DATABASE_TLS_CERT="+Fixture("server.pem"), "DATABASE_TLS_KEY="+Fixture("server.key"), "DATABASE_TLS="+s.TLS)
+	}
+	for _, setting := range s.settings {
+		env = append(env, strings.ReplaceAll(setting, "{port}", strconv.Itoa(s.Port)))
 	}
 	return append(env, extra...)
 }
@@ -188,6 +204,13 @@ func (s *Server) start(t testing.TB) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// HasFiles is whether the server has the files of the named database:
+// in a cluster, whether it is the server that has the database now.
+func (s *Server) HasFiles(database string) bool {
+	_, err := os.Stat(filepath.Join(s.dir, "data", database+".db"))
+	return err == nil
 }
 
 // ReadLog is what the server has written.
@@ -253,9 +276,9 @@ func connect(t testing.TB, config database.Config) *database.Client {
 	return client
 }
 
-// Role runs `database role <arguments>` against this server: this
-// client does not send the requests that make a role or grant it
-// anything. password is the new role's, for create.
+// Role runs the server binary's own `database role <arguments>` against
+// this server, as an operator would: the client's Roles does the same
+// over a connection. password is the new role's, for create.
 func (s *Server) Role(t testing.TB, password string, arguments ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
