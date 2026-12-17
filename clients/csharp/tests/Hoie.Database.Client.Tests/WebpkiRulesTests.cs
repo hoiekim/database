@@ -315,18 +315,31 @@ public sealed class WebpkiRulesTests
     /// <summary>
     /// An RSA key of 2048 bits whose exponent, 65537, is written with a
     /// needless 0x00 before it (02 04 00 01 00 01), which ring will not
-    /// read; it signs with PKCS#1 and SHA-256.
+    /// read; or, with <paramref name="negativeModulus"/>, one of 3072 bits
+    /// whose modulus is written without the 0x00 its top bit needs
+    /// (02 82 01 80 and 384 bytes), so that it reads as negative, and whose
+    /// exponent is written as it should be. It signs with PKCS#1 and SHA-256.
     /// </summary>
-    private static Own PaddedExponent()
+    private static Own PaddedExponent(bool negativeModulus = false)
     {
-        var key = RSA.Create(2048);
+        var key = RSA.Create(negativeModulus ? 3072 : 2048);
         RSAParameters parameters = key.ExportParameters(false);
         Assert.Equal([1, 0, 1], parameters.Exponent!);
         var numbers = new AsnWriter(AsnEncodingRules.DER);
         using (numbers.PushSequence())
         {
-            numbers.WriteIntegerUnsigned(parameters.Modulus!);
-            numbers.WriteEncodedValue(Convert.FromHexString("020400010001"));
+            if (negativeModulus)
+            {
+                Assert.Equal(384, parameters.Modulus!.Length);
+                Assert.True(parameters.Modulus[0] >= 0x80);
+                numbers.WriteEncodedValue([0x02, 0x82, 0x01, 0x80, .. parameters.Modulus]);
+                numbers.WriteEncodedValue(Convert.FromHexString("0203010001"));
+            }
+            else
+            {
+                numbers.WriteIntegerUnsigned(parameters.Modulus!);
+                numbers.WriteEncodedValue(Convert.FromHexString("020400010001"));
+            }
         }
         var writer = new AsnWriter(AsnEncodingRules.DER);
         using (writer.PushSequence())
@@ -720,6 +733,7 @@ public sealed class WebpkiRulesTests
     [InlineData("root-p384-compressed")]
     [InlineData("root-p384-hybrid")]
     [InlineData("middle-rsa-exponent-padded")]
+    [InlineData("middle-rsa-modulus-negative")]
     [InlineData("root-rsa-exponent-1")]
     [InlineData("root-rsa-exponent-even")]
     [InlineData("root-rsa-exponent-big")]
@@ -873,6 +887,12 @@ public sealed class WebpkiRulesTests
             // exponent, written with a byte too many.
             case "middle-rsa-exponent-padded":
                 middle = Make("CN=middle", Authority, root, PaddedExponent());
+                await Refused([LeafOf(middle, Leaf with { Signed = "rsa-sha256" }), middle], root);
+                break;
+            // The modulus written with a byte too few, so that it reads as
+            // a negative number.
+            case "middle-rsa-modulus-negative":
+                middle = Make("CN=middle", Authority, root, PaddedExponent(negativeModulus: true));
                 await Refused([LeafOf(middle, Leaf with { Signed = "rsa-sha256" }), middle], root);
                 break;
             case "root-rsa-exponent-1":
