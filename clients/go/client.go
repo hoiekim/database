@@ -458,7 +458,11 @@ func (tx *Transaction) finish(ctx context.Context, tag uint8) error {
 	// error on commit means it was rolled back.
 	res, err := l.conn.call(ctx, plain(tag))
 	tx.note(err)
-	l.held = false
+	if !l.conn.unsent {
+		// Sent, the server has ended it; never sent, it is still open
+		// there, and the connection is closed rather than pooled.
+		l.held = false
+	}
 	l.release()
 	return ok(res, err)
 }
@@ -1023,6 +1027,10 @@ func (a *Admin) Restore(ctx context.Context, source io.Reader, replace bool) err
 		}
 	}
 	err = ok(c.call(ctx, adminRequest(adminRestoreEnd, nil)))
-	l.held = false
+	if !c.unsent {
+		// Never sent, the restore is still unfinished on the server,
+		// and the connection is closed rather than pooled.
+		l.held = false
+	}
 	return err
 }
