@@ -1748,6 +1748,20 @@ class Made:
             return
         signer = ["-signkey", f"{key}.key"] if issuer is None else ["-CA", f"{issuer}.pem", "-CAkey", f"{self.keys[issuer]}.key"]
         self.run("x509", "-req", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), *extended, *signing, "-out", f"{name}.pem")
+        if extensions is None and not self.of_version_1(name):
+            # OpenSSL 3.2 and later make every certificate of ``x509``
+            # one of version 3, with key identifiers; ``req -x509v1``,
+            # which they add, makes one of version 1.
+            with open(self.path("version-1.cnf"), "w") as f:
+                f.write("[req]\ndistinguished_name = dn\n[dn]\n")
+            signer = ["-key", f"{key}.key"] if issuer is None else ["-CA", f"{issuer}.pem", "-CAkey", f"{self.keys[issuer]}.key"]
+            self.run("req", "-x509", "-x509v1", "-config", "version-1.cnf", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), *signing, "-out", f"{name}.pem")
+            if not self.of_version_1(name):
+                raise AssertionError(f"{name} is not of version 1")
+
+    def of_version_1(self, name: str) -> bool:
+        """Whether ``name.pem`` is of version 1."""
+        return "Version: 1 (0x0)" in self.run("x509", "-in", f"{name}.pem", "-noout", "-text")
 
     def expired(self, name: str, key: str, issuer: Optional[str], serial: int, extended: List[str], signing: Sequence[str]) -> None:
         """``name.csr`` signed valid from two days ago to a day ago.
