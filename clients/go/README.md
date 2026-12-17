@@ -296,9 +296,12 @@ but keyUsage, subjectAltName, basicConstraints, nameConstraints,
 cRLDistributionPoints and extendedKeyUsage, and be signed with RSA
 (PKCS#1 or PSS) with SHA-256, 384 or 512, ECDSA with SHA-256 or 384, or
 Ed25519, by a key, the authority's too, that is RSA of 2048 to 8192 bits
-with an odd exponent of 3 to 2^33-1, P-256 or P-384 (its point written
-in full), or Ed25519; and at most six authorities may stand between it
-and the one given. Of a PEM file only its certificates are read, so one
+with an odd exponent of 3 to 2^33-1 (each integer written in the fewest
+bytes, never negative), P-256 or P-384 (its point written in full), or
+Ed25519; and at most six authorities may stand between it and the one
+given. A chain in which any certificate, the authority given included,
+has one of the keys webpki distrusts (those of eMudhra's G3
+authorities) is refused. Of a PEM file only its certificates are read, so one
 that holds a key as well will do; one with none is an error of code
 `CodeConnection`. So is an empty name (no host, or the URL's host `[]`,
 and no `tls_name`), with any of the TLS settings, before anything is

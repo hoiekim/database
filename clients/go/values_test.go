@@ -5,9 +5,14 @@ package database
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"math"
 	"math/big"
@@ -511,5 +516,94 @@ func TestWhyNoChainIsTakenIsSaidOfTheFirst(t *testing.T) {
 	}
 	if why := forServers(nil); why == nil || why.Error() != "the server's certificate leads to no authority" {
 		t.Error(why)
+	}
+}
+
+// R-O12: a key webpki distrusts (one of eMudhra's G3 authorities') is
+// refused wherever it stands in a chain Go verified: the server's
+// certificate, one above it, or the authority given. No one holds such
+// a key, so each certificate here is the same one with that key written
+// in place of its own, and not signed again (the chain check does not
+// look at signatures; Go's verification did that).
+func TestADistrustedKeyIsRefusedWhereverItStands(t *testing.T) {
+	distrustedKey, err := hex.DecodeString("3076301006072a8648ce3d020106052b810400220362000473897aa0eb3cfdca8b12402ffaf0abc4e1212baf8dee778ac9ee2d6db83fac280c5e05638ae7a2acd71c322a8e361cdeb9f69c4302b9dd8d73d1cc6caab2cc0aee4e216ce979dd518a4af4b626e5684cdd658037ed0c854e4cc12f4cf8646d0d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(distrustedKey); hex.EncodeToString(sum[:]) != "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b" {
+		t.Fatalf("the key copied is not the one listed: %x", sum)
+	}
+	issue := func(name string, authority bool, issuer *x509.Certificate, issuerKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			BasicConstraintsValid: true,
+			IsCA:                  authority,
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			DNSNames:              []string{"localhost"},
+		}
+		if issuer == nil {
+			issuer, issuerKey = template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, issuer, &key.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certificate, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return certificate, key
+	}
+	// distrust is certificate with the distrusted key in place of its own.
+	distrust := func(certificate *x509.Certificate) *x509.Certificate {
+		sequence := func(parts ...[]byte) []byte {
+			der, err := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Bytes: bytes.Join(parts, nil)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return der
+		}
+		var signed struct{ Certificate, Algorithm, Signature asn1.RawValue }
+		if _, err := asn1.Unmarshal(certificate.Raw, &signed); err != nil {
+			t.Fatal(err)
+		}
+		var parts [][]byte
+		for rest := signed.Certificate.Bytes; len(rest) > 0; {
+			var part asn1.RawValue
+			if rest, err = asn1.Unmarshal(rest, &part); err != nil {
+				t.Fatal(err)
+			}
+			parts = append(parts, part.FullBytes)
+		}
+		// version, serialNumber, signature, issuer, validity, subject,
+		// subjectPublicKeyInfo.
+		parts[6] = distrustedKey
+		changed, err := x509.ParseCertificate(sequence(sequence(parts...), signed.Algorithm.FullBytes, signed.Signature.FullBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	root, rootKey := issue("root", true, nil, nil)
+	intermediate, intermediateKey := issue("intermediate", true, root, rootKey)
+	leaf, _ := issue("localhost", false, intermediate, intermediateKey)
+	if err := notTaken([]*x509.Certificate{leaf, intermediate, root}); err != nil {
+		t.Fatal(err)
+	}
+	for name, chain := range map[string][]*x509.Certificate{
+		"the server's":    {distrust(leaf), intermediate, root},
+		"an intermediate": {leaf, distrust(intermediate), root},
+		"the authority":   {leaf, intermediate, distrust(root)},
+	} {
+		if err := notTaken(chain); err == nil || !strings.Contains(err.Error(), "distrusted") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

@@ -883,6 +883,12 @@ func overTLS(t *testing.T, h Harness) {
 			addByGo("IntermediateOf"+how+"Point", "elliptic curve point", root, leafOf(pointed, nil), pointWritten(e, pointed, root, hybrid))
 		}
 
+		// An RSA key's exponent written with a needless leading zero, as
+		// ring will not read it (Go does not read it either; nor does the
+		// database's server serve it).
+		padded := IssueCertificateKeyed(e, root, true, rsaKey(2048), nil)
+		addByGo("IntermediateOfRSAExponentWrittenLong", "RSA public exponent", root, leafOf(padded, nil), exponentPadded(e, padded, root))
+
 		// An authority's certificate is not a server's, issued or its
 		// own authority.
 		add("LeafMarkedAuthority", "CA:TRUE", root, leafOf(root, markedAuthority))
@@ -1279,6 +1285,43 @@ func pointWritten(t testing.TB, issued, signer *Issued, hybrid bool) *Issued {
 			t.Fatal(err)
 		}
 		spki.Key = asn1.BitString{Bytes: point, BitLength: 8 * len(point)}
+		der, err := asn1.Marshal(spki)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts[6] = der
+		return parts
+	}), issued.key)
+}
+
+// exponentPadded is issued, a certificate of an RSA key of exponent
+// 65537, with that exponent written with a needless leading zero (02 04
+// 00 01 00 01), signed again by signer (of P-256): the same key written
+// as no DER INTEGER is, which Go does not read, as ring does not take it.
+func exponentPadded(t testing.TB, issued, signer *Issued) *Issued {
+	t.Helper()
+	key := issued.Certificate.PublicKey.(*rsa.PublicKey)
+	if key.E != 65537 {
+		t.Fatalf("an exponent of %d is not 65537", key.E)
+	}
+	return writtenUnread(t, rewritten(t, issued, signer, "300a06082a8648ce3d040302", crypto.SHA256, func(parts [][]byte) [][]byte {
+		var spki struct {
+			Algorithm asn1.RawValue
+			Key       asn1.BitString
+		}
+		if _, err := asn1.Unmarshal(parts[6], &spki); err != nil {
+			t.Fatal(err)
+		}
+		modulus, err := asn1.Marshal(key.N)
+		if err != nil {
+			t.Fatal(err)
+		}
+		integers := append(modulus, 0x02, 0x04, 0x00, 0x01, 0x00, 0x01)
+		written, err := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Bytes: integers})
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki.Key = asn1.BitString{Bytes: written, BitLength: 8 * len(written)}
 		der, err := asn1.Marshal(spki)
 		if err != nil {
 			t.Fatal(err)

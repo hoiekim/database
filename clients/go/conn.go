@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -209,6 +210,20 @@ var (
 		"300a06082a8648ce3d040302", "300a06082a8648ce3d040303",
 		"300506032b6570",
 	}
+	// distrusted are the keys webpki refuses wherever they stand in a
+	// chain, the authority's included (DISTRUSTED_SPKIS, eMudhra's G3
+	// authorities): the SHA-256 of each one's whole subjectPublicKeyInfo,
+	// in hex.
+	distrusted = []string{
+		"ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+		"49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+		"e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+		"5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+		"ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+		"92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+		"43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+		"63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+	}
 )
 
 // forServers is whether one of the chains Go verified, the server's
@@ -283,8 +298,13 @@ func notTaken(chain []*x509.Certificate) error {
 	// server's own its side of the handshake. An RSA key's exponent is
 	// as ring takes it (odd, 3 to 2^33-1), where Go takes any; a point
 	// of P-256 or P-384 not written in full (compressed or hybrid) Go
-	// does not read, as ring does not take it.
+	// does not read, as ring does not take it; nor does Go read an RSA
+	// key's integers written longer than they need be, or negative, as
+	// ring does not take them.
 	for _, certificate := range chain {
+		if spki := sha256.Sum256(certificate.RawSubjectPublicKeyInfo); slices.Contains(distrusted, hex.EncodeToString(spki[:])) {
+			return errors.New("the server's certificate, or one above it, has a key that is distrusted (one of eMudhra's G3 authorities)")
+		}
 		taken := false
 		switch key := certificate.PublicKey.(type) {
 		case *rsa.PublicKey:
