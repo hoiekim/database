@@ -134,7 +134,8 @@ public final class Admin {
      * commit it ever acknowledged. Reads go on. The hold occupies one of the
      * client's connections and lasts as long as the guard: released, or lost
      * with its connection or with the server, the database takes writes
-     * again. Only a server of a cluster holds a database. See
+     * again. Only a server built with the cluster feature holds a database;
+     * another refuses with {@link ErrorCode#INVALID_REQUEST}. See
      * {@link Client#moveDatabase}.
      */
     public Held hold(String name) {

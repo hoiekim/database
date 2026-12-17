@@ -1519,7 +1519,8 @@ class IntegrationTest {
         void aStatementTheServerLetGoIsSentAgain() {
             // The server keeps 256 statements a connection; this connection
             // ran more, so the first is gone there, and the client, which
-            // still takes it for kept, sends it again when told.
+            // still takes it for kept, sends it again when told. (The
+            // database held in this process keeps none.)
             Client one = later(target.client(name, c -> c.withPoolSize(1)));
             Prepared first = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
             assertEquals(1, one.execute(first, List.of(1)).size());
@@ -1527,7 +1528,13 @@ class IntegrationTest {
                 one.execute(new Prepared(Query.table("accounts").key(List.of(Expr.param(0))).limit(n + 1)), List.of(2));
             }
             Conn conn = one.pool.idle().get(0);
-            assertTrue(conn.keptStatements() > 256, "the client takes more for kept than the server keeps");
+            if (TestServer.EMBEDDED) {
+                // The database held in this process keeps none: each run
+                // brings its statement.
+                assertEquals(0, conn.keptStatements(), "nothing taken for kept in the process");
+            } else {
+                assertTrue(conn.keptStatements() > 256, "the client takes more for kept than the server keeps");
+            }
             assertEquals(1, one.execute(first, List.of(1)).size());
             // Once more, by its number alone.
             assertEquals(1, one.execute(first, List.of(2)).size());
@@ -1700,16 +1707,35 @@ class IntegrationTest {
             assertEquals(before + 1, balance());
         }
 
-        // The embedded package takes only a Config's pool size, statement
-        // timeout and lock wait.
         @Test
-        @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
-        void theRunsBesideTheOthersAreSetByTheConfigurationOrTheUrl() {
+        void theRunsBesideTheOthersAreSetByTheConfiguration() {
             Client other = later(target.client(name));
             TxnKind o = TxnKind.OPTIMISTIC;
             TxnKind e = TxnKind.EXCLUSIVE;
             Client one = later(target.client(name, c -> c.withOptimisticRuns(1)));
             assertEquals(List.of(o, e), conflicting(one, other, true));
+            Client none = later(target.client(name, c -> c.withOptimisticRuns(0)));
+            assertEquals(List.of(e), conflicting(none, other, true));
+            assertEquals(List.of(e), conflicting(none, other, false));
+            // With none, a transaction holds the write lock from its first
+            // statement: another writer that waits briefly for it gives up.
+            Client brief = later(target.client(name, c -> c.withLockWait(Duration.ofMillis(200))));
+            long before = balance();
+            none.transaction(tx -> {
+                tx.get("accounts", List.of(1));
+                code(ErrorCode.LOCK_TIMEOUT, () -> brief.exclusive(t -> t.update(bump())));
+                return null;
+            });
+            assertEquals(before, balance());
+        }
+
+        // The URL is a server's.
+        @Test
+        @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+        void theRunsBesideTheOthersAreSetByTheUrl() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
             Client three = later(Client.connect("database://" + name + ":" + TestServer.PASSWORD + "@127.0.0.1:"
                     + server().port + "?optimistic_runs=3"));
             assertEquals(List.of(o, o, o, e), conflicting(three, other, true));
@@ -1717,8 +1743,6 @@ class IntegrationTest {
                     + server().port + "?optimistic_runs=0"));
             assertEquals(List.of(e), conflicting(none, other, true));
             assertEquals(List.of(e), conflicting(none, other, false));
-            none = later(target.client(name, c -> c.withOptimisticRuns(0)));
-            assertEquals(List.of(e), conflicting(none, other, true));
         }
 
         @Test

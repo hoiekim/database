@@ -86,6 +86,18 @@ final class Conn {
      * number: named again, one is sent without the statement itself.
      */
     private final Set<Long> kept = new HashSet<>();
+    /**
+     * Whether the connection is a {@link Transport} to the database held in
+     * this process, whose sessions keep no prepared statements: each one is
+     * sent whole, every time, and none is noted as kept.
+     */
+    private final boolean near;
+
+    /**
+     * A transport that plays a server's part and keeps prepared statements
+     * as a server does: for tests of what a connection to a server sends.
+     */
+    interface KeepsStatements extends Transport {}
 
     private final Socket socket;
     /** A Unix domain socket, read and written without blocking so that a wait can end. */
@@ -139,6 +151,7 @@ final class Conn {
             } catch (IOException e) {
                 throw new DbException(ErrorCode.CONNECTION, "cannot open the database: " + e.getMessage());
             }
+            near = !(transport instanceof KeepsStatements);
             socket = null;
             in = null;
             out = null;
@@ -147,6 +160,7 @@ final class Conn {
             key = null;
         } else if (config.socket() != null) {
             transport = null;
+            near = false;
             socket = null;
             in = null;
             out = null;
@@ -160,6 +174,7 @@ final class Conn {
             }
         } else {
             transport = null;
+            near = false;
             channel = null;
             selector = null;
             key = null;
@@ -721,9 +736,13 @@ final class Conn {
     /**
      * Remembers which statements the server now keeps: those sent with a
      * request that it took in. A request refused as it stood, before its
-     * statements were looked at, proves nothing.
+     * statements were looked at, proves nothing. The database held in this
+     * process keeps nothing.
      */
     private void noteKept(Request request, DbException error) {
+        if (near) {
+            return;
+        }
         if (error != null && (error.code() == ErrorCode.CONNECTION || error.code() == ErrorCode.INVALID_REQUEST
                 || error.code() == ErrorCode.NOT_PREPARED || error.code() == ErrorCode.UNAVAILABLE)) {
             return;

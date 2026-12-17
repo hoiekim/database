@@ -26,6 +26,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
 import org.junit.jupiter.api.Test;
@@ -304,7 +305,7 @@ class NewRequestsTest {
     }
 
     /** A transport that records each request and answers as the test says. */
-    static final class Recorder implements Transport {
+    static final class Recorder implements Conn.KeepsStatements {
         final List<Sent> sent;
         private final Function<Sent, byte[]> answer;
         boolean closed;
@@ -402,6 +403,54 @@ class NewRequestsTest {
             sent.clear();
             db.execute(byKey, List.of(4));
             assertEquals(List.of(false), sent.stream().map(s -> carries(s, byKey.id())).toList());
+        }
+    }
+
+    @Test
+    void theDatabaseHeldInTheProcessIsSentEveryPreparedStatementWhole() {
+        // A transport of the database held in this process, whose sessions
+        // keep no statements: it answers a number alone NotPrepared, as
+        // they do.
+        List<Sent> sent = new ArrayList<>();
+        Prepared byKey = new Prepared(BY_KEY);
+        Function<Sent, byte[]> answer = request -> {
+            if (request.kind() == Codec.BATCH) {
+                return frames(rows(false), rows(false));
+            }
+            return carries(request, byKey.id()) ? frames(rows(false)) : frames(error(ErrorCode.NOT_PREPARED));
+        };
+        try (Client db = Client.connect(new Config("", 0).withDatabase("shop").withPoolSize(1), () -> {
+            Recorder recorder = new Recorder(sent, answer);
+            return new Transport() {
+                @Override
+                public byte[] call(byte[] frame, Duration timeout) throws IOException {
+                    return recorder.call(frame, timeout);
+                }
+
+                @Override
+                public void close() {
+                    recorder.close();
+                }
+            };
+        })) {
+            int runs = 5;
+            for (int n = 0; n < runs; n++) {
+                db.execute(byKey, List.of(n));
+            }
+            // One call a run, each with the statement.
+            assertEquals(Collections.nCopies(runs, true), sent.stream().map(s -> carries(s, byKey.id())).toList());
+            sent.clear();
+            Batch batch = new Batch().addPrepared(byKey, List.of(1)).addPrepared(byKey, List.of(2));
+            db.batch(batch);
+            db.batch(batch);
+            Codec.Writer whole = new Codec.Writer();
+            Codec.putRequest(whole, batch.request());
+            assertEquals(2, sent.size());
+            for (Sent s : sent) {
+                assertTrue(s.hex().endsWith(Describe.hex(whole.toByteArray())), "a batch, with its statements");
+            }
+            Conn conn = db.pool.idle().get(0);
+            assertEquals(0, conn.keptStatements());
         }
     }
 

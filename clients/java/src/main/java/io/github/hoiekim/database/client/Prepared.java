@@ -16,7 +16,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * as it is decoded; after that only its number and the values travel. That
  * is most of what a small request costs either side, so it is worth doing
  * for whatever an application runs often: build each such statement once,
- * when the application starts, and keep it.
+ * when the application starts, and keep it. The database held in the
+ * application's own process (a {@link Connector}) keeps no statements:
+ * there each run hands it the statement whole, which costs no more than
+ * any other request does there.
  *
  * <pre>{@code
  * static final Prepared BY_TOKEN = new Prepared(Query.table("sessions")

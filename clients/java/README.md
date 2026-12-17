@@ -148,7 +148,11 @@ tx.execute(byUser, List.of(userId));               // in a transaction too
 A `Prepared` is shared by every client and connection; each connection
 sends the statement the first time it runs it. The server keeps 256
 statements a connection: a run the server answers `NOT_PREPARED` is sent
-again with its statement, by itself, so this is never thrown.
+again with its statement, by itself, so this is never thrown. The
+database held in the application's own process (a `Connector`, as the
+package `kim.hoie:database` makes) keeps no statements: there each run
+hands it the statement whole, which costs no more than any other request
+does there.
 
 A `Batch` is statements sent in one request and run as one transaction
 of their own, which commits only if each succeeds. `expect(n)` after a
