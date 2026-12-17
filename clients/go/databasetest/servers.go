@@ -2,12 +2,19 @@ package databasetest
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -444,7 +451,7 @@ func overTLS(t *testing.T, h Harness) {
 		unread := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_ca=%2Fnowhere%2Fca.pem"))
 		e.matches(unread.Message, "TLS cannot be set up: /nowhere/ca.pem: .")
 		empty := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_ca="+Escaped(Fixture("server.key"))))
-		e.matches(empty.Message, `TLS cannot be set up: .*server\.key: .`)
+		e.matches(empty.Message, `TLS cannot be set up: .*server\.key holds no certificate`)
 	})
 
 	// R-O12: a client given the server's certificate takes that one and
@@ -468,9 +475,88 @@ func overTLS(t *testing.T, h Harness) {
 		unread := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"))
 		e.matches(unread.Message, "TLS cannot be set up: /nowhere/server.pem: .")
 		empty := e.refused(database.CodeConnection, TLSURL(required, "localhost", "tls_cert="+Escaped(Fixture("server.key"))))
-		e.matches(empty.Message, `TLS cannot be set up: .*server\.key: no certificate in it`)
+		e.matches(empty.Message, `TLS cannot be set up: .*server\.key holds no certificate`)
 		// A server that serves no TLS is not talked to in the clear either.
 		e.refused(database.CodeConnection, TLSURL(shared, "127.0.0.1", certificate))
+	})
+
+	// R-O12, rule 17(d): the authorities of tls_ca and the names a
+	// certificate is for are read as the Rust client reads them. Each
+	// certificate of a tls_ca file counts only as the issuer of one in
+	// the server's chain; a name is looked for only among the
+	// certificate's own names, never its common name, and a wildcard is
+	// the whole leftmost label or nothing.
+	run("AuthoritiesAndNamesAreReadAsTheRustClientReadsThem", func(e *env) {
+		served := func(name string) *Server {
+			s := NewServerServing(e, Fixture(name+".pem"), Fixture(name+".key"))
+			s.Client(e, "test").Close()
+			return s
+		}
+		file := func(name string, parts ...[]byte) string {
+			path := filepath.Join(e.TempDir(), name)
+			e.must(os.WriteFile(path, bytes.Join(parts, nil), 0o600))
+			return path
+		}
+		read := func(name string) []byte {
+			text, err := os.ReadFile(Fixture(name))
+			e.must(err)
+			return text
+		}
+		authority := func(path, name string) string {
+			return "tls_ca=" + Escaped(path) + "&tls_name=" + name
+		}
+		accepted := func(to *Server, settings string) {
+			e.Helper()
+			e.must(e.connect(TLSURL(to, "127.0.0.1", settings)).Ping(ctx))
+		}
+		refused := func(to *Server, settings string) {
+			e.Helper()
+			refused := e.refused(database.CodeConnection, TLSURL(to, "127.0.0.1", settings))
+			e.matches(refused.Message, fmt.Sprintf("the TLS handshake with the database at 127.0.0.1:%d failed: .", to.Port))
+		}
+
+		// An intermediate authority is one to trust by itself, without
+		// the root above it; the root is one too.
+		chained := served("intermediate")
+		for _, ca := range []string{"intermediate-ca.pem", "chain-ca.pem"} {
+			for _, name := range []string{"database.test", "127.0.0.1"} {
+				accepted(chained, authority(Fixture(ca), name))
+			}
+		}
+		refused(chained, authority(Fixture("ca.pem"), "database.test"))
+		// The server's own certificate is no authority, whether the
+		// server sends the authority above it or not: it issued
+		// nobody's in the chain.
+		block, _ := pem.Decode(read("intermediate.pem"))
+		refused(chained, authority(file("leaf.pem", pem.EncodeToMemory(block)), "database.test"))
+		required := NewServer(e, "required")
+		required.Client(e, "test").Close()
+		refused(required, authority(Fixture("server.pem"), "localhost"))
+		// Beside its authority it does no harm.
+		accepted(required, authority(file("both.pem", read("server.pem"), read("ca.pem")), "localhost"))
+		// A certificate that issued itself is its own authority.
+		certificate, key := selfIssuedCertificate(e)
+		selfIssued := NewServerServing(e, certificate, key)
+		selfIssued.Client(e, "test").Close()
+		accepted(selfIssued, authority(certificate, "localhost"))
+
+		// A certificate whose subject's common name is the name, with no
+		// names of its own, is for nothing; exactly that certificate is
+		// still the server's.
+		commonName := served("common-name")
+		refused(commonName, authority(Fixture("chain-ca.pem"), "database.test"))
+		accepted(commonName, "tls_cert="+Escaped(Fixture("common-name.pem"))+"&tls_name=database.test")
+
+		// d*.example.test is for no name.
+		partial := served("partial-wildcard")
+		for _, name := range []string{"database.example.test", "d.example.test", "d*.example.test"} {
+			refused(partial, authority(Fixture("chain-ca.pem"), name))
+		}
+
+		// Only the certificates of a file are read: a key beside them,
+		// before or after, is passed over.
+		accepted(chained, "tls_cert="+Escaped(file("with-key.pem", read("intermediate.key"), read("intermediate.pem"))))
+		accepted(chained, authority(file("ca-with-key.pem", read("chain-ca.pem"), read("intermediate.key")), "database.test"))
 	})
 
 	// R-O12: a client told to use TLS never talks in the clear instead.
@@ -508,4 +594,42 @@ func overTLS(t *testing.T, h Harness) {
 		e.must(err)
 		e.same(version, uint16(tls.VersionTLS13))
 	})
+}
+
+// selfIssuedCertificate writes a certificate for localhost that is its
+// own issuer and says it is no authority, and its key, and returns the
+// two files.
+func selfIssuedCertificate(t testing.TB) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "self-issued"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certificate, keyFile := filepath.Join(dir, "self-issued.pem"), filepath.Join(dir, "self-issued.key")
+	if err := os.WriteFile(certificate, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certificate, keyFile
 }

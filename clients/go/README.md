@@ -269,6 +269,16 @@ server that cannot be verified, or that serves no TLS, is an error of
 code `CodeConnection` before the password is sent. Only TLS 1.3 is
 spoken.
 
+The files and names are read as the Rust client reads them. Each
+certificate of a `tls_ca` file is taken as the issuer of one in the
+chain the server sends, so an intermediate authority alone will do, and
+the server's own certificate will not unless it is its own issuer. The
+name is looked for only among the certificate's DNS names and addresses,
+never its common name, and a `*` stands for one whole leftmost label
+(`*.example.com`, never `d*.example.com`). Of a PEM file only its
+certificates are read, so one that holds a key as well will do; one
+with none is an error of code `CodeConnection`.
+
 An application on the server's own host can connect through the
 server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:
 `?socket=/run/database/database.sock` in the URL, or `Config.Socket`.

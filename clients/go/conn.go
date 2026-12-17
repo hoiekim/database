@@ -45,8 +45,10 @@ func lost(what string, cause error) *DbError {
 // read the password.
 type TLS struct {
 	// CA is a file of PEM certificates: the authorities whose word is
-	// taken for the server's certificate, and no other. Empty for the
-	// authorities this system trusts.
+	// taken for the server's certificate, and no other. Each counts as
+	// the issuer of a certificate of the server's chain: an intermediate
+	// authority alone will do, the server's own certificate only where
+	// it issued itself. Empty for the authorities this system trusts.
 	CA string
 	// Cert, in place of CA, is a file of PEM certificates whose first
 	// the server must present, byte for byte. Nobody else's word is
@@ -73,10 +75,11 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 		config.ServerName = t.Name
 	}
 	if t.Cert != "" {
-		want, err := firstCertificate(t.Cert)
+		certificates, err := pemCertificates(t.Cert)
 		if err != nil {
 			return nil, err
 		}
+		want := certificates[0].Raw
 		// The chain and the name are not what is checked: the
 		// certificate itself is. The handshake still checks the
 		// server's signature with that certificate's key.
@@ -90,25 +93,53 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 		return config, nil
 	}
 	if t.CA != "" {
-		pem, err := os.ReadFile(t.CA)
+		authorities, err := pemCertificates(t.CA)
 		if err != nil {
-			var path *fs.PathError
-			if errors.As(err, &path) {
-				err = path.Err
-			}
-			return nil, dbError(CodeConnection, "TLS cannot be set up: %s: %v", t.CA, err)
+			return nil, err
 		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(pem) {
-			return nil, dbError(CodeConnection, "TLS cannot be set up: %s: no certificate in it", t.CA)
+		// Each certificate of the file is taken as the issuer of one in
+		// the server's chain, as the Rust client takes it, and as no
+		// more. Go's own check would take the server's certificate for
+		// verified as soon as the file holds it, whoever issued it: so
+		// the chain is verified here, with that certificate left out of
+		// the authorities unless it is its own issuer.
+		name := config.ServerName
+		config.InsecureSkipVerify = true
+		config.VerifyConnection = func(state tls.ConnectionState) error {
+			return verifyChain(state.PeerCertificates, authorities, name)
 		}
-		config.RootCAs = roots
 	}
 	return config, nil
 }
 
-// firstCertificate is the DER bytes of the first certificate of a PEM file.
-func firstCertificate(path string) ([]byte, error) {
+// verifyChain is whether the chain a server presented, its own
+// certificate first, leads to one of the authorities and is for name.
+// An authority that is the server's own certificate counts only where
+// that certificate issued itself.
+func verifyChain(chain []*x509.Certificate, authorities []*x509.Certificate, name string) error {
+	if len(chain) == 0 {
+		return errors.New("the server presented no certificate")
+	}
+	own := chain[0]
+	issuedItself := bytes.Equal(own.RawIssuer, own.RawSubject) &&
+		own.CheckSignature(own.SignatureAlgorithm, own.RawTBSCertificate, own.Signature) == nil
+	roots := x509.NewCertPool()
+	for _, authority := range authorities {
+		if issuedItself || !bytes.Equal(authority.Raw, own.Raw) {
+			roots.AddCert(authority)
+		}
+	}
+	intermediates := x509.NewCertPool()
+	for _, certificate := range chain[1:] {
+		intermediates.AddCert(certificate)
+	}
+	_, err := own.Verify(x509.VerifyOptions{DNSName: name, Roots: roots, Intermediates: intermediates})
+	return err
+}
+
+// pemCertificates is the certificates of a PEM file, in order. Its other
+// blocks, a private key for one, are passed over.
+func pemCertificates(path string) ([]*x509.Certificate, error) {
 	text, err := os.ReadFile(path)
 	if err != nil {
 		var pathErr *fs.PathError
@@ -117,16 +148,26 @@ func firstCertificate(path string) ([]byte, error) {
 		}
 		return nil, dbError(CodeConnection, "TLS cannot be set up: %s: %v", path, err)
 	}
+	var certificates []*x509.Certificate
 	for {
 		var block *pem.Block
 		block, text = pem.Decode(text)
 		if block == nil {
-			return nil, dbError(CodeConnection, "TLS cannot be set up: %s: no certificate in it", path)
+			break
 		}
-		if block.Type == "CERTIFICATE" {
-			return block.Bytes, nil
+		if block.Type != "CERTIFICATE" {
+			continue
 		}
+		certificate, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, dbError(CodeConnection, "TLS cannot be set up: %s: %v", path, err)
+		}
+		certificates = append(certificates, certificate)
 	}
+	if len(certificates) == 0 {
+		return nil, dbError(CodeConnection, "TLS cannot be set up: %s holds no certificate", path)
+	}
+	return certificates, nil
 }
 
 // Config is where the server is and how to talk to it. Make one with

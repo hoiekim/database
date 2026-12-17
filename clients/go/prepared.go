@@ -53,8 +53,9 @@ var preparedNumbers atomic.Uint64
 //
 // It is safe to share between goroutines. It belongs to no client or
 // connection, and may be used with any, inside a transaction or not. A
-// statement the server cannot keep (one larger than 64 KiB once encoded)
-// is refused with CodeInvalidRequest when it is run.
+// statement a server cannot keep (one larger than 64 KiB once encoded)
+// is refused by the server with CodeInvalidRequest when it is run; the
+// database held in the process, which keeps none, runs it.
 type Prepared struct {
 	id        uint64
 	statement request

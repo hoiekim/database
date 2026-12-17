@@ -50,7 +50,12 @@ func Repository() string {
 }
 
 // Fixture is a file of protocol/fixtures/tls: the test authority ca.pem,
-// the server's server.pem and server.key signed by it, and a stranger's.
+// the server's server.pem and server.key signed by it, and a stranger's;
+// and chain-ca.pem, the intermediate authority intermediate-ca.pem it
+// issued, and the certificates that one issued, each followed by it:
+// intermediate.pem (for the same names as server.pem), common-name.pem
+// (database.test only as its subject's common name) and
+// partial-wildcard.pem (for d*.example.test).
 func Fixture(name string) string {
 	return filepath.Join(Repository(), "protocol", "fixtures", "tls", name)
 }
@@ -112,6 +117,9 @@ type Server struct {
 	// and connections in the clear only where it is optional.
 	TLS  string
 	Port int
+	// certificate and key are the files of the certificate it serves,
+	// where it is not the fixtures' server.pem.
+	certificate, key string
 	// settings are set in the server's environment besides the usual,
 	// each NAME=value.
 	settings []string
@@ -157,6 +165,33 @@ func NewServerWith(t testing.TB, tls string, settings ...string) *Server {
 	return s
 }
 
+// NewServerServing is NewServer serving only under TLS, with the
+// certificate (and the chain after it) in the PEM file certificate and
+// its key in key. Its Config takes exactly that certificate.
+func NewServerServing(t testing.TB, certificate, key string) *Server {
+	t.Helper()
+	path := binary(t)
+	if path == "" {
+		t.Skip("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
+	}
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("", "database-go-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{TLS: "required", Port: port, certificate: certificate, key: key, path: path, dir: dir, log: log}
+	t.Cleanup(s.Stop)
+	s.start(t)
+	return s
+}
+
 func (s *Server) environment(extra ...string) []string {
 	env := append(os.Environ(),
 		"DATABASE_ADMIN_PASSWORD="+AdminPassword,
@@ -164,7 +199,11 @@ func (s *Server) environment(extra ...string) []string {
 		"DATABASE_LISTEN=127.0.0.1:"+strconv.Itoa(s.Port),
 	)
 	if s.TLS != "" {
-		env = append(env, "DATABASE_TLS_CERT="+Fixture("server.pem"), "DATABASE_TLS_KEY="+Fixture("server.key"), "DATABASE_TLS="+s.TLS)
+		certificate, key := Fixture("server.pem"), Fixture("server.key")
+		if s.certificate != "" {
+			certificate, key = s.certificate, s.key
+		}
+		env = append(env, "DATABASE_TLS_CERT="+certificate, "DATABASE_TLS_KEY="+key, "DATABASE_TLS="+s.TLS)
 	}
 	for _, setting := range s.settings {
 		env = append(env, strings.ReplaceAll(setting, "{port}", strconv.Itoa(s.Port)))
@@ -236,6 +275,9 @@ func (s *Server) ConfigWith(name, password string, clear bool) database.Config {
 	config := database.NewConfig("127.0.0.1", s.Port, name, password)
 	if s.TLS != "" && !clear {
 		config.TLS = &database.TLS{CA: Fixture("ca.pem")}
+		if s.certificate != "" {
+			config.TLS = &database.TLS{Cert: s.certificate}
+		}
 	}
 	return config
 }

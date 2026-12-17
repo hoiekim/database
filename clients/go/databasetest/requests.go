@@ -170,12 +170,16 @@ var prepared = []test{
 		}
 
 		// What a server cannot keep is refused, and nothing is kept in
-		// its place: the connection is as usable as before. (The database
-		// held in the process keeps no statements: it is handed them.)
+		// its place: the connection is as usable as before. The database
+		// held in the process keeps no statements, being handed them, so
+		// there it runs.
+		pad := strings.Repeat("x", 70_000)
+		huge := database.NewPrepared(database.QueryTable("accounts").Select("pad", database.Val(pad)))
 		if e.h.Server() == nil {
+			rows := e.rows(db.Execute(ctx, huge))
+			e.same(rows.Column("pad"), []any{pad, pad, pad})
 			return
 		}
-		huge := database.NewPrepared(database.QueryTable("accounts").Filter(database.Col("id").Ne(strings.Repeat("x", 70_000))))
 		_, err := db.Execute(ctx, huge)
 		e.code(database.CodeInvalidRequest, err)
 		_, err = db.Execute(ctx, huge)
