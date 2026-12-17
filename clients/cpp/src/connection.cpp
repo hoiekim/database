@@ -30,6 +30,8 @@
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+#include "tls.hpp"
 #endif
 
 namespace hoie::database {
@@ -757,11 +759,14 @@ bool signature_rust_takes(X509* certificate) {
 /// fewer and positive, or the key is not written as ring reads it: both
 /// INTEGERs non-empty, without a needless leading zero (which OpenSSL's
 /// reading of the sequence refuses, where its reading of the key takes it),
-/// and neither negative (which OpenSSL takes of a modulus).
+/// and neither negative (which OpenSSL takes of a modulus), with nothing
+/// after the sequence (which OpenSSL's reading of the sequence leaves
+/// unread).
 std::uint64_t exponent_of(const unsigned char* key, int length) {
+    const unsigned char* const start = key;
     STACK_OF(ASN1_TYPE)* parts = d2i_ASN1_SEQUENCE_ANY(nullptr, &key, length);
     std::uint64_t exponent = 0;
-    if (parts != nullptr && sk_ASN1_TYPE_num(parts) == 2) {
+    if (parts != nullptr && key == start + length && sk_ASN1_TYPE_num(parts) == 2) {
         const ASN1_TYPE* modulus = sk_ASN1_TYPE_value(parts, 0);
         const ASN1_TYPE* part = sk_ASN1_TYPE_value(parts, 1);
         if (modulus->type != V_ASN1_INTEGER || ASN1_STRING_type(modulus->value.integer) != V_ASN1_INTEGER || part->type != V_ASN1_INTEGER ||

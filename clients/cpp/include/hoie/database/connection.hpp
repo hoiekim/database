@@ -172,11 +172,6 @@ using Connector = std::function<std::unique_ptr<Transport>()>;
 namespace detail {
 class Link;
 class TlsContext;
-/// For the tests, in a build with TLS: what the client asks of a chain
-/// beyond OpenSSL's verification, as the Rust client asks it, of the
-/// certificates `chain` (in DER, the server's first, the anchor last): 0
-/// if it takes it, else OpenSSL's code for why not.
-int chain_refusal(const std::vector<Bytes>& chain);
 }  // namespace detail
 
 /// What a client's connections over TLS are verified against: made once

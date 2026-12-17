@@ -303,9 +303,9 @@ and has no critical extension but key usage, subject alternative name,
 basic and name constraints, CRL distribution points and extended key
 usage; every key in the chain is RSA of 2048 to 8192 bits with an odd
 public exponent of 3 to 2^33 - 1 (modulus and exponent written as DER
-writes them: no needless leading zero, neither negative), ECDSA on P-256
-or P-384 with its point uncompressed, or Ed25519, and none is one of the
-eight keys the Rust client distrusts (eMudhra's G3 authorities); the server's
+writes them: no needless leading zero, neither negative, nothing after
+them), ECDSA on P-256 or P-384 with its point uncompressed, or Ed25519,
+and none is one of the eight keys the Rust client distrusts (eMudhra's G3 authorities); the server's
 certificate is no authority, and
 each between it and the one trusted is one, by its basic constraints,
 within its path length, and there are at most six of them; and the names an authority is limited to, the file's

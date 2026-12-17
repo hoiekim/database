@@ -42,6 +42,8 @@
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+#include "../src/tls.hpp"
 #endif
 
 using namespace hoie::database;
@@ -2810,7 +2812,8 @@ std::string write_all(const std::string& path, const std::vector<Certificate>& c
 // one, within its path length, and there are at most six of them; every
 // key is one it verifies with, as ring reads it (an EC point
 // uncompressed, an RSA exponent odd and of 3 to 2^33 - 1, RSA of at most
-// 8192 bits, its INTEGERs written as DER writes them); the trusted root
+// 8192 bits, its INTEGERs written as DER writes them, with nothing after
+// them); the trusted root
 // itself is not asked its signature, version
 // or extensions; and a certificate that is its own issuer is held to no
 // name constraints of its own (webpki holds it to them, OpenSSL does not:
@@ -2870,7 +2873,8 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
         {"intermediate-compressed", [] { return through(AUTHORITY, compressed); }, false},
         // An RSA key of the same values, its INTEGERs written as ring does
         // not read them: with a needless leading zero (e = 65537 as 00 01
-        // 00 01), or the modulus without the zero that keeps it positive.
+        // 00 01), or the modulus without the zero that keeps it positive;
+        // or with bytes after its sequence (a DER NULL, 05 00).
         {"intermediate-rsa-written-again", [] { return through(AUTHORITY, rsa_written([](Integer&, Integer&) {}), {}, new_key(EVP_PKEY_RSA, 2048)); }, true},
         {"intermediate-rsa-exponent-padded",
          [] { return through(AUTHORITY, rsa_written([](Integer&, Integer& e) { e.insert(e.begin(), 0x00); }), {}, new_key(EVP_PKEY_RSA, 2048)); },
@@ -2884,6 +2888,20 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
                                 if (n.size() < 2 || n[0] != 0x00 || (n[1] & 0x80) == 0) check::fail("no zero before the modulus");
                                 n.erase(n.begin());
                             }),
+                            {}, new_key(EVP_PKEY_RSA, 2048));
+         },
+         false},
+        {"intermediate-rsa-trailing-bytes",
+         [] {
+             return through(AUTHORITY,
+                            [](X509* x) {
+                                rsa_written([](Integer&, Integer&) {})(x);
+                                rewrite_key(x, [](std::vector<unsigned char> key) {
+                                    key.push_back(0x05);
+                                    key.push_back(0x00);
+                                    return key;
+                                });
+                            },
                             {}, new_key(EVP_PKEY_RSA, 2048));
          },
          false},
