@@ -275,7 +275,11 @@ verified, or that serves no TLS, rejects with a `DbError` of code
 Certificates are read as the Rust client reads them. Each certificate
 in the `tls_ca` file is an authority by itself, as the issuer of one in
 the server's chain: an intermediate alone is enough, but the server's own
-certificate is none unless it issued itself. An intermediate alone as
+certificate is none unless it signed itself (its issuer is its subject,
+and its own key made its signature), and even then its dates and its
+uses are asked. Where the server's certificate or an intermediate names
+the uses of its key, serving must be one of them, and the names an
+authority or an intermediate is constrained to are kept. An intermediate alone as
 `tls_ca` needs Node 20.18 or 22.9 and later; an older Node refuses it.
 The name (`tls_name`, or the host) must be one of the certificate's
 subjectAltName names or addresses, never its common name, and a `*`

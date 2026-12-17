@@ -102,6 +102,40 @@ function issued(certificate: X509Certificate, issuer: X509Certificate): boolean 
 }
 
 /**
+ * The DER element at `at` of `der`: where its content begins and where it
+ * ends. Only what a certificate that parsed is made of is read.
+ */
+function element(der: Buffer, at: number): { content: number; end: number } {
+  let length = der[at + 1]!;
+  let content = at + 2;
+  if (length & 0x80) {
+    const bytes = length & 0x7f;
+    length = 0;
+    for (let i = 0; i < bytes; i++) length = length * 256 + der[content++]!;
+  }
+  return { content, end: content + length };
+}
+
+/**
+ * Whether a certificate signed itself, as the Rust client takes one of
+ * tls_ca for its own authority: its issuer is its subject, byte for byte,
+ * and its own key made its signature. Not what the uses of its key say:
+ * an authority is not asked them.
+ */
+function selfSigned(certificate: X509Certificate): boolean {
+  const der = certificate.raw;
+  const tbs = element(der, element(der, 0).content);
+  let at = tbs.content;
+  // The version, where there is one, then the serial and the signature's algorithm.
+  if (der[at] === 0xa0) at = element(der, at).end;
+  at = element(der, element(der, at).end).end;
+  const issuer = der.subarray(at, (at = element(der, at).end));
+  at = element(der, at).end;
+  const subject = der.subarray(at, element(der, at).end);
+  return issuer.equals(subject) && certificate.verify(certificate.publicKey);
+}
+
+/**
  * Why a chain the authorities of tls_ca verified is not one, or nothing
  * if it is. Each certificate of the file is trusted only as the issuer
  * of one in the chain: Node, told to trust a certificate by itself,
@@ -113,8 +147,9 @@ function unanchored(chain: X509Certificate[], authorities: X509Certificate[]): s
   if (leaf === undefined) return "the server presented no certificate";
   if (!authorities.some((authority) => authority.raw.equals(leaf.raw))) return undefined;
   // The server's own certificate is in the file: it is verified only if
-  // an authority of the file issued it, or one the server presented
-  // above it that one issued.
+  // it signed itself, or an authority of the file issued it, or one the
+  // server presented above it that one issued.
+  if (selfSigned(leaf)) return undefined;
   let current = leaf;
   for (const seen = new Set<X509Certificate>([leaf]); ; ) {
     if (authorities.some((authority) => issued(current, authority))) return undefined;

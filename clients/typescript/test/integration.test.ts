@@ -59,6 +59,7 @@ import {
   type Transaction,
   type ast,
 } from "../src/index.js";
+import { AUTHORITY, Certificates, SERVER, noOpenssl } from "./certificates.js";
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 import { ordersByTag } from "./summary.js";
 
@@ -1694,16 +1695,18 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
   });
 
   // R-O12, rule 17(d): the authorities of tls_ca and the names a
-  // certificate is for are read as the Rust client reads them. These
-  // servers' certificates are issued by `intermediate-ca.pem`, itself
-  // issued by `chain-ca.pem`, and each server sends its own and the
-  // intermediate's.
+  // certificate is for are read as the Rust client reads them. The
+  // fixtures' servers' certificates are issued by `intermediate-ca.pem`,
+  // itself issued by `chain-ca.pem`, and each server sends its own and the
+  // intermediate's; those that name themselves as their issuer are made
+  // here.
   test("authorities and names are read as the Rust client reads them", async () => {
     const own = await Promise.all(["intermediate", "common-name", "partial-wildcard"].map((certificate) => Server.start(path!, { tls: "required", certificate })));
     const [chained, commonName, partial] = own as [Server, Server, Server];
     for (const server of own) (await server.client("test")).close();
     const files = mkdtempSync(join(tmpdir(), "database-typescript-tls-"));
     const handshake = (server: Server): RegExp => new RegExp(`the TLS handshake with the database at 127\\.0\\.0\\.1:${server.port} failed: .`);
+    let made: Certificates | undefined;
     try {
       // An intermediate authority is one to trust by itself, without the
       // root above it; the root is one too.
@@ -1761,9 +1764,157 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
       assert.match(other.message, /a certificate other than the one given to trust/);
       const keyOnly = await code(ErrorCode.Connection, Client.connect({ ...chained.config("test"), tls: { ca: fixture("intermediate.key") } }));
       assert.match(keyOnly.message, /TLS cannot be set up: .*intermediate\.key holds no certificate$/);
+
+      // A certificate that names itself as its issuer is its own authority
+      // only where its own key signed it: not one signed by another key
+      // under the same name, whether it carries key identifiers, none, or
+      // an authority's identifier by a serial that is not its own; nor is
+      // one its own key signed under another's name.
+      if (noOpenssl() === false) {
+        made = new Certificates();
+        const subject = "/CN=self-issued.test";
+        made.make("other", { subject, extensions: AUTHORITY, serial: 1 });
+        // An authority by another name, of the same key.
+        made.make("another", { subject: "/CN=Another", extensions: AUTHORITY, key: "own" });
+        for (const [name, identifiers, by] of [
+          ["no-key-identifiers", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=none"], "other"],
+          ["key-identifiers", ["subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid:always"], "other"],
+          ["serial-identifier", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=issuer:always"], "other"],
+          ["under-another-name", ["subjectKeyIdentifier=none", "authorityKeyIdentifier=none"], "another"],
+        ] as [string, string[], string][]) {
+          made.make(name, { subject, extensions: [...SERVER, ...identifiers], by, key: "own", serial: 2 });
+          const server = await Server.start(path!, { tls: "required", certificate: made.bundle(`${name}-served`, name) });
+          own.push(server);
+          (await server.client("test")).close();
+          const refused = await code(ErrorCode.Connection, Client.connect({ ...server.config("test"), host: "localhost", tls: { ca: made.path(`${name}.pem`) } }));
+          assert.match(refused.message, new RegExp(`^the TLS handshake with the database at localhost:${server.port} failed: .`), name);
+          // Exactly that certificate is still the server's.
+          await (await connect({ ...server.config("test"), host: "localhost", tls: { cert: made.path(`${name}.pem`) } })).ping();
+        }
+      }
     } finally {
       rmSync(files, { recursive: true, force: true });
+      made?.remove();
       await Promise.all(own.map((server) => server.stop()));
+    }
+  });
+
+  // R-O12, rule 17(d): a chain is verified as the Rust client (webpki)
+  // verifies it, against certificates made here: the server's own
+  // certificate is no authority unless it signed itself, and is still
+  // asked its dates and its uses; every certificate below the authority
+  // is asked its uses; and the names an authority or an intermediate is
+  // constrained to are kept.
+  test("a chain is verified as the Rust client verifies it", { skip: noOpenssl() }, async () => {
+    const made = new Certificates();
+    const servers = new Map<string, Server>();
+    try {
+      made.make("root", { subject: "/CN=Root", extensions: AUTHORITY });
+      const chain = (name: string, intermediate: string[], leaf: string[] = SERVER, root = "root"): string => {
+        made.make(`${name}-ca`, { subject: `/CN=${name} intermediate`, extensions: [...AUTHORITY, ...intermediate], by: root });
+        made.make(name, { subject: `/CN=${name}`, extensions: leaf, by: `${name}-ca` });
+        return made.bundle(`${name}-served`, name, `${name}-ca`);
+      };
+      const own = (name: string, extensions: string[], days?: number): string => {
+        made.make(name, { subject: `/CN=${name}`, extensions, ...(days === undefined ? {} : { days }) });
+        return made.bundle(`${name}-served`, name);
+      };
+      const files: Record<string, string> = {
+        chain: chain("chain", []),
+        // Signed by their own key, as the server's own.
+        self: own("self", SERVER),
+        "self-signing-only": own("self-signing-only", [...SERVER, "keyUsage=critical,digitalSignature"]),
+        "self-signing-only-expired": own("self-signing-only-expired", [...SERVER, "keyUsage=critical,digitalSignature"], -1),
+        "self-signing-only-for-clients": own("self-signing-only-for-clients", [...SERVER.slice(0, 2), "extendedKeyUsage=clientAuth", "keyUsage=critical,digitalSignature"]),
+        "self-expired": own("self-expired", SERVER, -1),
+        "self-for-clients": own("self-for-clients", [...SERVER.slice(0, 2), "extendedKeyUsage=clientAuth"]),
+        "self-for-any-use": own("self-for-any-use", [...SERVER.slice(0, 2), "extendedKeyUsage=anyExtendedKeyUsage"]),
+        // The uses of the server's own certificate, and of its intermediate.
+        "leaf-for-any-use": chain("leaf-for-any-use", [], [...SERVER.slice(0, 2), "extendedKeyUsage=anyExtendedKeyUsage"]),
+        "leaf-for-no-use": chain("leaf-for-no-use", [], [...SERVER.slice(0, 2), "2.5.29.37=DER:30:00"]),
+        "leaf-for-every-use": chain("leaf-for-every-use", [], SERVER.slice(0, 2)),
+        "under-servers": chain("under-servers", ["extendedKeyUsage=serverAuth"]),
+        "under-clients": chain("under-clients", ["extendedKeyUsage=clientAuth"]),
+        "under-any-use": chain("under-any-use", ["extendedKeyUsage=anyExtendedKeyUsage"]),
+        "under-no-use": chain("under-no-use", ["2.5.29.37=DER:30:00"]),
+        // The names an intermediate is constrained to.
+        "under-constrained": chain("under-constrained", ["nameConstraints=critical,permitted;DNS:.example.test"]),
+      };
+      // The names an authority is constrained to, which this server is not
+      // for, and those it is for.
+      made.make("constrained", { subject: "/CN=Constrained", extensions: [...AUTHORITY, "nameConstraints=critical,permitted;DNS:.example.test"] });
+      files["below-constrained"] = chain("below-constrained", [], SERVER, "constrained");
+      made.make("permitting", { subject: "/CN=Permitting", extensions: [...AUTHORITY, "nameConstraints=critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255"] });
+      files["below-permitting"] = chain("below-permitting", [], SERVER, "permitting");
+      await Promise.all(
+        Object.entries(files).map(async ([name, file]) => {
+          const server = await Server.start(path!, { tls: "required", certificate: file });
+          servers.set(name, server);
+          (await server.client("test")).close();
+        }),
+      );
+
+      const attempt = (name: string, ...authorities: string[]): Promise<Client> => {
+        const file = authorities.length === 1 ? made.path(`${authorities[0]}.pem`) : `${made.bundle(authorities.join("+"), ...authorities)}.pem`;
+        return Client.connect({ ...servers.get(name)!.config("test"), host: "localhost", tls: { ca: file } });
+      };
+      const accepted = async (name: string, ...authorities: string[]): Promise<void> => {
+        const db = await attempt(name, ...authorities).catch((e: unknown) => assert.fail(`${name} against ${authorities.join(", ")}: ${String(e)}`));
+        try {
+          await db.ping();
+        } finally {
+          db.close();
+        }
+      };
+      const refused = async (name: string, ...authorities: string[]): Promise<void> => {
+        const refusal = await code(ErrorCode.Connection, attempt(name, ...authorities));
+        assert.match(refusal.message, new RegExp(`^the TLS handshake with the database at localhost:${servers.get(name)!.port} failed: .`), `${name} against ${authorities.join(", ")}`);
+      };
+
+      // 1. The server's own certificate is no authority by itself, also
+      // where the server sends its intermediate after it; beside the root
+      // or the intermediate, it is.
+      await accepted("chain", "root");
+      await accepted("chain", "chain-ca");
+      await refused("chain", "chain");
+      await accepted("chain", "chain", "root");
+      await accepted("chain", "chain", "chain-ca");
+
+      // 2. One that signed itself is its own authority, whatever uses of
+      // its key it names; it is still asked its dates and its uses.
+      await accepted("self", "self");
+      await accepted("self-signing-only", "self-signing-only");
+      await refused("self-expired", "self-expired");
+      await refused("self-for-clients", "self-for-clients");
+      await refused("self-for-any-use", "self-for-any-use");
+      await refused("self-signing-only-expired", "self-signing-only-expired");
+      await refused("self-signing-only-for-clients", "self-signing-only-for-clients");
+
+      // 5. Where the server's own certificate, or its intermediate, names
+      // the uses of its key, serving is one of them: any use alone is
+      // not, and naming none is not either.
+      await accepted("leaf-for-every-use", "root");
+      await refused("leaf-for-any-use", "root");
+      await refused("leaf-for-no-use", "root");
+      await accepted("under-servers", "root");
+      for (const name of ["under-clients", "under-any-use", "under-no-use"]) {
+        await refused(name, "root");
+        // Also where the file holds the server's own certificate.
+        await refused(name, name, "root");
+      }
+
+      // 6. An authority's constraints on names are kept, as an
+      // intermediate's are, also where the file holds the server's own
+      // certificate.
+      await refused("below-constrained", "constrained");
+      await refused("below-constrained", "below-constrained", "constrained");
+      await accepted("below-permitting", "permitting");
+      await refused("under-constrained", "root");
+      await refused("under-constrained", "under-constrained", "root");
+      await refused("under-constrained", "under-constrained-ca");
+    } finally {
+      await Promise.all([...servers.values()].map((server) => server.stop()));
+      made.remove();
     }
   });
 

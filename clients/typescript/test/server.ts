@@ -23,7 +23,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { Client, type Config, type Tls, config } from "../src/index.js";
@@ -94,7 +94,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 export interface Options {
   /** With this, the server serves TLS with the fixtures' certificate, and connections in the clear only where TLS is `optional`. */
   tls?: "required" | "optional" | null;
-  /** With `tls`, the fixtures' certificate and key the server serves with (`intermediate` for `intermediate.pem` and `intermediate.key`) in place of `server`; the server's own clients then trust exactly that certificate. */
+  /** With `tls`, the fixtures' certificate and key the server serves with (`intermediate` for `intermediate.pem` and `intermediate.key`), or those of a full path without its `.pem` and `.key`, in place of `server`; the server's own clients then trust exactly that certificate. */
   certificate?: string;
   /** The server listens on a Unix domain socket too, at `Server.socket`. */
   socket?: boolean;
@@ -135,7 +135,12 @@ export class Server {
 
   /** What its clients trust by default: the fixtures' authority, or exactly the certificate `Options.certificate` names. */
   private get trust(): Tls {
-    return this.options.certificate === undefined ? { ca: fixture("ca.pem") } : { cert: fixture(`${this.certificate}.pem`) };
+    return this.options.certificate === undefined ? { ca: fixture("ca.pem") } : { cert: this.served(".pem") };
+  }
+
+  /** The file of the certificate the server serves with, `.pem`, or of its key, `.key`. */
+  private served(extension: ".pem" | ".key"): string {
+    return isAbsolute(this.certificate) ? `${this.certificate}${extension}` : fixture(`${this.certificate}${extension}`);
   }
 
   /** The Unix domain socket the server listens on, with `socket`. */
@@ -167,7 +172,7 @@ export class Server {
       DATABASE_ADMIN_PASSWORD: ADMIN_PASSWORD,
       DATABASE_DATA: join(this.dir, "data"),
       DATABASE_LISTEN: `127.0.0.1:${this.port}`,
-      ...(this.tls ? { DATABASE_TLS_CERT: fixture(`${this.certificate}.pem`), DATABASE_TLS_KEY: fixture(`${this.certificate}.key`), DATABASE_TLS: this.tls } : {}),
+      ...(this.tls ? { DATABASE_TLS_CERT: this.served(".pem"), DATABASE_TLS_KEY: this.served(".key"), DATABASE_TLS: this.tls } : {}),
       ...(this.options.socket ? { DATABASE_SOCKET: this.socket } : {}),
       ...(this.options.archive ? { DATABASE_ARCHIVE: this.options.archive } : {}),
       ...(this.options.cluster ? { DATABASE_CLUSTER: this.options.cluster, DATABASE_NODE: `127.0.0.1:${this.port}`, DATABASE_IDLE_SECONDS: "0" } : {}),
