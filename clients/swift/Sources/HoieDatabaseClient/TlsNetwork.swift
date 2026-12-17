@@ -36,12 +36,14 @@ private func until(_ deadline: Double) -> DispatchTime {
 /// Why the server's certificate is refused, or nil if it is taken.
 ///
 /// With the system's authorities, the system's own policy for a TLS
-/// server decides, name included. With authorities of `tls_ca`, the
-/// chain is verified to them as X.509 alone (signatures, dates,
-/// constraints) and the name and use are read from the certificate as the
-/// other clients read them: the system's policy for a TLS server adds
-/// rules of its own, such as a certificate valid for no more than 825
-/// days, which a private authority's certificate need not follow.
+/// server verifies the chain, name included. With authorities of
+/// `tls_ca`, the chain is verified to them as X.509 alone (signatures,
+/// dates, constraints) and the name is read from the certificate as the
+/// other clients read it: the system's policy for a TLS server adds rules
+/// of its own, such as a certificate valid for no more than 825 days,
+/// which a private authority's certificate need not follow. Either way
+/// the chain verified is then held to the Rust client's rules that the
+/// system does not hold (`chainRefusal`).
 private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate], exact: (der: Data, path: String)?) -> String? {
     guard SecTrustGetCertificateCount(trust) > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
         return "the server showed no certificate"
@@ -74,29 +76,34 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
         let why = error.map { CFErrorCopyDescription($0) as String } ?? "it is not trusted"
         return "the server's certificate was refused: \(why)"
     }
-    if anchors.isEmpty {
-        return nil
-    }
-    // The chain as evaluated, the anchor it ends at included: one that
-    // ends at the server's own certificate, the file holding it, vouches
-    // for nothing. Taken out of the anchors above, it can no longer end
-    // one; this is kept as the check of that, whatever the system does.
+    // The chain as evaluated, the anchor it ends at included.
     var chain: [[UInt8]] = []
     for index in 0..<SecTrustGetCertificateCount(trust) {
         guard let certificate = SecTrustGetCertificateAtIndex(trust, index) else {
-            return notIssuedByTheFile
+            return "the server's certificate was refused: the chain verified cannot be read"
         }
         chain.append([UInt8](SecCertificateCopyData(certificate) as Data))
     }
-    if !endsAtAnAuthority(chain, anchors.map { [UInt8](SecCertificateCopyData($0) as Data) }) {
-        return notIssuedByTheFile
+    if !anchors.isEmpty {
+        // One that ends at the server's own certificate, the file holding
+        // it, vouches for nothing. Taken out of the anchors above, it can
+        // no longer end one; this is kept as the check of that, whatever
+        // the system does.
+        if !endsAtAnAuthority(chain, anchors.map { [UInt8](SecCertificateCopyData($0) as Data) }) {
+            return notIssuedByTheFile
+        }
+        if let why = certificateRefusal([UInt8](shown), name: name) {
+            return why
+        }
     }
-    // The system's policy for X.509 alone asks no authority what it may
-    // be used for.
-    if let why = authoritiesRefusal(chain) {
+    // Neither policy holds every rule of the Rust client: the one for a
+    // TLS server takes Server Gated Cryptography or any use for serving
+    // TLS, the one for X.509 alone asks no certificate its uses, and
+    // both take signatures and keys that client does not.
+    if let why = chainRefusal(chain) {
         return "the server's certificate was refused: \(why)"
     }
-    return certificateRefusal([UInt8](shown), name: name)
+    return nil
 }
 
 /// The algorithm of the Security framework that checks a signature of

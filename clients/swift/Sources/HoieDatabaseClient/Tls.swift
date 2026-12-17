@@ -130,9 +130,10 @@ func isAddress(_ name: String) -> Bool {
     return addressBytes(name) != nil
 }
 
-// The server's own certificate, read as the Rust client's verifier
-// (webpki) reads it where the system's TLS does not: for the names it is
-// for and what it may be used for. Only these few parts of DER are read.
+// The server's own certificate and the chain the system's TLS verified,
+// read as the Rust client's verifier (webpki) reads them where the
+// system's TLS does not: for the names the certificate is for, and the
+// rules of `chainRefusal`. Only these few parts of DER are read.
 
 /// One element of DER: its tag and its contents.
 struct DerElement {
@@ -183,15 +184,74 @@ private func derSequence(_ bytes: ArraySlice<UInt8>) -> [DerElement]? {
 
 /// The identifiers (OIDs, their bytes) of the extensions read here.
 private let subjectAltNameId: [UInt8] = [0x55, 0x1d, 0x11]
+private let basicConstraintsId: [UInt8] = [0x55, 0x1d, 0x13]
 private let extendedKeyUsageId: [UInt8] = [0x55, 0x1d, 0x25]
 private let serverAuthId: [UInt8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 private let nameConstraintsId: [UInt8] = [0x55, 0x1d, 0x1e]
 
-/// The extensions of a certificate, each as its identifier and the
-/// contents of its value; nil if the certificate cannot be read.
-private func certificateExtensions(_ der: [UInt8]) -> [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)]? {
-    guard let certificate = derSequence(der[...]), let tbs = certificate.first, tbs.tag == 0x30,
-          let fields = derElements(tbs.content) else {
+/// The extensions the Rust client reads, which alone may be critical in a
+/// certificate it checks: keyUsage, subjectAltName, basicConstraints,
+/// nameConstraints, cRLDistributionPoints and extendedKeyUsage (2.5.29.15,
+/// 17, 19, 30, 31 and 37).
+private let readExtensionIds: [[UInt8]] = ([0x0f, 0x11, 0x13, 0x1e, 0x1f, 0x25] as [UInt8]).map { [0x55, 0x1d, $0] }
+
+/// The bytes a text of hexadecimal digits, two to a byte, spells.
+private func hexBytes(_ text: String) -> [UInt8] {
+    let digits = Array(text.utf8)
+    return stride(from: 0, to: digits.count, by: 2).map { at in
+        UInt8(String(decoding: digits[at..<(at + 2)], as: UTF8.self), radix: 16)!
+    }
+}
+
+/// The algorithms of the signatures the Rust client takes, each as the
+/// contents of its AlgorithmIdentifier exactly as that client compares
+/// them (rustls with ring): ECDSA with SHA-256 or SHA-384; Ed25519; RSA
+/// (PKCS #1 v1.5) with SHA-256, SHA-384 or SHA-512, with parameters of
+/// NULL or none; and RSA-PSS with SHA-256, SHA-384 or SHA-512, its mask
+/// made with the same hash and its salt as long as the hash.
+private let takenSignatureAlgorithms: [[UInt8]] = [
+    "06082a8648ce3d040302",
+    "06082a8648ce3d040303",
+    "06032b6570",
+    "06092a864886f70d01010b0500",
+    "06092a864886f70d01010c0500",
+    "06092a864886f70d01010d0500",
+    "06092a864886f70d01010b",
+    "06092a864886f70d01010c",
+    "06092a864886f70d01010d",
+    "06092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+    "06092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+    "06092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+].map(hexBytes)
+
+/// The kinds of key the Rust client checks a signature with, as the
+/// contents of the AlgorithmIdentifier of a certificate's key: EC on
+/// P-256 or P-384, Ed25519, and RSA (whose size `keyTaken` reads).
+private let takenKeyAlgorithms: [[UInt8]] = [
+    "06072a8648ce3d020106082a8648ce3d030107",
+    "06072a8648ce3d020106052b81040022",
+    "06032b6570",
+].map(hexBytes)
+private let rsaEncryptionId = hexBytes("06092a864886f70d0101010500")
+
+/// One extension of a certificate: its identifier, whether it is
+/// critical, and the contents of its value.
+private typealias CertificateExtension = (id: ArraySlice<UInt8>, critical: Bool, value: ArraySlice<UInt8>)
+
+/// The fields of what a certificate's signature covers, its version among
+/// them where it is given, and the contents of the AlgorithmIdentifier it
+/// is signed with; nil if the certificate cannot be read.
+private func certificateParts(_ der: [UInt8]) -> (fields: [DerElement], algorithm: ArraySlice<UInt8>)? {
+    guard let certificate = derSequence(der[...]), certificate.count == 3, certificate[0].tag == 0x30,
+          certificate[1].tag == 0x30, let fields = derElements(certificate[0].content) else {
+        return nil
+    }
+    return (fields: fields, algorithm: certificate[1].content)
+}
+
+/// The extensions of a certificate; nil if the certificate cannot be read.
+private func certificateExtensions(_ der: [UInt8]) -> [CertificateExtension]? {
+    guard let fields = certificateParts(der)?.fields else {
         return nil
     }
     // [3], after every other field of the certificate, and optional.
@@ -201,23 +261,32 @@ private func certificateExtensions(_ der: [UInt8]) -> [(id: ArraySlice<UInt8>, v
     guard let list = derSequence(wrapped.content) else {
         return nil
     }
-    var found: [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)] = []
+    var found: [CertificateExtension] = []
     for item in list {
-        // The identifier, whether it is critical, and the value.
-        guard item.tag == 0x30, let parts = derElements(item.content), parts.count >= 2,
+        // The identifier, whether it is critical (where that is not said,
+        // it is not), and the value.
+        guard item.tag == 0x30, let parts = derElements(item.content), parts.count == 2 || parts.count == 3,
               parts[0].tag == 0x06, let value = parts.last, value.tag == 0x04 else {
             return nil
         }
-        found.append((id: parts[0].content, value: value.content))
+        var critical = false
+        if parts.count == 3 {
+            guard parts[1].tag == 0x01, parts[1].content.count == 1 else {
+                return nil
+            }
+            critical = parts[1].content.first == 0xff
+        }
+        found.append((id: parts[0].content, critical: critical, value: value.content))
     }
     return found
 }
 
 /// Whether a certificate with `extensions` may serve TLS by what it says
 /// it may be used for, as the Rust client reads it: it says nothing of
-/// that, or it lists serving TLS among its uses (a list of none, or of
-/// any use alone, does not); nil if that cannot be read.
-private func mayServeTls(_ extensions: [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)]) -> Bool? {
+/// that, or it lists serving TLS itself among its uses (a list of none,
+/// of any use alone, or of Server Gated Cryptography in its place, does
+/// not); nil if that cannot be read.
+private func mayServeTls(_ extensions: [CertificateExtension]) -> Bool? {
     guard let usage = extensions.first(where: { $0.id.elementsEqual(extendedKeyUsageId) }) else {
         return true
     }
@@ -227,23 +296,99 @@ private func mayServeTls(_ extensions: [(id: ArraySlice<UInt8>, value: ArraySlic
     return purposes.contains(where: { $0.tag == 0x06 && $0.content.elementsEqual(serverAuthId) })
 }
 
-/// Why a chain verified to the authorities of `tls_ca` (each certificate
-/// as DER, the server's first, the authority of the file it ends at
-/// last) is refused for what an authority between those two may be used
-/// for, or nil: each that says what it may be used for must list serving
-/// TLS, as the Rust client reads them. The server's own is read by
-/// `certificateRefusal`; the file's own, as by the Rust client, is not
-/// read.
-func authoritiesRefusal(_ chain: [[UInt8]]) -> String? {
-    guard chain.count > 2 else {
+/// Whether a certificate with `extensions` says it is an authority's: its
+/// basic constraints say so. Nil if they cannot be read.
+private func marksAnAuthority(_ extensions: [CertificateExtension]) -> Bool? {
+    guard let constraints = extensions.first(where: { $0.id.elementsEqual(basicConstraintsId) }) else {
+        return false
+    }
+    guard let parts = derSequence(constraints.value) else {
         return nil
     }
-    for der in chain[1..<(chain.count - 1)] {
-        guard let extensions = certificateExtensions(der), let usable = mayServeTls(extensions) else {
-            return "an authority the server's certificate was issued by cannot be read"
+    guard let first = parts.first, first.tag == 0x01 else {
+        return false
+    }
+    return first.content.elementsEqual([0xff] as [UInt8])
+}
+
+/// Whether the key of a certificate (the fields of what its signature
+/// covers) is one the Rust client checks a signature with: one of
+/// `takenKeyAlgorithms`, and for RSA a modulus of 2048 to 8192 bits, read
+/// as that client (ring) reads it: at least 256 bytes, at most 8192 bits.
+private func keyTaken(_ fields: [DerElement]) -> Bool {
+    // The version, [0], is optional; then the serial number, the
+    // signature's algorithm, the issuer, the dates, the subject and the
+    // key.
+    let rest = fields.first?.tag == 0xa0 ? Array(fields.dropFirst()) : fields
+    guard rest.count >= 6, rest[5].tag == 0x30, let key = derElements(rest[5].content), key.count == 2,
+          key[0].tag == 0x30, key[1].tag == 0x03 else {
+        return false
+    }
+    let algorithm = Array(key[0].content)
+    guard algorithm == rsaEncryptionId else {
+        return takenKeyAlgorithms.contains(algorithm)
+    }
+    // The BIT STRING, with no bits unused, holds the modulus and the
+    // exponent.
+    guard key[1].content.first == 0, let numbers = derSequence(key[1].content.dropFirst()), numbers.count == 2,
+          numbers[0].tag == 0x02 else {
+        return false
+    }
+    let modulus = numbers[0].content.drop(while: { $0 == 0 })
+    guard let top = modulus.first else {
+        return false
+    }
+    let bits = (modulus.count - 1) * 8 + (UInt8.bitWidth - top.leadingZeroBitCount)
+    return modulus.count >= 256 && bits <= 8192
+}
+
+/// Why a chain the system's TLS verified (each certificate as DER, the
+/// server's first, the authority it ends at last) is refused by a rule of
+/// the Rust client's verifier (webpki) that the system's TLS does not
+/// hold, or nil. Each certificate below that authority, the server's and
+/// each between (a self-signed certificate alone being both the server's
+/// and its authority), must be of version 3; where it says what it may be
+/// used for, list serving TLS itself (`mayServeTls`); say it is an
+/// authority's where it is one between, and not where it is the
+/// server's; be critical in no extension the Rust client does not read;
+/// and be signed with one of `takenSignatureAlgorithms`. The key of each
+/// certificate of the chain must be one of `keyTaken`'s. The authority
+/// the chain ends at is not read otherwise, as the Rust client reads
+/// none; the names the server's certificate is for are read by
+/// `certificateRefusal`.
+func chainRefusal(_ chain: [[UInt8]]) -> String? {
+    guard !chain.isEmpty else {
+        return "the server showed no certificate"
+    }
+    let below = chain.count == 1 ? chain[...] : chain.dropLast()
+    for (index, der) in below.enumerated() {
+        let whose = index == 0 ? "the server's certificate" : "an authority the server's certificate was issued by"
+        guard let parts = certificateParts(der), let extensions = certificateExtensions(der),
+              let usable = mayServeTls(extensions), let authority = marksAnAuthority(extensions) else {
+            return "\(whose) cannot be read"
+        }
+        guard let version = parts.fields.first, version.tag == 0xa0, version.content.elementsEqual([0x02, 0x01, 0x02] as [UInt8]) else {
+            return "\(whose) is not of version 3"
         }
         if !usable {
-            return "an authority the server's certificate was issued by is not one for serving TLS"
+            return "\(whose) is not one for serving TLS"
+        }
+        if index == 0 && authority {
+            return "the server's certificate is an authority's"
+        }
+        if index > 0 && !authority {
+            return "\(whose) does not say it is an authority's"
+        }
+        if extensions.contains(where: { $0.critical && !readExtensionIds.contains(Array($0.id)) }) {
+            return "\(whose) has a critical extension the Rust client does not read"
+        }
+        if !takenSignatureAlgorithms.contains(Array(parts.algorithm)) {
+            return "\(whose) is signed with an algorithm the Rust client does not take"
+        }
+    }
+    for der in chain {
+        guard let parts = certificateParts(der), keyTaken(parts.fields) else {
+            return "a key of the chain is of a kind or size the Rust client does not take"
         }
     }
     return nil
@@ -269,16 +414,12 @@ private func dnsNameCovers(_ pattern: String, _ name: String) -> Bool {
 /// Why the server's certificate `der` is not one to serve TLS for `name`
 /// with, or nil if it is: it must be for that name (a host name among its
 /// DNS names, an address among its IP addresses; the subject's common
-/// name is not read), and if it says what it may be used for, serving
-/// TLS must be among those uses. The authority and the dates are
-/// checked apart.
+/// name is not read). The authority, the dates and what it may be used
+/// for are checked apart.
 func certificateRefusal(_ der: [UInt8], name: String) -> String? {
     let unreadable = "the server's certificate cannot be read"
-    guard let extensions = certificateExtensions(der), let usable = mayServeTls(extensions) else {
+    guard let extensions = certificateExtensions(der) else {
         return unreadable
-    }
-    if !usable {
-        return "the server's certificate is not one for serving TLS"
     }
     var names: [DerElement] = []
     if let alternative = extensions.first(where: { $0.id.elementsEqual(subjectAltNameId) }) {

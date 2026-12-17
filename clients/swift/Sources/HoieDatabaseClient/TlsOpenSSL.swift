@@ -121,11 +121,22 @@ final class OpenSSLStream: ByteStream {
             _ = hoie_set_server_name(ssl, name)
         }
         try handshake(address: address, deadline: deadline)
-        // OpenSSL, trusting each certificate of the file as itself, also
-        // takes the server's own for an authority when the file holds it,
-        // whatever key signed it and whatever names it constrains.
-        if case .authority = tls.trust, !endsAtAnAuthority(verifiedChain(), authorities) {
-            throw tlsHandshakeError(address, notIssuedByTheFile)
+        if exact == nil {
+            let chain = verifiedChain()
+            // OpenSSL, trusting each certificate of the file as itself,
+            // also takes the server's own for an authority when the file
+            // holds it, whatever key signed it and whatever names it
+            // constrains.
+            if case .authority = tls.trust, !endsAtAnAuthority(chain, authorities) {
+                throw tlsHandshakeError(address, notIssuedByTheFile)
+            }
+            // And with either authorities, what the Rust client refuses
+            // and OpenSSL takes: Server Gated Cryptography for serving
+            // TLS, a server's certificate that is an authority's, other
+            // signatures and keys, critical extensions it does not read.
+            if let why = chainRefusal(chain) {
+                throw tlsHandshakeError(address, "the server's certificate was refused: \(why)")
+            }
         }
         if let exact = exact, !hasExactly(exact.der) {
             throw tlsHandshakeError(address, "the server's certificate is not the one in \(exact.path)")

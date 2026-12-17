@@ -188,9 +188,11 @@ final class TlsFileTests: XCTestCase {
         for name in ["wild.test", "a.b.wild.test", ".wild.test"] {
             XCTAssertEqual(certificateRefusal(wild, name: name), "the server's certificate is not for \(name)")
         }
-        // A certificate for the right names, but only for a client.
+        // A certificate for the right names, but only for a client: its
+        // names are its, and its use is read with the chain.
         let client = try XCTUnwrap(pemCertificates(in: clientCertificate)?.first)
-        XCTAssertEqual(certificateRefusal(client, name: "localhost"), "the server's certificate is not one for serving TLS")
+        XCTAssertNil(certificateRefusal(client, name: "localhost"))
+        XCTAssertEqual(chainRefusal([client]), "the server's certificate is not one for serving TLS")
         XCTAssertEqual(certificateRefusal([0x30, 0x03, 0x02, 0x01], name: "localhost"), "the server's certificate cannot be read")
     }
 }
@@ -286,30 +288,31 @@ extension TlsFileTests {
 
     /// Every authority between the server's certificate and the one of
     /// the file a chain ends at must be for serving TLS where it says what
-    /// it is for; the file's own is not read, as the Rust client reads
-    /// none. On macOS, whose policy for X.509 alone asks no authority its
-    /// uses, this is what refuses such a chain.
+    /// it is for, and so must the server's; the authority the chain ends
+    /// at is not read, as the Rust client reads none. Neither system's
+    /// TLS asks each of these what the Rust client does.
     func testTheAuthoritiesOfAChainAreForServingTls() throws {
         let server = try pemCertificates(file: tlsFixture("server.pem"))[0]
         let between = try pemCertificates(file: tlsFixture("intermediate-ca.pem"))[0]
         let root = try pemCertificates(file: tlsFixture("chain-ca.pem"))[0]
-        XCTAssertNil(authoritiesRefusal([server, between, root]))
-        XCTAssertNil(authoritiesRefusal([server, root]))
-        XCTAssertNil(authoritiesRefusal([server]))
+        XCTAssertNil(chainRefusal([server, between, root]))
+        XCTAssertNil(chainRefusal([server, root]))
+        XCTAssertNil(chainRefusal([server]))
         let notForTls = "an authority the server's certificate was issued by is not one for serving TLS"
         for text in [anyUseAuthority, clientAuthority, noUseAuthority] {
             let authority = try certificate(text)
-            XCTAssertEqual(authoritiesRefusal([server, authority, root]), notForTls)
-            XCTAssertEqual(authoritiesRefusal([server, between, authority, root]), notForTls)
+            XCTAssertEqual(chainRefusal([server, authority, root]), notForTls)
+            XCTAssertEqual(chainRefusal([server, between, authority, root]), notForTls)
             // As the authority of the file, it is not read.
-            XCTAssertNil(authoritiesRefusal([server, authority]))
+            XCTAssertNil(chainRefusal([server, authority]))
             // Nor is it a server's.
-            XCTAssertEqual(certificateRefusal(authority, name: "localhost"), "the server's certificate is not one for serving TLS")
+            XCTAssertEqual(chainRefusal([authority]), "the server's certificate is not one for serving TLS")
         }
-        XCTAssertEqual(authoritiesRefusal([server, [0x30, 0x03, 0x02, 0x01, 0x00], root]),
+        XCTAssertEqual(chainRefusal([server, [0x30, 0x03, 0x02, 0x01, 0x00], root]),
                        "an authority the server's certificate was issued by cannot be read")
+        XCTAssertEqual(chainRefusal([]), "the server showed no certificate")
         // A server's certificate whose list of uses is empty serves none.
-        XCTAssertEqual(certificateRefusal(try certificate(noUseServerCertificate), name: "localhost"),
+        XCTAssertEqual(chainRefusal([try certificate(noUseServerCertificate)]),
                        "the server's certificate is not one for serving TLS")
     }
 }

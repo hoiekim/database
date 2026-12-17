@@ -252,7 +252,17 @@ constrains names, which the Rust client refuses only where its
 names fall outside them), `tls_name`
 the name the certificate must be for when it is not the host, and
 `tls_cert` exactly the first certificate of that file, whatever it is
-for. A file that cannot be
+for. With `tls=on` and `tls_ca` alike, on Linux as on macOS, the chain
+the system's TLS verified is then held to the rules of the Rust client
+that the system's TLS does not hold: the server's certificate and each
+authority between it and the one the chain ends at are of version 3,
+list serving TLS itself where they say what they are for (Server Gated
+Cryptography is not that), are critical in no extension the Rust
+client does not read, and are signed with ECDSA (SHA-256 or SHA-384),
+Ed25519, or RSA (PKCS #1 v1.5 or PSS, SHA-256 to SHA-512); every key of
+the chain is EC on P-256 or P-384, Ed25519, or RSA of 2048 to 8192
+bits; and the server's certificate is no authority's, while each
+between says it is one. A file that cannot be
 read, or holds no certificate, is told as that before anything is sent.
 TLS and `socket` together are refused.
 
@@ -264,9 +274,8 @@ never for its subject's common name, a wildcard standing for the whole
 leftmost label only. On macOS it is the Network framework, and the
 system's keychains. There `tls=on` is held to the system's own rules for
 a TLS server's certificate; with `tls_ca` the chain is verified to the
-file's authorities, and the names and use of the server's certificate,
-and the use of each authority between it and the file's, are read as the
-other clients read them, so a private authority's certificate need not
+file's authorities, and the names of the server's certificate are read
+as the other clients read them, so a private authority's certificate need not
 follow the system's added rules (such as no more than 825 days between
 its dates). There a certificate of the file that names itself as its
 issuer is taken as signed by its own key only where that signature is
@@ -410,7 +419,7 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   a transport, which keeps none), transactions begun with their
   first statement, the runs `transaction` makes beside other writers as
   conflicts come and go (at the commit, or inside the work), and
-  batches. Also, without a server: what the macOS client reads from a
+  batches. Also, without a server: what the client reads from a
   server's certificate and the authorities above it, which certificates
   of `tls_ca` issued themselves, and, on Linux, a Unix domain socket whose queue
   is full, waited for until the connect timeout.

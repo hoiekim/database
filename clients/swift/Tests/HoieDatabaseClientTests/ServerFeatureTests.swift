@@ -722,8 +722,23 @@ final class TlsTests: OwnServerCase {
     ///   `named-no-key-ids`, with the same name and key but signed by
     ///   another, with key identifiers that differ and with none; and
     ///   `self-constrained`, self-signed for names under `.example.test`.
+    /// - Under `root` too: `leaf-mssgc` and `leaf-nssgc`, for Server Gated
+    ///   Cryptography (Microsoft's, Netscape's) in place of serving TLS,
+    ///   and `leaf-imssgc`, issued by `inter-mssgc`, an authority for
+    ///   Microsoft's; `leaf-sha1` and `leaf-sha512`, signed with ECDSA and
+    ///   SHA-1 or SHA-512; `leaf-ca`, an authority's; `leaf-inoca`, issued
+    ///   by `inter-no-ca`, which does not say it is an authority's;
+    ///   `leaf-ipathlen`, issued by `inter-below` under `inter-pathlen`,
+    ///   which allows no authority below it; and `leaf-ipolicy`, issued by
+    ///   `inter-policy`, critical in its certificate policies.
+    /// - `rsa1024`, `rsa2048` and `p521`, roots with keys of those kinds,
+    ///   and `leaf-rsa1024`, `leaf-rsa2048` and `leaf-p521` under them.
+    /// - `self-sha1`, self-signed with SHA-1, and `self-ca`, self-signed
+    ///   and an authority's.
     ///
-    /// Every server's certificate is for `localhost` and `127.0.0.1`.
+    /// Every server's certificate is for `localhost` and `127.0.0.1`, and
+    /// signed with SHA-256 where nothing else is said (LibreSSL's `x509`
+    /// signs with SHA-1 unless told).
     private func madeCertificates() throws -> String {
         let openssl = try self.openssl()
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("database-swift-certificates-\(UUID().uuidString)").path
@@ -747,29 +762,48 @@ final class TlsTests: OwnServerCase {
             "[inter_client]\n\(authority)extendedKeyUsage = clientAuth\n",
             // An empty SEQUENCE.
             "[inter_none]\n\(authority)extendedKeyUsage = DER:30:00\n",
+            // msSGC, by its number.
+            "[inter_mssgc]\n\(authority)extendedKeyUsage = 1.3.6.1.4.1.311.10.3.3\n",
+            "[inter_no_ca]\nkeyUsage = critical,keyCertSign,cRLSign\n",
+            "[inter_pathlen]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\n",
+            "[inter_policy]\n\(authority)certificatePolicies = critical,1.2.3.4\n",
             "[constrained]\n\(authority)nameConstraints = critical,permitted;DNS:.example.test\n",
             "[permitting]\n\(authority)nameConstraints = critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255\n",
             "[leaf]\n\(server)extendedKeyUsage = serverAuth\n",
             "[leaf_no_use]\n\(server)extendedKeyUsage = DER:30:00\n",
+            // msSGC and nsSGC, by their numbers.
+            "[leaf_mssgc]\n\(server)extendedKeyUsage = 1.3.6.1.4.1.311.10.3.3\n",
+            "[leaf_nssgc]\n\(server)extendedKeyUsage = 2.16.840.1.113730.4.1\n",
+            "[leaf_ca]\nbasicConstraints = critical,CA:TRUE\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n",
             "[self_constrained]\n\(server)nameConstraints = permitted;DNS:.example.test\n",
             "[named_key_ids]\n\(server)subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n",
             "[named_no_key_ids]\n\(server)\(noKeyIds)",
         ]
         try sections.joined().write(toFile: "\(directory)/made.cnf", atomically: true, encoding: .utf8)
 
-        func key(_ name: String) throws {
-            try runOpenSSL(openssl, ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "\(name).key"], in: directory)
+        // A key on P-256, or of the kind named: `p521`, or `rsa` and its
+        // size in bits.
+        func key(_ name: String, _ kind: String = "p256") throws {
+            switch kind {
+            case "p256", "p521":
+                let curve = kind == "p256" ? "prime256v1" : "secp521r1"
+                try runOpenSSL(openssl, ["ecparam", "-name", curve, "-genkey", "-noout", "-out", "\(name).key"], in: directory)
+            default:
+                try runOpenSSL(openssl, ["genrsa", "-out", "\(name).key", String(kind.dropFirst(3))], in: directory)
+            }
         }
-        func selfSigned(_ name: String, _ section: String, subject: String? = nil) throws {
-            try key(name)
-            try runOpenSSL(openssl, ["req", "-x509", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-days", "3650",
+        func selfSigned(_ name: String, _ section: String, subject: String? = nil, kind: String = "p256", digest: String = "-sha256") throws {
+            try key(name, kind)
+            try runOpenSSL(openssl, ["req", "-x509", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-days", "3650", digest,
                               "-config", "made.cnf", "-extensions", section, "-out", "\(name).pem"], in: directory)
         }
         var serial = 1
         // `name`, issued by `issuer` with the extensions of `section`, its
         // key the one of `keyOf` where that is given, and followed in its
-        // file by its issuer where that is no root.
-        func issue(_ name: String, by issuer: String, _ section: String, keyOf: String? = nil, subject: String? = nil, withIssuer: Bool = false) throws {
+        // file by its issuer (and what follows that in its file) where that
+        // is no root; signed with `digest`.
+        func issue(_ name: String, by issuer: String, _ section: String, keyOf: String? = nil, subject: String? = nil, withIssuer: Bool = false,
+                   digest: String = "-sha256") throws {
             if let keyOf = keyOf {
                 try FileManager.default.copyItem(atPath: "\(directory)/\(keyOf).key", toPath: "\(directory)/\(name).key")
             } else {
@@ -778,7 +812,7 @@ final class TlsTests: OwnServerCase {
             try runOpenSSL(openssl, ["req", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-config", "made.cnf", "-out", "\(name).csr"], in: directory)
             serial += 1
             try runOpenSSL(openssl, ["x509", "-req", "-in", "\(name).csr", "-CA", "\(issuer).pem", "-CAkey", "\(issuer).key", "-set_serial", "\(serial)",
-                              "-days", "3650", "-extfile", "made.cnf", "-extensions", section, "-out", "\(name).pem"], in: directory)
+                              "-days", "3650", digest, "-extfile", "made.cnf", "-extensions", section, "-out", "\(name).pem"], in: directory)
             if withIssuer {
                 let both = try String(contentsOfFile: "\(directory)/\(name).pem", encoding: .utf8) + String(contentsOfFile: "\(directory)/\(issuer).pem", encoding: .utf8)
                 try both.write(toFile: "\(directory)/\(name).pem", atomically: true, encoding: .utf8)
@@ -800,6 +834,27 @@ final class TlsTests: OwnServerCase {
         try issue("named-key-ids", by: "other", "named_key_ids", keyOf: "self-signed", subject: "self-named.test")
         try issue("named-no-key-ids", by: "other", "named_no_key_ids", keyOf: "self-signed", subject: "self-named.test")
         try selfSigned("self-constrained", "self_constrained", subject: "self-constrained.test")
+        try issue("leaf-mssgc", by: "root", "leaf_mssgc")
+        try issue("leaf-nssgc", by: "root", "leaf_nssgc")
+        try issue("inter-mssgc", by: "root", "inter_mssgc")
+        try issue("leaf-imssgc", by: "inter-mssgc", "leaf", withIssuer: true)
+        try issue("leaf-sha1", by: "root", "leaf", digest: "-sha1")
+        try issue("leaf-sha512", by: "root", "leaf", digest: "-sha512")
+        try issue("leaf-ca", by: "root", "leaf_ca")
+        try issue("inter-no-ca", by: "root", "inter_no_ca")
+        try issue("leaf-inoca", by: "inter-no-ca", "leaf", withIssuer: true)
+        try issue("inter-pathlen", by: "root", "inter_pathlen")
+        try issue("inter-below", by: "inter-pathlen", "root", withIssuer: true)
+        try issue("leaf-ipathlen", by: "inter-below", "leaf", withIssuer: true)
+        try issue("inter-policy", by: "root", "inter_policy")
+        try issue("leaf-ipolicy", by: "inter-policy", "leaf", withIssuer: true)
+        for kind in ["rsa1024", "rsa2048", "p521"] {
+            // P-521 signs with SHA-384, an algorithm the Rust client takes.
+            try selfSigned(kind, "root", kind: kind, digest: kind == "p521" ? "-sha384" : "-sha256")
+            try issue("leaf-\(kind)", by: kind, "leaf", digest: kind == "p521" ? "-sha384" : "-sha256")
+        }
+        try selfSigned("self-sha1", "leaf", subject: "self-sha1.test", digest: "-sha1")
+        try selfSigned("self-ca", "leaf_ca", subject: "self-ca.test")
         return directory
     }
 
@@ -812,7 +867,14 @@ final class TlsTests: OwnServerCase {
     /// says what it is for, a list of any use alone or of none not being
     /// that (R5); and the constraints on names of the file's authority
     /// hold (R6), as do those of the server's own certificate where it is
-    /// its own authority (refused where it has any).
+    /// its own authority (refused where it has any). Serving TLS is not
+    /// Server Gated Cryptography (R7); certificates are signed, and keys
+    /// are, as the Rust client takes them (R8); the server's certificate
+    /// is no authority's and those between are (R9); and none of these is
+    /// critical in an extension that client does not read (R10). The
+    /// server refuses to serve a certificate of its own that is, so only
+    /// an authority's is tried. On Linux, the same with `tls=on`, the
+    /// system's authorities being the root alone (`SSL_CERT_FILE`).
     func testMadeCertificatesAreTakenOrRefusedAsTheRustClientTakesThem() throws {
         if embeddedRun {
             throw XCTSkip(serverAlone)
@@ -833,6 +895,20 @@ final class TlsTests: OwnServerCase {
             ("leaf-no-use", "root", false),
             ("leaf-constrained", "constrained", false),
             ("leaf-permitted", "permitting", true),
+            ("leaf-mssgc", "root", false),
+            ("leaf-nssgc", "root", false),
+            ("leaf-imssgc", "root", false),
+            ("leaf-sha1", "root", false),
+            ("leaf-sha512", "root", false),
+            ("self-sha1", "self-sha1", false),
+            ("leaf-rsa1024", "rsa1024", false),
+            ("leaf-rsa2048", "rsa2048", true),
+            ("leaf-p521", "p521", false),
+            ("leaf-ca", "root", false),
+            ("self-ca", "self-ca", false),
+            ("leaf-inoca", "root", false),
+            ("leaf-ipathlen", "root", false),
+            ("leaf-ipolicy", "root", false),
         ]
         var servers: [String: Server] = [:]
         for (served, authority, taken) in cases {
@@ -857,6 +933,31 @@ final class TlsTests: OwnServerCase {
                 }
             }
         }
+        #if !canImport(Network)
+        let before = ProcessInfo.processInfo.environment["SSL_CERT_FILE"]
+        setenv("SSL_CERT_FILE", "\(made)/root.pem", 1)
+        defer {
+            if let before = before {
+                setenv("SSL_CERT_FILE", before, 1)
+            } else {
+                unsetenv("SSL_CERT_FILE")
+            }
+        }
+        for (served, taken) in [("leaf-server", true), ("leaf-mssgc", false), ("leaf-imssgc", false), ("leaf-sha512", false),
+                                ("leaf-ca", false), ("leaf-ipolicy", false)] {
+            for name in ["localhost", "127.0.0.1"] {
+                var config = try XCTUnwrap(servers[served]).config()
+                config.tls = Tls(name: name)
+                if taken {
+                    XCTAssertNoThrow(try Client.connect(config).close(), "\(served) with tls=on, for \(name)")
+                } else {
+                    let error = failure(.connection) { try Client.connect(config) }
+                    XCTAssertTrue(error?.message.contains("the TLS handshake with the database at ") ?? false,
+                                  "\(served) with tls=on, for \(name): \(String(describing: error))")
+                }
+            }
+        }
+        #endif
         // Exactly the certificate, a name being signed by another key is
         // in the way of nothing: the server holds the key.
         for served in ["named-key-ids", "named-no-key-ids"] {
