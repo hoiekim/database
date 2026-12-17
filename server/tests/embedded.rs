@@ -3,7 +3,8 @@
 //! same answers and the same promises, on a runtime of several threads
 //! or of one; what it commits is there when the directory is opened
 //! again, by the application or by a server; one process has the
-//! directory at a time; and a client in another language, handed its
+//! directory at a time; a restore let go of before its end keeps
+//! nothing; and a client in another language, handed its
 //! connections in place of sockets, is answered as a server answers it.
 
 mod common;
@@ -358,6 +359,34 @@ async fn one_process_has_the_directory_at_a_time_and_a_server_serves_what_was_wr
     db.serial(|tx| async move { tx.update(Update::table("accounts").key([1]).set("balance", 12)).await.map(|_| ()) }).await?;
     assert_eq!(balance(&db, 1).await?, 12);
     server.stop().await;
+    Ok(())
+}
+
+// R-O1: a restore the application lets go of before asking for its end
+// keeps nothing, though the whole dump was handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_let_go_of_before_its_end_keeps_nothing() -> DbResult<()> {
+    // A dump is made by a server: there is no other way to one.
+    let served = TempDir::new();
+    let server = Server::start(ServerConfig { sync: false, ..ServerConfig::new(served.path(), ADMIN_PASSWORD) }).await.expect("the server starts");
+    let source = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.addr().port())).await?;
+    source.admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&format!("database://shop:{PASSWORD}@127.0.0.1:{}", server.addr().port())).await?;
+    shop.create_table(accounts()).await?;
+    shop.insert(Insert::into("accounts").set("id", 1).set("balance", 10)).await?;
+    let mut dump = Vec::new();
+    source.admin().dump(&["shop"], &mut dump).await?;
+    server.stop().await;
+
+    let dir = TempDir::new();
+    let here = open(&dir, false).await;
+    let admin = here.admin();
+    restore_cut_off_before_its_end(&admin, &dump, dir.path()).await;
+    assert!(admin.admin().list_databases().await?.is_empty(), "a restore let go of was kept");
+
+    // The same dump, with its end asked for, is restored whole.
+    admin.admin().restore(&mut dump.as_slice(), false).await?;
+    assert_eq!(balance(&here.database("shop").await?, 1).await?, 10);
     Ok(())
 }
 

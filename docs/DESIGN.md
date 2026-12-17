@@ -1583,8 +1583,10 @@ A restore reads the stream into new databases under temporary names,
 row by row, rebuilding every index as it goes. The rows are taken as
 they were dumped: each record's checksum is verified, but unique keys,
 foreign keys and checks are not tested again. Only when the whole stream
-has been read and verified are the databases renamed into place. A stream that is cut short or
-damaged leaves the server as it was.
+has been read and verified, and the client has said it is the end
+(`RestoreEnd`), are the databases renamed into place. A stream that is
+cut short or damaged, or a connection that ends before that word, even
+after the last byte of the dump, leaves the server as it was.
 
 ## A cluster (`server/src/cluster.rs`, `server/src/route.rs`)
 
