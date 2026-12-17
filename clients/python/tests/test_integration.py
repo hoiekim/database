@@ -2046,13 +2046,15 @@ class OverTls(unittest.TestCase):
                 none = self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", f"{setting}=" + quote(keyed, safe="")))
                 self.assertEqual(none.message, f"TLS cannot be set up: {keyed} holds no certificate")
 
-    # R-O12: a certificate of tls_ca that names itself as its issuer is its
-    # own authority only where its own key signed it, as the server's own
-    # client takes one. Signed by another key under the same name it is
-    # refused: with key identifiers that differ, with none, with key
-    # identifiers that agree but an authority key identifier whose serial
-    # number or issuer's name is not its own, and with a signature of
-    # another kind than its key's.
+    # R-O12: a certificate of tls_ca, or of the system's authorities, that
+    # names itself as its issuer is its own authority only where its own
+    # key signed it, as the server's own client takes one. Signed by
+    # another key under the same name it is refused: with key identifiers
+    # that differ, with none, with key identifiers that agree but an
+    # authority key identifier whose serial number or issuer's name is not
+    # its own, and with a signature of another kind than its key's. Python
+    # 3.9, which shows no verified chain, takes the system's as they are
+    # (README).
     def test_a_certificate_that_names_itself_its_issuer_vouches_for_itself_only_if_it_signed_itself(self) -> None:
         made = Made(self)
         subject = "/CN=self-issued.test"
@@ -2080,18 +2082,45 @@ class OverTls(unittest.TestCase):
         for name, issuer, extensions, serial in shapes:
             made.certificate(name, subject, extensions, key="own", issuer=issuer, serial=serial)
         for name, taken in [("self-signed", True)] + [(shape[0], False) for shape in shapes]:
-            with self.subTest(certificate=name):
-                to = made.server(name)
-                url = self.url(to, "localhost", "tls_ca=" + quote(made.path(f"{name}.pem"), safe=""))
-                if taken:
-                    self.connect(url).ping()
-                else:
-                    # OpenSSL checks the signature of one it takes for
-                    # self-signed, and this client refuses the others.
-                    refused = self.code(ErrorCode.CONNECTION, url)
-                    self.assertIn(refused.message, [f"the TLS handshake with the database at localhost:{to.port} failed: {why}" for why in ("certificate signature failure", f"certificate verify failed: no authority in {made.path(name + '.pem')} issued its certificate")])
+            to = made.server(name)
+            hows = [("tls_ca", "tls_ca=" + quote(made.path(f"{name}.pem"), safe=""), {}, f"in {made.path(name + '.pem')}")]
+            if sys.version_info >= (3, 10):
+                # The system's authorities are those of SSL_CERT_FILE, and
+                # none of SSL_CERT_DIR, which has no index.
+                hows.append(("tls=on", "tls=on", {"SSL_CERT_FILE": made.path(f"{name}.pem"), "SSL_CERT_DIR": made.dir}, "of this system"))
+            for how, settings, environment, authorities in hows:
+                with self.subTest(certificate=name, how=how), mock.patch.dict(os.environ, environment):
+                    url = self.url(to, "localhost", settings)
+                    if taken:
+                        self.connect(url).ping()
+                    else:
+                        # OpenSSL checks the signature of one it takes for
+                        # self-signed, and this client refuses the others.
+                        refused = self.code(ErrorCode.CONNECTION, url)
+                        self.assertIn(refused.message, [f"the TLS handshake with the database at localhost:{to.port} failed: {why}" for why in ("certificate signature failure", f"certificate verify failed: no authority {authorities} issued its certificate")])
+            with self.subTest(certificate=name, how="tls_cert"):
                 # Trusted exactly, each is taken: its key is the server's.
                 self.connect(self.url(to, "localhost", "tls_cert=" + quote(made.path(f"{name}.pem"), safe=""))).ping()
+
+    # R-O12: the server's own certificate found among the system's
+    # authorities makes nothing the server sent beside it an authority:
+    # what it was issued by is not among them.
+    def test_the_servers_own_certificate_among_the_systems_authorities_vouches_for_nothing_beside_it(self) -> None:
+        if sys.version_info < (3, 10):
+            self.skipTest("Python 3.9 shows no verified chain (README)")
+        made = Made(self)
+        made.certificate("root", "/CN=root.test", AUTHORITY)
+        made.certificate("intermediate", "/CN=intermediate.test", AUTHORITY, issuer="root")
+        made.certificate("leaf", "/CN=leaf.test", LEAF, issuer="intermediate")
+        made.chain("served", "leaf", "intermediate")
+        to = made.server("served")
+        url = self.url(to, "localhost", "tls=on")
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": made.path("leaf.pem"), "SSL_CERT_DIR": made.dir}):
+            refused = self.code(ErrorCode.CONNECTION, url)
+        self.assertEqual(refused.message, f"the TLS handshake with the database at localhost:{to.port} failed: certificate verify failed: no authority of this system issued its certificate")
+        # Its issuer's issuer among them, it is taken.
+        with mock.patch.dict(os.environ, {"SSL_CERT_FILE": made.path("root.pem"), "SSL_CERT_DIR": made.dir}):
+            self.connect(url).ping()
 
     # R-O12: the server's own certificate in tls_ca is taken only through a
     # certificate beside it that issued it, and one that is only named as
@@ -2282,6 +2311,7 @@ class OverTls(unittest.TestCase):
             ("an issuer of Ed25519", [("/CN=leaf.test", LEAF, "root-ED25519", ())], True, True),
             ("an issuer of Ed448", [("/CN=leaf.test", LEAF, "root-ED448", ())], False, True),
             ("the server's, an authority's", [("/CN=leaf.test", LEAF.replace("CA:FALSE", "CA:TRUE"), "root-P-256", ())], False, True),
+            ("an extension it does not read, holding no DER", [("/CN=leaf.test", LEAF + "1.2.3.4=DER:de:ad:be:ef\n", "root-P-256", ())], True, True),
             ("critical extensions it understands", [("/CN=leaf.test", "subjectAltName=critical,DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,serverAuth\n", "root-P-256", ())], True, True),
             ("an intermediate", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ())], True, True),
             ("an intermediate, a critical policy", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY + "certificatePolicies=critical,1.2.3.4\n", "root-P-256", ())], False, False),
@@ -2337,7 +2367,9 @@ class OverTls(unittest.TestCase):
     # takes for self-signed bears is checked, since the server's own may
     # be among them; the system's authorities are taken as they are, as
     # the server's own client takes them, which also keeps a policy that
-    # refuses their older signatures (SHA-1) from refusing them.
+    # refuses their older signatures (SHA-1) from refusing them. The
+    # server's own found alone among them is checked by a second handshake
+    # (test_a_certificate_that_names_itself_its_issuer_...).
     def test_only_a_files_self_signed_certificates_have_their_signatures_checked(self) -> None:
         check_ss_signature = 0x4000
         self.assertFalse(Tls().context().verify_flags & check_ss_signature)

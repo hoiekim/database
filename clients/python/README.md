@@ -256,7 +256,11 @@ keyUsage, where it has one, that lets it sign certificates). On Python
 3.9, which shows no verified chain, a file holding the server's own
 certificate is refused unless that certificate signed itself, also
 beside the authority that issued it, which the server's own client
-takes. A self-signed certificate of the file is asked its dates and what
+takes. The system's authorities are taken the same way: the server's
+own certificate found among them is its own authority only where it
+signed itself, which the client checks with a second handshake, and
+makes nothing the server sent beside it an authority (on Python 3.9, it
+is taken as OpenSSL takes it). A self-signed certificate of the file is asked its dates and what
 it is for as any other is, and is refused where it constrains names
 (nameConstraints), which OpenSSL does not hold it to. An authority's name
 constraints bind the certificates below it, those of the file's own

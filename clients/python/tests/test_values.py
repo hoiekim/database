@@ -12,7 +12,7 @@ import unittest
 import uuid
 from decimal import Decimal, getcontext
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Sequence
 from unittest import mock
 
 from hoie_database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
@@ -395,9 +395,11 @@ class Certificates(unittest.TestCase):
             def getpeercert(self, binary_form: bool) -> bytes:
                 return self.leaf
 
-        def issued(leaf: str, chain: Any, *anchors: str, shown: str = "public") -> bool:
+        def issued(leaf: str, chain: Any, *anchors: str, shown: str = "public", system: Sequence[str] = ()) -> bool:
             context = connection._Authorities(connection.ssl.PROTOCOL_TLS_CLIENT)
-            # No file: the system's authorities.
+            # No file: the system's authorities, those of `system` read.
+            for authority in system:
+                context.load_verify_locations(cadata=self.der(authority))
             context.anchors = [self.der(a) for a in anchors]
             context.path = "ca.pem" if anchors else ""
             secured = Secured(self.der(leaf), chain, shown)
@@ -426,10 +428,16 @@ class Certificates(unittest.TestCase):
                 for nothing in nothings:
                     self.assertFalse(issued("ca.pem", nothing, "ca.pem", shown=shown))
                     self.assertFalse(issued("server.pem", nothing, shown=shown))
-                # The system's authorities: the chain ends at one of them.
+                # The system's authorities: a certificate alone signed
+                # itself, and one beside others was issued by one of them.
                 self.assertFalse(issued("server.pem", [server], shown=shown))
-                self.assertTrue(issued("server.pem", [server, ca], shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], shown=shown, system=["ca.pem"]))
+                self.assertFalse(issued("server.pem", [server, ca], shown=shown, system=["stranger-ca.pem"]))
                 self.assertTrue(issued("ca.pem", [own], shown=shown))
+                # The server's own among them makes nothing it sent
+                # beside it one of them.
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], shown=shown, system=["intermediate.pem"]))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate], shown=shown, system=["intermediate-ca.pem"]))
         # No chain shown: the certificate among the authorities is taken
         # only where it signed itself, since one taken alone cannot be told
         # from one verified up to its issuer beside it.

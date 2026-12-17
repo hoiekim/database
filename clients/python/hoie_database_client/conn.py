@@ -145,8 +145,10 @@ class Tls:
         # A certificate of the file that OpenSSL takes for one its own key
         # signed must be so signed, which OpenSSL otherwise takes on its
         # word: the server's own may be among them. The system's are
-        # taken as they are.
+        # taken as they are, but for the server's own found among them
+        # (``_SignatureUnchecked``).
         context.verify_flags = ssl.VerifyFlags(context.verify_flags | _CHECK_SS_SIGNATURE)
+        context.checks_self_signatures = True
         context.anchors = anchors
         context.path = self.ca
         return context
@@ -165,6 +167,33 @@ class _Authorities(ssl.SSLContext):
 
     anchors: List[bytes] = []
     path = ""
+    #: Whether the signature of a certificate among the authorities that
+    #: OpenSSL takes for self-signed was checked.
+    checks_self_signatures = False
+
+
+def _only(certificate: bytes) -> _Authorities:
+    """A context that takes the server's certificate found among the
+    system's authorities, having checked that its own key signed it, as
+    the server's own client checks it (it is the server's, not one of the
+    system's own authorities, whose signatures are taken as they are)."""
+    context = _Authorities(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.hostname_checks_common_name = False
+    context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN | _CHECK_SS_SIGNATURE)
+    context.load_verify_locations(cadata=certificate)
+    context.checks_self_signatures = True
+    return context
+
+
+class _SignatureUnchecked(Exception):
+    """The server's certificate was found alone among the system's
+    authorities, and OpenSSL took on its word that its own key signed it:
+    the handshake is made again with a context that checks it."""
+
+    def __init__(self, certificate: bytes) -> None:
+        super().__init__("the server's certificate's signature is to be checked")
+        self.certificate = certificate
 
 
 class _Pinned(ssl.SSLContext):
@@ -312,6 +341,12 @@ _MOST_INTERMEDIATES = 6
 #: The extensions read, and the purpose a server's certificate is for.
 _SUBJECT_KEY_ID, _KEY_USAGE, _BASIC_CONSTRAINTS, _NAME_CONSTRAINTS, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE = "2.5.29.14", "2.5.29.15", "2.5.29.19", "2.5.29.30", "2.5.29.35", "2.5.29.37"
 _SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
+#: The extensions whose OCTET STRING is read: the rest are left as they
+#: are, as the server's own client leaves an extension it does not read.
+_READ = {_SUBJECT_KEY_ID, _KEY_USAGE, _BASIC_CONSTRAINTS, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE}
+#: Of those, the ones the server's own client reads, which it refuses
+#: where their OCTET STRING holds more than one element.
+_READ_WHOLE = {_KEY_USAGE, _BASIC_CONSTRAINTS, _EXTENDED_KEY_USAGE}
 #: The extensions the server's own client understands, which alone may be
 #: critical: keyUsage, subjectAltName, basicConstraints, nameConstraints,
 #: cRLDistributionPoints, extendedKeyUsage, and the list of signed
@@ -413,46 +448,53 @@ class _Certificate:
                         if der[value[1]]:
                             critical.append(oid)
                         value = _element(der, value[2])
-                    held = _element(der, value[1])  # what the OCTET STRING holds
+                    if oid == _NAME_CONSTRAINTS:
+                        read.constrains_names = True
+                    if oid not in _READ:
+                        # Whatever its OCTET STRING holds.
+                        continue
+                    # What the OCTET STRING holds, and nothing past it.
+                    held_der = der[: value[2]]
+                    held = _element(held_der, value[1])
+                    if held[2] != value[2] and oid in _READ_WHOLE:
+                        return None
                     if oid == _SUBJECT_KEY_ID:
-                        read.subject_key = der[held[1] : held[2]]
+                        read.subject_key = held_der[held[1] : held[2]]
                     elif oid == _KEY_USAGE:
-                        read.key_usage = der[held[1] + 1 : held[2]]  # past the unused bits' count
+                        read.key_usage = held_der[held[1] + 1 : held[2]]  # past the unused bits' count
                     elif oid == _EXTENDED_KEY_USAGE:
                         read.purposes = []
                         part = held[1]
                         while part < held[2]:
-                            purpose = _element(der, part)
-                            read.purposes.append(_oid(der, purpose))
+                            purpose = _element(held_der, part)
+                            read.purposes.append(_oid(held_der, purpose))
                             part = purpose[2]
                     elif oid == _BASIC_CONSTRAINTS:
                         part = held[1]
-                        if part < held[2] and der[part] == 0x01:  # cA
-                            flag = _element(der, part)
-                            read.authority = der[flag[1]] != 0
+                        if part < held[2] and held_der[part] == 0x01:  # cA
+                            flag = _element(held_der, part)
+                            read.authority = held_der[flag[1]] != 0
                             part = flag[2]
                         if part < held[2]:  # pathLenConstraint
-                            length = _element(der, part)
-                            read.path_length = int.from_bytes(der[length[1] : length[2]], "big")
-                    elif oid == _NAME_CONSTRAINTS:
-                        read.constrains_names = True
+                            length = _element(held_der, part)
+                            read.path_length = int.from_bytes(held_der[length[1] : length[2]], "big")
                     elif oid == _AUTHORITY_KEY_ID:
                         part = held[1]
                         while part < held[2]:
-                            piece = _element(der, part)
+                            piece = _element(held_der, part)
                             part = piece[2]
-                            if der[piece[0]] == 0x80:  # [0] keyIdentifier
-                                read.authority_key = der[piece[1] : piece[2]]
-                            elif der[piece[0]] == 0x82:  # [2] authorityCertSerialNumber
-                                read.authority_serial = der[piece[1] : piece[2]]
-                            elif der[piece[0]] == 0xA1:  # [1] authorityCertIssuer
+                            if held_der[piece[0]] == 0x80:  # [0] keyIdentifier
+                                read.authority_key = held_der[piece[1] : piece[2]]
+                            elif held_der[piece[0]] == 0x82:  # [2] authorityCertSerialNumber
+                                read.authority_serial = held_der[piece[1] : piece[2]]
+                            elif held_der[piece[0]] == 0xA1:  # [1] authorityCertIssuer
                                 name = piece[1]
                                 while name < piece[2] and read.authority_name is None:
-                                    general = _element(der, name)
+                                    general = _element(held_der, name)
                                     name = general[2]
-                                    if der[general[0]] == 0xA4:  # a directoryName
-                                        inner = _element(der, general[1])
-                                        read.authority_name = der[inner[0] : inner[2]]
+                                    if held_der[general[0]] == 0xA4:  # a directoryName
+                                        inner = _element(held_der, general[1])
+                                        read.authority_name = held_der[inner[0] : inner[2]]
             read.critical = tuple(critical)
         except (IndexError, ValueError):
             return None
@@ -554,9 +596,14 @@ def _issued_by_an_anchor(chain: Optional[List[bytes]], leaf: bytes, context: _Au
             return False
         own = _Certificate.read(chain[0])
         if not context.path:
-            # The system's authorities: the chain ends at one of them,
-            # unless the certificate stood alone and did not sign itself.
-            return len(chain) != 1 or (own is not None and _self_signed(own))
+            # The system's authorities: a certificate that stood alone
+            # signed itself, and one beside others was issued by one of
+            # them, which OpenSSL holds once it has read it. Not the server's
+            # own found among them, with what the server sent beside it.
+            if len(chain) == 1:
+                return own is not None and _self_signed(own)
+            system = set(context.get_ca_certs(binary_form=True))
+            return any(certificate in system for certificate in chain[1:])
         # A certificate of the file stands in the chain as the issuer of
         # the one before it, or is the server's own and signed itself.
         return any(certificate in anchors for certificate in chain[1:]) or (chain[0] in anchors and own is not None and _self_signed(own))
@@ -820,6 +867,9 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
     if isinstance(context, _Authorities):
         leaf = secured.getpeercert(binary_form=True) or b""
         chain = _verified_chain(secured)
+        if not context.path and not context.checks_self_signatures and chain is not None and len(chain) == 1:
+            secured.close()
+            raise _SignatureUnchecked(chain[0])
         if not _issued_by_an_anchor(chain, leaf, context):
             secured.close()
             raise failed(f"certificate verify failed: no authority {'in ' + context.path if context.path else 'of this system'} issued its certificate")
@@ -928,6 +978,14 @@ def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
         name = config.tls.name if config.tls.name is not None else host
         if not name:
             raise DbError(ErrorCode.CONNECTION, 'TLS cannot be set up: "" is not a name a certificate can be for')
+    try:
+        return _dial(config, host, context, name, where)
+    except _SignatureUnchecked as unchecked:
+        # Once more, taking that certificate alone, its signature checked.
+        return _dial(config, host, _only(unchecked.certificate), name, where)
+
+
+def _dial(config: Config, host: str, context: Optional[ssl.SSLContext], name: str, where: str) -> socket.socket:
     try:
         # A connect that has not succeeded within a day is not going to.
         sock = socket.create_connection((host, config.port), timeout=min(config.connect_timeout, _LONGEST_WAIT))
