@@ -1637,4 +1637,75 @@ public sealed class TlsReadingTests
             File.Delete(file);
         }
     }
+
+    // R-O12, as the Rust client: a name no certificate can be for (an
+    // empty one among them: no host, a URL's [], or a name given as "") is
+    // refused before anything is dialed, whichever way the server is
+    // trusted, so nothing reaches whatever listens there.
+    [Fact]
+    public async Task ANameNoCertificateCanBeForIsRefusedBeforeDialing()
+    {
+        var listener = new TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        int dialed = 0;
+        using var stop = new CancellationTokenSource();
+        Task accepting = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    using TcpClient accepted = await listener.AcceptTcpClientAsync(stop.Token);
+                    Interlocked.Increment(ref dialed);
+                }
+            }
+            catch (Exception e) when (e is OperationCanceledException or SocketException or ObjectDisposedException)
+            {
+            }
+        });
+        int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        try
+        {
+            const string empty = "TLS cannot be set up: \"\" is not a name a certificate can be for";
+            string ca = Server.Fixture("ca.pem"), cert = Server.Fixture("server.pem");
+            var modes = new (string Url, Tls Tls)[]
+            {
+                ("tls=on", new Tls()),
+                ($"tls_ca={Uri.EscapeDataString(ca)}", new Tls(ca)),
+                ($"tls_cert={Uri.EscapeDataString(cert)}", new Tls(Cert: cert)),
+            };
+            foreach ((string url, Tls tls) in modes)
+            {
+                var config = new Config("127.0.0.1", port, "test", "secret") { Tls = tls };
+                foreach (Config refused in new[] { config with { Host = "" }, config with { Host = "[]" }, config with { Tls = tls with { Name = "" } } })
+                {
+                    var e = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(refused));
+                    Assert.Equal(empty, e.Message);
+                    e = await Check.CodeAsync(ErrorCode.Connection, async () => await Conn.OpenAsync(refused, null, CancellationToken.None));
+                    Assert.Equal(empty, e.Message);
+                }
+                var byUrl = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync($"database://test:secret@[]:{port}?{url}"));
+                Assert.Equal(empty, byUrl.Message);
+                // Not empty, and still no name a certificate can be for:
+                // quoted as Rust quotes it.
+                var quoted = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(config with { Tls = tls with { Name = "a \"name\"\\\n" } }));
+                Assert.Equal("TLS cannot be set up: \"a \\\"name\\\"\\\\\\n\" is not a name a certificate can be for", quoted.Message);
+            }
+            Assert.Equal(0, Volatile.Read(ref dialed));
+            // Without TLS, an empty host is one nobody can reach.
+            var clear = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(new Config("", port, "test", "secret")));
+            Assert.StartsWith("cannot reach the database at ", clear.Message);
+            // The listener counts what is dialed: a name a certificate can
+            // be for is dialed, and refused by the handshake.
+            var dialing = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(new Config("127.0.0.1", port, "test", "secret") { Tls = new Tls(ca, "database.test") }));
+            Assert.StartsWith("the TLS handshake with the database at ", dialing.Message);
+            Assert.Equal(1, Volatile.Read(ref dialed));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            listener.Stop();
+            await accepting;
+        }
+    }
 }

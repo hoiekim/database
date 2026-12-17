@@ -286,7 +286,10 @@ await Client.ConnectAsync("database://shop:secret@database.example.com?tls=on");
 `tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
 `tls=off` beside any of them is an invalid URL; `tls_ca` and `tls_cert`
 are two ways to trust the server, and a URL or a `Tls` takes one of them.
-With `tls_cert` no name is compared, so `tls_name` changes nothing.
+With `tls_cert` no name is compared. In every mode the name (`tls_name`,
+or else the host) must be one a certificate could be for, an address or
+a DNS name: an empty one, or any other, is a `Connection` error before
+anything is dialed, as the Rust client has it.
 Files and names are read as the Rust client reads them: only the
 `CERTIFICATE` blocks of a PEM file count (a key beside them is passed
 over); each certificate of `tls_ca` is trusted as the issuer of one in

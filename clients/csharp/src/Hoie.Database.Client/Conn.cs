@@ -12,6 +12,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -648,6 +649,44 @@ internal sealed class TlsContext
         return certificates;
     }
 
+    /// <summary>
+    /// The name the server's certificate must be for: the one given, or
+    /// else the host. One that is neither an address nor a DNS name (an
+    /// empty one among them) no certificate can be for, and is refused
+    /// before anything is dialed, in every mode, as the Rust client
+    /// refuses it.
+    /// </summary>
+    public string NameFor(string host)
+    {
+        string name = How.Name ?? host;
+        if (CertificateNames.Address(name) is null && !CertificateNames.Valid(name, wildcard: false))
+        {
+            throw Invalid($"{Debugged(name)} is not a name a certificate can be for");
+        }
+        return name;
+    }
+
+    /// <summary>A string quoted and escaped as Rust's <c>{:?}</c> writes one.</summary>
+    internal static string Debugged(string text)
+    {
+        var quoted = new StringBuilder("\"");
+        foreach (Rune rune in text.EnumerateRunes())
+        {
+            quoted.Append(rune.Value switch
+            {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                0 => "\\0",
+                _ when Rune.IsControl(rune) => $"\\u{{{rune.Value:x}}}",
+                _ => rune.ToString(),
+            });
+        }
+        return quoted.Append('"').ToString();
+    }
+
     public SslClientAuthenticationOptions Options(string name)
     {
         if (_exactly is byte[] exactly)
@@ -913,9 +952,16 @@ internal sealed class Conn
     {
         CheckSocket(config);
         string where = config.Address;
+        string? name = null;
         if (config.Tls is not null)
         {
             context ??= new TlsContext(config.Tls);
+        }
+        if (context is not null)
+        {
+            // A name no certificate can be for is refused before anything
+            // is dialed, as the Rust client refuses it.
+            name = context.NameFor(Unbracketed(config.Host));
         }
         Deadline deadline = Deadline.After(config.ConnectTimeout);
         Socket socket = config.Socket is null
@@ -947,8 +993,9 @@ internal sealed class Conn
                     throw new DbException(ErrorCode.Connection, $"cannot reach the database at {where}: {e.Message}", inner: e);
                 }
                 // A socket path the system cannot take (empty, or longer
-                // than it allows) is unreachable like one nobody listens on.
-                catch (ArgumentException e) when (config.Socket is not null)
+                // than it allows), or a host it cannot (an empty one), is
+                // unreachable like one nobody listens on.
+                catch (ArgumentException e)
                 {
                     throw new DbException(ErrorCode.Connection, $"cannot reach the database at {where}: {e.Message}", inner: e);
                 }
@@ -964,7 +1011,7 @@ internal sealed class Conn
             // greeting carries the password.
             if (context is not null)
             {
-                stream = await SecureAsync(stream, config, context, deadline, cancellationToken).ConfigureAwait(false);
+                stream = await SecureAsync(stream, config, context, name!, deadline, cancellationToken).ConfigureAwait(false);
             }
         }
         catch
@@ -980,10 +1027,9 @@ internal sealed class Conn
     }
 
     /// <summary>The handshake, over a connection just opened. Returns once the server's certificate and its name are verified.</summary>
-    private static async Task<Stream> SecureAsync(Stream plain, Config config, TlsContext context, Deadline deadline, CancellationToken cancellationToken)
+    private static async Task<Stream> SecureAsync(Stream plain, Config config, TlsContext context, string name, Deadline deadline, CancellationToken cancellationToken)
     {
         string where = config.Address;
-        string name = context.How.Name ?? Unbracketed(config.Host);
         DbException Failed(string why, Exception? inner = null) =>
             new(ErrorCode.Connection, $"the TLS handshake with the database at {where} failed: {why}", inner: inner);
         // A server that does not serve TLS takes the handshake for a frame
