@@ -1,6 +1,7 @@
-// A TCP connection over the C socket calls, with a deadline on every
-// wait. The socket is non-blocking and each wait is a `poll`, so a wait
-// ends when its deadline passes, whatever the network does.
+// A TCP connection, or one to a Unix domain socket, over the C socket
+// calls, with a deadline on every wait. The socket is non-blocking and
+// each wait is a `poll`, so a wait ends when its deadline passes,
+// whatever the network does.
 
 import Foundation
 
@@ -77,7 +78,19 @@ enum ConnectFailure: Error {
     case failed(String)
 }
 
-final class Socket {
+/// What a connection to a server reads and writes: a socket, or TLS over
+/// one. A failure of the stream itself is a `SocketError`, and a wait
+/// that outlasts its deadline a `TransportTimeout`.
+protocol ByteStream: AnyObject {
+    /// Writes every byte, or throws.
+    func sendAll(_ bytes: [UInt8], deadline: Double) throws
+    /// Up to `count` bytes, at least one; none when the server has closed
+    /// the connection.
+    func receive(_ count: Int, deadline: Double) throws -> [UInt8]
+    func shutDown()
+}
+
+final class Socket: ByteStream {
     private var fd: Int32
 
     private init(fd: Int32) {
@@ -154,6 +167,53 @@ final class Socket {
             throw ConnectFailure.timedOut
         }
         throw ConnectFailure.failed(lastError)
+    }
+
+    /// A connection to the Unix domain socket at `path`. Connecting to one
+    /// does not wait on a network: the server is there or it is not.
+    static func open(path: String) throws -> Socket {
+        var address = sockaddr_un()
+        let room = MemoryLayout.size(ofValue: address.sun_path)
+        let bytes = Array(path.utf8)
+        guard !bytes.contains(0) else {
+            throw ConnectFailure.failed("the path holds a zero byte")
+        }
+        guard bytes.count < room else {
+            throw ConnectFailure.failed("the path is longer than the \(room - 1) bytes a Unix domain socket's may be")
+        }
+        #if canImport(Darwin)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        #endif
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (i, byte) in bytes.enumerated() {
+                raw[i] = byte
+            }
+        }
+        let fd = socket(AF_UNIX, streamSocket, 0)
+        if fd < 0 {
+            throw ConnectFailure.failed(systemError())
+        }
+        #if canImport(Darwin)
+        var noSignal: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+        let connected: Int32 = withUnsafePointer(to: &address) { pointer -> Int32 in
+            return pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw -> Int32 in
+                return connect(fd, raw, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if connected != 0 {
+            let why = systemError()
+            closeDescriptor(fd)
+            throw ConnectFailure.failed(why)
+        }
+        guard setNonBlocking(fd) else {
+            let why = systemError()
+            closeDescriptor(fd)
+            throw ConnectFailure.failed(why)
+        }
+        return Socket(fd: fd)
     }
 
     /// Writes every byte, or throws: `SocketError`, or `TransportTimeout`

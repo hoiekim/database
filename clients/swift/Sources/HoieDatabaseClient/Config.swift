@@ -5,21 +5,50 @@ import Foundation
 
 public let defaultPort = 5454
 
-/// How a client that connects over TLS would know the server: kept so a
-/// URL written for the other clients reads the same here. This client
-/// has no TLS and refuses to connect with it set; see the README.
+/// How a client that connects over TLS knows the server: before it sends
+/// the password, the server proves it is the one these settings name. A
+/// connection that cannot verify it fails with `.connection`, and never
+/// goes on in the clear.
 public struct Tls: Equatable {
-    /// A file of PEM certificates: the authorities whose word is taken
-    /// for the server's certificate, and no other. nil for the
-    /// authorities the system trusts.
-    public var ca: String?
+    /// Whose word is taken for the server's certificate.
+    public enum Trust: Equatable {
+        /// The certificate authorities the system trusts.
+        case system
+        /// The authorities in this file of PEM certificates, and no
+        /// other: for a server whose certificate a private authority
+        /// signed.
+        case authority(String)
+        /// None: the server's certificate must be, byte for byte, the
+        /// first one in this PEM file, and the server must hold its key.
+        /// Neither its name nor its dates are looked at. For a server
+        /// with a certificate of its own making.
+        case certificate(String)
+    }
+
+    public var trust: Trust
     /// The name the certificate must be for. nil for the host the client
     /// connects to.
     public var name: String?
 
-    public init(ca: String? = nil, name: String? = nil) {
-        self.ca = ca
+    public init(trust: Trust = .system, name: String? = nil) {
+        self.trust = trust
         self.name = name
+    }
+
+    /// `ca` nil for the system's authorities, else the file of the ones
+    /// to take instead.
+    public init(ca: String?, name: String? = nil) {
+        self.init(trust: ca.map { Trust.authority($0) } ?? .system, name: name)
+    }
+
+    /// The authorities in a file of PEM certificates, as `tls_ca` does.
+    public static func authority(_ path: String, name: String? = nil) -> Tls {
+        return Tls(trust: .authority(path), name: name)
+    }
+
+    /// Exactly the certificate in this PEM file, as `tls_cert` does.
+    public static func certificate(_ path: String, name: String? = nil) -> Tls {
+        return Tls(trust: .certificate(path), name: name)
     }
 }
 
@@ -40,17 +69,31 @@ public struct Config: Equatable {
     /// How long a write waits for the database's write lock before it
     /// fails with `.lockTimeout`.
     public var lockWait: Double = 30
+    /// How many times `Client.transaction` runs its work beside other
+    /// writers before it runs it as the database's only writer: 2 unless
+    /// set. With 1 a transaction goes straight to the write lock after
+    /// its first conflict, which is right where conflicts are the rule
+    /// (many transactions changing the same row): a second run beside
+    /// the others would only conflict again. With 0 every transaction
+    /// takes the lock from the start. A negative number is refused when
+    /// the client is made.
+    public var optimisticRuns: Int = 2
     /// Sent to the server in the greeting.
     public var name: String = ""
+    /// A Unix domain socket the server listens on (its
+    /// `DATABASE_SOCKET`): connections go there instead of to `host` and
+    /// `port`. Never encrypted, so a configuration with both this and
+    /// `tls` is refused.
+    public var socket: String?
     /// The role of the database to connect as, if any: `password` is then
     /// the role's, and the client may do what the role was granted and
     /// nothing else. nil connects with the database's own password, which
     /// may do anything in it.
     public var role: String?
-    /// Whether connections are to be encrypted. This client cannot do
-    /// that, so a client whose config sets it fails to connect, rather
-    /// than send the password in the clear to a server meant to be
-    /// reached over TLS.
+    /// Connections are encrypted with TLS, and the server verified as
+    /// `Tls` says, when this is set; in the clear when it is nil. A
+    /// server that requires TLS (its `DATABASE_TLS`) refuses a
+    /// connection in the clear.
     public var tls: Tls?
 
     public init(host: String, port: Int = defaultPort, database: String = "", password: String = "") {
@@ -62,10 +105,16 @@ public struct Config: Equatable {
 
     /// Reads `database://<database>:<password>@<host>[:<port>][/<database>]`
     /// with optional `?pool=8&connect_timeout=10&statement_timeout=60&lock_wait=30&name=app`
-    /// (times in seconds), and `&role=reader` to connect as a role of the
-    /// database, with the role's password in the password's place.
-    /// `&tls=on`, `&tls_ca=<file>` and `&tls_name=<name>` are read as the
-    /// other clients read them, and set `tls`. The database may be named
+    /// (times in seconds), `&role=reader` to connect as a role of the
+    /// database, with the role's password in the password's place,
+    /// `&socket=/run/database/database.sock` to connect through the
+    /// server's Unix domain socket instead of the host and port, and
+    /// `&optimistic_runs=1` (see `optimisticRuns`). `&tls=on` verifies the
+    /// server against the system's certificate authorities;
+    /// `&tls_ca=<file>` against the authorities in that file instead;
+    /// `&tls_cert=<file>` by its being exactly that certificate;
+    /// `&tls_name=<name>` names what the certificate must be for, if not
+    /// the host. Any of the last three turns TLS on. The database may be named
     /// before the password or as the path; an administrator's URL names
     /// none (`database://<password>@<host>`), and so can name no role.
     /// Percent-encoding is decoded in the database, the password and the
@@ -118,7 +167,8 @@ public struct Config: Equatable {
         self.init(host: host, port: port, database: try decodeURLText(path.isEmpty ? user : path), password: try decodeURLText(password))
 
         var on: Bool? = nil
-        var how = Tls()
+        var trust: Tls.Trust? = nil
+        var certificateName: String? = nil
         for pair in query.split(separator: "&", omittingEmptySubsequences: true) {
             guard let eq = pair.firstIndex(of: "=") else {
                 throw bad("a setting without a value")
@@ -148,21 +198,31 @@ public struct Config: Equatable {
                 lockWait = try seconds()
             case "name":
                 name = value
+            case "optimistic_runs":
+                guard isDigits(value), let runs = Int(value) else {
+                    throw bad("optimistic_runs must be a number")
+                }
+                optimisticRuns = runs
+            case "socket":
+                guard !value.isEmpty else {
+                    throw bad("socket must be a path")
+                }
+                socket = value
             case "tls":
                 guard value == "on" || value == "off" else {
                     throw bad("tls must be on or off")
                 }
                 on = value == "on"
-            case "tls_ca":
-                guard !value.isEmpty else {
-                    throw bad("tls_ca must be a path")
+            case "tls_ca", "tls_cert":
+                guard !value.isEmpty && trust == nil else {
+                    throw bad("one of tls_ca and tls_cert, which must be a path")
                 }
-                how.ca = value
+                trust = key == "tls_ca" ? Tls.Trust.authority(value) : Tls.Trust.certificate(value)
             case "tls_name":
                 guard !value.isEmpty else {
                     throw bad("tls_name must be a name")
                 }
-                how.name = value
+                certificateName = value
             case "role":
                 guard !value.isEmpty && !database.isEmpty else {
                     throw bad("role must be the name of a role, of a database the URL names")
@@ -174,13 +234,24 @@ public struct Config: Equatable {
         }
         // A setting that says how to verify the server is not one to drop
         // quietly: with `tls=off` beside it, the URL contradicts itself.
-        let verifies = how.ca != nil || how.name != nil
+        let verifies = trust != nil || certificateName != nil
         if on == false && verifies {
             throw bad("tls=off beside a setting that only TLS uses")
         }
         if on == true || verifies {
-            tls = how
+            tls = Tls(trust: trust ?? .system, name: certificateName)
         }
+        if tls != nil && socket != nil {
+            throw bad("a Unix domain socket is not encrypted: give socket or TLS, not both")
+        }
+    }
+
+    /// Where connections go, for messages.
+    var address: String {
+        if let socket = socket {
+            return socket
+        }
+        return "\(host):\(port)"
     }
 
     /// What the greeting names: the database, and the role after it if

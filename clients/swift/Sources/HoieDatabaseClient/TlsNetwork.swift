@@ -1,0 +1,209 @@
+// TLS on macOS, through Apple's Network framework: the system's own TLS,
+// with nothing to install. The connection is the framework's, not a
+// `Socket`; each wait on it keeps its deadline as a socket's does.
+
+#if canImport(Network)
+import Foundation
+import Network
+import Security
+
+/// A value set on the framework's queue and read on the caller's.
+private final class Box<T> {
+    private let lock = NSLock()
+    private var value: T?
+
+    /// Sets the value, unless one was set before.
+    func set(_ new: T) {
+        lock.lock()
+        if value == nil {
+            value = new
+        }
+        lock.unlock()
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+private func until(_ deadline: Double) -> DispatchTime {
+    return DispatchTime.now() + Swift.max(0, deadline - monotonicSeconds())
+}
+
+/// Why the server's certificate is refused, or nil if it is taken.
+private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate], exact: (der: Data, path: String)?) -> String? {
+    if let exact = exact {
+        guard SecTrustGetCertificateCount(trust) > 0, let leaf = SecTrustGetCertificateAtIndex(trust, 0) else {
+            return "the server showed no certificate"
+        }
+        let shown = SecCertificateCopyData(leaf) as Data
+        return shown == exact.der ? nil : "the server's certificate is not the one in \(exact.path)"
+    }
+    _ = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, name as CFString))
+    if !anchors.isEmpty {
+        _ = SecTrustSetAnchorCertificates(trust, anchors as CFArray)
+        _ = SecTrustSetAnchorCertificatesOnly(trust, true)
+    }
+    var error: CFError? = nil
+    if SecTrustEvaluateWithError(trust, &error) {
+        return nil
+    }
+    let why = error.map { CFErrorCopyDescription($0) as String } ?? "it is not trusted"
+    return "the server's certificate was refused: \(why)"
+}
+
+/// A connection under TLS through the Network framework.
+final class NetworkStream: ByteStream {
+    private let connection: NWConnection
+
+    private init(_ connection: NWConnection) {
+        self.connection = connection
+    }
+
+    /// Connects to `host`, makes the handshake, and verifies the server as
+    /// `tls` says, `name` being what its certificate must be for. Throws
+    /// `.connection` if anything fails.
+    static func open(host: String, port: Int, tls: Tls, name: String, address: String, deadline: Double) throws -> NetworkStream {
+        // The files are read before anything is sent.
+        var anchors: [SecCertificate] = []
+        var exact: (der: Data, path: String)? = nil
+        switch tls.trust {
+        case .system:
+            break
+        case .authority(let path):
+            for der in try pemCertificates(file: path) {
+                guard let certificate = SecCertificateCreateWithData(nil, Data(der) as CFData) else {
+                    throw tlsSetupError("\(path): a certificate in it cannot be read")
+                }
+                anchors.append(certificate)
+            }
+        case .certificate(let path):
+            exact = (der: Data(try pemCertificates(file: path)[0]), path: path)
+        }
+        guard let portNumber = UInt16(exactly: port).flatMap({ NWEndpoint.Port(rawValue: $0) }) else {
+            throw DbError(.connection, "cannot reach the database at \(address): no such port")
+        }
+        let queue = DispatchQueue(label: "hoie-database.tls")
+        let refused = Box<String>()
+        let options = NWProtocolTLS.Options()
+        let security = options.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(security, .TLSv13)
+        if !isAddress(name) {
+            sec_protocol_options_set_tls_server_name(security, name)
+        }
+        let anchorsTaken = anchors
+        let exactly = exact
+        sec_protocol_options_set_verify_block(security, { _, trust, complete in
+            let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+            if let why = refusal(secTrust, name: name, anchors: anchorsTaken, exact: exactly) {
+                refused.set(why)
+                complete(false)
+            } else {
+                complete(true)
+            }
+        }, queue)
+        let tcp = NWProtocolTCP.Options()
+        // Requests are small and each waits for its answer: never delay
+        // one to batch it with the next.
+        tcp.noDelay = true
+        var bare = host
+        if bare.hasPrefix("[") && bare.hasSuffix("]") && bare.count >= 2 {
+            bare = String(bare.dropFirst().dropLast())
+        }
+        let connection = NWConnection(host: NWEndpoint.Host(bare), port: portNumber, using: NWParameters(tls: options, tcp: tcp))
+        let outcome = Box<NWError?>()
+        let settled = DispatchSemaphore(value: 0)
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                outcome.set(nil)
+                settled.signal()
+            case .failed(let error), .waiting(let error):
+                outcome.set(error)
+                settled.signal()
+            case .cancelled:
+                outcome.set(NWError.posix(.ECANCELED))
+                settled.signal()
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        if settled.wait(timeout: until(deadline)) == .timedOut {
+            connection.cancel()
+            throw DbError(.connection, "timed out connecting to the database at \(address)")
+        }
+        guard case .some(let failed) = outcome.get(), let error = failed else {
+            return NetworkStream(connection)
+        }
+        connection.cancel()
+        if let why = refused.get() {
+            throw tlsHandshakeError(address, why)
+        }
+        if case .tls(let status) = error {
+            // A server that does not serve TLS ends the handshake.
+            let closed = status == errSSLClosedAbort || status == errSSLClosedNoNotify || status == errSSLClosedGraceful
+            throw tlsHandshakeError(address, closed ? "\(error): \(notServingTls)" : "\(error)")
+        }
+        if case .posix(let code) = error, code == .ECONNRESET || code == .ECONNABORTED || code == .EPIPE || code == .ENOTCONN {
+            // Made, then closed under the handshake.
+            throw tlsHandshakeError(address, "\(error): \(notServingTls)")
+        }
+        throw DbError(.connection, "cannot reach the database at \(address): \(error)")
+    }
+
+    func sendAll(_ bytes: [UInt8], deadline: Double) throws {
+        let failure = Box<String>()
+        let done = DispatchSemaphore(value: 0)
+        connection.send(content: Data(bytes), completion: .contentProcessed { error in
+            if let error = error {
+                failure.set("\(error)")
+            }
+            done.signal()
+        })
+        if done.wait(timeout: until(deadline)) == .timedOut {
+            throw TransportTimeout()
+        }
+        if let why = failure.get() {
+            throw SocketError(message: why)
+        }
+    }
+
+    func receive(_ count: Int, deadline: Double) throws -> [UInt8] {
+        let got = Box<Result<[UInt8], SocketError>>()
+        let done = DispatchSemaphore(value: 0)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: Swift.max(1, count)) { data, _, _, error in
+            if let data = data, !data.isEmpty {
+                got.set(.success([UInt8](data)))
+            } else if let error = error {
+                got.set(.failure(SocketError(message: "\(error)")))
+            } else {
+                // Nothing, and no error: the server closed the connection.
+                got.set(.success([]))
+            }
+            done.signal()
+        }
+        if done.wait(timeout: until(deadline)) == .timedOut {
+            throw TransportTimeout()
+        }
+        switch got.get() {
+        case .some(.success(let bytes)):
+            return bytes
+        case .some(.failure(let failure)):
+            throw failure
+        case .none:
+            return []
+        }
+    }
+
+    func shutDown() {
+        connection.cancel()
+    }
+
+    deinit {
+        connection.cancel()
+    }
+}
+#endif

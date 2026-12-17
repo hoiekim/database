@@ -226,6 +226,9 @@ public indirect enum ExprNode: Equatable {
     case listOf([ExprNode])
     case agg(AggFunc, arg: ExprNode?, filter: ExprNode?, distinct: Bool)
     case subquery(SubqueryKind, QuerySpec)
+    /// The value given for this number when a prepared statement is run:
+    /// see `param`.
+    case param(UInt32)
 }
 
 extension ExprNode: Expressible {
@@ -335,6 +338,9 @@ public enum Access: Equatable {
     case index(String, ranges: [KeyRangeSpec], reverse: Bool)
     case walk(WalkSpec)
     case search(SearchSpec)
+    /// Every row, read from the table itself in primary key order: the
+    /// server chooses no other way in.
+    case whole
 
     /// Every row, by its primary key.
     public static let everyRow = Access.primary(ranges: [KeyRangeSpec.all], reverse: false)
@@ -624,9 +630,28 @@ enum AdminRequest: Equatable {
     case restoreBegin(replace: Bool)
     case restoreChunk([UInt8])
     case restoreEnd
+    case createRole(String, password: String, ifNotExists: Bool)
+    case dropRole(String, ifExists: Bool)
+    case setRolePassword(String, password: String)
+    case grant(role: String, table: String?, rights: UInt8)
+    case revoke(role: String, table: String?, rights: UInt8)
+    case listRoles
+    case base([String])
+    case archive(history: String, commits: Bool)
+    case recover(from: String, to: Moment, target: String, replace: Bool, password: String)
+    case hold(String)
+    case attach(String, force: Bool)
+    case detach(String)
 }
 
-enum Request: Equatable {
+/// One statement of a batch, and the rows it must affect, if that is
+/// said.
+struct BatchItemSpec: Equatable {
+    var statement: Request
+    var expect: UInt64?
+}
+
+indirect enum Request: Equatable {
     case hello(version: UInt32, database: String, password: String, client: String)
     case ping
     case begin(TxnKind, lockWaitMs: UInt64)
@@ -645,6 +670,13 @@ enum Request: Equatable {
     case unlock(String)
     case now
     case admin(AdminRequest)
+    /// A prepared statement by its number, with the statement unless the
+    /// connection keeps it already, and the values of its `param`s.
+    case prepared(id: UInt64, statement: Request?, params: [Value])
+    /// A transaction begun with its first statement.
+    case beginWith(TxnKind, lockWaitMs: UInt64, statement: Request)
+    case batch([BatchItemSpec])
+    case explain(Request)
 }
 
 /// The rows of one answer, as the wire carries them.

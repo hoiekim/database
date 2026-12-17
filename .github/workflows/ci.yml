@@ -324,8 +324,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the server and the library
         run: |
-          cargo build -p hoie-database --locked --features tls
+          cargo build -p hoie-database --locked --features tls,cluster
           cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+      - name: OpenSSL's headers, for the client's TLS
+        run: dpkg -s libssl-dev >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y libssl-dev)
       - name: Client
         run: |
           swift --version

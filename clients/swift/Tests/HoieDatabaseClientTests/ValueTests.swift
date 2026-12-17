@@ -260,13 +260,48 @@ final class PoolWithoutServerTests: XCTestCase {
         XCTAssertFalse(made[1].closed)
     }
 
-    func testTlsIsRefusedBeforeAnythingIsSent() throws {
-        var config = Config(host: "127.0.0.1", port: 1, database: "shop", password: "pw")
+    /// A file TLS needs that cannot be used is told as that, before any
+    /// connection is made: port 1 has no server.
+    func testATlsFileThatCannotBeUsedIsToldBeforeConnecting() throws {
+        let files: [(Tls, String)] = [
+            (Tls.authority("/nowhere/ca.pem"), "/nowhere/ca.pem"),
+            (Tls.authority(tlsFixture("server.key")), "holds no certificate"),
+            (Tls.certificate("/nowhere/server.pem"), "/nowhere/server.pem"),
+            (Tls.certificate(tlsFixture("server.key")), "holds no certificate"),
+        ]
+        for (tls, said) in files {
+            var config = Config(host: "127.0.0.1", port: 1, database: "shop", password: "pw")
+            config.tls = tls
+            let client = try Client.lazy(config)
+            XCTAssertThrowsError(try client.ping()) { error in
+                XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
+                XCTAssertTrue((error as? DbError)?.message.contains(said) ?? false, "\(error)")
+                XCTAssertFalse((error as? DbError)?.message.contains("cannot reach") ?? true, "\(error)")
+            }
+        }
+    }
+
+    /// A Unix domain socket is not encrypted, so a configuration that
+    /// asks for both is refused before anything is opened.
+    func testASocketAndTlsTogetherAreRefused() throws {
+        var config = Config(host: "127.0.0.1", database: "shop", password: "pw")
+        config.socket = "/run/database/database.sock"
         config.tls = Tls()
-        let client = try Client.lazy(config)
-        XCTAssertThrowsError(try client.ping()) { error in
-            XCTAssertEqual((error as? DbError)?.code, .connection)
-            XCTAssertTrue((error as? DbError)?.message.contains("TLS") ?? false, "\(error)")
+        XCTAssertThrowsError(try Client.lazy(config).ping()) { error in
+            XCTAssertEqual((error as? DbError)?.code, .invalidRequest, "\(error)")
+        }
+    }
+
+    func testASocketThatIsNotThereIsAConnectionError() throws {
+        var config = Config(host: "127.0.0.1", database: "shop", password: "pw")
+        config.socket = "/nowhere/database.sock"
+        XCTAssertThrowsError(try Client.lazy(config).ping()) { error in
+            XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
+            XCTAssertTrue((error as? DbError)?.message.contains("/nowhere/database.sock") ?? false, "\(error)")
+        }
+        config.socket = "/tmp/" + String(repeating: "s", count: 200)
+        XCTAssertThrowsError(try Client.lazy(config).ping()) { error in
+            XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
         }
     }
 
@@ -310,6 +345,17 @@ final class UrlTests: XCTestCase {
         let authority = try Config(url: "database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com")
         XCTAssertEqual(authority.tls, Tls(ca: "/etc/database/ca.pem", name: "db.example.com"))
         XCTAssertEqual(try Config(url: "database://shop:pw@db?tls_name=db.example.com&tls=on").tls, Tls(name: "db.example.com"))
+        XCTAssertEqual(try Config(url: "database://shop:pw@db?tls_cert=%2Fetc%2Fdatabase%2Fserver.pem").tls, Tls.certificate("/etc/database/server.pem"))
+        XCTAssertEqual(try Config(url: "database://shop:pw@db?tls=on&tls_cert=server.pem&tls_name=elsewhere").tls, Tls(trust: .certificate("server.pem"), name: "elsewhere"))
+        XCTAssertEqual(try Config(url: "database://shop:pw@db?tls_ca=ca.pem").tls, Tls.authority("ca.pem"))
+        XCTAssertNil(c.socket)
+        let local = try Config(url: "database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock")
+        XCTAssertEqual(local.socket, "/run/database/database.sock")
+        XCTAssertEqual(local.address, "/run/database/database.sock")
+        XCTAssertNil(local.tls)
+        XCTAssertEqual(c.optimisticRuns, 2)
+        XCTAssertEqual(try Config(url: "database://shop:pw@db?optimistic_runs=0").optimisticRuns, 0)
+        XCTAssertEqual(try Config(url: "database://shop:pw@db?optimistic_runs=5").optimisticRuns, 5)
         XCTAssertNil(c.role)
         // A role is a setting, and the password before the host is then
         // the role's.
@@ -336,7 +382,16 @@ final class UrlTests: XCTestCase {
             "database://a:b@h/d?tls_name=db&tls=off",
             "database://a:b@h/d?tls_ca=",
             "database://a:b@h/d?tls_name=",
-            "database://a:b@h/d?tls_cert=server.pem",
+            "database://a:b@h/d?tls_cert=",
+            "database://a:b@h/d?tls_ca=a.pem&tls_cert=b.pem",
+            "database://a:b@h/d?tls_ca=a.pem&tls_ca=b.pem",
+            "database://a:b@h/d?tls=off&tls_cert=b.pem",
+            "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_ca=ca.pem",
+            "database://a:b@h/d?socket=",
+            "database://a:b@h/d?optimistic_runs=two",
+            "database://a:b@h/d?optimistic_runs=-1",
+            "database://a:b@h/d?optimistic_runs=",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             // A role is a role of a database, and this URL names none.

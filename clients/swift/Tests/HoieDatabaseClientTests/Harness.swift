@@ -3,7 +3,9 @@
 //
 // The binary is `$DATABASE_BIN` if that is set, and otherwise
 // `target/debug/database` of this repository, built with TLS, which the
-// tests ask of it (`cargo build --features tls -p hoie-database`). With
+// tests ask of it (`cargo build --features tls,cluster -p hoie-database`;
+// without `cluster` the tests of what only a cluster's server does are
+// skipped). With
 // neither there, the tests that need a server are skipped; with
 // `DATABASE_BIN` set to something that is not there, they fail, so that
 // CI cannot pass by testing nothing.
@@ -132,21 +134,49 @@ func freePort() throws -> Int {
     throw Unavailable(reason: "no port between \(firstPort) and \(firstPort + ports) is free")
 }
 
+/// What a server of a test's own is started with, beside its data
+/// directory and port.
+struct ServerOptions {
+    /// "required" or "optional": the server serves TLS with the fixtures'
+    /// certificate, and connections in the clear only where TLS is
+    /// optional.
+    var tls: String? = nil
+    /// The server listens on a Unix domain socket too (`socketPath`).
+    var socket = false
+    /// The server keeps an archive (`DATABASE_ARCHIVE`), in its directory.
+    var archive = false
+    /// The server is the one server of a cluster, whose catalog and
+    /// archive are in its directory. Only a server built with `cluster`
+    /// starts so.
+    var cluster = false
+}
+
 final class Server: Backend {
-    let tls: String?
+    let options: ServerOptions
     let binary: URL
     let directory: URL
     let port: Int
     private var process: Process? = nil
 
-    /// With `tls`, "required" or "optional", the server serves TLS with
-    /// the fixtures' certificate, and connections in the clear only where
-    /// TLS is optional.
-    init(tls: String? = nil) throws {
+    var tls: String? {
+        return options.tls
+    }
+
+    /// The Unix domain socket the server listens on, with
+    /// `ServerOptions.socket`: short, as a socket's path must be.
+    var socketPath: String {
+        return "/tmp/database-swift-\(ProcessInfo.processInfo.processIdentifier)-\(port).sock"
+    }
+
+    convenience init(tls: String? = nil) throws {
+        try self.init(ServerOptions(tls: tls))
+    }
+
+    init(_ options: ServerOptions) throws {
         guard let binary = try serverBinary() else {
             throw Unavailable(reason: "no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
         }
-        self.tls = tls
+        self.options = options
         self.binary = binary
         self.directory = try newDirectory()
         self.port = try freePort()
@@ -162,6 +192,16 @@ final class Server: Backend {
             environment["DATABASE_TLS_CERT"] = tlsFixture("server.pem")
             environment["DATABASE_TLS_KEY"] = tlsFixture("server.key")
             environment["DATABASE_TLS"] = tls
+        }
+        if options.socket {
+            environment["DATABASE_SOCKET"] = socketPath
+        }
+        if options.archive || options.cluster {
+            environment["DATABASE_ARCHIVE"] = directory.appendingPathComponent("archive").path
+        }
+        if options.cluster {
+            environment["DATABASE_CLUSTER"] = directory.appendingPathComponent("cluster").path
+            environment["DATABASE_NODE"] = "127.0.0.1:\(port)"
         }
         return environment
     }
@@ -191,11 +231,6 @@ final class Server: Backend {
             do {
                 try admin().close()
                 return
-            } catch let refused as DbError where refused.code == .accessDenied && tls == "required" {
-                // This client has no TLS, and a server that serves nothing
-                // in the clear refuses its greeting: that answer is the
-                // sign it is up.
-                return
             } catch is DbError {
                 if !process.isRunning || Date() > deadline {
                     stop()
@@ -213,21 +248,35 @@ final class Server: Backend {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// The configuration of a client: of the administrator without a
-    /// database. Always in the clear, as this client has no TLS.
+    /// The configuration of a client in the clear: of the administrator
+    /// without a database.
     func config(_ database: String = "", password: String = testPassword) -> Config {
         return Config(host: "127.0.0.1", port: port, database: database, password: database.isEmpty ? adminPassword : password)
     }
 
+    /// The same under TLS, the server verified against the fixtures'
+    /// authority.
+    func tlsConfig(_ database: String = "", password: String = testPassword) -> Config {
+        var config = self.config(database, password: password)
+        config.tls = Tls.authority(tlsFixture("ca.pem"))
+        return config
+    }
+
+    /// The configuration the tests use: under TLS where the server
+    /// requires it, else in the clear.
+    func usual(_ database: String = "", password: String = testPassword) -> Config {
+        return tls == "required" ? tlsConfig(database, password: password) : config(database, password: password)
+    }
+
     func admin() throws -> Client {
-        return try Client.connect(config())
+        return try Client.connect(usual())
     }
 
     func client(_ database: String, _ settings: Settings) throws -> Client {
         let admin = try self.admin()
         try admin.admin.createDatabaseIfNotExists(database, password: testPassword)
         admin.close()
-        var config = self.config(database)
+        var config = self.usual(database)
         if let poolSize = settings.poolSize {
             config.poolSize = poolSize
         }
@@ -284,13 +333,16 @@ final class Server: Backend {
     func stop() {
         stopProcess()
         try? FileManager.default.removeItem(at: directory)
+        if options.socket {
+            try? FileManager.default.removeItem(atPath: socketPath)
+        }
     }
 }
 
 #if HOIE_DATABASE_EMBEDDED
 /// No server: the directory of one, held in this process by
 /// `HoieDatabase`.
-final class Held: Backend {
+final class InProcess: Backend {
     let directory: URL
     let here: Embedded
 
@@ -318,7 +370,7 @@ private func openShared() -> Result<Backend, Error> {
     do {
         if embeddedRun {
             #if HOIE_DATABASE_EMBEDDED
-            return .success(try Held())
+            return .success(try InProcess())
             #else
             return .failure(NSError(domain: "HoieDatabaseClientTests", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "DATABASE_TEST_EMBEDDED is set, but these tests were built without it: build them with it set",
@@ -365,11 +417,24 @@ func sharedBackend() throws -> Backend {
 
 /// A server of a test's own, skipped where there is no binary.
 func ownServer(tls: String? = nil) throws -> Server {
+    return try ownServer(ServerOptions(tls: tls))
+}
+
+func ownServer(_ options: ServerOptions) throws -> Server {
     do {
-        return try Server(tls: tls)
+        return try Server(options)
     } catch let unavailable as Unavailable where unavailable.reason.hasPrefix("no server binary") {
         throw XCTSkip(unavailable.reason)
     }
+}
+
+/// Why a test of what only a server built with `cluster` does is skipped.
+let notCluster = "the server was built without `cluster`"
+
+/// Whether an error is the answer of a server built without `cluster`
+/// to a request only such a server serves.
+func builtWithoutCluster(_ error: Error) -> Bool {
+    return (error as? DbError)?.message.contains("built without `cluster`") ?? false
 }
 
 /// What the threads of a test hand back, under a lock.

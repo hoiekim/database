@@ -1,8 +1,11 @@
 # The Swift client
 
-A synchronous client for the database server, on Foundation and the
-system's sockets alone: no dependency to fetch, nothing compiled but
-Swift. Swift 5.9 or later, on Linux and macOS.
+A synchronous client for the database server, on Foundation, the
+system's sockets and the system's TLS alone: no dependency to fetch,
+nothing compiled but Swift. Swift 5.9 or later, on Linux and macOS. On
+Linux, building it needs OpenSSL's headers (the package `libssl-dev`, or
+`openssl-devel`), which TLS is made with; on macOS TLS is Apple's
+Network framework, and nothing is needed.
 
 ```swift
 // Package.swift
@@ -83,23 +86,21 @@ usually said in SQL are said here. The bytes on the wire are
   greeting with `.protocolMismatch`, which `connect` throws; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `serial(work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `exclusive` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `keepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
-- **It has no TLS.** Neither Foundation on Linux nor the system's
-  sockets give a TLS connection that both platforms share, and this
-  client depends on nothing else. A `Config` with `tls` set, or a URL
-  with `tls=on`, `tls_ca` or `tls_name`, is refused with a `DbError` of
-  code `.connection` before anything is sent, on every platform: the
-  password never goes in the clear to a server the client was told to
-  reach over TLS. See "TLS" below.
+- **A prepared statement is a `Prepared`**, made from any statement:
+  `Prepared(Query.table("t").key([param(0)]))`, run with
+  `db.execute(prepared, [5])`. The values are `[any ValueConvertible]`,
+  so they may be of different types without being made `Value`s first.
+- **Rights are a `Rights` value**, combined with `|` or written as a
+  list: `.read`, `[.insert, .update]`, `.write`, `.all`.
+  `Rights.parse("read, insert")` reads them by name.
+- **`moveDatabase(_:from:to:)` is a function of its own**, as in the
+  Rust client, and needs no feature to be turned on: it works with any
+  source server built with `cluster`.
+- **TLS is the system's**: OpenSSL on Linux, the Network framework on
+  macOS (see "TLS" below).
+- **`serial(work)` begins a serial transaction** on a directory held in
+  the application's process (below), and is `exclusive` over a server
+  (`docs/CLIENT.md`).
 - **Calls block.** A `Client` may be shared between threads; it keeps a
   pool of connections (8 by default, `?pool=n` in the URL). A
   transaction is used by one thread at a time.
@@ -108,8 +109,11 @@ usually said in SQL are said here. The bytes on the wire are
   back. `db.exclusive { tx in ... }` and `db.read { tx in ... }` commit
   when the closure returns and roll back when it throws.
   `db.transaction { tx in ... }` is the one that runs the closure again
-  after a conflict, as in the Rust client: twice beside other writers,
-  then as the database's only writer.
+  after a conflict, as in the Rust client: twice beside other writers
+  (`optimisticRuns` in the `Config`, `?optimistic_runs=n` in the URL),
+  then as the database's only writer. These three begin the transaction
+  with its first statement, in one request; `begin()`,
+  `beginOptimistic()` and `beginRead()` begin it at once.
 
 ```swift
 let tx = try db.begin()               // exclusive; beginOptimistic(), beginRead()
@@ -120,6 +124,38 @@ let held = try db.lock("shop.migrate")  // a named lock, held until unlock()
 defer { try? held.unlock() }
 try migrate(db)
 ```
+
+## Prepared statements, batches and explain
+
+```swift
+// Once, when the application starts.
+let byToken = Prepared(Query.table("sessions").index("sessions_token", KeyRange.eq([param(0)])))
+let touch = Prepared(Update.table("sessions").key([param(0)]).set("seen", now()).set("ip", param(1)))
+
+// For each request.
+let session = try db.execute(byToken, [hash]).opt()
+_ = try db.execute(touch, [id, ip])
+
+// A transaction sent whole: every statement or none, in one round trip.
+let results = try db.batch(Batch()
+    .add(Update.table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance").sub(amount)))
+    .expect(1)
+    .add(Update.table("accounts").key([to]).set("balance", col("balance").add(amount)))
+    .expect(1)
+    .addPrepared(touch, [id, ip]))
+
+// What a query made the server read, and by which way in.
+let cost = try db.explain(Query.table("mails").filter(col("subject").eq("hello")).limit(50))
+print(cost.rowsRead, cost.rowsReturned, cost.took, cost.way)
+let whole = try db.query(Query.table("mails").whole())   // the whole table, in key order
+```
+
+A statement is sent to the server once per connection, then only its
+number and the values; one the server let go of is sent again, which
+the caller does not see. A batch that does not meet an `expect` throws
+`DbError` with code `.unmet`, and nothing of it took effect.
+`explainPrepared(prepared, [values])` explains a prepared query, and a
+transaction has `execute` and `explain` too.
 
 ## Summary indexes
 
@@ -197,18 +233,33 @@ JSON exactly from -2^63 to 2^64-1, which is what `JSON`'s `int` and
 
 ## TLS
 
-This client has no TLS (see above), so a connection is always in the
-clear, the password included. That is right only on a network nobody
-else can listen on. A server started with a certificate refuses such a
-connection, with `.accessDenied`, unless it was told
-`DATABASE_TLS=optional`.
+```swift
+let db = try Client.connect("database://shop:secret@db.example.com?tls=on")              // the system's authorities
+let own = try Client.connect("database://shop:secret@10.0.0.5?tls_ca=%2Fetc%2Fdb%2Fca.pem&tls_name=db.internal")
+let pinned = try Client.connect("database://shop:secret@10.0.0.5?tls_cert=%2Fetc%2Fdb%2Fserver.pem")
+// or config.tls = Tls(), Tls.authority(path, name: ..), Tls.certificate(path)
+```
 
-The URL settings `tls=on`, `tls_ca=<file>` and `tls_name=<name>`, and a
-`Config`'s `tls`, are read as in the other clients, and an invalid one
-is refused as there; a client with any of them set refuses to connect,
-with `.connection`, rather than talk in the clear instead. Where TLS is
-needed, reach the server through a TLS tunnel on the same machine, or
-use a client of the repository that has it.
+The rules are the other clients': the server is verified before the
+greeting, which carries the password, is sent; only TLS 1.3 is spoken;
+and a connection that cannot be verified fails with `.connection`,
+never going on in the clear. `tls=on` takes the authorities the system
+trusts, `tls_ca` those of that PEM file and no other, `tls_name` the
+name the certificate must be for when it is not the host, and
+`tls_cert` exactly the first certificate of that file, whatever it is
+for. A file that cannot be read, or holds no certificate, is told as
+that before anything is sent. TLS and `socket` together are refused.
+
+On Linux the TLS is the system's OpenSSL (1.1.1 or later), and the
+authorities the system trusts are those of the first of the usual
+bundle files there is, or of `SSL_CERT_FILE`. On macOS it is the
+Network framework, and the system's keychain.
+
+## On the same host
+
+`?socket=/run/database/database.sock` (`Config.socket`) connects through
+the server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP;
+the host and port are then not used.
 
 ## Errors
 
@@ -239,9 +290,12 @@ cluster").
 
 `db.admin` has `createDatabase`, `dropDatabase`, `setPassword`,
 `listDatabases`, `checkpoint`, `check`, `stats`, `dump(databases:to:)`
-and `restore(replace:from:)`; all but `checkpoint`, `check`, `stats`
-and a dump of the connection's own database need the administrator's
-password (`Client.connect("database://<admin password>@host")`). A dump
+and `restore(replace:from:)`; `base`, `archive` and
+`recover(from:to:target:replace:password:)` for a server with an
+archive (`docs/OPERATIONS.md`, "Restoring to a moment"); `hold`, which
+`moveDatabase(_:from:to:)` uses; and `attach` and `detach` for a server
+of a cluster. All but `checkpoint`, `check`, `stats` and a dump of the
+connection's own database need the administrator's password (`Client.connect("database://<admin password>@host")`). A dump
 is handed to a closure piece by piece, and a restore reads pieces from
 one until it gives an empty piece:
 
@@ -253,6 +307,13 @@ _ = try admin.admin.dump(databases: ["shop"]) { piece in out.write(Data(piece)) 
 
 let input = FileHandle(forReadingAtPath: "shop.dump")!
 try admin.admin.restore(replace: true) { [UInt8](input.readData(ofLength: 1 << 20)) }
+
+// The database as it stood at a moment, from the archive.
+_ = try admin.admin.recover(from: "shop", to: .time(before), target: "shop_then", password: "<password>")
+
+// To another server, with everything it holds.
+let other = try Client.connect("database://<admin password>@database-2:5454")
+_ = try moveDatabase("shop", from: admin, to: other)
 ```
 
 ## Roles
@@ -273,10 +334,20 @@ role that is not there are all refused at `connect` with
 table: `role "reader" may not read table "orders"`. A revoke binds the
 next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+Roles are made and granted by a client that is not one (the database's
+password, or the administrator's on that database):
+
+```swift
+let roles = db.roles
+try roles.create("reporting", password: "<password>")
+try roles.grantEverywhere("reporting", .read)            // every table, those made later too
+try roles.create("intake", password: "<password>")
+try roles.grant("intake", [.insert], on: "events")       // one table
+try roles.revoke("intake", .insert, on: "events")
+try roles.setPassword("intake", password: "<another>")
+try roles.drop("intake")
+for held in try roles.list() { print(held.role, held.table ?? "every table", held.rights) }
+```
 
 ## In the application's process
 
@@ -288,10 +359,13 @@ for each of the client's connections, which answers the frames the
 client writes as a server would, and the address in `config` is not
 used.
 
+Held so, `serial(work)` begins a serial transaction (`docs/CLIENT.md`);
+over a server it is `exclusive`.
+
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS of it
 swift test --filter HoieDatabaseClientTests    # from the repository's root, where Package.swift is
 ```
 
@@ -307,12 +381,19 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   after inserts, updates and deletes.
 - `ValueTests.swift`: Swift values, URLs, rows and the pool, without a
   server.
-- `IntegrationTests.swift`: every kind of request against a real
-  server, connecting as a role (the roles themselves are made with the
-  server binary's `database role` commands), and how servers that serve
-  TLS treat this client. Skipped if no server binary is found;
-  `DATABASE_BIN` names one, and one it names that is not there fails
-  the tests.
+- `WithoutServerTests.swift`: the bytes `docs/PROTOCOL.md` gives for
+  the requests of versions 3 to 7, and, through a transport that
+  answers as a script says, which requests the client sends: prepared
+  statements held back and sent again, transactions begun with their
+  first statement, the runs `transaction` makes beside other writers as
+  conflicts come and go, and batches.
+- `IntegrationTests.swift` and `ServerFeatureTests.swift`: every kind of
+  request against a real server, connecting as a role, the archive,
+  holding and moving a database (skipped where the server was built
+  without `cluster`), a cluster of one server, the Unix domain socket,
+  and TLS with the certificates of `protocol/fixtures/tls`. Skipped if
+  no server binary is found; `DATABASE_BIN` names one, and one it names
+  that is not there fails the tests.
 
 With `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory
 held in the test's process by `HoieDatabase`, but for those about what

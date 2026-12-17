@@ -58,11 +58,64 @@ func millis(_ seconds: Double, _ what: String) throws -> UInt64 {
     return UInt64(ms)
 }
 
-/// What a connection reads and writes: a socket, or a transport whose
-/// answer is kept until it is read.
+/// What a connection reads and writes: a socket, TLS over one, or a
+/// transport whose answer is kept until it is read.
 private enum Link {
-    case socket(Socket)
+    case stream(any ByteStream)
     case transport(Answered)
+}
+
+/// How many statements a connection remembers having sent the server to
+/// keep before it forgets them all and sends each again when next used.
+/// The server keeps fewer (256), and says so when asked for one it let
+/// go of.
+let rememberedStatements = 4 * 256
+
+/// A TCP connection to the server of `config`, or one through its Unix
+/// domain socket.
+func openSocket(_ config: Config, host: String, deadline: Double) throws -> Socket {
+    let address = config.address
+    do {
+        if let path = config.socket {
+            return try Socket.open(path: path)
+        }
+        return try Socket.open(host: host, port: config.port, deadline: deadline)
+    } catch ConnectFailure.timedOut {
+        throw DbError(.connection, "timed out connecting to the database at \(address)")
+    } catch ConnectFailure.failed(let why) {
+        throw DbError(.connection, "cannot reach the database at \(address): \(why)")
+    }
+}
+
+/// Calls `change` with each prepared statement a request holds (itself, a
+/// transaction's first statement, the statements of a batch, what is
+/// explained) and puts back the statement it returns.
+private func preparedIn(_ request: Request, _ change: (UInt64, Request?) -> Request?) -> Request {
+    switch request {
+    case .prepared(let id, let statement, let params):
+        return .prepared(id: id, statement: change(id, statement), params: params)
+    case .beginWith(let kind, let lockWaitMs, let statement):
+        return .beginWith(kind, lockWaitMs: lockWaitMs, statement: preparedIn(statement, change))
+    case .explain(let statement):
+        return .explain(preparedIn(statement, change))
+    case .batch(let items):
+        return .batch(items.map { BatchItemSpec(statement: preparedIn($0.statement, change), expect: $0.expect) })
+    default:
+        return request
+    }
+}
+
+/// The numbers of the prepared statements a request sends with their
+/// statement.
+private func sentWithStatement(_ request: Request) -> [UInt64] {
+    var ids: [UInt64] = []
+    _ = preparedIn(request) { id, statement in
+        if statement != nil {
+            ids.append(id)
+        }
+        return statement
+    }
+    return ids
 }
 
 /// A `Transport` as a stream: each frame sent is answered before the send
@@ -127,6 +180,13 @@ final class Conn {
     var gone = false
     var lastUsed: Double
     private var link: Link?
+    /// The prepared statements the server keeps for this connection, as
+    /// far as it knows: those it sent and the server took in.
+    private var kept = Set<UInt64>()
+    /// Set while a request has not left: from the moment it is asked for
+    /// until its first byte is written. A request refused here (too
+    /// large to send) leaves it set, and the server has seen nothing.
+    private(set) var unsent = false
 
     init(_ config: Config, connector: Connector?) throws {
         _ = try millis(config.connectTimeout, "a connect timeout")
@@ -138,20 +198,19 @@ final class Conn {
         if let connector = connector {
             link = .transport(Answered(try connector()))
         } else {
-            let where_ = "\(config.host):\(config.port)"
-            if config.tls != nil {
-                throw DbError(.connection, "TLS cannot be set up: this client has no TLS, and will not send the password in the clear to a server it was told to reach over TLS")
+            if config.socket != nil && config.tls != nil {
+                throw DbError(.invalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both")
             }
             var host = config.host
             if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
                 host = String(host.dropFirst().dropLast())
             }
-            do {
-                link = .socket(try Socket.open(host: host, port: config.port, deadline: deadline))
-            } catch ConnectFailure.timedOut {
-                throw DbError(.connection, "timed out connecting to the database at \(where_)")
-            } catch ConnectFailure.failed(let why) {
-                throw DbError(.connection, "cannot reach the database at \(where_): \(why)")
+            if let tls = config.tls {
+                // The server is verified here, before the greeting and its
+                // password are sent.
+                link = .stream(try openTls(config, tls, host: host, deadline: deadline))
+            } else {
+                link = .stream(try openSocket(config, host: host, deadline: deadline))
             }
         }
         do {
@@ -169,8 +228,8 @@ final class Conn {
     func close() {
         broken = true
         switch link {
-        case .some(.socket(let socket)):
-            socket.shutDown()
+        case .some(.stream(let stream)):
+            stream.shutDown()
         case .some(.transport(let answered)):
             answered.transport.close()
         case .none:
@@ -185,12 +244,12 @@ final class Conn {
             let want = Swift.min(count - out.count, 1 << 20)
             let chunk: [UInt8]
             switch link {
-            case .some(.socket(let socket)):
+            case .some(.stream(let stream)):
                 if deadline - monotonicSeconds() <= 0 {
                     throw lost("no answer in time")
                 }
                 do {
-                    chunk = try socket.receive(want, deadline: deadline)
+                    chunk = try stream.receive(want, deadline: deadline)
                 } catch is TransportTimeout {
                     throw lost("no answer in time")
                 } catch let failure as SocketError {
@@ -210,6 +269,7 @@ final class Conn {
     }
 
     func send(_ request: Request, deadline: Double? = nil) throws {
+        unsent = true
         let payload = try encodeRequest(request, timeoutMs: statementTimeoutMs)
         if payload.count > maxFrame {
             throw DbError(.invalidRequest, "a request of \(payload.count) bytes is larger than the \(maxFrame) allowed")
@@ -220,14 +280,15 @@ final class Conn {
             throw lost("an earlier request on this connection was abandoned before its answer was read")
         }
         broken = true
+        unsent = false
         let until = deadline ?? (monotonicSeconds() + patience)
         let length = UInt32(payload.count)
         var frame: [UInt8] = [UInt8(truncatingIfNeeded: length), UInt8(truncatingIfNeeded: length >> 8), UInt8(truncatingIfNeeded: length >> 16), UInt8(truncatingIfNeeded: length >> 24)]
         frame += payload
         switch link {
-        case .some(.socket(let socket)):
+        case .some(.stream(let stream)):
             do {
-                try socket.sendAll(frame, deadline: until)
+                try stream.sendAll(frame, deadline: until)
             } catch is TransportTimeout {
                 throw lost("the request could not be sent in time")
             } catch let failure as SocketError {
@@ -300,10 +361,112 @@ final class Conn {
         }
     }
 
+    /// Reads the answer to a batch of `statements`: one result for each,
+    /// or one error.
+    private func exchangeBatch(_ request: Request, statements: Int, deadline: Double) throws -> [Response] {
+        try send(request, deadline: deadline)
+        var answers: [Response] = []
+        var merged: RowSet? = nil
+        while answers.count < statements {
+            let response = try receive(deadline: deadline)
+            switch response {
+            case .rows(var rows, let more):
+                if var head = merged {
+                    head.rows += rows.rows
+                    rows = head
+                }
+                if more {
+                    merged = rows
+                    continue
+                }
+                merged = nil
+                answers.append(.rows(rows, more: false))
+            case .error(let failure):
+                // A batch that failed is answered with its error and
+                // nothing else.
+                settle()
+                if failure.code == .unavailable {
+                    gone = true
+                }
+                throw failure
+            default:
+                // Not an answer a batch has: what comes after it cannot
+                // be told apart, and the connection stays broken.
+                throw lost("the server answered a batch with something else")
+            }
+        }
+        settle()
+        return answers
+    }
+
     /// Sends a request and reads its whole answer. An error from the
     /// server is thrown and leaves the connection usable.
     func call(_ request: Request) throws -> Response {
-        return try exchange(request, deadline: monotonicSeconds() + patience)
+        return try withStatements(request) { sent in
+            try exchange(sent, deadline: monotonicSeconds() + patience)
+        }
+    }
+
+    /// Sends a batch of `statements` and reads the answer of each.
+    func callBatch(_ request: Request, statements: Int) throws -> [Response] {
+        return try withStatements(request) { sent in
+            try exchangeBatch(sent, statements: statements, deadline: monotonicSeconds() + patience)
+        }
+    }
+
+    /// Sends `request` through `exchange` without the prepared statements
+    /// the server keeps for this connection, their numbers being enough;
+    /// and again with them, if the server keeps fewer than it was
+    /// thought to. Then notes what the server now keeps.
+    private func withStatements<T>(_ request: Request, _ exchange: (Request) throws -> T) throws -> T {
+        var sent = request
+        var heldBack = false
+        if !kept.isEmpty {
+            sent = preparedIn(request) { id, statement in
+                if statement != nil && kept.contains(id) {
+                    heldBack = true
+                    return nil
+                }
+                return statement
+            }
+        }
+        do {
+            do {
+                let answer = try exchange(sent)
+                noteKept(sent)
+                return answer
+            } catch let failure as DbError where heldBack && failure.code == .notPrepared {
+                // The server let go of one: each statement held back is
+                // sent again.
+                _ = preparedIn(request) { id, statement in
+                    kept.remove(id)
+                    return statement
+                }
+                sent = request
+                let answer = try exchange(sent)
+                noteKept(sent)
+                return answer
+            }
+        } catch let failure as DbError {
+            // A request refused as it stood, before its statements were
+            // looked at, proves nothing about what the server keeps.
+            switch failure.code {
+            case .connection, .invalidRequest, .notPrepared, .unavailable:
+                break
+            default:
+                noteKept(sent)
+            }
+            throw failure
+        }
+    }
+
+    private func noteKept(_ sent: Request) {
+        for id in sentWithStatement(sent) {
+            if kept.count >= rememberedStatements {
+                kept.removeAll()
+            }
+            kept.insert(id)
+        }
     }
 
     /// Begins a serial transaction, waiting up to `lockWait` seconds for

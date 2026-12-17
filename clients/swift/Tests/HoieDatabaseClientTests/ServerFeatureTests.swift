@@ -1,0 +1,610 @@
+// Prepared statements, transactions begun with their first statement,
+// batches, explain, roles, the archive, moving and holding a database, a
+// cluster's attach and detach, the Unix domain socket and TLS: against a
+// real server, or the directory held here where it has them too.
+
+import Foundation
+import XCTest
+@testable import HoieDatabaseClient
+
+/// The error `call` throws, which must have the expected code.
+@discardableResult
+func failure<T>(_ expected: ErrorCode, file: StaticString = #filePath, line: UInt = #line, _ call: () throws -> T) -> DbError? {
+    do {
+        let value = try call()
+        XCTFail("expected \(expected), got \(value)", file: file, line: line)
+        return nil
+    } catch let error as DbError {
+        XCTAssertEqual(error.code, expected, "\(error)", file: file, line: line)
+        return error
+    } catch {
+        XCTFail("expected \(expected), got \(error)", file: file, line: line)
+        return nil
+    }
+}
+
+/// A path as it goes in a URL's settings.
+func percent(_ text: String) -> String {
+    return text.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? text
+}
+
+private func numbers() -> TableDef {
+    return TableDef("t").column(ColumnDef("id", .int)).primaryKey(["id"])
+}
+
+private func ids(_ db: Db, _ table: String = "t") throws -> [Value] {
+    return try db.query(Query.table(table).orderBy(col("id"))).column("id")
+}
+
+/// Tests that start servers of their own.
+class OwnServerCase: XCTestCase {
+    func own(_ options: ServerOptions = ServerOptions()) throws -> Server {
+        if embeddedRun {
+            throw XCTSkip(serverAlone)
+        }
+        let server: Server
+        do {
+            server = try ownServer(options)
+        } catch let unavailable as Unavailable where unavailable.reason.contains("built without `cluster`") {
+            throw XCTSkip(notCluster)
+        }
+        addTeardownBlock {
+            server.stop()
+        }
+        return server
+    }
+
+    /// A client of `server`'s administrator, closed when the test ends.
+    func admin(_ server: Server) throws -> Client {
+        let admin = try server.admin()
+        addTeardownBlock {
+            admin.close()
+        }
+        return admin
+    }
+}
+
+final class PreparedTests: IntegrationCase {
+    func testAPreparedStatementRunsWithTheValuesItIsGiven() throws {
+        try db.createTable(users())
+        let add = Prepared(Insert.into("users").set("name", param(0)).set("age", param(1)).returning(["name"]))
+        for (name, age) in [("ann", 30), ("bob", 40), ("cy", 50)] {
+            XCTAssertEqual(try db.execute(add, [name, age]).column(at: 0), [.text(name)])
+        }
+        let byName = Prepared(Query.table("users").filter(col("name").eq(param(0))).columns(["age"]))
+        XCTAssertEqual(try db.execute(byName, ["bob"]).column(at: 0), [.int(40)])
+        XCTAssertEqual(try db.execute(byName, ["cy"]).column(at: 0), [.int(50)])
+        XCTAssertEqual(try db.execute(byName, ["nobody"]).count, 0)
+        // Too few values is the statement's error, and the connection
+        // goes on.
+        code(.invalidRequest) { try self.db.execute(byName, []) }
+        XCTAssertEqual(try db.execute(byName, ["ann"]).column(at: 0), [.int(30)])
+
+        // In a transaction, as its first statement or later, and in a
+        // batch.
+        try db.exclusive { tx in
+            XCTAssertEqual(try tx.execute(byName, ["ann"]).column(at: 0), [.int(30)])
+            _ = try tx.execute(add, ["dee", 60])
+        }
+        let found = try db.read { tx in
+            try tx.execute(byName, ["dee"]).column(at: 0)
+        }
+        XCTAssertEqual(found, [.int(60)])
+        let results = try db.batch(Batch().addPrepared(add, ["eve", 70]).addPrepared(byName, ["eve"]))
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[1].column(at: 0), [.int(70)])
+        let update = Prepared(Update.table("users").filter(col("name").eq(param(0))).set("age", col("age").add(param(1))))
+        XCTAssertEqual(try db.execute(update, ["ann", 1]).affected, 1)
+        let delete = Prepared(Delete.from("users").filter(col("age").ge(param(0))))
+        XCTAssertEqual(try db.execute(delete, [60]).affected, 2)
+        XCTAssertEqual(try db.query(Query.table("users").orderBy(col("name")).columns(["age"])).column(at: 0), [.int(31), .int(40), .int(50)])
+    }
+
+    /// A connection keeps 256 statements: the one used longest ago makes
+    /// way, and is sent again when next used, which the caller does not
+    /// see.
+    func testAStatementTheServerLetGoOfIsSentAgain() throws {
+        try db.createTable(numbers())
+        _ = try db.insert(Insert.into("t").set("id", 1))
+        let single = try another(Settings(poolSize: 1))
+        let first = Prepared(Query.table("t").key([param(0)]))
+        XCTAssertEqual(try ids(single), [.int(1)])
+        XCTAssertEqual(try single.execute(first, [1]).column("id"), [.int(1)])
+        for n in 0..<300 {
+            _ = try single.execute(Prepared(Query.table("t").key([param(0)])), [n])
+        }
+        XCTAssertEqual(try single.execute(first, [1]).column("id"), [.int(1)])
+        try single.exclusive { tx in
+            XCTAssertEqual(try tx.execute(first, [1]).count, 1)
+        }
+    }
+}
+
+final class BeginWithTests: IntegrationCase {
+    /// A transaction begins on the server with its first statement: one
+    /// beside the others holds nobody up, one alone (no runs beside the
+    /// others) holds the write lock from that statement, and neither
+    /// holds anything before it.
+    func testATransactionHoldsTheWriteLockFromItsFirstStatementOnlyWhenAlone() throws {
+        let server = try self.server()
+        try db.createTable(numbers())
+        try db.createTable(TableDef("u").column(ColumnDef("id", .int)).primaryKey(["id"]))
+        var aloneConfig = server.config(dbName)
+        aloneConfig.optimisticRuns = 0
+        let alone = try Client.connect(aloneConfig)
+        var hastyConfig = server.config(dbName)
+        hastyConfig.lockWait = 0.2
+        let hasty = try Client.connect(hastyConfig)
+        defer {
+            alone.close()
+            hasty.close()
+        }
+        // A writer that waits a fifth of a second for the write lock.
+        func write(_ id: Int) throws {
+            try hasty.exclusive { tx in
+                _ = try tx.insert(Insert.into("u").set("id", id))
+            }
+        }
+        try db.transaction { tx in
+            _ = try tx.query(Query.table("t"))
+            try write(1)
+        }
+        try alone.transaction { tx in
+            _ = try tx.query(Query.table("t"))
+            XCTAssertThrowsError(try write(2)) { error in
+                XCTAssertEqual((error as? DbError)?.code, .lockTimeout, "\(error)")
+            }
+        }
+        try alone.transaction { tx in
+            try write(3)
+            _ = try tx.insert(Insert.into("t").set("id", 1))
+        }
+        try alone.exclusive { _ in
+            try write(4)
+        }
+        XCTAssertEqual(try ids(db, "u"), [.int(1), .int(3), .int(4)])
+        XCTAssertEqual(try ids(db), [.int(1)])
+    }
+
+    /// A first statement that fails still began the transaction, which
+    /// then ends as any does.
+    func testAFirstStatementThatFailsLeavesATransactionToEnd() throws {
+        try db.createTable(numbers())
+        XCTAssertThrowsError(try db.exclusive { tx in
+            _ = try tx.query(Query.table("nowhere"))
+        })
+        XCTAssertThrowsError(try db.read { tx in
+            _ = try tx.query(Query.table("nowhere"))
+        })
+        try db.exclusive { tx in
+            _ = try tx.insert(Insert.into("t").set("id", 1))
+        }
+        XCTAssertEqual(try ids(db), [.int(1)])
+    }
+}
+
+final class BatchTests: IntegrationCase {
+    private func transfer(_ amount: Int) -> Batch {
+        return Batch()
+            .add(Update.table("accounts").key([1]).filter(col("balance").ge(amount)).set("balance", col("balance").sub(amount)))
+            .expect(1)
+            .add(Update.table("accounts").key([2]).set("balance", col("balance").add(amount)))
+            .expect(1)
+            .add(Query.table("accounts").orderBy(col("id")).columns(["balance"]))
+    }
+
+    private func balances() throws -> [Value] {
+        return try db.query(Query.table("accounts").orderBy(col("id")).columns(["balance"])).column(at: 0)
+    }
+
+    func testABatchTakesEffectWholeOrNotAtAll() throws {
+        try db.createTable(TableDef("accounts").column(ColumnDef("id", .int)).column(ColumnDef("balance", .int)).primaryKey(["id"]))
+        _ = try db.insert(Insert.into("accounts").columns(["id", "balance"]).values([1, 100]).values([2, 0]))
+        let results = try db.batch(transfer(30))
+        XCTAssertEqual(results.map { $0.affected }, [1, 1, 2])
+        XCTAssertEqual(results[2].column(at: 0), [.int(70), .int(30)])
+        // What a statement must affect, unmet: nothing of the batch stays.
+        code(.unmet) { try self.db.batch(self.transfer(100)) }
+        XCTAssertEqual(try balances(), [.int(70), .int(30)])
+        // A statement that fails ends it the same way.
+        let failing = Batch()
+            .add(Update.table("accounts").key([2]).set("balance", 1000))
+            .add(Insert.into("accounts").set("id", 1).set("balance", 0))
+        code(.uniqueViolation) { try self.db.batch(failing) }
+        XCTAssertEqual(try balances(), [.int(70), .int(30)])
+        XCTAssertEqual(try db.batch(Batch()), [])
+        // Queries alone read one moment.
+        let read = try db.batch(Batch().add(Query.table("accounts")).add(Query.table("accounts").key([1])))
+        XCTAssertEqual(read.map { $0.count }, [2, 1])
+    }
+}
+
+final class ExplainTests: IntegrationCase {
+    func testExplainSaysWhatAQueryRead() throws {
+        try db.createTable(users())
+        var insert = Insert.into("users").columns(["name"])
+        for n in 0..<10 {
+            insert = insert.values(["n\(n)"])
+        }
+        _ = try db.insert(insert)
+        let whole = try db.explain(Query.table("users").whole())
+        XCTAssertEqual(whole.indexEntries, 0)
+        XCTAssertEqual(whole.rowsRead, 10)
+        XCTAssertEqual(whole.rowsReturned, 10)
+        XCTAssertTrue(whole.way.contains("by the whole table"), whole.way)
+        XCTAssertGreaterThanOrEqual(whole.took, 0)
+        let filtered = try db.explain(Query.table("users").whole().filter(col("name").eq("n3")))
+        XCTAssertEqual(filtered.rowsRead, 10)
+        XCTAssertEqual(filtered.rowsReturned, 1)
+        let keyed = try db.explain(Query.table("users").key([1]))
+        XCTAssertEqual(keyed.rowsRead, 1)
+        XCTAssertEqual(keyed.rowsReturned, 1)
+        let byKey = Prepared(Query.table("users").key([param(0)]))
+        XCTAssertEqual(try db.explainPrepared(byKey, [2]).rowsReturned, 1)
+        XCTAssertEqual(try db.explainPrepared(byKey, [99]).rowsReturned, 0)
+        // Explaining returns no rows, and runs in a transaction too.
+        try db.read { tx in
+            XCTAssertEqual(try tx.explain(Query.table("users")).rowsReturned, 10)
+        }
+        // The whole table, in key order, whatever the filter.
+        XCTAssertEqual(try db.query(Query.table("users").whole().filter(col("name").ge("n7")).columns(["name"])).column(at: 0), [.text("n7"), .text("n8"), .text("n9")])
+    }
+}
+
+final class RolesByTheClientTests: IntegrationCase {
+    func testRolesAreMadeGrantedListedAndDropped() throws {
+        let server = try self.server()
+        try db.createTable(users())
+        try db.createTable(orders())
+        _ = try db.insert(Insert.into("users").set("name", "ann"))
+        let roles = db.roles
+        try roles.create("reader", password: "reader-password")
+        XCTAssertThrowsError(try roles.create("reader", password: "other"))
+        try roles.createIfNotExists("reader", password: "other")
+        try roles.grant("reader", .read, on: "users")
+        try roles.grantEverywhere("reader", [.insert])
+        var listed = try roles.list()
+        XCTAssertTrue(listed.contains(RoleRights(role: "reader", table: nil, rights: .insert)), "\(listed)")
+        XCTAssertTrue(listed.contains(RoleRights(role: "reader", table: "users", rights: .read)), "\(listed)")
+
+        var config = server.config(dbName, password: "reader-password")
+        config.role = "reader"
+        let reader = try Client.connect(config)
+        defer {
+            reader.close()
+        }
+        XCTAssertEqual(try reader.query(Query.table("users").columns(["name"])).column(at: 0), [.text("ann")])
+        let refused = code(.accessDenied) { try reader.query(Query.table("orders")) }
+        XCTAssertTrue(refused?.message.contains("role \"reader\"") ?? false, "\(String(describing: refused))")
+        // A role administers nothing.
+        XCTAssertThrowsError(try reader.roles.list())
+
+        // A revoke binds the next statement.
+        try roles.revoke("reader", .read, on: "users")
+        code(.accessDenied) { try reader.query(Query.table("users")) }
+        try roles.revokeEverywhere("reader", .insert)
+        listed = try roles.list()
+        XCTAssertTrue(listed.contains(RoleRights(role: "reader", table: nil, rights: .none)), "\(listed)")
+        XCTAssertFalse(listed.contains { $0.role == "reader" && !$0.rights.isEmpty }, "\(listed)")
+        try roles.grant("reader", Rights.read | Rights.update, on: "users")
+        _ = try reader.update(Update.table("users").filter(col("name").eq("ann")).set("age", 7))
+
+        // Its password is its own, and changed.
+        try roles.setPassword("reader", password: "new-password")
+        code(.accessDenied) { try Client.connect(config) }
+        config.password = "new-password"
+        try Client.connect(config).close()
+
+        try roles.drop("reader")
+        XCTAssertThrowsError(try roles.drop("reader"))
+        try roles.dropIfExists("reader")
+        XCTAssertFalse(try roles.list().contains { $0.role == "reader" })
+        code(.accessDenied) { try Client.connect(config) }
+    }
+}
+
+final class ArchiveTests: OwnServerCase {
+    func testABaseTheArchiveAndARecovery() throws {
+        let server = try own(ServerOptions(archive: true))
+        let admin = try self.admin(server)
+        let shop = try server.client("shop", Settings())
+        defer {
+            shop.close()
+        }
+        try shop.createTable(numbers())
+        _ = try shop.insert(Insert.into("t").set("id", 1))
+        let between = try shop.now()
+        _ = try shop.insert(Insert.into("t").set("id", 2))
+        // The archive is brought up to now, and a base written beside the
+        // one written when the database was made.
+        try shop.admin.checkpoint()
+        XCTAssertFalse(try admin.admin.base(["shop"]).isEmpty)
+        XCTAssertFalse(try admin.admin.base().isEmpty)
+        let report = try admin.admin.archive("shop", commits: true)
+        XCTAssertTrue(report.contains("whole"), report)
+        XCTAssertFalse(try admin.admin.archive().isEmpty)
+
+        XCTAssertFalse(try admin.admin.recover(from: "shop", target: "shop_now", password: testPassword).isEmpty)
+        _ = try admin.admin.recover(from: "shop", to: .time(between), target: "shop_then", password: testPassword)
+        func idsOf(_ name: String) throws -> [Value] {
+            let client = try Client.connect(server.config(name))
+            defer {
+                client.close()
+            }
+            return try ids(client)
+        }
+        XCTAssertEqual(try idsOf("shop_now"), [.int(1), .int(2)])
+        XCTAssertEqual(try idsOf("shop_then"), [.int(1)])
+        // A database that exists is replaced only when that is asked.
+        XCTAssertThrowsError(try admin.admin.recover(from: "shop", target: "shop_then", password: testPassword)) { error in
+            XCTAssertEqual((error as? DbError)?.code, .alreadyExists, "\(error)")
+        }
+        _ = try admin.admin.recover(from: "shop", to: .end, target: "shop_then", replace: true)
+        XCTAssertEqual(try idsOf("shop_then"), [.int(1), .int(2)])
+    }
+
+    func testAServerWithoutAnArchiveSaysSo() throws {
+        let server = try own()
+        let admin = try self.admin(server)
+        failure(.invalidRequest) { try admin.admin.base() }
+        failure(.invalidRequest) { try admin.admin.archive() }
+        failure(.invalidRequest) { try admin.admin.recover(from: "shop", target: "shop_then") }
+    }
+}
+
+final class HoldAndMoveTests: OwnServerCase {
+    func testAHeldDatabaseTakesNoWritesUntilItIsLetGo() throws {
+        let server = try own()
+        let admin = try self.admin(server)
+        let shop = try server.client("shop", Settings())
+        defer {
+            shop.close()
+        }
+        try shop.createTable(numbers())
+        _ = try shop.insert(Insert.into("t").set("id", 1))
+        let held: Held
+        do {
+            held = try admin.admin.hold("shop")
+        } catch let error where builtWithoutCluster(error) {
+            throw XCTSkip(notCluster)
+        }
+        XCTAssertEqual(held.name, "shop")
+        failure(.unavailable) { try shop.insert(Insert.into("t").set("id", 2)) }
+        // Reads go on.
+        XCTAssertEqual(try ids(shop), [.int(1)])
+        // Let go, it takes writes again once the server has seen the hold
+        // end with its connection.
+        held.release()
+        let deadline = Date().addingTimeInterval(10)
+        while true {
+            do {
+                _ = try shop.insert(Insert.into("t").set("id", 2))
+                break
+            } catch let refused as DbError where refused.code == .unavailable && Date() < deadline {
+                usleep(20_000)
+            }
+        }
+        XCTAssertEqual(try ids(shop), [.int(1), .int(2)])
+        // Dropped through its hold, it is gone; a hold let go of drops
+        // nothing.
+        let again = try admin.admin.hold("shop")
+        try again.dropDatabase()
+        XCTAssertFalse(try admin.admin.listDatabases().contains("shop"))
+        failure(.invalidRequest) { try again.dropDatabase() }
+    }
+
+    func testADatabaseMovesWithEverythingItHolds() throws {
+        let source = try own()
+        let destination = try own()
+        let from = try admin(source)
+        let to = try admin(destination)
+        let shop = try source.client("shop", Settings())
+        defer {
+            shop.close()
+        }
+        try shop.createTable(numbers())
+        _ = try shop.insert(Insert.into("t").columns(["id"]).values([1]).values([2]).values([3]))
+        try shop.roles.create("reader", password: "reader-password")
+        try shop.roles.grantEverywhere("reader", .read)
+        let moved: UInt64
+        do {
+            moved = try moveDatabase("shop", from: from, to: to)
+        } catch let error where builtWithoutCluster(error) {
+            throw XCTSkip(notCluster)
+        }
+        XCTAssertGreaterThan(moved, 0)
+        XCTAssertFalse(try from.admin.listDatabases().contains("shop"))
+        XCTAssertTrue(try to.admin.listDatabases().contains("shop"))
+        let there = try Client.connect(destination.config("shop"))
+        defer {
+            there.close()
+        }
+        XCTAssertEqual(try ids(there), [.int(1), .int(2), .int(3)])
+        var asReader = destination.config("shop", password: "reader-password")
+        asReader.role = "reader"
+        let reader = try Client.connect(asReader)
+        defer {
+            reader.close()
+        }
+        XCTAssertEqual(try ids(reader), [.int(1), .int(2), .int(3)])
+        // A destination that has one of the name is not written over.
+        try from.admin.createDatabase("shop", password: testPassword)
+        failure(.alreadyExists) { try moveDatabase("shop", from: from, to: to) }
+        XCTAssertTrue(try from.admin.listDatabases().contains("shop"))
+        // Nor is a database that is not there moved.
+        XCTAssertThrowsError(try moveDatabase("nowhere", from: from, to: to))
+        XCTAssertFalse(try to.admin.listDatabases().contains("nowhere"))
+    }
+}
+
+final class ClusterTests: OwnServerCase {
+    func testAServerOnItsOwnHasNothingToAttachOrDetach() throws {
+        let server = try own()
+        let admin = try self.admin(server)
+        for request in [{ try admin.admin.attach("shop") }, { try admin.admin.detach("shop") }, { try admin.admin.attach("shop", force: true) }] {
+            do {
+                try request()
+                XCTFail("a server on its own attached or detached")
+            } catch let error where builtWithoutCluster(error) {
+                throw XCTSkip(notCluster)
+            } catch let refused as DbError {
+                XCTAssertEqual(refused.code, .invalidRequest, "\(refused)")
+                XCTAssertTrue(refused.message.contains("not one of a cluster"), refused.message)
+            }
+        }
+    }
+
+    func testADatabaseLetGoIsHadBackWithAllItHeld() throws {
+        let server = try own(ServerOptions(cluster: true))
+        let admin = try self.admin(server)
+        let shop = try server.client("shop", Settings())
+        try shop.createTable(numbers())
+        _ = try shop.insert(Insert.into("t").columns(["id"]).values([1]).values([2]))
+        shop.close()
+        try admin.admin.detach("shop")
+        try admin.admin.attach("shop")
+        let back = try Client.connect(server.config("shop"))
+        defer {
+            back.close()
+        }
+        XCTAssertEqual(try ids(back), [.int(1), .int(2)])
+        _ = try back.insert(Insert.into("t").set("id", 3))
+        try admin.admin.detach("shop")
+        try admin.admin.attach("shop", force: true)
+        let again = try Client.connect(server.config("shop"))
+        defer {
+            again.close()
+        }
+        XCTAssertEqual(try ids(again), [.int(1), .int(2), .int(3)])
+    }
+}
+
+final class UnixSocketTests: OwnServerCase {
+    func testAClientConnectsThroughTheServersSocket() throws {
+        let server = try own(ServerOptions(socket: true))
+        try server.client("test", Settings()).close()
+        var config = server.config("test")
+        // The host and port are not used.
+        config.host = "nowhere.invalid"
+        config.port = 1
+        config.socket = server.socketPath
+        let local = try Client.connect(config)
+        defer {
+            local.close()
+        }
+        try local.createTable(numbers())
+        _ = try local.insert(Insert.into("t").set("id", 1))
+        try local.transaction { tx in
+            _ = try tx.insert(Insert.into("t").set("id", 2))
+        }
+        let byUrl = try Client.connect("database://test:\(testPassword)@nowhere.invalid?socket=\(percent(server.socketPath))")
+        defer {
+            byUrl.close()
+        }
+        XCTAssertEqual(try ids(byUrl), [.int(1), .int(2)])
+        config.password = "not-the-password"
+        failure(.accessDenied) { try Client.connect(config) }
+    }
+}
+
+final class TlsTests: OwnServerCase {
+    private func refused(_ config: Config, _ said: String, file: StaticString = #filePath, line: UInt = #line) {
+        let error = failure(.connection, file: file, line: line) { try Client.connect(config) }
+        XCTAssertTrue(error?.message.contains(said) ?? false, "\(String(describing: error))", file: file, line: line)
+    }
+
+    func testTheServerIsVerifiedBeforeThePasswordIsSent() throws {
+        let server = try own(ServerOptions(tls: "required"))
+        let made = try server.client("test", Settings())
+        try made.createTable(numbers())
+        _ = try made.insert(Insert.into("t").set("id", 1))
+        made.close()
+
+        // The authority, for the address, for the host's name, and for a
+        // name given; or exactly the certificate, whatever it is for.
+        var configs: [Config] = [server.tlsConfig("test")]
+        var byName = server.tlsConfig("test")
+        byName.host = "localhost"
+        configs.append(byName)
+        var named = server.tlsConfig("test")
+        named.tls = Tls.authority(tlsFixture("ca.pem"), name: "database.test")
+        configs.append(named)
+        var exact = server.config("test")
+        exact.tls = Tls.certificate(tlsFixture("server.pem"), name: "not-in-the-certificate.test")
+        configs.append(exact)
+        configs.append(try Config(url: "database://test:\(testPassword)@127.0.0.1:\(server.port)?tls_ca=\(percent(tlsFixture("ca.pem")))"))
+        configs.append(try Config(url: "database://test:\(testPassword)@127.0.0.1:\(server.port)?tls_cert=\(percent(tlsFixture("server.pem")))"))
+        for config in configs {
+            let client = try Client.connect(config)
+            XCTAssertEqual(try ids(client), [.int(1)], "\(String(describing: config.tls))")
+            client.close()
+        }
+        // Verified, the server still asks for the password.
+        failure(.accessDenied) { try Client.connect(server.tlsConfig("test", password: "not-the-password")) }
+
+        let handshake = "the TLS handshake with the database at "
+        func with(_ tls: Tls) -> Config {
+            var config = server.config("test")
+            config.tls = tls
+            return config
+        }
+        // Another authority, the system's (which do not know the fixtures'),
+        // a name the certificate is not for.
+        refused(with(Tls.authority(tlsFixture("stranger-ca.pem"))), handshake)
+        refused(with(Tls()), handshake)
+        refused(with(Tls.authority(tlsFixture("ca.pem"), name: "elsewhere.test")), handshake)
+        // Another certificate: one for the same names with another key,
+        // another authority's, the authority's own.
+        for other in ["renewed.pem", "stranger.pem", "ca.pem"] {
+            refused(with(Tls.certificate(tlsFixture(other))), handshake)
+        }
+        refused(with(Tls.authority("/nowhere/ca.pem")), "TLS cannot be set up: /nowhere/ca.pem")
+        refused(with(Tls.authority(tlsFixture("server.key"))), "holds no certificate")
+    }
+
+    /// A client asked for TLS never talks in the clear instead.
+    func testAClientAskedForTlsDoesNotTalkToAServerThatServesNone() throws {
+        let server = try own()
+        refused(server.tlsConfig(), "does not serve TLS")
+        try server.admin().close()
+    }
+
+    func testAResultLargerThanAFrameArrivesWholeUnderTls() throws {
+        let server = try own(ServerOptions(tls: "required"))
+        let db = try server.client("test", Settings())
+        defer {
+            db.close()
+        }
+        try db.createTable(TableDef("big").column(ColumnDef("id", .int)).column(ColumnDef("body", .text)).primaryKey(["id"]))
+        let body = String(repeating: "0123456789abcdef", count: 8192)  // 128 KiB
+        for start in stride(from: 0, to: 48, by: 8) {
+            var insert = Insert.into("big").columns(["id", "body"])
+            for n in start..<(start + 8) {
+                insert = insert.values([n, "\(n):\(body)"])
+            }
+            _ = try db.insert(insert)
+        }
+        let rows = try db.query(Query.table("big"))
+        XCTAssertEqual(rows.count, 48)
+        for row in rows {
+            XCTAssertEqual(row["body"].stringValue, "\(row["id"].intValue ?? -1):\(body)")
+        }
+    }
+
+    /// Where TLS is optional, one port serves a client in the clear and
+    /// one under TLS.
+    func testAServerWhereTlsIsOptionalServesBoth() throws {
+        let server = try own(ServerOptions(tls: "optional"))
+        let clear = try server.client("test", Settings())
+        defer {
+            clear.close()
+        }
+        try clear.createTable(numbers())
+        _ = try clear.insert(Insert.into("t").set("id", 1))
+        let secure = try Client.connect(server.tlsConfig("test"))
+        defer {
+            secure.close()
+        }
+        XCTAssertEqual(try ids(secure), [.int(1)])
+    }
+}
