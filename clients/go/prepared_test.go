@@ -10,6 +10,11 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -131,9 +136,12 @@ func TestTheAdminRequestsOfVersions6To9(t *testing.T) {
 	for _, c := range cases {
 		sameBytes(t, c.name, encoded(t, c.req), spaced("e8 07 "+c.want))
 	}
-	// A right the server has no name for is not sent.
-	if _, err := encodeRequest(rightsRequest(adminGrant, "r", nil, RightsAll+1), 1000, nil); !isCode(err, CodeInvalidRequest) || !strings.Contains(err.Error(), "32 names a right that does not exist") {
-		t.Errorf("rights of 32 were encoded: %v", err)
+	// A right the server has no name for is not sent: as every request
+	// the server would not read, it is an error that is not a *DbError.
+	_, err := encodeRequest(rightsRequest(adminGrant, "r", nil, RightsAll+1), 1000, nil)
+	var refused *DbError
+	if err == nil || errors.As(err, &refused) || !strings.Contains(err.Error(), "32 names a right that does not exist") {
+		t.Errorf("rights of 32 were encoded as %v", err)
 	}
 }
 
@@ -162,18 +170,22 @@ func TestRightsAreNamedAsTheServerNamesThem(t *testing.T) {
 
 // ------------------------------------------------------------------ played
 
-// played is a server played by the test: every request it is sent is
-// kept, without its length and timeout, and answered by answer, which is
-// given that and how many requests came before it. A greeting and a ping
-// are answered by themselves, and not kept.
+// played is a server played by the test, over a Unix domain socket:
+// every request it is sent is kept, without its length and timeout, and
+// answered by answer, which is given that and how many requests came
+// before it. A greeting and a ping are answered by themselves, and not
+// kept. It is also a Transport, as the database held in a process is
+// (near): there each request is one Call, and calls counts them.
 type played struct {
 	mu     sync.Mutex
 	sent   [][]byte
+	calls  int
 	answer func(req []byte, before int) [][]byte
 }
 
-func (p *played) Call(_ context.Context, frame []byte) ([]byte, error) {
-	payload := frame[4:]
+// reply is the answer to one frame, without its length: each answer
+// after its own length.
+func (p *played) reply(payload []byte) []byte {
 	_, n := binary.Uvarint(payload)
 	req := append([]byte(nil), payload[n:]...)
 	var answers [][]byte
@@ -194,7 +206,14 @@ func (p *played) Call(_ context.Context, frame []byte) ([]byte, error) {
 		out = binary.LittleEndian.AppendUint32(out, uint32(len(a)))
 		out = append(out, a...)
 	}
-	return out, nil
+	return out
+}
+
+func (p *played) Call(_ context.Context, frame []byte) ([]byte, error) {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	return p.reply(frame[4:]), nil
 }
 
 func (p *played) Close() error { return nil }
@@ -210,11 +229,62 @@ func (p *played) requests() []string {
 	return out
 }
 
+// client is a client of a pool of one connection to the played server,
+// through its socket.
 func (p *played) client(t *testing.T) *Client {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "played")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	listener, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				for {
+					var length [4]byte
+					if _, err := io.ReadFull(c, length[:]); err != nil {
+						return
+					}
+					payload := make([]byte, binary.LittleEndian.Uint32(length[:]))
+					if _, err := io.ReadFull(c, payload); err != nil {
+						return
+					}
+					if _, err := c.Write(p.reply(payload)); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	config := NewConfig("played", 0, "test", "test")
+	config.PoolSize = 1
+	config.Socket = listener.Addr().String()
+	return p.connect(t, config)
+}
+
+// near is a client of a pool of one connection to the played server as
+// a Transport, as the database held in a process is.
+func (p *played) near(t *testing.T) *Client {
 	t.Helper()
 	config := NewConfig("played", 0, "test", "test")
 	config.PoolSize = 1
 	config.Connector = func() (Transport, error) { return p, nil }
+	return p.connect(t, config)
+}
+
+func (p *played) connect(t *testing.T, config Config) *Client {
+	t.Helper()
 	client, err := ConnectConfig(context.Background(), config)
 	if err != nil {
 		t.Fatal(err)
@@ -293,6 +363,58 @@ func TestAStatementTheServerLetGoIsSentWholeAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	sameRequests(t, p, whole)
+}
+
+// The database held in the process keeps no prepared statements: each
+// run hands it the statement whole, in one call, alone or in a batch or
+// a transaction.
+func TestTheDatabaseHeldInTheProcessIsHandedEveryStatementWhole(t *testing.T) {
+	ctx := context.Background()
+	// As that database does, it knows no statement by its number.
+	p := &played{answer: func(req []byte, _ int) [][]byte {
+		switch {
+		case req[0] == reqCommit:
+			return [][]byte{okAnswer}
+		case strings.Contains(hex.EncodeToString(req), byNumber):
+			return [][]byte{errorAnswer(CodeNotPrepared)}
+		}
+		return [][]byte{noRows}
+	}}
+	db := p.near(t)
+	p.mu.Lock()
+	p.calls = 0 // the greeting
+	p.mu.Unlock()
+	const n = 10
+	want := make([]string, 0, n+4)
+	for range n {
+		if _, err := db.Execute(ctx, statement7(), 5); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, whole)
+	}
+	p.mu.Lock()
+	calls := p.calls
+	p.mu.Unlock()
+	if calls != n {
+		t.Errorf("%d executes made %d calls", n, calls)
+	}
+	sameRequests(t, p, want...)
+
+	if _, err := db.Batch(ctx, NewBatch().AddPrepared(statement7(), 5)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exclusive(ctx, func(tx *Transaction) error {
+		for range 2 {
+			if _, err := tx.Execute(ctx, statement7(), 5); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, "1501"+whole+"00", "1401b0ea01"+whole, whole, commit)
+	sameRequests(t, p, want...)
 }
 
 func TestAStatementIsKeptOnlyWhereTheServerTookItsRequestIn(t *testing.T) {

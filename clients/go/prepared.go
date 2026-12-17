@@ -40,7 +40,10 @@ var preparedNumbers atomic.Uint64
 // as it is decoded; after that only its number and the values travel.
 // That is most of what a small request costs either side, so it is worth
 // doing for whatever an application runs often: build each such
-// statement once, when the application starts, and keep it.
+// statement once, when the application starts, and keep it. The
+// database held in the application's own process (Config.Connector)
+// keeps no statements: there each run hands it the statement whole,
+// which costs no more than any other request does there.
 //
 //	byToken := database.NewPrepared(database.QueryTable("sessions").
 //		Index("sessions_token", database.KeyEq(database.Param(0))).

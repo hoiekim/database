@@ -51,12 +51,16 @@ vocabulary; this module changes only where the client's requests go.
   is opened.
 - `here.Database(ctx, name, settings...)` is a client of the database
   `name`, which is created if there is none; the settings are
-  `embedded.PoolSize(n)`, `embedded.StatementTimeout(d)` and
-  `embedded.LockWait(d)`, a `Config`'s. The client is of the database as
-  it is now: if the database is dropped, or restored over, the client is
-  told so with `CodeUnavailable`; ask again. Each call makes a client of
-  its own, kept until `Close`: ask once for each database, and share the
-  client, which is safe to share between goroutines.
+  `embedded.PoolSize(n)`, `embedded.StatementTimeout(d)`,
+  `embedded.LockWait(d)` and `embedded.OptimisticRuns(n)` (2; with 0
+  every transaction takes the write lock from its start), a `Config`'s.
+  The client is of the database as it is now: if the database is
+  dropped, or restored over, the client is told so with
+  `CodeUnavailable`; ask again. Each call makes a client of its own,
+  kept until `Close`: ask once for each database, and share the client,
+  which is safe to share between goroutines. A prepared statement is
+  handed to the database whole each time it runs: a database held here
+  keeps none.
 - `here.Admin(ctx)` is a client on no database, for creating, dropping
   and listing databases and restoring.
 - A client's `Serial(ctx, work)` here begins a serial transaction: an

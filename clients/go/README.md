@@ -147,7 +147,9 @@ fmt.Println(cost.IndexEntries, cost.RowsRead, cost.RowsReturned, cost.Took, cost
   Each connection remembers which statements the server keeps for it
   and sends those by their number; one the server let go of meanwhile
   is sent again whole by the client itself, so `CodeNotPrepared` is
-  never seen.
+  never seen. The database held in the application's own process (a
+  `Connector`) keeps no statements: each run hands it the statement
+  whole.
 - A `Batch` is a value, as the builders are: `Add`, `AddPrepared` and
   `Expect` return a new batch. `db.Batch` sends it as one transaction
   in one request and returns one `*Rows` for each statement; an empty
@@ -361,7 +363,8 @@ err = roles.Drop(ctx, "reader")                                  // or DropIfExi
 `RightsDelete` and `RightsSchema`, joined with `|`; `RightsWrite` is the
 middle three and `RightsAll` every one. `ParseRights("read, insert")`
 reads their names. A `Rights` with a bit that is no right is refused
-with `CodeInvalidRequest` before anything is sent. The server's command
+before anything is sent, as a request the server would not read is (see
+"Errors"). The server's command
 line (`database role create|grant|revoke|drop ...`) changes the same
 roles.
 

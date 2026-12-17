@@ -1447,7 +1447,7 @@ func rightsRequest(sub uint8, role string, table *string, rights Rights) request
 	return adminRequest(sub, func(w *writer) {
 		if rights&^RightsAll != 0 {
 			// As the server's own reading of the byte refuses it.
-			panic(encodeError{dbError(CodeInvalidRequest, "%d names a right that does not exist", uint8(rights))})
+			w.fail("%d names a right that does not exist", uint8(rights))
 		}
 		w.text(role)
 		w.optText(table)

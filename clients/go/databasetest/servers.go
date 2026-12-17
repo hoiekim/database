@@ -323,9 +323,17 @@ var roles = []test{
 		e.code(database.CodeAccessDenied, err)
 
 		// A right the server has no name for is refused before anything
-		// is sent.
-		e.contains(e.code(database.CodeInvalidRequest, roles.Grant(ctx, "clerk", database.Rights(64), "users")).Message, "64 names a right that does not exist")
-		e.code(database.CodeInvalidRequest, roles.RevokeEverywhere(ctx, "clerk", database.RightsAll+1))
+		// is sent: as every request the server would not read, with an
+		// error that is not a *DbError.
+		for _, err := range []error{
+			roles.Grant(ctx, "clerk", database.Rights(64), "users"),
+			roles.RevokeEverywhere(ctx, "clerk", database.RightsAll+1),
+		} {
+			if _, isDb := database.CodeOf(err); err == nil || isDb {
+				e.Fatalf("a right that does not exist was refused with %v", err)
+			}
+			e.contains(err.Error(), "names a right that does not exist")
+		}
 		parsed, err := database.ParseRights("read")
 		e.must(err)
 		e.same(parsed, database.RightsRead)

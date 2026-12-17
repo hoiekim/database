@@ -631,6 +631,10 @@ type conn struct {
 	// connection, by number: named again, one is sent without the
 	// statement itself.
 	kept map[uint64]bool
+	// near is whether the connection is a Transport to the database held
+	// in this process, whose sessions keep no prepared statements: every
+	// one is sent whole, every time.
+	near bool
 	// unsent is whether the last request ended without having left: it
 	// was refused here, before a byte of it was written.
 	unsent bool
@@ -708,6 +712,7 @@ func openConn(ctx context.Context, config *Config, tlsConfig *tls.Config) (*conn
 			return nil, err
 		}
 		c.s = &transportStream{t: t}
+		c.near = true
 	} else {
 		if config.TLS != nil && config.Socket == "" && tlsConfig == nil {
 			var err error
@@ -960,8 +965,12 @@ func isCode(err error, code ErrorCode) bool {
 }
 
 // holdBack is the prepared statements of a request that the server keeps
-// for this connection: their numbers are enough.
+// for this connection: their numbers are enough. The database held in
+// this process keeps none.
 func (c *conn) holdBack(req request) map[uint64]bool {
+	if c.near {
+		return nil
+	}
 	var held map[uint64]bool
 	for _, id := range req.prepared {
 		if c.kept[id] {
@@ -977,8 +986,11 @@ func (c *conn) holdBack(req request) map[uint64]bool {
 // noteKept remembers which statements the server now keeps: those sent
 // whole with a request that it took in. A request refused as it stood,
 // before its statements were looked at, proves nothing; nor does one
-// that never left.
+// that never left. The database held in this process keeps nothing.
 func (c *conn) noteKept(req request, held map[uint64]bool, err error) {
+	if c.near {
+		return
+	}
 	if err != nil {
 		code, isDb := CodeOf(err)
 		if !isDb || code == CodeConnection || code == CodeInvalidRequest || code == CodeNotPrepared || code == CodeUnavailable {

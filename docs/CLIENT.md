@@ -158,11 +158,13 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. The Go client takes all four settings, as
-the Rust client does; the TypeScript, Python, Java, C# and C++ clients
-take the first three, and with `tls=on` each trusts what its language
-does: Node its own list of authorities and `NODE_EXTRA_CA_CERTS`, the
-JVM its trusted authorities, and the others the system's. The Swift
+host and is not encrypted. The Go client takes all four settings, and
+with `tls=on` trusts the system's authorities as Go reads them, once
+for the process (on macOS, through the system's own verifier). The
+TypeScript, Python, Java, C# and C++ clients take the first three, and
+with `tls=on` each trusts what its language does: Node its own list of
+authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities,
+and the others the system's. The Swift
 client has no TLS: it reads the three settings and refuses them with
 `Connection`, rather than talk in the clear.
 
