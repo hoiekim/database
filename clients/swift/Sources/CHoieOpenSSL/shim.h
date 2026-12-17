@@ -10,6 +10,7 @@
 #include <openssl/opensslv.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
 #include <openssl/bio.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -75,6 +76,13 @@ static inline int hoie_signs_itself(const unsigned char *der, long length) {
     // A signature that does not verify leaves its reasons queued.
     ERR_clear_error();
     return signs;
+}
+
+/// The SHA-256 of the `length` bytes at `bytes`, into the 32 at
+/// `digest`: 1, or 0 if OpenSSL cannot make it.
+static inline int hoie_sha256(const unsigned char *bytes, size_t length, unsigned char *digest) {
+    unsigned int size = 0;
+    return EVP_Digest(bytes, length, digest, &size, EVP_sha256(), NULL) == 1 && size == 32;
 }
 
 /// The server's certificate, which the caller frees with `X509_free`.

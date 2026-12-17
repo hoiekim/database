@@ -312,18 +312,78 @@ private func marksAnAuthority(_ extensions: [CertificateExtension]) -> Bool? {
     return first.content.elementsEqual([0xff] as [UInt8])
 }
 
-/// Whether the key of a certificate (the fields of what its signature
-/// covers) is one the Rust client checks a signature with, read as that
-/// client (ring) reads it: Ed25519; EC on one of `takenCurves`, its point
-/// uncompressed; or RSA with a modulus of at least 256 bytes and at most
-/// 8192 bits, and an odd exponent of 3 to 2^33 - 1.
-private func keyTaken(_ fields: [DerElement]) -> Bool {
+/// The keys the Rust client distrusts in any certificate of a chain, the
+/// authority's too (webpki's DISTRUSTED_SPKIS, eMudhra's G3 authorities):
+/// the SHA-256 of each SubjectPublicKeyInfo, whole as DER.
+private let distrustedKeys: [[UInt8]] = [
+    "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+    "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+    "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+    "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+    "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+    "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+    "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+    "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+].map(hexBytes)
+
+/// The contents of the SubjectPublicKeyInfo of a certificate (the fields
+/// of what its signature covers), nil where it has none.
+private func subjectPublicKeyInfo(_ fields: [DerElement]) -> ArraySlice<UInt8>? {
     // The version, [0], is optional; then the serial number, the
     // signature's algorithm, the issuer, the dates, the subject and the
-    // key, a BIT STRING with no bits unused.
+    // key.
     let rest = fields.first?.tag == 0xa0 ? Array(fields.dropFirst()) : fields
-    guard rest.count >= 6, rest[5].tag == 0x30, let key = derElements(rest[5].content), key.count == 2,
-          key[0].tag == 0x30, key[1].tag == 0x03, key[1].content.first == 0 else {
+    guard rest.count >= 6, rest[5].tag == 0x30 else {
+        return nil
+    }
+    return rest[5].content
+}
+
+/// Whether the key of a certificate (the contents of its
+/// SubjectPublicKeyInfo) is one of `distrustedKeys`. The Rust client
+/// compares the contents, so the SEQUENCE's tag and length are written
+/// here as DER writes them, in the fewest bytes.
+private func keyDistrusted(_ info: ArraySlice<UInt8>) -> Bool {
+    var whole: [UInt8] = [0x30]
+    if info.count < 0x80 {
+        whole.append(UInt8(info.count))
+    } else {
+        let length = (0..<4).map { UInt8(truncatingIfNeeded: info.count >> (8 * (3 - $0))) }.drop(while: { $0 == 0 })
+        whole.append(0x80 | UInt8(length.count))
+        whole.append(contentsOf: length)
+    }
+    whole.append(contentsOf: info)
+    return distrustedKeys.contains(sha256(whole))
+}
+
+/// The value of a DER INTEGER's contents as the Rust client (ring) reads
+/// a key's modulus and exponent: some bytes; a leading 0x00, dropped,
+/// only before a byte of 0x80 or more; else a first byte from 0x01 to
+/// 0x7f. Nil if the INTEGER is not so written, or not positive.
+private func positiveInteger(_ content: ArraySlice<UInt8>) -> ArraySlice<UInt8>? {
+    guard let first = content.first else {
+        return nil
+    }
+    if first == 0 {
+        let rest = content.dropFirst()
+        guard let second = rest.first, second >= 0x80 else {
+            return nil
+        }
+        return rest
+    }
+    return first < 0x80 ? content : nil
+}
+
+/// Whether the key of a certificate (the contents of its
+/// SubjectPublicKeyInfo) is one the Rust client checks a signature with,
+/// read as that client (ring) reads it: Ed25519; EC on one of
+/// `takenCurves`, its point uncompressed; or RSA with a modulus of at
+/// least 256 bytes and at most 8192 bits, and an odd exponent of 3 to
+/// 2^33 - 1, both written as `positiveInteger` reads them.
+private func keyTaken(_ info: ArraySlice<UInt8>) -> Bool {
+    // The algorithm, and the key, a BIT STRING with no bits unused.
+    guard let key = derElements(info), key.count == 2, key[0].tag == 0x30, key[1].tag == 0x03,
+          key[1].content.first == 0 else {
         return false
     }
     let algorithm = Array(key[0].content)
@@ -334,14 +394,10 @@ private func keyTaken(_ fields: [DerElement]) -> Bool {
     if let curve = takenCurves.first(where: { $0.algorithm == algorithm }) {
         return bytes.count == curve.pointLength && bytes.first == 0x04
     }
-    // The modulus and the exponent, both positive.
+    // The modulus and the exponent.
     guard algorithm == rsaEncryptionId, let numbers = derSequence(bytes), numbers.count == 2, numbers[0].tag == 0x02,
-          numbers[1].tag == 0x02, (numbers[1].content.first ?? 0x80) < 0x80 else {
-        return false
-    }
-    let modulus = numbers[0].content.drop(while: { $0 == 0 })
-    let exponent = numbers[1].content.drop(while: { $0 == 0 })
-    guard let top = modulus.first, exponent.count <= 5 else {
+          numbers[1].tag == 0x02, let modulus = positiveInteger(numbers[0].content),
+          let exponent = positiveInteger(numbers[1].content), let top = modulus.first, exponent.count <= 5 else {
         return false
     }
     let bits = (modulus.count - 1) * 8 + (UInt8.bitWidth - top.leadingZeroBitCount)
@@ -360,18 +416,24 @@ private func keyTaken(_ fields: [DerElement]) -> Bool {
 /// authority's where it is one between, and not where it is the
 /// server's; be critical in no extension the Rust client does not read;
 /// and be signed with one of `takenSignatureAlgorithms`. The key of each
-/// certificate of the chain must be one of `keyTaken`'s, and no more than
-/// six authorities may stand between the server's certificate and the
-/// one the chain ends at (webpki's MAX_SUB_CA_COUNT). The authority
-/// the chain ends at is not read otherwise, as the Rust client reads
-/// none; the names the server's certificate is for are read by
-/// `certificateRefusal`.
+/// certificate of the chain must be one of `keyTaken`'s and none of
+/// `distrustedKeys`, and no more than six authorities may stand between
+/// the server's certificate and the one the chain ends at (webpki's
+/// MAX_SUB_CA_COUNT). The authority the chain ends at is not read
+/// otherwise, as the Rust client reads none; the names the server's
+/// certificate is for are read by `certificateRefusal`.
 func chainRefusal(_ chain: [[UInt8]]) -> String? {
     guard !chain.isEmpty else {
         return "the server showed no certificate"
     }
     if chain.count > 8 {
         return "more than six authorities stand between the server's certificate and the one it was verified by"
+    }
+    // A certificate that cannot be read is refused below as that.
+    for der in chain {
+        if let fields = certificateParts(der)?.fields, let info = subjectPublicKeyInfo(fields), keyDistrusted(info) {
+            return "a key of the chain is one the Rust client distrusts"
+        }
     }
     let below = chain.count == 1 ? chain[...] : chain.dropLast()
     for (index, der) in below.enumerated() {
@@ -400,7 +462,7 @@ func chainRefusal(_ chain: [[UInt8]]) -> String? {
         }
     }
     for der in chain {
-        guard let parts = certificateParts(der), keyTaken(parts.fields) else {
+        guard let fields = certificateParts(der)?.fields, let info = subjectPublicKeyInfo(fields), keyTaken(info) else {
             return "a key of the chain is of a kind, size or form the Rust client does not take"
         }
     }
@@ -498,6 +560,11 @@ func carriesNoNameConstraints(_ der: [UInt8]) -> Bool {
 /// With no TLS on this system, no signature is checked.
 func signedByItsOwnKey(_ der: [UInt8]) -> Bool {
     return false
+}
+
+/// With no TLS on this system, nothing is hashed.
+func sha256(_ bytes: [UInt8]) -> [UInt8] {
+    return []
 }
 #endif
 

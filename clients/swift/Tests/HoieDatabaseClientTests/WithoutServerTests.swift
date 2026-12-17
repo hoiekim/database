@@ -329,6 +329,85 @@ extension TlsFileTests {
         even[at + 4] = 0x02
         XCTAssertEqual(chainRefusal([even]), "a key of the chain is of a kind, size or form the Rust client does not take")
     }
+
+    /// An RSA key's modulus and exponent are read as the Rust client
+    /// (ring) reads them: a leading 0x00 only before a byte of 0x80 or
+    /// more, and never negative. The same values written with a needless
+    /// 0x00 (every element that holds one longer by a byte), and a modulus
+    /// whose needed 0x00 is made 0xff, are refused. Signatures are not
+    /// checked here.
+    func testAnRsaKeyIsReadAsTheRustClientReadsItsIntegers() throws {
+        let der = try certificate(selfSignedRsaCertificate)
+        XCTAssertNil(chainRefusal([der]))
+        let refused = "a key of the chain is of a kind, size or form the Rust client does not take"
+        // The certificate, what its signature covers, its key, the key's
+        // BIT STRING, and the SEQUENCE of the modulus and the exponent.
+        let outer = try XCTUnwrap(derElements(der[...])?.first)
+        let signed = try XCTUnwrap(derElements(outer.content)?.first)
+        let fields = try XCTUnwrap(derElements(signed.content))
+        XCTAssertEqual(fields.count, 8)
+        let info = fields[6]
+        let bits = try XCTUnwrap(derElements(info.content)?.last)
+        let key = try XCTUnwrap(derElements(bits.content.dropFirst())?.first)
+        let numbers = try XCTUnwrap(derElements(key.content))
+        XCTAssertEqual(numbers.count, 2)
+        // `der` with a 0x00 before the contents of `number`, the length of
+        // each element that holds it one more, in the form it has.
+        func padded(_ number: DerElement) -> [UInt8] {
+            var grown = der
+            for element in [outer, signed, info, bits, key, number] {
+                let start = element.content.startIndex
+                let count = element.content.count
+                XCTAssertFalse([0x7f, 0xff, 0xffff].contains(count), "a length that changes form")
+                if count < 0x100 {
+                    grown[start - 1] = UInt8(count + 1)
+                } else {
+                    grown[start - 2] = UInt8((count + 1) >> 8)
+                    grown[start - 1] = UInt8((count + 1) & 0xff)
+                }
+            }
+            grown.insert(0x00, at: number.content.startIndex)
+            return grown
+        }
+        let exponent = padded(numbers[1])
+        let at = numbers[1].content.startIndex
+        XCTAssertEqual(Array(exponent[(at - 2)..<(at + 4)]), [0x02, 0x04, 0x00, 0x01, 0x00, 0x01])
+        XCTAssertEqual(chainRefusal([exponent]), refused)
+        XCTAssertEqual(chainRefusal([padded(numbers[0])]), refused)
+        XCTAssertEqual(numbers[0].content.first, 0x00)
+        var negative = der
+        negative[numbers[0].content.startIndex] = 0xff
+        XCTAssertEqual(chainRefusal([negative]), refused)
+    }
+
+    /// A key the Rust client distrusts (webpki's DISTRUSTED_SPKIS) is
+    /// refused wherever it stands in a chain, the authority the chain ends
+    /// at too. No one holds such a key, so one is put in place of a
+    /// certificate's own, as long: signatures are not checked here.
+    func testAKeyTheRustClientDistrustsIsRefused() throws {
+        let server = try pemCertificates(file: tlsFixture("server.pem"))[0]
+        let root = try pemCertificates(file: tlsFixture("chain-ca.pem"))[0]
+        let der = try certificate(selfSignedP384Certificate)
+        XCTAssertNil(chainRefusal([der]))
+        XCTAssertNil(chainRefusal([server, der]))
+        // Its key, EC on P-384, 120 bytes of DER as each distrusted key is.
+        let own = bytes("3076301006072a8648ce3d020106052b81040022")
+        let at = try XCTUnwrap((0...(der.count - own.count)).first { der[$0..<($0 + own.count)].elementsEqual(own) })
+        // eMudhra's EMDVTLSCAG3B.
+        let emudhra = bytes(
+            "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4" +
+            "735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e3b812fc9859e1e67" +
+            "afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc93" +
+            "7ca2460e238453c892935d29d44f91e15606b63ccedab468"
+        )
+        XCTAssertEqual(emudhra.count, 120)
+        var distrusted = der
+        distrusted.replaceSubrange(at..<(at + 120), with: emudhra)
+        let why = "a key of the chain is one the Rust client distrusts"
+        XCTAssertEqual(chainRefusal([distrusted]), why)
+        XCTAssertEqual(chainRefusal([server, distrusted, root]), why)
+        XCTAssertEqual(chainRefusal([server, distrusted]), why)
+    }
 }
 
 /// Self-signed, for DNS:*.wild.test and DNS:Exact.Test, to serve TLS and

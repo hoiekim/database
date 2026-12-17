@@ -3,6 +3,7 @@
 // `Socket`; each wait on it keeps its deadline as a socket's does.
 
 #if canImport(Network)
+import CommonCrypto
 import Foundation
 import Network
 import Security
@@ -123,6 +124,18 @@ private func secKeyAlgorithm(_ algorithm: SignatureAlgorithm) -> SecKeyAlgorithm
     case .rsaSha512:
         return .rsaSignatureMessagePKCS1v15SHA512
     }
+}
+
+/// The SHA-256 of `bytes`, as CommonCrypto (part of the system's own
+/// library) makes it.
+func sha256(_ bytes: [UInt8]) -> [UInt8] {
+    var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    bytes.withUnsafeBytes { input in
+        digest.withUnsafeMutableBufferPointer { output in
+            _ = CC_SHA256(input.baseAddress, CC_LONG(input.count), output.baseAddress)
+        }
+    }
+    return digest
 }
 
 /// Whether the certificate `der` is signed by its own key. The system's

@@ -34,6 +34,17 @@ func signedByItsOwnKey(_ der: [UInt8]) -> Bool {
     }
 }
 
+/// The SHA-256 of `bytes`, as OpenSSL makes it; empty if it cannot.
+func sha256(_ bytes: [UInt8]) -> [UInt8] {
+    var digest = [UInt8](repeating: 0, count: 32)
+    let made = bytes.withUnsafeBufferPointer { input in
+        digest.withUnsafeMutableBufferPointer { output in
+            hoie_sha256(input.baseAddress, input.count, output.baseAddress)
+        }
+    }
+    return made == 1 ? digest : []
+}
+
 /// A connection under TLS, over a socket.
 final class OpenSSLStream: ByteStream {
     private let socket: Socket
