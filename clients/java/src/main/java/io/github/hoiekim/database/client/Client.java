@@ -543,12 +543,25 @@ public final class Client extends Db implements AutoCloseable {
     /** A name as Rust's {@code {:?}} writes it, as the other clients' messages do. */
     static String quoted(String name) {
         StringBuilder out = new StringBuilder("\"");
-        for (char c : name.toCharArray()) {
-            if (c == '"' || c == '\\') {
-                out.append('\\');
+        name.codePoints().forEach(c -> {
+            switch (c) {
+                case '"', '\\' -> out.append('\\').appendCodePoint(c);
+                case 0 -> out.append("\\0");
+                case '\t' -> out.append("\\t");
+                case '\r' -> out.append("\\r");
+                case '\n' -> out.append("\\n");
+                default -> {
+                    int type = Character.getType(c);
+                    if (type == Character.CONTROL || type == Character.FORMAT || type == Character.UNASSIGNED
+                            || type == Character.SURROGATE || type == Character.PRIVATE_USE
+                            || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR) {
+                        out.append("\\u{").append(Integer.toHexString(c)).append('}');
+                    } else {
+                        out.appendCodePoint(c);
+                    }
+                }
             }
-            out.append(c);
-        }
+        });
         return out.append('"').toString();
     }
 }

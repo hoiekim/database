@@ -15,6 +15,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -204,8 +205,20 @@ final class Conn {
     private static Socket open(Config config, SSLContext context) {
         String where = config.host() + ":" + config.port();
         String host = config.host().replaceAll("^\\[|\\]$", "");
-        if (config.tls() != null && context == null) {
-            context = config.tls().context();
+        String name = null;
+        if (config.tls() != null) {
+            if (context == null) {
+                context = config.tls().context();
+            }
+            // As rustls takes a ServerName: a DNS name or an address, else
+            // nothing is dialed. An empty one would otherwise have the JDK
+            // check a name nobody gave.
+            name = config.tls().name() != null ? config.tls().name() : host;
+            if (!Verifier.validDnsId(name.getBytes(StandardCharsets.UTF_8), false, false)
+                    && Verifier.address(name) == null) {
+                throw new DbException(ErrorCode.CONNECTION,
+                        "TLS cannot be set up: " + Client.quoted(name) + " is not a name a certificate can be for");
+            }
         }
         // A connect that has not succeeded within a day is not going to.
         int timeout = (int) Math.max(1, Math.min(millis(config.connectTimeout()), LONGEST_WAIT_MS));
@@ -241,7 +254,6 @@ final class Conn {
             if (config.tls() != null) {
                 // Nothing is sent before the server is known to be the
                 // server: the greeting carries the password.
-                String name = config.tls().name() != null ? config.tls().name() : host;
                 return secure(socket, context, name, where, timeout);
             }
             return socket;

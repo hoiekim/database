@@ -305,7 +305,10 @@ word is taken for the certificate, and its name and dates are not
 looked at: holding the file is knowing the server, as for a server with
 a certificate of its own making. A server that cannot be verified, or
 that serves no TLS, throws a `DbException` of code `CONNECTION` before
-the password is sent. Only TLS 1.3 is spoken.
+the password is sent. In every mode the name (`tls_name`, or the host)
+must be a DNS name or an address, as the Rust client asks: an empty one
+(a host of `[]`, or `.name("")`) is a `CONNECTION` error before anything
+is dialed. Only TLS 1.3 is spoken.
 
 ## A Unix domain socket
 

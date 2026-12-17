@@ -1497,6 +1497,35 @@ class IntegrationTest {
             assertRefused(required, "localhost", "tls_cert=" + quote(joined("server.key", "stranger.pem", "server.pem")));
         }
 
+        // As the Rust client takes a name: one that is neither a DNS name nor
+        // an address is refused before anything is dialed, in every TLS
+        // mode; an empty one would leave the JDK to check a name nobody gave.
+        @Test
+        void aNameNoCertificateCanBeForIsRefusedBeforeDialing() throws IOException {
+            try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
+                int port = listener.getLocalPort();
+                String serverPem = TestServer.fixture("server.pem");
+                String caPem = TestServer.fixture("ca.pem");
+                String empty = "TLS cannot be set up: \"\" is not a name a certificate can be for";
+                // The host [] is no name: without the brackets, "".
+                for (String settings : List.of("tls=on", "tls_ca=" + quote(caPem), "tls_cert=" + quote(serverPem))) {
+                    DbException refused = refused(ErrorCode.CONNECTION,
+                            "database://test:" + TestServer.PASSWORD + "@[]:" + port + "?" + settings);
+                    assertEquals(empty, refused.message(), settings);
+                }
+                Config local = new Config("127.0.0.1", port).withDatabase("test").withPassword(TestServer.PASSWORD);
+                for (Tls tls : List.of(Tls.authority(caPem).name(""), Tls.certificate(serverPem).name(""))) {
+                    assertEquals(empty, refused(ErrorCode.CONNECTION, local.withTls(tls)).message());
+                }
+                // A name that is neither, quoted as Rust quotes it.
+                assertEquals("TLS cannot be set up: \"no name\\n\" is not a name a certificate can be for",
+                        refused(ErrorCode.CONNECTION, local.withTls(Tls.authority(caPem).name("no name\n"))).message());
+                // Nothing came to the listener.
+                listener.setSoTimeout(200);
+                assertThrows(java.net.SocketTimeoutException.class, listener::accept);
+            }
+        }
+
         /** A self-signed certificate and its key, each a PEM file, made by the JDK's keytool. */
         record SelfSigned(String pem, String key) {}
 
