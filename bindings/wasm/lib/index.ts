@@ -26,8 +26,13 @@ import { WASI } from "node:wasi";
 import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
 import { type Compiled, Instance, MOUNTED, compile } from "./module.js";
+import { type OpenSettings, readSettings } from "./settings.js";
 
 export * from "@hoie/database-client";
+export type { OpenSettings } from "./settings.js";
+
+/** Where the module sees the archive, when the directory keeps one. */
+const ARCHIVE = "/archive";
 
 /** What a client of `Embedded.database` may be given, as in a `Config`. Times are in seconds. */
 export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;
@@ -35,13 +40,22 @@ export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "l
 /**
  * Opens the databases of the directory at `path`, creating it if it is
  * not there and recovering each database, as a server does when it
- * starts. Opened again on this thread before it is closed, by any path
- * to it, it is refused. WebAssembly has no locks on files, so it is not
- * held against a worker thread or another process, as `@hoie/database`
- * holds it: keep to one opening of a directory at a time.
+ * starts, with a server's settings unless `settings` says otherwise.
+ * Opened again on this thread before it is closed, by any path to it, it
+ * is refused. WebAssembly has no locks on files, so it is not held
+ * against a worker thread or another process, as `@hoie/database` holds
+ * it: keep to one opening of a directory at a time.
  */
-export async function open(path: string): Promise<Embedded> {
+export async function open(path: string, settings: OpenSettings = {}): Promise<Embedded> {
+  const read = readSettings(settings);
   mkdirSync(resolve(path), { recursive: true });
+  // The module sees the archive where WASI gives it the directory.
+  const preopens: Record<string, string> = {};
+  if (read.archive !== null) {
+    mkdirSync(resolve(read.archive), { recursive: true });
+    preopens[ARCHIVE] = realpathSync(read.archive);
+    read.archive = ARCHIVE;
+  }
   // Two instances of the module on one directory would each write its
   // log as though it were alone, and lose each other's commits. Without
   // locks on files, this thread keeps to one of its own.
@@ -53,9 +67,9 @@ export async function open(path: string): Promise<Embedded> {
   if (held.has(key)) throw new DbError(ErrorCode.Unavailable, `${at} is in use by another server`);
   const hold = new Hold(key);
   try {
-    const wasi = new WASI({ version: "preview1", preopens: { [MOUNTED]: at }, returnOnExit: true });
+    const wasi = new WASI({ version: "preview1", preopens: { ...preopens, [MOUNTED]: at }, returnOnExit: true });
     const instance = await Instance.of(await module(), { imports: () => wasi.getImportObject() as Record<string, Record<string, unknown>>, initialize: (instance) => wasi.initialize(instance) });
-    return new Embedded(instance, instance.open(), hold);
+    return new Embedded(instance, instance.open(read), hold);
   } catch (e) {
     hold.release();
     throw e;
@@ -127,7 +141,7 @@ export class Embedded {
     return this.client(this.instance.database(this.directory, name), name, settings);
   }
 
-  /** A client on no database: for creating, dropping and listing them. (A restore is refused: README.md.) */
+  /** A client on no database: for creating, dropping and listing them, and restoring. */
   async admin(): Promise<Client> {
     return this.client(this.instance.database(this.directory, null), "", {});
   }

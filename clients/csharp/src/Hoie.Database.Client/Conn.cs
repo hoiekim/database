@@ -391,6 +391,16 @@ public interface ITransport
     Task<byte[]> CallAsync(ReadOnlyMemory<byte> frame);
 
     /// <summary>
+    /// Begins a serial transaction on the connection (see
+    /// the client's <c>SerialAsync</c>), waiting up to
+    /// <paramref name="lockWait"/> for the write lock, and answers as
+    /// <see cref="CallAsync"/> does: the frame of an ok, or of the error
+    /// that stopped it. Null if the database behind the connection has no
+    /// serial transactions, as by default.
+    /// </summary>
+    Task<byte[]>? BeginSerialAsync(TimeSpan lockWait) => null;
+
+    /// <summary>
     /// Ends the connection: its transaction is rolled back and its named
     /// locks are let go of, as a server does when a socket closes.
     /// </summary>
@@ -430,6 +440,22 @@ internal sealed class Answered : Stream
         ObjectDisposedException.ThrowIf(_closed != 0, this);
         _pending = _transport.CallAsync(buffer.ToArray());
         return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Begins a serial transaction, whose answer is then read as a
+    /// request's: false, having asked nothing, if the transport has none.
+    /// </summary>
+    public bool BeginSerial(TimeSpan lockWait)
+    {
+        ObjectDisposedException.ThrowIf(_closed != 0, this);
+        Task<byte[]>? pending = _transport.BeginSerialAsync(lockWait);
+        if (pending is null)
+        {
+            return false;
+        }
+        _pending = pending;
+        return true;
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -826,6 +852,53 @@ internal sealed class Conn
                 throw error.Exception;
             }
             return response;
+        }
+    }
+
+    /// <summary>
+    /// Begins a serial transaction on the connection, as
+    /// <see cref="ITransport.BeginSerialAsync"/> does: false, having done
+    /// nothing, if the connection is a socket or its transport has none. An
+    /// error from the database is thrown and leaves the connection usable.
+    /// </summary>
+    public async Task<bool> BeginSerialAsync(TimeSpan lockWait, CancellationToken cancellationToken)
+    {
+        if (_stream is not Answered answered)
+        {
+            return false;
+        }
+        if (Broken)
+        {
+            throw _failure ?? DbException.Lost("an earlier request on this connection was abandoned before its answer was read");
+        }
+        Broken = true;
+        try
+        {
+            if (!answered.BeginSerial(lockWait))
+            {
+                Broken = false;
+                return false;
+            }
+        }
+        catch (Exception e) when (e is IOException or ObjectDisposedException)
+        {
+            throw Fail(DbException.Lost(e.Message));
+        }
+        Response response = await ReceiveAsync(null, cancellationToken).ConfigureAwait(false);
+        switch (response)
+        {
+            case Response.Ok:
+                Settle();
+                return true;
+            case Response.Error error:
+                Settle();
+                if (error.Exception.Code == ErrorCode.Unavailable)
+                {
+                    Gone = true;
+                }
+                throw error.Exception;
+            default:
+                throw Fail(DbException.Lost("the database answered with something other than the answer to the request"));
         }
     }
 

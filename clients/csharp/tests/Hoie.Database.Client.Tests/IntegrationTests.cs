@@ -674,6 +674,51 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         Assert.Equal(60, await BalanceAsync(db, 1));
     }
 
+    // Against a server SerialAsync is ExclusiveAsync; against a directory
+    // held in this process (DATABASE_TEST_EMBEDDED) it begins a serial
+    // transaction, and the same holds of it.
+    [Fact]
+    public async Task SerialRunsItsWorkOnceAloneAndGivesTheCallerItsOutcome()
+    {
+        var (_, db) = await AccountsAsync();
+        int runs = 0;
+        long seen = await db.SerialAsync(async tx =>
+        {
+            runs++;
+            long before = await BalanceAsync(tx, 1);
+            await tx.UpdateAsync(SetBalance(1, before - 30));
+            return before;
+        });
+        Assert.Equal((100L, 1), (seen, runs));
+        Assert.Equal(70, await BalanceAsync(db, 1));
+        // What the work throws is the caller's, and nothing of it is written.
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => db.SerialAsync(async tx =>
+        {
+            await tx.UpdateAsync(SetBalance(1, 0));
+            throw new InvalidOperationException("insufficient funds");
+        }));
+        Assert.Equal("insufficient funds", refused.Message);
+        Assert.Equal(70, await BalanceAsync(db, 1));
+        // A statement that fails fails the call, and the rest goes with it.
+        await CodeAsync(ErrorCode.UniqueViolation, () => db.SerialAsync(async tx =>
+        {
+            await tx.UpdateAsync(SetBalance(2, 0));
+            await tx.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 0));
+        }));
+        Assert.Equal(100, await BalanceAsync(db, 2));
+        // Work that ends the transaction itself: its rollback is kept, and what it throws given.
+        var byHand = await Assert.ThrowsAsync<InvalidOperationException>(() => db.SerialAsync(async tx =>
+        {
+            await tx.UpdateAsync(SetBalance(2, 0));
+            await tx.RollbackAsync();
+            throw new InvalidOperationException("rolled back by hand");
+        }));
+        Assert.Equal("rolled back by hand", byHand.Message);
+        Assert.Equal(100, await BalanceAsync(db, 2));
+        // The connection it ran on goes back to the pool holding nothing.
+        Assert.Equal(100, await db.ExclusiveAsync(tx => BalanceAsync(tx, 2)));
+    }
+
     [Fact]
     public async Task AFailedStatementEndsTheTransactionUnlessASavepointWasTaken()
     {

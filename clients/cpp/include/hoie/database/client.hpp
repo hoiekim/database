@@ -303,6 +303,36 @@ public:
     /// writer while it runs (see `begin`).
     template <class Work>
     auto exclusive(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
+    /// Runs `work(tx)`, once, in a transaction that is the database's only
+    /// writer while it runs, as `exclusive` does, but without first
+    /// waiting for the commits before it to reach the disk: for
+    /// transactions that queue for the same rows.
+    ///
+    /// An `exclusive` transaction shows `work` only what is on disk, so
+    /// each begins by waiting for the sync of the one before it, and a
+    /// queue of them moves at one sync apiece. Here `work` reads the
+    /// newest commit as it stands, which a crash in the next moment may
+    /// still take back, and nothing leaves this call until that cannot
+    /// happen: the value `work` returns, or what it throws, is given to
+    /// the caller only once every commit the transaction read is on disk,
+    /// and its own with them. The transactions then follow each other as
+    /// fast as they run and share the syncs.
+    ///
+    /// If that never comes to pass, because the disk fails first, the call
+    /// throws the disk's error whatever `work` did: what `work` made of a
+    /// commit that may never have been is nobody's to act on.
+    ///
+    /// The price is a rule for `work`: it must do nothing but talk to the
+    /// database through the transaction it is given. Whatever else it did
+    /// with what it read (a message sent, a line written) could be about a
+    /// commit that, after a crash, was never made. What it returns is safe
+    /// to act on, as with any other transaction.
+    ///
+    /// Only a database held in this process (hoie::database::Embedded) has
+    /// such transactions. Over a connection to a server this is
+    /// `exclusive`.
+    template <class Work>
+    auto serial(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
     /// The same for a transaction that only reads: `work` sees one moment
     /// of the database.
     template <class Work>
@@ -328,6 +358,9 @@ private:
     friend struct detail::Access;
     explicit Client(std::shared_ptr<detail::Pool> pool) : pool_(std::move(pool)) {}
     Transaction begin_kind(TxnKind kind);
+    /// A serial transaction, if the connection is one that has them (see
+    /// `serial`); none, having begun nothing, if not.
+    std::optional<Transaction> begin_serial();
     std::optional<LockGuard> lock_for(std::string_view name, std::int64_t wait_ms);
 
     std::shared_ptr<detail::Pool> pool_;
@@ -422,6 +455,43 @@ auto Client::exclusive(Work&& work) -> std::invoke_result_t<Work&, Transaction&>
     } else {
         Result value = work(tx);
         tx.commit();
+        return value;
+    }
+}
+
+template <class Work>
+auto Client::serial(Work&& work) -> std::invoke_result_t<Work&, Transaction&> {
+    using Result = std::invoke_result_t<Work&, Transaction&>;
+    std::optional<Transaction> tx = begin_serial();
+    if (!tx) {
+        return exclusive(std::forward<Work>(work));
+    }
+    // What the work throws is given once its rollback is on disk; a
+    // rollback that fails is thrown in its place, as the disk's error.
+    // Work that ended the transaction itself keeps what it did.
+    auto undo = [&tx]() {
+        if (!tx->ended()) {
+            tx->rollback();
+        }
+    };
+    if constexpr (std::is_void_v<Result>) {
+        try {
+            work(*tx);
+        } catch (...) {
+            undo();
+            throw;
+        }
+        tx->commit();
+    } else {
+        Result value = [&]() -> Result {
+            try {
+                return work(*tx);
+            } catch (...) {
+                undo();
+                throw;
+            }
+        }();
+        tx->commit();
         return value;
     }
 }

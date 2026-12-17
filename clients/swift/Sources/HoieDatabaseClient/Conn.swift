@@ -20,6 +20,19 @@ public protocol Transport: AnyObject {
     /// Ends the connection: its transaction is rolled back and its named
     /// locks are let go of, as a server does when a socket closes.
     func close()
+
+    /// Begins a serial transaction on the connection (see the client's
+    /// `serial`), waiting up to `lockWait` seconds for the write lock: the
+    /// frame that answers, as `call` gives it. Nil, as by default, if the
+    /// connection has no such transactions; the client's `serial` is then
+    /// `exclusive`.
+    func beginSerial(lockWait: Double, timeout: Double?) throws -> [UInt8]?
+}
+
+extension Transport {
+    public func beginSerial(lockWait: Double, timeout: Double?) throws -> [UInt8]? {
+        return nil
+    }
 }
 
 /// No answer came in time.
@@ -64,7 +77,21 @@ private final class Answered {
     }
 
     func send(_ frame: [UInt8], timeout: Double?) throws {
-        let more = try transport.call(frame, timeout: timeout)
+        take(try transport.call(frame, timeout: timeout))
+    }
+
+    /// Begins a serial transaction, its answer then read as a sent
+    /// frame's is; false, having done nothing, if the transport has none.
+    func beginSerial(lockWait: Double, timeout: Double?) throws -> Bool {
+        guard let more = try transport.beginSerial(lockWait: lockWait, timeout: timeout) else {
+            return false
+        }
+        take(more)
+        return true
+    }
+
+    /// Puts `more` after what was not read yet, to be read next.
+    private func take(_ more: [UInt8]) {
         if at >= answer.count {
             answer = more
             at = 0
@@ -277,6 +304,47 @@ final class Conn {
     /// server is thrown and leaves the connection usable.
     func call(_ request: Request) throws -> Response {
         return try exchange(request, deadline: monotonicSeconds() + patience)
+    }
+
+    /// Begins a serial transaction, waiting up to `lockWait` seconds for
+    /// the write lock, if the connection is a `Transport` that has them;
+    /// false, having done nothing, if not. An error from the database is
+    /// thrown and leaves the connection usable.
+    func beginSerial(lockWait: Double) throws -> Bool {
+        guard case .some(.transport(let answered)) = link else {
+            return false
+        }
+        if broken {
+            throw lost("an earlier request on this connection was abandoned before its answer was read")
+        }
+        broken = true
+        let until = monotonicSeconds() + patience
+        let begun: Bool
+        do {
+            begun = try answered.beginSerial(lockWait: lockWait, timeout: Swift.max(0.001, until - monotonicSeconds()))
+        } catch is TransportTimeout {
+            throw lost("no answer in time")
+        } catch let failure as DbError {
+            throw failure
+        } catch {
+            throw lost(String(describing: error))
+        }
+        guard begun else {
+            broken = false
+            return false
+        }
+        let response = try receive(deadline: until)
+        settle()
+        if case .error(let failure) = response {
+            if failure.code == .unavailable {
+                gone = true
+            }
+            throw failure
+        }
+        guard case .ok = response else {
+            throw lost("unexpected answer to the beginning of a serial transaction")
+        }
+        return true
     }
 }
 

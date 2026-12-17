@@ -7,10 +7,13 @@
 // What is said each way, one message an object:
 //
 //   page → worker                             worker → page
-//   { id, op: "open", path, storage, module } { id, value: null } or { id, error }
+//   { id, op: "open", path, storage,          { id, value: null } or { id, error }
+//     module, settings }
 //   { id, op: "database", name }              { id, value: database }  (name null: no database)
 //   { id, op: "connect", database }           { id, value: connection }
 //   { id, op: "call", connection, frame }     { id, value: answer }
+//   { id, op: "serial", connection,           { id, value: answer }
+//     lockWaitMs }
 //   { op: "disconnect", connection }
 //   { op: "release", database }
 //   { op: "free", database }
@@ -25,6 +28,7 @@ import type { Transport } from "@hoie/database-client";
 
 import { type Compiled, Instance, MOUNTED, compile } from "./module.js";
 import { type DirectoryHandle, OpfsStore } from "./opfs.js";
+import { type Read, readSettings } from "./settings.js";
 import { MemoryStore, type Store, Tree } from "./tree.js";
 import { Wasi } from "./wasi.js";
 
@@ -191,7 +195,11 @@ export function serve(port: Port, host: Host = browser): void {
         try {
           const module: Compiled = await compile(await host.module(typeof message.module === "string" ? message.module : null));
           instance = await Instance.of(module, new Wasi(tree, { mount: MOUNTED }));
-          directory = instance.open();
+          // Read again, the page's being another's: with no archive, which
+          // the worker has no directory for.
+          const settings: Read = readSettings((message.settings ?? {}) as Record<string, unknown>);
+          if (settings.archive !== null) throw new Error("a browser has no directory for an archive");
+          directory = instance.open(settings);
         } catch (e) {
           instance = null;
           await letGo();
@@ -214,6 +222,14 @@ export function serve(port: Port, host: Host = browser): void {
         await reserve();
         const answered = await transport.call(message.frame as Uint8Array);
         // Made again for the next request, while there is time.
+        void reserve();
+        return answered;
+      }
+      case "serial": {
+        const transport = connections.get(Number(message.connection));
+        if (transport === undefined) throw new Error("the connection was closed");
+        await reserve();
+        const answered = await transport.beginSerial!(Number(message.lockWaitMs));
         void reserve();
         return answered;
       }

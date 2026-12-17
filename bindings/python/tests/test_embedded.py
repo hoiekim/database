@@ -16,7 +16,8 @@ import unittest
 from typing import Any, List
 
 import hoie_database
-from hoie_database import Client, ColumnDef, DbError, ErrorCode, Insert, Query, TableDef, Type, Update
+from hoie_database import Client, ColumnDef, Config, DbError, ErrorCode, Insert, Query, TableDef, Type, Update, col
+from hoie_database import _native
 
 
 def accounts() -> TableDef:
@@ -25,6 +26,13 @@ def accounts() -> TableDef:
 
 def balances(db: Client) -> List[Any]:
     return db.query(Query.table("accounts")).column("balance")
+
+
+def number_before(report: str, line: str, after: str) -> int:
+    """The number in ``report`` right before ``after``, on the line that
+    begins with ``line``."""
+    found = next(l for l in report.split("\n") if l.startswith(line))
+    return int(found[: found.index(after)].strip().replace(",", " ").split()[-1])
 
 
 class Directory(unittest.TestCase):
@@ -118,6 +126,146 @@ class Directory(unittest.TestCase):
             self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("accounts"))
             # Asked for again, it is a new one.
             self.assertEqual(here.database("shop").describe(), [])
+
+
+class Settings(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="hoie-database-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_a_directory_is_opened_as_its_settings_say(self) -> None:
+        for cache_mb, sync in [(3, False), (5, True)]:
+            archive = os.path.join(self.dir, f"archive-{sync}")
+            with hoie_database.open(os.path.join(self.dir, f"data-{sync}"), cache_mb=cache_mb, sync=sync, lock_wait=0.2, archive=archive) as here:
+                db = here.database("shop")
+                db.create_table(accounts())
+                before = number_before(db.admin.stats(), "database shop:", "syncs of the log")
+                for id in range(1, 6):
+                    db.insert(Insert.into("accounts").set("id", id).set("balance", 0))
+                report = db.admin.stats()
+                self.assertEqual(number_before(report, "cache:", "pages"), cache_mb * 2**20 // 8192, report)
+                # Each of the five commits is synced, or none is.
+                synced = number_before(report, "database shop:", "syncs of the log") - before
+                self.assertTrue(synced >= 5 if sync else synced == 0, f"{synced} syncs of the log for five commits, with sync {sync}")
+                self.assertTrue(any(line.startswith("archive of shop:") for line in report.split("\n")), report)
+                # A write waits for the write lock as long as the directory says.
+                tx = db.begin()
+                tx.update(Update.table("accounts").key([1]).set("balance", 1))
+                with self.assertRaises(DbError) as waited:
+                    here.database("shop").insert(Insert.into("accounts").set("id", 9).set("balance", 0))
+                self.assertEqual(waited.exception.code, ErrorCode.LOCK_TIMEOUT)
+                self.assertIn("waited 200ms for the write lock", waited.exception.message)
+                tx.rollback()
+            self.assertTrue(os.listdir(archive), f"nothing was archived in {archive}")
+        # Unless given, or given as None, each setting is a server's.
+        with hoie_database.open(os.path.join(self.dir, "data"), cache_mb=None) as here:
+            self.assertEqual(number_before(here.admin().admin.stats(), "cache:", "pages"), 32 * 2**20 // 8192)
+
+    def test_a_directory_logs_its_slow_statements_and_plans_its_queries_as_its_settings_say(self) -> None:
+        def read(plan: bool, slow: bool) -> str:
+            path = tempfile.mkdtemp(dir=self.dir)
+            program = f"""import hoie_database
+from hoie_database import *
+with hoie_database.open({path!r}, plan={plan!r}, slow_statement={0 if slow else None!r}) as here:
+    db = here.database("shop")
+    db.create_table(TableDef("items").column(ColumnDef("id", Type.INT)).primary_key(["id"]))
+    for id in range(1, 11):
+        db.insert(Insert.into("items").set("id", id))
+    db.query(Query.table("items").filter(col("id").eq(3)))
+"""
+            done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stderr
+
+        def query(log: str) -> str:
+            lines = [line for line in log.split("\n") if line.startswith("database: slow:") and "query" in line]
+            self.assertTrue(lines, f"no slow query in {log}")
+            return lines[0]
+
+        # Planned, the query reads the one row its key names; not, the whole table.
+        self.assertRegex(query(read(True, True)), r"read 0 index entries and 1 rows; chose ")
+        self.assertRegex(query(read(False, True)), r"read 0 index entries and 10 rows$")
+        self.assertNotIn("database: slow:", read(True, False))
+
+    def test_settings_that_cannot_be_are_refused_before_anything_is_opened(self) -> None:
+        path = os.path.join(self.dir, "data")
+        for settings, why in [
+            (dict(cache_mb=-1), "cache_mb"),
+            (dict(cache_mb=1.5), "cache_mb"),
+            (dict(cache_mb=True), "cache_mb"),
+            (dict(lock_wait=float("nan")), "lock_wait"),
+            (dict(slow_statement=-1), "slow_statement"),
+            (dict(sync="off"), "sync"),
+            (dict(plan=1), "plan"),
+            (dict(archive=""), "archive"),
+            (dict(archive_keep=36_500 * 86_400 + 1), "36500 days"),
+        ]:
+            with self.assertRaises(DbError) as refused:
+                hoie_database.open(path, **settings)  # type: ignore[arg-type]
+            self.assertEqual(refused.exception.code, ErrorCode.INVALID_REQUEST)
+            self.assertIn(why, refused.exception.message)
+        # One that is not a setting at all is refused as Python refuses it.
+        with self.assertRaises(TypeError):
+            hoie_database.open(path, cache=3)  # type: ignore[call-arg]
+        self.assertFalse(os.path.exists(path), "a directory was made for settings that were refused")
+
+
+class Serial(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp(prefix="hoie-database-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def test_serial_begins_a_serial_transaction_on_the_directory_s_connection(self) -> None:
+        directory = _native.open(os.path.join(self.dir, "native"))
+        self.addCleanup(directory.close)
+        shop = directory.database("shop")
+        begun: List[int] = []
+
+        class Counted:
+            """A connection of the directory that counts the serial
+            transactions it begins."""
+
+            def __init__(self) -> None:
+                self.connection = shop.connect()
+
+            def call(self, frame: bytes, timeout: Any) -> bytes:
+                return self.connection.call(frame, timeout)
+
+            def begin_serial(self, lock_wait_ms: int, timeout: Any) -> bytes:
+                begun.append(lock_wait_ms)
+                return self.connection.begin_serial(lock_wait_ms, timeout)
+
+            def close(self) -> None:
+                self.connection.close()
+
+        config = Config("", 0, "shop")
+        config.lock_wait = 7
+        db = Client.connect(config, Counted)
+        self.addCleanup(db.close)
+        db.create_table(accounts())
+        db.insert(Insert.into("accounts").set("id", 1).set("balance", 100))
+
+        def withdraw(tx: Any) -> int:
+            seen: int = tx.get("accounts", [1])["balance"]
+            tx.update(Update.table("accounts").key([1]).set("balance", col("balance") - 30))
+            return seen
+
+        self.assertEqual((db.serial(withdraw), begun), (100, [7000]))
+        self.assertEqual(balances(db), [70])
+
+        def refuse(tx: Any) -> None:
+            tx.update(Update.table("accounts").key([1]).set("balance", 0))
+            raise RuntimeError("insufficient funds")
+
+        with self.assertRaisesRegex(RuntimeError, "insufficient funds"):
+            db.serial(refuse)
+        self.assertEqual((balances(db), len(begun)), ([70], 2))
+
+        # A client of ``Embedded`` does the same.
+        with hoie_database.open(os.path.join(self.dir, "data")) as here:
+            held = here.database("shop")
+            held.create_table(accounts())
+            self.assertEqual(held.serial(lambda tx: tx.insert(Insert.into("accounts").set("id", 1).set("balance", 1)).affected), 1)
 
 
 if __name__ == "__main__":

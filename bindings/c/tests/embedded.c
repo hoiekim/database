@@ -59,6 +59,30 @@ static const uint8_t LIST_DATABASES[] = {
 static const uint8_t OK[] = {0x01, 0x00, 0x00, 0x00, 0x01};
 static const uint8_t NAMES_D[] = {0x04, 0x00, 0x00, 0x00, 0x07, 0x01, 0x01, 0x64};
 
+/* "request.hello": a greeting of protocol version 10, on the database
+   "shop", with the password "pw" and the client name "test". */
+static const uint8_t HELLO_SHOP[] = {
+    0x13, 0x00, 0x00, 0x00, /* 19 bytes follow */
+    0x00, 0x01, 0x0a, 0x00, 0x00, 0x00, 0x04, 0x73, 0x68, 0x6f, 0x70, 0x02, 0x70, 0x77, 0x04, 0x74, 0x65, 0x73, 0x74,
+};
+
+/* "request.admin.stats". */
+static const uint8_t STATS[] = {0x03, 0x00, 0x00, 0x00, 0x00, 0x12, 0x07};
+
+/* "request.commit" and "request.rollback", with a statement timeout of
+   1500 ms. */
+static const uint8_t COMMIT[] = {0x03, 0x00, 0x00, 0x00, 0xdc, 0x0b, 0x04};
+static const uint8_t ROLLBACK[] = {0x03, 0x00, 0x00, 0x00, 0xdc, 0x0b, 0x05};
+
+/* Whether the `len` bytes at `bytes` hold `text`. */
+static int holds(const uint8_t *bytes, size_t len, const char *text) {
+    size_t n = strlen(text);
+    for (size_t i = 0; i + n <= len; i++) {
+        if (memcmp(bytes + i, text, n) == 0) return 1;
+    }
+    return 0;
+}
+
 /* Removes one entry of the test's directory, its contents first. */
 static int remove_entry(const char *path, const struct stat *status, int kind, struct FTW *walk) {
     (void)status;
@@ -87,6 +111,88 @@ static void exchange(const HoieDbConnection *connection, const uint8_t *frame, s
     CHECK(answer_len == expected_len);
     CHECK(memcmp(answer, expected, expected_len) == 0);
     hoie_db_bytes_free(answer, answer_len);
+}
+
+/* A directory opened with settings, and a serial transaction begun on a
+   connection of it. */
+static void settings_and_serial(const char *dir) {
+    /* A server's defaults, until changed. */
+    HoieDbSettings settings;
+    memset(&settings, 0xff, sizeof settings);
+    hoie_db_settings_default(&settings);
+    CHECK(settings.size == sizeof settings);
+    CHECK(settings.cache_mb == 32 && settings.sync != 0 && settings.lock_wait_ms == 30000 && settings.slow_ms < 0);
+    CHECK(settings.plan != 0 && settings.archive == NULL);
+    CHECK(settings.archive_every_ms == 60000 && settings.archive_keep_ms == 7ull * 24 * 3600 * 1000);
+
+    char path[512];
+    char archive[512];
+    snprintf(path, sizeof path, "%s/set", dir);
+    snprintf(archive, sizeof archive, "%s/archive", dir);
+    char *error = NULL;
+
+    /* Settings that cannot be are refused, and nothing is opened. */
+    HoieDbSettings refused = settings;
+    refused.archive_keep_ms = 36500ull * 24 * 3600 * 1000 + 1;
+    CHECK(hoie_db_open_with(path, &refused, &error) == NULL);
+    CHECK(error != NULL && strstr(error, "36500 days") != NULL);
+    hoie_db_string_free(error);
+    refused = settings;
+    refused.size = sizeof refused - 1;
+    error = NULL;
+    CHECK(hoie_db_open_with(path, &refused, &error) == NULL);
+    CHECK(error != NULL);
+    hoie_db_string_free(error);
+    CHECK(access(path, F_OK) != 0);
+
+    settings.cache_mb = 3;
+    settings.archive = archive;
+    error = NULL;
+    HoieDbDirectory *directory = hoie_db_open_with(path, &settings, &error);
+    CHECK(directory != NULL);
+    CHECK(error == NULL);
+
+    HoieDbDatabase *shop = hoie_db_database(directory, "shop", &error);
+    CHECK(shop != NULL);
+    HoieDbConnection *connection = hoie_db_connect(shop);
+    uint8_t *answer;
+    size_t answer_len;
+    CHECK(call(connection, HELLO_SHOP, sizeof HELLO_SHOP, &answer, &answer_len, &error) == HOIE_DB_OK);
+    hoie_db_bytes_free(answer, answer_len);
+
+    /* The page cache is 3 MB, of 8 KB pages, and the database keeps an
+       archive. */
+    CHECK(call(connection, STATS, sizeof STATS, &answer, &answer_len, &error) == HOIE_DB_OK);
+    CHECK(holds(answer, answer_len, " of 384 pages"));
+    CHECK(holds(answer, answer_len, "archive of shop:"));
+    hoie_db_bytes_free(answer, answer_len);
+
+    /* A serial transaction begun, rolled back, begun again and committed;
+       one is not begun inside another. */
+    CHECK(hoie_db_begin_serial(connection, 1000, 10000, &answer, &answer_len, &error) == HOIE_DB_OK);
+    CHECK(answer_len == sizeof OK && memcmp(answer, OK, sizeof OK) == 0);
+    hoie_db_bytes_free(answer, answer_len);
+    exchange(connection, ROLLBACK, sizeof ROLLBACK, OK, sizeof OK);
+    CHECK(hoie_db_begin_serial(connection, 1000, 10000, &answer, &answer_len, &error) == HOIE_DB_OK);
+    CHECK(answer_len == sizeof OK && memcmp(answer, OK, sizeof OK) == 0);
+    hoie_db_bytes_free(answer, answer_len);
+    CHECK(hoie_db_begin_serial(connection, 1000, 10000, &answer, &answer_len, &error) == HOIE_DB_OK);
+    CHECK(answer_len > 4 && answer[4] == 0x0a); /* the frame of an error */
+    hoie_db_bytes_free(answer, answer_len);
+    exchange(connection, COMMIT, sizeof COMMIT, OK, sizeof OK);
+
+    hoie_db_connection_free(connection);
+    hoie_db_database_free(shop);
+    uint8_t code = 0;
+    CHECK(hoie_db_close(directory, &code, NULL) == HOIE_DB_OK);
+    hoie_db_directory_free(directory);
+    CHECK(access(archive, F_OK) == 0);
+
+    /* NULL settings are a server's defaults. */
+    directory = hoie_db_open_with(path, NULL, &error);
+    CHECK(directory != NULL);
+    CHECK(hoie_db_close(directory, &code, NULL) == HOIE_DB_OK);
+    hoie_db_directory_free(directory);
 }
 
 int main(void) {
@@ -163,6 +269,8 @@ int main(void) {
     hoie_db_database_free(admin);
     CHECK(hoie_db_close(directory, &code, NULL) == HOIE_DB_OK);
     hoie_db_directory_free(directory);
+
+    settings_and_serial(dir);
 
     CHECK(nftw(dir, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     printf("%d checks held\n", checks);

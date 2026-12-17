@@ -521,6 +521,63 @@ export class Client extends Db {
     return value;
   }
 
+  /**
+   * Runs `work(tx)`, once, in a transaction that is the database's only
+   * writer while it runs, as `exclusive` does, but without first waiting
+   * for the commits before it to reach the disk: for transactions that
+   * queue for the same rows.
+   *
+   * An `exclusive` transaction shows `work` only what is on disk, so each
+   * begins by waiting for the sync of the one before it, and a queue of
+   * them moves at one sync apiece. Here `work` reads the newest commit as
+   * it stands, which a crash in the next moment may still take back, and
+   * nothing leaves this call until that cannot happen: the value `work`
+   * resolves with, or what it throws, is given to the caller only once
+   * every commit the transaction read is on disk, and its own with them.
+   * The transactions then follow each other as fast as they run and share
+   * the syncs. If that never comes to pass, because the disk fails first,
+   * the call fails with the disk's error whatever `work` did.
+   *
+   * The price is a rule for `work`: it must do nothing but talk to the
+   * database through the transaction it is given, since whatever else it
+   * did with what it read could be about a commit that, after a crash,
+   * was never made. What the call returns is safe to act on.
+   *
+   * Only a database held in this process (the package `@hoie/database`)
+   * has such transactions. Over a connection to a server this is
+   * `exclusive`.
+   */
+  async serial<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
+    const lease = await this.pool.acquire();
+    let begun: boolean;
+    try {
+      begun = await lease.conn.beginSerial(Math.trunc(this.config.lockWait * 1000));
+    } catch (e) {
+      lease.release();
+      throw e;
+    }
+    if (!begun) {
+      lease.release();
+      return this.exclusive(work);
+    }
+    lease.held = true;
+    const tx = new Transaction(lease);
+    let value: T;
+    try {
+      value = await work(tx);
+    } catch (e) {
+      // What `work` threw may rest on what it read, so it is the caller's
+      // only once that is on disk, which is what the rollback waits for.
+      // If the wait fails (the disk did), the caller is told that, and
+      // not what `work` made of a commit that may never have been. A
+      // transaction `work` ended itself has waited already.
+      if (!tx.ended) await tx.rollback();
+      throw e;
+    }
+    await tx.commit();
+    return value;
+  }
+
   /** The same for a transaction that only reads: `work` sees one moment of the database. */
   async read<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
     const tx = await this.beginRead();

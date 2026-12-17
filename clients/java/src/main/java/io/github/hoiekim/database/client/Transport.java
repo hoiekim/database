@@ -23,6 +23,21 @@ public interface Transport {
     byte[] call(byte[] frame, Duration timeout) throws IOException;
 
     /**
+     * Begins a serial transaction on the connection (see
+     * {@link Client#serial}), waiting up to {@code lockWait} for the write
+     * lock, and answers as {@link #call} does: the frame of an ok, or of the
+     * error that stopped it. Null if the database behind the connection has
+     * no serial transactions, as by default.
+     *
+     * @param timeout how long to wait for the answer; null for no limit
+     * @throws java.net.SocketTimeoutException as {@link #call} does
+     * @throws IOException if the connection is lost
+     */
+    default byte[] beginSerial(Duration lockWait, Duration timeout) throws IOException {
+        return null;
+    }
+
+    /**
      * Ends the connection: its transaction is rolled back and its named
      * locks are let go of, as a server does when a socket closes.
      */

@@ -4,6 +4,11 @@
 //     HoieDatabaseElsewhere <path> insert   writes a row, then ends without closing
 //     HoieDatabaseElsewhere <path> open     opens the directory and closes it
 //     HoieDatabaseElsewhere <path> list     prints the databases, joined by commas
+//     HoieDatabaseElsewhere <path> planned|unplanned|quiet
+//                                           makes ten rows and queries one of them by its key,
+//                                           the first two with every statement logged as slow
+//                                           and the query planned or not, the third with
+//                                           nothing logged
 //
 // A failure is written to standard error, and the process ends with 1.
 
@@ -17,7 +22,7 @@ func fail(_ message: String) -> Never {
 
 let arguments = CommandLine.arguments
 if arguments.count != 3 {
-    fail("usage: HoieDatabaseElsewhere <path> insert|open|list")
+    fail("usage: HoieDatabaseElsewhere <path> insert|open|list|planned|unplanned|quiet")
 }
 let path = arguments[1]
 
@@ -36,6 +41,16 @@ do {
     case "list":
         let here = try Embedded.open(path)
         print(try here.admin().admin.listDatabases().joined(separator: ","))
+        try here.close()
+    case "planned", "unplanned", "quiet":
+        let command = arguments[2]
+        let here = try Embedded.open(path, slowStatement: command == "quiet" ? nil : 0, plan: command != "unplanned")
+        let db = try here.database("shop")
+        try db.createTable(TableDef("items").column(ColumnDef("id", .int)).primaryKey(["id"]))
+        for id in 1...10 {
+            _ = try db.insert(Insert.into("items").set("id", id))
+        }
+        _ = try db.query(Query.table("items").filter(col("id").eq(3)))
         try here.close()
     default:
         fail("unknown command \(arguments[2])")

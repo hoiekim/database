@@ -663,6 +663,52 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual(both, [60, 100]);
   });
 
+  // Against a server `serial` is `exclusive`; against a directory held in
+  // this process (DATABASE_TEST_EMBEDDED) it begins a serial transaction,
+  // and the same holds of it.
+  test("serial runs its work once, alone, and gives the caller its outcome", async () => {
+    const [, db] = await accounts();
+    let runs = 0;
+    const seen = await db.serial(async (tx) => {
+      runs++;
+      const seen = await balance(tx, 1);
+      await tx.update(setBalance(1, seen - 30));
+      return seen;
+    });
+    assert.deepEqual([seen, runs], [100, 1]);
+    assert.equal(await balance(db, 1), 70);
+    // What `work` throws is the caller's, and nothing of it is written.
+    await assert.rejects(
+      db.serial(async (tx) => {
+        await tx.update(setBalance(1, 0));
+        throw new Error("insufficient funds");
+      }),
+      /insufficient funds/,
+    );
+    assert.equal(await balance(db, 1), 70);
+    // A statement that fails fails the call, and the rest goes with it.
+    await code(
+      ErrorCode.UniqueViolation,
+      db.serial(async (tx) => {
+        await tx.update(setBalance(2, 0));
+        await tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0));
+      }),
+    );
+    assert.equal(await balance(db, 2), 100);
+    // Work that ends the transaction itself: its rollback is kept, and its error given.
+    await assert.rejects(
+      db.serial(async (tx) => {
+        await tx.update(setBalance(2, 0));
+        await tx.rollback();
+        throw new Error("rolled back by hand");
+      }),
+      /rolled back by hand/,
+    );
+    assert.equal(await balance(db, 2), 100);
+    // The connection it ran on goes back to the pool holding nothing.
+    assert.equal(await db.exclusive((tx) => balance(tx, 2)), 100);
+  });
+
   test("a failed statement ends the transaction unless a savepoint was taken", async () => {
     const [, db] = await accounts();
     let tx = await db.begin();

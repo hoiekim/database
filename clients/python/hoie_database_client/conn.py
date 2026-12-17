@@ -258,6 +258,13 @@ class Transport(Protocol):
         named locks are let go of, as a server does when a socket closes."""
         ...
 
+    # A transport may also have ``begin_serial(lock_wait_ms, timeout)``,
+    # which begins a serial transaction (``Client.serial``), waiting up to
+    # ``lock_wait_ms`` for the write lock, and is answered as a request
+    # that began it would be: with the frame of ``ok`` or of the error. A
+    # transport without it has no such transactions, and ``serial`` is
+    # ``exclusive`` there.
+
 
 #: Opens a ``Transport`` for each connection a client makes, in place of
 #: a socket to a server.
@@ -283,6 +290,19 @@ class _Answered:
         except TimeoutError:
             raise socket.timeout("no answer in time") from None
         self._answer = memoryview(self._answer.tobytes() + answer if self._answer else answer)
+
+    def begin_serial(self, lock_wait_ms: int) -> bool:
+        """Begins a serial transaction, its answer read as a sent
+        request's is, if the transport can: see ``Transport``."""
+        begin = getattr(self._transport, "begin_serial", None)
+        if begin is None:
+            return False
+        try:
+            answer = begin(lock_wait_ms, self._timeout)
+        except TimeoutError:
+            raise socket.timeout("no answer in time") from None
+        self._answer = memoryview(self._answer.tobytes() + answer if self._answer else answer)
+        return True
 
     def recv(self, n: int) -> bytes:
         out, self._answer = self._answer[:n].tobytes(), self._answer[n:]
@@ -404,6 +424,35 @@ class Conn:
             raise _lost("the request could not be sent in time") from None
         except OSError as e:
             raise _lost(e) from None
+
+    def begin_serial(self, lock_wait_ms: int) -> bool:
+        """Begins a serial transaction (``Client.serial``) if the
+        connection is one that can: to a database held in this process,
+        over a ``Transport`` with ``begin_serial``. Returns whether it did;
+        an error that refused it is raised, and leaves the connection
+        usable."""
+        if not isinstance(self.sock, _Answered) or getattr(self.sock._transport, "begin_serial", None) is None:
+            return False
+        if self.broken:
+            raise _lost("an earlier request on this connection was abandoned before its answer was read")
+        self.broken = True
+        deadline = time.monotonic() + self.patience
+        self.sock.settimeout(min(deadline - time.monotonic(), _LONGEST_WAIT))
+        try:
+            self.sock.begin_serial(lock_wait_ms)
+        except socket.timeout:
+            raise _lost("no answer in time") from None
+        except OSError as e:
+            raise _lost(e) from None
+        response = self.receive(deadline)
+        self.settle()
+        if response.kind == codec.R_ERROR:
+            if response.value.code == ErrorCode.UNAVAILABLE:
+                self.gone = True
+            raise response.value
+        if response.kind != codec.R_OK:
+            raise _lost("unexpected answer to the beginning of a serial transaction")
+        return True
 
     def receive(self, deadline: Optional[float] = None) -> ast.Response:
         """Reads one frame. The connection stays marked broken until the

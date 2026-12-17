@@ -12,6 +12,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Hoie.Database.Client;
@@ -31,6 +32,123 @@ public sealed record Settings
     public TimeSpan? StatementTimeout { get; init; }
 
     public TimeSpan? LockWait { get; init; }
+}
+
+/// <summary>
+/// How <see cref="Embedded.OpenAsync(string, DirectorySettings, CancellationToken)"/>
+/// opens a directory: a server's settings (docs/OPERATIONS.md in the
+/// repository). What is left null is a server's default.
+/// </summary>
+public sealed record DirectorySettings
+{
+    /// <summary>The longest an archive keeps commits for, short of for ever.</summary>
+    public static readonly TimeSpan LongestArchiveKeep = TimeSpan.FromDays(36_500);
+
+    /// <summary>Memory for cached pages, shared by every database, in MB (DATABASE_CACHE_MB): 32.</summary>
+    public ulong? CacheMb { get; init; }
+
+    /// <summary>
+    /// Whether a commit waits for the disk: true. False is for tests: a
+    /// crash can then lose the last moments of commits, never corrupt them.
+    /// </summary>
+    public bool? Sync { get; init; }
+
+    /// <summary>
+    /// How long a write that is not in a transaction waits for the
+    /// database's write lock: 30 seconds. A client's own
+    /// <see cref="Settings.LockWait"/> is how long its transactions wait.
+    /// </summary>
+    public TimeSpan? LockWait { get; init; }
+
+    /// <summary>
+    /// A statement that takes this long or longer is written to the
+    /// process's standard error, with what it read (DATABASE_SLOW_MS).
+    /// Null writes none.
+    /// </summary>
+    public TimeSpan? SlowStatement { get; init; }
+
+    /// <summary>
+    /// Whether a query that names no way in has one chosen for it
+    /// (DATABASE_PLAN): true. False: it reads its whole table.
+    /// </summary>
+    public bool? Plan { get; init; }
+
+    /// <summary>
+    /// A directory to keep the log in beyond its checkpoints, so that a
+    /// database can be restored as it stood at a moment (DATABASE_ARCHIVE).
+    /// Null keeps none.
+    /// </summary>
+    public string? Archive { get; init; }
+
+    /// <summary>
+    /// With an archive: the longest a commit waits before its log file is
+    /// copied there (DATABASE_ARCHIVE_SECONDS): 60 seconds; zero leaves it
+    /// to the ordinary checkpoints.
+    /// </summary>
+    public TimeSpan? ArchiveEvery { get; init; }
+
+    /// <summary>
+    /// With an archive: how far back it restores to (DATABASE_ARCHIVE_DAYS):
+    /// 7 days; zero keeps everything, for ever. At most
+    /// <see cref="LongestArchiveKeep"/>.
+    /// </summary>
+    public TimeSpan? ArchiveKeep { get; init; }
+
+    private static ulong Millis(TimeSpan time, string name)
+    {
+        if (time < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(name, time, $"invalid setting of the directory: {name} is a negative time");
+        }
+        return (ulong)(time.Ticks / TimeSpan.TicksPerMillisecond);
+    }
+
+    /// <summary>These settings as the library takes them, but for the archive's path, which the caller gives it.</summary>
+    internal OpenSettings Native()
+    {
+        global::Hoie.Database.Native.SettingsDefault(out OpenSettings native);
+        if (CacheMb is ulong cacheMb)
+        {
+            if (cacheMb > (ulong)nuint.MaxValue >> 20)
+            {
+                throw new ArgumentOutOfRangeException(nameof(CacheMb), cacheMb, $"invalid setting of the directory: a page cache of {cacheMb} MB is more than this machine can address");
+            }
+            native.CacheMb = cacheMb;
+        }
+        if (Sync is bool sync)
+        {
+            native.Sync = sync ? 1 : 0;
+        }
+        if (LockWait is TimeSpan lockWait)
+        {
+            native.LockWaitMs = Millis(lockWait, nameof(LockWait));
+        }
+        if (SlowStatement is TimeSpan slow)
+        {
+            native.SlowMs = (long)Math.Min(Millis(slow, nameof(SlowStatement)), long.MaxValue);
+        }
+        if (Plan is bool plan)
+        {
+            native.Plan = plan ? 1 : 0;
+        }
+        if (Archive is { } archive && (archive.Length == 0 || archive.Contains('\0', StringComparison.Ordinal)))
+        {
+            throw new ArgumentException("invalid setting of the directory: the archive is not the path of a directory", nameof(Archive));
+        }
+        if (ArchiveEvery is TimeSpan every)
+        {
+            native.ArchiveEveryMs = Millis(every, nameof(ArchiveEvery));
+        }
+        if (ArchiveKeep is TimeSpan keep)
+        {
+            if (keep > LongestArchiveKeep)
+            {
+                throw new ArgumentOutOfRangeException(nameof(ArchiveKeep), keep, "invalid setting of the directory: an archive keeps commits for at most 36500 days, or for ever (zero)");
+            }
+            native.ArchiveKeepMs = Millis(keep, nameof(ArchiveKeep));
+        }
+        return native;
+    }
 }
 
 /// <summary>The databases of one data directory, open in this process.</summary>
@@ -54,23 +172,44 @@ public sealed class Embedded : IAsyncDisposable
     /// A path with a zero byte in it is an <see cref="ArgumentException"/>:
     /// the library would read only what comes before it.
     /// </summary>
-    public static async Task<Embedded> OpenAsync(string path, CancellationToken cancellationToken = default)
+    public static Task<Embedded> OpenAsync(string path, CancellationToken cancellationToken = default) =>
+        OpenAsync(path, new DirectorySettings(), cancellationToken);
+
+    /// <summary>
+    /// The same, with <paramref name="settings"/>: the page cache, sync, the
+    /// lock wait, the slow-statement log, the planner and the archive, as a
+    /// server takes them from its environment. Settings that cannot be,
+    /// such as a negative time, are an <see cref="ArgumentException"/>, and
+    /// nothing is opened.
+    /// </summary>
+    public static async Task<Embedded> OpenAsync(string path, DirectorySettings settings, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(settings);
         if (path.Contains('\0', StringComparison.Ordinal))
         {
             throw new ArgumentException("a path with a zero byte in it", nameof(path));
         }
+        OpenSettings native = settings.Native();
         DirectoryHandle directory = await Task.Run(
             () =>
             {
-                DirectoryHandle opened = Native.Open(path, out IntPtr error);
-                if (opened.IsInvalid)
+                IntPtr archive = settings.Archive is null ? IntPtr.Zero : Marshal.StringToCoTaskMemUTF8(settings.Archive);
+                try
                 {
-                    opened.Dispose();
-                    throw new IOException(Native.Message(error, $"{path} could not be opened"));
+                    native.Archive = archive;
+                    DirectoryHandle opened = Native.OpenWith(path, native, out IntPtr error);
+                    if (opened.IsInvalid)
+                    {
+                        opened.Dispose();
+                        throw new IOException(Native.Message(error, $"{path} could not be opened"));
+                    }
+                    return opened;
                 }
-                return opened;
+                finally
+                {
+                    Marshal.FreeCoTaskMem(archive);
+                }
             },
             cancellationToken).ConfigureAwait(false);
         return new Embedded(directory);
@@ -206,7 +345,7 @@ public sealed class Embedded : IAsyncDisposable
     }
 
     /// <summary>One connection of the directory, in place of a socket.</summary>
-    private sealed class Transport : ITransport
+    internal sealed class Transport : ITransport
     {
         private readonly ConnectionHandle _connection;
         private int _closed;
@@ -214,6 +353,8 @@ public sealed class Embedded : IAsyncDisposable
         public Transport(ConnectionHandle connection) => _connection = connection;
 
         public Task<byte[]> CallAsync(ReadOnlyMemory<byte> frame) => Task.Run(() => Call(frame));
+
+        public Task<byte[]>? BeginSerialAsync(TimeSpan lockWait) => Task.Run(() => BeginSerial(lockWait));
 
         private unsafe byte[] Call(ReadOnlyMemory<byte> frame)
         {
@@ -232,6 +373,30 @@ public sealed class Embedded : IAsyncDisposable
             {
                 throw new IOException("the connection was closed");
             }
+            return Answer(status, answer, length, error);
+        }
+
+        private byte[] BeginSerial(TimeSpan lockWait)
+        {
+            int status;
+            IntPtr answer;
+            nuint length;
+            IntPtr error;
+            ulong lockWaitMs = lockWait <= TimeSpan.Zero ? 0 : (ulong)(lockWait.Ticks / TimeSpan.TicksPerMillisecond);
+            try
+            {
+                status = Native.BeginSerial(_connection, lockWaitMs, 0, out answer, out length, out error);
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new IOException("the connection was closed");
+            }
+            return Answer(status, answer, length, error);
+        }
+
+        /// <summary>What a call of the library gave: its answer, freed, or the connection's end.</summary>
+        private static unsafe byte[] Answer(int status, IntPtr answer, nuint length, IntPtr error)
+        {
             if (status != Native.Ok)
             {
                 throw new IOException(Native.Message(error, "the connection ended"));

@@ -20,9 +20,10 @@ a server and what is not.
 
 from __future__ import annotations
 
+import os
 import threading
 import weakref
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 
 from hoie_database_client import *
 from hoie_database_client import Client, Config, DbError, ErrorCode
@@ -35,12 +36,91 @@ from . import _native
 __all__ = ["Embedded", *_client_names]
 
 
-def open(path: str) -> "Embedded":
+#: The longest an archive keeps commits for, short of for ever, in days.
+_ARCHIVE_KEEP_DAYS = 36_500
+
+
+def _bad_setting(why: str) -> DbError:
+    return DbError(ErrorCode.INVALID_REQUEST, f"invalid setting of the directory: {why}")
+
+
+def _seconds(name: str, value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 <= value < 2**64):
+        raise _bad_setting(f"{name} is not a number of seconds from 0 up: {value!r}")
+    return float(value)
+
+
+def _flag(name: str, value: Optional[bool]) -> Optional[bool]:
+    if value is not None and not isinstance(value, bool):
+        raise _bad_setting(f"{name} is not True or False: {value!r}")
+    return value
+
+
+def open(
+    path: str,
+    *,
+    cache_mb: Optional[int] = None,
+    sync: Optional[bool] = None,
+    lock_wait: Optional[float] = None,
+    slow_statement: Optional[float] = None,
+    plan: Optional[bool] = None,
+    archive: Union[str, "os.PathLike[str]", None] = None,
+    archive_every: Optional[float] = None,
+    archive_keep: Optional[float] = None,
+) -> "Embedded":
     """Opens the databases of the directory at ``path``, creating it if it
     is not there and recovering each database, as a server does when it
     starts. One process has a directory at a time: while this one holds
-    it, another process, or a server, cannot open it (``OSError``)."""
-    return Embedded(_native.open(path))
+    it, another process, or a server, cannot open it (``OSError``).
+
+    The rest are a server's settings (``docs/OPERATIONS.md`` in the
+    repository, "The server"), each a server's default where it is not
+    given, or given as ``None``; times are in seconds:
+
+    - ``cache_mb``: memory for cached pages, shared by every database, in
+      MB (32).
+    - ``sync``: whether a commit waits for the disk (``True``). ``False``
+      is for tests: a crash can then lose the last moments of commits,
+      never corrupt them.
+    - ``lock_wait``: how long a write that is not in a transaction waits
+      for the database's write lock (30).
+    - ``slow_statement``: a statement that takes this long or longer is
+      written to the process's standard error, with what it read (none).
+    - ``plan``: whether a query that names no way in has one chosen for it
+      (``True``); ``False``: it reads its whole table.
+    - ``archive``: a directory to keep the log in beyond its checkpoints,
+      so that a database can be restored as it stood at a moment (none).
+    - ``archive_every``: with an archive, the longest a commit waits
+      before its log file is copied there (60); 0 leaves it to the
+      ordinary checkpoints.
+    - ``archive_keep``: with an archive, how far back it restores to (7
+      days); 0 keeps everything, for ever. At most 36500 days.
+
+    A setting that cannot be is a ``DbError`` (``INVALID_REQUEST``),
+    raised before anything is opened."""
+    if cache_mb is not None and (isinstance(cache_mb, bool) or not isinstance(cache_mb, int) or cache_mb < 0):
+        raise _bad_setting(f"cache_mb is not a whole number of megabytes from 0 up: {cache_mb!r}")
+    keep = _seconds("archive_keep", archive_keep)
+    if keep is not None and keep > _ARCHIVE_KEEP_DAYS * 86_400:
+        raise _bad_setting(f"an archive keeps commits for at most {_ARCHIVE_KEEP_DAYS} days, or for ever (0): {keep} seconds")
+    if archive is not None:
+        if not isinstance(archive, (str, os.PathLike)) or os.fspath(archive) == "":
+            raise _bad_setting("archive is not the path of a directory")
+    return Embedded(
+        _native.open(
+            path,
+            cache_mb=cache_mb,
+            sync=_flag("sync", sync),
+            lock_wait=_seconds("lock_wait", lock_wait),
+            slow_statement=_seconds("slow_statement", slow_statement),
+            plan=_flag("plan", plan),
+            archive=None if archive is None else os.fspath(archive),
+            archive_every=_seconds("archive_every", archive_every),
+            archive_keep=keep,
+        )
+    )
 
 
 class Embedded:

@@ -31,7 +31,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use hoie_database_frames::{Connection, Database, Directory};
+use std::time::Duration;
+
+use hoie_database_frames::{Connection, Database, Directory, Settings};
 
 /// Answered.
 pub const OK: u32 = 0;
@@ -167,22 +169,83 @@ pub extern "C" fn hoie_db_out_len() -> usize {
 }
 
 /// Opens the data directory at `path`, as the module sees it under WASI,
-/// creating it if it is not there. Its number, or 0.
+/// creating it if it is not there, with a server's settings. Its number,
+/// or 0.
 ///
 /// # Safety
 /// `path` is `path_len` bytes from `hoie_db_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn hoie_db_open(path: *const u8, path_len: usize) -> u32 {
-    let path = match std::str::from_utf8(bytes(path, path_len)) {
+    open(bytes(path, path_len), Settings::default())
+}
+
+/// The same with settings (see `hoie_database_frames::Settings`): times
+/// in milliseconds, a negative `slow_ms` for none, an `archive` of no
+/// bytes for none, and the archive's path as the module sees it. Settings
+/// that cannot be are refused before anything is opened, with
+/// "invalid setting of the directory: " and why.
+///
+/// # Safety
+/// `path` is `path_len` bytes from `hoie_db_alloc`, and `archive`
+/// `archive_len` of them.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hoie_db_open_with(
+    path: *const u8,
+    path_len: usize,
+    cache_mb: f64,
+    sync: u32,
+    lock_wait_ms: f64,
+    slow_ms: f64,
+    plan: u32,
+    archive: *const u8,
+    archive_len: usize,
+    archive_every_ms: f64,
+    archive_keep_ms: f64,
+) -> u32 {
+    let archive = match std::str::from_utf8(bytes(archive, archive_len)) {
+        Ok("") => None,
+        Ok(archive) => Some(archive.into()),
+        Err(_) => return held(|held| held.fail("invalid setting of the directory: the archive's path is not UTF-8")),
+    };
+    let settings = (|| -> Result<Settings, String> {
+        if !(cache_mb >= 0.0 && cache_mb.fract() == 0.0 && cache_mb < u64::MAX as f64) {
+            return Err(format!("cacheMb is not a whole number of megabytes from 0 up: {cache_mb}"));
+        }
+        Ok(Settings {
+            cache_mb: cache_mb as u64,
+            sync: sync != 0,
+            lock_wait: millis(lock_wait_ms, "lockWait")?,
+            slow_statement: if slow_ms < 0.0 { None } else { Some(millis(slow_ms, "slowStatement")?) },
+            plan: plan != 0,
+            archive,
+            archive_every: millis(archive_every_ms, "archiveEvery")?,
+            archive_keep: millis(archive_keep_ms, "archiveKeep")?,
+        })
+    })();
+    match settings {
+        Ok(settings) => open(bytes(path, path_len), settings),
+        Err(why) => held(|held| held.fail(format!("invalid setting of the directory: {why}"))),
+    }
+}
+
+/// `ms` milliseconds, or why they are not a time.
+fn millis(ms: f64, what: &str) -> Result<Duration, String> {
+    Duration::try_from_secs_f64(ms / 1000.0).map_err(|_| format!("{what} is not a number of seconds from 0 up: {}", ms / 1000.0))
+}
+
+fn open(path: &[u8], settings: Settings) -> u32 {
+    let path = match std::str::from_utf8(path) {
         Ok(path) => path.to_string(),
         Err(_) => return held(|held| held.fail("the path is not UTF-8")),
     };
-    match block_on(Directory::open(path.into())) {
+    match block_on(Directory::open_with(path.into(), &settings)) {
         Ok(directory) => held(|held| {
             let id = held.id();
             held.directories.insert(id, directory);
             id
         }),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => held(|held| held.fail(format!("invalid setting of the directory: {e}"))),
         Err(e) => held(|held| held.fail(e)),
     }
 }
@@ -299,6 +362,26 @@ pub extern "C" fn hoie_db_database_free(database: u32) {
 pub unsafe extern "C" fn hoie_db_call(connection: u32, frame: *const u8, frame_len: usize) -> u32 {
     let written = bytes(frame, frame_len).to_vec();
     let Some(call) = held(|held| held.connections.get(&connection).map(|connection| connection.call(written))) else {
+        return held(|held| held.fail("no such connection"));
+    };
+    held(|held| {
+        let call = held.runtime().spawn(call);
+        let id = held.id();
+        held.calls.insert(id, call);
+        id
+    })
+}
+
+/// Begins a serial transaction on the connection, waiting up to
+/// `lock_wait_ms` for the write lock: a request's number, as
+/// `hoie_db_call` gives it, whose answer is the frame of `Ok` or of the
+/// error, or 0 for a connection there is not.
+#[no_mangle]
+pub extern "C" fn hoie_db_begin_serial(connection: u32, lock_wait_ms: f64) -> u32 {
+    let Ok(lock_wait) = millis(lock_wait_ms, "the lock wait") else {
+        return held(|held| held.fail(format!("a lock wait of {lock_wait_ms} ms")));
+    };
+    let Some(call) = held(|held| held.connections.get(&connection).map(|connection| connection.begin_serial(lock_wait))) else {
         return held(|held| held.fail("no such connection"));
     };
     held(|held| {

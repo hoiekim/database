@@ -77,6 +77,19 @@ unsafe fn text<'a>(given: *const c_char, what: &str) -> Result<&'a CStr, String>
     Ok(CStr::from_ptr(given))
 }
 
+/// The path C gives as text: its bytes, where paths are bytes.
+fn path_of(given: &CStr, what: &str) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        let _ = what;
+        Ok(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(given.to_bytes())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(given.to_str().map_err(|_| format!("{what} is not UTF-8"))?))
+    }
+}
+
 /// Opens the data directory at `path`, creating it if it is not there
 /// and recovering each database, as a server does when it starts. One
 /// process has a directory at a time. Null if it cannot be opened.
@@ -87,13 +100,111 @@ unsafe fn text<'a>(given: *const c_char, what: &str) -> Result<&'a CStr, String>
 /// points to where a message may be written.
 #[no_mangle]
 pub unsafe extern "C" fn hoie_db_open(path: *const c_char, error: *mut *mut c_char) -> *mut HoieDbDirectory {
+    hoie_db_open_with(path, ptr::null(), error)
+}
+
+/// How a directory is opened, as a server's settings say it
+/// (`docs/OPERATIONS.md`): filled with a server's defaults by
+/// `hoie_db_settings_default`, then changed where the caller likes.
+#[repr(C)]
+pub struct HoieDbSettings {
+    /// `sizeof(HoieDbSettings)` as the caller was built with it: a later
+    /// library, whose settings have grown, reads only what this has.
+    pub size: usize,
+    /// Memory for cached pages, shared by every database, in MB.
+    pub cache_mb: u64,
+    /// Nonzero: a commit waits for the disk. Zero is for tests: a crash
+    /// can then lose the last moments of commits, never corrupt them.
+    pub sync: c_int,
+    /// How long a write that is not in a transaction waits for the
+    /// database's write lock, in milliseconds.
+    pub lock_wait_ms: u64,
+    /// A statement that takes this many milliseconds or more is written
+    /// to standard error with what it read; negative writes none.
+    pub slow_ms: i64,
+    /// Nonzero: a query that names no way in has one chosen for it.
+    /// Zero: it reads its whole table.
+    pub plan: c_int,
+    /// A directory to keep the log in beyond its checkpoints, so that a
+    /// database can be restored as it stood at a moment; null keeps none.
+    pub archive: *const c_char,
+    /// With an archive: the longest a commit waits before its log file
+    /// is copied there, in milliseconds; 0 leaves it to the ordinary
+    /// checkpoints.
+    pub archive_every_ms: u64,
+    /// With an archive: how far back it restores to, in milliseconds;
+    /// 0 keeps everything, for ever. At most 36500 days.
+    pub archive_keep_ms: u64,
+}
+
+/// Fills `settings` with a server's defaults, which `hoie_db_open` opens
+/// with: a 32 MB page cache, every commit synced, 30 seconds' wait for
+/// the write lock, no statement logged, queries planned, no archive.
+///
+/// # Safety
+///
+/// `settings` is null or points to a `HoieDbSettings`.
+#[no_mangle]
+pub unsafe extern "C" fn hoie_db_settings_default(settings: *mut HoieDbSettings) {
+    if settings.is_null() {
+        return;
+    }
+    let given = hoie_database_frames::Settings::default();
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    *settings = HoieDbSettings {
+        size: std::mem::size_of::<HoieDbSettings>(),
+        cache_mb: given.cache_mb,
+        sync: c_int::from(given.sync),
+        lock_wait_ms: millis(given.lock_wait),
+        slow_ms: given.slow_statement.map_or(-1, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+        plan: c_int::from(given.plan),
+        archive: ptr::null(),
+        archive_every_ms: millis(given.archive_every),
+        archive_keep_ms: millis(given.archive_keep),
+    };
+}
+
+/// The settings C gives, as the frames' crate has them.
+unsafe fn settings_of(given: &HoieDbSettings) -> Result<hoie_database_frames::Settings, String> {
+    if given.size != std::mem::size_of::<HoieDbSettings>() {
+        return Err(format!("the settings are {} bytes, where this library's are {}: fill them with hoie_db_settings_default", given.size, std::mem::size_of::<HoieDbSettings>()));
+    }
+    let archive = match given.archive.is_null() {
+        true => None,
+        false => Some(path_of(CStr::from_ptr(given.archive), "the archive's path")?),
+    };
+    Ok(hoie_database_frames::Settings {
+        cache_mb: given.cache_mb,
+        sync: given.sync != 0,
+        lock_wait: Duration::from_millis(given.lock_wait_ms),
+        slow_statement: u64::try_from(given.slow_ms).ok().map(Duration::from_millis),
+        plan: given.plan != 0,
+        archive,
+        archive_every: Duration::from_millis(given.archive_every_ms),
+        archive_keep: Duration::from_millis(given.archive_keep_ms),
+    })
+}
+
+/// Opens the data directory at `path` as `hoie_db_open` does, with
+/// `settings` (null: a server's defaults). Settings that cannot be, such
+/// as an archive kept longer than 36500 days, are refused before anything
+/// is opened. Null if it cannot be opened.
+///
+/// # Safety
+///
+/// `path` is null or text that ends with a zero byte; `settings` is null
+/// or points to settings filled by `hoie_db_settings_default`, whose
+/// `archive` is null or text that ends with a zero byte; `error` is null
+/// or points to where a message may be written.
+#[no_mangle]
+pub unsafe extern "C" fn hoie_db_open_with(path: *const c_char, settings: *const HoieDbSettings, error: *mut *mut c_char) -> *mut HoieDbDirectory {
     guarded(error, ptr::null_mut(), || {
-        let path = text(path, "the path")?;
-        #[cfg(unix)]
-        let path = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(path.to_bytes()));
-        #[cfg(not(unix))]
-        let path = PathBuf::from(path.to_str().map_err(|_| "the path is not UTF-8".to_string())?);
-        let opened = runtime().block_on(hoie_database_frames::Directory::open(path)).map_err(|e| e.to_string())?;
+        let path = path_of(text(path, "the path")?, "the path")?;
+        let settings = match settings.as_ref() {
+            Some(settings) => settings_of(settings)?,
+            None => hoie_database_frames::Settings::default(),
+        };
+        let opened = runtime().block_on(hoie_database_frames::Directory::open_with(path, &settings)).map_err(|e| e.to_string())?;
         Ok(Box::into_raw(Box::new(HoieDbDirectory(opened))))
     })
 }
@@ -244,37 +355,84 @@ pub unsafe extern "C" fn hoie_db_call(
 ) -> c_int {
     guarded(error, HOIE_DB_FAILED, || {
         let connection = connection.as_ref().ok_or("the connection is null")?;
-        if answer.is_null() || answer_len.is_null() {
-            return Err("nowhere to write the answer".into());
-        }
         let written = match (frame.is_null(), len) {
             (_, 0) => Vec::new(),
             (true, _) => return Err("the frame is null".into()),
             (false, len) => std::slice::from_raw_parts(frame, len).to_vec(),
         };
-        let answering = runtime().spawn(connection.0.call(written));
-        let answered = runtime().block_on(async {
-            match timeout_ms {
-                0 => Some(answering.await),
-                ms => tokio::time::timeout(Duration::from_millis(ms), answering).await.ok(),
-            }
-        });
-        match answered {
-            None => {
-                connection.0.close();
-                tell(error, "no answer in time");
-                Ok(HOIE_DB_TIMED_OUT)
-            }
-            Some(Err(failed)) => Err(failed.to_string()),
-            Some(Ok(Err(e))) => Err(e.to_string()),
-            Some(Ok(Ok(bytes))) => {
-                let bytes = bytes.into_boxed_slice();
-                *answer_len = bytes.len();
-                *answer = Box::into_raw(bytes).cast::<u8>();
-                Ok(HOIE_DB_OK)
-            }
-        }
+        answered(connection, connection.0.call(written), timeout_ms, answer, answer_len, error)
     })
+}
+
+/// Begins a serial transaction on the connection: a writer that reads the
+/// newest commit whether or not it is on disk yet, and whose commit or
+/// rollback is answered only once everything it read is. What a client
+/// that has a `serial` method does on a connection of this library, where
+/// over a socket it begins an exclusive transaction: see `serial` in the
+/// Rust client. The connection must have been greeted, and hold no
+/// transaction.
+///
+/// `lock_wait_ms` is how long to wait for the database's write lock. The
+/// answer is what a server would write back to a request that began the
+/// transaction, as `hoie_db_call` gives it: the frame of `Ok`, or of the
+/// error. The transaction's statements, its commit and its rollback are
+/// then sent with `hoie_db_call`. `timeout_ms` and every status are as in
+/// `hoie_db_call`.
+///
+/// # Safety
+///
+/// As `hoie_db_call`'s, without the frame.
+#[no_mangle]
+pub unsafe extern "C" fn hoie_db_begin_serial(
+    connection: *const HoieDbConnection,
+    lock_wait_ms: u64,
+    timeout_ms: u64,
+    answer: *mut *mut u8,
+    answer_len: *mut usize,
+    error: *mut *mut c_char,
+) -> c_int {
+    guarded(error, HOIE_DB_FAILED, || {
+        let connection = connection.as_ref().ok_or("the connection is null")?;
+        answered(connection, connection.0.begin_serial(Duration::from_millis(lock_wait_ms)), timeout_ms, answer, answer_len, error)
+    })
+}
+
+/// Waits for `answering`, a request of `connection`, up to `timeout_ms`
+/// (0: as long as it takes), and writes its answer where `hoie_db_call`
+/// does.
+unsafe fn answered(
+    connection: &HoieDbConnection,
+    answering: impl std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'static,
+    timeout_ms: u64,
+    answer: *mut *mut u8,
+    answer_len: *mut usize,
+    error: *mut *mut c_char,
+) -> Result<c_int, String> {
+    if answer.is_null() || answer_len.is_null() {
+        return Err("nowhere to write the answer".into());
+    }
+    let answering = runtime().spawn(answering);
+    let answered = runtime().block_on(async {
+        match timeout_ms {
+            0 => Some(answering.await),
+            ms => tokio::time::timeout(Duration::from_millis(ms), answering).await.ok(),
+        }
+    });
+    match answered {
+        None => {
+            connection.0.close();
+            tell(error, "no answer in time");
+            Ok(HOIE_DB_TIMED_OUT)
+        }
+        Some(Err(failed)) => Err(failed.to_string()),
+        Some(Ok(Err(e))) => Err(e.to_string()),
+        Some(Ok(Ok(bytes))) => {
+            let bytes = bytes.into_boxed_slice();
+            *answer_len = bytes.len();
+            *answer = Box::into_raw(bytes).cast::<u8>();
+            Ok(HOIE_DB_OK)
+        }
+    }
 }
 
 /// Ends the connection, at once or after the request it is answering:

@@ -49,6 +49,56 @@ typedef struct HoieDbConnection HoieDbConnection;
    has a directory at a time. NULL if it cannot be opened. */
 HoieDbDirectory *hoie_db_open(const char *path, char **error);
 
+/* How a directory is opened, as a server's settings say it
+   (docs/OPERATIONS.md, "The server"): filled with a server's defaults by
+   hoie_db_settings_default, then changed where the caller likes. */
+typedef struct HoieDbSettings {
+    /* sizeof(HoieDbSettings) as the caller was built with it: set by
+       hoie_db_settings_default. */
+    size_t size;
+    /* Memory for cached pages, shared by every database, in MB
+       (DATABASE_CACHE_MB). */
+    uint64_t cache_mb;
+    /* Nonzero: a commit waits for the disk. Zero is for tests: a crash can
+       then lose the last moments of commits, never corrupt them. */
+    int sync;
+    /* How long a write that is not in a transaction waits for the
+       database's write lock, in milliseconds. */
+    uint64_t lock_wait_ms;
+    /* A statement that takes this many milliseconds or more is written to
+       standard error with what it read (DATABASE_SLOW_MS); negative writes
+       none. */
+    int64_t slow_ms;
+    /* Nonzero: a query that names no way in has one chosen for it. Zero:
+       it reads its whole table (DATABASE_PLAN=off). */
+    int plan;
+    /* A directory to keep the log in beyond its checkpoints, so that a
+       database can be restored as it stood at a moment (DATABASE_ARCHIVE);
+       NULL keeps none. Read while hoie_db_open_with runs, not after. */
+    const char *archive;
+    /* With an archive: the longest a commit waits before its log file is
+       copied there, in milliseconds; 0 leaves it to the ordinary
+       checkpoints (DATABASE_ARCHIVE_SECONDS). */
+    uint64_t archive_every_ms;
+    /* With an archive: how far back it restores to, in milliseconds; 0
+       keeps everything, for ever. At most 36500 days
+       (DATABASE_ARCHIVE_DAYS). */
+    uint64_t archive_keep_ms;
+} HoieDbSettings;
+
+/* Fills `settings` with a server's defaults, which hoie_db_open opens
+   with: a 32 MB page cache, every commit synced, 30 seconds' wait for the
+   write lock, no statement logged, queries planned, no archive (and, for
+   one, a copy within 60 seconds, kept 7 days). */
+void hoie_db_settings_default(HoieDbSettings *settings);
+
+/* Opens the data directory at `path` as hoie_db_open does, with
+   `settings` (NULL: a server's defaults). Settings that cannot be, such as
+   an archive kept longer than 36500 days or settings not filled by
+   hoie_db_settings_default, are refused before anything is opened. NULL
+   if it cannot be opened. */
+HoieDbDirectory *hoie_db_open_with(const char *path, const HoieDbSettings *settings, char **error);
+
 /* The database `name`, created if there is none of that name. One that
    cannot be had is still a handle: each of its connections answers with
    the reason, as a server's error. It is the database as it is now: if
@@ -95,6 +145,22 @@ void hoie_db_database_free(HoieDbDatabase *database);
    the connection is closed. */
 int hoie_db_call(const HoieDbConnection *connection, const uint8_t *frame, size_t len, uint64_t timeout_ms,
                  uint8_t **answer, size_t *answer_len, char **error);
+
+/* Begins a serial transaction on the connection: a writer that reads the
+   newest commit whether or not it is on disk yet, and whose commit or
+   rollback is answered only once everything it read is. It is what a
+   client's `serial` does on a connection of this library, where over a
+   socket it begins an exclusive transaction (docs/CLIENT.md). The
+   connection must have been greeted, and hold no transaction.
+
+   `lock_wait_ms` is how long to wait for the database's write lock. The
+   answer is what a server would write back to a request that began the
+   transaction, as hoie_db_call gives it: the frame of Ok, or of the
+   error. The transaction's statements, its commit and its rollback are
+   then sent with hoie_db_call. `timeout_ms` and every status are as in
+   hoie_db_call. */
+int hoie_db_begin_serial(const HoieDbConnection *connection, uint64_t lock_wait_ms, uint64_t timeout_ms,
+                         uint8_t **answer, size_t *answer_len, char **error);
 
 /* Ends the connection, at once or after the request it is answering: its
    transaction is rolled back and its named locks are let go of, as a

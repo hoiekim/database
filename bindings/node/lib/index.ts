@@ -15,9 +15,9 @@
 // threads of its own. docs/CLIENT.md in the repository has what is the
 // same as with a server and what is not.
 
-import { Client, DbError, type Config, type ErrorCode, config } from "@hoie/database-client";
+import { Client, type Config, DbError, ErrorCode, config } from "@hoie/database-client";
 
-import { type NativeDatabase, type NativeDirectory, native } from "./native.js";
+import { type NativeDatabase, type NativeDirectory, type NativeSettings, native } from "./native.js";
 
 export * from "@hoie/database-client";
 
@@ -25,13 +25,89 @@ export * from "@hoie/database-client";
 export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;
 
 /**
+ * How a directory is opened: a server's settings (`docs/OPERATIONS.md`
+ * in the repository, "The server"), each a server's default where it is
+ * not given, or given as `null`. Times are in seconds.
+ */
+export interface OpenSettings {
+  /** Memory for cached pages, shared by every database, in MB: 32. */
+  cacheMb?: number | null;
+  /**
+   * Whether a commit waits for the disk: `true`. `false` is for tests: a
+   * crash can then lose the last moments of commits, never corrupt them.
+   */
+  sync?: boolean | null;
+  /** How long a write that is not in a transaction waits for the database's write lock: 30. */
+  lockWait?: number | null;
+  /**
+   * A statement that takes this long or longer is written to the
+   * process's standard error, with what it read. None is, unless given.
+   */
+  slowStatement?: number | null;
+  /** Whether a query that names no way in has one chosen for it: `true`. `false`: it reads its whole table. */
+  plan?: boolean | null;
+  /**
+   * A directory to keep the log in beyond its checkpoints, so that a
+   * database can be restored as it stood at a moment. None, unless given.
+   */
+  archive?: string | null;
+  /** With an archive: the longest a commit waits before its log file is copied there, 60; 0 leaves it to the ordinary checkpoints. */
+  archiveEvery?: number | null;
+  /** With an archive: how far back it restores to, 7 days; 0 keeps everything, for ever. At most 36500 days. */
+  archiveKeep?: number | null;
+}
+
+/** The longest an archive keeps commits for, short of for ever, in days. */
+const ARCHIVE_KEEP_DAYS = 36_500;
+
+function badSetting(why: string): DbError {
+  return new DbError(ErrorCode.InvalidRequest, `invalid setting of the directory: ${why}`);
+}
+
+/** `settings` as the module takes them, or a `DbError` for one that cannot be. */
+function readSettings(settings: OpenSettings): NativeSettings {
+  if (typeof settings !== "object" || settings === null) throw badSetting("the settings are not an object");
+  const out: NativeSettings = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (value === null || value === undefined) continue;
+    switch (key) {
+      case "cacheMb":
+        if (!Number.isSafeInteger(value) || value < 0) throw badSetting(`cacheMb is not a whole number of megabytes from 0 up: ${String(value)}`);
+        out.cacheMb = value;
+        break;
+      case "sync":
+      case "plan":
+        if (typeof value !== "boolean") throw badSetting(`${key} is not true or false: ${String(value)}`);
+        out[key] = value;
+        break;
+      case "lockWait":
+      case "slowStatement":
+      case "archiveEvery":
+      case "archiveKeep":
+        if (typeof value !== "number" || !(value >= 0 && value < 2 ** 64)) throw badSetting(`${key} is not a number of seconds from 0 up: ${String(value)}`);
+        if (key === "archiveKeep" && value > ARCHIVE_KEEP_DAYS * 86_400) throw badSetting(`an archive keeps commits for at most ${ARCHIVE_KEEP_DAYS} days, or for ever (0): ${value} seconds`);
+        out[key] = value;
+        break;
+      case "archive":
+        if (typeof value !== "string" || value === "") throw badSetting("archive is not the path of a directory");
+        out.archive = value;
+        break;
+      default:
+        throw badSetting(`an unknown setting, ${key}`);
+    }
+  }
+  return out;
+}
+
+/**
  * Opens the databases of the directory at `path`, creating it if it is
  * not there and recovering each database, as a server does when it
- * starts. One process has a directory at a time: while this one holds
- * it, another process, or a server, cannot open it.
+ * starts, with a server's settings unless `settings` says otherwise. One
+ * process has a directory at a time: while this one holds it, another
+ * process, or a server, cannot open it.
  */
-export async function open(path: string): Promise<Embedded> {
-  return new Embedded(await native.open(path));
+export async function open(path: string, settings: OpenSettings = {}): Promise<Embedded> {
+  return new Embedded(await native.open(path, readSettings(settings)));
 }
 
 /** The databases of one data directory, open in this process. */

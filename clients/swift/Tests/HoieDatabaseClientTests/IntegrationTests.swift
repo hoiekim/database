@@ -564,6 +564,50 @@ final class TransactionTests: IntegrationCase {
         XCTAssertEqual(try balance(1), 60)
     }
 
+    func testSerialRunsItsWorkOnceAloneAndGivesTheCallerItsOutcome() throws {
+        // Over a server this is `exclusive`; on a directory held in this
+        // process (DATABASE_TEST_EMBEDDED) it begins a serial transaction.
+        // The outcome is the same.
+        var runs = 0
+        let seen = try db.serial { tx -> Int64 in
+            runs += 1
+            let before = try self.balance(1, tx)
+            _ = try tx.update(self.set(1, before - 30))
+            return before
+        }
+        XCTAssertEqual(seen, 100)
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(try balance(1), 70)
+        // What the work throws is the caller's, and nothing of it is written.
+        XCTAssertThrowsError(try db.serial { tx -> Void in
+            _ = try tx.update(self.set(1, 0))
+            throw ChangedMyMind()
+        }) { error in
+            XCTAssertTrue(error is ChangedMyMind, "\(error)")
+        }
+        XCTAssertEqual(try balance(1), 70)
+        // A statement that fails fails the call, and the rest goes with it.
+        code(.uniqueViolation) {
+            try self.db.serial { tx -> Void in
+                _ = try tx.update(self.set(2, 0))
+                _ = try tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0))
+            }
+        }
+        XCTAssertEqual(try balance(2), 100)
+        // Work that ends the transaction itself: its rollback is kept, and
+        // what it throws given.
+        XCTAssertThrowsError(try db.serial { tx -> Void in
+            _ = try tx.update(self.set(2, 0))
+            try tx.rollback()
+            throw ChangedMyMind()
+        }) { error in
+            XCTAssertTrue(error is ChangedMyMind, "\(error)")
+        }
+        XCTAssertEqual(try balance(2), 100)
+        // The connection it ran on goes back to the pool holding nothing.
+        XCTAssertEqual(try db.exclusive { tx in try self.balance(2, tx) }, 100)
+    }
+
     func testAFailedStatementEndsTheTransactionUnlessASavepointWasTaken() throws {
         var tx = try db.begin()
         _ = try tx.update(set(1, 10))

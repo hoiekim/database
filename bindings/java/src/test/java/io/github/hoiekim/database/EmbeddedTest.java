@@ -6,12 +6,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.hoiekim.database.client.Client;
 import io.github.hoiekim.database.client.ColumnDef;
+import io.github.hoiekim.database.client.Config;
 import io.github.hoiekim.database.client.DbException;
 import io.github.hoiekim.database.client.ErrorCode;
+import io.github.hoiekim.database.client.Expr;
 import io.github.hoiekim.database.client.Insert;
 import io.github.hoiekim.database.client.LockGuard;
 import io.github.hoiekim.database.client.Query;
 import io.github.hoiekim.database.client.TableDef;
+import io.github.hoiekim.database.client.Transaction;
+import io.github.hoiekim.database.client.Transport;
 import io.github.hoiekim.database.client.Type;
 import io.github.hoiekim.database.client.Update;
 import java.io.ByteArrayOutputStream;
@@ -80,6 +84,11 @@ class EmbeddedTest {
      * of itself within a minute.
      */
     String elsewhere(String action) throws IOException, InterruptedException {
+        return elsewhere(action, path);
+    }
+
+    /** The same, on the directory at {@code on}. What the JVM wrote to its standard error is then in {@link #errors()}. */
+    String elsewhere(String action, Path on) throws IOException, InterruptedException {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         List<String> command = new ArrayList<>(List.of(java, "-cp", classPath));
@@ -89,7 +98,7 @@ class EmbeddedTest {
                 command.add("-D" + property + "=" + value);
             }
         }
-        command.addAll(List.of(Elsewhere.class.getName(), action, path.toString()));
+        command.addAll(List.of(Elsewhere.class.getName(), action, on.toString()));
         File errors = dir.resolve("elsewhere.err").toFile();
         Process process = new ProcessBuilder(command).redirectError(errors).start();
         String printed = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
@@ -101,6 +110,11 @@ class EmbeddedTest {
             throw new IllegalStateException(Files.readString(errors.toPath()));
         }
         return printed.strip();
+    }
+
+    /** What the last JVM {@link #elsewhere} ran wrote to its standard error. */
+    String errors() throws IOException {
+        return Files.readString(dir.resolve("elsewhere.err"));
     }
 
     @Test
@@ -249,6 +263,144 @@ class EmbeddedTest {
             again.get().close();
             // A ping is not answered on it.
             assertThrows(IOException.class, () -> waiting.call(frame(2), null));
+        }
+    }
+
+    /** The number in {@code report} right before {@code after}, on the line that begins with {@code line}. */
+    static long numberBefore(String report, String line, String after) {
+        String found = report.lines().filter(l -> l.startsWith(line)).findFirst()
+                .orElseThrow(() -> new AssertionError("no line " + line + " in " + report));
+        String[] words = found.substring(0, found.indexOf(after)).trim().split("[ ,]+");
+        return Long.parseLong(words[words.length - 1]);
+    }
+
+    @Test
+    void aDirectoryIsOpenedAsItsSettingsSay() throws IOException {
+        for (boolean sync : List.of(false, true)) {
+            long cacheMb = sync ? 5 : 3;
+            Path archive = dir.resolve("archive-" + sync);
+            Settings settings = new Settings().withCacheMb(cacheMb).withSync(sync).withLockWait(Duration.ofMillis(200))
+                    .withArchive(archive);
+            try (Embedded here = Embedded.open(dir.resolve("data-" + sync), settings)) {
+                Client db = here.database("shop");
+                db.createTable(accounts());
+                long before = numberBefore(db.admin().stats(), "database shop:", "syncs of the log");
+                for (int id = 1; id <= 5; id++) {
+                    db.insert(Insert.into("accounts").set("id", id).set("balance", 0));
+                }
+                String report = db.admin().stats();
+                assertEquals(cacheMb * (1 << 20) / 8192, numberBefore(report, "cache:", "pages"), report);
+                // Each of the five commits is synced, or none is.
+                long synced = numberBefore(report, "database shop:", "syncs of the log") - before;
+                assertTrue(sync ? synced >= 5 : synced == 0, synced + " syncs of the log for five commits, with sync " + sync);
+                assertTrue(report.lines().anyMatch(line -> line.startsWith("archive of shop:")), report);
+                // A write waits for the write lock as long as the directory says.
+                try (Transaction tx = db.begin()) {
+                    tx.update(Update.table("accounts").key(List.of(1)).set("balance", 1));
+                    DbException waited = code(ErrorCode.LOCK_TIMEOUT,
+                            () -> here.database("shop").insert(Insert.into("accounts").set("id", 9).set("balance", 0)));
+                    assertTrue(waited.message().contains("waited 200ms for the write lock"), waited::message);
+                }
+            }
+            try (Stream<Path> archived = Files.list(archive)) {
+                assertTrue(archived.findAny().isPresent(), "nothing was archived in " + archive);
+            }
+        }
+        // Unless changed, each setting is a server's.
+        try (Embedded here = Embedded.open(path)) {
+            assertEquals(32L * (1 << 20) / 8192, numberBefore(here.admin().admin().stats(), "cache:", "pages"));
+        }
+    }
+
+    @Test
+    void aDirectoryLogsItsSlowStatementsAndPlansItsQueriesAsItsSettingsSay() throws Exception {
+        // Planned, the query reads the one row its key names; not, the whole table.
+        assertTrue(slowQuery("planned").contains("read 0 index entries and 1 rows; chose "), () -> "planned");
+        assertTrue(slowQuery("unplanned").endsWith("read 0 index entries and 10 rows"), () -> "unplanned");
+        elsewhere("quiet", dir.resolve("quiet"));
+        assertTrue(!errors().contains("database: slow:"), () -> "logged with no slow-statement setting");
+    }
+
+    /** The line Elsewhere's {@code action} logged for its query. */
+    String slowQuery(String action) throws Exception {
+        elsewhere(action, dir.resolve(action));
+        String log = errors();
+        return log.lines().filter(line -> line.startsWith("database: slow:") && line.contains("query")).findFirst()
+                .orElseThrow(() -> new AssertionError("no slow query in " + log));
+    }
+
+    @Test
+    void settingsThatCannotBeAreRefusedBeforeAnythingIsOpened() {
+        Settings settings = new Settings();
+        for (Executable refused : List.<Executable>of(
+                () -> settings.withCacheMb(-1),
+                () -> settings.withLockWait(Duration.ofMillis(-1)),
+                () -> settings.withSlowStatement(Duration.ofMillis(-1)),
+                () -> settings.withArchiveEvery(Duration.ofSeconds(-1)),
+                () -> settings.withArchive(Path.of("")),
+                () -> settings.withArchiveKeep(Duration.ofDays(Settings.ARCHIVE_KEEP_DAYS).plusSeconds(1)))) {
+            IllegalArgumentException why = assertThrows(IllegalArgumentException.class, refused);
+            assertTrue(why.getMessage().startsWith("invalid setting of the directory: "), why::getMessage);
+        }
+        // What only the native library knows is refused by it, as an
+        // argument that cannot be, with nothing opened.
+        IllegalArgumentException tooLarge = assertThrows(IllegalArgumentException.class,
+                () -> Embedded.open(path, settings.withCacheMb(Long.MAX_VALUE)));
+        assertTrue(tooLarge.getMessage().contains("more than this machine can address"), tooLarge::getMessage);
+        assertTrue(!Files.exists(path), "a directory was made for settings that were refused");
+        // A null archive and slow-statement log are none.
+        assertEquals(null, settings.withArchive(null).withSlowStatement(null).archive());
+    }
+
+    @Test
+    void serialBeginsASerialTransactionOnTheDirectorysConnection() throws Exception {
+        try (Embedded here = Embedded.open(path)) {
+            Field field = Embedded.class.getDeclaredField("directory");
+            field.setAccessible(true);
+            NativeDatabase shop = new NativeDatabase(Native.database(field.getLong(here), "shop"));
+            // A client of the directory as Embedded makes one, on connections
+            // that count the serial transactions they begin.
+            List<Duration> begun = new ArrayList<>();
+            Client db = Client.connect(new Config("", 0).withDatabase("shop").withLockWait(Duration.ofSeconds(7)), () -> {
+                NativeConnection connection = shop.connect();
+                return new Transport() {
+                    @Override
+                    public byte[] call(byte[] frame, Duration timeout) throws IOException {
+                        return connection.call(frame, timeout);
+                    }
+
+                    @Override
+                    public byte[] beginSerial(Duration lockWait, Duration timeout) throws IOException {
+                        begun.add(lockWait);
+                        return connection.beginSerial(lockWait, timeout);
+                    }
+
+                    @Override
+                    public void close() {
+                        connection.close();
+                    }
+                };
+            });
+            db.createTable(accounts());
+            db.insert(Insert.into("accounts").set("id", 1).set("balance", 100));
+            long seen = db.serial(tx -> {
+                long before = tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", Expr.col("balance").sub(30)));
+                return before;
+            });
+            assertEquals(List.of(100L, List.of(Duration.ofSeconds(7))), List.of(seen, begun));
+            assertEquals(List.of(70L), balances(db));
+            assertThrows(IllegalStateException.class, () -> db.serial(tx -> {
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", 0));
+                throw new IllegalStateException("insufficient funds");
+            }));
+            assertEquals(List.of(List.of(70L), 2), List.of(balances(db), begun.size()));
+            db.close();
+            shop.release();
+            // A client of Embedded does the same.
+            Client held = here.database("other");
+            held.createTable(accounts());
+            assertEquals(1L, (long) held.serial(tx -> tx.insert(Insert.into("accounts").set("id", 1).set("balance", 1)).affected()));
         }
     }
 }

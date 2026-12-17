@@ -231,6 +231,13 @@ export function configFromUrl(url: string): Config {
 export interface Transport {
   call(frame: Uint8Array): Promise<Uint8Array>;
   /**
+   * Begins a serial transaction (`Client.serial`), waiting up to
+   * `lockWaitMs` for the write lock: answered as a request that began it
+   * would be, with the frame of `ok` or of the error. A transport without
+   * it has no such transactions, and `serial` is `exclusive` there.
+   */
+  beginSerial?(lockWaitMs: number): Promise<Uint8Array>;
+  /**
    * Ends the connection: its transaction is rolled back and its named
    * locks are let go of, as a server does when a socket closes.
    */
@@ -283,11 +290,25 @@ class Answered implements Stream {
   }
 
   write(bytes: Uint8Array, done: (error?: Error | null) => void): boolean {
+    return this.ask(() => this.transport.call(bytes), done);
+  }
+
+  /** Whether the transport begins serial transactions: see `Transport.beginSerial`. */
+  get serial(): boolean {
+    return this.transport.beginSerial !== undefined;
+  }
+
+  /** Begins a serial transaction, its answer read as a written request's is. */
+  beginSerial(lockWaitMs: number, done: (error?: Error | null) => void): boolean {
+    return this.ask(() => this.transport.beginSerial!(lockWaitMs), done);
+  }
+
+  private ask(answering: () => Promise<Uint8Array>, done: (error?: Error | null) => void): boolean {
     this.writing = this.writing.then(async () => {
       if (this.destroyed) return done(new Error("the connection was closed"));
       let answer: Uint8Array;
       try {
-        answer = await this.transport.call(bytes);
+        answer = await answering();
       } catch (e) {
         const error = e instanceof Error ? e : new Error(String(e));
         done(error);
@@ -472,6 +493,30 @@ export class Conn {
     await new Promise<void>((resolve, reject) => {
       this.socket.write(frame, (e) => (e ? reject(lost(e)) : resolve()));
     });
+  }
+
+  /**
+   * Begins a serial transaction (`Client.serial`) if the connection is
+   * one that can: to a database held in this process, over a `Transport`
+   * with `beginSerial`. Resolves with whether it did; an error that
+   * refused it is thrown, and leaves the connection usable.
+   */
+  async beginSerial(lockWaitMs: number): Promise<boolean> {
+    const socket = this.socket;
+    if (!(socket instanceof Answered) || !socket.serial) return false;
+    if (this.broken) throw this.failure ?? lost("an earlier request on this connection was abandoned before its answer was read");
+    this.broken = true;
+    await new Promise<void>((resolve, reject) => {
+      socket.beginSerial(lockWaitMs, (e) => (e ? reject(lost(e)) : resolve()));
+    });
+    const response = await this.receive();
+    this.settle();
+    if (response.kind === "error") {
+      if (response.error.code === ErrorCode.Unavailable) this.gone = true;
+      throw response.error;
+    }
+    if (response.kind !== "ok") throw lost("unexpected answer to the beginning of a serial transaction");
+    return true;
   }
 
   /**

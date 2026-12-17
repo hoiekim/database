@@ -2,14 +2,63 @@
 //! `lib/index.ts` is what an application imports; it hands these
 //! connections to the TypeScript client in place of sockets.
 
+use std::time::Duration;
+
 use napi::bindgen_prelude::Buffer;
 use napi::{Error, Result};
 use napi_derive::napi;
 
-/// Opens the data directory at `path`, creating it if it is not there.
+/// How the directory is opened: what `lib/index.ts` makes of the
+/// application's settings, times in seconds. What is not given is a
+/// server's default.
+#[napi(object)]
+pub struct Settings {
+    pub cache_mb: Option<i64>,
+    pub sync: Option<bool>,
+    pub lock_wait: Option<f64>,
+    pub slow_statement: Option<f64>,
+    pub plan: Option<bool>,
+    pub archive: Option<String>,
+    pub archive_every: Option<f64>,
+    pub archive_keep: Option<f64>,
+}
+
+/// `seconds` as a time, or why it is not one.
+fn seconds(seconds: f64, what: &str) -> Result<Duration> {
+    Duration::try_from_secs_f64(seconds).map_err(|_| Error::from_reason(format!("{what} is not a number of seconds from 0 up: {seconds}")))
+}
+
+impl Settings {
+    fn read(self) -> Result<hoie_database_frames::Settings> {
+        let mut out = hoie_database_frames::Settings::default();
+        if let Some(mb) = self.cache_mb {
+            out.cache_mb = u64::try_from(mb).map_err(|_| Error::from_reason(format!("cacheMb is not a number of megabytes from 0 up: {mb}")))?;
+        }
+        out.sync = self.sync.unwrap_or(out.sync);
+        if let Some(wait) = self.lock_wait {
+            out.lock_wait = seconds(wait, "lockWait")?;
+        }
+        if let Some(slow) = self.slow_statement {
+            out.slow_statement = Some(seconds(slow, "slowStatement")?);
+        }
+        out.plan = self.plan.unwrap_or(out.plan);
+        out.archive = self.archive.map(Into::into);
+        if let Some(every) = self.archive_every {
+            out.archive_every = seconds(every, "archiveEvery")?;
+        }
+        if let Some(keep) = self.archive_keep {
+            out.archive_keep = seconds(keep, "archiveKeep")?;
+        }
+        Ok(out)
+    }
+}
+
+/// Opens the data directory at `path`, creating it if it is not there,
+/// with `settings`.
 #[napi]
-pub async fn open(path: String) -> Result<Directory> {
-    Ok(Directory { inner: hoie_database_frames::Directory::open(path.into()).await? })
+pub async fn open(path: String, settings: Option<Settings>) -> Result<Directory> {
+    let settings = settings.map(Settings::read).transpose()?.unwrap_or_default();
+    Ok(Directory { inner: hoie_database_frames::Directory::open_with(path.into(), &settings).await? })
 }
 
 #[napi]
@@ -77,6 +126,16 @@ impl Connection {
     #[napi]
     pub async fn call(&self, frame: Buffer) -> Result<Buffer> {
         let answer = self.inner.call(frame.to_vec()).await.map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(answer.into())
+    }
+
+    /// Begins a serial transaction on the connection, waiting up to
+    /// `lock_wait_ms` for the write lock: the frame of `Ok`, or of the
+    /// error, as `call` answers.
+    #[napi]
+    pub async fn begin_serial(&self, lock_wait_ms: i64) -> Result<Buffer> {
+        let wait = u64::try_from(lock_wait_ms).map_err(|_| Error::from_reason(format!("a lock wait of {lock_wait_ms} ms")))?;
+        let answer = self.inner.begin_serial(Duration::from_millis(wait)).await.map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(answer.into())
     }
 

@@ -46,22 +46,52 @@ final class EmbeddedConnection: Transport {
         guard let handle = handle else {
             throw EmbeddedFailure(description: "the library made no connection")
         }
-        // Whole milliseconds, at least one: 0 would mean no limit.
-        var millis: UInt64 = 0
-        if let timeout = timeout {
-            let wanted = (timeout * 1000).rounded(.up)
-            if wanted < 1 {
-                millis = 1
-            } else if wanted < 18_446_744_073_709_551_616.0 {
-                millis = UInt64(wanted)
+        let millis = Self.libraryWait(timeout)
+        return try Self.answered { answer, length, error in
+            frame.withUnsafeBufferPointer { buffer -> Int32 in
+                return hoie_db_call(handle, buffer.baseAddress, buffer.count, millis, answer, length, error)
             }
         }
+    }
+
+    func beginSerial(lockWait: Double, timeout: Double?) throws -> [UInt8]? {
+        guard let handle = handle else {
+            throw EmbeddedFailure(description: "the library made no connection")
+        }
+        let millis = Self.libraryWait(timeout)
+        // Whole milliseconds, as a client's lock wait is sent to a server.
+        var wait: UInt64 = 0
+        if lockWait > 0 {
+            let wanted = lockWait * 1000
+            wait = wanted < 18_446_744_073_709_551_616.0 ? UInt64(wanted) : UInt64.max
+        }
+        return try Self.answered { answer, length, error in
+            return hoie_db_begin_serial(handle, wait, millis, answer, length, error)
+        }
+    }
+
+    /// A timeout as the library takes it: whole milliseconds, at least
+    /// one, since 0 means no limit.
+    private static func libraryWait(_ timeout: Double?) -> UInt64 {
+        guard let timeout = timeout else {
+            return 0
+        }
+        let wanted = (timeout * 1000).rounded(.up)
+        if wanted < 1 {
+            return 1
+        }
+        return wanted < 18_446_744_073_709_551_616.0 ? UInt64(wanted) : 0
+    }
+
+    /// What a call of the library answered, its copy freed; or the
+    /// connection's end, thrown.
+    private static func answered(
+        _ call: (UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<Int>, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+    ) throws -> [UInt8] {
         var answer: UnsafeMutablePointer<UInt8>? = nil
         var length: Int = 0
         var error: UnsafeMutablePointer<CChar>? = nil
-        let status: Int32 = frame.withUnsafeBufferPointer { buffer -> Int32 in
-            return hoie_db_call(handle, buffer.baseAddress, buffer.count, millis, &answer, &length, &error)
-        }
+        let status = call(&answer, &length, &error)
         if status == HOIE_DB_OK {
             guard let bytes = answer else {
                 return []
@@ -121,6 +151,10 @@ private struct Made {
 
 /// The databases of one data directory, open in this process.
 public final class Embedded {
+    /// The longest an archive keeps commits for, in seconds, short of for
+    /// ever: 36500 days.
+    public static let longestArchiveKeep: Double = 36_500 * 86_400
+
     private let directory: OpaquePointer
     private let lock = NSLock()
     private var made: [Made] = []
@@ -137,15 +171,101 @@ public final class Embedded {
     /// it starts. One process has a directory at a time: while this one
     /// holds it, another process, or a server, cannot open it, and this
     /// throws a `DbError` with the code `.io` saying so.
-    public static func open(_ path: String) throws -> Embedded {
+    ///
+    /// The settings are a server's (docs/OPERATIONS.md in the repository),
+    /// times in seconds; what is left nil is a server's default:
+    ///
+    /// - `cacheMB`: memory for cached pages, shared by every database, in
+    ///   MB (DATABASE_CACHE_MB): 32.
+    /// - `sync`: whether a commit waits for the disk: true. False is for
+    ///   tests: a crash can then lose the last moments of commits, never
+    ///   corrupt them.
+    /// - `lockWait`: how long a write that is not in a transaction waits
+    ///   for the database's write lock: 30. A client's own `lockWait` is
+    ///   how long its transactions wait.
+    /// - `slowStatement`: a statement that takes this long or longer is
+    ///   written to the process's standard error, with what it read
+    ///   (DATABASE_SLOW_MS). Nil writes none.
+    /// - `plan`: whether a query that names no way in has one chosen for
+    ///   it (DATABASE_PLAN): true. False: it reads its whole table.
+    /// - `archive`: a directory to keep the log in beyond its checkpoints,
+    ///   so that a database can be restored as it stood at a moment
+    ///   (DATABASE_ARCHIVE). Nil keeps none.
+    /// - `archiveEvery`: with an archive, the longest a commit waits
+    ///   before its log file is copied there (DATABASE_ARCHIVE_SECONDS):
+    ///   60; zero leaves it to the ordinary checkpoints.
+    /// - `archiveKeep`: with an archive, how far back it restores to
+    ///   (DATABASE_ARCHIVE_DAYS): 7 days; zero keeps everything, for ever.
+    ///   At most `longestArchiveKeep`.
+    ///
+    /// Settings that cannot be, such as a negative time, throw a `DbError`
+    /// with the code `.invalidRequest`, and nothing is opened.
+    public static func open(
+        _ path: String, cacheMB: UInt64? = nil, sync: Bool? = nil, lockWait: Double? = nil, slowStatement: Double? = nil, plan: Bool? = nil,
+        archive: String? = nil, archiveEvery: Double? = nil, archiveKeep: Double? = nil
+    ) throws -> Embedded {
         if path.utf8.contains(0) {
             throw DbError(.io, "the path \(path) holds a zero byte")
         }
+        var settings = HoieDbSettings()
+        hoie_db_settings_default(&settings)
+        if let cacheMB = cacheMB {
+            guard cacheMB <= UInt64(Int.max) >> 20 else {
+                throw invalidSetting("a page cache of \(cacheMB) MB is more than this machine can address")
+            }
+            settings.cache_mb = cacheMB
+        }
+        if let sync = sync {
+            settings.sync = sync ? 1 : 0
+        }
+        if let lockWait = lockWait {
+            settings.lock_wait_ms = try millis(lockWait, "the lock wait")
+        }
+        if let slowStatement = slowStatement {
+            settings.slow_ms = try Int64(clamping: millis(slowStatement, "the slow statement"))
+        }
+        if let plan = plan {
+            settings.plan = plan ? 1 : 0
+        }
+        if let archiveEvery = archiveEvery {
+            settings.archive_every_ms = try millis(archiveEvery, "the archive's wait")
+        }
+        if let archiveKeep = archiveKeep {
+            guard archiveKeep <= longestArchiveKeep else {
+                throw invalidSetting("an archive keeps commits for at most 36500 days, or for ever (zero)")
+            }
+            settings.archive_keep_ms = try millis(archiveKeep, "the archive's keep")
+        }
         var error: UnsafeMutablePointer<CChar>? = nil
-        guard let directory = hoie_db_open(path, &error) else {
+        let opened: OpaquePointer?
+        if let archive = archive {
+            guard !archive.isEmpty && !archive.utf8.contains(0) else {
+                throw invalidSetting("the archive is not the path of a directory")
+            }
+            opened = archive.withCString { named -> OpaquePointer? in
+                settings.archive = named
+                return hoie_db_open_with(path, &settings, &error)
+            }
+        } else {
+            opened = hoie_db_open_with(path, &settings, &error)
+        }
+        guard let directory = opened else {
             throw DbError(.io, taken(error))
         }
         return Embedded(directory)
+    }
+
+    private static func invalidSetting(_ why: String) -> DbError {
+        return DbError(.invalidRequest, "invalid setting of the directory: \(why)")
+    }
+
+    /// Seconds of the settings as whole milliseconds, as the library takes them.
+    private static func millis(_ seconds: Double, _ what: String) throws -> UInt64 {
+        guard seconds >= 0 else {
+            throw invalidSetting("\(what) is not a time: \(seconds) seconds")
+        }
+        let wanted = (seconds * 1000).rounded()
+        return wanted < 18_446_744_073_709_551_616.0 ? UInt64(wanted) : UInt64.max
     }
 
     /// A client of the database `name`, as its owner: the database is
@@ -153,6 +273,12 @@ public final class Embedded {
     /// database as it is now: if the database is dropped, or restored
     /// over, ask again. The settings are a `Config`'s, in seconds.
     public func database(_ name: String, poolSize: Int? = nil, statementTimeout: Double? = nil, lockWait: Double? = nil) throws -> Client {
+        return try client(handle(name), name, poolSize, statementTimeout, lockWait)
+    }
+
+    /// The database `name` of the directory, created if there is none of
+    /// that name.
+    func handle(_ name: String) throws -> DatabaseHandle {
         if name.utf8.contains(0) {
             throw DbError(.invalidRequest, "a database's name cannot hold a zero byte")
         }
@@ -160,7 +286,7 @@ public final class Embedded {
         guard let pointer = hoie_db_database(directory, name, &error) else {
             throw DbError(.io, taken(error))
         }
-        return try client(DatabaseHandle(pointer), name, poolSize, statementTimeout, lockWait)
+        return DatabaseHandle(pointer)
     }
 
     /// A client on no database: for creating, dropping and listing them,

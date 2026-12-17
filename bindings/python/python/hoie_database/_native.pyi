@@ -1,6 +1,16 @@
 from typing import Optional, Tuple
 
-def open(path: str) -> Directory: ...
+def open(
+    path: str,
+    cache_mb: Optional[int] = None,
+    sync: Optional[bool] = None,
+    lock_wait: Optional[float] = None,
+    slow_statement: Optional[float] = None,
+    plan: Optional[bool] = None,
+    archive: Optional[str] = None,
+    archive_every: Optional[float] = None,
+    archive_keep: Optional[float] = None,
+) -> Directory: ...
 
 class Directory:
     def database(self, name: str) -> Database: ...
@@ -13,4 +23,5 @@ class Database:
 
 class Connection:
     def call(self, frame: bytes, timeout: Optional[float] = None) -> bytes: ...
+    def begin_serial(self, lock_wait_ms: int, timeout: Optional[float] = None) -> bytes: ...
     def close(self) -> None: ...

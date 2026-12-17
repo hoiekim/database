@@ -25,7 +25,7 @@ await db.InsertAsync(Insert.Into("items").Set("id", 1).Set("name", "nut"));
 Rows items = await db.QueryAsync(Query.Table("items"));
 ```
 
-The package adds `Embedded` and `Settings` to what `Hoie.Database.Client`
+The package adds `Embedded`, `Settings` and `DirectorySettings` to what `Hoie.Database.Client`
 has. The client's README and `docs/CLIENT.md` in the repository describe
 the vocabulary; this package changes only where the client's requests
 go. Code inside a namespace that begins `Hoie.Database` reads `Client`
@@ -36,7 +36,16 @@ as the client's namespace, and names the type with
 
 - `Embedded.OpenAsync(path)` opens the databases in the directory,
   creating it if it is not there and recovering each database as a
-  server does when it starts.
+  server does when it starts. `Embedded.OpenAsync(path, new
+  DirectorySettings { CacheMb = 64 })` opens it with a server's settings
+  (`docs/OPERATIONS.md`), each its default where it is left null:
+  `CacheMb` (32), `Sync` (true), `LockWait` (30 seconds; a write that is
+  not in a transaction), `SlowStatement` (none; statements this slow are
+  written to standard error with what they read), `Plan` (true),
+  `Archive` (none; a directory to keep the log in, for restoring to a
+  moment), `ArchiveEvery` (60 seconds) and `ArchiveKeep` (7 days, at most
+  `DirectorySettings.LongestArchiveKeep`; zero for ever). A setting that
+  cannot be is an `ArgumentException`, and nothing is opened.
 - `here.DatabaseAsync(name, settings)` is a client of the database
   `name`, which is created if there is none. `settings` may set
   `PoolSize`, `StatementTimeout` and `LockWait`, as in a `Config`. The
@@ -44,6 +53,10 @@ as the client's namespace, and names the type with
   or restored over, the client is told so with `Unavailable`; ask again.
 - `here.AdminAsync()` is a client on no database, for creating, dropping
   and listing databases and restoring.
+- A client's `SerialAsync(work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `ExclusiveAsync`.
 - `here.CloseAsync()`, which disposing calls, writes a checkpoint of
   every database and closes the clients made from it. Not calling it
   loses nothing: what was committed is in the log, and the next opening

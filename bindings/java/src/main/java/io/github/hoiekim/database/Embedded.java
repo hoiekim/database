@@ -55,7 +55,21 @@ public final class Embedded implements AutoCloseable {
      *     process holds it
      */
     public static Embedded open(Path path) throws IOException {
-        return new Embedded(Native.open(path.toString()));
+        return open(path, new Settings());
+    }
+
+    /**
+     * The same, with {@code settings}: the page cache, sync, the lock wait,
+     * the slow-statement log, the planner and the archive, as a server takes
+     * them from its environment.
+     *
+     * @throws IllegalArgumentException if the settings cannot be, as a page
+     *     cache larger than this machine can address; nothing is opened
+     * @throws IOException if the directory cannot be opened, as when another
+     *     process holds it
+     */
+    public static Embedded open(Path path, Settings settings) throws IOException {
+        return new Embedded(settings.open(path));
     }
 
     /**

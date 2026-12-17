@@ -23,6 +23,15 @@ final class NativeConnection implements Transport {
         }
     }
 
+    @Override
+    public byte[] beginSerial(Duration lockWait, Duration timeout) throws IOException {
+        try {
+            return Native.beginSerial(handle, Settings.nanos(lockWait), nanos(timeout));
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
     /** What the library is given for {@code timeout}: 0 for none, otherwise at least a nanosecond. */
     static long nanos(Duration timeout) {
         if (timeout == null) {

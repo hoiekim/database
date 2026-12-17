@@ -41,7 +41,10 @@ public sealed class EmbeddedTests : IDisposable
     /// what it printed. An <see cref="IOException"/> with what it said if
     /// it failed; the test fails if it does not end of itself within a minute.
     /// </summary>
-    private async Task<string> ElsewhereAsync(string command)
+    private async Task<string> ElsewhereAsync(string command) => (await ElsewhereAsync(command, Data)).Output;
+
+    /// <summary>The same, on <paramref name="directory"/>: what it printed, and what it wrote to its standard error.</summary>
+    private static async Task<(string Output, string Errors)> ElsewhereAsync(string command, string directory)
     {
         string program = Path.Combine(AppContext.BaseDirectory, "Hoie.Database.Elsewhere.dll");
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
@@ -49,7 +52,7 @@ public sealed class EmbeddedTests : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (string arg in new[] { "exec", program, Data, command })
+        foreach (string arg in new[] { "exec", program, directory, command })
         {
             start.ArgumentList.Add(arg);
         }
@@ -66,7 +69,15 @@ public sealed class EmbeddedTests : IDisposable
         {
             throw new IOException(await error);
         }
-        return (await output).Trim();
+        return ((await output).Trim(), await error);
+    }
+
+    /// <summary>The whole number in <paramref name="report"/> just before <paramref name="after"/>, on its line that starts <paramref name="line"/>.</summary>
+    private static long NumberBefore(string report, string line, string after)
+    {
+        string found = report.Split('\n').First(each => each.TrimStart().StartsWith(line, StringComparison.Ordinal));
+        string before = found[..found.IndexOf(" " + after, StringComparison.Ordinal)];
+        return long.Parse(before[(before.LastIndexOf(' ') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
     }
 
     [Fact]
@@ -230,5 +241,141 @@ public sealed class EmbeddedTests : IDisposable
         await named.WaitForExitAsync();
         Assert.Equal(0, named.ExitCode);
         Assert.True(Directory.Exists(Data));
+    }
+
+    [Fact]
+    public async Task ADirectoryIsOpenedAsItsSettingsSay()
+    {
+        foreach (bool sync in new[] { false, true })
+        {
+            ulong cacheMb = sync ? 5UL : 3UL;
+            string archive = Path.Combine(_dir, $"archive-{sync}");
+            var settings = new DirectorySettings { CacheMb = cacheMb, Sync = sync, LockWait = TimeSpan.FromMilliseconds(200), Archive = archive };
+            await using (Embedded here = await Embedded.OpenAsync(Path.Combine(_dir, $"data-{sync}"), settings))
+            {
+                DbClient db = await here.DatabaseAsync("shop");
+                await db.CreateTableAsync(Accounts());
+                long before = NumberBefore(await db.Admin.StatsAsync(), "database shop:", "syncs of the log");
+                for (int id = 1; id <= 5; id++)
+                {
+                    await db.InsertAsync(Insert.Into("accounts").Set("id", id).Set("balance", 0));
+                }
+                string report = await db.Admin.StatsAsync();
+                Assert.Equal((long)cacheMb * (1 << 20) / 8192, NumberBefore(report, "cache:", "pages"));
+                // Each of the five commits is synced, or none is.
+                long synced = NumberBefore(report, "database shop:", "syncs of the log") - before;
+                Assert.True(sync ? synced >= 5 : synced == 0, $"{synced} syncs of the log for five commits, with sync {sync}");
+                Assert.Contains(report.Split('\n'), line => line.StartsWith("archive of shop:", StringComparison.Ordinal));
+                // A write waits for the write lock as long as the directory says.
+                await using (Transaction tx = await db.BeginAsync())
+                {
+                    await tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", 1));
+                    var waited = await CodeAsync(ErrorCode.LockTimeout, async () => await (await here.DatabaseAsync("shop")).InsertAsync(Insert.Into("accounts").Set("id", 9).Set("balance", 0)));
+                    Assert.Contains("waited 200ms for the write lock", waited.Message, StringComparison.Ordinal);
+                }
+            }
+            Assert.NotEmpty(Directory.EnumerateFileSystemEntries(archive));
+        }
+        // Unless changed, each setting is a server's.
+        await using Embedded defaults = await Embedded.OpenAsync(Data, new DirectorySettings());
+        Assert.Equal(32L * (1 << 20) / 8192, NumberBefore(await (await defaults.AdminAsync()).Admin.StatsAsync(), "cache:", "pages"));
+    }
+
+    [Fact]
+    public async Task ADirectoryLogsItsSlowStatementsAndPlansItsQueriesAsItsSettingsSay()
+    {
+        // Planned, the query reads the one row its key names; not, the whole table.
+        Assert.Contains("read 0 index entries and 1 rows; chose ", await SlowQueryAsync("planned"), StringComparison.Ordinal);
+        Assert.EndsWith("read 0 index entries and 10 rows", await SlowQueryAsync("unplanned"), StringComparison.Ordinal);
+        var (_, quiet) = await ElsewhereAsync("quiet", Path.Combine(_dir, "quiet"));
+        Assert.DoesNotContain("database: slow:", quiet, StringComparison.Ordinal);
+    }
+
+    /// <summary>The line Hoie.Database.Elsewhere's <paramref name="command"/> logged for its query.</summary>
+    private async Task<string> SlowQueryAsync(string command)
+    {
+        var (_, log) = await ElsewhereAsync(command, Path.Combine(_dir, command));
+        string? line = log.Split('\n').Select(each => each.TrimEnd('\r')).FirstOrDefault(each => each.StartsWith("database: slow:", StringComparison.Ordinal) && each.Contains("query", StringComparison.Ordinal));
+        Assert.True(line is not null, $"no slow query in {log}");
+        return line!;
+    }
+
+    [Fact]
+    public async Task SettingsThatCannotBeAreRefusedBeforeAnythingIsOpened()
+    {
+        foreach (DirectorySettings settings in new[]
+        {
+            new DirectorySettings { CacheMb = ulong.MaxValue },
+            new DirectorySettings { LockWait = TimeSpan.FromMilliseconds(-1) },
+            new DirectorySettings { SlowStatement = TimeSpan.FromMilliseconds(-1) },
+            new DirectorySettings { ArchiveEvery = TimeSpan.FromSeconds(-1) },
+            new DirectorySettings { Archive = "" },
+            new DirectorySettings { ArchiveKeep = DirectorySettings.LongestArchiveKeep + TimeSpan.FromSeconds(1) },
+        })
+        {
+            var refused = await Assert.ThrowsAnyAsync<ArgumentException>(() => Embedded.OpenAsync(Data, settings));
+            Assert.StartsWith("invalid setting of the directory: ", refused.Message, StringComparison.Ordinal);
+        }
+        Assert.False(Directory.Exists(Data), "a directory was made for settings that were refused");
+        // The longest an archive keeps is allowed.
+        await using Embedded here = await Embedded.OpenAsync(Data, new DirectorySettings { Archive = Path.Combine(_dir, "archive"), ArchiveKeep = DirectorySettings.LongestArchiveKeep });
+    }
+
+    [Fact]
+    public async Task SerialBeginsASerialTransactionOnTheDirectorysConnection()
+    {
+        await using Embedded here = await Embedded.OpenAsync(Data);
+        var directory = (DirectoryHandle)typeof(Embedded).GetField("_directory", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(here)!;
+        using DatabaseHandle shop = Native.Database(directory, "shop", out IntPtr error);
+        Native.Message(error, "");
+        // A client of the directory as Embedded makes one, on connections
+        // that count the serial transactions they begin.
+        var begun = new List<TimeSpan>();
+        Task<ITransport> Connect(System.Threading.CancellationToken _) =>
+            Task.FromResult<ITransport>(new Counting(new Embedded.Transport(Native.Connect(shop)), begun));
+        DbClient db = await DbClient.ConnectAsync(new Config("", 0, "shop", "") { LockWait = TimeSpan.FromSeconds(7) }, Connect);
+        await db.CreateTableAsync(Accounts());
+        await db.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 100));
+        long seen = await db.SerialAsync(async tx =>
+        {
+            long before = (await tx.GetAsync("accounts", [1]))!.Get<long>("balance");
+            await tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", before - 30));
+            return before;
+        });
+        Assert.Equal(100L, seen);
+        Assert.Equal([TimeSpan.FromSeconds(7)], begun);
+        Assert.Equal([70L], await BalancesAsync(db));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.SerialAsync(async tx =>
+        {
+            await tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", 0));
+            throw new InvalidOperationException("insufficient funds");
+        }));
+        Assert.Equal([70L], await BalancesAsync(db));
+        Assert.Equal(2, begun.Count);
+        db.Close();
+        // A client of Embedded does the same.
+        DbClient held = await here.DatabaseAsync("other");
+        await held.CreateTableAsync(Accounts());
+        await held.SerialAsync(tx => tx.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 5)));
+        Assert.Equal([5L], await BalancesAsync(held));
+    }
+
+    /// <summary>A connection of the directory that counts the serial transactions it begins.</summary>
+    private sealed class Counting(Embedded.Transport inner, List<TimeSpan> begun) : ITransport
+    {
+        public Task<byte[]> CallAsync(ReadOnlyMemory<byte> frame) => inner.CallAsync(frame);
+
+        public Task<byte[]>? BeginSerialAsync(TimeSpan lockWait)
+        {
+            // Null: the connection has none, and the client falls back to an exclusive one.
+            Task<byte[]>? pending = inner.BeginSerialAsync(lockWait);
+            if (pending is not null)
+            {
+                begun.Add(lockWait);
+            }
+            return pending;
+        }
+
+        public void Close() => inner.Close();
     }
 }

@@ -12,10 +12,11 @@ import { type TestContext, after, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
-import { Client, ColumnDef, DbError, ErrorCode, Insert, type Peer, Query, TableDef, Type, over } from "../lib/browser.js";
+import { Client, ColumnDef, DbError, ErrorCode, Insert, type Peer, Query, TableDef, Type, Update, col, over } from "../lib/browser.js";
 import { LONGEST_PATH, OpfsStore, crc32 } from "../lib/opfs.js";
 import { type Port, serve } from "../lib/serve.js";
 import { Errno, Refused } from "../lib/tree.js";
+import { dump } from "./dump.js";
 import { Directory, FakeLocks, allowGrowth, crash, failWrites, flushes } from "./opfs.js";
 import { endAll, host, locks, openIn } from "./page.js";
 
@@ -304,6 +305,147 @@ test("a directory in memory is new when it is opened, and gone when it is closed
     assert.deepEqual(await (await other.database("shop")).describe(), []);
   } finally {
     await other.close();
+    await here.close();
+  }
+});
+
+test("a page's directory restores a dump, kept from one opening to the next", async (t) => {
+  const root = origin(t);
+  let here = await openIn(root, "data");
+  try {
+    const admin = await here.admin();
+    const pieces = dump("shop", [[1, 10], [2, 20]]);
+    await admin.admin.restore([pieces.subarray(0, 30), pieces.subarray(30)]);
+    assert.deepEqual(await balances(await here.database("shop")), [10, 20]);
+    await code(ErrorCode.AlreadyExists, admin.admin.restore(dump("shop", [[1, 99]])));
+    await admin.admin.restore(dump("shop", [[1, 30]]), true);
+    const whole = dump("shop", [[1, 40]]);
+    await code(ErrorCode.InvalidRequest, admin.admin.restore(whole.subarray(0, whole.length - 3), true));
+    assert.deepEqual(await balances(await here.database("shop")), [30]);
+  } finally {
+    await here.close();
+  }
+  here = await openIn(root, "data");
+  try {
+    assert.deepEqual(await balances(await here.database("shop")), [30]);
+  } finally {
+    await here.close();
+  }
+});
+
+/** The number in `report` right before `after`, on the line that begins with `line`. */
+function numberBefore(report: string, line: string, after: string): number {
+  const found = report.split("\n").find((l) => l.startsWith(line));
+  assert.ok(found, `no line ${line} in ${report}`);
+  const words = found.slice(0, found.indexOf(after)).trim().split(/[ ,]+/);
+  return Number(words[words.length - 1]);
+}
+
+test("a page's directory is opened as its settings say, but for an archive", async (t) => {
+  const root = origin(t);
+  for (const [cacheMb, sync] of [
+    [3, false],
+    [5, true],
+  ] as const) {
+    const here = await openIn(root, `data-${sync}`, { cacheMb, sync, lockWait: 0.2 });
+    try {
+      const db = await here.database("shop");
+      await db.createTable(accounts());
+      const syncs = async (): Promise<number> => numberBefore(await db.admin.stats(), "database shop:", "syncs of the log");
+      const before = await syncs();
+      for (let id = 1; id <= 5; id++) await db.insert(Insert.into("accounts").set("id", id).set("balance", 0));
+      const report = await db.admin.stats();
+      assert.equal(numberBefore(report, "cache:", "pages"), (cacheMb * 2 ** 20) / 8192, report);
+      const synced = (await syncs()) - before;
+      assert.ok(sync ? synced >= 5 : synced === 0, `${synced} syncs of the log for five commits, with sync ${sync}`);
+      const tx = await db.begin();
+      await tx.update(Update.table("accounts").key([1]).set("balance", 1));
+      const waited = await code(ErrorCode.LockTimeout, (await here.database("shop")).insert(Insert.into("accounts").set("id", 9).set("balance", 0)));
+      assert.match(waited.message, /waited 200ms for the write lock/);
+      await tx.rollback();
+    } finally {
+      await here.close();
+    }
+  }
+  // The slow-statement log is the worker's console, and the planner is
+  // as it is told.
+  const logged: string[] = [];
+  const error = console.error;
+  console.error = (line: unknown) => logged.push(String(line));
+  try {
+    for (const plan of [true, false]) {
+      const here = await openIn(root, `slow-${plan}`, { storage: "memory", plan, slowStatement: 0 });
+      try {
+        const db = await here.database("shop");
+        await db.createTable(accounts());
+        for (let id = 1; id <= 10; id++) await db.insert(Insert.into("accounts").set("id", id).set("balance", 0));
+        await db.query(Query.table("accounts").filter(col("id").eq(3)));
+      } finally {
+        await here.close();
+      }
+    }
+  } finally {
+    console.error = error;
+  }
+  const queries = logged.filter((line) => line.startsWith("database: slow:") && line.includes("query"));
+  assert.equal(queries.length, 2, logged.join("\n"));
+  assert.match(queries[0]!, /read 0 index entries and 1 rows; chose /);
+  assert.match(queries[1]!, /read 0 index entries and 10 rows$/);
+  // A browser has no directory for an archive: refused, and nothing is
+  // opened, as with any setting that cannot be.
+  for (const [options, why] of [
+    [{ archive: "archive" }, /a browser has no directory for an archive/],
+    [{ cacheMb: -1 }, /cacheMb/],
+    [{ cache: 3 }, /unknown setting, cache/],
+  ] as [object, RegExp][]) {
+    const refused = await code(ErrorCode.InvalidRequest, openIn(root, "refused", options));
+    assert.match(refused.message, why);
+  }
+  assert.ok(!readdirSync(root).includes("refused"), "a directory was made for settings that were refused");
+});
+
+test("serial begins a serial transaction in the worker", async (t) => {
+  const { port1, port2 } = new MessageChannel();
+  serve(port1 as unknown as Port, host(origin(t)));
+  t.after(() => {
+    port1.close();
+    port2.close();
+  });
+  // The page's side, with the serial transactions it asks for counted.
+  let begun = 0;
+  const port = port2 as unknown as Peer;
+  const peer: Peer = {
+    postMessage: (message) => {
+      if ((message as { op?: string }).op === "serial") begun++;
+      port.postMessage(message);
+    },
+    set onmessage(listener) {
+      port.onmessage = listener;
+    },
+    get onmessage() {
+      return port.onmessage;
+    },
+  };
+  const here = await over(peer, "data");
+  try {
+    const db = await here.database("shop");
+    await db.createTable(accounts());
+    await db.insert(Insert.into("accounts").set("id", 1).set("balance", 100));
+    const seen = await db.serial(async (tx) => {
+      const seen = (await tx.get("accounts", [1]))!.int("balance");
+      await tx.update(Update.table("accounts").key([1]).set("balance", col("balance").sub(30)));
+      return seen;
+    });
+    assert.deepEqual([seen, begun], [100, 1]);
+    await assert.rejects(
+      db.serial(async (tx) => {
+        await tx.update(Update.table("accounts").key([1]).set("balance", 0));
+        throw new Error("insufficient funds");
+      }),
+      /insufficient funds/,
+    );
+    assert.deepEqual([await balances(db), begun], [[70], 2]);
+  } finally {
     await here.close();
   }
 });

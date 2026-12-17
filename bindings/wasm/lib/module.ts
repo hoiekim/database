@@ -4,7 +4,9 @@
 // (`index.ts`); in a browser, `wasi.ts` gives it one kept in the browser's
 // storage (`serve.ts`). Nothing here is Node's or a browser's.
 
-import type { Transport } from "@hoie/database-client";
+import { DbError, ErrorCode, type Transport } from "@hoie/database-client";
+
+import type { Read } from "./settings.js";
 
 // What is used of the global `WebAssembly`, which the types of Node 22 do
 // not describe.
@@ -45,6 +47,7 @@ interface Exports {
   hoie_db_out_ptr(): number;
   hoie_db_out_len(): number;
   hoie_db_open(path: number, len: number): number;
+  hoie_db_open_with(path: number, len: number, cacheMb: number, sync: number, lockWaitMs: number, slowMs: number, plan: number, archive: number, archiveLen: number, archiveEveryMs: number, archiveKeepMs: number): number;
   hoie_db_database(directory: number, name: number, len: number): number;
   hoie_db_admin(directory: number): number;
   hoie_db_close(directory: number): number;
@@ -52,6 +55,7 @@ interface Exports {
   hoie_db_database_release(database: number): void;
   hoie_db_database_free(database: number): void;
   hoie_db_call(connection: number, frame: number, len: number): number;
+  hoie_db_begin_serial(connection: number, lockWaitMs: number): number;
   hoie_db_poll(call: number): number;
   hoie_db_connection_close(connection: number): void;
   hoie_db_connection_free(connection: number): void;
@@ -99,10 +103,36 @@ export class Instance {
     return new TextDecoder().decode(this.out());
   }
 
-  /** Opens the directory, and its databases. Its number. */
-  open(): number {
-    const directory = this.with(new TextEncoder().encode(MOUNTED), (ptr, len) => this.exports.hoie_db_open(ptr, len));
-    if (directory === 0) throw new Error(this.reason());
+  /**
+   * Opens the directory, and its databases, with `settings`; their
+   * archive, if any, is the path the module sees it at. Its number.
+   */
+  open(settings: Read): number {
+    const encoder = new TextEncoder();
+    const directory = this.with(encoder.encode(MOUNTED), (ptr, len) =>
+      this.with(encoder.encode(settings.archive ?? ""), (archive, archiveLen) =>
+        this.exports.hoie_db_open_with(
+          ptr,
+          len,
+          settings.cacheMb,
+          settings.sync ? 1 : 0,
+          settings.lockWait * 1000,
+          settings.slowStatement === null ? -1 : settings.slowStatement * 1000,
+          settings.plan ? 1 : 0,
+          archive,
+          archiveLen,
+          settings.archiveEvery * 1000,
+          settings.archiveKeep * 1000,
+        ),
+      ),
+    );
+    if (directory === 0) {
+      const reason = this.reason();
+      // Settings only the module could tell cannot be, as a page cache
+      // larger than it can address.
+      if (reason.startsWith("invalid setting of the directory: ")) throw new DbError(ErrorCode.InvalidRequest, reason);
+      throw new Error(reason);
+    }
     return directory;
   }
 
@@ -149,16 +179,19 @@ export class Instance {
     if (connection === 0) throw new Error(this.reason());
     this.connections++;
     let open = true;
+    /** The answer to the request `begin` begins, once it is in. */
+    const answer = (begin: () => number): Promise<Uint8Array> =>
+      new Promise((answered, failed) => {
+        if (!open) throw new Error("the connection was closed");
+        const call = begin();
+        if (call === 0) throw new Error(this.reason());
+        this.waiting.set(call, { answered, failed });
+        this.rest = 0;
+        this.poll();
+      });
     return {
-      call: (frame: Uint8Array): Promise<Uint8Array> =>
-        new Promise((answered, failed) => {
-          if (!open) throw new Error("the connection was closed");
-          const call = this.with(frame, (ptr, len) => this.exports.hoie_db_call(connection, ptr, len));
-          if (call === 0) throw new Error(this.reason());
-          this.waiting.set(call, { answered, failed });
-          this.rest = 0;
-          this.poll();
-        }),
+      call: (frame: Uint8Array): Promise<Uint8Array> => answer(() => this.with(frame, (ptr, len) => this.exports.hoie_db_call(connection, ptr, len))),
+      beginSerial: (lockWaitMs: number): Promise<Uint8Array> => answer(() => this.exports.hoie_db_begin_serial(connection, lockWaitMs)),
       close: (): void => {
         if (!open) return;
         open = false;

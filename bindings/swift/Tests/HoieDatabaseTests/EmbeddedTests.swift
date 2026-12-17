@@ -6,7 +6,7 @@
 
 import Foundation
 import XCTest
-import HoieDatabase
+@testable import HoieDatabase
 
 private func accounts() -> TableDef {
     return TableDef("accounts").column(ColumnDef("id", .int)).column(ColumnDef("balance", .int)).primaryKey(["id"])
@@ -44,6 +44,12 @@ final class EmbeddedTests: XCTestCase {
     /// own: what it printed. It throws if the process fails, or does not
     /// end of itself within a minute.
     private func elsewhere(_ command: String) throws -> String {
+        return try elsewhere(command, at: path).printed
+    }
+
+    /// The same on the data directory `at`: what it printed, and what it
+    /// wrote to its standard error.
+    private func elsewhere(_ command: String, at path: String) throws -> (printed: String, said: String) {
         let program = elsewhereProgram()
         guard FileManager.default.fileExists(atPath: program.path) else {
             throw DbError(.io, "\(program.path) is not there: it is built with the tests, with DATABASE_TEST_EMBEDDED set")
@@ -70,7 +76,7 @@ final class EmbeddedTests: XCTestCase {
         if process.terminationStatus != 0 {
             throw DbError(.io, said.trimmingCharacters(in: .whitespacesAndNewlines))
         }
-        return printed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (printed.trimmingCharacters(in: .whitespacesAndNewlines), said)
     }
 
     @discardableResult
@@ -181,5 +187,155 @@ final class EmbeddedTests: XCTestCase {
         code(.unavailable) { try db.query(Query.table("accounts")) }
         // Asked for again, it is a new one.
         XCTAssertEqual(try here.database("shop").describe(), [])
+    }
+
+    /// The whole number in `report` just before ` <after>`, on its line
+    /// that starts `line`.
+    private func number(in report: String, on line: String, before after: String) throws -> Int {
+        let found = try XCTUnwrap(report.split(separator: "\n").first { $0.trimmingCharacters(in: .whitespaces).hasPrefix(line) }, report)
+        let end = try XCTUnwrap(found.range(of: " " + after), report)
+        let before = found[found.startIndex..<end.lowerBound]
+        return try XCTUnwrap(Int(before.split(separator: " ").last ?? ""), report)
+    }
+
+    func testADirectoryIsOpenedAsItsSettingsSay() throws {
+        let top = URL(fileURLWithPath: path).deletingLastPathComponent()
+        for sync in [false, true] {
+            let cacheMB: UInt64 = sync ? 5 : 3
+            let archive = top.appendingPathComponent("archive-\(sync)").path
+            let here = try Embedded.open(top.appendingPathComponent("data-\(sync)").path, cacheMB: cacheMB, sync: sync, lockWait: 0.2, archive: archive)
+            let db = try here.database("shop")
+            try db.createTable(accounts())
+            let before = try number(in: db.admin.stats(), on: "database shop:", before: "syncs of the log")
+            for id in 1...5 {
+                _ = try db.insert(Insert.into("accounts").set("id", id).set("balance", 0))
+            }
+            let report = try db.admin.stats()
+            XCTAssertEqual(try number(in: report, on: "cache:", before: "pages"), Int(cacheMB) * (1 << 20) / 8192)
+            // Each of the five commits is synced, or none is.
+            let synced = try number(in: report, on: "database shop:", before: "syncs of the log") - before
+            XCTAssertTrue(sync ? synced >= 5 : synced == 0, "\(synced) syncs of the log for five commits, with sync \(sync)")
+            XCTAssertTrue(report.split(separator: "\n").contains { $0.hasPrefix("archive of shop:") }, report)
+            // A write waits for the write lock as long as the directory says.
+            let tx = try db.begin()
+            _ = try tx.update(Update.table("accounts").key([1]).set("balance", 1))
+            let waited = code(.lockTimeout) { try here.database("shop").insert(Insert.into("accounts").set("id", 9).set("balance", 0)) }
+            XCTAssertTrue(waited?.message.contains("waited 200ms for the write lock") ?? false, "\(String(describing: waited))")
+            try tx.rollback()
+            try here.close()
+            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: archive).isEmpty)
+        }
+        // Unless changed, each setting is a server's.
+        let here = try Embedded.open(path)
+        defer {
+            try? here.close()
+        }
+        XCTAssertEqual(try number(in: here.admin().admin.stats(), on: "cache:", before: "pages"), 32 * (1 << 20) / 8192)
+    }
+
+    func testADirectoryLogsItsSlowStatementsAndPlansItsQueriesAsItsSettingsSay() throws {
+        let top = URL(fileURLWithPath: path).deletingLastPathComponent()
+        // The line the other process logged for its query.
+        func slowQuery(_ command: String) throws -> String {
+            let said = try elsewhere(command, at: top.appendingPathComponent(command).path).said
+            let line = said.split(separator: "\n").first { $0.hasPrefix("database: slow:") && $0.contains("query") }
+            return String(try XCTUnwrap(line, "no slow query in \(said)"))
+        }
+        // Planned, the query reads the one row its key names; not, the whole table.
+        XCTAssertTrue(try slowQuery("planned").contains("read 0 index entries and 1 rows; chose "))
+        XCTAssertTrue(try slowQuery("unplanned").hasSuffix("read 0 index entries and 10 rows"))
+        let quiet = try elsewhere("quiet", at: top.appendingPathComponent("quiet").path).said
+        XCTAssertFalse(quiet.contains("database: slow:"), quiet)
+    }
+
+    func testSettingsThatCannotBeAreRefusedBeforeAnythingIsOpened() throws {
+        let refused: [() throws -> Embedded] = [
+            { try Embedded.open(self.path, cacheMB: UInt64.max) },
+            { try Embedded.open(self.path, lockWait: -1) },
+            { try Embedded.open(self.path, slowStatement: -0.001) },
+            { try Embedded.open(self.path, archiveEvery: Double.nan) },
+            { try Embedded.open(self.path, archive: "") },
+            { try Embedded.open(self.path, archiveKeep: Embedded.longestArchiveKeep + 1) },
+        ]
+        for attempt in refused {
+            let why = code(.invalidRequest) { try attempt() }
+            XCTAssertTrue(why?.message.hasPrefix("invalid setting of the directory: ") ?? false, "\(String(describing: why))")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+        // The longest an archive keeps is allowed.
+        let archive = URL(fileURLWithPath: path).deletingLastPathComponent().appendingPathComponent("archive").path
+        try Embedded.open(path, archive: archive, archiveKeep: Embedded.longestArchiveKeep).close()
+    }
+
+    func testSerialBeginsASerialTransactionOnTheDirectorysConnection() throws {
+        let here = try Embedded.open(path)
+        defer {
+            try? here.close()
+        }
+        // A client of the directory as Embedded makes one, on connections
+        // that count the serial transactions they begin.
+        let shop = try here.handle("shop")
+        let begun = Begun()
+        var config = Config(host: "", port: 0, database: "shop")
+        config.lockWait = 7
+        let db = try Client.connect(config, connector: { Counting(shop.connect(), begun) })
+        try db.createTable(accounts())
+        _ = try db.insert(Insert.into("accounts").set("id", 1).set("balance", 100))
+        let seen = try db.serial { tx -> Int64 in
+            let before = try XCTUnwrap(try tx.get("accounts", [1])?["balance"].intValue)
+            _ = try tx.update(Update.table("accounts").key([1]).set("balance", before - 30))
+            return before
+        }
+        XCTAssertEqual(seen, 100)
+        XCTAssertEqual(begun.lockWaits, [7])
+        XCTAssertEqual(try balances(db), [.int(70)])
+        XCTAssertThrowsError(try db.serial { tx -> Void in
+            _ = try tx.update(Update.table("accounts").key([1]).set("balance", 0))
+            throw DbError(.invalidRequest, "insufficient funds")
+        })
+        XCTAssertEqual(try balances(db), [.int(70)])
+        XCTAssertEqual(begun.lockWaits.count, 2)
+        db.close()
+        shop.release()
+        // A client of Embedded does the same.
+        let held = try here.database("other")
+        try held.createTable(accounts())
+        try held.serial { tx -> Void in
+            _ = try tx.insert(Insert.into("accounts").set("id", 1).set("balance", 5))
+        }
+        XCTAssertEqual(try balances(held), [.int(5)])
+    }
+}
+
+/// The lock waits of the serial transactions that `Counting` connections began.
+private final class Begun {
+    var lockWaits: [Double] = []
+}
+
+/// A connection of the directory that counts the serial transactions it begins.
+private final class Counting: Transport {
+    private let inner: any Transport
+    private let begun: Begun
+
+    init(_ inner: any Transport, _ begun: Begun) {
+        self.inner = inner
+        self.begun = begun
+    }
+
+    func call(_ frame: [UInt8], timeout: Double?) throws -> [UInt8] {
+        return try inner.call(frame, timeout: timeout)
+    }
+
+    func beginSerial(lockWait: Double, timeout: Double?) throws -> [UInt8]? {
+        // Nil: the connection has none, and the client falls back to an exclusive one.
+        let answer = try inner.beginSerial(lockWait: lockWait, timeout: timeout)
+        if answer != nil {
+            begun.lockWaits.append(lockWait)
+        }
+        return answer
+    }
+
+    func close() {
+        inner.close()
     }
 }

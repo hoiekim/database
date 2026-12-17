@@ -671,6 +671,67 @@ func (c *Client) Exclusive(ctx context.Context, work func(tx *Transaction) error
 	return tx.Commit(ctx)
 }
 
+// Serial runs work, once, in a transaction that is the database's only
+// writer while it runs, as Exclusive does, but without first waiting for
+// the commits before it to reach the disk: for transactions that queue
+// for the same rows.
+//
+// An Exclusive transaction shows work only what is on disk, so each
+// begins by waiting for the sync of the one before it, and a queue of
+// them moves at one sync apiece. Here work reads the newest commit as it
+// stands, which a crash in the next moment may still take back, and
+// nothing leaves this call until that cannot happen: the error work
+// returns, or nil, is given to the caller only once every commit the
+// transaction read is on disk, and its own with them. The transactions
+// then follow each other as fast as they run and share the syncs.
+//
+// If that never comes to pass, because the disk fails first, the call
+// returns the disk's error whatever work returned: what work made of a
+// commit that may never have been is nobody's to act on.
+//
+// The price is a rule for work: it must do nothing but talk to the
+// database through the transaction it is given. Whatever else it did
+// with what it read (a message sent, a line written) could be about a
+// commit that, after a crash, was never made. What it leaves for the
+// caller once Serial returns is safe to act on, as with any other
+// transaction.
+//
+// Only a database held in this process (the package embedded) has such
+// transactions. Over a connection to a server this is Exclusive.
+func (c *Client) Serial(ctx context.Context, work func(tx *Transaction) error) error {
+	l, err := c.pool.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	began, err := l.conn.beginSerial(ctx, c.config.LockWait)
+	if err != nil {
+		l.release()
+		return err
+	}
+	if !began {
+		l.release()
+		return c.Exclusive(ctx, work)
+	}
+	l.held = true
+	tx := newTransaction(l)
+	if err := run(tx, work); err != nil {
+		// work's error may rest on what it read, so it is the caller's
+		// only once that is on disk, which is what the rollback waits
+		// for. If the wait fails (the disk did, and the commit work read
+		// may be one that never was), the caller is told that and not
+		// what work made of the commit. A transaction work ended itself
+		// has waited already.
+		if tx.Ended() {
+			return err
+		}
+		if lost := tx.Rollback(context.Background()); lost != nil {
+			return lost
+		}
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // Read runs work in a transaction that only reads: work sees one moment
 // of the database.
 func (c *Client) Read(ctx context.Context, work func(tx *Transaction) error) error {

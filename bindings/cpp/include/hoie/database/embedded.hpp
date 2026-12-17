@@ -22,6 +22,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,14 @@
 #include <hoie/database/client.hpp>
 
 namespace hoie::database {
+
+class Embedded;
+
+namespace detail {
+/// A connection of the database `name` of `here`, as its clients connect
+/// with: for a test that needs to see what one does.
+std::unique_ptr<Transport> connect(Embedded& here, std::string_view name);
+}  // namespace detail
 
 /// The databases of one data directory, open in this process.
 class Embedded {
@@ -42,12 +51,57 @@ public:
         std::optional<std::chrono::milliseconds> lock_wait;
     };
 
+    /// How `open` opens a directory: a server's settings
+    /// (docs/OPERATIONS.md in the repository). What is left out is a
+    /// server's default.
+    struct DirectorySettings {
+        /// The longest an archive keeps commits for, short of for ever.
+        static constexpr std::chrono::hours longest_archive_keep{36'500 * 24};
+
+        /// Memory for cached pages, shared by every database, in MB
+        /// (DATABASE_CACHE_MB): 32.
+        std::optional<std::uint64_t> cache_mb;
+        /// Whether a commit waits for the disk: true. False is for tests:
+        /// a crash can then lose the last moments of commits, never
+        /// corrupt them.
+        std::optional<bool> sync;
+        /// How long a write that is not in a transaction waits for the
+        /// database's write lock: 30 seconds. A client's own
+        /// `Settings::lock_wait` is how long its transactions wait.
+        std::optional<std::chrono::milliseconds> lock_wait;
+        /// A statement that takes this long or longer is written to the
+        /// process's standard error, with what it read (DATABASE_SLOW_MS).
+        /// Left out, none is.
+        std::optional<std::chrono::milliseconds> slow_statement;
+        /// Whether a query that names no way in has one chosen for it
+        /// (DATABASE_PLAN): true. False: it reads its whole table.
+        std::optional<bool> plan;
+        /// A directory to keep the log in beyond its checkpoints, so that
+        /// a database can be restored as it stood at a moment
+        /// (DATABASE_ARCHIVE). Left out, none is kept.
+        std::optional<std::string> archive;
+        /// With an archive: the longest a commit waits before its log file
+        /// is copied there (DATABASE_ARCHIVE_SECONDS): 60 seconds; zero
+        /// leaves it to the ordinary checkpoints.
+        std::optional<std::chrono::milliseconds> archive_every;
+        /// With an archive: how far back it restores to
+        /// (DATABASE_ARCHIVE_DAYS): 7 days; zero keeps everything, for
+        /// ever. At most `longest_archive_keep`.
+        std::optional<std::chrono::milliseconds> archive_keep;
+    };
+
     /// Opens the databases of the directory at `path`, creating it if it
     /// is not there and recovering each database, as a server does when
     /// it starts. One process has a directory at a time: while this one
     /// holds it, another process, or a server, cannot open it. A
     /// directory that cannot be opened is a `DbError` of code `Io`.
     static Embedded open(const std::string& path);
+    /// The same, with `settings`: the page cache, sync, the lock wait, the
+    /// slow-statement log, the planner and the archive, as a server takes
+    /// them from its environment. Settings that cannot be, such as a
+    /// negative time, are a `DbError` of code `InvalidRequest`, and
+    /// nothing is opened.
+    static Embedded open(const std::string& path, const DirectorySettings& settings);
 
     Embedded(Embedded&&) noexcept;
     Embedded& operator=(Embedded&&) noexcept;
@@ -77,6 +131,7 @@ public:
     void close();
 
 private:
+    friend std::unique_ptr<Transport> detail::connect(Embedded& here, std::string_view name);
     struct State;
     explicit Embedded(std::unique_ptr<State> state);
     Client client(std::string_view name, bool admin, const Settings& settings);
