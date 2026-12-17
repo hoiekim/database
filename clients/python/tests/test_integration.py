@@ -1672,13 +1672,27 @@ class OverTls(unittest.TestCase):
     required: Server
     optional: Server
 
+    #: Servers of certificates an intermediate authority signed, which
+    #: ``chain-ca.pem`` signed: one for the names ``server.pem`` is for,
+    #: one with a common name and no other name, and one only for
+    #: ``d*.example.test``.
+    chained: Server
+    common_name: Server
+    partial_wildcard: Server
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.required = Server("required")
         cls.addClassCleanup(cls.required.stop)
         cls.optional = Server("optional")
         cls.addClassCleanup(cls.optional.stop)
-        for own in (cls.required, cls.optional):
+        cls.chained = Server("required", certificate="intermediate")
+        cls.addClassCleanup(cls.chained.stop)
+        cls.common_name = Server("required", certificate="common-name")
+        cls.addClassCleanup(cls.common_name.stop)
+        cls.partial_wildcard = Server("required", certificate="partial-wildcard")
+        cls.addClassCleanup(cls.partial_wildcard.stop)
+        for own in (cls.required, cls.optional, cls.chained, cls.common_name, cls.partial_wildcard):
             own.client("test").close()
 
     def connect(self, target: Any) -> Client:
@@ -1757,6 +1771,65 @@ class OverTls(unittest.TestCase):
         both = self.code(ErrorCode.INVALID_REQUEST, dataclasses.replace(self.required.config("test"), tls=Tls(ca=fixture("ca.pem"), cert=fixture("server.pem"))))
         self.assertIn("not both", both.message)
 
+    # R-O12: each certificate of tls_ca is trusted as the issuer of one in
+    # the chain the server presents, as the server's own client trusts it:
+    # an intermediate authority alone is enough, and the server's own
+    # certificate, which it did not issue itself, vouches for nothing.
+    def test_an_authority_is_trusted_as_the_issuer_of_a_certificate(self) -> None:
+        # The intermediate, its own authority, or the server's file, whose
+        # second certificate is the intermediate.
+        for authority in ("intermediate-ca.pem", "chain-ca.pem", "intermediate.pem"):
+            with self.subTest(authority=authority):
+                self.connect(self.url(self.chained, "localhost", "tls_ca=" + quote(fixture(authority), safe=""))).ping()
+        for to, authority in [(self.required, "server.pem"), (self.chained, "ca.pem")]:
+            with self.subTest(certificate=to.certificate, authority=authority):
+                refused = self.code(ErrorCode.CONNECTION, self.url(to, "localhost", "tls_ca=" + quote(fixture(authority), safe="")))
+                self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .")
+        # Beside it, the authority that issued it is: the server's own
+        # certificate in the file changes nothing.
+        both = self.file("both.pem", self.read(fixture("server.pem")) + self.read(fixture("ca.pem")))
+        self.connect(self.url(self.required, "localhost", "tls_ca=" + quote(both, safe=""))).ping()
+
+    # R-O12: a certificate is for the names and addresses of its subject
+    # alternative names, never for its common name, and a wildcard is a
+    # whole label.
+    def test_a_name_is_matched_with_the_alternative_names_alone(self) -> None:
+        chain = "tls_ca=" + quote(fixture("chain-ca.pem"), safe="")
+        refused = self.code(ErrorCode.CONNECTION, self.url(self.common_name, "127.0.0.1", chain + "&tls_name=database.test"))
+        self.assertRegex(refused.message, f"^the TLS handshake with the database at 127.0.0.1:{self.common_name.port} failed: .")
+        # Trusted exactly, it is taken, since no name is checked then.
+        self.connect(self.url(self.common_name, "127.0.0.1", "tls_cert=" + quote(fixture("common-name.pem"), safe=""))).ping()
+        for name in ("db.example.test", "d.example.test", "a.db.example.test"):
+            with self.subTest(name=name):
+                refused = self.code(ErrorCode.CONNECTION, self.url(self.partial_wildcard, "127.0.0.1", chain + "&tls_name=" + name))
+                self.assertRegex(refused.message, f"^the TLS handshake with the database at 127.0.0.1:{self.partial_wildcard.port} failed: .")
+
+    # R-O12: a file may hold other blocks than certificates, a private key
+    # among them, and text of any kind between them: only its certificates
+    # are read.
+    def test_only_the_certificates_of_a_file_are_read(self) -> None:
+        note = "Schlüssel und Zertifikat, \u00e9t\u00e9 2026\n".encode("utf-8") + b"\xff\xfe not text at all\n"
+        exactly = self.file("exactly.pem", note + self.read(fixture("intermediate.key")) + note + self.read(fixture("intermediate.pem")) + note)
+        self.connect(self.url(self.chained, "127.0.0.1", "tls_cert=" + quote(exactly, safe="") + "&tls_name=elsewhere.test")).ping()
+        authority = self.file("authority.pem", note + self.read(fixture("intermediate.key")) + self.read(fixture("chain-ca.pem")) + note)
+        self.connect(self.url(self.chained, "localhost", "tls_ca=" + quote(authority, safe=""))).ping()
+        for setting in ("tls_cert", "tls_ca"):
+            with self.subTest(setting=setting):
+                keyed = self.file("key.pem", note + self.read(fixture("intermediate.key")))
+                none = self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", f"{setting}=" + quote(keyed, safe="")))
+                self.assertEqual(none.message, f"TLS cannot be set up: {keyed} holds no certificate")
+
+    @staticmethod
+    def read(path: str) -> bytes:
+        with open(path, "rb") as f:
+            return f.read()
+
+    def file(self, name: str, content: bytes) -> str:
+        path = os.path.join(self.required.dir, name)
+        with open(path, "wb") as f:
+            f.write(content)
+        return path
+
     # R-O13: with TLS required, a greeting in the clear is refused whatever
     # password it carries, and the answer says why.
     def test_a_server_that_requires_tls_refuses_a_client_in_the_clear(self) -> None:
@@ -1793,7 +1866,7 @@ class OverTls(unittest.TestCase):
         unread = self.code(ErrorCode.CONNECTION, self.url(self.required, "localhost", "tls_ca=%2Fnowhere%2Fca.pem"))
         self.assertRegex(unread.message, "TLS cannot be set up: /nowhere/ca.pem: .")
         empty = self.code(ErrorCode.CONNECTION, self.url(self.required, "localhost", "tls_ca=" + quote(fixture("server.key"), safe="")))
-        self.assertRegex(empty.message, r"TLS cannot be set up: .*server\.key: .")
+        self.assertRegex(empty.message, r"^TLS cannot be set up: .*server\.key holds no certificate$")
 
     # R-O12: a client told to use TLS never talks in the clear instead.
     def test_a_client_asked_for_tls_does_not_talk_to_a_server_that_serves_none(self) -> None:

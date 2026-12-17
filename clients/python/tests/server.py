@@ -85,15 +85,17 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, tls: Optional[str] = None, archive: bool = False, socket: bool = False) -> None:
+    def __init__(self, tls: Optional[str] = None, archive: bool = False, socket: bool = False, certificate: str = "server") -> None:
         """With ``tls``, ``"required"`` or ``"optional"``, the server
-        serves TLS with the fixtures' certificate, and connections in the
-        clear only where TLS is optional. With ``archive``, it keeps its
+        serves TLS with the fixtures' certificate named ``certificate``
+        (its ``.pem`` and ``.key``), and connections in the clear only
+        where TLS is optional. With ``archive``, it keeps its
         log in an archive beside its data (``DATABASE_ARCHIVE``); with
         ``socket``, it listens on a Unix domain socket there as well
         (``DATABASE_SOCKET``), whose path is then ``self.socket``."""
         self.tls = tls
         self.archive = archive
+        self.certificate = certificate
         path = binary()
         if path is None:
             raise unittest.SkipTest("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
@@ -113,7 +115,7 @@ class Server:
         if self.socket is not None:
             environment.update(DATABASE_SOCKET=self.socket)
         if self.tls:
-            environment.update(DATABASE_TLS_CERT=fixture("server.pem"), DATABASE_TLS_KEY=fixture("server.key"), DATABASE_TLS=self.tls)
+            environment.update(DATABASE_TLS_CERT=fixture(f"{self.certificate}.pem"), DATABASE_TLS_KEY=fixture(f"{self.certificate}.key"), DATABASE_TLS=self.tls)
         return environment
 
     def _start(self) -> None:
@@ -137,9 +139,11 @@ class Server:
             return ""
 
     def config(self, database: str = "", password: str = PASSWORD, clear: bool = False) -> Config:
-        """Over TLS, verified against the fixtures' authority, if the
-        server serves it and ``clear`` does not say otherwise."""
-        tls = Tls(ca=fixture("ca.pem")) if self.tls and not clear else None
+        """Over TLS, verified against the fixtures' authority (or, for
+        another certificate than ``server``, trusting exactly that one), if
+        the server serves it and ``clear`` does not say otherwise."""
+        trust = Tls(ca=fixture("ca.pem")) if self.certificate == "server" else Tls(cert=fixture(f"{self.certificate}.pem"))
+        tls = trust if self.tls and not clear else None
         return Config("127.0.0.1", self.port, database, password if database else ADMIN_PASSWORD, tls=tls)
 
     def admin(self) -> Client:

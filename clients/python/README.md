@@ -242,6 +242,17 @@ the clear. A server that cannot be verified, or that serves no TLS,
 raises a `DbError` of code `CONNECTION` before the password is sent.
 Only TLS 1.3 is spoken.
 
+The certificate is read as the server's own client reads it. It is for
+the names and addresses it lists as subject alternative names, never for
+its subject's common name, with a wildcard standing for the whole
+leftmost label only. Each certificate of the `tls_ca` file is trusted as
+the issuer of one the server presents: an intermediate authority's as
+well as a root's, but not the server's own certificate unless it is its
+own issuer. Only the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert`
+file are read, so it may hold a private key or other text beside them;
+a file that cannot be read, or holds no certificate, raises
+`CONNECTION` before anything is sent.
+
 ## Errors
 
 Everything the server refuses raises `DbError`, with `code` (an

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import socket
 import ssl
 import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol, Set, TypeVar, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, TypeVar, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
@@ -67,6 +68,19 @@ def _decode(text: str) -> str:
         raise DbError(ErrorCode.INVALID_REQUEST, f"invalid database URL: {e}") from None
 
 
+_WHOLE = re.compile(r"\+?[0-9]+")
+
+
+def _whole(text: str, most: int) -> Optional[int]:
+    """A whole number of a URL, as the server's own client reads one: ASCII
+    digits after an optional ``+``, no more than ``most``; ``None`` for
+    anything else."""
+    if not _WHOLE.fullmatch(text):
+        return None
+    n = int(text)
+    return n if n <= most else None
+
+
 @dataclass
 class Tls:
     """How a client that connects over TLS knows the server. A client that
@@ -99,20 +113,44 @@ class Tls:
             if self.ca is not None:
                 raise DbError(ErrorCode.INVALID_REQUEST, "TLS cannot be set up: give one of ca and cert, not both")
             return _pinned(self.cert)
-        try:
-            # This kind of context verifies the certificate and its name,
-            # and trusts no authority until it is given one.
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            # The server speaks TLS 1.3 and nothing older.
-            context.minimum_version = ssl.TLSVersion.TLSv1_3
-            if self.ca is None:
+        # This kind of context verifies the certificate and its name,
+        # and trusts no authority until it is given one.
+        context = _Authorities(ssl.PROTOCOL_TLS_CLIENT)
+        # The server speaks TLS 1.3 and nothing older.
+        context.minimum_version = ssl.TLSVersion.TLSv1_3
+        # A certificate is for the names and addresses of its subject
+        # alternative names alone, never for its common name; and each
+        # authority is trusted as itself, also one that an authority
+        # trusted nowhere signed: an intermediate alone is enough.
+        context.hostname_checks_common_name = False
+        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN)
+        if self.ca is None:
+            try:
                 context.load_default_certs()
-            else:
-                context.load_verify_locations(cafile=self.ca)
+            except (OSError, ValueError) as e:
+                raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {e}") from None
+            return context
+        anchors = _certificates(self.ca)
+        try:
+            context.load_verify_locations(cadata=b"".join(anchors))
         except (OSError, ValueError) as e:
-            where = "" if self.ca is None else f"{self.ca}: "
-            raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {where}{e}") from None
+            raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {self.ca}: {e}") from None
+        context.anchors = anchors
+        context.path = self.ca
         return context
+
+
+#: OpenSSL's ``X509_V_FLAG_PARTIAL_CHAIN``, which Python names from 3.10.
+_PARTIAL_CHAIN = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0x80000)
+
+
+class _Authorities(ssl.SSLContext):
+    """A context that verifies the server's certificate against
+    authorities: those of the file at ``path``, read into ``anchors``, or
+    the system's (``path`` empty)."""
+
+    anchors: List[bytes] = []
+    path = ""
 
 
 class _Pinned(ssl.SSLContext):
@@ -124,21 +162,37 @@ class _Pinned(ssl.SSLContext):
     path = ""
 
 
-def _pinned(path: str) -> _Pinned:
+_BEGIN, _END = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+
+
+def _certificates(path: str) -> List[bytes]:
+    """The certificates of a PEM file, each in DER, in the file's order:
+    its other blocks, a private key among them, and whatever text stands
+    between the blocks are passed over."""
     try:
-        with open(path, encoding="ascii") as f:
-            pem = f.read()
-    except (OSError, ValueError) as e:
+        with open(path, "rb") as f:
+            # Each byte as itself: only the blocks need be ASCII.
+            pem = f.read().decode("latin-1")
+    except OSError as e:
         raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: {e}") from None
-    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
-    start = pem.find(begin)
-    stop = pem.find(end, start)
-    if start == -1 or stop == -1:
+    found = []
+    start = pem.find(_BEGIN)
+    while start != -1:
+        stop = pem.find(_END, start)
+        if stop == -1:
+            raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: a certificate without its end line")
+        try:
+            found.append(ssl.PEM_cert_to_DER_cert(pem[start : stop + len(_END)]))
+        except ValueError as e:
+            raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: {e}") from None
+        start = pem.find(_BEGIN, stop)
+    if not found:
         raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path} holds no certificate")
-    try:
-        der = ssl.PEM_cert_to_DER_cert(pem[start : stop + len(end)])
-    except ValueError as e:
-        raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: {e}") from None
+    return found
+
+
+def _pinned(path: str) -> _Pinned:
+    der = _certificates(path)[0]
     context = _Pinned(ssl.PROTOCOL_TLS_CLIENT)
     # Neither a chain nor a name is checked: the certificate itself is.
     context.check_hostname = False
@@ -147,6 +201,67 @@ def _pinned(path: str) -> _Pinned:
     context.certificate = der
     context.path = path
     return context
+
+
+def _names(der: bytes) -> Optional[Tuple[bytes, bytes]]:
+    """A certificate's issuer and subject, each as its DER bytes; ``None``
+    where the certificate cannot be read so far."""
+
+    def element(at: int) -> Tuple[int, int, int]:
+        # The tag's, the contents' and the next element's offsets.
+        length = der[at + 1]
+        start = at + 2
+        if length & 0x80:
+            count = length & 0x7F
+            length = int.from_bytes(der[start : start + count], "big")
+            start += count
+        return at, start, start + length
+
+    try:
+        _, certificate, _ = element(0)
+        _, at, _ = element(certificate)  # into tbsCertificate
+        if der[at] == 0xA0:  # the version
+            at = element(at)[2]
+        at = element(at)[2]  # the serial number
+        at = element(at)[2]  # the signature's algorithm
+        issuer = element(at)
+        validity = element(issuer[2])
+        subject = element(validity[2])
+    except IndexError:
+        return None
+    return der[issuer[0] : issuer[2]], der[subject[0] : subject[2]]
+
+
+def _self_issued(der: bytes) -> bool:
+    names = _names(der)
+    return names is not None and names[0] == names[1]
+
+
+def _issued_by_an_anchor(secured: ssl.SSLSocket, context: _Authorities) -> bool:
+    """Whether the server's certificate was verified as issued by one of
+    the authorities, as a certificate must be: OpenSSL told to take an
+    intermediate alone as an authority (``_PARTIAL_CHAIN``) also takes,
+    as a last resort, the server's own certificate found among them, which
+    then vouches for itself. Only one that is its own issuer may."""
+    chain: Optional[List[bytes]] = None
+    public = getattr(secured, "get_verified_chain", None)
+    if public is not None:  # Python 3.13 on
+        chain = list(public())
+    else:
+        private = getattr(getattr(secured, "_sslobj", None), "get_verified_chain", None)
+        if private is not None:  # Python 3.10 to 3.12
+            chain = [certificate.public_bytes(2) for certificate in private() or []]  # ssl's ENCODING_DER
+    leaf = secured.getpeercert(binary_form=True)
+    if chain is not None:
+        return len(chain) != 1 or _self_issued(chain[0])
+    # Python 3.9 shows no chain: the certificate is taken for its own
+    # authority where it is among them and none of the others is its
+    # issuer (an intermediate the server sent may be, which this cannot
+    # see).
+    if leaf is None or leaf not in context.anchors or _self_issued(leaf):
+        return True
+    names = _names(leaf)
+    return names is not None and any((_names(anchor) or (b"", b""))[1] == names[0] for anchor in context.anchors if anchor != leaf)
 
 
 @dataclass
@@ -238,9 +353,10 @@ class Config:
         hostport, _, path = address.partition("/")
         host, colon, port_text = hostport.rpartition(":")
         if colon:
-            if not port_text.isdigit() or not 0 <= int(port_text) <= 65535:
+            given = _whole(port_text, 65535)
+            if given is None:
                 raise bad("the port is not a number")
-            port = int(port_text)
+            port = given
         else:
             host, port = hostport, DEFAULT_PORT
         if not host:
@@ -265,9 +381,10 @@ class Config:
                 return s
 
             if key == "pool":
-                if not value.isdigit() or int(value) == 0:
+                pool = _whole(value, 2**64 - 1)
+                if not pool:
                     raise bad("pool must be a positive number")
-                config.pool_size = int(value)
+                config.pool_size = pool
             elif key == "connect_timeout":
                 config.connect_timeout = seconds()
             elif key == "statement_timeout":
@@ -275,9 +392,10 @@ class Config:
             elif key == "lock_wait":
                 config.lock_wait = seconds()
             elif key == "optimistic_runs":
-                if not value.isdigit():
+                runs = _whole(value, 2**64 - 1)
+                if runs is None:
                     raise bad("optimistic_runs must be a number")
-                config.optimistic_runs = int(value)
+                config.optimistic_runs = runs
             elif key == "socket":
                 if not value:
                     raise bad("socket must be a path")
@@ -340,6 +458,9 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
     if isinstance(context, _Pinned) and secured.getpeercert(binary_form=True) != context.certificate:
         secured.close()
         raise failed(f"its certificate is not the one in {context.path}")
+    if isinstance(context, _Authorities) and not _issued_by_an_anchor(secured, context):
+        secured.close()
+        raise failed(f"certificate verify failed: no authority {'in ' + context.path if context.path else 'of this system'} issued its certificate")
     return secured
 
 

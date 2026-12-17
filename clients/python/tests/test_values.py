@@ -18,6 +18,8 @@ from unittest import mock
 from hoie_database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
 from hoie_database_client import conn as connection
 
+from .server import fixture
+
 
 def encode(value: Any) -> bytes:
     w = codec.Writer()
@@ -215,6 +217,12 @@ class Urls(unittest.TestCase):
         local = Config.from_url("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1")
         self.assertEqual((local.socket, local.optimistic_runs, local.address()), ("/run/database/database.sock", 1, "/run/database/database.sock"))
         self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=0").optimistic_runs, 0)
+        # Whole numbers read as the server's own client reads them: ASCII
+        # digits, a + before them allowed, no more than the setting holds.
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=%2B3").optimistic_runs, 3)
+        self.assertEqual(Config.from_url(f"database://shop:pw@db?optimistic_runs={2**64 - 1}").optimistic_runs, 2**64 - 1)
+        self.assertEqual(Config.from_url("database://shop:pw@db?pool=%2B4").pool_size, 4)
+        self.assertEqual(Config.from_url("database://shop:pw@db:+6000").port, 6000)
         self.assertIsNone(c.role)
         # A role is a setting, and the password before the host is then
         # the role's.
@@ -248,6 +256,16 @@ class Urls(unittest.TestCase):
             "database://a:b@h/d?socket=",
             "database://a:b@h/d?optimistic_runs=two",
             "database://a:b@h/d?optimistic_runs=-1",
+            "database://a:b@h/d?optimistic_runs=",
+            "database://a:b@h/d?optimistic_runs=%C2%B2",
+            "database://a:b@h/d?optimistic_runs=%D9%A3",
+            "database://a:b@h/d?optimistic_runs=%2B",
+            "database://a:b@h/d?optimistic_runs=%201",
+            f"database://a:b@h/d?optimistic_runs={2**64}",
+            "database://a:b@h/d?pool=%C2%B2",
+            f"database://a:b@h/d?pool={2**64}",
+            "database://a:b@h:²/d",
+            "database://a:b@h:65536/d",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             # A role is a role of a database, and this URL names none.
@@ -256,6 +274,52 @@ class Urls(unittest.TestCase):
             with self.assertRaises(DbError, msg=bad) as caught:
                 Config.from_url(bad)
             self.assertEqual(caught.exception.code, ErrorCode.INVALID_REQUEST)
+
+
+class Certificates(unittest.TestCase):
+    """How the client tells a certificate that is its own issuer, which
+    alone may vouch for itself among the authorities of tls_ca."""
+
+    @staticmethod
+    def der(name: str) -> bytes:
+        return connection._certificates(fixture(name))[0]
+
+    def test_a_certificate_is_its_own_issuer_when_its_names_are_the_same(self) -> None:
+        for name, own in [("ca.pem", True), ("chain-ca.pem", True), ("server.pem", False), ("intermediate-ca.pem", False), ("intermediate.pem", False)]:
+            with self.subTest(certificate=name):
+                self.assertIs(connection._self_issued(self.der(name)), own)
+        self.assertFalse(connection._self_issued(self.der("server.pem")[:40]))
+
+    def test_the_servers_own_certificate_among_the_authorities_vouches_only_for_itself(self) -> None:
+        class Secured:
+            """A socket after the handshake, where Python shows the chain
+            it verified (3.10 on) or only the certificate (3.9)."""
+
+            def __init__(self, leaf: bytes, chain: Any) -> None:
+                self.leaf = leaf
+                if chain is not None:
+                    self.get_verified_chain = lambda: chain
+
+            def getpeercert(self, binary_form: bool) -> bytes:
+                return self.leaf
+
+        def issued(leaf: str, chain: Any, *anchors: str) -> bool:
+            context = connection._Authorities(connection.ssl.PROTOCOL_TLS_CLIENT)
+            context.anchors = [self.der(a) for a in anchors]
+            return connection._issued_by_an_anchor(Secured(self.der(leaf), chain), context)  # type: ignore[arg-type]
+
+        server, ca, own = self.der("server.pem"), self.der("ca.pem"), self.der("ca.pem")
+        # The chain verified: the certificate alone, or with its issuer.
+        self.assertFalse(issued("server.pem", [server], "server.pem"))
+        self.assertTrue(issued("server.pem", [server, ca], "server.pem", "ca.pem"))
+        self.assertTrue(issued("ca.pem", [own], "ca.pem"))
+        # No chain shown: the certificate among the authorities, with its
+        # issuer beside it or without.
+        self.assertFalse(issued("server.pem", None, "server.pem"))
+        self.assertFalse(issued("server.pem", None, "server.pem", "stranger-ca.pem"))
+        self.assertTrue(issued("server.pem", None, "server.pem", "ca.pem"))
+        self.assertTrue(issued("server.pem", None, "ca.pem"))
+        self.assertTrue(issued("ca.pem", None, "ca.pem"))
 
 
 class Results(unittest.TestCase):
