@@ -67,8 +67,14 @@ export class Certificates {
     }
     this.openssl("req", "-new", "-key", `${key}.key`, "-subj", how.subject, "-out", `${name}.csr`);
     writeFileSync(this.path(`${name}.ext`), `${(how.extensions ?? []).join("\n")}\n`);
-    const signer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
-    this.openssl("x509", "-req", "-in", `${name}.csr`, ...signer, ...(how.signing ?? []), "-set_serial", String(how.serial ?? this.serials++), "-days", String(how.days ?? 3650), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+    const serial = how.serial ?? this.serials++;
+    if ((how.days ?? 3650) < 0) {
+      if (how.signing !== undefined) throw new Error(`${name}: an expired certificate is signed with SHA-256 only`);
+      this.expired(name, key, by, serial);
+    } else {
+      const signer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
+      this.openssl("x509", "-req", "-in", `${name}.csr`, ...signer, ...(how.signing ?? []), "-set_serial", String(serial), "-days", String(how.days ?? 3650), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+    }
     writeFileSync(this.path(`${name}.keyname`), key);
     return this.path(`${name}.pem`);
   }
@@ -148,6 +154,22 @@ export class Certificates {
     const signature = signer?.(tbs) ?? sign("sha256", tbs, createPrivateKey(readFileSync(this.path(`${this.keyOf(by)}.key`))));
     const certificate = wrap(0x30, Buffer.concat([tbs, algorithm ?? der.subarray(end, element(end)[1]), wrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
     writeFileSync(this.path(`${name}.pem`), `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
+  }
+
+  /**
+   * Signs `<name>.csr` valid from two days ago to a day ago. `openssl x509`
+   * takes `-days -1` in OpenSSL 3.0 but newer versions refuse it, and 3.0
+   * takes no start date there; `openssl ca` takes both dates in each.
+   */
+  private expired(name: string, key: string, by: string, serial: number): void {
+    const day = 24 * 60 * 60 * 1000;
+    const date = (at: number): string => new Date(at).toISOString().replace(/[-:T]/g, "").slice(0, 14) + "Z";
+    writeFileSync(this.path(`${name}.ca`), `[ca]\ndefault_ca = d\n[d]\ndatabase = ${name}.index\nserial = ${name}.serial\nnew_certs_dir = .\nunique_subject = no\npolicy = p\n[p]\ncommonName = optional\n`);
+    writeFileSync(this.path(`${name}.index`), "");
+    writeFileSync(this.path(`${name}.serial`), `${serial.toString(16).padStart(2, "0")}\n`);
+    const signer = by === name ? ["-selfsign", "-keyfile", `${key}.key`] : ["-cert", `${by}.pem`, "-keyfile", `${this.keyOf(by)}.key`];
+    const now = Date.now();
+    this.openssl("ca", "-batch", "-notext", "-preserveDN", "-config", `${name}.ca`, "-in", `${name}.csr`, ...signer, "-md", "sha256", "-startdate", date(now - 2 * day), "-enddate", date(now - day), "-extfile", `${name}.ext`, "-out", `${name}.pem`);
   }
 
   private keyOf(name: string): string {
