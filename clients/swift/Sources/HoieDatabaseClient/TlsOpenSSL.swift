@@ -54,6 +54,7 @@ final class OpenSSLStream: ByteStream {
             throw tlsSetupError("this OpenSSL has no TLS 1.3: \(openSSLErrors())")
         }
         var exact: (der: [UInt8], path: String)? = nil
+        var authorities: [[UInt8]] = []
         switch tls.trust {
         case .system:
             let bundle = try systemBundle()
@@ -63,9 +64,14 @@ final class OpenSSLStream: ByteStream {
             SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nil)
         case .authority(let path):
             // The file's own faults, worded as the other clients word them.
-            _ = try pemCertificates(file: path)
+            authorities = try pemCertificates(file: path)
             guard SSL_CTX_load_verify_locations(context, path, nil) == 1 else {
                 throw tlsSetupError("\(path): \(openSSLErrors())")
+            }
+            // An intermediate authority of the file is trusted as itself,
+            // without the root it was issued by.
+            guard hoie_trust_each_authority(context) == 1 else {
+                throw tlsSetupError("OpenSSL cannot be set up: \(openSSLErrors())")
             }
             SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nil)
         case .certificate(let path):
@@ -99,6 +105,7 @@ final class OpenSSLStream: ByteStream {
             guard named == 1 else {
                 throw tlsSetupError("\(String(reflecting: name)) is not a name a certificate can be for")
             }
+            hoie_names_as_the_others(ssl)
         }
         // An address is sent in no handshake; a name is, for a server
         // that answers for several.
@@ -106,6 +113,11 @@ final class OpenSSLStream: ByteStream {
             _ = hoie_set_server_name(ssl, name)
         }
         try handshake(address: address, deadline: deadline)
+        // OpenSSL, trusting each certificate of the file as itself, also
+        // takes the server's own for an authority when the file holds it.
+        if case .authority = tls.trust, !endsAtAnAuthority(verifiedChain(), authorities) {
+            throw tlsHandshakeError(address, notIssuedByTheFile)
+        }
         if let exact = exact, !hasExactly(exact.der) {
             throw tlsHandshakeError(address, "the server's certificate is not the one in \(exact.path)")
         }
@@ -163,16 +175,37 @@ final class OpenSSLStream: ByteStream {
         defer {
             X509_free(peer)
         }
-        let length = i2d_X509(peer, nil)
+        return derOf(peer) == der
+    }
+
+    /// The chain OpenSSL verified, the server's certificate first, each as
+    /// DER; empty if it cannot be read.
+    private func verifiedChain() -> [[UInt8]] {
+        guard let ssl = ssl else {
+            return []
+        }
+        var chain: [[UInt8]] = []
+        for index in 0..<hoie_verified_chain_length(ssl) {
+            guard let certificate = hoie_verified_chain_at(ssl, index), let der = derOf(certificate) else {
+                return []
+            }
+            chain.append(der)
+        }
+        return chain
+    }
+
+    /// `certificate` as DER; nil if OpenSSL cannot write it.
+    private func derOf(_ certificate: OpaquePointer) -> [UInt8]? {
+        let length = i2d_X509(certificate, nil)
         guard length > 0 else {
-            return false
+            return nil
         }
-        var shown = [UInt8](repeating: 0, count: Int(length))
-        let written: Int32 = shown.withUnsafeMutableBufferPointer { buffer -> Int32 in
+        var bytes = [UInt8](repeating: 0, count: Int(length))
+        let written: Int32 = bytes.withUnsafeMutableBufferPointer { buffer -> Int32 in
             var cursor = buffer.baseAddress
-            return i2d_X509(peer, &cursor)
+            return i2d_X509(certificate, &cursor)
         }
-        return written == length && shown == der
+        return written == length ? bytes : nil
     }
 
     /// Sends what OpenSSL has written.

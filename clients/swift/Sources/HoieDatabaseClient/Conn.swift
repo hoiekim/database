@@ -11,6 +11,8 @@ private let idleCheckSeconds: Double = 20
 /// it. A request goes in as the bytes a client writes to a socket, its
 /// frame after the frame's length, and the answer comes back as the bytes
 /// a server writes back: one frame or several, each after its length.
+/// Unlike a server, it keeps no prepared statement for the connection:
+/// the client sends each with every run.
 public protocol Transport: AnyObject {
     /// Answers `frame`, or throws `TransportTimeout` once `timeout`
     /// seconds have passed without an answer (nil: no limit). The
@@ -34,6 +36,13 @@ extension Transport {
         return nil
     }
 }
+
+/// A transport that keeps the prepared statements sent through it, as a
+/// server keeps them for a connection: the scripted servers of this
+/// client's tests. The database held in this process keeps none, so a
+/// connection through any other transport sends each prepared statement
+/// whole every time, and never holds one back.
+protocol KeepsStatements: Transport {}
 
 /// No answer came in time.
 public struct TransportTimeout: Error {
@@ -183,6 +192,9 @@ final class Conn {
     /// The prepared statements the server keeps for this connection, as
     /// far as it knows: those it sent and the server took in.
     private var kept = Set<UInt64>()
+    /// Whether the other end keeps prepared statements at all: a server
+    /// does, the database held in this process does not.
+    private var keepsStatements = true
     /// Set while a request has not left: from the moment it is asked for
     /// until its first byte is written. A request refused here (too
     /// large to send) leaves it set, and the server has seen nothing.
@@ -196,7 +208,9 @@ final class Conn {
         lastUsed = monotonicSeconds()
         let deadline = monotonicSeconds() + config.connectTimeout
         if let connector = connector {
-            link = .transport(Answered(try connector()))
+            let transport = try connector()
+            keepsStatements = transport is KeepsStatements
+            link = .transport(Answered(transport))
         } else {
             if config.socket != nil && config.tls != nil {
                 throw DbError(.invalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both")
@@ -461,6 +475,9 @@ final class Conn {
     }
 
     private func noteKept(_ sent: Request) {
+        guard keepsStatements else {
+            return
+        }
         for id in sentWithStatement(sent) {
             if kept.count >= rememberedStatements {
                 kept.removeAll()

@@ -271,6 +271,40 @@ func certificateRefusal(_ der: [UInt8], name: String) -> String? {
     return covered ? nil : "the server's certificate is not for \(name)"
 }
 
+/// Why a chain that does not end at an authority of `tls_ca` is refused.
+let notIssuedByTheFile = "the server's certificate was refused: no authority of the tls_ca file issued it"
+
+/// Whether a chain the system's TLS verified to the authorities of
+/// `tls_ca` (each certificate as DER, the server's first) ends as the
+/// Rust client's chains do: at a certificate of the file that issued the
+/// one below it, or at the server's own where the file holds it and it
+/// names itself as its issuer. The system's TLS, trusting each
+/// certificate of the file as itself, also ends a chain at the server's
+/// certificate when the file holds it though an authority issued it, and
+/// that vouches for nothing.
+func endsAtAnAuthority(_ chain: [[UInt8]], _ authorities: [[UInt8]]) -> Bool {
+    guard let end = chain.last, authorities.contains(end) else {
+        return false
+    }
+    return chain.count > 1 || namesItselfAsIssuer(end)
+}
+
+/// Whether the certificate `der` names itself as its issuer: its issuer
+/// and its subject are the same, byte for byte.
+func namesItselfAsIssuer(_ der: [UInt8]) -> Bool {
+    guard let certificate = derSequence(der[...]), let tbs = certificate.first, tbs.tag == 0x30,
+          let all = derElements(tbs.content) else {
+        return false
+    }
+    // The version, [0], is optional; then the serial number, the
+    // signature's algorithm, the issuer, the dates and the subject.
+    let fields = all.first?.tag == 0xa0 ? Array(all.dropFirst()) : all
+    guard fields.count >= 5, fields[2].tag == 0x30, fields[4].tag == 0x30 else {
+        return false
+    }
+    return fields[2].content.elementsEqual(fields[4].content)
+}
+
 /// A stream under TLS to the server of `config`, verified as `tls` says:
 /// the greeting may go once this returns.
 func openTls(_ config: Config, _ tls: Tls, host: String, deadline: Double) throws -> any ByteStream {

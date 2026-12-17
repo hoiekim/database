@@ -558,8 +558,65 @@ final class TlsTests: OwnServerCase {
         for other in ["renewed.pem", "stranger.pem", "ca.pem"] {
             refused(with(Tls.certificate(tlsFixture(other))), handshake)
         }
+        // The server's own certificate is no authority.
+        refused(with(Tls.authority(tlsFixture("server.pem"))), handshake)
         refused(with(Tls.authority("/nowhere/ca.pem")), "TLS cannot be set up: /nowhere/ca.pem")
         refused(with(Tls.authority(tlsFixture("server.key"))), "holds no certificate")
+    }
+
+    /// The authorities of `tls_ca` and the names a certificate is for are
+    /// read as the Rust client reads them, on Linux as on macOS. The
+    /// certificates are issued by `intermediate-ca.pem`, itself issued by
+    /// `chain-ca.pem`, and each server sends its own and the
+    /// intermediate's.
+    func testAuthoritiesAndNamesAreReadAsTheOtherClientsReadThem() throws {
+        func served(_ certificate: String) throws -> Server {
+            var options = ServerOptions(tls: "required")
+            options.certificate = certificate
+            return try own(options)
+        }
+        func with(_ server: Server, _ tls: Tls) -> Config {
+            var config = server.config()
+            config.tls = tls
+            return config
+        }
+        let handshake = "the TLS handshake with the database at "
+
+        // An intermediate authority is one to trust by itself, without
+        // the root above it; the root is one too.
+        let chained = try served("intermediate")
+        for authority in ["intermediate-ca.pem", "chain-ca.pem"] {
+            for name in ["database.test", "127.0.0.1"] {
+                let client = try Client.connect(with(chained, Tls.authority(tlsFixture(authority), name: name)))
+                client.close()
+            }
+        }
+        refused(with(chained, Tls.authority(tlsFixture("ca.pem"))), handshake)
+        // The server's own certificate is none, the intermediate it sends
+        // above it being in no file.
+        let text = try String(contentsOfFile: tlsFixture("intermediate.pem"), encoding: .utf8)
+        let first = try XCTUnwrap(text.range(of: "-----END CERTIFICATE-----"))
+        let alone = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("database-swift-leaf-\(UUID().uuidString).pem")
+        try (String(text[..<first.upperBound]) + "\n").write(to: alone, atomically: true, encoding: .utf8)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: alone)
+        }
+        XCTAssertEqual(try pemCertificates(file: alone.path), [try pemCertificates(file: tlsFixture("intermediate.pem"))[0]])
+        refused(with(chained, Tls.authority(alone.path, name: "database.test")), handshake)
+
+        // A certificate whose subject's common name is the name, with no
+        // names of its own, is for nothing.
+        let commonName = try served("common-name")
+        refused(with(commonName, Tls.authority(tlsFixture("chain-ca.pem"), name: "database.test")), handshake)
+        // Exactly that certificate is still the server's.
+        try Client.connect(with(commonName, Tls.certificate(tlsFixture("common-name.pem"), name: "database.test"))).close()
+
+        // A wildcard is the whole leftmost label or nothing:
+        // `d*.example.test` is for no name.
+        let partial = try served("partial-wildcard")
+        for name in ["database.example.test", "d.example.test"] {
+            refused(with(partial, Tls.authority(tlsFixture("chain-ca.pem"), name: name)), handshake)
+        }
     }
 
     /// A client asked for TLS never talks in the clear instead.

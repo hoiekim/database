@@ -274,9 +274,12 @@ public final class Embedded {
     /// A client of the database `name`, as its owner: the database is
     /// created if there is none of that name. It is a client of the
     /// database as it is now: if the database is dropped, or restored
-    /// over, ask again. The settings are a `Config`'s, in seconds.
-    public func database(_ name: String, poolSize: Int? = nil, statementTimeout: Double? = nil, lockWait: Double? = nil) throws -> Client {
-        return try client(handle(name), name, poolSize, statementTimeout, lockWait)
+    /// over, ask again. The settings are a `Config`'s, times in seconds;
+    /// what is left nil is a `Config`'s default.
+    public func database(
+        _ name: String, poolSize: Int? = nil, statementTimeout: Double? = nil, lockWait: Double? = nil, optimisticRuns: Int? = nil
+    ) throws -> Client {
+        return try client(handle(name), name, Settings(poolSize: poolSize, statementTimeout: statementTimeout, lockWait: lockWait, optimisticRuns: optimisticRuns))
     }
 
     /// The database `name` of the directory, created if there is none of
@@ -299,7 +302,7 @@ public final class Embedded {
         guard let pointer = hoie_db_admin(directory, &error) else {
             throw DbError(.io, taken(error))
         }
-        return try client(DatabaseHandle(pointer), "", nil, nil, nil)
+        return try client(DatabaseHandle(pointer), "", Settings())
     }
 
     /// Writes a checkpoint of every database, so that the next opening
@@ -333,16 +336,27 @@ public final class Embedded {
         }
     }
 
-    private func client(_ database: DatabaseHandle, _ name: String, _ poolSize: Int?, _ statementTimeout: Double?, _ lockWait: Double?) throws -> Client {
+    /// The settings of a `Config` a client made here takes.
+    private struct Settings {
+        var poolSize: Int? = nil
+        var statementTimeout: Double? = nil
+        var lockWait: Double? = nil
+        var optimisticRuns: Int? = nil
+    }
+
+    private func client(_ database: DatabaseHandle, _ name: String, _ settings: Settings) throws -> Client {
         var config = Config(host: "", port: 0, database: name)
-        if let poolSize = poolSize {
+        if let poolSize = settings.poolSize {
             config.poolSize = poolSize
         }
-        if let statementTimeout = statementTimeout {
+        if let statementTimeout = settings.statementTimeout {
             config.statementTimeout = statementTimeout
         }
-        if let lockWait = lockWait {
+        if let lockWait = settings.lockWait {
             config.lockWait = lockWait
+        }
+        if let optimisticRuns = settings.optimisticRuns {
+            config.optimisticRuns = optimisticRuns
         }
         let connected = try Client.connect(config, connector: { database.connect() })
         lock.lock()

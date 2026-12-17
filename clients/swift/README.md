@@ -242,26 +242,32 @@ let pinned = try Client.connect("database://shop:secret@10.0.0.5?tls_cert=%2Fetc
 
 The rules are the other clients': the server is verified before the
 greeting, which carries the password, is sent; only TLS 1.3 is spoken;
-and a connection that cannot be verified fails with `.connection`,
-never going on in the clear. `tls=on` takes the authorities the system
-trusts, `tls_ca` those of that PEM file and no other, `tls_name` the
-name the certificate must be for when it is not the host, and
-`tls_cert` exactly the first certificate of that file, whatever it is
-for. A file that cannot be read, or holds no certificate, is told as
-that before anything is sent. TLS and `socket` together are refused.
+and a connection that cannot be verified fails with `.connection`, never
+going on in the clear. `tls=on` takes the authorities the system trusts,
+`tls_ca` those of that PEM file and no other (an intermediate
+authority's as well as a root's, though not the server's own certificate
+unless it is its own issuer), `tls_name` the name the certificate must
+be for when it is not the host, and `tls_cert` exactly the first
+certificate of that file, whatever it is for. A file that cannot be
+read, or holds no certificate, is told as that before anything is sent.
+TLS and `socket` together are refused.
 
 On Linux the TLS is the system's OpenSSL (1.1.1 or later), and the
-authorities the system trusts are those of the first of the usual
-bundle files there is, or of `SSL_CERT_FILE`. On macOS it is the
-Network framework, and the system's keychains. There `tls=on` is held to
-the system's own rules for a TLS server's certificate; with `tls_ca` the
-chain is verified to the file's authorities, and the names and use of
-the server's certificate are read as the other clients read them, so a
-private authority's certificate need not follow the system's added rules
-(such as no more than 825 days between its dates).
+authorities the system trusts are those of the first of the usual bundle
+files there is, or of `SSL_CERT_FILE`. The certificate is read there as
+the other clients read it: it is for the names and addresses it lists,
+never for its subject's common name, a wildcard standing for the whole
+leftmost label only. On macOS it is the Network framework, and the
+system's keychains. There `tls=on` is held to the system's own rules for
+a TLS server's certificate; with `tls_ca` the chain is verified to the
+file's authorities, and the names and use of the server's certificate
+are read as the other clients read them, so a private authority's
+certificate need not follow the system's added rules (such as no more
+than 825 days between its dates).
 
 The connect timeout holds for the Unix domain socket too: a server too
-busy to take the connection is waited for until then.
+busy to take the connection is waited for until then (on Linux; macOS
+refuses the connection at once).
 
 ## On the same host
 
@@ -392,7 +398,8 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
 - `WithoutServerTests.swift`: the bytes `docs/PROTOCOL.md` gives for
   the requests of versions 3 to 7, and, through a transport that
   answers as a script says, which requests the client sends: prepared
-  statements held back and sent again, transactions begun with their
+  statements held back and sent again (and sent whole each time through
+  a transport, which keeps none), transactions begun with their
   first statement, the runs `transaction` makes beside other writers as
   conflicts come and go (at the commit, or inside the work), and
   batches. Also, without a server: what the macOS client reads from a

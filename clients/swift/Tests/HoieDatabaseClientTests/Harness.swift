@@ -141,6 +141,9 @@ struct ServerOptions {
     /// certificate, and connections in the clear only where TLS is
     /// optional.
     var tls: String? = nil
+    /// The fixtures' certificate the server serves TLS with: `<name>.pem`
+    /// and its key `<name>.key`.
+    var certificate = "server"
     /// The server listens on a Unix domain socket too (`socketPath`).
     var socket = false
     /// The server keeps an archive (`DATABASE_ARCHIVE`), in its directory.
@@ -189,8 +192,8 @@ final class Server: Backend {
         environment["DATABASE_DATA"] = directory.appendingPathComponent("data").path
         environment["DATABASE_LISTEN"] = "127.0.0.1:\(port)"
         if let tls = tls {
-            environment["DATABASE_TLS_CERT"] = tlsFixture("server.pem")
-            environment["DATABASE_TLS_KEY"] = tlsFixture("server.key")
+            environment["DATABASE_TLS_CERT"] = tlsFixture("\(options.certificate).pem")
+            environment["DATABASE_TLS_KEY"] = tlsFixture("\(options.certificate).key")
             environment["DATABASE_TLS"] = tls
         }
         if options.socket {
@@ -233,8 +236,11 @@ final class Server: Backend {
                 return
             } catch is DbError {
                 if !process.isRunning || Date() > deadline {
+                    // Read before `stop`, which deletes the directory the
+                    // log is in.
+                    let said = readLog()
                     stop()
-                    throw Unavailable(reason: "the server did not start; its log:\n\(readLog())")
+                    throw Unavailable(reason: "the server did not start; its log:\n\(said)")
                 }
                 usleep(50_000)
             }
@@ -255,10 +261,11 @@ final class Server: Backend {
     }
 
     /// The same under TLS, the server verified against the fixtures'
-    /// authority.
+    /// authority; or, for another certificate than `server`'s, trusted
+    /// for being exactly the one it serves.
     func tlsConfig(_ database: String = "", password: String = testPassword) -> Config {
         var config = self.config(database, password: password)
-        config.tls = Tls.authority(tlsFixture("ca.pem"))
+        config.tls = options.certificate == "server" ? Tls.authority(tlsFixture("ca.pem")) : Tls.certificate(tlsFixture("\(options.certificate).pem"))
         return config
     }
 

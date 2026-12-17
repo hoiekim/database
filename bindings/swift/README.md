@@ -94,13 +94,16 @@ The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
   seconds and kept 7 days (at most `Embedded.longestArchiveKeep`; zero
   for ever). Times are in seconds. A setting that cannot be is a
   `DbError` with the code `.invalidRequest`, and nothing is opened.
-- `here.database(name, poolSize:, statementTimeout:, lockWait:)` is a
-  client of the database `name`, which is created if there is none; the
-  settings are a `Config`'s, each optional. The client is of the
+- `here.database(name, poolSize:, statementTimeout:, lockWait:,
+  optimisticRuns:)` is a client of the database `name`, which is created
+  if there is none; the settings are a `Config`'s, each optional and its
+  `Config` default where it is nil. The client is of the
   database as it is now: if the database is dropped, or restored over,
   the client is told so with `.unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A prepared statement is sent with each run here: the directory keeps
+  none for a connection, unlike a server, so the client holds none back.
 - A client's `serial(work)` here begins a serial transaction: an
   exclusive one that does not first wait for the commits before it to
   reach the disk, and whose outcome is given only once they and its own

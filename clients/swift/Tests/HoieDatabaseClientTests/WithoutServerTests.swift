@@ -195,6 +195,43 @@ final class TlsFileTests: XCTestCase {
     }
 }
 
+extension TlsFileTests {
+    /// Where a chain the system's TLS verified to the authorities of
+    /// `tls_ca` must end, on Linux and on macOS alike.
+    func testAChainEndsAtAnAuthorityOfTheFile() throws {
+        func read(_ name: String) throws -> [[UInt8]] {
+            return try pemCertificates(file: tlsFixture(name))
+        }
+        let server = try read("server.pem")[0]
+        let authority = try read("ca.pem")[0]
+        let chained = try read("intermediate.pem")
+        let intermediate = try read("intermediate-ca.pem")[0]
+        let root = try read("chain-ca.pem")[0]
+        let wild = try XCTUnwrap(pemCertificates(in: wildcardCertificate)?.first)
+
+        XCTAssertTrue(namesItselfAsIssuer(authority))
+        XCTAssertTrue(namesItselfAsIssuer(root))
+        XCTAssertTrue(namesItselfAsIssuer(wild))
+        XCTAssertFalse(namesItselfAsIssuer(server))
+        XCTAssertFalse(namesItselfAsIssuer(intermediate))
+        XCTAssertFalse(namesItselfAsIssuer([0x30, 0x03, 0x02, 0x01, 0x00]))
+
+        // At an authority of the file, a root or an intermediate.
+        XCTAssertTrue(endsAtAnAuthority([server, authority], [authority]))
+        XCTAssertTrue(endsAtAnAuthority(chained, [intermediate]))
+        XCTAssertTrue(endsAtAnAuthority(chained + [root], [root]))
+        XCTAssertTrue(endsAtAnAuthority(chained, [chained[0], intermediate]))
+        // At a certificate of the file that issued itself.
+        XCTAssertTrue(endsAtAnAuthority([wild], [wild]))
+        // Not at the server's own certificate, issued by an authority the
+        // file lacks; nor above it, at what the file does not hold.
+        XCTAssertFalse(endsAtAnAuthority([server], [server]))
+        XCTAssertFalse(endsAtAnAuthority(chained, [chained[0]]))
+        XCTAssertFalse(endsAtAnAuthority([server, authority], [root]))
+        XCTAssertFalse(endsAtAnAuthority([], [authority]))
+    }
+}
+
 /// Self-signed, for DNS:*.wild.test and DNS:Exact.Test, to serve TLS and
 /// to be a client.
 private let wildcardCertificate = """
@@ -371,8 +408,9 @@ private func shapeOf(_ r: Reader) throws -> String {
 }
 
 /// Answers a greeting itself, and every other request as `answer` says,
-/// keeping the shape of each.
-final class Scripted: Transport {
+/// keeping the shape of each. It stands for a server, which keeps the
+/// prepared statements a connection sent it.
+final class Scripted: KeepsStatements {
     private(set) var sent: [String] = []
     private(set) var greetings = 0
     private let answer: (String) -> [Writer]
@@ -406,6 +444,24 @@ final class Scripted: Transport {
             let words = what.split(separator: " ")
             return words.first == "begin" && words.count > 1 ? UInt8(words[1]) : nil
         }
+    }
+}
+
+/// A transport as the database held in the process is one: it answers as
+/// `inner` does, and keeps no statements.
+private final class KeepsNone: Transport {
+    let inner: Scripted
+
+    init(_ inner: Scripted) {
+        self.inner = inner
+    }
+
+    func call(_ frame: [UInt8], timeout: Double?) throws -> [UInt8] {
+        return try inner.call(frame, timeout: timeout)
+    }
+
+    func close() {
+        inner.close()
     }
 }
 
@@ -465,6 +521,25 @@ final class ScriptedTests: XCTestCase {
         _ = try db.execute(prepared, [4])
         _ = try db.explainPrepared(prepared, [5])
         XCTAssertEqual(transport.sent, ["prepared+statement", "prepared", "prepared", "prepared+statement", "prepared", "explain prepared"])
+    }
+
+    /// The database held in the process keeps no prepared statement for
+    /// a connection, as a server does: through a transport that is not a
+    /// server's, each run sends its statement whole.
+    func testAPreparedStatementIsSentWholeEachTimeThroughATransport() throws {
+        let transport = KeepsNone(Scripted { what in [what == "rollback" ? okFrame() : rowsFrame()] })
+        var config = Config(host: "", port: 0, database: "shop")
+        config.poolSize = 1
+        let db = try Client.connect(config, connector: { transport })
+        let prepared = Prepared(byKey())
+        for n in 1...4 {
+            _ = try db.execute(prepared, [n])
+        }
+        _ = try db.explainPrepared(prepared, [5])
+        try db.read { tx in
+            _ = try tx.execute(prepared, [6])
+        }
+        XCTAssertEqual(transport.inner.sent, Array(repeating: "prepared+statement", count: 4) + ["explain prepared+statement", "begin 0 prepared+statement", "rollback"])
     }
 
     func testARefusedStatementIsSentWholeAgain() throws {

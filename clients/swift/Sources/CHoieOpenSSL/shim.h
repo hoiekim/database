@@ -25,6 +25,36 @@ static inline int hoie_set_server_name(SSL *ssl, const char *name) {
     return (int)SSL_set_tlsext_host_name(ssl, name);
 }
 
+/// A certificate is for a name as the other clients read it: by its DNS
+/// names and IP addresses alone, never its subject's common name, and a
+/// wildcard only as the whole leftmost label (`*.example.test`, not
+/// `d*.example.test`). OpenSSL's own defaults allow both.
+static inline void hoie_names_as_the_others(SSL *ssl) {
+    SSL_set_hostflags(ssl, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+}
+
+/// Each certificate of `tls_ca` ends a chain, an intermediate authority's
+/// as well as a root's, as the other clients take them. OpenSSL then
+/// takes the server's own certificate for one too, where the file holds
+/// it: `endsAtAnAuthority` refuses that chain after the handshake.
+static inline int hoie_trust_each_authority(SSL_CTX *context) {
+    return X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(context), X509_V_FLAG_PARTIAL_CHAIN);
+}
+
+/// How many certificates the chain OpenSSL verified holds, the server's
+/// first.
+static inline int hoie_verified_chain_length(SSL *ssl) {
+    STACK_OF(X509) *chain = SSL_get0_verified_chain(ssl);
+    return chain == NULL ? 0 : sk_X509_num(chain);
+}
+
+/// The certificate at `index` of the chain OpenSSL verified, which the
+/// caller does not free; NULL past its end.
+static inline X509 *hoie_verified_chain_at(SSL *ssl, int index) {
+    STACK_OF(X509) *chain = SSL_get0_verified_chain(ssl);
+    return chain == NULL || index < 0 || index >= sk_X509_num(chain) ? NULL : sk_X509_value(chain, index);
+}
+
 /// The server's certificate, which the caller frees with `X509_free`.
 static inline X509 *hoie_peer_certificate(SSL *ssl) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L

@@ -62,7 +62,23 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
         let why = error.map { CFErrorCopyDescription($0) as String } ?? "it is not trusted"
         return "the server's certificate was refused: \(why)"
     }
-    return anchors.isEmpty ? nil : certificateRefusal([UInt8](shown), name: name)
+    if anchors.isEmpty {
+        return nil
+    }
+    // The chain as evaluated, the anchor it ends at included: one that
+    // ends at the server's own certificate, the file holding it, vouches
+    // for nothing.
+    var chain: [[UInt8]] = []
+    for index in 0..<SecTrustGetCertificateCount(trust) {
+        guard let certificate = SecTrustGetCertificateAtIndex(trust, index) else {
+            return notIssuedByTheFile
+        }
+        chain.append([UInt8](SecCertificateCopyData(certificate) as Data))
+    }
+    if !endsAtAnAuthority(chain, anchors.map { [UInt8](SecCertificateCopyData($0) as Data) }) {
+        return notIssuedByTheFile
+    }
+    return certificateRefusal([UInt8](shown), name: name)
 }
 
 /// A connection under TLS through the Network framework.
