@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -33,9 +34,11 @@
 
 #if HOIE_DATABASE_TEST_TLS
 #include <netdb.h>
+#include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #endif
@@ -2025,15 +2028,30 @@ namespace {
 using Key = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;
 
-/// A new P-256 key, of the kind the fixtures' certificates have.
-Key new_key() {
-    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), &EVP_PKEY_CTX_free);
+/// A new key of the kind `type` (EVP_PKEY_EC, EVP_PKEY_RSA, EVP_PKEY_RSA_PSS
+/// or EVP_PKEY_ED25519), on the curve or of the bits `size`: by default a
+/// P-256 key, of the kind the fixtures' certificates have.
+Key new_key(int type = EVP_PKEY_EC, int size = NID_X9_62_prime256v1) {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new_id(type, nullptr), &EVP_PKEY_CTX_free);
     EVP_PKEY* key = nullptr;
-    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1 || EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx.get(), NID_X9_62_prime256v1) != 1 ||
+    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) != 1 || (type == EVP_PKEY_EC && EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx.get(), size) != 1) ||
+        ((type == EVP_PKEY_RSA || type == EVP_PKEY_RSA_PSS) && EVP_PKEY_CTX_set_rsa_keygen_bits(ctx.get(), size) != 1) ||
         EVP_PKEY_keygen(ctx.get(), &key) != 1) {
         check::fail("cannot make a key");
     }
     return Key(key, &EVP_PKEY_free);
+}
+
+/// Signs a certificate again, with `signer` and the digest `digest` (none
+/// for Ed25519), with RSA-PSS (a salt as long as the digest) if `pss`.
+void sign(X509* x, EVP_PKEY* signer, const EVP_MD* digest, bool pss = false) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    EVP_PKEY_CTX* options = nullptr;
+    if (!ctx || EVP_DigestSignInit(ctx.get(), &options, digest, nullptr, signer) != 1 ||
+        (pss && (EVP_PKEY_CTX_set_rsa_padding(options, RSA_PKCS1_PSS_PADDING) != 1 || EVP_PKEY_CTX_set_rsa_pss_saltlen(options, RSA_PSS_SALTLEN_DIGEST) != 1)) ||
+        X509_sign_ctx(x, ctx.get()) == 0) {
+        check::fail("cannot sign");
+    }
 }
 
 using Extensions = std::vector<std::pair<int, std::string>>;
@@ -2063,7 +2081,8 @@ Certificate make(EVP_PKEY* key, const std::string& common, X509* issuer, EVP_PKE
         X509_EXTENSION_free(extension);
     }
     if (more) more(x);
-    if (X509_sign(x, signer != nullptr ? signer : key, EVP_sha256()) == 0) check::fail("cannot sign " + common);
+    EVP_PKEY* by = signer != nullptr ? signer : key;
+    sign(x, by, EVP_PKEY_id(by) == EVP_PKEY_ED25519 ? nullptr : EVP_sha256());
     return made;
 }
 
@@ -2121,10 +2140,119 @@ harness::Server& serving(const std::string& name, const std::string& chain, cons
     return own;
 }
 
-void handshake_refused(const harness::Server& to, const std::string& host, const std::string& settings) {
-    DbError e = REFUSED(Connection, url(to, host, settings));
-    matches(e.message(), "the TLS handshake with the database at " + host + ":" + std::to_string(to.port()) + " failed: .");
+void handshake_refused(std::uint16_t port, const std::string& host, const std::string& settings) {
+    DbError e = REFUSED(Connection, "database://test:" + PASSWORD + "@" + host + ":" + std::to_string(port) + "?" + settings);
+    matches(e.message(), "the TLS handshake with the database at " + host + ":" + std::to_string(port) + " failed: .");
 }
+
+void handshake_refused(const harness::Server& to, const std::string& host, const std::string& settings) {
+    handshake_refused(to.port(), host, settings);
+}
+
+/// While it lives, the system's certificate authorities, which `tls=on`
+/// trusts, are those of one file alone (OpenSSL reads SSL_CERT_FILE and
+/// SSL_CERT_DIR when a client is set up).
+class SystemAuthorities {
+public:
+    explicit SystemAuthorities(const std::string& file) {
+        for (const char* name : {"SSL_CERT_FILE", "SSL_CERT_DIR"}) {
+            const char* was = std::getenv(name);
+            before_.emplace_back(name, was != nullptr ? std::optional<std::string>(was) : std::nullopt);
+        }
+        setenv("SSL_CERT_FILE", file.c_str(), 1);
+        setenv("SSL_CERT_DIR", harness::temp_dir().c_str(), 1);
+    }
+    ~SystemAuthorities() {
+        for (const auto& [name, was] : before_) {
+            if (was) {
+                setenv(name, was->c_str(), 1);
+            } else {
+                unsetenv(name);
+            }
+        }
+    }
+    SystemAuthorities(const SystemAuthorities&) = delete;
+    SystemAuthorities& operator=(const SystemAuthorities&) = delete;
+
+private:
+    std::vector<std::pair<const char*, std::optional<std::string>>> before_;
+};
+
+/// Connects to `to` for localhost, with the certificates of `anchors` as
+/// the file of authorities (tls_ca) and then as the system's (tls=on): the
+/// server is verified in both, or refused in both.
+void verified(std::uint16_t port, const std::string& anchors, bool taken) {
+    for (const std::string& how : {"tls_ca=" + percent(anchors), std::string("tls=on")}) {
+        const std::string mode = how == "tls=on" ? how : "tls_ca";
+        try {
+            std::optional<SystemAuthorities> system;
+            if (mode == "tls=on") system.emplace(anchors);
+            if (taken) {
+                Client::connect("database://test:" + PASSWORD + "@localhost:" + std::to_string(port) + "?" + how).ping();
+            } else {
+                handshake_refused(port, "localhost", how);
+            }
+        } catch (const check::Failure& f) {
+            check::fail(mode + ": " + f.what);
+        } catch (const std::exception& e) {
+            check::fail(mode + ": threw " + e.what());
+        }
+    }
+}
+
+void verified(const harness::Server& to, const std::string& anchors, bool taken) {
+    verified(to.port(), anchors, taken);
+}
+
+/// A TLS 1.3 server of OpenSSL's on a port of its own, serving a chain the
+/// database server will not serve (it reads its own certificate as the
+/// Rust client does), to every client until it is dropped; it answers
+/// nothing after the handshake.
+class OpenSslServer {
+public:
+    OpenSslServer(const std::string& chain, const std::string& key) {
+        if (!context_ || SSL_CTX_set_min_proto_version(context_.get(), TLS1_3_VERSION) != 1 ||
+            SSL_CTX_use_certificate_chain_file(context_.get(), chain.c_str()) != 1 ||
+            SSL_CTX_use_PrivateKey_file(context_.get(), key.c_str(), SSL_FILETYPE_PEM) != 1) {
+            check::fail("cannot set up a TLS server for " + chain);
+        }
+        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof at;
+        if (listener_ < 0 || ::bind(listener_, reinterpret_cast<sockaddr*>(&at), sizeof at) != 0 || ::listen(listener_, 8) != 0 ||
+            ::getsockname(listener_, reinterpret_cast<sockaddr*>(&at), &length) != 0) {
+            check::fail("cannot listen for a TLS server");
+        }
+        port_ = ntohs(at.sin_port);
+        serving_ = std::thread([this] {
+            for (;;) {
+                const int fd = ::accept(listener_, nullptr, nullptr);
+                if (fd < 0) return;
+                std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context_.get()), &SSL_free);
+                if (ssl && SSL_set_fd(ssl.get(), fd) == 1) SSL_accept(ssl.get());
+                ERR_clear_error();
+                ssl.reset();
+                ::close(fd);
+            }
+        });
+    }
+    ~OpenSslServer() {
+        ::shutdown(listener_, SHUT_RDWR);
+        serving_.join();
+        ::close(listener_);
+    }
+    OpenSslServer(const OpenSslServer&) = delete;
+    OpenSslServer& operator=(const OpenSslServer&) = delete;
+    std::uint16_t port() const { return port_; }
+
+private:
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context_{SSL_CTX_new(TLS_server_method()), &SSL_CTX_free};
+    int listener_ = -1;
+    std::uint16_t port_ = 0;
+    std::thread serving_;
+};
 }  // namespace
 
 // The name is checked as the Rust client (webpki) checks it: in the
@@ -2279,7 +2407,8 @@ const long DAY = 24L * 3600;
 // if it is its own issuer, as the Rust client (webpki) takes it: its
 // issuer is its subject and its own key signed it, whatever its key
 // identifiers say. Trusted so, it is still the server's certificate, and
-// its dates and its extended key usage are asked as any server's are.
+// its dates and its extended key usage are asked as any server's are. So
+// it is among the system's authorities, with tls=on.
 TEST(a_certificate_that_is_its_own_issuer_signed_itself_and_is_still_asked_its_dates_and_usage) {
     if (!built_with_tls()) check::skip("this build of the client has no TLS");
     const std::string dir = harness::temp_dir();
@@ -2309,6 +2438,9 @@ TEST(a_certificate_that_is_its_own_issuer_signed_itself_and_is_still_asked_its_d
         {"for-clients", with(server, "clientAuth"), nullptr, -3600, 30 * DAY, {}},
         {"for-any-use", with(server, "anyExtendedKeyUsage"), nullptr, -3600, 30 * DAY, {}},
         {"for-no-use", server, nullptr, -3600, 30 * DAY, empty_usage},
+        // For Server Gated Cryptography, which is not the server's use.
+        {"for-ms-sgc", with(server, "msSGC"), nullptr, -3600, 30 * DAY, {}},
+        {"for-ns-sgc", with(server, "nsSGC"), nullptr, -3600, 30 * DAY, {}},
     };
     for (const Case& c : cases) {
         check::part(c.name, [&] {
@@ -2316,7 +2448,8 @@ TEST(a_certificate_that_is_its_own_issuer_signed_itself_and_is_still_asked_its_d
             Certificate certificate = make(key.get(), "server", nullptr, c.signer, c.extensions, c.from, c.until, c.more);
             const std::string file = write_certificates(dir + "/" + c.name + ".pem", {certificate.get()});
             harness::Server& to = serving(std::string("own-issuer-") + c.name, file, write_key(dir + "/" + c.name + ".key", key.get()));
-            handshake_refused(to, "localhost", "tls_ca=" + percent(file));
+            // As the file of authorities, and as the system's.
+            verified(to, file, false);
             // Taken as itself it is served, and taken: it was the trust.
             Client::connect(url(to, "localhost", "tls_cert=" + percent(file))).ping();
         });
@@ -2325,15 +2458,17 @@ TEST(a_certificate_that_is_its_own_issuer_signed_itself_and_is_still_asked_its_d
 
 // An extended key usage, where a certificate has one, must list the
 // server's use, on the server's certificate and on every authority
-// between it and the one in the `tls_ca` file, as the Rust client
-// (webpki) asks: one for any use alone, or one that lists nothing, is
-// refused. A certificate without one is for any use.
+// between it and the one trusted (in the `tls_ca` file, or the system's
+// with tls=on), as the Rust client (webpki) asks: one for any use alone,
+// for Server Gated Cryptography (which OpenSSL takes for the server's),
+// or one that lists nothing, is refused. A certificate without one is
+// for any use.
 TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_intermediates) {
     if (!built_with_tls()) check::skip("this build of the client has no TLS");
     const std::string dir = harness::temp_dir();
     Key root_key = new_key();
     Certificate root = certify(root_key.get(), "test root", true, "", nullptr, nullptr);
-    const std::string authority = "tls_ca=" + percent(write_certificates(dir + "/root.pem", {root.get()}));
+    const std::string root_file = write_certificates(dir + "/root.pem", {root.get()});
     const Extensions server = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_subject_alt_name, "DNS:localhost"}};
     const Extensions issuer = {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
     struct Case {
@@ -2348,6 +2483,8 @@ TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_inte
         {"for-clients", with(server, "clientAuth"), {}, false},
         {"for-any-use", with(server, "anyExtendedKeyUsage"), {}, false},
         {"for-no-use", server, empty_usage, false},
+        {"for-ms-sgc", with(server, "msSGC"), {}, false},
+        {"for-ns-sgc", with(server, "nsSGC"), {}, false},
     };
     for (const Case& c : leaves) {
         check::part(std::string("server certificate ") + c.name, [&] {
@@ -2355,11 +2492,7 @@ TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_inte
             Certificate leaf = make(key.get(), "server", root.get(), root_key.get(), c.extensions, -3600, 30 * DAY, c.more);
             const std::string name = std::string("usage-leaf-") + c.name;
             harness::Server& to = serving(name, write_certificates(dir + "/" + name + ".pem", {leaf.get()}), write_key(dir + "/" + name + ".key", key.get()));
-            if (c.taken) {
-                Client::connect(url(to, "localhost", authority)).ping();
-            } else {
-                handshake_refused(to, "localhost", authority);
-            }
+            verified(to, root_file, c.taken);
         });
     }
     const Case intermediates[] = {
@@ -2367,6 +2500,8 @@ TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_inte
         {"for-clients", with(issuer, "clientAuth"), {}, false},
         {"for-any-use", with(issuer, "anyExtendedKeyUsage"), {}, false},
         {"for-no-use", issuer, empty_usage, false},
+        {"for-ms-sgc", with(issuer, "msSGC"), {}, false},
+        {"for-ns-sgc", with(issuer, "nsSGC"), {}, false},
     };
     for (const Case& c : intermediates) {
         check::part(std::string("intermediate ") + c.name, [&] {
@@ -2377,11 +2512,7 @@ TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_inte
             const std::string name = std::string("usage-intermediate-") + c.name;
             harness::Server& to = serving(name, write_certificates(dir + "/" + name + ".pem", {leaf.get(), middle.get()}),
                                           write_key(dir + "/" + name + ".key", key.get()));
-            if (c.taken) {
-                Client::connect(url(to, "localhost", authority)).ping();
-            } else {
-                handshake_refused(to, "localhost", authority);
-            }
+            verified(to, root_file, c.taken);
         });
     }
 }
@@ -2434,6 +2565,204 @@ TEST(an_authority_limited_to_names_holds_the_certificates_below_it_to_them) {
             handshake_refused(outside_middle, "localhost", "tls_ca=" + percent(file));
             handshake_refused(outside_middle, "127.0.0.1", "tls_ca=" + percent(file));
             Client::connect(url(inside_middle, "127.0.0.1", "tls_ca=" + percent(file) + "&tls_name=db.example.test")).ping();
+        });
+    }
+}
+
+namespace {
+/// A server's chain made for a test: the server's key, the certificates
+/// it serves (its own first), and those trusted.
+struct Chain {
+    Key key{nullptr, &EVP_PKEY_free};
+    std::vector<Certificate> served;
+    std::vector<Certificate> trusted;
+};
+
+using Again = std::function<void(X509*, EVP_PKEY*)>;
+
+const Extensions SERVER = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_subject_alt_name, "DNS:localhost"}};
+const Extensions AUTHORITY = {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
+
+Extensions plus(Extensions extensions, int nid, const char* value) {
+    extensions.emplace_back(nid, value);
+    return extensions;
+}
+
+/// Made as version 1, whatever extensions it has.
+void version_1(X509* x) {
+    X509_set_version(x, 0);
+}
+
+/// Signs it again with the issuer's key and `digest`.
+Again with_digest(const EVP_MD* (*digest)()) {
+    return [digest](X509* x, EVP_PKEY* signer) { sign(x, signer, digest()); };
+}
+
+/// The server's certificate, made with `extensions` and `more`, issued by
+/// a root of `root_key`, which is trusted, and signed `again` if given.
+Chain issued(Key root_key, const Extensions& extensions, const std::function<void(X509*)>& more = {}, const Again& again = {}, Key key = new_key()) {
+    Chain chain;
+    chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, AUTHORITY));
+    chain.served.push_back(make(key.get(), "server", chain.trusted[0].get(), root_key.get(), extensions, -3600, 30 * DAY, more));
+    if (again) again(chain.served[0].get(), root_key.get());
+    chain.key = std::move(key);
+    return chain;
+}
+
+/// The server's certificate, issued by an intermediate authority of
+/// `middle_key` made with `extensions` and `more` (and signed `again` if
+/// given), which a trusted root issued.
+Chain through(const Extensions& extensions, const std::function<void(X509*)>& more = {}, const Again& again = {}, Key middle_key = new_key()) {
+    Chain chain;
+    Key root_key = new_key();
+    chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, AUTHORITY));
+    Certificate middle = make(middle_key.get(), "test intermediate", chain.trusted[0].get(), root_key.get(), extensions, -3600, 30 * DAY, more);
+    if (again) again(middle.get(), root_key.get());
+    chain.key = new_key();
+    chain.served.push_back(make(chain.key.get(), "server", middle.get(), middle_key.get(), SERVER));
+    chain.served.push_back(std::move(middle));
+    return chain;
+}
+
+/// A server's certificate that is its own issuer, made with `extensions`
+/// and `more` (and signed `again` if given), trusted as it is.
+Chain own(const Extensions& extensions, const std::function<void(X509*)>& more = {}, const Again& again = {}, Key key = new_key()) {
+    Chain chain;
+    chain.served.push_back(make(key.get(), "server", nullptr, nullptr, extensions, -3600, 30 * DAY, more));
+    if (again) again(chain.served[0].get(), key.get());
+    chain.trusted.emplace_back(X509_dup(chain.served[0].get()), &X509_free);
+    chain.key = std::move(key);
+    return chain;
+}
+
+/// Writes the certificates to a new file, in order, and says where.
+std::string write_all(const std::string& path, const std::vector<Certificate>& certificates) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
+    for (const Certificate& certificate : certificates) {
+        if (!out || PEM_write_bio_X509(out.get(), certificate.get()) != 1) check::fail("cannot write " + path);
+    }
+    return path;
+}
+}  // namespace
+
+// The rest of what the Rust client (webpki, with ring's algorithms) asks
+// of a server's chain, with a file of authorities and with the system's:
+// below the trusted authority, every certificate is version 3, is signed
+// by one of the algorithms it verifies, has no critical extension it does
+// not read, and the server's is no authority while every one between is
+// one, within its path length; every key is one it verifies with; and a
+// certificate that is its own issuer is held to no name constraints of
+// its own (webpki holds it to them, OpenSSL does not: the client refuses
+// it). Where OpenSSL already refuses, the row guards it.
+TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    struct Case {
+        const char* name;
+        std::function<Chain()> chain;
+        bool taken;
+        // Served by OpenSSL, as the database server will not serve as its
+        // own a certificate webpki cannot read (of version 1, or with a
+        // critical extension it does not read).
+        bool by_openssl = false;
+    };
+    const Case cases[] = {
+        // The server's certificate, issued by the trusted root.
+        {"server-version-1", [] { return issued(new_key(), SERVER, version_1); }, false, true},
+        {"server-an-authority", [] { return issued(new_key(), {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_subject_alt_name, "DNS:localhost"}}); }, false},
+        {"server-critical-policies", [] { return issued(new_key(), plus(SERVER, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false, true},
+        {"server-policies", [] { return issued(new_key(), plus(SERVER, NID_certificate_policies, "DER:30:07:30:05:06:03:2a:03:04")); }, true},
+        {"server-ecdsa-sha1", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha1)); }, false},
+        {"server-ecdsa-sha224", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha224)); }, false},
+        {"server-ecdsa-sha384", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha384)); }, true},
+        {"server-ecdsa-sha512", [] { return issued(new_key(), SERVER, {}, with_digest(EVP_sha512)); }, false},
+        {"server-key-ed25519", [] { return issued(new_key(), SERVER, {}, {}, new_key(EVP_PKEY_ED25519, 0)); }, true},
+        // The key of the root that signed it.
+        {"root-rsa-2048", [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER); }, true},
+        {"root-rsa-2048-sha512", [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER, {}, with_digest(EVP_sha512)); }, true},
+        {"root-rsa-2048-pss",
+         [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER, {}, [](X509* x, EVP_PKEY* signer) { sign(x, signer, EVP_sha256(), true); }); },
+         true},
+        {"root-rsa-2048-sha224", [] { return issued(new_key(EVP_PKEY_RSA, 2048), SERVER, {}, with_digest(EVP_sha224)); }, false},
+        {"root-rsa-1024", [] { return issued(new_key(EVP_PKEY_RSA, 1024), SERVER); }, false},
+        {"root-rsa-pss-key", [] { return issued(new_key(EVP_PKEY_RSA_PSS, 2048), SERVER); }, false},
+        {"root-p384-sha256", [] { return issued(new_key(EVP_PKEY_EC, NID_secp384r1), SERVER); }, true},
+        {"root-p521", [] { return issued(new_key(EVP_PKEY_EC, NID_secp521r1), SERVER); }, false},
+        {"root-ed25519", [] { return issued(new_key(EVP_PKEY_ED25519, 0), SERVER); }, true},
+        // An intermediate authority between the server's and the root.
+        {"intermediate-version-1", [] { return through(Extensions{}, version_1); }, false},
+        {"intermediate-key-usage-alone", [] { return through({{NID_key_usage, "critical,keyCertSign,cRLSign"}}); }, false},
+        {"intermediate-critical-policies", [] { return through(plus(AUTHORITY, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false},
+        {"intermediate-ecdsa-sha512", [] { return through(AUTHORITY, {}, with_digest(EVP_sha512)); }, false},
+        {"intermediate-p521", [] { return through(AUTHORITY, {}, {}, new_key(EVP_PKEY_EC, NID_secp521r1)); }, false},
+        {"intermediate-path-length-0",
+         [] { return through({{NID_basic_constraints, "critical,CA:TRUE,pathlen:0"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}}); },
+         true},
+        {"intermediate-path-length-0-above-another",
+         [] {
+             Chain chain;
+             Key root_key = new_key();
+             chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, AUTHORITY));
+             Key limited_key = new_key();
+             Certificate limited = make(limited_key.get(), "limited intermediate", chain.trusted[0].get(), root_key.get(),
+                                        {{NID_basic_constraints, "critical,CA:TRUE,pathlen:0"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}});
+             Key lower_key = new_key();
+             Certificate lower = make(lower_key.get(), "lower intermediate", limited.get(), limited_key.get(), AUTHORITY);
+             chain.key = new_key();
+             chain.served.push_back(make(chain.key.get(), "server", lower.get(), lower_key.get(), SERVER));
+             chain.served.push_back(std::move(lower));
+             chain.served.push_back(std::move(limited));
+             return chain;
+         },
+         false},
+        {"intermediate-path-length-0-above-a-self-issued-one",
+         [] {
+             // Below the limited one, one of the same name (as a new key
+             // of the same authority is): OpenSSL does not count such an
+             // intermediate against a path length, webpki does.
+             const Extensions identified = {{NID_subject_key_identifier, "hash"}, {NID_authority_key_identifier, "keyid"}};
+             Extensions limiting = {{NID_basic_constraints, "critical,CA:TRUE,pathlen:0"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
+             limiting.insert(limiting.end(), identified.begin(), identified.end());
+             Extensions renewed = AUTHORITY;
+             renewed.insert(renewed.end(), identified.begin(), identified.end());
+             Extensions server = SERVER;
+             server.insert(server.end(), identified.begin(), identified.end());
+             Chain chain;
+             Key root_key = new_key();
+             chain.trusted.push_back(make(root_key.get(), "test root", nullptr, nullptr, {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_subject_key_identifier, "hash"}}));
+             Key limited_key = new_key();
+             Certificate limited = make(limited_key.get(), "intermediate", chain.trusted[0].get(), root_key.get(), limiting);
+             Key lower_key = new_key();
+             Certificate lower = make(lower_key.get(), "intermediate", limited.get(), limited_key.get(), renewed);
+             chain.key = new_key();
+             chain.served.push_back(make(chain.key.get(), "server", lower.get(), lower_key.get(), server));
+             chain.served.push_back(std::move(lower));
+             chain.served.push_back(std::move(limited));
+             return chain;
+         },
+         false},
+        // A certificate that is its own issuer, trusted as it is.
+        {"own-version-1", [] { return own(SERVER, version_1); }, false, true},
+        {"own-an-authority", [] { return own({{NID_basic_constraints, "critical,CA:TRUE"}, {NID_subject_alt_name, "DNS:localhost"}}); }, false},
+        {"own-critical-policies", [] { return own(plus(SERVER, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false, true},
+        {"own-ecdsa-sha512", [] { return own(SERVER, {}, with_digest(EVP_sha512)); }, false},
+        {"own-name-constraints", [] { return own(plus(SERVER, NID_name_constraints, "critical,permitted;DNS:.example.test")); }, false},
+        {"own-p384", [] { return own(SERVER, {}, {}, new_key(EVP_PKEY_EC, NID_secp384r1)); }, true},
+        {"own-ed25519", [] { return own(SERVER, {}, {}, new_key(EVP_PKEY_ED25519, 0)); }, true},
+    };
+    for (const Case& c : cases) {
+        check::part(c.name, [&] {
+            const Chain chain = c.chain();
+            const std::string name = std::string("as-rust-reads-") + c.name;
+            const std::string served = write_all(dir + "/" + name + ".pem", chain.served);
+            const std::string key = write_key(dir + "/" + name + ".key", chain.key.get());
+            const std::string trusted = write_all(dir + "/" + name + "-trusted.pem", chain.trusted);
+            if (c.by_openssl) {
+                OpenSslServer to(served, key);
+                verified(to.port(), trusted, c.taken);
+            } else {
+                verified(serving(name, served, key), trusted, c.taken);
+            }
         });
     }
 }

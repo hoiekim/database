@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <iterator>
 #include <limits>
 
 #include "hoie/database/errors.hpp"
@@ -696,6 +697,177 @@ bool in_store(X509_STORE* store, X509* certificate) {
     return false;
 }
 
+/// The contents of an AlgorithmIdentifier as it is encoded (what follows
+/// its SEQUENCE's tag and length), in hexadecimal; empty if it has none.
+std::string algorithm_of(const X509_ALGOR* algorithm) {
+    unsigned char* der = nullptr;
+    const int length = algorithm != nullptr ? i2d_X509_ALGOR(const_cast<X509_ALGOR*>(algorithm), &der) : 0;
+    std::string hex;
+    if (length >= 2) {
+        // The tag, then the length: in one byte, or in the bytes the first names.
+        const int header = 2 + ((der[1] & 0x80) != 0 ? (der[1] & 0x7f) : 0);
+        static const char digits[] = "0123456789abcdef";
+        for (int i = header; i < length; ++i) {
+            hex += digits[der[i] >> 4];
+            hex += digits[der[i] & 0x0f];
+        }
+    }
+    OPENSSL_free(der);
+    return hex;
+}
+
+/// The signatures the Rust client (webpki with ring) verifies on a
+/// certificate, as their AlgorithmIdentifiers are encoded, and nothing
+/// else (rustls' SUPPORTED_SIG_ALGS, with rustls-pki-types' alg_id): RSA
+/// PKCS#1 with SHA-256, -384 and -512 (with NULL parameters, or none),
+/// RSA-PSS with the same (MGF1 of the same hash, salt as long as the
+/// hash), ECDSA with SHA-256 and -384, and Ed25519.
+bool signature_rust_takes(X509* certificate) {
+    static const char* const taken[] = {
+        "06092a864886f70d01010b0500",
+        "06092a864886f70d01010c0500",
+        "06092a864886f70d01010d0500",
+        "06092a864886f70d01010b",
+        "06092a864886f70d01010c",
+        "06092a864886f70d01010d",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020130",
+        "06092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140",
+        "06082a8648ce3d040302",
+        "06082a8648ce3d040303",
+        "06032b6570",
+    };
+    const X509_ALGOR* algorithm = nullptr;
+    X509_get0_signature(nullptr, &algorithm, certificate);
+    const std::string id = algorithm_of(algorithm);
+    return std::any_of(std::begin(taken), std::end(taken), [&](const char* one) { return id == one; });
+}
+
+/// Whether the Rust client verifies a signature with a certificate's key:
+/// RSA (rsaEncryption) of 2048 to 8192 bits, ECDSA on P-256 or P-384 (by
+/// a named curve), or Ed25519.
+bool key_rust_takes(X509* certificate) {
+    X509_ALGOR* algorithm = nullptr;
+    X509_PUBKEY* key = X509_get_X509_PUBKEY(certificate);
+    if (key == nullptr || X509_PUBKEY_get0_param(nullptr, nullptr, nullptr, &algorithm, key) != 1) {
+        return false;
+    }
+    const std::string id = algorithm_of(algorithm);
+    if (id == "06092a864886f70d0101010500") {
+        EVP_PKEY* rsa = X509_get0_pubkey(certificate);
+        const int bits = rsa != nullptr ? EVP_PKEY_bits(rsa) : 0;
+        ERR_clear_error();
+        return bits >= 2048 && bits <= 8192;
+    }
+    return id == "06072a8648ce3d020106082a8648ce3d030107" || id == "06072a8648ce3d020106052b81040022" || id == "06032b6570";
+}
+
+/// Whether every critical extension of a certificate is one the Rust
+/// client (webpki) reads: key usage, subject alternative name, basic
+/// constraints, name constraints, CRL distribution points and extended
+/// key usage. OpenSSL reads more (certificate policies, say).
+bool critical_extensions_rust_reads(X509* certificate) {
+    for (int i = 0; i < X509_get_ext_count(certificate); ++i) {
+        X509_EXTENSION* extension = X509_get_ext(certificate, i);
+        if (X509_EXTENSION_get_critical(extension) == 0) {
+            continue;
+        }
+        switch (OBJ_obj2nid(X509_EXTENSION_get_object(extension))) {
+            case NID_key_usage:
+            case NID_subject_alt_name:
+            case NID_basic_constraints:
+            case NID_name_constraints:
+            case NID_crl_distribution_points:
+            case NID_ext_key_usage:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+/// What the Rust client (webpki) asks of a chain that OpenSSL verified,
+/// beyond what OpenSSL asks: X509_V_OK, or why the chain is refused. Its
+/// top is the anchor, which webpki takes as it is (but for the key, which
+/// verifies the signature below it); every certificate below it is asked
+/// the rest. One certificate alone is the anchor and the server's own at
+/// once, and asked both: it must be its own issuer, and, as webpki holds
+/// it to its own name constraints and OpenSSL does not, it may have none.
+int as_rust_reads(STACK_OF(X509)* chain) {
+    const int length = chain != nullptr ? sk_X509_num(chain) : 0;
+    if (length == 0) {
+        return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    }
+    const int below = length > 1 ? length - 1 : 1;
+    if (length == 1) {
+        X509* alone = sk_X509_value(chain, 0);
+        if (!own_issuer(alone)) {
+            return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+        }
+        if (X509_get_ext_by_NID(alone, NID_name_constraints, -1) >= 0) {
+            return X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE;
+        }
+    }
+    for (int i = 0; i < length; ++i) {
+        X509* certificate = sk_X509_value(chain, i);
+        // Every key verifies a signature: the server's that of the handshake.
+        if (!key_rust_takes(certificate)) {
+            return i == 0 ? X509_V_ERR_EE_KEY_TOO_SMALL : X509_V_ERR_CA_KEY_TOO_SMALL;
+        }
+        if (i >= below) {
+            continue;
+        }
+        if (X509_get_version(certificate) != 2) {
+            return X509_V_ERR_APPLICATION_VERIFICATION;
+        }
+        if (!signature_rust_takes(certificate)) {
+            return X509_V_ERR_CA_MD_TOO_WEAK;
+        }
+        if (!critical_extensions_rust_reads(certificate)) {
+            return X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION;
+        }
+        // An extended key usage, where there is one, lists the server's
+        // use itself: Server Gated Cryptography, which OpenSSL takes for
+        // it, is not it. None at all is all of them.
+        if ((X509_get_extended_key_usage(certificate) & XKU_SSL_SERVER) == 0) {
+            return X509_V_ERR_INVALID_PURPOSE;
+        }
+        const bool authority = (X509_get_extension_flags(certificate) & EXFLAG_CA) != 0;
+        if (i == 0 && authority) {
+            // An authority is not the server.
+            return X509_V_ERR_INVALID_PURPOSE;
+        }
+        if (i > 0) {
+            // Only basic constraints make an authority (OpenSSL 1.1.1 takes
+            // a key usage for signing certificates alone), and its path
+            // length counts every authority below it (OpenSSL passes over
+            // those whose issuer is their subject).
+            if (!authority) {
+                return X509_V_ERR_INVALID_CA;
+            }
+            const long most = X509_get_pathlen(certificate);
+            if (most >= 0 && i - 1 > most) {
+                return X509_V_ERR_PATH_LENGTH_EXCEEDED;
+            }
+        }
+    }
+    return X509_V_OK;
+}
+
+/// OpenSSL's verification with what the Rust client asks beyond it
+/// (as_rust_reads), for `tls=on`, once the whole chain is verified.
+int as_rust(int verified, X509_STORE_CTX* store) {
+    if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
+        const int refused = as_rust_reads(X509_STORE_CTX_get0_chain(store));
+        if (refused != X509_V_OK) {
+            X509_STORE_CTX_set_error(store, refused);
+            return 0;
+        }
+    }
+    return verified;
+}
+
 /// OpenSSL's verification, for `Tls::ca`, with each certificate of the
 /// file trusted only as the issuer of one in the chain, as the Rust client
 /// (webpki) trusts it. With X509_V_FLAG_PARTIAL_CHAIN, OpenSSL also takes
@@ -704,18 +876,18 @@ bool in_store(X509_STORE* store, X509* certificate) {
 /// and the authorities the server sent after it, none of them in the
 /// file. So the chain is taken only if its top is a certificate of the
 /// file, and, when that top is the server's own certificate, only if it
-/// is its own issuer: else nothing in the file issued it.
+/// is its own issuer (as_rust_reads): else nothing in the file issued it.
 int as_issuers(int verified, X509_STORE_CTX* store) {
     if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
         STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
         const int length = chain != nullptr ? sk_X509_num(chain) : 0;
         X509* top = length > 0 ? sk_X509_value(chain, length - 1) : nullptr;
-        if (top == nullptr || !in_store(X509_STORE_CTX_get0_store(store), top) || (length == 1 && !own_issuer(top))) {
+        if (top == nullptr || !in_store(X509_STORE_CTX_get0_store(store), top)) {
             X509_STORE_CTX_set_error(store, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
             return 0;
         }
     }
-    return verified;
+    return as_rust(verified, store);
 }
 
 /// In place of OpenSSL's verification, for `Tls::cert`: the server's
@@ -770,6 +942,7 @@ std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
         if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
             throw refused("the system's certificate authorities cannot be read");
         }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, as_rust);
         return context;
     }
     X509_STORE* store = SSL_CTX_get_cert_store(ctx);

@@ -290,12 +290,24 @@ is its own issuer (self-signed), but the server's own certificate alone,
 issued by an authority that is not in the file, is refused, even when
 the server sends that authority after it; beside the root authority
 above it, it is trusted through that root. A certificate is its own
-issuer only if its own key signed it, and, trusted so, its dates and its
-extended key usage are still checked; an extended key usage, on the
-server's certificate or on an authority below the file's, must list the
-server's use (one for any use alone, or one that lists nothing, is
-refused); and the names an authority is limited to, the file's own
-included, hold below it. With no name for the certificate (no host, the
+issuer only if its own key signed it, and, trusted so, it is still
+checked as the server's certificate. The chain is then read as the Rust
+client reads it, with `tls_ca` and with `tls=on`, below the authority
+trusted (and a certificate that is its own issuer included): an
+extended key usage, on the server's certificate or on an authority, must
+list the server's use itself (one for any use alone, one for Server
+Gated Cryptography alone, or one that lists nothing, is refused); each
+certificate is of version 3, signed with RSA (PKCS#1 or PSS) and
+SHA-256, -384 or -512, with ECDSA and SHA-256 or -384, or with Ed25519,
+and has no critical extension but key usage, subject alternative name,
+basic and name constraints, CRL distribution points and extended key
+usage; every key in the chain is RSA of 2048 to 8192 bits, ECDSA on P-256
+or P-384, or Ed25519; the server's certificate is no authority, and each
+between it and the one trusted is one, by its basic constraints, within
+its path length; and the names an authority is limited to, the file's
+own included, hold below it. A certificate that is its own issuer and
+limits names is refused, as OpenSSL does not hold it to its own limits.
+With no name for the certificate (no host, the
 URL's host `[]`, or an empty `tls_name`), the client throws a `DbError`
 of code `Connection`, `TLS cannot be set up: "" is not a name a
 certificate can be for`, before it dials. Only the
