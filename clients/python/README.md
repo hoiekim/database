@@ -235,11 +235,12 @@ Client.connect("database://shop:secret@database.example.com?tls=on")
 `tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
 `tls=off` beside any of them is an invalid URL, as are `tls_ca` and
 `tls_cert` together. A client that asks for TLS always verifies the
-certificate and the name it is for: there is no setting that encrypts
-without verifying, and no falling back to a connection in the clear. A
-server that cannot be verified, or that serves no TLS, raises a
-`DbError` of code `CONNECTION` before the password is sent. Only
-TLS 1.3 is spoken.
+server: the certificate's authority and the name it is for, or, with
+`tls_cert`, that it is exactly that certificate. There is no setting
+that encrypts without verifying, and no falling back to a connection in
+the clear. A server that cannot be verified, or that serves no TLS,
+raises a `DbError` of code `CONNECTION` before the password is sent.
+Only TLS 1.3 is spoken.
 
 ## Errors
 

@@ -440,10 +440,11 @@ class Transaction(Db):
     the block raises. After a statement fails, the transaction can only be
     rolled back, or rolled back to a savepoint taken before the failure."""
 
-    def __init__(self, lease: Lease, kind: ast.TxnKind, pending: Optional[int] = None) -> None:
+    def __init__(self, lease: Lease, kind: ast.TxnKind = ast.TxnKind.EXCLUSIVE, pending: Optional[int] = None) -> None:
         """``pending`` is the lock wait, in milliseconds, of a transaction
-        that is still to begin on the server, with its first statement;
-        ``None`` for one that has begun."""
+        that is still to begin on the server, with its first statement,
+        as a transaction of ``kind``; ``None`` for one that has begun,
+        whatever its kind."""
         self._lease: Optional[Lease] = lease
         self._lock = threading.Lock()
         self._kind = kind
@@ -931,6 +932,14 @@ def _rights(rights: Any) -> int:
     return int(rights)
 
 
+def _one_table(table: Any) -> str:
+    # ``None`` would be every table: that is ``grant_everywhere`` and
+    # ``revoke_everywhere``, never a table left out by mistake.
+    if not isinstance(table, str):
+        raise TypeError(f"expected the name of a table, got {table!r}: rights on every table are given with grant_everywhere and taken with revoke_everywhere")
+    return table
+
+
 @dataclass(frozen=True)
 class RoleRights:
     """What a role of the database may do: one entry of ``Roles.list``."""
@@ -980,7 +989,7 @@ class Roles:
 
     def grant(self, role: str, rights: Rights, table: str) -> None:
         """Gives a role rights on one table."""
-        _ok(self._call(codec.GRANT, role, table, _rights(rights)))
+        _ok(self._call(codec.GRANT, role, _one_table(table), _rights(rights)))
 
     def grant_everywhere(self, role: str, rights: Rights) -> None:
         """Gives a role rights on every table of the database, those made
@@ -992,7 +1001,7 @@ class Roles:
         """Takes rights on one table from a role. Fails, having changed
         nothing, if the role holds one of them on every table: such a
         right is taken with ``revoke_everywhere``."""
-        _ok(self._call(codec.REVOKE, role, table, _rights(rights)))
+        _ok(self._call(codec.REVOKE, role, _one_table(table), _rights(rights)))
 
     def revoke_everywhere(self, role: str, rights: Rights) -> None:
         """Takes rights from a role on every table, however they were

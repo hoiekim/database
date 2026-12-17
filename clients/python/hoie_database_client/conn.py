@@ -523,6 +523,9 @@ class Conn:
         self.last_used = time.monotonic()
         self.sock: Union[socket.socket, _Answered]
         self.sock = _Answered(connector()) if connector is not None else _open(config, context)
+        #: The database in this process keeps no prepared statement: each
+        #: request brings its own whole, and none is held back.
+        self.keeps = connector is None
         try:
             hello = codec.request(codec.HELLO, codec.PROTOCOL_VERSION, _greeting_database(config), config.password, config.name)
             answer = self._exchange(hello, time.monotonic() + config.connect_timeout)
@@ -697,6 +700,8 @@ class Conn:
                 return held[id_]
             return statement
 
+        if not self.keeps:
+            return exchange(request)
         if self.kept:
             request = _with_statements(request, hold_back)
         try:

@@ -158,8 +158,8 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust client's alone; the
-TypeScript, Python, Go, Java, C# and C++ clients take the first three
+host and is not encrypted. `tls_cert` is the Rust and Python clients'
+alone; the TypeScript, Go, Java, C# and C++ clients take the first three
 settings, and with `tls=on` each trusts what its language does: Node its
 own list of authorities and `NODE_EXTRA_CA_CERTS`, the JVM its trusted
 authorities, and the others the system's. The Swift client has no TLS:
@@ -956,7 +956,8 @@ What to expect:
   administrative request is answered to it.
 
 The TypeScript and Python clients connect as a role in the same way
-(`role` in their configuration, `?role=`); they do not have `roles()`.
+(`role` in their configuration, `?role=`); the Python client has
+`roles` too, and the TypeScript client does not have `roles()`.
 
 ## Named locks
 

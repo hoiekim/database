@@ -738,6 +738,45 @@ class Transactions(Case):
             db.exclusive(work)
         self.assertEqual(self.balance(1), 100)
 
+    def test_a_transaction_made_on_a_lease_that_has_begun_one(self) -> None:
+        # As a caller that began the transaction itself makes it: its kind
+        # is only for one still to begin, and it runs as it was begun.
+        db = self.db
+        lease = db._pool.acquire()
+        assert lease.conn is not None
+        lease.conn.call(codec.request(codec.BEGIN, ast.TxnKind.EXCLUSIVE, 1000))
+        lease.held = True
+        tx = Transaction(lease)
+        tx.update(Update.table("accounts").key([1]).set("balance", 3))
+        tx.commit()
+        self.assertTrue(tx.ended)
+        self.assertEqual(self.balance(1), 3)
+
+    def test_a_first_statement_the_server_refuses_has_begun_the_transaction(self) -> None:
+        # One connection, so that the statement after the transaction
+        # runs on the connection that carried it.
+        db = self.server.client(self.name, pool_size=1)
+        self.addCleanup(db.close)
+        other = self.server.client(self.name)
+        self.addCleanup(other.close)
+        for bumped, run in enumerate((db.exclusive, db.transaction), start=101):
+
+            def work(tx: Transaction) -> str:
+                # Sent, and refused by the server: the transaction began
+                # with it, and has failed.
+                self.code(ErrorCode.NOT_FOUND, tx.query, Query.table("nothing"))
+                # So the next statement does not begin another one.
+                self.code(ErrorCode.TRANSACTION_ABORTED, tx.update, Update.table("accounts").key([1]).set("balance", 0))
+                return "done"
+
+            # Its commit is refused: the server rolled it back.
+            self.code(ErrorCode.TRANSACTION_ABORTED, run, work)
+            # Nothing of it took effect, and the connection carries no
+            # transaction: a lone statement runs, and stays.
+            self.assertEqual(self.balance(1), 100)
+            db.update(Update.table("accounts").key([2]).set("balance", col("balance") + 1))
+            self.assertEqual(self.balance(2, other), bumped)
+
     def test_a_reading_transaction_sees_the_moment_of_its_first_statement(self) -> None:
         db = self.db
 
@@ -893,7 +932,6 @@ class PreparedStatements(Case):
         first = Prepared(Query.table("items").key([param(0)]))
         self.assertEqual(db.execute(first, [1]).column("name"), ["tea"])
         conn = db._pool._idle[0]
-        self.assertIn(first.id, conn.kept)
         sent: List[ast.Request] = []
         send = conn.send
 
@@ -902,6 +940,16 @@ class PreparedStatements(Case):
             send(request, deadline)
 
         conn.send = recording  # type: ignore[method-assign]
+        if EMBEDDED:
+            # The database in this process keeps no statement: each
+            # execute brings it whole, in one request, and is answered.
+            self.assertEqual(conn.kept, set())
+            for _ in range(3):
+                self.assertEqual(db.execute(first, [1]).column("name"), ["tea"])
+            self.assertEqual([request.args[1] is not None for request in sent], [True, True, True])
+            self.assertEqual(conn.kept, set())
+            return
+        self.assertIn(first.id, conn.kept)
         # After the first time, its number is enough.
         self.assertEqual(db.execute(first, [1]).column("name"), ["tea"])
         self.assertEqual([request.args[1] for request in sent], [None])
@@ -923,9 +971,13 @@ class PreparedStatements(Case):
         self.code(ErrorCode.TYPE_MISMATCH, db.execute, by_id, ["one"])
         refused = self.code(ErrorCode.INVALID_REQUEST, db.execute, by_id, [])
         self.assertIn("given 0", refused.message)
-        # A statement larger than a connection keeps.
+        # A statement larger than a connection keeps, which only a server
+        # keeps: the database in this process keeps none, and runs it.
         large = Prepared(Query.table("items").filter(col("name").in_list(["x" * 1000] * 70)))
-        self.assertIn("more than a connection keeps", self.code(ErrorCode.INVALID_REQUEST, db.execute, large, []).message)
+        if EMBEDDED:
+            self.assertEqual(len(db.execute(large, [])), 0)
+        else:
+            self.assertIn("more than a connection keeps", self.code(ErrorCode.INVALID_REQUEST, db.execute, large, []).message)
         # A value the database has no type for, before anything is sent;
         # the connection is as it was.
         with self.assertRaises(TypeError):
@@ -1283,6 +1335,15 @@ class RolesOfADatabase(Case):
                 RoleRights("writer", "orders", Rights.SCHEMA),
             ],
         )
+        # A table that is not one is refused before anything is sent: it
+        # never stands for every table, which has methods of its own.
+        listed = roles.list()
+        for table in (None, b"users", ["users"]):
+            with self.assertRaises(TypeError):
+                roles.grant("reader", Rights.ALL, table)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                roles.revoke("writer", Rights.READ, table)  # type: ignore[arg-type]
+        self.assertEqual(roles.list(), listed)
         # A right held on every table is not taken from one alone.
         refused = self.code(ErrorCode.INVALID_REQUEST, roles.revoke, "writer", Rights.DELETE, "users")
         self.assertIn("every table", refused.message)
