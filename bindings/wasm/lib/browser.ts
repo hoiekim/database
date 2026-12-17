@@ -26,7 +26,7 @@ export * from "@hoie/database-client";
 export type { OpenSettings } from "./settings.js";
 
 /** What a client of `Embedded.database` may be given, as in a `Config`. Times are in seconds. */
-export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait">>;
+export type Settings = Partial<Pick<Config, "poolSize" | "statementTimeout" | "lockWait" | "optimisticRuns">>;
 
 /**
  * Where the directory is kept, and how it is opened: a server's settings,
@@ -274,6 +274,7 @@ export class Embedded {
           poolSize: settings.poolSize ?? base.poolSize,
           statementTimeout: settings.statementTimeout ?? base.statementTimeout,
           lockWait: settings.lockWait ?? base.lockWait,
+          optimisticRuns: settings.optimisticRuns ?? base.optimisticRuns,
         },
         this.connect(database),
       );

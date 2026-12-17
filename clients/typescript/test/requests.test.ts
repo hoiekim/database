@@ -1,0 +1,201 @@
+// The requests of protocol versions 3 to 10 that the golden vectors do
+// not hold, written with this client's builders and compared byte by
+// byte: with the example docs/PROTOCOL.md gives, where it gives one (a
+// prepared statement, a transaction's first statement, a batch, explain,
+// a grant), and otherwise with bytes written out from the layout its
+// tables give. And what the builders refuse before anything is sent.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { decodeResponse, encodeRequest } from "../src/codec.js";
+import { Batch, Client, DbError, ErrorCode, Moment, Prepared, Query, Rights, Timestamp, Update, col, config, param, toWire, type ast } from "../src/index.js";
+import * as browser from "../src/socket-browser.js";
+import { hex, unhex } from "./describe.js";
+
+/** Bytes as docs/PROTOCOL.md writes them, spaced, without their comments. */
+function bytes(spaced: string): string {
+  return spaced.replace(/\s+/g, "");
+}
+
+const encoded = (request: ast.Request): string => hex(encodeRequest(request, 1000n));
+
+/** The statement docs/PROTOCOL.md's examples share: the row of `t` whose key is the first value given. */
+const byKey = (): Query => Query.table("t").key([param(0)]);
+const QUERY = bytes("09 01 74 00 01 00 01 01 01 16 00 01 01 16 00 00" + " 00 00 00 00 00 00" + " 00 00 00 00 00");
+
+/** A prepared statement known as `id`, as the examples number it: a `Prepared` numbers itself. */
+function numbered(request: ast.Request, id: bigint, keep: boolean): ast.Request {
+  switch (request.kind) {
+    case "prepared":
+      return { ...request, id, statement: keep ? request.statement : null };
+    case "begin_with":
+    case "explain":
+      return { ...request, statement: numbered(request.statement, id, keep) };
+    case "batch":
+      return { ...request, items: request.items.map((item) => ({ ...item, statement: numbered(item.statement, id, keep) })) };
+    default:
+      return request;
+  }
+}
+
+const run = (prepared: Prepared, params: unknown[]): ast.Request => ({ kind: "prepared", id: prepared.id, statement: prepared.statement, params: params.map((v) => toWire(v as never)) });
+
+test("a prepared statement, with its statement and by its number", () => {
+  const prepared = new Prepared(byKey());
+  assert.deepEqual(prepared.statement, { kind: "query", query: byKey().spec });
+  assert.equal(hex(encodeRequest(prepared.statement, 0n)).slice(2), QUERY);
+  assert.equal(encoded(numbered(run(prepared, [5]), 7n, true)), bytes(`e8 07 13 07 01 ${QUERY} 01 03 0a`));
+  assert.equal(encoded(numbered(run(prepared, [5]), 7n, false)), bytes("e8 07 13 07 00 01 03 0a"));
+  // Each is numbered apart from every other in the process.
+  const other = new Prepared(byKey());
+  assert.ok(other.id > prepared.id);
+});
+
+test("a transaction that begins with its first statement", () => {
+  const prepared = new Prepared(byKey());
+  const request: ast.Request = { kind: "begin_with", txn: "optimistic", lockWaitMs: 5000n, statement: run(prepared, [5]) };
+  assert.equal(encoded(numbered(request, 7n, false)), bytes("e8 07 14 02 88 27 13 07 00 01 03 0a"));
+});
+
+test("a batch, with what a statement must affect", () => {
+  const prepared = new Prepared(byKey());
+  const batch = new Batch()
+    .add(Update.table("t").key([1]).set("a", col("a").sub(1)))
+    .expect(1)
+    .addPrepared(prepared, [5]);
+  assert.deepEqual([batch.length, batch.isEmpty, new Batch().isEmpty], [2, false, true]);
+  const update = "0b 0174 00 01 00 01 01 01 01 03 02 01 01 01 03 02 00 0000000000000000000000 01 0161 0e 01 02 00 0161 01 03 02 00";
+  const expected = bytes(`e8 07 15 02 ${update} 01 01 13 07 00 01 03 0a 00`);
+  assert.equal(encoded(numbered({ kind: "batch", items: [...batch.items] }, 7n, false)), expected);
+  // A batch is not changed by what is built from it.
+  const longer = batch.add(Query.table("t"));
+  assert.deepEqual([batch.length, longer.length], [2, 3]);
+  assert.equal(batch.expect(0).items[1]!.expect, 0n);
+  assert.equal(batch.items[1]!.expect, null);
+});
+
+test("a statement explained, and the answer", () => {
+  const prepared = new Prepared(byKey());
+  assert.equal(encoded(numbered({ kind: "explain", statement: run(prepared, [5]) }, 7n, false)), bytes("e8 07 16 13 07 00 01 03 0a"));
+  // A query of the whole table, which it asks for as such.
+  assert.equal(encoded({ kind: "explain", statement: { kind: "query", query: Query.table("t").whole().spec } }), bytes("e8 07 16 09 01 74 00 05 00 00 00 00 00 00 00 00 00 00 00"));
+  const answer = decodeResponse(
+    unhex(
+      bytes(`
+03 00 05
+0d 69 6e 64 65 78 5f 65 6e 74 72 69 65 73
+09 72 6f 77 73 5f 72 65 61 64
+0d 72 6f 77 73 5f 72 65 74 75 72 6e 65 64
+06 6d 69 63 72 6f 73
+03 77 61 79
+01 00 01
+03 00 03 64 03 64
+03 e0 03
+06 16 22 74 22 20 62 79 20 74 68 65 20 77 68 6f 6c 65 20 74 61 62 6c 65`),
+    ),
+  );
+  assert.equal(answer.kind, "rows");
+  assert.ok(answer.kind === "rows");
+  assert.deepEqual(answer.columns, ["index_entries", "rows_read", "rows_returned", "micros", "way"]);
+  assert.deepEqual(answer.rows[0], [toWire(0), toWire(50), toWire(50), toWire(240), toWire('"t" by the whole table')]);
+});
+
+test("a grant, and the rights", () => {
+  const request: ast.Request = { kind: "admin", admin: { kind: "grant", role: "reader", table: "orders", rights: Rights.READ | Rights.INSERT } };
+  assert.equal(encoded(request), bytes("e8 07 12 0f 06 72 65 61 64 65 72 01 06 6f 72 64 65 72 73 03"));
+  assert.equal(Rights.WRITE, Rights.INSERT | Rights.UPDATE | Rights.DELETE);
+  assert.equal(Rights.ALL, Rights.READ | Rights.WRITE | Rights.SCHEMA);
+  // A bit that is no right is not sent: it may be one a later version gives a meaning to.
+  assert.throws(() => encoded({ kind: "admin", admin: { kind: "grant", role: "r", table: null, rights: 32 } }), RangeError);
+  assert.equal(encoded({ kind: "admin", admin: { kind: "revoke", role: "r", table: null, rights: Rights.ALL } }), bytes("e8 07 12 10 01 72 00 1f"));
+});
+
+test("the requests of the archive and of a move", () => {
+  const admin = (a: ast.AdminRequest): string => encoded({ kind: "admin", admin: a });
+  assert.equal(admin({ kind: "base", databases: ["a", "b"] }), bytes("e8 07 12 12 02 01 61 01 62"));
+  assert.equal(admin({ kind: "archive", history: "a", commits: true }), bytes("e8 07 12 13 01 61 01"));
+  assert.equal(admin({ kind: "recover", from: "a", to: Moment.End, target: "b", replace: false, password: "p" }), bytes("e8 07 12 14 01 61 00 01 62 00 01 70"));
+  assert.equal(admin({ kind: "recover", from: "a", to: Moment.time(new Timestamp(-1n)), target: "b", replace: true, password: "" }), bytes("e8 07 12 14 01 61 01 01 01 62 01 00"));
+  assert.equal(admin({ kind: "recover", from: "a", to: Moment.position(3, 300n), target: "b", replace: false, password: "" }), bytes("e8 07 12 14 01 61 02 03 ac 02 01 62 00 00"));
+  assert.equal(admin({ kind: "hold", name: "a" }), bytes("e8 07 12 15 01 61"));
+  assert.equal(admin({ kind: "attach", name: "a", force: true }), bytes("e8 07 12 16 01 61 01"));
+  assert.equal(admin({ kind: "detach", name: "a" }), bytes("e8 07 12 17 01 61"));
+  assert.equal(admin({ kind: "create_role", name: "r", password: "p", ifNotExists: true }), bytes("e8 07 12 0c 01 72 01 70 01"));
+  assert.equal(admin({ kind: "drop_role", name: "r", ifExists: false }), bytes("e8 07 12 0d 01 72 00"));
+  assert.equal(admin({ kind: "set_role_password", name: "r", password: "p" }), bytes("e8 07 12 0e 01 72 01 70"));
+  assert.equal(admin({ kind: "list_roles" }), bytes("e8 07 12 11"));
+});
+
+test("what a builder refuses before anything is sent", () => {
+  for (const n of [-1, 1.5, 2 ** 32, NaN]) assert.throws(() => param(n), RangeError, String(n));
+  assert.deepEqual(param(2 ** 32 - 1).node, { kind: "param", n: 2 ** 32 - 1 });
+  const prepared = new Prepared(byKey());
+  // A list of values: a string would be spread into its letters.
+  assert.throws(() => new Batch().addPrepared(prepared, "abc" as never), TypeError);
+  assert.throws(() => new Batch().addPrepared(prepared, 5 as never), TypeError);
+  assert.throws(() => new Batch().addPrepared(prepared, [undefined as never]), TypeError);
+  assert.throws(() => new Batch().addPrepared({ id: 1n, statement: byKey().spec } as never, [1]), TypeError);
+  assert.throws(() => new Prepared(byKey().spec as never), TypeError);
+  assert.throws(() => new Batch().add("t" as never), TypeError);
+  // What a statement affects is a count of rows.
+  for (const rows of [-1, 1.5, -1n, 2n ** 64n, NaN]) assert.throws(() => new Batch().add(byKey()).expect(rows as never), RangeError, String(rows));
+  assert.throws(() => new Batch().expect(1), TypeError);
+  assert.equal(new Batch().add(byKey()).expect(2n ** 64n - 1n).items[0]!.expect, 2n ** 64n - 1n);
+  // A moment's position is two counts.
+  for (const [generation, offset] of [
+    [-1, 0],
+    [0, -1n],
+    [1.5, 0],
+    [0, 2n ** 64n],
+  ] as const) {
+    assert.throws(() => Moment.position(generation, offset), RangeError);
+  }
+  assert.throws(() => Moment.time("2026-01-01" as never), TypeError);
+  assert.deepEqual(Moment.time(new Date(0)), { kind: "time", micros: 0n });
+  assert.ok(Object.isFrozen(Moment.End));
+});
+
+test("in a browser, a Unix domain socket and a certificate file are refused as the platform's limit", async () => {
+  const base = config("localhost", 5454, "shop", "pw");
+  const refused = async (attempt: () => Promise<unknown>, pattern: RegExp): Promise<void> => {
+    await assert.rejects(attempt, (e: unknown) => e instanceof DbError && e.code === ErrorCode.Connection && pattern.test(e.message));
+  };
+  await refused(() => browser.dial({ ...base, socket: "/run/database/database.sock" }), /a browser has no Unix domain sockets \(socket\)/);
+  await refused(() => browser.dial({ ...base, tls: { cert: "server.pem" } }), /a browser cannot read a certificate file \(tls_cert\)/);
+  assert.throws(
+    () => browser.tlsContext({ cert: "server.pem" }),
+    (e: unknown) => e instanceof DbError && /tls_cert/.test(e.message),
+  );
+  await refused(() => browser.dial(base), /a browser has no sockets/);
+});
+
+test("over a Transport, a database in the process, each request brings its prepared statement", async () => {
+  // The other side keeps nothing (see the server's local sessions): a
+  // statement held back would be answered NotPrepared and sent again.
+  const written: Uint8Array[] = [];
+  const frame = (...bytes: number[]): Uint8Array => {
+    const out = new Uint8Array(4 + bytes.length);
+    new DataView(out.buffer).setUint32(0, bytes.length, true);
+    out.set(bytes, 4);
+    return out;
+  };
+  const transport = {
+    async call(request: Uint8Array): Promise<Uint8Array> {
+      written.push(request.subarray(4));
+      // The greeting answered Hello of version 10 from "", the ping Ok, anything else an empty result.
+      return written.length === 1 ? frame(2, 10, 0, 0, 0, 0) : written.length === 2 ? frame(1) : frame(3, 0, 0, 0, 0, 0);
+    },
+    close(): void {},
+  };
+  const db = await Client.connect(config("", 0, "shop", "pw"), () => transport);
+  const prepared = new Prepared(byKey());
+  await db.execute(prepared, [5]);
+  await db.execute(prepared, [5]);
+  await db.batch(new Batch().addPrepared(prepared, [5]));
+  const whole = hex(encodeRequest(run(prepared, [5]), 60_000n));
+  // The greeting, the ping of `connect`, then the three.
+  assert.deepEqual(written.slice(2, 4).map(hex), [whole, whole]);
+  assert.equal(hex(written[4]!), hex(encodeRequest({ kind: "batch", items: [{ statement: run(prepared, [5]), expect: null }] }, 60_000n)));
+  db.close();
+});
