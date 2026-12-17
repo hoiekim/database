@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { X509Certificate, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { createServer, type AddressInfo, type Socket } from "node:net";
+import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { createServer as createTlsServer } from "node:tls";
@@ -2474,6 +2474,86 @@ describe("between two servers, a database held and moved", { skip: serverAlone }
     assert.ok(names.includes("big") && names.includes("kept"));
     await big.insert(Insert.into("events").set("id", -1));
     assert.ok(!(await (await admin(to)).admin.listDatabases()).includes("big"));
+  });
+
+  // R-O15: a connection to the destination lost during the restore. The
+  // move cannot tell from here whether the restore's end reached the
+  // destination, which then put the database in place, so it says what to
+  // look at; this one is cut before the end, and the destination has none.
+  test("a move whose connection to the destination is lost says what to look at", { timeout: 60_000 }, async () => {
+    // Servers of its own, so that the destination has no database at all.
+    const [source, target] = await Promise.all([Server.start(path!), Server.start(path!)]);
+    // The destination reached through a forwarder that cuts a connection
+    // once it has carried 64 KiB to the server: part way through the dump
+    // of 400 KB, and long after the greeting.
+    const sockets = new Set<Socket>();
+    const forwarder = createServer((client) => {
+      sockets.add(client);
+      client.on("close", () => sockets.delete(client));
+      client.on("error", () => undefined);
+      client.pause();
+      const server = createConnection(target.port, "127.0.0.1", () => {
+        server.pipe(client);
+        let carried = 0;
+        client.on("data", (piece: Buffer) => {
+          if (carried >= 64 << 10) return;
+          server.write(piece);
+          carried += piece.length;
+          // Both ways closed, as a network cut leaves them.
+          if (carried >= 64 << 10) {
+            client.destroy();
+            server.destroy();
+          }
+        });
+        client.on("close", () => server.destroy());
+        client.resume();
+      });
+      sockets.add(server);
+      server.on("close", () => sockets.delete(server));
+      server.on("error", () => client.destroy());
+    });
+    await new Promise<void>((resolve) => forwarder.listen(0, "127.0.0.1", resolve));
+    const port = (forwarder.address() as AddressInfo).port;
+    const mine: Client[] = [];
+    try {
+      const shop = await source.client("shop");
+      mine.push(shop);
+      await shop.createTable(events());
+      const body = "x".repeat(4000);
+      let insert = Insert.into("events").columns(["id", "body"]);
+      for (let id = 0; id < 100; id++) insert = insert.values([id, body]);
+      await shop.insert(insert);
+      const from = await source.admin();
+      mine.push(from);
+      const destination = await Client.connect({ ...target.config(""), port });
+      mine.push(destination);
+
+      const lost = await code(ErrorCode.Connection, moveDatabase(from, destination, "shop"));
+      assert.ok(lost.message.startsWith('database "shop" was not moved: the connection to the destination was lost ('), lost.message);
+      assert.ok(lost.message.endsWith('); it takes writes again here; if the destination now has "shop" (`database list` there), drop it there'), lost.message);
+      // It is here, taking writes once the source has seen the holding
+      // connection close; and cut before its end, the restore kept
+      // nothing there.
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        try {
+          await shop.insert(Insert.into("events").set("id", 100));
+          break;
+        } catch (e) {
+          assert.ok(e instanceof DbError && e.code === ErrorCode.Unavailable && Date.now() < deadline, String(e));
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      }
+      assert.equal((await ids(shop)).length, 101);
+      const there = await target.admin();
+      mine.push(there);
+      assert.deepEqual(await there.admin.listDatabases(), []);
+    } finally {
+      for (const client of mine) client.close();
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => forwarder.close(resolve));
+      await Promise.all([source.stop(), target.stop()]);
+    }
   });
 });
 

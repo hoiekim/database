@@ -366,7 +366,11 @@ a move, so that it takes no write until the `Held` it gives is released
 or drops the database; `moveDatabase(source, destination, name)` moves
 a database with everything it holds from one server to another, the two
 clients having each server's administrator's password, and leaves it on
-the source if anything fails. In a cluster, `attach(name, force)` and
+the source, and nothing at the destination, if anything fails before the
+destination has been sent the end of the restore. After that, a lost
+connection to either server is reported as not known, with what to look
+at, and a move cut off may leave it on both, the source's then taking
+writes again and being the one to keep. In a cluster, `attach(name, force)` and
 `detach(name)` ask a server to take a database or to let it go.
 
 ## Roles

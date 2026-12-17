@@ -1310,13 +1310,19 @@ class Pipe implements AsyncIterable<Uint8Array> {
  * stands, and dropped from the source only once the destination holds
  * all of it. So every commit acknowledged before the move is at the
  * destination after it, and none was acknowledged during it. A move that
- * fails leaves the database on the source, taking writes again, and
+ * fails, or is cut off, before the destination has been sent the end of
+ * the restore leaves the database on the source, taking writes again, and
  * nothing at the destination.
  *
- * The one outcome that is not one of those two: the connection to the
- * source is lost while it is asked to drop the database. Whether it did
- * is then not known here, and the error says so and what to look at. The
- * copy at the destination is left alone.
+ * The outcomes that are not one of those two come after that. The
+ * connection to the source lost while it is asked to drop the database:
+ * whether it did is then not known here. The connection to the
+ * destination lost once it has been sent the end of the restore: whether
+ * the destination put the database in place is not known here. Either
+ * error says so and what to look at, and nothing is removed. And a move
+ * cut off once the destination has been sent that end (the caller gone,
+ * its process or the source killed) may leave the database on both; the
+ * source's then takes writes again and is the one to keep.
  */
 export async function moveDatabase(source: Client, destination: Client, name: string): Promise<number> {
   if ((await destination.admin.listDatabases()).includes(name)) {
@@ -1332,6 +1338,15 @@ export async function moveDatabase(source: Client, destination: Client, name: st
     const restore = destination.admin.restore(pipe).finally(() => pipe.stop());
     const [dumped, restored] = await Promise.allSettled([dump, restore]);
     // A restore that failed stopped the dump too: its reason is the one.
+    if (restored.status === "rejected" && restored.reason instanceof DbError && restored.reason.code === ErrorCode.Connection) {
+      // Lost on the way, the restore's end may have reached the
+      // destination, which then put the database in place.
+      throw new DbError(
+        ErrorCode.Connection,
+        `database ${JSON.stringify(name)} was not moved: the connection to the destination was lost (${restored.reason.message}); it takes writes again here; ` +
+          `if the destination now has ${JSON.stringify(name)} (\`database list\` there), drop it there`,
+      );
+    }
     if (restored.status === "rejected") throw notMoved(restored.reason, `database ${JSON.stringify(name)} was not moved: the destination did not take it`);
     if (dumped.status === "rejected") {
       // The restore ended on a stream that did: it loaded nothing, or it
