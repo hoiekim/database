@@ -5,11 +5,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Formats.Asn1;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Security;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Threading;
@@ -35,15 +37,26 @@ public sealed class WebpkiRulesTests
 
     public WebpkiRulesTests() => ServerFixture.NeedServer();
 
-    /// <summary>A certificate made here, with its key.</summary>
-    private sealed class Made(X509Certificate2 certificate, AsymmetricAlgorithm key)
+    /// <summary>
+    /// A certificate made here, with its key: one of .NET's, or else one
+    /// made here (<see cref="Own"/>) or by openssl (its PEM alone).
+    /// </summary>
+    private sealed class Made(X509Certificate2 certificate, AsymmetricAlgorithm? key, Func<byte[], byte[]?>? sign = null, string? keyPem = null)
     {
         public X509Certificate2 Certificate { get; } = certificate;
 
-        public AsymmetricAlgorithm Key { get; } = key;
+        public AsymmetricAlgorithm? Key { get; } = key;
+
+        /// <summary>How it signs what it issues, where its key is not one of .NET's.</summary>
+        public Func<byte[], byte[]?>? Sign { get; } = sign;
 
         public string Pem => Certificate.ExportCertificatePem() + "\n";
+
+        public string KeyPem => keyPem ?? Key!.ExportPkcs8PrivateKeyPem() + "\n";
     }
+
+    /// <summary>A key .NET would not make: its SubjectPublicKeyInfo, and how it signs (null where it cannot sign that).</summary>
+    private sealed record Own(byte[] Spki, Func<byte[], byte[]?> Sign);
 
     /// <summary>What a certificate made here is like, besides what it is for.</summary>
     private sealed record Shape
@@ -80,6 +93,9 @@ public sealed class WebpkiRulesTests
 
         /// <summary>How its issuer signs it: of <see cref="Algorithms"/>.</summary>
         public string Signed { get; init; } = "ecdsa-sha256";
+
+        /// <summary>Whether it carries its extensions at all.</summary>
+        public bool Extended { get; init; } = true;
     }
 
     private static readonly Shape Leaf = new() { Usages = [ServerAuth] };
@@ -150,12 +166,13 @@ public sealed class WebpkiRulesTests
     /// A certificate with <paramref name="shape"/>, issued by
     /// <paramref name="issuer"/>, or by itself if there is none.
     /// </summary>
-    private static Made Make(string subject, Shape shape, Made? issuer) => Make(subject, shape, issuer?.Certificate.SubjectName, issuer?.Key, issuer?.Certificate);
+    private static Made Make(string subject, Shape shape, Made? issuer, Own? own = null) =>
+        Make(subject, shape, issuer?.Certificate.SubjectName, issuer?.Key, issuer?.Certificate, signWith: issuer?.Sign, own: own);
 
-    private static Made Make(string subject, Shape shape, X500DistinguishedName? issuerName, AsymmetricAlgorithm? signer, X509Certificate2? issuer, Func<AsymmetricAlgorithm, X509Extension>? authorityKeyId = null)
+    private static Made Make(string subject, Shape shape, X500DistinguishedName? issuerName, AsymmetricAlgorithm? signer, X509Certificate2? issuer, Func<AsymmetricAlgorithm, X509Extension>? authorityKeyId = null, Func<byte[], byte[]?>? signWith = null, Own? own = null)
     {
-        AsymmetricAlgorithm key = Keys[shape.Key]();
-        var publicKey = new PublicKey(key);
+        AsymmetricAlgorithm? key = own is null ? Keys[shape.Key]() : null;
+        byte[] spki = own?.Spki ?? new PublicKey(key!).ExportSubjectPublicKeyInfo();
         var extensions = new List<X509Extension>();
         if (shape.Basic)
         {
@@ -190,10 +207,10 @@ public sealed class WebpkiRulesTests
         }
         if (shape.KeyIds)
         {
-            extensions.Add(new X509SubjectKeyIdentifierExtension(publicKey, false));
+            extensions.Add(new X509SubjectKeyIdentifierExtension(SHA1.HashData(KeyBits(spki)), false));
             if (authorityKeyId is not null)
             {
-                extensions.Add(authorityKeyId(key));
+                extensions.Add(authorityKeyId(key!));
             }
             else if (issuer is not null)
             {
@@ -201,53 +218,228 @@ public sealed class WebpkiRulesTests
             }
         }
         (byte[] algorithm, Func<AsymmetricAlgorithm, byte[], byte[]> sign) = Algorithms[shape.Signed];
+        Func<byte[], byte[]?> signing = signWith ?? (signer is null ? own?.Sign : null) ?? (data => sign(signer ?? key!, data));
         var name = new X500DistinguishedName(subject);
-        var tbs = new AsnWriter(AsnEncodingRules.DER);
-        using (tbs.PushSequence())
+        byte[] Signed(int serial)
         {
-            if (shape.Version == 3)
+            var tbs = new AsnWriter(AsnEncodingRules.DER);
+            using (tbs.PushSequence())
             {
-                using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0)))
+                if (shape.Version == 3)
                 {
-                    tbs.WriteInteger(2);
+                    using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0)))
+                    {
+                        tbs.WriteInteger(2);
+                    }
                 }
-            }
-            tbs.WriteInteger(Interlocked.Increment(ref s_serial) + 0x1000);
-            tbs.WriteEncodedValue(algorithm);
-            tbs.WriteEncodedValue((issuerName ?? name).RawData);
-            using (tbs.PushSequence())
-            {
-                tbs.WriteUtcTime(Now.AddDays(-2));
-                tbs.WriteUtcTime(shape.Until ?? Now.AddDays(30));
-            }
-            tbs.WriteEncodedValue(name.RawData);
-            tbs.WriteEncodedValue(publicKey.ExportSubjectPublicKeyInfo());
-            using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 3)))
-            using (tbs.PushSequence())
-            {
-                foreach (X509Extension extension in extensions)
+                tbs.WriteInteger(serial);
+                tbs.WriteEncodedValue(algorithm);
+                tbs.WriteEncodedValue((issuerName ?? name).RawData);
+                using (tbs.PushSequence())
                 {
+                    tbs.WriteUtcTime(Now.AddDays(-2));
+                    tbs.WriteUtcTime(shape.Until ?? Now.AddDays(30));
+                }
+                tbs.WriteEncodedValue(name.RawData);
+                tbs.WriteEncodedValue(spki);
+                if (shape.Extended)
+                {
+                    using (tbs.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 3)))
                     using (tbs.PushSequence())
                     {
-                        tbs.WriteObjectIdentifier(extension.Oid!.Value!);
-                        if (extension.Critical)
+                        foreach (X509Extension extension in extensions)
                         {
-                            tbs.WriteBoolean(true);
+                            using (tbs.PushSequence())
+                            {
+                                tbs.WriteObjectIdentifier(extension.Oid!.Value!);
+                                if (extension.Critical)
+                                {
+                                    tbs.WriteBoolean(true);
+                                }
+                                tbs.WriteOctetString(extension.RawData);
+                            }
                         }
-                        tbs.WriteOctetString(extension.RawData);
                     }
                 }
             }
+            return tbs.Encode();
         }
-        byte[] signed = tbs.Encode();
+        // A key that cannot sign every message (an even exponent's) is
+        // given another serial number until it can.
+        byte[] signed;
+        byte[]? signature;
+        do
+        {
+            signed = Signed(Interlocked.Increment(ref s_serial) + 0x1000);
+            signature = signing(signed);
+        }
+        while (signature is null);
         var whole = new AsnWriter(AsnEncodingRules.DER);
         using (whole.PushSequence())
         {
             whole.WriteEncodedValue(signed);
             whole.WriteEncodedValue(algorithm);
-            whole.WriteBitString(sign(signer ?? key, signed));
+            whole.WriteBitString(signature);
         }
-        return new Made(new X509Certificate2(whole.Encode()), key);
+        return new Made(new X509Certificate2(whole.Encode()), key, own?.Sign);
+    }
+
+    /// <summary>The key of a SubjectPublicKeyInfo, as its bits.</summary>
+    private static byte[] KeyBits(byte[] spki)
+    {
+        AsnReader info = new AsnReader(spki, AsnEncodingRules.DER).ReadSequence();
+        info.ReadEncodedValue();
+        return info.ReadBitString(out _);
+    }
+
+    /// <summary>A P-256 key whose point is written compressed, which ring will not read.</summary>
+    private static Own Compressed()
+    {
+        var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        ECParameters point = key.ExportParameters(false);
+        byte[] compressed = [(byte)(2 | (point.Q.Y![^1] & 1)), .. point.Q.X!];
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteEncodedValue(Convert.FromHexString("301306072a8648ce3d020106082a8648ce3d030107"));
+            writer.WriteBitString(compressed);
+        }
+        return new Own(writer.Encode(), data => key.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+    }
+
+    private static BigInteger Inverse(BigInteger value, BigInteger modulus)
+    {
+        (BigInteger r0, BigInteger r1, BigInteger t0, BigInteger t1) = (modulus, BigInteger.Remainder(value, modulus), 0, 1);
+        while (!r1.IsZero)
+        {
+            BigInteger q = r0 / r1;
+            (r0, r1, t0, t1) = (r1, r0 - q * r1, t1, t0 - q * t1);
+        }
+        return r0.IsOne ? (t0 % modulus + modulus) % modulus : throw new ArgumentException("not invertible");
+    }
+
+    /// <summary>
+    /// An RSA key with any exponent, which .NET would not make: the
+    /// product of <paramref name="count"/> primes of 1024 bits, signing
+    /// with PKCS#1 and SHA-256. An even exponent must be twice an odd one,
+    /// and signs only what is a square modulo each prime (else null).
+    /// </summary>
+    private static Own RawRsa(BigInteger exponent, int count)
+    {
+        BigInteger odd = exponent.IsEven ? exponent / 2 : exponent;
+        var primes = new List<BigInteger>();
+        while (primes.Count < count)
+        {
+            using var made = RSA.Create(2048);
+            RSAParameters parameters = made.ExportParameters(true);
+            foreach (byte[] bytes in new[] { parameters.P!, parameters.Q! })
+            {
+                var prime = new BigInteger(bytes, isUnsigned: true, isBigEndian: true);
+                if (primes.Count < count && BigInteger.GreatestCommonDivisor(odd, prime - 1).IsOne && (!exponent.IsEven || prime % 4 == 3))
+                {
+                    primes.Add(prime);
+                }
+            }
+        }
+        BigInteger modulus = primes.Aggregate(BigInteger.One, (product, prime) => product * prime);
+        int length = (int)((modulus.GetBitLength() + 7) / 8);
+        var key = new AsnWriter(AsnEncodingRules.DER);
+        using (key.PushSequence())
+        {
+            key.WriteInteger(modulus);
+            key.WriteInteger(exponent);
+        }
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteEncodedValue(Convert.FromHexString("300d06092a864886f70d0101010500"));
+            writer.WriteBitString(key.Encode());
+        }
+        byte[]? Sign(byte[] data)
+        {
+            byte[] info = [.. Convert.FromHexString("3031300d060960864801650304020105000420"), .. SHA256.HashData(data)];
+            byte[] encoded = new byte[length];
+            encoded[1] = 1;
+            encoded.AsSpan(2, length - info.Length - 3).Fill(0xff);
+            info.CopyTo(encoded, length - info.Length);
+            var message = new BigInteger(encoded, isUnsigned: true, isBigEndian: true);
+            BigInteger signature = BigInteger.Zero;
+            foreach (BigInteger prime in primes)
+            {
+                BigInteger root = BigInteger.ModPow(message, Inverse(odd, prime - 1), prime);
+                if (exponent.IsEven)
+                {
+                    root = BigInteger.ModPow(root, (prime + 1) / 4, prime);
+                }
+                BigInteger rest = modulus / prime;
+                signature += root * rest * Inverse(rest, prime);
+            }
+            signature %= modulus;
+            if (BigInteger.ModPow(signature, exponent, modulus) != message)
+            {
+                return null;
+            }
+            byte[] bytes = signature.ToByteArray(isUnsigned: true, isBigEndian: true);
+            return [.. new byte[length - bytes.Length], .. bytes];
+        }
+        return new Own(writer.Encode(), Sign);
+    }
+
+    private static readonly Lazy<Own> s_huge = new(() => RawRsa(65537, 9));
+
+    /// <summary>
+    /// Certificates made by openssl in <paramref name="dir"/>, each of a
+    /// key of its kind (ed25519 or p256), issued by the one before it, the
+    /// first by itself: an authority, and the last a server's certificate
+    /// for localhost and 127.0.0.1 unless it is the only one.
+    /// </summary>
+    private static Made[] OpenSsl(string dir, params string[] keys)
+    {
+        File.WriteAllText(Path.Combine(dir, "ext.cnf"), """
+            [root]
+            basicConstraints=critical,CA:TRUE
+            keyUsage=critical,keyCertSign
+            subjectKeyIdentifier=hash
+            [ca]
+            basicConstraints=critical,CA:TRUE
+            keyUsage=critical,keyCertSign
+            subjectKeyIdentifier=hash
+            authorityKeyIdentifier=keyid
+            [leaf]
+            basicConstraints=critical,CA:FALSE
+            keyUsage=critical,digitalSignature
+            extendedKeyUsage=serverAuth
+            subjectAltName=DNS:localhost,IP:127.0.0.1
+            subjectKeyIdentifier=hash
+            authorityKeyIdentifier=keyid
+            """);
+        void Run(params string[] arguments)
+        {
+            var start = new ProcessStartInfo("openssl") { RedirectStandardError = true, RedirectStandardOutput = true, WorkingDirectory = dir };
+            foreach (string argument in arguments)
+            {
+                start.ArgumentList.Add(argument);
+            }
+            using Process openssl = Process.Start(start)!;
+            string errors = openssl.StandardError.ReadToEnd();
+            openssl.StandardOutput.ReadToEnd();
+            openssl.WaitForExit();
+            Assert.True(openssl.ExitCode == 0, $"openssl {string.Join(' ', arguments)}: {errors}");
+        }
+        var made = new List<Made>();
+        for (int at = 0; at < keys.Length; at++)
+        {
+            string me = $"c{at}", issuer = $"c{at - 1}";
+            Run(["genpkey", "-out", $"{me}.key", .. keys[at] == "ed25519" ? ["-algorithm", "ed25519"] : new[] { "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256" }]);
+            Run("req", "-new", "-key", $"{me}.key", "-subj", $"/CN={me}", "-out", $"{me}.csr");
+            string section = at == 0 ? "root" : at == keys.Length - 1 ? "leaf" : "ca";
+            string[] signer = at == 0 ? ["-signkey", $"{me}.key"] : ["-CA", $"{issuer}.pem", "-CAkey", $"{issuer}.key"];
+            Run(["x509", "-req", "-in", $"{me}.csr", "-days", "30", "-set_serial", $"{Interlocked.Increment(ref s_serial) + 0x1000}", "-extfile", "ext.cnf", "-extensions", section, "-out", $"{me}.pem", .. signer]);
+            var certificate = new X509Certificate2Collection();
+            certificate.ImportFromPemFile(Path.Combine(dir, $"{me}.pem"));
+            made.Add(new Made(certificate[0], null, keyPem: File.ReadAllText(Path.Combine(dir, $"{me}.key"))));
+        }
+        return [.. made];
     }
 
     /// <summary>nameConstraints that permit these DNS names and addresses (each with its mask) alone.</summary>
@@ -284,7 +476,7 @@ public sealed class WebpkiRulesTests
         {
             string chain = Path.Combine(dir, "chain.pem"), key = Path.Combine(dir, "chain.key");
             await File.WriteAllTextAsync(chain, string.Concat(served.Select(made => made.Pem)));
-            await File.WriteAllTextAsync(key, served[0].Key.ExportPkcs8PrivateKeyPem() + "\n");
+            await File.WriteAllTextAsync(key, served[0].KeyPem);
             Server server = await Server.StartAsync(
                 path,
                 _ => new Dictionary<string, string> { ["DATABASE_TLS_CERT"] = chain, ["DATABASE_TLS_KEY"] = key },
@@ -488,6 +680,20 @@ public sealed class WebpkiRulesTests
     [InlineData("taken-path-length")]
     [InlineData("middle-critical")]
     [InlineData("taken-root-critical")]
+    [InlineData("taken-root-sha1")]
+    [InlineData("taken-root-v1")]
+    [InlineData("taken-ed25519-root")]
+    [InlineData("taken-ed25519-middle")]
+    [InlineData("taken-ed25519-leaf")]
+    [InlineData("root-p256-compressed")]
+    [InlineData("root-rsa-exponent-1")]
+    [InlineData("root-rsa-exponent-even")]
+    [InlineData("root-rsa-exponent-big")]
+    [InlineData("taken-rsa-exponent-3")]
+    [InlineData("taken-rsa-exponent-largest")]
+    [InlineData("root-rsa-9216")]
+    [InlineData("taken-six-intermediates")]
+    [InlineData("seven-intermediates")]
     public async Task EachCertificateBelowTheAuthorityKeepsWebpkisRules(string row)
     {
         Made root = Make("CN=root", Authority, null);
@@ -591,9 +797,80 @@ public sealed class WebpkiRulesTests
                 Made policies = Make("CN=root", Authority with { Critical = Policies }, null);
                 await Accepted([LeafOf(policies, Leaf)], policies);
                 break;
+            case "taken-root-sha1":
+                Made sha1 = Make("CN=root", Authority with { Signed = "ecdsa-sha1" }, null);
+                await Accepted([LeafOf(sha1, Leaf)], sha1);
+                break;
+            case "taken-root-v1":
+                Made v1 = Make("CN=root", Authority with { Version = 1, Extended = false }, null);
+                await Accepted([LeafOf(v1, Leaf with { KeyIds = false })], v1);
+                break;
+            // Ed25519 keys, which the system will not export, made by
+            // openssl: the root's, an intermediate's, and the server's under
+            // a P-256 root.
+            case "taken-ed25519-root":
+            case "taken-ed25519-middle":
+            case "taken-ed25519-leaf":
+                string dir = Directory.CreateTempSubdirectory("database-csharp-openssl-").FullName;
+                try
+                {
+                    Made[] issued = OpenSsl(dir, row switch
+                    {
+                        "taken-ed25519-root" => ["ed25519", "p256"],
+                        "taken-ed25519-middle" => ["p256", "ed25519", "p256"],
+                        _ => ["p256", "ed25519"],
+                    });
+                    await Accepted([.. issued.Skip(1).Reverse()], issued[0]);
+                }
+                finally
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                break;
+            // 11. Keys as ring reads them, the authority's too.
+            case "root-p256-compressed":
+                Made compressed = Make("CN=root", Authority, null, Compressed());
+                await Refused([LeafOf(compressed, Leaf)], compressed);
+                break;
+            case "root-rsa-exponent-1":
+            case "root-rsa-exponent-even":
+            case "root-rsa-exponent-big":
+            case "taken-rsa-exponent-3":
+            case "taken-rsa-exponent-largest":
+            case "root-rsa-9216":
+                Own own = row switch
+                {
+                    "root-rsa-exponent-1" => RawRsa(1, 2),
+                    "root-rsa-exponent-even" => RawRsa(65538, 2),
+                    "root-rsa-exponent-big" => RawRsa((BigInteger.One << 33) + 1, 2),
+                    "taken-rsa-exponent-3" => RawRsa(3, 2),
+                    "taken-rsa-exponent-largest" => RawRsa((BigInteger.One << 33) - 1, 2),
+                    _ => s_huge.Value,
+                };
+                Made raw = Make("CN=root", Authority with { Signed = "rsa-sha256" }, null, own);
+                Made[] rawServed = [LeafOf(raw, Leaf with { Signed = "rsa-sha256" })];
+                await (row.StartsWith("taken", StringComparison.Ordinal) ? Accepted(rawServed, raw) : Refused(rawServed, raw));
+                break;
+            // 12. No more than six intermediates.
+            case "taken-six-intermediates":
+            case "seven-intermediates":
+                Made[] path = Under(root, row == "seven-intermediates" ? 7 : 6);
+                await (row == "seven-intermediates" ? Refused(path, root) : Accepted(path, root));
+                break;
             default:
                 throw new ArgumentException(row);
         }
+    }
+
+    /// <summary>A server's certificate under <paramref name="count"/> intermediates under <paramref name="root"/>, served with them.</summary>
+    private static Made[] Under(Made root, int count)
+    {
+        var issuers = new List<Made> { root };
+        for (int at = 0; at < count; at++)
+        {
+            issuers.Add(Make($"CN=middle{at}", Authority, issuers[^1]));
+        }
+        return [Make("CN=leaf", Leaf, issuers[^1]), .. issuers.Skip(1).Reverse()];
     }
 
     // With the system's authorities (tls=on) the same rules are kept: the
@@ -604,17 +881,37 @@ public sealed class WebpkiRulesTests
     {
         Made root = Make("CN=root", Authority, null);
         var context = new TlsContext(new Tls());
-        bool Trusted(Made leaf)
+        bool Trusted(Made authority, params Made[] served)
         {
             using var chain = new X509Chain();
             chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
             chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            chain.ChainPolicy.CustomTrustStore.Add(root.Certificate);
-            Assert.True(chain.Build(leaf.Certificate));
+            chain.ChainPolicy.CustomTrustStore.Add(authority.Certificate);
+            chain.ChainPolicy.ExtraStore.AddRange(served.Skip(1).Select(made => made.Certificate).ToArray());
+            Assert.True(chain.Build(served[0].Certificate));
             return context.Trusted(chain, SslPolicyErrors.None);
         }
-        Assert.True(Trusted(Make("CN=leaf", Leaf, root)));
-        Assert.False(Trusted(Make("CN=leaf", Leaf with { Signed = "ecdsa-sha512" }, root)));
-        Assert.False(Trusted(Make("CN=leaf", Leaf with { Ca = true }, root)));
+        Assert.True(Trusted(root, Make("CN=leaf", Leaf, root)));
+        Assert.False(Trusted(root, Make("CN=leaf", Leaf with { Signed = "ecdsa-sha512" }, root)));
+        Assert.False(Trusted(root, Make("CN=leaf", Leaf with { Ca = true }, root)));
+        // The authority is not asked its signature or its version.
+        Made sha1 = Make("CN=root", Authority with { Signed = "ecdsa-sha1" }, null);
+        Assert.True(Trusted(sha1, Make("CN=leaf", Leaf, sha1)));
+        Made v1 = Make("CN=root", Authority with { Version = 1, Extended = false }, null);
+        Assert.True(Trusted(v1, Make("CN=leaf", Leaf with { KeyIds = false }, v1)));
+        Made compressed = Make("CN=root", Authority, null, Compressed());
+        Assert.False(Trusted(compressed, Make("CN=leaf", Leaf, compressed)));
+        Assert.True(Trusted(root, Under(root, 6)));
+        Assert.False(Trusted(root, Under(root, 7)));
+        string dir = Directory.CreateTempSubdirectory("database-csharp-openssl-").FullName;
+        try
+        {
+            Made[] issued = OpenSsl(dir, "ed25519", "p256");
+            Assert.True(Trusted(issued[0], issued[1]));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 }

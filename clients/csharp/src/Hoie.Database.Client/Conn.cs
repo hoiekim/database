@@ -10,6 +10,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Numerics;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -858,6 +859,54 @@ internal sealed class TlsContext
     }
 
     /// <summary>
+    /// Whether a certificate's key is one of <see cref="s_keys"/> as ring
+    /// reads it, from the SubjectPublicKeyInfo of the certificate's own
+    /// bytes (the system will not export an Ed25519 key): RSA of 2048 to
+    /// 8192 bits whose exponent is odd, at least 3 and below 2^33; a P-256
+    /// or P-384 point written uncompressed; or Ed25519.
+    /// </summary>
+    private static bool KeyTaken(X509Certificate2 certificate)
+    {
+        AsnReader fields = new AsnReader(Parts(certificate).Signed, AsnEncodingRules.DER).ReadSequence();
+        if (fields.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
+        {
+            fields.ReadEncodedValue();
+        }
+        // Its serial number, signature algorithm, issuer, dates and subject.
+        for (int field = 0; field < 5; field++)
+        {
+            fields.ReadEncodedValue();
+        }
+        AsnReader info = fields.ReadSequence();
+        ReadOnlyMemory<byte> algorithm = info.ReadEncodedValue();
+        byte[] key = info.ReadBitString(out int unused);
+        info.ThrowIfNotEmpty();
+        if (unused != 0)
+        {
+            return false;
+        }
+        switch (Array.FindIndex(s_keys, taken => algorithm.Span.SequenceEqual(taken)))
+        {
+            case 0:
+                var whole = new AsnReader(key, AsnEncodingRules.DER);
+                AsnReader rsa = whole.ReadSequence();
+                whole.ThrowIfNotEmpty();
+                BigInteger modulus = rsa.ReadInteger(), exponent = rsa.ReadInteger();
+                rsa.ThrowIfNotEmpty();
+                return modulus.Sign > 0 && modulus.GetBitLength() is >= 2048 and <= 8192
+                    && !exponent.IsEven && exponent >= 3 && exponent < (1L << 33);
+            case 1:
+                return key.Length == 65 && key[0] == 4;
+            case 2:
+                return key.Length == 97 && key[0] == 4;
+            case 3:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>
     /// Whether a certificate's signature is made by its own key, with an
     /// algorithm of <see cref="s_signatures"/>. One whose signature this
     /// cannot check, Ed25519's, is taken as not: refused, where the Rust
@@ -901,29 +950,27 @@ internal sealed class TlsContext
     /// critical but those of <see cref="s_known"/>; say it is an authority
     /// if and only if it is one; and, where it says what it is for, say
     /// serverAuth itself (Server Gated Cryptography is not that). Path
-    /// lengths every verifier keeps. A certificate alone
+    /// lengths every verifier keeps; webpki also takes no more than six
+    /// intermediates. A certificate alone
     /// is held to its own nameConstraints, which the system does not keep:
     /// it carries none.
     /// </summary>
     internal static bool KeepsWebpkisRules(X509ChainElementCollection chain, int anchor)
     {
+        // At most six intermediates between the server's certificate and
+        // its authority, as webpki has it.
+        if (anchor > 7)
+        {
+            return false;
+        }
         try
         {
             for (int at = 0; at <= anchor; at++)
             {
                 X509Certificate2 certificate = chain[at].Certificate;
-                var key = new AsnReader(certificate.PublicKey.ExportSubjectPublicKeyInfo(), AsnEncodingRules.DER).ReadSequence().ReadEncodedValue();
-                if (!s_keys.Any(taken => key.Span.SequenceEqual(taken)))
+                if (!KeyTaken(certificate))
                 {
                     return false;
-                }
-                if (key.Span.SequenceEqual(s_keys[0]))
-                {
-                    using RSA? rsa = certificate.GetRSAPublicKey();
-                    if (rsa is null || rsa.KeySize is < 2048 or > 8192)
-                    {
-                        return false;
-                    }
                 }
                 if (at == anchor && anchor > 0)
                 {

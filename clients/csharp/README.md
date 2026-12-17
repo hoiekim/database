@@ -298,13 +298,15 @@ server's own certificate only if it signed itself with its own key, its
 dates and its extendedKeyUsage still asked; the server's certificate and
 each intermediate, where they say what they are for, must say serverAuth
 itself (Server Gated Cryptography does not count); the authorities'
-nameConstraints are kept; each certificate below the authority (and the
-server's own alone in the file) must be version 3, signed with an
-algorithm the Rust client takes (ECDSA with SHA-256 or SHA-384, Ed25519,
-RSA-PSS or PKCS#1 with SHA-256, SHA-384 or SHA-512) by a key it takes
-(RSA of 2048 to 8192 bits, P-256, P-384 or Ed25519), say it is an
-authority if and only if it is one, and mark no extension critical that
-webpki does not know; and the name is
+nameConstraints are kept; no more than six intermediates stand between
+the server's certificate and its authority; each certificate below the
+authority (and the server's own alone in the file) must be version 3,
+signed with an algorithm the Rust client takes (ECDSA with SHA-256 or
+SHA-384, Ed25519, RSA-PSS or PKCS#1 with SHA-256, SHA-384 or SHA-512) by
+a key it takes (RSA of 2048 to 8192 bits whose exponent is odd, from 3 to
+2^33-1; a P-256 or P-384 point written uncompressed; or Ed25519), say it
+is an authority if and only if it is one, and mark no extension critical
+that webpki does not know; and the name is
 looked for among the certificate's subjectAltName names and addresses
 alone, never its common name, without regard to case, with `*` only as
 a whole leftmost label standing for exactly one. Two kinds of certificate are
@@ -489,8 +491,9 @@ dotnet test
   named only by its common name, a partial wildcard), and connecting as
   a role. `WebpkiRulesTests.cs`: webpki's rules for a chain (whose
   certificate is an authority, what each is for, nameConstraints,
-  signatures and keys, basicConstraints, versions, critical extensions),
-  each against a server serving certificates the test makes.
+  signatures and keys, basicConstraints, versions, critical extensions,
+  how many intermediates), each against a server serving certificates
+  the test makes (with openssl, for Ed25519 keys).
   `Server.cs` starts each server on a port of its own. The
   server is `target/debug/database`, or the file `DATABASE_BIN` names;
   without the first these tests are skipped, and they fail if
