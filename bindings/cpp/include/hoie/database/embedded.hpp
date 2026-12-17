@@ -49,6 +49,10 @@ public:
         std::optional<std::size_t> pool_size;
         std::optional<std::chrono::milliseconds> statement_timeout;
         std::optional<std::chrono::milliseconds> lock_wait;
+        /// How many times `Client::transaction` runs its work beside other
+        /// writers before it takes the write lock (`Config::optimistic_runs`);
+        /// 0: every transaction takes it from its start.
+        std::optional<std::size_t> optimistic_runs;
     };
 
     /// How `open` opens a directory: a server's settings

@@ -839,20 +839,25 @@ builds.
 - **A writer that is in the middle of a transaction is waited for**, as
   long as a write would wait for it (30 seconds). If it does not end by
   then, the move fails with `LockTimeout`, having changed nothing.
-- **A move that fails leaves everything as it was.** The database is
-  here, taking writes again, and the other server has nothing of it:
-  a restore changes nothing unless it has the whole dump. That covers
-  a destination that has a database of that name already (it is never
-  replaced), one that cannot be reached, a connection lost half way,
-  and this server or the command killed at any point before the drop:
-  what holds the database is the command's connection, and the server
-  lets go when that closes.
-- **The one case to look at by hand** is a connection lost at the last
-  step, as this server is asked to drop the database. The command then
-  cannot tell whether it did, says so, and removes nothing. `database
-  list` here answers it: if `shop` is gone, the move is done. If it is
-  still here, it takes writes again and is the one to keep: drop the
-  copy at the other server.
+- **A move that fails before the other server has been sent the end of
+  the restore leaves everything as it was.** The database is here,
+  taking writes again, and the other server has nothing of it:
+  a restore changes nothing unless it has the whole dump and has been
+  told it is the end. That covers a destination that has a database of
+  that name already (it is never replaced), one that cannot be reached,
+  a connection lost half way, and this server or the command killed
+  before the other server has been sent the end of the restore: what
+  holds the database is the command's connection, and the server lets
+  go when that closes.
+- **The cases to look at by hand** come after that, at the last steps.
+  The connection to this server lost as it is asked to drop the
+  database: the command cannot tell whether it did, says so, and
+  removes nothing. The command or this server killed, or the connection
+  to the other server lost, once the other has been sent the end of
+  the restore: the other may have put the database in place, and this
+  server still has it. `database list` on both answers each: if `shop`
+  is gone from here, the move is done. If it is on both, the copy here
+  takes writes again and is the one to keep: drop the other.
 - **Clients are not moved.** A connection that was open to the database
   here is answered `Unavailable` at its next request, and the three
   clients then open a new one, to the host they were given. Point that

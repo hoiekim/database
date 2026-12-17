@@ -4,6 +4,7 @@
 #ifndef HOIE_DATABASE_POOL_HPP
 #define HOIE_DATABASE_POOL_HPP
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -73,6 +74,32 @@ public:
     /// last used `ago` before now.
     void age_idle(std::chrono::seconds ago);
 
+    /// Notes how a transaction's first run beside other writers ended. A
+    /// conflict counts for two commits, so that the count rises while
+    /// more than a third of the transactions conflict. A commit counts for
+    /// the transactions the run `stood_for`: one, or those that went
+    /// straight to the lock around it (`first_run`).
+    void note_first_run(bool conflicted, std::uint32_t stood_for) noexcept;
+    /// Whether conflicts have lately been the rule. A transaction that
+    /// conflicts then is not run beside the others a second time, where
+    /// it would conflict again: it goes straight to the write lock.
+    bool contended() const noexcept;
+    /// Whether a transaction that begins now is run beside the other
+    /// writers first, and how many transactions that run then stands for:
+    /// always, and for itself, unless conflicts have lately been the rule.
+    /// Then one in `PROBE_EVERY` still is, so that the client goes on
+    /// learning how such runs end and notices when the conflicts are over,
+    /// and the others go straight to the write lock (0).
+    std::uint32_t first_run() noexcept;
+
+    /// Where `conflicts_` stops rising, and from where it counts as
+    /// contention.
+    static constexpr std::uint32_t CONFLICTS_MOST = 16;
+    static constexpr std::uint32_t CONFLICTS_MANY = 8;
+    /// While conflicts are the rule, one transaction in this many is still
+    /// run beside the others first.
+    static constexpr std::uint32_t PROBE_EVERY = 8;
+
 private:
     friend class Lease;
     void give_back(std::unique_ptr<Conn> conn, bool keep, std::uint64_t generation) noexcept;
@@ -89,6 +116,10 @@ private:
     /// Counts the calls of `clear`: a connection leased before one is
     /// closed when it comes back.
     std::uint64_t generation_ = 0;
+    /// How often transactions have lately conflicted on their first run.
+    std::atomic<std::uint32_t> conflicts_{0};
+    /// Counts the transactions begun while conflicts were the rule.
+    std::atomic<std::uint32_t> begun_contended_{0};
 };
 
 /// What the tests reach inside a client.
