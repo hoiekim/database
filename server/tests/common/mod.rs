@@ -197,13 +197,18 @@ pub fn ts(text: &str) -> Timestamp {
     Timestamp::parse(text).expect("valid timestamp")
 }
 
-/// Restores `dump` through `admin`, and cuts the restore off after the
-/// last of the dump has been sent and taken, before its end is asked
-/// for: the client lets go of the restore and its connection, as one
-/// that is cancelled or cut off does. Returns once the restore's loader
-/// has ended, which it shows by the half-built database under its
-/// temporary name, in `dir`, being gone: put in place or removed.
-pub async fn restore_cut_off_before_its_end(admin: &Client, dump: &[u8], dir: &Path) {
+/// Restores `dump`, the dump of the databases `names`, through `admin`,
+/// and cuts the restore off after the last of the dump has been sent and
+/// taken, before its end is asked for: the client lets go of the restore
+/// and its connection, as one that is cancelled or cut off does. Waits
+/// until the restore's loader has ended, which it shows by the
+/// half-built database under its temporary name, in `dir`, being gone:
+/// put in place or removed. Then asserts that it was removed: no data
+/// file of `names` is in `dir`. A restore put in place renames its data
+/// file to the database's name before it removes the rest of the
+/// temporary one, so one that was kept has that file by then, though it
+/// may not yet be in the server's list of databases.
+pub async fn restore_cut_off_before_its_end(admin: &Client, dump: &[u8], dir: &Path, names: &[&str]) {
     use std::pin::Pin;
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, ReadBuf};
@@ -256,4 +261,7 @@ pub async fn restore_cut_off_before_its_end(admin: &Client, dump: &[u8], dir: &P
     // The half-built database is put in place or removed: either way it
     // is no longer under its temporary name.
     until("the restore's loader never ended", || !restoring()).await;
+    for name in names {
+        assert!(!dir.join(format!("{name}.db")).exists(), "a restore cut off was kept: {name}.db is in {}", dir.display());
+    }
 }

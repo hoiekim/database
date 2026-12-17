@@ -381,7 +381,7 @@ async fn a_restore_let_go_of_before_its_end_keeps_nothing() -> DbResult<()> {
     let dir = TempDir::new();
     let here = open(&dir, false).await;
     let admin = here.admin();
-    restore_cut_off_before_its_end(&admin, &dump, dir.path()).await;
+    restore_cut_off_before_its_end(&admin, &dump, dir.path(), &["shop"]).await;
     assert!(admin.admin().list_databases().await?.is_empty(), "a restore let go of was kept");
 
     // The same dump, with its end asked for, is restored whole.

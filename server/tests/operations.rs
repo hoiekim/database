@@ -160,7 +160,7 @@ async fn a_restore_cut_off_before_its_end_keeps_nothing_though_the_whole_dump_ca
 
     let other = TestServer::start().await;
     let admin = other.admin().await;
-    restore_cut_off_before_its_end(&admin, &dump, other.dir.path()).await;
+    restore_cut_off_before_its_end(&admin, &dump, other.dir.path(), &["test"]).await;
     assert!(admin.admin().list_databases().await?.is_empty(), "a restore cut off was kept");
 
     // The same dump, with its end asked for, is restored whole.
