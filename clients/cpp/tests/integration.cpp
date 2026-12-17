@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <limits>
@@ -16,6 +17,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include "check.hpp"
 #include "harness.hpp"
@@ -28,8 +33,6 @@
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
-#include <sys/socket.h>
-#include <unistd.h>
 #endif
 
 using namespace hoie::database;
@@ -1395,6 +1398,50 @@ TEST(explain_says_what_a_query_read_and_which_way) {
     CODE(NotFound, db.explain(Query::table("nothing")));
 }
 
+namespace {
+/// A query on `accounts` whose filter is nested as deep as a query sent
+/// alone may be: the deepest one the client encodes.
+Query deepest_query() {
+    auto with = [](unsigned levels) {
+        Expr filter = col("id").eq(1);
+        for (unsigned i = 0; i < levels; ++i) filter = !filter;
+        return Query::table("accounts").filter(filter);
+    };
+    unsigned levels = 0;
+    for (;; ++levels) {
+        try {
+            codec::encode_request(codec::request::Query{with(levels + 1).spec()}, 0);
+        } catch (const std::out_of_range&) {
+            break;
+        }
+    }
+    CHECK(levels > 90);
+    return with(levels);
+}
+}  // namespace
+
+TEST(a_query_as_deep_as_may_be_sent_alone_may_be_sent_inside_another_request) {
+    Transactions c;
+    Client& db = c.db;
+    Query deep = deepest_query();
+    std::size_t alone = db.query(deep).size();
+    // As a transaction's first statement, which begins it.
+    CHECK_EQ(db.exclusive([&](Transaction& tx) { return tx.query(deep).size(); }), alone);
+    CHECK_EQ(db.transaction([&](Transaction& tx) { return tx.query(deep).size(); }), alone);
+    CHECK_EQ(db.read([&](Transaction& tx) { return tx.query(deep).size(); }), alone);
+    // Explained, alone and as a transaction's first statement.
+    CHECK_EQ(db.explain(deep).rows_returned, std::uint64_t{alone});
+    CHECK_EQ(db.read([&](Transaction& tx) { return tx.explain(deep).rows_returned; }), std::uint64_t{alone});
+    // Prepared, on its first run and explained, and in a batch.
+    Prepared prepared(deep);
+    CHECK_EQ(db.execute(prepared).size(), alone);
+    Prepared explained(deep);
+    CHECK_EQ(db.explain_prepared(explained, {}).rows_returned, std::uint64_t{alone});
+    std::vector<Rows> results = db.batch(Batch().add(deep).add_prepared(Prepared(deep)));
+    CHECK_EQ(results.at(0).size(), alone);
+    CHECK_EQ(results.at(1).size(), alone);
+}
+
 // ------------------------------------------------------------- roles, by API
 
 TEST(roles_are_made_granted_listed_and_dropped) {
@@ -1877,6 +1924,37 @@ TEST(a_client_connects_over_a_unix_domain_socket) {
     encrypted.tls = Tls{harness::fixture("ca.pem"), std::nullopt};
     DbError both = REFUSED(InvalidRequest, encrypted);
     CHECK(contains(both.message(), "not encrypted"));
+}
+
+// A listener whose queue is full takes no more connections: the client
+// says it cannot reach the database there, at once, as the Rust client
+// does, and does not take the socket for a connected one.
+TEST(a_unix_domain_socket_whose_queue_is_full_cannot_be_reached) {
+#ifndef __linux__
+    check::skip("a full queue answers EAGAIN on Linux; elsewhere a connect may wait or be refused");
+#else
+    const std::string path = harness::temp_dir() + "/full.sock";
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.data(), path.size());
+    const auto* at = reinterpret_cast<const sockaddr*>(&address);
+    struct Fd {
+        int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        ~Fd() { ::close(fd); }
+    } listener, waiting;
+    CHECK(listener.fd >= 0 && waiting.fd >= 0);
+    // A queue of none holds the one connection that waits in it, and
+    // nothing is ever taken from it.
+    CHECK_EQ(::bind(listener.fd, at, sizeof address), 0);
+    CHECK_EQ(::listen(listener.fd, 0), 0);
+    CHECK_EQ(::connect(waiting.fd, at, sizeof address), 0);
+    Config config;
+    config.socket = path;
+    config.database = "test";
+    config.password = PASSWORD;
+    DbError full = REFUSED(Connection, config);
+    CHECK(contains(full.message(), "cannot reach the database at " + path + ": "));
+#endif
 }
 
 #if HOIE_DATABASE_TEST_TLS

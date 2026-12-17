@@ -185,9 +185,12 @@ std::unique_ptr<Socket> open_unix(const std::string& path, Clock::time_point dea
     ::setsockopt(sock->fd(), SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
 #endif
     if (::connect(sock->fd(), reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0) {
-        // A listener whose queue is full answers EAGAIN on Linux, where a
-        // TCP connect would wait: wait here the same way.
-        if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
+        // A connect in progress, or one a signal broke off (it goes on by
+        // itself), is waited for. Anything else is final: a listener whose
+        // queue is full answers EAGAIN on Linux, which leaves this socket
+        // unconnected, so it is a database that cannot be reached now, as
+        // the Rust client says too.
+        if (errno != EINPROGRESS && errno != EINTR) {
             throw unreachable(os_error(errno));
         }
         if (!wait_for(sock->fd(), POLLOUT, deadline)) {

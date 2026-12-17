@@ -1332,13 +1332,14 @@ void put_admin(Writer& w, const request::Admin& admin) {
 void put_request(Writer& w, const Request& request);
 
 /// A request inside another: one the request holds, which must be there.
+/// It adds no level to the expressions' depth: the server counts requests
+/// held in requests apart from expressions, as the Rust codec does, so an
+/// expression as deep as may be sent alone may be sent inside a request too.
 void put_inner(Writer& w, const RequestPtr& inner) {
     if (!inner) {
         throw std::invalid_argument("a request that holds another was made without it");
     }
-    w.enter();
     put_request(w, inner->request);
-    w.leave();
 }
 
 void put_request(Writer& w, const Request& request) {
