@@ -385,14 +385,19 @@ held at a `Moment`.
 between two servers, given a client on each with its administrator's
 password: the database takes no write from the start, its dump is
 passed to the destination one piece at a time, and it is dropped from
-the source only once the destination has all of it. A move that fails
-leaves it where it was, and nothing at the destination. Two exceptions
-each throw a `Connection` error that says what to look at: the
-connection to the destination lost from when it is sent the last bytes
-of the dump until it answers the end of the restore (the destination may
-have put the database in place, while the source takes writes again),
-and the connection to the source lost as it is asked to drop the database
-(whether it did is not known). Its `CancellationToken` stops it, as a
+the source only once the destination has all of it. A move that fails,
+or is cut off, before the destination has been sent the end of the
+restore leaves it where it was, taking writes again, and nothing at the
+destination. The outcomes that are not one of those two come after
+that, and each throws a `Connection` error that says so and what to look
+at, with nothing removed: the connection to the source lost as it is
+asked to drop the database (whether it did is not known), and the
+connection to the destination lost once it has been sent the end of the
+restore (whether the destination put the database in place is not
+known; a connection to the destination lost before then is told the
+same way). A move cut off once the destination has been sent that end
+(its process or the source killed) may leave the database on both; the
+source's then takes writes again and is the one to keep. Its `CancellationToken` stops it, as a
 failure does, until the last bytes of the dump and the end of the
 restore are sent to the destination: they are sent only once the source
 has given all of it, and only if the token has not been cancelled by
@@ -486,7 +491,8 @@ dotnet test
 - `ServersTests.cs`: servers of their own for the archive (base,
   archive, recover), a hold and a move between two servers (one of them
   cancelled once the copy is whole, its drop held by a proxy until
-  then), and a cluster's attach and detach.
+  then, and one whose connection to the destination a forwarder cuts
+  during the restore), and a cluster's attach and detach.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls` (an intermediate authority, a certificate

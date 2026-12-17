@@ -5,7 +5,6 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -1293,13 +1292,13 @@ public sealed class Admin
     /// on it ends as the server answers, whatever the token says.
     /// </remarks>
     public Task RestoreAsync(ReadOnlyMemory<byte> dump, bool replace = false, CancellationToken cancellationToken = default) =>
-        RestoreAsync(One(dump), replace, kept: true, ending: null, cancellationToken);
+        RestoreAsync(One(dump), replace, kept: true, cancellationToken);
 
     /// <summary>The same, read from <paramref name="source"/> as it comes.</summary>
     public Task RestoreAsync(Stream source, bool replace = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return RestoreAsync(Pieces(source, cancellationToken), replace, kept: true, ending: null, cancellationToken);
+        return RestoreAsync(Pieces(source, cancellationToken), replace, kept: true, cancellationToken);
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> One(ReadOnlyMemory<byte> dump)
@@ -1326,17 +1325,15 @@ public sealed class Admin
     public Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(pieces);
-        return RestoreAsync(pieces, replace, kept: false, ending: null, cancellationToken);
+        return RestoreAsync(pieces, replace, kept: false, cancellationToken);
     }
 
     /// <summary>
     /// The restore. <paramref name="kept"/>: the memory of a piece is not
     /// used again by whoever gave it, so a piece held back need not be
-    /// copied. <paramref name="ending"/> is set once the last bytes and the
-    /// end are on their way, from when the server may have put the dump in
-    /// place though no answer comes back.
+    /// copied.
     /// </summary>
-    private async Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace, bool kept, StrongBox<bool>? ending, CancellationToken cancellationToken)
+    private async Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace, bool kept, CancellationToken cancellationToken)
     {
         Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -1367,10 +1364,6 @@ public sealed class Admin
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            if (ending is not null)
-            {
-                ending.Value = true;
-            }
             try
             {
                 if (held is { } end)
@@ -1412,18 +1405,23 @@ public sealed class Admin
     /// pieces held here at a time, and dropped from the source only once
     /// the destination holds all of it. So every commit acknowledged
     /// before the move is at the destination after it, and none was
-    /// acknowledged during it. A move that fails leaves the database on the
-    /// source, taking writes again, and nothing at the destination.
+    /// acknowledged during it. A move that fails, or is cut off, before the
+    /// destination has been sent the end of the restore leaves the database
+    /// on the source, taking writes again, and nothing at the destination.
     /// </para>
     /// <para>
-    /// Two outcomes are neither of those, and each is a
-    /// <see cref="ErrorCode.Connection"/> error that says what to look at.
-    /// The connection to the destination is lost from when it is sent the
-    /// last bytes of the dump until it answers the end of the restore: it
-    /// may have put the database in place, while the source takes writes
-    /// again. Or the connection to the
-    /// source is lost while it is asked to drop the database: whether it did
-    /// is not known here, and the copy at the destination is left alone.
+    /// The outcomes that are not one of those two come after that. The
+    /// connection to the source lost while it is asked to drop the
+    /// database: whether it did is then not known here. The connection to
+    /// the destination lost once it has been sent the end of the restore:
+    /// whether the destination put the database in place is not known
+    /// here. Either is a <see cref="ErrorCode.Connection"/> error that says
+    /// so and what to look at, and nothing is removed. (A connection to the
+    /// destination lost before then is told the same way, since from here
+    /// it is not known how far the restore got.) And a move cut off once
+    /// the destination has been sent that end (its process or the source
+    /// killed) may leave the database on both; the source's then takes
+    /// writes again and is the one to keep.
     /// </para>
     /// <para>
     /// <paramref name="cancellationToken"/> stops the move, as a failure
@@ -1446,7 +1444,6 @@ public sealed class Admin
             throw new DbException(ErrorCode.AlreadyExists, $"the destination already has a database {Quoted(name)}: nothing was moved");
         }
         Held held = await source.Admin.HoldAsync(name, cancellationToken).ConfigureAwait(false);
-        var ending = new StrongBox<bool>();
         long bytes;
         try
         {
@@ -1492,7 +1489,7 @@ public sealed class Admin
                     // The token stops the restore up to its last bytes and
                     // its end, and no further: from them on, the destination
                     // may have put the database in place.
-                    await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, kept: true, ending, cancellationToken).ConfigureAwait(false);
+                    await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, kept: true, cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1520,12 +1517,13 @@ public sealed class Admin
                 {
                     throw failed;
                 }
-                if (ending.Value && e.Code == ErrorCode.Connection)
+                if (e.Code == ErrorCode.Connection)
                 {
-                    // The destination was asked to end the restore, and may have.
+                    // Lost on the way, the restore's end may have reached
+                    // the destination, which then put the database in place.
                     throw new DbException(
-                        ErrorCode.Connection,
-                        $"database {Quoted(name)} was not moved: the connection to the destination was lost as it was given the end of the copy: {e.Message}. The source keeps it and takes writes again. Look at the destination (`database list`): if it has {Quoted(name)}, now or in a moment, drop it there",
+                        e.Code,
+                        $"database {Quoted(name)} was not moved: the connection to the destination was lost ({e.Message}); it takes writes again here; if the destination now has {Quoted(name)} (`database list` there), drop it there",
                         inner: e);
                 }
                 throw new DbException(e.Code, $"database {Quoted(name)} was not moved: the destination did not take it: {e.Message}", e.Constraint, e.Table, e);

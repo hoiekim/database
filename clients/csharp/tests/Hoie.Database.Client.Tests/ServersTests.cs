@@ -568,8 +568,8 @@ public sealed class ServersTests
             gate.Cut();
 
             var lost = await CodeAsync(ErrorCode.Connection, () => moving);
-            Assert.Contains("lost as it was given the end of the copy", lost.Message, StringComparison.Ordinal);
-            Assert.Contains("drop it there", lost.Message, StringComparison.Ordinal);
+            Assert.StartsWith("database \"shop\" was not moved: the connection to the destination was lost (", lost.Message, StringComparison.Ordinal);
+            Assert.EndsWith("); it takes writes again here; if the destination now has \"shop\" (`database list` there), drop it there", lost.Message, StringComparison.Ordinal);
             // The source takes writes again.
             await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
             await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
@@ -579,6 +579,158 @@ public sealed class ServersTests
             await using DbClient copy = await DbClient.ConnectAsync(to.Config("shop"));
             Assert.Equal(1000, (await copy.QueryAsync(Query.Table("events"))).Count);
         });
+    }
+
+    // R-O15: a connection to the destination lost during the restore. The
+    // move cannot tell from here whether the restore's end reached the
+    // destination, which then put the database in place, so it says what to
+    // look at; this one is cut before the end, and the destination has none.
+    [Fact]
+    public async Task AMoveWhoseConnectionToTheDestinationIsLostSaysWhatToLookAt()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            DbClient shop = await from.ClientAsync("shop");
+            await shop.CreateTableAsync(Events());
+            string body = new('x', 4000);
+            Insert insert = Insert.Into("events").Columns(["id", "body"]);
+            for (int id = 0; id < 100; id++)
+            {
+                insert = insert.Values([id, body]);
+            }
+            await shop.InsertAsync(insert);
+
+            // The destination reached through a forwarder that cuts a
+            // connection once it has carried 64 KiB to the server: part way
+            // through the dump of 400 KB, and long after the greeting.
+            Config there = to.Config();
+            await using var forwarder = new Forwarder(there.Port, 64 << 10);
+            await using DbClient source = await from.AdminAsync(), destination = await DbClient.ConnectAsync(there with { Port = forwarder.Port });
+
+            var lost = await CodeAsync(ErrorCode.Connection, () => Admin.MoveDatabaseAsync(source, destination, "shop"));
+            Assert.StartsWith("database \"shop\" was not moved: the connection to the destination was lost (", lost.Message, StringComparison.Ordinal);
+            Assert.EndsWith("); it takes writes again here; if the destination now has \"shop\" (`database list` there), drop it there", lost.Message, StringComparison.Ordinal);
+            // It is here, taking writes once the source has seen the holding
+            // connection close; and cut before its end, the restore kept
+            // nothing there.
+            DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (true)
+            {
+                try
+                {
+                    await shop.InsertAsync(Insert.Into("events").Set("id", 100));
+                    break;
+                }
+                catch (DbException e) when (e.Code == ErrorCode.Unavailable && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(5);
+                }
+            }
+            Assert.Equal(101, (await IdsAsync(shop)).Length);
+            await using DbClient direct = await to.AdminAsync();
+            Assert.Empty(await direct.Admin.ListDatabasesAsync());
+            shop.Close();
+        });
+    }
+
+    /// <summary>
+    /// A forwarder in front of a server that carries each connection's
+    /// bytes both ways until it has carried <c>limit</c> bytes to the
+    /// server, and then closes both directions, as a network cut leaves them.
+    /// </summary>
+    private sealed class Forwarder : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly int _target;
+        private readonly int _limit;
+        private readonly List<TcpClient> _open = [];
+        private readonly Task _accepting;
+
+        public Forwarder(int target, int limit)
+        {
+            _target = target;
+            _limit = limit;
+            _listener.Start();
+            _accepting = AcceptAsync();
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    TcpClient client = await _listener.AcceptTcpClientAsync();
+                    var server = new TcpClient();
+                    await server.ConnectAsync(IPAddress.Loopback, _target);
+                    lock (_open)
+                    {
+                        _open.Add(client);
+                        _open.Add(server);
+                    }
+                    _ = CarryAsync(client, server);
+                }
+            }
+            catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
+            {
+                // Stopped.
+            }
+        }
+
+        private async Task CarryAsync(TcpClient client, TcpClient server)
+        {
+            NetworkStream fromClient = client.GetStream(), toServer = server.GetStream();
+            Task back = server.GetStream().CopyToAsync(client.GetStream());
+            try
+            {
+                byte[] buffer = new byte[8192];
+                int carried = 0;
+                while (carried < _limit)
+                {
+                    int n = await fromClient.ReadAsync(buffer);
+                    if (n == 0)
+                    {
+                        break;
+                    }
+                    await toServer.WriteAsync(buffer.AsMemory(0, n));
+                    carried += n;
+                }
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException)
+            {
+                // One side closed.
+            }
+            finally
+            {
+                // Both ways closed.
+                client.Dispose();
+                server.Dispose();
+                try
+                {
+                    await back;
+                }
+                catch (Exception e) when (e is IOException or ObjectDisposedException or SocketException)
+                {
+                    // Closed under it.
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _listener.Stop();
+            await _accepting;
+            lock (_open)
+            {
+                foreach (TcpClient open in _open)
+                {
+                    open.Dispose();
+                }
+            }
+        }
     }
 
     /// <summary>
