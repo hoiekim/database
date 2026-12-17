@@ -222,6 +222,46 @@ test("a restore is loaded, and the directory goes on", async (t) => {
   }
 });
 
+// R-O1: a restore let go of before its end is asked for keeps nothing,
+// though the whole dump was handed over.
+test("a restore let go of before its end keeps nothing", async (t) => {
+  const path = directory(t);
+  const here = await open(path);
+  try {
+    const admin = await here.admin();
+    const restoring = (): boolean => readdirSync(path).some((file) => file.includes("--restoring"));
+    // The module's tasks, the restore's among them, take their turns
+    // while a request is answered: requests are made until `done`.
+    const until = async (what: string, done: () => boolean): Promise<void> => {
+      for (let turns = 0; !done(); turns++) {
+        assert.ok(turns < 1000, what);
+        await admin.admin.listDatabases();
+      }
+    };
+    const whole = dump("shop", [[1, 10]]);
+    const cutOff = new Error("cut off");
+    // The whole dump, taken; then, before the end is asked for, the
+    // application lets go of the restore, which closes its connection.
+    async function* thenCutOff(): AsyncGenerator<Uint8Array> {
+      yield whole;
+      await until("the restore never began its database", restoring);
+      throw cutOff;
+    }
+    await assert.rejects(admin.admin.restore(thenCutOff()), (e: unknown) => e === cutOff);
+    // Put in place or removed, it is no longer under its temporary name;
+    // put in place, its data file would have the database's name by then.
+    await until("the restore's loader never ended", () => !restoring());
+    assert.ok(!existsSync(join(path, "shop.db")), "a restore let go of was kept");
+    assert.deepEqual(await admin.admin.listDatabases(), []);
+
+    // The same dump, with its end asked for, is restored whole.
+    await admin.admin.restore(whole);
+    assert.deepEqual(await balances(await here.database("shop")), [10]);
+  } finally {
+    await here.close();
+  }
+});
+
 test("closing the directory ends the clients made from it", async (t) => {
   const here = await open(directory(t));
   const db = await here.database("shop");

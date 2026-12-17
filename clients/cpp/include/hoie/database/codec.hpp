@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -234,8 +235,94 @@ struct RestoreChunk {
     Bytes chunk;
 };
 struct RestoreEnd {};
+struct CreateRole {
+    std::string name;
+    std::string password;
+    bool if_not_exists = false;
+};
+struct DropRole {
+    std::string name;
+    bool if_exists = false;
+};
+struct SetRolePassword {
+    std::string name;
+    std::string password;
+};
+struct Grant {
+    std::string role;
+    /// None for every table of the database.
+    std::optional<std::string> table;
+    Rights rights;
+};
+struct Revoke {
+    std::string role;
+    std::optional<std::string> table;
+    Rights rights;
+};
+struct ListRoles {};
+struct Base {
+    std::vector<std::string> databases;
+};
+struct Archive {
+    std::string history;
+    bool commits = false;
+};
+struct Recover {
+    std::string from;
+    Moment to;
+    std::string target;
+    bool replace = false;
+    std::string password;
+};
+struct Hold {
+    std::string name;
+};
+struct Attach {
+    std::string name;
+    bool force = false;
+};
+struct Detach {
+    std::string name;
+};
 struct Admin {
-    std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd> action;
+    std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd,
+                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach>
+        action;
+};
+}  // namespace request
+
+/// A request inside another (`Prepared`, `BeginWith`, `Batch`,
+/// `Explain`), shared: those that hold one never change it.
+struct Boxed;
+using RequestPtr = std::shared_ptr<const Boxed>;
+
+namespace request {
+/// A statement the connection keeps under `id`: sent with it the first
+/// time, and named by the number alone after that. See "Prepared
+/// statements" in docs/PROTOCOL.md.
+struct Prepared {
+    std::uint64_t id = 0;
+    /// Null to name a statement the connection keeps.
+    RequestPtr statement;
+    std::vector<Value> params;
+};
+/// A `Begin` and the transaction's first statement in one.
+struct BeginWith {
+    TxnKind kind = TxnKind::Exclusive;
+    std::int64_t lock_wait_ms = 0;
+    RequestPtr statement;
+};
+struct BatchItem {
+    RequestPtr statement;
+    std::optional<std::uint64_t> expect;
+};
+/// Statements run as one transaction, in one request.
+struct Batch {
+    std::vector<BatchItem> items;
+};
+/// A query run for what it read in place of its rows.
+struct Explain {
+    RequestPtr statement;
 };
 }  // namespace request
 
@@ -243,7 +330,15 @@ struct Admin {
 /// wire, from 1.
 using Request = std::variant<request::Hello, request::Ping, request::Begin, request::Commit, request::Rollback, request::Savepoint, request::RollbackTo,
                              request::Release, request::Query, request::Insert, request::Update, request::Delete, request::Ddl, request::Describe,
-                             request::Lock, request::Unlock, request::Now, request::Admin>;
+                             request::Lock, request::Unlock, request::Now, request::Admin, request::Prepared, request::BeginWith, request::Batch,
+                             request::Explain>;
+
+struct Boxed {
+    Request request;
+};
+
+/// A request put behind a shared pointer, to stand inside another.
+RequestPtr boxed(Request request);
 
 /// A request as the payload of one frame: how long the server may spend on
 /// it, in milliseconds (0 for no limit beyond the server's own), then the

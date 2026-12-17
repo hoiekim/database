@@ -276,11 +276,14 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
+      # Holding a database and a cluster's servers need `cluster`: the
+      # tests of them fail, not skip, without it.
+      DATABASE_TEST_CLUSTER: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Build the server and the library
         run: |
-          cargo build -p hoie-database --locked --features tls
+          cargo build -p hoie-database --locked --features tls,cluster
           cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
       - name: Client, with GCC
         run: |

@@ -148,6 +148,27 @@ async fn a_restore_replaces_only_when_asked_and_only_from_a_whole_dump() -> DbRe
     Ok(())
 }
 
+// R-O1, R-O15: a restore is kept only when its end is asked for. One
+// cut off before then keeps nothing, though the whole dump reached the
+// server: a move cut off there leaves nothing at its destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_cut_off_before_its_end_keeps_nothing_though_the_whole_dump_came() -> DbResult<()> {
+    let (server, db) = fresh().await;
+    pairs(&db).await?;
+    let mut dump = Vec::new();
+    server.admin().await.admin().dump(&["test"], &mut dump).await?;
+
+    let other = TestServer::start().await;
+    let admin = other.admin().await;
+    restore_cut_off_before_its_end(&admin, &dump, other.dir.path(), &["test"]).await;
+    assert!(admin.admin().list_databases().await?.is_empty(), "a restore cut off was kept");
+
+    // The same dump, with its end asked for, is restored whole.
+    admin.admin().restore(&mut dump.as_slice(), false).await?;
+    assert_paired(&Client::connect_url(&other.url("test")).await?).await?;
+    Ok(())
+}
+
 // R-O1: a database that holds tables and no rows, and roles with rights
 // on them, is restored with both. Found by a database moved between
 // servers the moment its schema was made: it arrived with no tables.
