@@ -839,8 +839,9 @@ builds.
 - **A writer that is in the middle of a transaction is waited for**, as
   long as a write would wait for it (30 seconds). If it does not end by
   then, the move fails with `LockTimeout`, having changed nothing.
-- **A move that fails leaves everything as it was.** The database is
-  here, taking writes again, and the other server has nothing of it:
+- **A move that fails before the other server has been sent the end of
+  the restore leaves everything as it was.** The database is here,
+  taking writes again, and the other server has nothing of it:
   a restore changes nothing unless it has the whole dump and has been
   told it is the end. That covers a destination that has a database of
   that name already (it is never replaced), one that cannot be reached,
