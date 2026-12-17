@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -27,11 +28,13 @@ namespace Hoie.Database.Client;
 /// </summary>
 /// <param name="Ca">
 /// A file of PEM certificates: the authorities whose word is taken for the
-/// server's certificate, and no other. Without it, the authorities the
-/// system trusts.
+/// server's certificate, and no other, each as the issuer of a certificate
+/// of the server's chain (an intermediate authority alone will do).
+/// Without it, the authorities the system trusts.
 /// </param>
 /// <param name="Name">
-/// The name the certificate must be for. Without it, the host the client
+/// The name the certificate must be for, among its subjectAltName names
+/// and addresses, never its common name. Without it, the host the client
 /// connects to; set when that is not a name the certificate carries (an
 /// address, or a name that only resolves inside a container network).
 /// </param>
@@ -584,6 +587,8 @@ internal sealed class Answered : Stream
 internal sealed class TlsContext
 {
     private readonly X509ChainPolicy? _policy;
+    /// <summary>With <see cref="Tls.Ca"/>: the file's certificates, as their bytes.</summary>
+    private readonly byte[][]? _authorities;
     /// <summary>With <see cref="Tls.Cert"/>: the certificate the server must present, as its bytes.</summary>
     private readonly byte[]? _exactly;
 
@@ -605,6 +610,7 @@ internal sealed class TlsContext
             return;
         }
         X509Certificate2Collection authorities = Certificates(how.Ca);
+        _authorities = authorities.Select(authority => authority.RawData).ToArray();
         // Authorities given here replace the ones the system trusts.
         _policy = new X509ChainPolicy
         {
@@ -618,7 +624,12 @@ internal sealed class TlsContext
 
     private static DbException Invalid(string what) => new(ErrorCode.Connection, $"TLS cannot be set up: {what}");
 
-    /// <summary>The certificates of a PEM file. A file without one would trust nobody, and every handshake would then fail without a word about the file.</summary>
+    /// <summary>
+    /// The certificates of a PEM file, which may hold other blocks too,
+    /// such as a key: only its certificates are read. A file without one
+    /// would trust nobody, and every handshake would then fail without a
+    /// word about the file.
+    /// </summary>
     private static X509Certificate2Collection Certificates(string path)
     {
         var certificates = new X509Certificate2Collection();
@@ -628,7 +639,7 @@ internal sealed class TlsContext
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
         {
-            throw Invalid(e.Message);
+            throw Invalid($"{path}: {e.Message}");
         }
         if (certificates.Count == 0)
         {
@@ -658,7 +669,163 @@ internal sealed class TlsContext
             EnabledSslProtocols = SslProtocols.Tls13,
             CertificateChainPolicy = _policy?.Clone(),
             CertificateRevocationCheckMode = _policy is null ? X509RevocationMode.Online : X509RevocationMode.NoCheck,
+            // The name is compared here, as the Rust client compares it, and
+            // not as the system would.
+            RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
+                certificate is X509Certificate2 server && chain is not null && Trusted(chain, errors) && CertificateNames.Hold(server, name),
         };
+    }
+
+    /// <summary>
+    /// Whether the chain the handshake built is one to take. With the
+    /// system's authorities, as it was verified. With a file of them, each
+    /// is trusted as the issuer of a certificate of the chain: an
+    /// intermediate authority by itself, without the root above it, and
+    /// the server's own certificate only where it issued itself (which the
+    /// system verifies as it verifies any root).
+    /// </summary>
+    internal bool Trusted(X509Chain chain, SslPolicyErrors errors)
+    {
+        if ((errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0)
+        {
+            return false;
+        }
+        bool verified = (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0;
+        if (_authorities is null)
+        {
+            return verified;
+        }
+        int count = chain.ChainElements.Count;
+        if (count == 0)
+        {
+            return false;
+        }
+        X509Certificate2 top = chain.ChainElements[count - 1].Certificate;
+        if (!_authorities.Any(authority => top.RawData.AsSpan().SequenceEqual(authority)))
+        {
+            return false;
+        }
+        // A chain that ends at an authority of the file that did not issue
+        // itself is one the system calls partial: the only fault taken, and
+        // only above the server's own certificate, which is no authority.
+        return verified || (count > 1 && chain.ChainStatus.All(status => status.Status is X509ChainStatusFlags.NoError or X509ChainStatusFlags.PartialChain));
+    }
+}
+
+/// <summary>
+/// The names a certificate is for, read as the Rust client reads them: its
+/// subjectAltName alone, never its subject's common name. A name is
+/// compared with the DNS names, without regard to case, and a wildcard
+/// is the whole leftmost label, standing for exactly one; an address is
+/// compared with the addresses alone.
+/// </summary>
+internal static class CertificateNames
+{
+    private const string SubjectAltName = "2.5.29.17";
+
+    public static bool Hold(X509Certificate2 certificate, string name)
+    {
+        IPAddress? address = Address(name);
+        if (address is null && !Valid(name, wildcard: false))
+        {
+            return false;
+        }
+        foreach (X509Extension extension in certificate.Extensions)
+        {
+            if (extension.Oid?.Value != SubjectAltName)
+            {
+                continue;
+            }
+            var names = extension as X509SubjectAlternativeNameExtension ?? new X509SubjectAlternativeNameExtension(extension.RawData, extension.Critical);
+            try
+            {
+                return address is not null
+                    ? names.EnumerateIPAddresses().Any(address.Equals)
+                    : names.EnumerateDnsNames().Any(presented => Matches(presented, name));
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// An address, written as the Rust client reads one: four decimal
+    /// numbers without leading zeros, or an IPv6 address. Anything else
+    /// is a name.
+    /// </summary>
+    internal static IPAddress? Address(string name)
+    {
+        if (name.Contains(':', StringComparison.Ordinal))
+        {
+            return IPAddress.TryParse(name, out IPAddress? v6) && v6.AddressFamily == AddressFamily.InterNetworkV6 && v6.ScopeId == 0 ? v6 : null;
+        }
+        string[] parts = name.Split('.');
+        if (parts.Length != 4 || !parts.All(part => part.Length is >= 1 and <= 3 && part.All(char.IsAsciiDigit) && (part.Length == 1 || part[0] != '0') && int.Parse(part, CultureInfo.InvariantCulture) <= 255))
+        {
+            return null;
+        }
+        return IPAddress.Parse(name);
+    }
+
+    /// <summary>Whether a presented name is for the name asked for.</summary>
+    internal static bool Matches(string presented, string reference)
+    {
+        if (!Valid(presented, wildcard: true) || !Valid(reference, wildcard: false))
+        {
+            return false;
+        }
+        if (reference.EndsWith('.'))
+        {
+            reference = reference[..^1];
+        }
+        if (presented.StartsWith('*'))
+        {
+            // The first label of the name, whatever it is, and only it.
+            int dot = reference.IndexOf('.', StringComparison.Ordinal);
+            if (dot <= 0)
+            {
+                return false;
+            }
+            (presented, reference) = (presented[1..], reference[dot..]);
+        }
+        return string.Equals(presented, reference, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// A DNS name as webpki takes one: labels of letters, digits, hyphens
+    /// and underscores, none empty or longer than 63, none starting or
+    /// ending with a hyphen, the last not all digits; a wildcard only as a
+    /// whole first label with two more after it. A final dot is taken in
+    /// the name asked for, and a presented name that has one is for none.
+    /// </summary>
+    internal static bool Valid(string name, bool wildcard)
+    {
+        if (name.Length is 0 or > 253)
+        {
+            return false;
+        }
+        if (name.EndsWith('.'))
+        {
+            name = name[..^1];
+        }
+        string[] labels = name.Split('.');
+        bool wild = wildcard && labels[0] == "*";
+        if (wild && labels.Length < 3)
+        {
+            return false;
+        }
+        for (int at = wild ? 1 : 0; at < labels.Length; at++)
+        {
+            string label = labels[at];
+            if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-' || !label.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            {
+                return false;
+            }
+        }
+        return !labels[^1].All(char.IsAsciiDigit);
     }
 }
 

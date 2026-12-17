@@ -347,10 +347,11 @@ public sealed class ServersTests
         await ended();
     }
 
-    // R-O1: a restore cancelled once every piece but the end of the dump has
-    // been given loads nothing, though the server puts a whole dump in place
-    // when its connection closes; and pieces given in the same memory, one
-    // after the other, are restored as they were given.
+    // R-O1: a restore cancelled once every piece of the dump has been given,
+    // before its last bytes and its end are sent, loads nothing, on a server
+    // that puts a whole dump in place when its connection closes (up to
+    // 0.1.8) as on one that waits for the end; and pieces given in the same
+    // memory, one after the other, are restored as they were given.
     [Fact]
     public async Task ARestoreCancelledBeforeItsEndLoadsNothing()
     {
@@ -389,10 +390,10 @@ public sealed class ServersTests
     }
 
     // R-O15: a move the caller cancels once the destination has been asked
-    // to end the restore still ends as a move does: the destination ends it
-    // whatever becomes of the connection, so the source is dropped too. The
-    // end of the restore is held on its way to the destination until the
-    // caller has cancelled.
+    // to end the restore still ends as a move does: the destination may
+    // have the database from then on, so the end is not taken back and the
+    // source is dropped too. The end of the restore is held on its way to
+    // the destination until the caller has cancelled.
     [Fact]
     public async Task AMoveCancelledAsTheDestinationEndsTheCopyStillEnds()
     {
@@ -424,11 +425,12 @@ public sealed class ServersTests
     }
 
     // R-O15: a move the caller cancels while the destination has all but the
-    // end of the dump leaves nothing there: the destination would put a whole
-    // dump in place once its connection closed, so the last piece is passed
-    // on only after the token is looked at, once the source has given all of
-    // it. The source's last answer to the dump is held on its way back until
-    // the caller has cancelled.
+    // last piece of the dump leaves nothing there: the last piece and the
+    // end are passed on only after the token is looked at, once the source
+    // has given all of it, so neither a server that waits for the end nor
+    // one that put a whole dump in place when its connection closed (up to
+    // 0.1.8) keeps it. The source's last answer to the dump is held on its
+    // way back until the caller has cancelled.
     [Fact]
     public async Task AMoveCancelledBeforeTheDestinationHasTheEndLeavesNothingThere()
     {
@@ -500,10 +502,10 @@ public sealed class ServersTests
         });
     }
 
-    // R-O15: a move whose dump fails once all of its bytes have reached the
-    // destination leaves nothing there: the restore stops before the last
-    // of them. The connection to the source is cut as the Ok that ends the
-    // dump is on its way.
+    // R-O15: a move whose dump fails once all of its bytes have left the
+    // source leaves nothing at the destination: the restore stops before
+    // the last of them and its end. The connection to the source is cut as
+    // the Ok that ends the dump is on its way.
     [Fact]
     public async Task AMoveWhoseDumpFailsAtItsEndLeavesNothingThere()
     {
@@ -535,10 +537,11 @@ public sealed class ServersTests
         });
     }
 
-    // R-O15: the connection to the destination lost once it has every byte
-    // of the dump: the destination puts the database in place all the
-    // same, the source takes writes again, and the error says so. The end
-    // of the restore is held on its way, and the connection cut.
+    // R-O15: the connection to the destination lost once it was asked to
+    // end the restore: the destination may have put the database in place,
+    // the source takes writes again, and the error says what to look at.
+    // The end reaches the destination, which puts the database in place and
+    // answers; its answer is held on the way back, and the connection cut.
     [Fact]
     public async Task AMoveThatLosesTheDestinationAtTheEndSaysWhatToLookAt()
     {
@@ -549,11 +552,19 @@ public sealed class ServersTests
 
             Config there = to.Config();
             byte[] end = Codec.EncodeRequest(new Request.Admin(new AdminRequest.RestoreEnd()), Durations.Millis(there.StatementTimeout));
-            await using var gate = Gate.Holding(there.Port, end);
+            // Set as the end is passed on, before the destination can answer it.
+            bool ended = false;
+            await using var gate = new Gate(
+                there.Port,
+                request: frame =>
+                {
+                    ended |= frame.AsSpan().SequenceEqual(end);
+                    return false;
+                },
+                answer: frame => ended && frame is [1]);
             await using DbClient source = await from.AdminAsync(), destination = await DbClient.ConnectAsync(there with { Port = gate.Port });
             Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop");
-            await UntilAsync(() => gate.Seen.IsCompleted, moving, "it asked the destination to end the restore");
-            await UntilAsync(() => Restoring(to), moving, "the destination began loading it");
+            await UntilAsync(() => gate.Seen.IsCompleted, moving, "the destination answered the end of the restore");
             gate.Cut();
 
             var lost = await CodeAsync(ErrorCode.Connection, () => moving);
@@ -562,13 +573,11 @@ public sealed class ServersTests
             // The source takes writes again.
             await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
             await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
-            // And the destination put its copy in place, as the error warns.
-            while (Restoring(to))
-            {
-                await Task.Delay(10);
-            }
+            // And the destination has its copy, as the error warns.
             await using DbClient direct = await to.AdminAsync();
             Assert.Equal(["shop"], await direct.Admin.ListDatabasesAsync());
+            await using DbClient copy = await DbClient.ConnectAsync(to.Config("shop"));
+            Assert.Equal(1000, (await copy.QueryAsync(Query.Table("events"))).Count);
         });
     }
 

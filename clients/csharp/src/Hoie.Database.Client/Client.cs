@@ -1283,12 +1283,14 @@ public sealed class Admin
     /// and verified.
     /// </summary>
     /// <remarks>
-    /// The server puts a whole dump in place even when the connection closes
-    /// before it is asked to end the restore. So the last bytes of the dump
-    /// are sent only once all of it has been read, and
-    /// <paramref name="cancellationToken"/> is looked at once more before
-    /// they are: a restore cancelled up to then loads nothing. From then on
-    /// it ends as the server answers, whatever the token says.
+    /// The last bytes of the dump, and the request that ends the restore,
+    /// are sent only once all of it has been read and
+    /// <paramref name="cancellationToken"/> has not been cancelled: a
+    /// restore cancelled or cut off before then loads nothing. (A server
+    /// puts the dump in place only when asked to end the restore; one up to
+    /// 0.1.8 also put a whole dump in place when its connection closed,
+    /// which holding back the last bytes keeps from happening.) From then
+    /// on it ends as the server answers, whatever the token says.
     /// </remarks>
     public Task RestoreAsync(ReadOnlyMemory<byte> dump, bool replace = false, CancellationToken cancellationToken = default) =>
         RestoreAsync(One(dump), replace, kept: true, ending: null, cancellationToken);
@@ -1330,9 +1332,9 @@ public sealed class Admin
     /// <summary>
     /// The restore. <paramref name="kept"/>: the memory of a piece is not
     /// used again by whoever gave it, so a piece held back need not be
-    /// copied. <paramref name="ending"/> is set once the last bytes are on
-    /// their way, from when the server may put the dump in place whatever
-    /// becomes of the connection.
+    /// copied. <paramref name="ending"/> is set once the last bytes and the
+    /// end are on their way, from when the server may have put the dump in
+    /// place though no answer comes back.
     /// </summary>
     private async Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace, bool kept, StrongBox<bool>? ending, CancellationToken cancellationToken)
     {
@@ -1416,21 +1418,22 @@ public sealed class Admin
     /// <para>
     /// Two outcomes are neither of those, and each is a
     /// <see cref="ErrorCode.Connection"/> error that says what to look at.
-    /// The connection to the destination is lost once it has been sent the
-    /// last bytes of the dump: it may put the database in place all the
-    /// same, while the source takes writes again. Or the connection to the
+    /// The connection to the destination is lost from when it is sent the
+    /// last bytes of the dump until it answers the end of the restore: it
+    /// may have put the database in place, while the source takes writes
+    /// again. Or the connection to the
     /// source is lost while it is asked to drop the database: whether it did
     /// is not known here, and the copy at the destination is left alone.
     /// </para>
     /// <para>
     /// <paramref name="cancellationToken"/> stops the move, as a failure
-    /// does, until the last bytes of the dump are sent to the destination.
-    /// They are sent only once the source has given all of it, and only if
-    /// the token has not been cancelled by then, since a destination that
-    /// has them puts the database in place even if its connection closes.
-    /// From then on the move ends as if it had not been cancelled: the
-    /// destination is asked to end the restore, and the source to drop the
-    /// database, whatever the token says.
+    /// does, until the last bytes of the dump and the end of the restore
+    /// are sent to the destination. They are sent only once the source has
+    /// given all of it, and only if the token has not been cancelled by
+    /// then: a destination cut off before the end keeps nothing. From then
+    /// on the move ends as if it had not been cancelled, since the
+    /// destination may have the database: the source is asked to drop it,
+    /// whatever the token says.
     /// </para>
     /// </remarks>
     public static async Task<long> MoveDatabaseAsync(Client source, Client destination, string name, CancellationToken cancellationToken = default)
@@ -1486,9 +1489,9 @@ public sealed class Admin
             {
                 try
                 {
-                    // The token stops the restore up to its last bytes, and
-                    // no further: from them on, the destination puts the
-                    // database in place whatever becomes of the connection.
+                    // The token stops the restore up to its last bytes and
+                    // its end, and no further: from them on, the destination
+                    // may have put the database in place.
                     await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, kept: true, ending, cancellationToken).ConfigureAwait(false);
                 }
                 finally
@@ -1519,7 +1522,7 @@ public sealed class Admin
                 }
                 if (ending.Value && e.Code == ErrorCode.Connection)
                 {
-                    // The destination had all of it, and may put it in place.
+                    // The destination was asked to end the restore, and may have.
                     throw new DbException(
                         ErrorCode.Connection,
                         $"database {Quoted(name)} was not moved: the connection to the destination was lost as it was given the end of the copy: {e.Message}. The source keeps it and takes writes again. Look at the destination (`database list`): if it has {Quoted(name)}, now or in a moment, drop it there",

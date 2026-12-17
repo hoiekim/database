@@ -286,7 +286,15 @@ await Client.ConnectAsync("database://shop:secret@database.example.com?tls=on");
 `tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
 `tls=off` beside any of them is an invalid URL; `tls_ca` and `tls_cert`
 are two ways to trust the server, and a URL or a `Tls` takes one of them.
-With `tls_cert` no name is compared, so `tls_name` changes nothing. A client that asks for TLS always verifies the
+With `tls_cert` no name is compared, so `tls_name` changes nothing.
+Files and names are read as the Rust client reads them: only the
+`CERTIFICATE` blocks of a PEM file count (a key beside them is passed
+over); each certificate of `tls_ca` is trusted as the issuer of one in
+the server's chain, so an intermediate authority alone will do, and the
+server's own certificate only if it issued itself; and the name is
+looked for among the certificate's subjectAltName names and addresses
+alone, never its common name, without regard to case, with `*` only as
+a whole leftmost label standing for exactly one. A client that asks for TLS always verifies the
 certificate and the name it is for: there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
@@ -359,18 +367,21 @@ passed to the destination one piece at a time, and it is dropped from
 the source only once the destination has all of it. A move that fails
 leaves it where it was, and nothing at the destination. Two exceptions
 each throw a `Connection` error that says what to look at: the
-connection to the destination lost once it was sent the last bytes of
-the dump (the destination may put the database in place all the same,
-while the source takes writes again), and the connection to the source
-lost as it is asked to drop the database (whether it did is not known).
-Its `CancellationToken` stops it, as a failure does, until the last
-bytes of the dump are sent to the destination: they are sent only once
-the source has given all of it, and only if the token has not been
-cancelled by then, since a server that has them puts the database in
-place even if its connection closes. From then on the move ends as if
-it had not been cancelled. A restore takes its token the same way: one
-cancelled before the last bytes are sent loads nothing, and from then on
-it ends as the server answers. `HoldAsync(name)`
+connection to the destination lost from when it is sent the last bytes
+of the dump until it answers the end of the restore (the destination may
+have put the database in place, while the source takes writes again),
+and the connection to the source lost as it is asked to drop the database
+(whether it did is not known). Its `CancellationToken` stops it, as a
+failure does, until the last bytes of the dump and the end of the
+restore are sent to the destination: they are sent only once the source
+has given all of it, and only if the token has not been cancelled by
+then. A server cut off before the end keeps nothing (and a server up to
+0.1.8, which put a whole dump in place when its connection closed, is
+never sent the whole dump before then). From then on the move ends as
+if it had not been cancelled. A restore takes its token the same way:
+one cancelled or cut off before its last bytes and its end are sent
+loads nothing, and from then on it ends as the server answers.
+`HoldAsync(name)`
 is its first step by itself: it returns a `Held`, and the database
 takes writes again when that is released or disposed. In a cluster, `AttachAsync(name, force)` and
 `DetachAsync(name)` ask a server to have a database or to let it go.
@@ -457,7 +468,9 @@ dotnet test
   then), and a cluster's attach and detach.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role. `Server.cs` starts each server on a port of its own. The
+  `protocol/fixtures/tls` (an intermediate authority, a certificate
+  named only by its common name, a partial wildcard), and connecting as
+  a role. `Server.cs` starts each server on a port of its own. The
   server is `target/debug/database`, or the file `DATABASE_BIN` names;
   without the first these tests are skipped, and they fail if
   `DATABASE_BIN` names a file that is not there. With

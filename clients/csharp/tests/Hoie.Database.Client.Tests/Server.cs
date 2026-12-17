@@ -195,13 +195,14 @@ internal sealed class Server
 
     /// <summary>
     /// Over TLS, verified against the fixtures' authority, if the server
-    /// serves it; <paramref name="tls"/> says otherwise, and
+    /// serves it (or as exactly the certificate it was given instead of
+    /// server.pem); <paramref name="tls"/> says otherwise, and
     /// <see cref="NoTls"/> is in the clear.
     /// </summary>
     public Config Config(string database = "", string password = Password, Tls? tls = null) =>
         new Config("127.0.0.1", Port, database, database == "" ? AdminPassword : password)
         {
-            Tls = ReferenceEquals(tls, NoTls) ? null : tls ?? (_tls == TlsMode.None ? null : new Tls(Fixture("ca.pem"))),
+            Tls = ReferenceEquals(tls, NoTls) ? null : tls ?? (_tls == TlsMode.None ? null : _environment.TryGetValue("DATABASE_TLS_CERT", out string? certificate) ? new Tls(Cert: certificate) : new Tls(Fixture("ca.pem"))),
         };
 
     /// <summary>Given to <see cref="Config"/> for a connection in the clear to a server that serves TLS.</summary>

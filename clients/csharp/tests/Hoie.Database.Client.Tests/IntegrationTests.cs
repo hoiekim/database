@@ -11,6 +11,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -1423,6 +1424,93 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         // A file of authorities and a certificate are two ways to trust; the
         // client takes one.
         await Check.CodeAsync(ErrorCode.InvalidRequest, () => DbClient.ConnectAsync(Required.Config("test") with { Tls = new Tls(Server.Fixture("ca.pem"), Cert: Server.Fixture("server.pem")) }));
+
+        // A file may hold a key beside the certificate: only the certificate is read.
+        string combined = Path.Combine(Path.GetTempPath(), $"database-csharp-combined-{Guid.NewGuid():N}.pem");
+        await File.WriteAllTextAsync(combined, await File.ReadAllTextAsync(Server.Fixture("server.key")) + await File.ReadAllTextAsync(Server.Fixture("server.pem")));
+        try
+        {
+            DbClient withKey = await _servers.ConnectAsync(Url(Required, "localhost", $"tls_cert={Uri.EscapeDataString(combined)}"));
+            await withKey.PingAsync();
+        }
+        finally
+        {
+            File.Delete(combined);
+        }
+    }
+
+    // R-O12: the authorities of tls_ca and the names a certificate is for
+    // are read as the Rust client reads them. The certificates are issued
+    // by intermediate-ca.pem, itself issued by chain-ca.pem, and each
+    // server sends its own and the intermediate's.
+    [Fact]
+    public async Task AuthoritiesAndNamesAreReadAsTheRustClientReadsThem()
+    {
+        string path = ServerFixture.NeedServer();
+        Task<Server> Serving(string certificate) => Server.StartAsync(
+            path,
+            _ => new Dictionary<string, string>
+            {
+                ["DATABASE_TLS_CERT"] = Server.Fixture($"{certificate}.pem"),
+                ["DATABASE_TLS_KEY"] = Server.Fixture($"{certificate}.key"),
+            },
+            TlsMode.Required);
+        Server[] servers = await Task.WhenAll(Serving("intermediate"), Serving("common-name"), Serving("partial-wildcard"));
+        (Server chained, Server commonName, Server partial) = (servers[0], servers[1], servers[2]);
+        string leaf = Path.Combine(Path.GetTempPath(), $"database-csharp-leaf-{Guid.NewGuid():N}.pem");
+        try
+        {
+            async Task ServedAsync(Server server, Tls tls)
+            {
+                await using DbClient db = await DbClient.ConnectAsync(server.Config(tls: tls));
+                await db.PingAsync();
+            }
+            async Task RefusedAsync(Server server, Tls tls)
+            {
+                var refused = await Check.CodeAsync(ErrorCode.Connection, () => DbClient.ConnectAsync(server.Config(tls: tls)));
+                Assert.Matches($"the TLS handshake with the database at 127\\.0\\.0\\.1:{server.Port} failed: .", refused.Message);
+            }
+
+            // An intermediate authority is one to trust by itself, without
+            // the root above it; the root is one too.
+            foreach (string authority in new[] { "intermediate-ca.pem", "chain-ca.pem" })
+            {
+                foreach (string name in new[] { "database.test", "127.0.0.1", "LocalHost" })
+                {
+                    await ServedAsync(chained, new Tls(Server.Fixture(authority), name));
+                }
+            }
+            await RefusedAsync(chained, new Tls(Server.Fixture("ca.pem")));
+            // The server's own certificate is no authority, the intermediate
+            // it sends above it being in no file, nor is it where it is the
+            // only certificate the server sends.
+            string text = await File.ReadAllTextAsync(Server.Fixture("intermediate.pem"));
+            const string end = "-----END CERTIFICATE-----";
+            await File.WriteAllTextAsync(leaf, text[..(text.IndexOf(end, StringComparison.Ordinal) + end.Length)] + "\n");
+            var alone = new X509Certificate2Collection();
+            alone.ImportFromPemFile(leaf);
+            Assert.Equal(new X509Certificate2(Server.Fixture("intermediate.pem")).RawData, Assert.Single(alone).RawData);
+            await RefusedAsync(chained, new Tls(leaf, "database.test"));
+            await RefusedAsync(Required, new Tls(Server.Fixture("server.pem"), "database.test"));
+
+            // A certificate whose subject's common name is the name, with no
+            // names of its own, is for nothing.
+            await RefusedAsync(commonName, new Tls(Server.Fixture("chain-ca.pem"), "database.test"));
+            // Exactly that certificate is still the server's.
+            await ServedAsync(commonName, new Tls(Cert: Server.Fixture("common-name.pem"), Name: "database.test"));
+
+            // A wildcard is the whole leftmost label or nothing:
+            // d*.example.test is for no name.
+            foreach (string name in new[] { "database.example.test", "d.example.test" })
+            {
+                await RefusedAsync(partial, new Tls(Server.Fixture("chain-ca.pem"), name));
+            }
+        }
+        finally
+        {
+            File.Delete(leaf);
+            await Task.WhenAll(servers.Select(server => server.StopAsync()));
+        }
     }
 
     // R-O12: a client told to use TLS never talks in the clear instead.
@@ -1460,5 +1548,93 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         Assert.True(refused is AuthenticationException or IOException, refused?.ToString() ?? "the handshake succeeded");
         // The same peer without the limit is served: it was the version.
         Assert.Equal(SslProtocols.Tls13, await HandshakeAsync(SslProtocols.Tls13));
+    }
+}
+
+/// <summary>How a certificate's names and a chain to the authorities of tls_ca are read, without a server.</summary>
+public sealed class TlsReadingTests
+{
+    // The names of webpki's own table that a server's certificate can
+    // carry: presented, asked for, and whether the one is for the other.
+    [Theory]
+    [InlineData("example.com", "example.com", true)]
+    [InlineData("Example.COM", "eXample.com", true)]
+    [InlineData("example.com", "example.com.", true)]
+    [InlineData("example.com", "www.example.com", false)]
+    [InlineData("*.example.com", "www.example.com", true)]
+    [InlineData("*.Example.Com", "WWW.example.com", true)]
+    [InlineData("*.example.com", "example.com", false)]
+    [InlineData("*.example.com", "a.b.example.com", false)]
+    [InlineData("*.example.com", ".example.com", false)]
+    [InlineData("*.com", "example.com", false)]
+    [InlineData("d*.example.com", "d.example.com", false)]
+    [InlineData("d*.example.com", "db.example.com", false)]
+    [InlineData("d*.example.com", "d*.example.com", false)]
+    [InlineData("*d.example.com", "d.example.com", false)]
+    [InlineData("w.*.example.com", "w.x.example.com", false)]
+    [InlineData("**.example.com", "x.example.com", false)]
+    [InlineData("example.com.", "example.com", false)]
+    [InlineData("1.2.3.4", "1.2.3.4", false)]
+    [InlineData("-a.example.com", "-a.example.com", false)]
+    [InlineData("under_score.example.com", "under_score.example.com", true)]
+    public void ANameIsForTheNameAskedForAsWebpkiReadsIt(string presented, string reference, bool matches) =>
+        Assert.Equal(matches, CertificateNames.Matches(presented, reference));
+
+    [Fact]
+    public void AnAddressIsReadAsTheRustClientReadsOne()
+    {
+        Assert.Equal(System.Net.IPAddress.Loopback, CertificateNames.Address("127.0.0.1"));
+        Assert.Equal(System.Net.IPAddress.IPv6Loopback, CertificateNames.Address("::1"));
+        foreach (string name in new[] { "1", "127.1", "01.2.3.4", "1.2.3.256", "database.test", "1.2.3.4.5", "fe80::1%2" })
+        {
+            Assert.Null(CertificateNames.Address(name));
+        }
+    }
+
+    // A chain that the system calls partial at an authority of the file
+    // is taken only if that is its one fault: one also out of date is not.
+    [Fact]
+    public void APartialChainWithAnotherFaultIsRefused()
+    {
+        using ECDsa rootKey = ECDsa.Create(ECCurve.NamedCurves.nistP256), middleKey = ECDsa.Create(ECCurve.NamedCurves.nistP256), leafKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        CertificateRequest Authority(string name, ECDsa key)
+        {
+            var request = new CertificateRequest(name, key, HashAlgorithmName.SHA256);
+            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+            request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign, true));
+            request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
+            return request;
+        }
+        using X509Certificate2 root = Authority("CN=root", rootKey).CreateSelfSigned(now.AddDays(-2), now.AddDays(30));
+        using X509Certificate2 middle = Authority("CN=middle", middleKey).Create(root, now.AddDays(-1), now.AddDays(20), [1]);
+        X509Certificate2 Leaf(DateTimeOffset until)
+        {
+            var request = new CertificateRequest("CN=leaf", leafKey, HashAlgorithmName.SHA256);
+            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, true));
+            return request.Create(middle.SubjectName, X509SignatureGenerator.CreateForECDsa(middleKey), now.AddDays(-1).AddHours(-1), until, [2, (byte)until.Day]);
+        }
+        string file = Path.Combine(Path.GetTempPath(), $"database-csharp-middle-{Guid.NewGuid():N}.pem");
+        File.WriteAllText(file, middle.ExportCertificatePem() + "\n");
+        try
+        {
+            var context = new TlsContext(new Tls(file));
+            (bool, X509ChainStatusFlags) Verified(X509Certificate2 leaf)
+            {
+                using var chain = new X509Chain { ChainPolicy = context.Options("leaf").CertificateChainPolicy! };
+                bool built = chain.Build(leaf);
+                var errors = built ? SslPolicyErrors.None : SslPolicyErrors.RemoteCertificateChainErrors;
+                return (context.Trusted(chain, errors), chain.ChainStatus.Aggregate(X509ChainStatusFlags.NoError, (all, status) => all | status.Status));
+            }
+            using X509Certificate2 current = Leaf(now.AddDays(10)), expired = Leaf(now.AddHours(-1));
+            Assert.Equal((true, X509ChainStatusFlags.PartialChain), Verified(current));
+            (bool trusted, X509ChainStatusFlags faults) = Verified(expired);
+            Assert.True(faults.HasFlag(X509ChainStatusFlags.PartialChain) && faults.HasFlag(X509ChainStatusFlags.NotTimeValid), faults.ToString());
+            Assert.False(trusted);
+        }
+        finally
+        {
+            File.Delete(file);
+        }
     }
 }
