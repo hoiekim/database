@@ -13,8 +13,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.HexFormat;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 
 /** What a certificate is taken for, as webpki (the Rust client's verifier) takes it. */
 class VerifierTest {
@@ -176,6 +178,29 @@ class VerifierTest {
                 () -> Verifier.addressWithin(new byte[4], new byte[] {0, 0, 0, 0, (byte) 0xf0, 0x0f, 0, 0}));
         assertThrows(CertificateException.class, () -> Verifier.addressWithin(new byte[4], new byte[6]));
         assertTrue(Verifier.addressWithin(new byte[4], new byte[8]));
+    }
+
+    // webpki refuses a chain in which any certificate, the trusted authority
+    // included, has a key it distrusts (eMudhra's G3 authorities: this is
+    // rustls-webpki 0.103.17's data/distrusted/EMDVTLSCAG3B.spki.der).
+    // Nobody holds one, so a certificate is given one without signing it.
+    @Test
+    void aDistrustedKeyIsRefusedWhereverItStands() throws Exception {
+        String distrusted = "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc20"
+                + "38ec1e4f0e3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d"
+                + "44f91e15606b63ccedab468";
+        X509Certificate own = fixture("server.pem");
+        X509Certificate given = (X509Certificate) CertificateFactory.getInstance("X.509")
+                .generateCertificate(new ByteArrayInputStream(Pki.withKey(own.getEncoded(), HexFormat.of().parseHex(distrusted))));
+        assertEquals("EC", given.getPublicKey().getAlgorithm());
+        // The server's certificate and every one below the authority are asked; the authority's key is asked.
+        for (Executable check : List.<Executable>of(() -> Verifier.asked(given, "it"), () -> Verifier.key(given, "it"))) {
+            CertificateException refused = assertThrows(CertificateException.class, check);
+            assertEquals("it has a key the Rust client distrusts (one of eMudhra's G3 authorities)", refused.getMessage());
+        }
+        // The certificate as it was is taken.
+        Verifier.asked(own, "it");
+        Verifier.key(own, "it");
     }
 
     // A name no certificate can be for is quoted in the message as Rust's

@@ -9,7 +9,9 @@ import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.stream.Stream;
 
@@ -176,6 +178,91 @@ final class Pki implements AutoCloseable {
             }
             throw new IOException(e);
         }
+    }
+
+    /**
+     * {@code original} with this subjectPublicKeyInfo in place of its own,
+     * signed again by {@code issuer} (an EC authority, which signed the
+     * original), with the original's key: a certificate whose key openssl
+     * would not write, as the same key written otherwise.
+     */
+    Cert resigned(Cert original, byte[] info, Cert issuer) throws IOException {
+        try {
+            byte[] der = withKey(original.certificate().getEncoded(), info);
+            int[] whole = at(der, 0);
+            int[] tbs = at(der, whole[1]);
+            int[] algorithm = at(der, tbs[2]);
+            String pem = Files.readString(Path.of(issuer.key())).replaceAll("-----[A-Z ]+-----|\\s", "");
+            java.security.Signature signer = java.security.Signature.getInstance("SHA256withECDSA");
+            signer.initSign(java.security.KeyFactory.getInstance("EC")
+                    .generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(java.util.Base64.getDecoder().decode(pem))));
+            signer.update(der, tbs[0], tbs[2] - tbs[0]);
+            byte[] signed = der(0x30, Arrays.copyOfRange(der, tbs[0], algorithm[2]), der(0x03, new byte[] {0}, signer.sign()));
+            Path file = dir.resolve("c" + made[0]++ + ".pem");
+            String base64 = java.util.Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(signed);
+            Files.writeString(file, "-----BEGIN CERTIFICATE-----\n" + base64 + "\n-----END CERTIFICATE-----\n");
+            X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(new ByteArrayInputStream(signed));
+            return new Cert(file.toString(), original.key(), certificate);
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IOException(e);
+        }
+    }
+
+    /** A certificate's DER with this subjectPublicKeyInfo in place of its own, its signature as it was. */
+    static byte[] withKey(byte[] der, byte[] info) {
+        int[] whole = at(der, 0);
+        int[] tbs = at(der, whole[1]);
+        int i = tbs[1];
+        if ((der[i] & 0xff) == 0xa0) {
+            i = at(der, i)[2];
+        }
+        // serialNumber, signature, issuer, validity, subject
+        for (int n = 0; n < 5; n++) {
+            i = at(der, i)[2];
+        }
+        int[] key = at(der, i);
+        byte[] body = concat(Arrays.copyOfRange(der, tbs[1], key[0]), info, Arrays.copyOfRange(der, key[2], tbs[2]));
+        return der(0x30, der(0x30, body), Arrays.copyOfRange(der, tbs[2], whole[2]));
+    }
+
+    /** An RSA certificate's subjectPublicKeyInfo, its exponent written with a needless leading 0x00. */
+    static byte[] needlessZero(X509Certificate certificate) {
+        java.security.interfaces.RSAPublicKey key = (java.security.interfaces.RSAPublicKey) certificate.getPublicKey();
+        byte[] exponent = key.getPublicExponent().toByteArray();
+        byte[] rsa = der(0x30, der(0x02, key.getModulus().toByteArray()), der(0x02, new byte[] {0}, exponent));
+        return der(0x30, HexFormat.of().parseHex("300d06092a864886f70d0101010500"), der(0x03, new byte[] {0}, rsa));
+    }
+
+    /** The DER element at {@code i}: where its tag, its content and its end are. */
+    private static int[] at(byte[] der, int i) {
+        int length = der[i + 1] & 0xff;
+        int start = i + 2;
+        if (length >= 0x80) {
+            int count = length & 0x7f;
+            length = 0;
+            for (int n = 0; n < count; n++) {
+                length = (length << 8) | (der[start++] & 0xff);
+            }
+        }
+        return new int[] {i, start, start + length};
+    }
+
+    /** A DER element of this tag around these contents. */
+    static byte[] der(int tag, byte[]... contents) {
+        byte[] content = concat(contents);
+        int n = content.length;
+        byte[] length = n < 0x80 ? new byte[] {(byte) n}
+                : n < 0x100 ? new byte[] {(byte) 0x81, (byte) n} : new byte[] {(byte) 0x82, (byte) (n >> 8), (byte) n};
+        return concat(new byte[] {(byte) tag}, length, content);
+    }
+
+    private static byte[] concat(byte[]... parts) {
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        for (byte[] part : parts) {
+            out.writeBytes(part);
+        }
+        return out.toByteArray();
     }
 
     /** A file of these certificates' PEM text, one after the other: a chain to serve, or a file of authorities. */

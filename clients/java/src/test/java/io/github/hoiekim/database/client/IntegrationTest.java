@@ -1885,6 +1885,11 @@ class IntegrationTest {
             Pki.Cert exponent3 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:3").root("/CN=Exponent3");
             Pki.Cert exponent2to33plus1 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:8589934593").root("/CN=Exponent");
             Pki.Cert rsa8200 = pki.key("RSA", "rsa_keygen_bits:8200").root("/CN=RSA8200");
+            // 14: an RSA intermediate signed again by the root as it was, and
+            // with its exponent (65537) written with a needless leading 0x00.
+            Pki.Cert rsaBelow = rsa.authority("/CN=Intermediate", root);
+            Pki.Cert resigned = pki.resigned(rsaBelow, rsaBelow.certificate().getPublicKey().getEncoded(), root);
+            Pki.Cert needlessZero = pki.resigned(rsaBelow, Pki.needlessZero(rsaBelow.certificate()), root);
             // 12: at most six authorities between the trusted one and the server's certificate.
             List<Pki.Cert> between = new java.util.ArrayList<>();
             for (Pki.Cert above = root; between.size() < 7;) {
@@ -1948,6 +1953,11 @@ class IntegrationTest {
                     new Chain("RSA exponent 2^33+1 authority", exponent2to33plus1, List.of(pki.signed("-sha256")
                             .server("/CN=leaf", exponent2to33plus1)), "exponent 8589934593"),
                     new Chain("RSA 8200 authority", rsa8200, List.of(pki.signed("-sha256").server("/CN=leaf", rsa8200)), "8200 bits"),
+                    // 14: integers as ring reads them (the JVM reads this one as 65537).
+                    new Chain("RSA intermediate signed again", root, List.of(pki.signed("-sha256").server("/CN=leaf", resigned), resigned),
+                            null),
+                    new Chain("RSA exponent with a needless 0x00, intermediate", root, List.of(pki.signed("-sha256")
+                            .server("/CN=leaf", needlessZero), needlessZero), "exponent as no DER INTEGER"),
                     // 12: path length.
                     new Chain("six intermediates", root, concat(belowSix, six), null),
                     // Out of order, the JVM builds the path itself, where it would count five at most.
