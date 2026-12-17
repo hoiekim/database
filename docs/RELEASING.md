@@ -225,8 +225,9 @@ there, `embedded-c-publish` uploads only the archives its release lacks
   publisher in the package's settings: GitHub Actions, repository
   `hoiekim/database`, workflow `publish.yml` (the file name alone), and
   the environment its publish job names (`crates-io` or `npm`). Compare it
-  field by field with a package that already works: a mismatch fails as
-  quietly as a missing one.
+  field by field with a package that already works: in `rust-publish` a
+  mismatch fails as quietly as a missing one, since the job falls back to
+  its token, and in an npm job either fails the job.
 - **npm** shows a new trusted publisher as "pending validation" until a
   publish goes through it, and one not validated within 48 hours of its
   creation expires. Release within 48 hours of adding one, and check
