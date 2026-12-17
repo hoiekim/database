@@ -141,8 +141,8 @@ struct ServerOptions {
     /// certificate, and connections in the clear only where TLS is
     /// optional.
     var tls: String? = nil
-    /// The fixtures' certificate the server serves TLS with: `<name>.pem`
-    /// and its key `<name>.key`.
+    /// The certificate the server serves TLS with: `<name>.pem` and its
+    /// key `<name>.key`, of the fixtures, or where `name` is a path, there.
     var certificate = "server"
     /// The server listens on a Unix domain socket too (`socketPath`).
     var socket = false
@@ -152,6 +152,12 @@ struct ServerOptions {
     /// archive are in its directory. Only a server built with `cluster`
     /// starts so.
     var cluster = false
+
+    /// The file of the certificate's, or of its key with `key`.
+    func certificateFile(key: Bool = false) -> String {
+        let file = "\(certificate).\(key ? "key" : "pem")"
+        return certificate.hasPrefix("/") ? file : tlsFixture(file)
+    }
 }
 
 final class Server: Backend {
@@ -192,8 +198,8 @@ final class Server: Backend {
         environment["DATABASE_DATA"] = directory.appendingPathComponent("data").path
         environment["DATABASE_LISTEN"] = "127.0.0.1:\(port)"
         if let tls = tls {
-            environment["DATABASE_TLS_CERT"] = tlsFixture("\(options.certificate).pem")
-            environment["DATABASE_TLS_KEY"] = tlsFixture("\(options.certificate).key")
+            environment["DATABASE_TLS_CERT"] = options.certificateFile()
+            environment["DATABASE_TLS_KEY"] = options.certificateFile(key: true)
             environment["DATABASE_TLS"] = tls
         }
         if options.socket {
@@ -265,7 +271,7 @@ final class Server: Backend {
     /// for being exactly the one it serves.
     func tlsConfig(_ database: String = "", password: String = testPassword) -> Config {
         var config = self.config(database, password: password)
-        config.tls = options.certificate == "server" ? Tls.authority(tlsFixture("ca.pem")) : Tls.certificate(tlsFixture("\(options.certificate).pem"))
+        config.tls = options.certificate == "server" ? Tls.authority(tlsFixture("ca.pem")) : Tls.certificate(options.certificateFile())
         return config
     }
 

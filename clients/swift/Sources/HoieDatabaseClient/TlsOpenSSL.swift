@@ -26,6 +26,14 @@ private func openSSLErrors() -> String {
     return reasons.joined(separator: "; ")
 }
 
+/// Whether the certificate `der` is signed by its own key, as OpenSSL
+/// checks a signature.
+func signedByItsOwnKey(_ der: [UInt8]) -> Bool {
+    return der.withUnsafeBufferPointer { buffer in
+        hoie_signs_itself(buffer.baseAddress, buffer.count) == 1
+    }
+}
+
 /// A connection under TLS, over a socket.
 final class OpenSSLStream: ByteStream {
     private let socket: Socket
@@ -114,7 +122,8 @@ final class OpenSSLStream: ByteStream {
         }
         try handshake(address: address, deadline: deadline)
         // OpenSSL, trusting each certificate of the file as itself, also
-        // takes the server's own for an authority when the file holds it.
+        // takes the server's own for an authority when the file holds it,
+        // whatever key signed it and whatever names it constrains.
         if case .authority = tls.trust, !endsAtAnAuthority(verifiedChain(), authorities) {
             throw tlsHandshakeError(address, notIssuedByTheFile)
         }

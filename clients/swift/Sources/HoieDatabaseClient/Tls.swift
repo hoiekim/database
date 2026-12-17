@@ -185,6 +185,7 @@ private func derSequence(_ bytes: ArraySlice<UInt8>) -> [DerElement]? {
 private let subjectAltNameId: [UInt8] = [0x55, 0x1d, 0x11]
 private let extendedKeyUsageId: [UInt8] = [0x55, 0x1d, 0x25]
 private let serverAuthId: [UInt8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+private let nameConstraintsId: [UInt8] = [0x55, 0x1d, 0x1e]
 
 /// The extensions of a certificate, each as its identifier and the
 /// contents of its value; nil if the certificate cannot be read.
@@ -212,6 +213,42 @@ private func certificateExtensions(_ der: [UInt8]) -> [(id: ArraySlice<UInt8>, v
     return found
 }
 
+/// Whether a certificate with `extensions` may serve TLS by what it says
+/// it may be used for, as the Rust client reads it: it says nothing of
+/// that, or it lists serving TLS among its uses (a list of none, or of
+/// any use alone, does not); nil if that cannot be read.
+private func mayServeTls(_ extensions: [(id: ArraySlice<UInt8>, value: ArraySlice<UInt8>)]) -> Bool? {
+    guard let usage = extensions.first(where: { $0.id.elementsEqual(extendedKeyUsageId) }) else {
+        return true
+    }
+    guard let purposes = derSequence(usage.value) else {
+        return nil
+    }
+    return purposes.contains(where: { $0.tag == 0x06 && $0.content.elementsEqual(serverAuthId) })
+}
+
+/// Why a chain verified to the authorities of `tls_ca` (each certificate
+/// as DER, the server's first, the authority of the file it ends at
+/// last) is refused for what an authority between those two may be used
+/// for, or nil: each that says what it may be used for must list serving
+/// TLS, as the Rust client reads them. The server's own is read by
+/// `certificateRefusal`; the file's own, as by the Rust client, is not
+/// read.
+func authoritiesRefusal(_ chain: [[UInt8]]) -> String? {
+    guard chain.count > 2 else {
+        return nil
+    }
+    for der in chain[1..<(chain.count - 1)] {
+        guard let extensions = certificateExtensions(der), let usable = mayServeTls(extensions) else {
+            return "an authority the server's certificate was issued by cannot be read"
+        }
+        if !usable {
+            return "an authority the server's certificate was issued by is not one for serving TLS"
+        }
+    }
+    return nil
+}
+
 /// Whether the DNS name `pattern` of a certificate covers `name`, both
 /// already in lower case: the same name, or `*.` and a name of at least
 /// two labels standing for the leftmost label of `name`.
@@ -237,16 +274,11 @@ private func dnsNameCovers(_ pattern: String, _ name: String) -> Bool {
 /// checked apart.
 func certificateRefusal(_ der: [UInt8], name: String) -> String? {
     let unreadable = "the server's certificate cannot be read"
-    guard let extensions = certificateExtensions(der) else {
+    guard let extensions = certificateExtensions(der), let usable = mayServeTls(extensions) else {
         return unreadable
     }
-    if let usage = extensions.first(where: { $0.id.elementsEqual(extendedKeyUsageId) }) {
-        guard let purposes = derSequence(usage.value) else {
-            return unreadable
-        }
-        if !purposes.contains(where: { $0.tag == 0x06 && $0.content.elementsEqual(serverAuthId) }) {
-            return "the server's certificate is not one for serving TLS"
-        }
+    if !usable {
+        return "the server's certificate is not one for serving TLS"
     }
     var names: [DerElement] = []
     if let alternative = extensions.first(where: { $0.id.elementsEqual(subjectAltNameId) }) {
@@ -278,15 +310,114 @@ let notIssuedByTheFile = "the server's certificate was refused: no authority of 
 /// `tls_ca` (each certificate as DER, the server's first) ends as the
 /// Rust client's chains do: at a certificate of the file that issued the
 /// one below it, or at the server's own where the file holds it and it
-/// names itself as its issuer. The system's TLS, trusting each
-/// certificate of the file as itself, also ends a chain at the server's
-/// certificate when the file holds it though an authority issued it, and
-/// that vouches for nothing.
+/// issued itself. The system's TLS, trusting each certificate of the file
+/// as itself, also ends a chain at the server's certificate when the file
+/// holds it though another key signed it, and that vouches for nothing.
+/// Nor does it hold the server's certificate to the names its own
+/// constraints permit, as the Rust client does where that certificate is
+/// its own authority: one that carries constraints on names is refused
+/// so.
 func endsAtAnAuthority(_ chain: [[UInt8]], _ authorities: [[UInt8]]) -> Bool {
     guard let end = chain.last, authorities.contains(end) else {
         return false
     }
-    return chain.count > 1 || namesItselfAsIssuer(end)
+    return chain.count > 1 || (issuedItself(end) && carriesNoNameConstraints(end))
+}
+
+/// Whether the certificate `der` issued itself, as the Rust client takes
+/// a certificate of `tls_ca` to: it names itself as its issuer, and its
+/// own key signed it.
+func issuedItself(_ der: [UInt8]) -> Bool {
+    return namesItselfAsIssuer(der) && signedByItsOwnKey(der)
+}
+
+/// Whether the certificate `der` can be read and has no extension of
+/// constraints on names.
+func carriesNoNameConstraints(_ der: [UInt8]) -> Bool {
+    guard let extensions = certificateExtensions(der) else {
+        return false
+    }
+    return !extensions.contains { $0.id.elementsEqual(nameConstraintsId) }
+}
+
+#if !canImport(Network) && !canImport(CHoieOpenSSL)
+/// With no TLS on this system, no signature is checked.
+func signedByItsOwnKey(_ der: [UInt8]) -> Bool {
+    return false
+}
+#endif
+
+/// The algorithms of the signatures this client checks itself, on macOS:
+/// ECDSA and RSA (PKCS #1 v1.5), with SHA-256, SHA-384 or SHA-512.
+enum SignatureAlgorithm: Equatable {
+    case ecdsaSha256, ecdsaSha384, ecdsaSha512
+    case rsaSha256, rsaSha384, rsaSha512
+}
+
+/// The algorithm of the identifier (an AlgorithmIdentifier's contents),
+/// nil if it is none of `SignatureAlgorithm`'s or has parameters it
+/// should not.
+private func signatureAlgorithm(_ identifier: ArraySlice<UInt8>) -> SignatureAlgorithm? {
+    guard let parts = derElements(identifier), let oid = parts.first, oid.tag == 0x06 else {
+        return nil
+    }
+    let id = Array(oid.content)
+    // ecdsa-with-SHA256, -SHA384, -SHA512: 1.2.840.10045.4.3.2 to .4,
+    // with no parameters.
+    let ecdsa: [UInt8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03]
+    if id.count == 8 && id.starts(with: ecdsa) && parts.count == 1 {
+        switch id[7] {
+        case 2:
+            return .ecdsaSha256
+        case 3:
+            return .ecdsaSha384
+        case 4:
+            return .ecdsaSha512
+        default:
+            return nil
+        }
+    }
+    // sha256WithRSAEncryption, sha384-, sha512-: 1.2.840.113549.1.1.11 to
+    // .13, with parameters of NULL or none.
+    let rsa: [UInt8] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+    let noParameters = parts.count == 1 || (parts.count == 2 && parts[1].tag == 0x05 && parts[1].content.isEmpty)
+    if id.count == 9 && id.starts(with: rsa) && noParameters {
+        switch id[8] {
+        case 11:
+            return .rsaSha256
+        case 12:
+            return .rsaSha384
+        case 13:
+            return .rsaSha512
+        default:
+            return nil
+        }
+    }
+    return nil
+}
+
+/// The parts of the certificate `der` that its signature is checked by:
+/// what is signed, whole as DER (its tag and length too); the algorithm,
+/// nil where it is none of `SignatureAlgorithm`'s; and the signature's
+/// bytes. Nil if the certificate cannot be read, or names one algorithm
+/// inside what is signed and another outside it.
+func signedParts(_ der: [UInt8]) -> (signed: ArraySlice<UInt8>, algorithm: SignatureAlgorithm?, signature: ArraySlice<UInt8>)? {
+    guard let outer = derElements(der[...]), outer.count == 1, outer[0].tag == 0x30,
+          let parts = derElements(outer[0].content), parts.count == 3,
+          parts[0].tag == 0x30, parts[1].tag == 0x30, parts[2].tag == 0x03,
+          parts[2].content.first == 0, let fields = derElements(parts[0].content) else {
+        return nil
+    }
+    // Inside: the version, [0], is optional; then the serial number and
+    // the algorithm again.
+    let inside = fields.first?.tag == 0xa0 ? Array(fields.dropFirst()) : fields
+    guard inside.count >= 2, inside[1].tag == 0x30, inside[1].content.elementsEqual(parts[1].content) else {
+        return nil
+    }
+    // The elements are slices of `der`, at its own indices: what is
+    // signed starts where the certificate's contents do.
+    let signed = der[outer[0].content.startIndex..<parts[0].content.endIndex]
+    return (signed: signed, algorithm: signatureAlgorithm(parts[1].content), signature: parts[2].content.dropFirst())
 }
 
 /// Whether the certificate `der` names itself as its issuer: its issuer

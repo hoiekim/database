@@ -54,13 +54,13 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
         _ = SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, name as CFString))
     } else {
         // The server's own certificate, where the file holds it, is no
-        // authority unless it names itself as its issuer: left among the
-        // anchors, the system's TLS may end the chain at it rather than
-        // at the authority of the file above it, and that chain is
-        // refused below, where the Rust client takes the longer one.
+        // authority unless it issued itself: left among the anchors, the
+        // system's TLS may end the chain at it rather than at the
+        // authority of the file above it, and that chain is refused
+        // below, where the Rust client takes the longer one.
         let authorities = anchors.filter { anchor in
             let der = SecCertificateCopyData(anchor) as Data
-            return der != shown || namesItselfAsIssuer([UInt8](der))
+            return der != shown || issuedItself([UInt8](der))
         }
         if authorities.isEmpty {
             return notIssuedByTheFile
@@ -91,7 +91,46 @@ private func refusal(_ trust: SecTrust, name: String, anchors: [SecCertificate],
     if !endsAtAnAuthority(chain, anchors.map { [UInt8](SecCertificateCopyData($0) as Data) }) {
         return notIssuedByTheFile
     }
+    // The system's policy for X.509 alone asks no authority what it may
+    // be used for.
+    if let why = authoritiesRefusal(chain) {
+        return "the server's certificate was refused: \(why)"
+    }
     return certificateRefusal([UInt8](shown), name: name)
+}
+
+/// The algorithm of the Security framework that checks a signature of
+/// `algorithm`.
+private func secKeyAlgorithm(_ algorithm: SignatureAlgorithm) -> SecKeyAlgorithm {
+    switch algorithm {
+    case .ecdsaSha256:
+        return .ecdsaSignatureMessageX962SHA256
+    case .ecdsaSha384:
+        return .ecdsaSignatureMessageX962SHA384
+    case .ecdsaSha512:
+        return .ecdsaSignatureMessageX962SHA512
+    case .rsaSha256:
+        return .rsaSignatureMessagePKCS1v15SHA256
+    case .rsaSha384:
+        return .rsaSignatureMessagePKCS1v15SHA384
+    case .rsaSha512:
+        return .rsaSignatureMessagePKCS1v15SHA512
+    }
+}
+
+/// Whether the certificate `der` is signed by its own key. The system's
+/// TLS, trusting each certificate of `tls_ca` as itself, does not check
+/// that signature, so it is checked here: with ECDSA or RSA (PKCS #1
+/// v1.5) and SHA-256, SHA-384 or SHA-512. A certificate signed any other
+/// way is taken as not signed by its key, refused rather than trusted.
+func signedByItsOwnKey(_ der: [UInt8]) -> Bool {
+    guard let parts = signedParts(der), let algorithm = parts.algorithm.map(secKeyAlgorithm),
+          let certificate = SecCertificateCreateWithData(nil, Data(der) as CFData),
+          let key = SecCertificateCopyKey(certificate),
+          SecKeyIsAlgorithmSupported(key, .verify, algorithm) else {
+        return false
+    }
+    return SecKeyVerifySignature(key, algorithm, Data(parts.signed) as CFData, Data(parts.signature) as CFData, nil)
 }
 
 /// A connection under TLS through the Network framework.

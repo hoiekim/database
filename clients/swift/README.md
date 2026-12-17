@@ -246,7 +246,10 @@ and a connection that cannot be verified fails with `.connection`, never
 going on in the clear. `tls=on` takes the authorities the system trusts,
 `tls_ca` those of that PEM file and no other (an intermediate
 authority's as well as a root's; the server's own certificate, unless it
-is its own issuer, is none, and beside them is passed over), `tls_name`
+is its own issuer, named so and signed by its own key, is none, and
+beside them is passed over; as its own issuer it is refused where it
+constrains names, which the Rust client refuses only where its
+names fall outside them), `tls_name`
 the name the certificate must be for when it is not the host, and
 `tls_cert` exactly the first certificate of that file, whatever it is
 for. A file that cannot be
@@ -261,10 +264,14 @@ never for its subject's common name, a wildcard standing for the whole
 leftmost label only. On macOS it is the Network framework, and the
 system's keychains. There `tls=on` is held to the system's own rules for
 a TLS server's certificate; with `tls_ca` the chain is verified to the
-file's authorities, and the names and use of the server's certificate
-are read as the other clients read them, so a private authority's
-certificate need not follow the system's added rules (such as no more
-than 825 days between its dates).
+file's authorities, and the names and use of the server's certificate,
+and the use of each authority between it and the file's, are read as the
+other clients read them, so a private authority's certificate need not
+follow the system's added rules (such as no more than 825 days between
+its dates). There a certificate of the file that names itself as its
+issuer is taken as signed by its own key only where that signature is
+ECDSA or RSA (PKCS #1 v1.5) with SHA-256, SHA-384 or SHA-512; signed any
+other way, it is refused.
 
 The connect timeout holds for the Unix domain socket too: a server too
 busy to take the connection is waited for until then (on Linux; macOS
@@ -404,13 +411,16 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   first statement, the runs `transaction` makes beside other writers as
   conflicts come and go (at the commit, or inside the work), and
   batches. Also, without a server: what the macOS client reads from a
-  server's certificate, and, on Linux, a Unix domain socket whose queue
+  server's certificate and the authorities above it, which certificates
+  of `tls_ca` issued themselves, and, on Linux, a Unix domain socket whose queue
   is full, waited for until the connect timeout.
 - `IntegrationTests.swift` and `ServerFeatureTests.swift`: every kind of
   request against a real server, connecting as a role, the archive,
   holding and moving a database (skipped where the server was built
   without `cluster`), a cluster of one server, the Unix domain socket,
-  and TLS with the certificates of `protocol/fixtures/tls`. Skipped if
+  and TLS with the certificates of `protocol/fixtures/tls` and with
+  certificates the `openssl` command makes for the test (that test is
+  skipped where there is no `openssl`). Skipped if
   no server binary is found; `DATABASE_BIN` names one, and one it names
   that is not there fails the tests.
 

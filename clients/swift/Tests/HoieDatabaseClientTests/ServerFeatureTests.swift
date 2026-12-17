@@ -659,6 +659,213 @@ final class TlsTests: OwnServerCase {
         refused(with(Tls.authority(alone, name: "database.test")), "the TLS handshake with the database at ")
     }
 
+    /// The `openssl` command, found on the PATH; the test is skipped
+    /// without one.
+    private func openssl() throws -> String {
+        for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin").split(separator: ":") {
+            let candidate = "\(directory)/openssl"
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        throw XCTSkip("no openssl to make the certificates with")
+    }
+
+    /// What `openssl` printed when it failed.
+    private struct OpenSSLFailed: Error, CustomStringConvertible {
+        let arguments: [String]
+        let said: String
+
+        var description: String {
+            return "openssl \(arguments.joined(separator: " ")) failed: \(said)"
+        }
+    }
+
+    /// Runs `openssl` with `arguments` in `directory`, and gives what it
+    /// printed.
+    @discardableResult
+    private func runOpenSSL(_ openssl: String, _ arguments: [String], in directory: String) throws -> String {
+        let printed = "\(directory)/printed.txt"
+        FileManager.default.createFile(atPath: printed, contents: nil)
+        guard let output = FileHandle(forWritingAtPath: printed) else {
+            throw OpenSSLFailed(arguments: arguments, said: "\(printed) cannot be written")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: openssl)
+        process.arguments = arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: directory)
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        process.waitUntilExit()
+        output.closeFile()
+        let said = String(decoding: FileManager.default.contents(atPath: printed) ?? Data(), as: UTF8.self)
+        guard process.terminationStatus == 0 else {
+            throw OpenSSLFailed(arguments: arguments, said: said)
+        }
+        return said
+    }
+
+    /// Certificates made for this test, in a directory removed when it
+    /// ends: each `<name>.pem` beside its key, `<name>.key`, a server's
+    /// with the authority it was issued by after it where that is no root.
+    ///
+    /// - `root`, an authority, and under it `inter-server`, `inter-any`,
+    ///   `inter-client` and `inter-none`, authorities for serving TLS, for
+    ///   any use alone, for clients alone, and for no use (an empty list);
+    ///   `leaf-server` to `leaf-none` each issued by the authority of its
+    ///   name, and `leaf-no-use`, for no use, by the root.
+    /// - `constrained`, an authority for names under `.example.test`
+    ///   alone, and `leaf-constrained` under it; `permitting`, one for
+    ///   `localhost` and `127.0.0.1`, and `leaf-permitted` under it.
+    /// - `self-signed`, signed by its own key; `named-key-ids` and
+    ///   `named-no-key-ids`, with the same name and key but signed by
+    ///   another, with key identifiers that differ and with none; and
+    ///   `self-constrained`, self-signed for names under `.example.test`.
+    ///
+    /// Every server's certificate is for `localhost` and `127.0.0.1`.
+    private func madeCertificates() throws -> String {
+        let openssl = try self.openssl()
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("database-swift-certificates-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(atPath: directory)
+        }
+        // OpenSSL 3 adds key identifiers unless told "none", which earlier
+        // OpenSSL and LibreSSL do not know, and those add none unasked.
+        let version = try runOpenSSL(openssl, ["version"], in: directory)
+        let threeOrLater = version.hasPrefix("OpenSSL ") && !version.hasPrefix("OpenSSL 1.") && !version.hasPrefix("OpenSSL 0.")
+        let noKeyIds = threeOrLater ? "subjectKeyIdentifier = none\nauthorityKeyIdentifier = none\n" : ""
+        let authority = "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nsubjectKeyIdentifier = hash\n"
+        let server = "basicConstraints = CA:FALSE\nsubjectAltName = DNS:localhost,IP:127.0.0.1\n"
+        let sections = [
+            "[req]\ndistinguished_name = dn\n[dn]\n",
+            "[root]\n\(authority)",
+            "[inter_server]\n\(authority)extendedKeyUsage = serverAuth\n",
+            // anyExtendedKeyUsage, by its number.
+            "[inter_any]\n\(authority)extendedKeyUsage = 2.5.29.37.0\n",
+            "[inter_client]\n\(authority)extendedKeyUsage = clientAuth\n",
+            // An empty SEQUENCE.
+            "[inter_none]\n\(authority)extendedKeyUsage = DER:30:00\n",
+            "[constrained]\n\(authority)nameConstraints = critical,permitted;DNS:.example.test\n",
+            "[permitting]\n\(authority)nameConstraints = critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255\n",
+            "[leaf]\n\(server)extendedKeyUsage = serverAuth\n",
+            "[leaf_no_use]\n\(server)extendedKeyUsage = DER:30:00\n",
+            "[self_constrained]\n\(server)nameConstraints = permitted;DNS:.example.test\n",
+            "[named_key_ids]\n\(server)subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid:always\n",
+            "[named_no_key_ids]\n\(server)\(noKeyIds)",
+        ]
+        try sections.joined().write(toFile: "\(directory)/made.cnf", atomically: true, encoding: .utf8)
+
+        func key(_ name: String) throws {
+            try runOpenSSL(openssl, ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "\(name).key"], in: directory)
+        }
+        func selfSigned(_ name: String, _ section: String, subject: String? = nil) throws {
+            try key(name)
+            try runOpenSSL(openssl, ["req", "-x509", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-days", "3650",
+                              "-config", "made.cnf", "-extensions", section, "-out", "\(name).pem"], in: directory)
+        }
+        var serial = 1
+        // `name`, issued by `issuer` with the extensions of `section`, its
+        // key the one of `keyOf` where that is given, and followed in its
+        // file by its issuer where that is no root.
+        func issue(_ name: String, by issuer: String, _ section: String, keyOf: String? = nil, subject: String? = nil, withIssuer: Bool = false) throws {
+            if let keyOf = keyOf {
+                try FileManager.default.copyItem(atPath: "\(directory)/\(keyOf).key", toPath: "\(directory)/\(name).key")
+            } else {
+                try key(name)
+            }
+            try runOpenSSL(openssl, ["req", "-new", "-key", "\(name).key", "-subj", "/CN=\(subject ?? name)", "-config", "made.cnf", "-out", "\(name).csr"], in: directory)
+            serial += 1
+            try runOpenSSL(openssl, ["x509", "-req", "-in", "\(name).csr", "-CA", "\(issuer).pem", "-CAkey", "\(issuer).key", "-set_serial", "\(serial)",
+                              "-days", "3650", "-extfile", "made.cnf", "-extensions", section, "-out", "\(name).pem"], in: directory)
+            if withIssuer {
+                let both = try String(contentsOfFile: "\(directory)/\(name).pem", encoding: .utf8) + String(contentsOfFile: "\(directory)/\(issuer).pem", encoding: .utf8)
+                try both.write(toFile: "\(directory)/\(name).pem", atomically: true, encoding: .utf8)
+            }
+        }
+
+        try selfSigned("root", "root")
+        for use in ["server", "any", "client", "none"] {
+            try issue("inter-\(use)", by: "root", "inter_\(use)")
+            try issue("leaf-\(use)", by: "inter-\(use)", "leaf", withIssuer: true)
+        }
+        try issue("leaf-no-use", by: "root", "leaf_no_use")
+        try selfSigned("constrained", "constrained")
+        try issue("leaf-constrained", by: "constrained", "leaf", subject: "localhost")
+        try selfSigned("permitting", "permitting")
+        try issue("leaf-permitted", by: "permitting", "leaf", subject: "localhost")
+        try selfSigned("self-signed", "leaf", subject: "self-named.test")
+        try selfSigned("other", "root", subject: "self-named.test")
+        try issue("named-key-ids", by: "other", "named_key_ids", keyOf: "self-signed", subject: "self-named.test")
+        try issue("named-no-key-ids", by: "other", "named_no_key_ids", keyOf: "self-signed", subject: "self-named.test")
+        try selfSigned("self-constrained", "self_constrained", subject: "self-constrained.test")
+        return directory
+    }
+
+    /// The rules of the Rust client's verifier (webpki) with `tls_ca`, in
+    /// real handshakes with certificates made for the test, for a host's
+    /// name and for an address: a certificate of the file that names
+    /// itself as its issuer is its own authority only where its own key
+    /// signed it (R4); every authority between the server's certificate
+    /// and the file's, and the server's own, is for serving TLS where it
+    /// says what it is for, a list of any use alone or of none not being
+    /// that (R5); and the constraints on names of the file's authority
+    /// hold (R6), as do those of the server's own certificate where it is
+    /// its own authority (refused where it has any).
+    func testMadeCertificatesAreTakenOrRefusedAsTheRustClientTakesThem() throws {
+        if embeddedRun {
+            throw XCTSkip(serverAlone)
+        }
+        let made = try madeCertificates()
+        // The certificate a server serves, the file of `tls_ca`, and
+        // whether the Rust client takes it.
+        let cases: [(served: String, authority: String, taken: Bool)] = [
+            ("self-signed", "self-signed", true),
+            ("named-key-ids", "named-key-ids", false),
+            ("named-no-key-ids", "named-no-key-ids", false),
+            ("self-constrained", "self-constrained", false),
+            ("leaf-server", "root", true),
+            ("leaf-server", "inter-server", true),
+            ("leaf-any", "root", false),
+            ("leaf-client", "root", false),
+            ("leaf-none", "root", false),
+            ("leaf-no-use", "root", false),
+            ("leaf-constrained", "constrained", false),
+            ("leaf-permitted", "permitting", true),
+        ]
+        var servers: [String: Server] = [:]
+        for (served, authority, taken) in cases {
+            let server: Server
+            if let running = servers[served] {
+                server = running
+            } else {
+                var options = ServerOptions(tls: "required")
+                options.certificate = "\(made)/\(served)"
+                server = try own(options)
+                servers[served] = server
+            }
+            for name in ["localhost", "127.0.0.1"] {
+                var config = server.config()
+                config.tls = Tls.authority("\(made)/\(authority).pem", name: name)
+                if taken {
+                    XCTAssertNoThrow(try Client.connect(config).close(), "\(served) with tls_ca \(authority), for \(name)")
+                } else {
+                    let error = failure(.connection) { try Client.connect(config) }
+                    XCTAssertTrue(error?.message.contains("the TLS handshake with the database at ") ?? false,
+                                  "\(served) with tls_ca \(authority), for \(name): \(String(describing: error))")
+                }
+            }
+        }
+        // Exactly the certificate, a name being signed by another key is
+        // in the way of nothing: the server holds the key.
+        for served in ["named-key-ids", "named-no-key-ids"] {
+            var config = try XCTUnwrap(servers[served]).config()
+            config.tls = Tls.certificate("\(made)/\(served).pem")
+            XCTAssertNoThrow(try Client.connect(config).close(), served)
+        }
+    }
+
     /// A client asked for TLS never talks in the clear instead.
     func testAClientAskedForTlsDoesNotTalkToAServerThatServesNone() throws {
         let server = try own()

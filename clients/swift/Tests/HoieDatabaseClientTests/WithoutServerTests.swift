@@ -232,6 +232,88 @@ extension TlsFileTests {
     }
 }
 
+extension TlsFileTests {
+    private func certificate(_ text: String, file: StaticString = #filePath, line: UInt = #line) throws -> [UInt8] {
+        return try XCTUnwrap(pemCertificates(in: text)?.first, file: file, line: line)
+    }
+
+    /// A certificate of `tls_ca` that names itself as its issuer is its
+    /// own authority only where its own key signed it, by ECDSA as by RSA,
+    /// and where it constrains no names: the Rust client holds it to its
+    /// own constraints.
+    func testACertificateIssuedItselfOnlyWhereItsOwnKeySignedIt() throws {
+        let signed: [(text: String, algorithm: SignatureAlgorithm)] = [
+            (selfSignedCertificate, .ecdsaSha256),
+            (selfSignedRsaCertificate, .rsaSha256),
+            (selfSignedP384Certificate, .ecdsaSha384),
+        ]
+        for (text, algorithm) in signed {
+            let der = try certificate(text)
+            XCTAssertEqual(signedParts(der)?.algorithm, algorithm)
+            XCTAssertTrue(signedByItsOwnKey(der), "\(algorithm)")
+            XCTAssertTrue(issuedItself(der), "\(algorithm)")
+            XCTAssertTrue(endsAtAnAuthority([der], [der]), "\(algorithm)")
+        }
+        let wild = try certificate(wildcardCertificate)
+        XCTAssertTrue(issuedItself(wild))
+
+        // The same name, the same key, signed by another key: with key
+        // identifiers that differ, and with none.
+        for text in [namedWithKeyIdsCertificate, namedWithoutKeyIdsCertificate] {
+            let der = try certificate(text)
+            XCTAssertTrue(namesItselfAsIssuer(der))
+            XCTAssertNotNil(signedParts(der))
+            XCTAssertFalse(signedByItsOwnKey(der))
+            XCTAssertFalse(issuedItself(der))
+            XCTAssertFalse(endsAtAnAuthority([der], [der]))
+        }
+        // A signature with one bit changed.
+        var damaged = try certificate(selfSignedCertificate)
+        damaged[damaged.count - 5] ^= 1
+        XCTAssertNotNil(signedParts(damaged))
+        XCTAssertFalse(signedByItsOwnKey(damaged))
+        XCTAssertFalse(endsAtAnAuthority([damaged], [damaged]))
+        XCTAssertFalse(signedByItsOwnKey([0x30, 0x03, 0x02, 0x01, 0x00]))
+        XCTAssertFalse(signedByItsOwnKey([]))
+
+        // Signed by itself, but constraining names.
+        let constrained = try certificate(selfSignedConstrainedCertificate)
+        XCTAssertTrue(issuedItself(constrained))
+        XCTAssertFalse(carriesNoNameConstraints(constrained))
+        XCTAssertFalse(endsAtAnAuthority([constrained], [constrained]))
+        XCTAssertTrue(carriesNoNameConstraints(try certificate(selfSignedCertificate)))
+    }
+
+    /// Every authority between the server's certificate and the one of
+    /// the file a chain ends at must be for serving TLS where it says what
+    /// it is for; the file's own is not read, as the Rust client reads
+    /// none. On macOS, whose policy for X.509 alone asks no authority its
+    /// uses, this is what refuses such a chain.
+    func testTheAuthoritiesOfAChainAreForServingTls() throws {
+        let server = try pemCertificates(file: tlsFixture("server.pem"))[0]
+        let between = try pemCertificates(file: tlsFixture("intermediate-ca.pem"))[0]
+        let root = try pemCertificates(file: tlsFixture("chain-ca.pem"))[0]
+        XCTAssertNil(authoritiesRefusal([server, between, root]))
+        XCTAssertNil(authoritiesRefusal([server, root]))
+        XCTAssertNil(authoritiesRefusal([server]))
+        let notForTls = "an authority the server's certificate was issued by is not one for serving TLS"
+        for text in [anyUseAuthority, clientAuthority, noUseAuthority] {
+            let authority = try certificate(text)
+            XCTAssertEqual(authoritiesRefusal([server, authority, root]), notForTls)
+            XCTAssertEqual(authoritiesRefusal([server, between, authority, root]), notForTls)
+            // As the authority of the file, it is not read.
+            XCTAssertNil(authoritiesRefusal([server, authority]))
+            // Nor is it a server's.
+            XCTAssertEqual(certificateRefusal(authority, name: "localhost"), "the server's certificate is not one for serving TLS")
+        }
+        XCTAssertEqual(authoritiesRefusal([server, [0x30, 0x03, 0x02, 0x01, 0x00], root]),
+                       "an authority the server's certificate was issued by cannot be read")
+        // A server's certificate whose list of uses is empty serves none.
+        XCTAssertEqual(certificateRefusal(try certificate(noUseServerCertificate), name: "localhost"),
+                       "the server's certificate is not one for serving TLS")
+    }
+}
+
 /// Self-signed, for DNS:*.wild.test and DNS:Exact.Test, to serve TLS and
 /// to be a client.
 private let wildcardCertificate = """
@@ -262,6 +344,167 @@ BgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATATBgNV
 HSUEDDAKBggrBgEFBQcDAjAKBggqhkjOPQQDAgNHADBEAiA9Oa8MiZrbPJFHos7P
 l6hJcspOCsdPUpespEuBoskR0gIgavlZBcPgT4UcFdNlRp+dqJBW6s8eSYzEbVHG
 xVX/Jto=
+-----END CERTIFICATE-----
+"""
+
+/// Self-signed (ECDSA, P-256, SHA-256), for DNS:localhost and IP:127.0.0.1.
+private let selfSignedCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBlDCCATugAwIBAgIURifsBh5R8Jxz4Lp7LOUd56i9F2YwCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPc2VsZi1uYW1lZC50ZXN0MCAXDTI2MTIxNzEwMTkzMloYDzIx
+MjYxMTIzMTAxOTMyWjAaMRgwFgYDVQQDDA9zZWxmLW5hbWVkLnRlc3QwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAQn/qtsCiuu7F+ldrbLaXdq/L42JRUWuM5dxn/D
+ELEZFZdyTXq5Mr7zCBCfsZJGg+AYnAj33J8/6F/QXGaDPyi5o10wWzAJBgNVHRME
+AjAAMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATATBgNVHSUEDDAKBggrBgEF
+BQcDATAdBgNVHQ4EFgQUNUwLzkq29rt20jQiItPdbciiVGUwCgYIKoZIzj0EAwID
+RwAwRAIgWNLOPf1Jbtn6O+N+1MhDX/p6yIDoaY+HNW+WW4W7VdcCIHnzkG8uiBYf
+nDAI1OSrvs8w3FnFeJtL7wGAIQvekQdd
+-----END CERTIFICATE-----
+"""
+
+/// Self-signed (RSA 2048, SHA-256), for DNS:localhost and IP:127.0.0.1.
+private let selfSignedRsaCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIDEzCCAfugAwIBAgIUAOMfce/IAWHMB2ChtdECVlnHgkYwDQYJKoZIhvcNAQEL
+BQAwEzERMA8GA1UEAwwIcnNhLnRlc3QwIBcNMjYxMjE3MTAyMTQ0WhgPMjEyNjEx
+MjMxMDIxNDRaMBMxETAPBgNVBAMMCHJzYS50ZXN0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAr4sV78IGNoAAmQ/9cWNI4WQre2aWic/+aQrYUOZNjb4R
+asNCa6Beso4OkEFLoeHicILB7yHZG15ILHlk6qKe/oyl7LOMt+UywwW/QJTyCIkb
++q6yrIkaAAbw8gBSY4X2rRCS57r5/XP3IX8sGpcSaGfwRZJNylBoDbkpxziVBFFU
+CKxUEdjYnzPsLUMzp3NUlfZZGgFqAUMvRoAjG0NXm8iVa5ipWMJduXgiu8IkDrht
+NUMMhFspBCwF+vhPCmefLKkxIxuS3NYm2MXwZ80glMmtcFbqMXm9UFdRzP9Ggtla
+2/zj4GCuUaG95+x3HSmd5JtEK7IR0f/4UFQwpFyTQQIDAQABo10wWzAJBgNVHRME
+AjAAMBoGA1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATATBgNVHSUEDDAKBggrBgEF
+BQcDATAdBgNVHQ4EFgQU20QW4pyJDLkgMFi96+7PaeJ3b9owDQYJKoZIhvcNAQEL
+BQADggEBAFkQOlLsFdEwKcZ3U5FKFs1UbLXLq9Xw+IojFjz+EpD7sb2M1Mb51Fsi
+eFKJGAegkxoYcR0FM/F7sq6xvKJ9ZmEaeMhO/pXWbOriRC9JKGUKRdcu1oVgkD/v
+2JEovk9kZT1eDauyGLlrR/9uOdx1j2O6885er+g6n8ld4pLK0Xs6TC+Y0F9oRfhR
+Ejq+DrIoAaGYsHxKEwU0irI7uwAig5Weg5TGmOaKq27+yTBP9Lg4Mo6S4sgm46Tn
+mm5bgYv4OvmJuieaZckD4DeZy9hHhVtF8yoaYo4SKeuxYOILsWL3qYyQYSEMN2PU
+3ZO5RYxq23g65ttyK1WOO6zSomUf1sg=
+-----END CERTIFICATE-----
+"""
+
+/// Self-signed (ECDSA, P-384, SHA-384), for DNS:localhost and IP:127.0.0.1.
+private let selfSignedP384Certificate = """
+-----BEGIN CERTIFICATE-----
+MIIBxzCCAUygAwIBAgIUNRT8JOYPZ/6azG4rgbcEGsUPPiowCgYIKoZIzj0EAwMw
+FDESMBAGA1UEAwwJcDM4NC50ZXN0MCAXDTI2MTIxNzEwMjE0NFoYDzIxMjYxMTIz
+MTAyMTQ0WjAUMRIwEAYDVQQDDAlwMzg0LnRlc3QwdjAQBgcqhkjOPQIBBgUrgQQA
+IgNiAASEtBf0ibzm/hOWZKdK2o7iLaIVRyjlKAixqhbqZOncCpiMVXekMZ14Jl13
+Us6WEQPNJcu7xIQUNfwoC3kkcpFwkSGB81u3XMpdJje7gPsMrsgaK9XvcqF9rnYc
+QbPvz/KjXTBbMAkGA1UdEwQCMAAwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAAB
+MBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBTN73wpDI+wAlTmYdP4aGKO
+VVlvEDAKBggqhkjOPQQDAwNpADBmAjEAzi1ylxcQdBiccArvXPidM9+xfp8Vyt8d
+0BREclZlVjUvu+FWisdNOAYV25LNgy/HAjEA3Z0BkjaBYz4E1otnMptRyIHgFir8
+N4DRobd8V1GBCsDNJbSlVJhEK6h4u3MC/915
+-----END CERTIFICATE-----
+"""
+
+/// Named as its own issuer, with the key of `selfSignedCertificate`, but signed by
+/// another key, its key identifiers differing.
+private let namedWithKeyIdsCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBjjCCATSgAwIBAgIBBzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9zZWxmLW5h
+bWVkLnRlc3QwIBcNMjYxMjE3MTAxOTMyWhgPMjEyNjExMjMxMDE5MzJaMBoxGDAW
+BgNVBAMMD3NlbGYtbmFtZWQudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BCf+q2wKK67sX6V2tstpd2r8vjYlFRa4zl3Gf8MQsRkVl3JNerkyvvMIEJ+xkkaD
+4BicCPfcnz/oX9BcZoM/KLmjaTBnMAkGA1UdEwQCMAAwGgYDVR0RBBMwEYIJbG9j
+YWxob3N0hwR/AAABMB0GA1UdDgQWBBQ1TAvOSrb2u3bSNCIi091tyKJUZTAfBgNV
+HSMEGDAWgBRaPmlntvxPMn4grTsD8VHi7MYsHTAKBggqhkjOPQQDAgNIADBFAiEA
+xMw1ICMP9euOaD6FjRW9dWQitaZuX066yhGhprL4M9oCIC6enLpw0lwx1xwAAfbx
+58X4bzz+Mqg8qAXlkuuSKL2L
+-----END CERTIFICATE-----
+"""
+
+/// The same, with no key identifiers.
+private let namedWithoutKeyIdsCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBTTCB9KADAgECAgEHMAoGCCqGSM49BAMCMBoxGDAWBgNVBAMMD3NlbGYtbmFt
+ZWQudGVzdDAgFw0yNjEyMTcxMDE5MzJaGA8yMTI2MTEyMzEwMTkzMlowGjEYMBYG
+A1UEAwwPc2VsZi1uYW1lZC50ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+J/6rbAorruxfpXa2y2l3avy+NiUVFrjOXcZ/wxCxGRWXck16uTK+8wgQn7GSRoPg
+GJwI99yfP+hf0Fxmgz8ouaMpMCcwCQYDVR0TBAIwADAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIhAKOfyFpWOKi9eYXr/Yat5lHx
+kynvrwIzo+/CZYjGTQM1AiAedKQjWGBSxm9ikrBrqo9PJCU3x0OZrR9TpRV55FnL
+JA==
+-----END CERTIFICATE-----
+"""
+
+/// Self-signed, for DNS:localhost and IP:127.0.0.1, constraining names to
+/// those under `.example.test`.
+private let selfSignedConstrainedCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBmDCCAT6gAwIBAgIUJPYgRg4Gxy6vLGIdR4vzCLetUrswCgYIKoZIzj0EAwIw
+FzEVMBMGA1UEAwwMc2VsZi1uYy50ZXN0MCAXDTI2MTIxNzEwMTkzMloYDzIxMjYx
+MTIzMTAxOTMyWjAXMRUwEwYDVQQDDAxzZWxmLW5jLnRlc3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAARGo+vMrY+ROE5wMcM2gj4tYpqXcH9tEIxWC45Pf1ndUGp+
+F8zjlAqru5phoRJCfpu0YAMqEdL1C0LUtSRfPIvJo2YwZDAJBgNVHRMEAjAAMBoG
+A1UdEQQTMBGCCWxvY2FsaG9zdIcEfwAAATAcBgNVHR4EFTAToBEwD4INLmV4YW1w
+bGUudGVzdDAdBgNVHQ4EFgQUsyzhfnaLSqeBRfp2Trm4PWPNPZIwCgYIKoZIzj0E
+AwIDSAAwRQIgYk8m6ERX0m1KUMe3R5UieUv7bINFBCJEIfMIMcenp6kCIQCI8L6f
+iv7EYVzHh/6FvhtYoyx5j6UJS+uWO2z5u7S9NA==
+-----END CERTIFICATE-----
+"""
+
+/// An authority issued by another, for any use alone (anyExtendedKeyUsage).
+private let anyUseAuthority = """
+-----BEGIN CERTIFICATE-----
+MIIBjjCCATWgAwIBAgIITVKDcinZSfMwCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwE
+cm9vdDAgFw0yNjEyMTcxMDE5MzFaGA8yMTI2MTEyMzEwMTkzMVowFDESMBAGA1UE
+AwwJaW50ZXItYW55MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5Nxg6kUm8Ny6
+Wu7jaiCExgBeLYXT1UcJP5UfYlc0Mpy5w1bPOLzBT5VvHMUZHJVW/zZk2jWEgmuu
+sGFVf1sU56N0MHIwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwDwYD
+VR0lBAgwBgYEVR0lADAdBgNVHQ4EFgQUusMqD03nSN0c1ofscYeGkrAcr3kwHwYD
+VR0jBBgwFoAUA6i/eZS968QEu+/nYIEFoEjx8bowCgYIKoZIzj0EAwIDRwAwRAIg
+d254qrDNZEhZPJAs8UtxDzcxkdQS/TBj9mqv12NaqW0CIFN0mIuT0Da7/vnDzDx1
+xd2gB7FAvaBCXy/t7t1gak7f
+-----END CERTIFICATE-----
+"""
+
+/// An authority issued by another, for clients alone.
+private let clientAuthority = """
+-----BEGIN CERTIFICATE-----
+MIIBlzCCATygAwIBAgIIHoyf4iQrLl8wCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwE
+cm9vdDAgFw0yNjEyMTcxMDE5MzJaGA8yMTI2MTEyMzEwMTkzMlowFzEVMBMGA1UE
+AwwMaW50ZXItY2xpZW50MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExi3WD/Kc
+pFSHedDOCM2TlcDiRxLEMGm6SKGNHQlQdqjVpS777nY1gANAIUeOjRpPTHnMi3wP
+SKwEexbp+PmDW6N4MHYwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYw
+EwYDVR0lBAwwCgYIKwYBBQUHAwIwHQYDVR0OBBYEFKCOhrWfQotBYn8I37n95Jzt
+kgWPMB8GA1UdIwQYMBaAFAOov3mUvevEBLvv52CBBaBI8fG6MAoGCCqGSM49BAMC
+A0kAMEYCIQCtt75Uez62U4Qtrpv5UumwPSBI3itywW5dluvmFx4gWQIhAODiMYDQ
+kmik58RAdHu6P/mLFGy9lcspsDIorZWvhh9p
+-----END CERTIFICATE-----
+"""
+
+/// An authority issued by another, whose list of uses is empty.
+private let noUseAuthority = """
+-----BEGIN CERTIFICATE-----
+MIIBizCCATGgAwIBAgIIFeKK0JF7hQowCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwE
+cm9vdDAgFw0yNjEyMTcxMDE5MzJaGA8yMTI2MTEyMzEwMTkzMlowFjEUMBIGA1UE
+AwwLaW50ZXItZW1wdHkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQJ6i46HsM3
+8xkWFeFf5ljfr+Atzz8MYh13PrROoL2wAFobQ1pXX9utDmwKjygtV4aNzzesZjnR
+Z5YzlNjfM7Meo24wbDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAJ
+BgNVHSUEAjAAMB0GA1UdDgQWBBTEuk7U/pW8G9R5LX/cYRCSKfuj7TAfBgNVHSME
+GDAWgBQDqL95lL3rxAS77+dggQWgSPHxujAKBggqhkjOPQQDAgNIADBFAiBEdkTp
+7DWWkjUg2yO49cQeOX8lMcVRiwtw/YR/x2/RzgIhANP4WDBfMbBS38m6hQT3CdUC
+N31nJhqIWzpn5gmTjiIU
+-----END CERTIFICATE-----
+"""
+
+/// For DNS:localhost and IP:127.0.0.1, issued by an authority, its list of uses
+/// empty.
+private let noUseServerCertificate = """
+-----BEGIN CERTIFICATE-----
+MIIBlDCCATugAwIBAgIJAIg4LMosySebMAoGCCqGSM49BAMCMA8xDTALBgNVBAMM
+BHJvb3QwIBcNMjYxMjE3MTAxOTMyWhgPMjEyNjExMjMxMDE5MzJaMBkxFzAVBgNV
+BAMMDmxlYWYtZW1wdHktZWt1MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXywK
+2nASDtmbOdBGr9rB4ORxi7LJu/WzK0UG7u1S6bWmRz7mVFmn5kPof2265t0p5cTH
+nGHkPYgPNR8QYLlcy6N0MHIwCQYDVR0TBAIwADAaBgNVHREEEzARgglsb2NhbGhv
+c3SHBH8AAAEwCQYDVR0lBAIwADAdBgNVHQ4EFgQUThEuUlL+Kuo01o/n/5YCp8qs
+6gkwHwYDVR0jBBgwFoAUA6i/eZS968QEu+/nYIEFoEjx8bowCgYIKoZIzj0EAwID
+RwAwRAIgLDDcYnAKXDHLhjsaX7th/4Q0FoPg0sfCfw0/22MW9eUCIFyzs7to89uh
+BRu2BJLTPwMU06UYuR6KPLSrTCCgvVHp
 -----END CERTIFICATE-----
 """
 

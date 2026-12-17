@@ -281,6 +281,35 @@ final class PoolWithoutServerTests: XCTestCase {
         }
     }
 
+    /// An empty name is no name a certificate can be for, whether it is
+    /// given as the name or is the host's, in every way of TLS, and it is
+    /// refused before the client dials: port 1 has no server.
+    func testAnEmptyNameIsRefusedBeforeTheClientDials() throws {
+        let empty = "TLS cannot be set up: \"\" is not a name a certificate can be for"
+        let ways = [Tls(), Tls.authority(tlsFixture("ca.pem")), Tls.certificate(tlsFixture("server.pem"))]
+        var configs: [Config] = []
+        for way in ways {
+            var named = Config(host: "localhost", port: 1, database: "shop", password: "pw")
+            named.tls = way
+            named.tls?.name = ""
+            configs.append(named)
+            for host in ["", "[]"] {
+                var config = Config(host: host, port: 1, database: "shop", password: "pw")
+                config.tls = way
+                configs.append(config)
+            }
+        }
+        for settings in ["tls=on", "tls_ca=\(percent(tlsFixture("ca.pem")))", "tls_cert=\(percent(tlsFixture("server.pem")))"] {
+            configs.append(try Config(url: "database://shop:pw@[]:1?\(settings)"))
+        }
+        for config in configs {
+            XCTAssertThrowsError(try Client.lazy(config).ping(), "\(config.host) \(String(describing: config.tls))") { error in
+                XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
+                XCTAssertEqual((error as? DbError)?.message, empty, "\(error)")
+            }
+        }
+    }
+
     /// A Unix domain socket is not encrypted, so a configuration that
     /// asks for both is refused before anything is opened.
     func testASocketAndTlsTogetherAreRefused() throws {

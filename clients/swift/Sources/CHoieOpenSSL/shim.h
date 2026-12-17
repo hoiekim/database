@@ -55,6 +55,28 @@ static inline X509 *hoie_verified_chain_at(SSL *ssl, int index) {
     return chain == NULL || index < 0 || index >= sk_X509_num(chain) ? NULL : sk_X509_value(chain, index);
 }
 
+/// 1 if the certificate `der` (its DER, `length` bytes and nothing more)
+/// is signed by its own key, else 0: a certificate of `tls_ca` that names
+/// itself as its issuer vouches for itself only so, as the other clients
+/// take one. OpenSSL, trusting each certificate of the file as itself,
+/// never checks that signature.
+static inline int hoie_signs_itself(const unsigned char *der, long length) {
+    if (der == NULL || length <= 0) {
+        return 0;
+    }
+    const unsigned char *cursor = der;
+    X509 *certificate = d2i_X509(NULL, &cursor, length);
+    int signs = 0;
+    if (certificate != NULL && cursor == der + length) {
+        EVP_PKEY *key = X509_get0_pubkey(certificate);
+        signs = key != NULL && X509_verify(certificate, key) == 1;
+    }
+    X509_free(certificate);
+    // A signature that does not verify leaves its reasons queued.
+    ERR_clear_error();
+    return signs;
+}
+
 /// The server's certificate, which the caller frees with `X509_free`.
 static inline X509 *hoie_peer_certificate(SSL *ssl) {
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
