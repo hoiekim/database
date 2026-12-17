@@ -2591,7 +2591,8 @@ Extensions plus(Extensions extensions, int nid, const char* value) {
     return extensions;
 }
 
-/// Made as version 1, whatever extensions it has.
+/// Made as version 1. Give it no extensions: a certificate of version 1
+/// has none, and OpenSSL 3.5 will not serve one that carries them.
 void version_1(X509* x) {
     X509_set_version(x, 0);
 }
@@ -2833,7 +2834,7 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
     };
     const Case cases[] = {
         // The server's certificate, issued by the trusted root.
-        {"server-version-1", [] { return issued(new_key(), SERVER, version_1); }, false, true},
+        {"server-version-1", [] { return issued(new_key(), {}, version_1); }, false, true},
         {"server-an-authority", [] { return issued(new_key(), {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_subject_alt_name, "DNS:localhost"}}); }, false},
         {"server-critical-policies", [] { return issued(new_key(), plus(SERVER, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false, true},
         {"server-policies", [] { return issued(new_key(), plus(SERVER, NID_certificate_policies, "DER:30:07:30:05:06:03:2a:03:04")); }, true},
@@ -2954,7 +2955,7 @@ TEST(a_chain_is_asked_what_the_rust_client_asks_of_it) {
          },
          false},
         // A certificate that is its own issuer, trusted as it is.
-        {"own-version-1", [] { return own(SERVER, version_1); }, false, true},
+        {"own-version-1", [] { return own({}, version_1); }, false, true},
         {"own-an-authority", [] { return own({{NID_basic_constraints, "critical,CA:TRUE"}, {NID_subject_alt_name, "DNS:localhost"}}); }, false},
         {"own-critical-policies", [] { return own(plus(SERVER, NID_certificate_policies, "critical,DER:30:07:30:05:06:03:2a:03:04")); }, false, true},
         {"own-ecdsa-sha512", [] { return own(SERVER, {}, with_digest(EVP_sha512)); }, false},
