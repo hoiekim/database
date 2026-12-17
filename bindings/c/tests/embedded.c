@@ -10,6 +10,10 @@
  */
 
 #define _XOPEN_SOURCE 700
+#ifdef __APPLE__
+/* macOS hides mkdtemp under _XOPEN_SOURCE alone. */
+#define _DARWIN_C_SOURCE
+#endif
 
 #include <hoie_database.h>
 

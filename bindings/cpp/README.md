@@ -92,6 +92,25 @@ add_subdirectory(path/to/database/bindings/cpp)
 target_link_libraries(app PRIVATE hoie::database_embedded)
 ```
 
+Or, without a checkout, from a release: the source from its tag,
+`cpp-v<version>`, and the C library built, from its GitHub release
+`embedded-c-v<version>`, which holds
+`hoie-database-embedded-<version>-<platform>.tar.gz` for `linux-x64-gnu`,
+`linux-arm64-gnu`, `darwin-arm64` and `darwin-x64`:
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(hoie_database_c
+    URL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.8/hoie-database-embedded-0.1.8-linux-x64-gnu.tar.gz)
+FetchContent_MakeAvailable(hoie_database_c)
+set(HOIE_DATABASE_EMBEDDED_LIBRARY ${hoie_database_c_SOURCE_DIR}/lib/libhoie_database_embedded.a CACHE FILEPATH "")
+FetchContent_Declare(hoie_database
+    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.8.tar.gz
+    SOURCE_SUBDIR bindings/cpp)
+FetchContent_MakeAvailable(hoie_database)
+target_link_libraries(app PRIVATE hoie::database_embedded)
+```
+
 The C library is found at `HOIE_DATABASE_EMBEDDED_LIBRARY`, by default
 `bindings/target/release/libhoie_database_embedded.a`, which the
 application then carries inside it, with the system libraries Rust's

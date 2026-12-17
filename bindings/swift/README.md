@@ -11,7 +11,7 @@ disk before it is answered. Swift 5.9 or later, on Linux and macOS.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/hoiekim/database", branch: "main"),
+    .package(url: "https://github.com/hoiekim/database", from: "0.1.8"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -20,9 +20,8 @@ targets: [
 ]
 ```
 
-SwiftPM takes a version from a tag that is a bare version, and the
-repository has none with `Package.swift` in it yet: until it has,
-depend on a branch, or on a revision with `revision:`.
+Each release of the repository is tagged with its bare version, as
+SwiftPM looks for.
 
 ```swift
 import HoieDatabase
@@ -60,6 +59,20 @@ linker prefers and which must then be found again when the program
 runs, through `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH`) or an rpath
 (`-Xlinker -rpath -Xlinker <directory>`). To link the static one, give
 the linker a directory that holds only the `.a`.
+
+Each release has the library built, for Linux (x86-64 and arm64, glibc
+2.28 or later) and macOS (arm64 and x86-64): the GitHub release
+`embedded-c-v<version>` of the repository holds
+`hoie-database-embedded-<version>-<platform>.tar.gz`, whose `lib`
+directory holds the static library alone:
+
+```sh
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.8/hoie-database-embedded-0.1.8-linux-x64-gnu.tar.gz | tar -xz
+swift build -Xlinker -L$PWD/hoie-database-embedded-0.1.8-linux-x64-gnu/lib
+```
+
+The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
+`darwin-x64`.
 
 ## The directory
 

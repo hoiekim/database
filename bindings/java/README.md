@@ -1,8 +1,8 @@
-# io.github.hoiekim:database
+# kim.hoie:database
 
 A small database with a typed client and no SQL, held in the
 application's own process, where an application would otherwise embed
-SQLite. The client is the one of `io.github.hoiekim:database-client`,
+SQLite. The client is the one of `kim.hoie:database-client`,
 which connects to the database's server; here it is given a data
 directory the application holds itself, and nothing else changes: the
 same statements, transactions and answers, and a commit on disk before
@@ -10,14 +10,11 @@ it is answered. Java 17 or later.
 
 ```xml
 <dependency>
-  <groupId>io.github.hoiekim</groupId>
+  <groupId>kim.hoie</groupId>
   <artifactId>database</artifactId>
   <version>0.1.8</version>
 </dependency>
 ```
-
-It is not on Maven Central yet. Until it is, build it from this
-repository, as "Building and testing" below says.
 
 ```java
 import io.github.hoiekim.database.Embedded;
@@ -34,7 +31,7 @@ try (Embedded here = Embedded.open(Path.of("data"))) {   // the directory a serv
 }
 ```
 
-The package depends on `io.github.hoiekim:database-client`, whose
+The package depends on `kim.hoie:database-client`, whose
 classes are the vocabulary: its README and `docs/CLIENT.md` in the
 repository describe it, and this package changes only where the
 client's requests go.

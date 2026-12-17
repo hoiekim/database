@@ -4,7 +4,7 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>io.github.hoiekim</groupId>
+  <groupId>kim.hoie</groupId>
   <artifactId>database-client</artifactId>
   <version>0.1.8</version>
   <packaging>jar</packaging>
@@ -24,6 +24,7 @@
   <developers>
     <developer>
       <id>hoiekim</id>
+      <name>hoiekim</name>
       <url>https://github.com/hoiekim</url>
     </developer>
   </developers>

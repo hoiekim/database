@@ -142,6 +142,20 @@ lists for the system it runs on. On Linux:
 cc -I bindings/c/include app.c bindings/target/release/libhoie_database_embedded.a -lpthread -ldl -lm -lrt -lutil
 ```
 
+Each release has it built, for Linux (x86-64 and arm64, glibc 2.28 or
+later) and macOS (arm64 and x86-64): the GitHub release
+`embedded-c-v<version>` of the repository holds
+`hoie-database-embedded-<version>-<platform>.tar.gz`, a directory with
+`include/hoie_database.h` and `lib/libhoie_database_embedded.a`. The
+platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
+`darwin-x64`.
+
+```sh
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.8/hoie-database-embedded-0.1.8-linux-x64-gnu.tar.gz | tar -xz
+cc -I hoie-database-embedded-0.1.8-linux-x64-gnu/include app.c \
+    hoie-database-embedded-0.1.8-linux-x64-gnu/lib/libhoie_database_embedded.a -lpthread -ldl -lm -lrt -lutil
+```
+
 ## Tests
 
 `tests/embedded.c` is a C program that uses the library as above: it

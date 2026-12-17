@@ -6,7 +6,7 @@ import java.time.Duration;
 /**
  * A connection to the database that is not a socket to a server: the
  * database held in this process, as the package
- * {@code io.github.hoiekim:database} gives it. A request goes in as the
+ * {@code kim.hoie:database} gives it. A request goes in as the
  * bytes a client writes to a socket, its frame after the frame's length,
  * and the answer comes back as the bytes a server writes back: one frame or
  * several, each after its length.

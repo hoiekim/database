@@ -5,11 +5,18 @@ alone, with OpenSSL for TLS where it is found. Built with CMake 3.16 or
 later.
 
 ```cmake
-# An application's CMakeLists.txt: from a checkout of the repository,
-add_subdirectory(path/to/database/clients/cpp)
+# An application's CMakeLists.txt: from the release's tag,
+include(FetchContent)
+FetchContent_Declare(hoie_database_client
+    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.8.tar.gz
+    SOURCE_SUBDIR clients/cpp)
+FetchContent_MakeAvailable(hoie_database_client)
+# or from a checkout of the repository, add_subdirectory(path/to/database/clients/cpp),
 # or, once installed (cmake --install), find_package(hoie_database_client REQUIRED)
 target_link_libraries(app PRIVATE hoie::hoie_database_client)
 ```
+
+Each release of the repository is tagged `cpp-v<version>`.
 
 ```cpp
 #include <hoie/database/client.hpp>

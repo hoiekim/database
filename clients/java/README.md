@@ -6,14 +6,11 @@ later.
 
 ```xml
 <dependency>
-  <groupId>io.github.hoiekim</groupId>
+  <groupId>kim.hoie</groupId>
   <artifactId>database-client</artifactId>
   <version>0.1.8</version>
 </dependency>
 ```
-
-It is not on Maven Central yet. Until it is, install it from this
-repository with `mvn install` in `clients/java`.
 
 ```java
 import static io.github.hoiekim.database.client.Expr.*;
@@ -274,7 +271,7 @@ role create|grant|revoke|drop ...`).
 
 ## In the application's process
 
-The package `io.github.hoiekim:database` holds the database in the
+The package `kim.hoie:database` holds the database in the
 application's own process and gives this client of it (`bindings/java`
 in the repository). It does so with `Client.connect(config, connector)`:
 the `Connector` opens a `Transport` for each of the client's
@@ -306,7 +303,7 @@ mvn verify
 
 With `DATABASE_TEST_EMBEDDED=1` the integration tests run against a
 directory held in the test's process by the package
-`io.github.hoiekim:database`, but for those about what only a server
+`kim.hoie:database`, but for those about what only a server
 has. That package depends on this one, so this one cannot depend on it
 back: the tests reach `io.github.hoiekim.database.Embedded` by
 reflection, and the Maven profile `embedded`, which the variable turns

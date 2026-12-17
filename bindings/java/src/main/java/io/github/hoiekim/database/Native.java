@@ -71,7 +71,7 @@ final class Native {
         try {
             System.loadLibrary(LIBRARY);
         } catch (UnsatisfiedLinkError e) {
-            UnsatisfiedLinkError missing = new UnsatisfiedLinkError("io.github.hoiekim:database carries no native library for "
+            UnsatisfiedLinkError missing = new UnsatisfiedLinkError("kim.hoie:database carries no native library for "
                     + platform() + ", and " + e.getMessage() + "; set hoie.database.library to the library's file");
             missing.initCause(e);
             throw missing;

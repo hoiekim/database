@@ -1,6 +1,6 @@
 [package]
 name = "hoie-database-java"
-description = "The native library of the Maven package io.github.hoiekim:database: the database held in the application's process"
+description = "The native library of the Maven package kim.hoie:database: the database held in the application's process"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -190,10 +190,15 @@ jobs:
       DATABASE_BIN: ${{ github.workspace }}/target/debug/database
     steps:
       - uses: actions/checkout@v4
+      # The module links the library from where CGO_LDFLAGS says, a
+      # directory with the static library alone, as an application gives
+      # it the release's archive.
       - name: Build the server and the library
         run: |
           cargo build -p hoie-database --locked --features tls
           cargo build --release --locked --manifest-path bindings/Cargo.toml -p hoie-database-c
+          mkdir -p bindings/target/static
+          cp bindings/target/release/libhoie_database_embedded.a bindings/target/static/
       - uses: actions/setup-go@v5
         with:
           # The oldest the modules take: what is used of a newer one
@@ -209,6 +214,8 @@ jobs:
       # directory: `bindings/go` cannot be imported by `clients/go`.
       - name: In the application's process
         working-directory: bindings/go
+        env:
+          CGO_LDFLAGS: -L${{ github.workspace }}/bindings/target/static
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
