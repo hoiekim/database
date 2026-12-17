@@ -36,6 +36,7 @@
 #if HOIE_DATABASE_TEST_TLS
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -1945,6 +1946,10 @@ TEST(a_client_connects_over_a_unix_domain_socket) {
     missing.socket = own.socket_path() + ".none";
     DbError gone = REFUSED(Connection, missing);
     CHECK(contains(gone.message(), *missing.socket));
+    // A NUL ends no path early, as the Rust client refuses it.
+    Config cut = config;
+    cut.socket = own.socket_path() + std::string("\0extra", 6);
+    CHECK(contains(REFUSED(Connection, cut).message(), "the path is not one a Unix domain socket can have"));
     Config encrypted = config;
     encrypted.tls = Tls{harness::fixture("ca.pem"), std::nullopt};
     DbError both = REFUSED(InvalidRequest, encrypted);
@@ -2229,8 +2234,13 @@ public:
             check::fail("cannot listen for a TLS server");
         }
         port_ = ntohs(at.sin_port);
+        if (::pipe(stop_) != 0) check::fail("cannot make a TLS server's stop pipe");
         serving_ = std::thread([this] {
             for (;;) {
+                // Woken by a client, or by the stop pipe: a listener's
+                // shutdown wakes accept on Linux alone.
+                pollfd fds[2] = {{listener_, POLLIN, 0}, {stop_[0], POLLIN, 0}};
+                if (::poll(fds, 2, -1) < 0 || fds[1].revents != 0) return;
                 const int fd = ::accept(listener_, nullptr, nullptr);
                 if (fd < 0) return;
                 std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context_.get()), &SSL_free);
@@ -2242,8 +2252,11 @@ public:
         });
     }
     ~OpenSslServer() {
-        ::shutdown(listener_, SHUT_RDWR);
+        const char stop = 0;
+        (void)!::write(stop_[1], &stop, 1);
         serving_.join();
+        ::close(stop_[0]);
+        ::close(stop_[1]);
         ::close(listener_);
     }
     OpenSslServer(const OpenSslServer&) = delete;
@@ -2253,6 +2266,7 @@ public:
 private:
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context_{SSL_CTX_new(TLS_server_method()), &SSL_CTX_free};
     int listener_ = -1;
+    int stop_[2] = {-1, -1};
     std::uint16_t port_ = 0;
     std::thread serving_;
 };
@@ -3021,6 +3035,30 @@ TEST(a_chain_with_a_key_webpki_distrusts_is_refused) {
             std::vector<Bytes> chain_of = taken;
             chain_of[static_cast<std::size_t>(i)] = der(i2d_X509, changed.get());
             CHECK_EQ(detail::chain_refusal(chain_of), X509_V_ERR_CERT_REJECTED);
+        });
+    }
+}
+
+// A certificate block holding bytes after the certificate is refused, in
+// a tls_ca file as in a tls_cert file, as the Rust client refuses it.
+TEST(a_certificate_followed_by_more_bytes_is_refused) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(harness::fixture("ca.pem").c_str(), "r"), &BIO_free);
+    std::unique_ptr<X509, decltype(&X509_free)> read(in ? PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr) : nullptr, &X509_free);
+    if (!read) check::fail("cannot read ca.pem");
+    Bytes block(static_cast<std::size_t>(i2d_X509(read.get(), nullptr)));
+    unsigned char* at = block.data();
+    i2d_X509(read.get(), &at);
+    block.push_back(0x05);
+    block.push_back(0x00);
+    const std::string path = harness::temp_dir() + "/trailing.pem";
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
+    if (!out || PEM_write_bio(out.get(), PEM_STRING_X509, "", block.data(), static_cast<long>(block.size())) <= 0) check::fail("cannot write " + path);
+    out.reset();
+    const std::string nowhere = "database://test:" + PASSWORD + "@localhost:1?";
+    for (const std::string& setting : {std::string("tls_ca="), std::string("tls_cert=")}) {
+        check::part(setting, [&] {
+            CHECK_EQ(REFUSED(Connection, nowhere + setting + percent(path)).message(), "TLS cannot be set up: " + path + ": a certificate in the file cannot be read");
         });
     }
 }

@@ -173,7 +173,8 @@ std::unique_ptr<Socket> open_unix(const std::string& path, Clock::time_point dea
     const auto unreachable = [&](const std::string& why) { return DbError(ErrorCode::Connection, "cannot reach the database at " + path + ": " + why); };
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
-    if (path.empty() || path.size() >= sizeof address.sun_path) {
+    // A NUL would end the path early, or name an abstract socket.
+    if (path.empty() || path.size() >= sizeof address.sun_path || path.find('\0') != std::string::npos) {
         throw unreachable("the path is not one a Unix domain socket can have");
     }
     std::memcpy(address.sun_path, path.data(), path.size());
@@ -661,6 +662,12 @@ std::vector<Certificate> certificates_of(const std::string& path) {
         if (certificate) {
             const unsigned char* at = data;
             read = d2i_X509(nullptr, &at, length);
+            if (read != nullptr && at != data + length) {
+                // Bytes after the certificate, which the Rust client
+                // refuses: the block is not a certificate alone.
+                X509_free(read);
+                read = nullptr;
+            }
         }
         OPENSSL_free(name);
         OPENSSL_free(header);
