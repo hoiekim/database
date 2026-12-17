@@ -20,6 +20,7 @@ endfunction()
 hoie_database_test(vectors)
 hoie_database_test(builders)
 hoie_database_test(values)
+hoie_database_test(transport)
 
 # The integration suite, against a server; and, built with the embedded
 # package, against a directory held in the process when

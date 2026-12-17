@@ -161,6 +161,20 @@ Config Config::from_url(std::string_view url) {
             config.statement_timeout = seconds(value);
         } else if (key == "lock_wait") {
             config.lock_wait = seconds(value);
+        } else if (key == "optimistic_runs") {
+            // Read as Rust reads a number: digits, after an optional `+`.
+            const std::string_view digits = !value.empty() && value.front() == '+' ? std::string_view(value).substr(1) : std::string_view(value);
+            std::size_t n = 0;
+            const auto [end, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
+            if (digits.empty() || !all_digits(digits) || ec != std::errc() || end != digits.data() + digits.size()) {
+                throw bad("optimistic_runs must be a number");
+            }
+            config.optimistic_runs = n;
+        } else if (key == "socket") {
+            if (value.empty()) {
+                throw bad("socket must be a path");
+            }
+            config.socket = value;
         } else if (key == "name") {
             config.name = value;
         } else if (key == "tls") {
@@ -168,11 +182,11 @@ Config Config::from_url(std::string_view url) {
                 throw bad("tls must be on or off");
             }
             on = value == "on";
-        } else if (key == "tls_ca") {
-            if (value.empty()) {
-                throw bad("tls_ca must be a path");
+        } else if (key == "tls_ca" || key == "tls_cert") {
+            if (value.empty() || how.ca || how.cert) {
+                throw bad("one of tls_ca and tls_cert, which must be a path");
             }
-            how.ca = value;
+            (key == "tls_ca" ? how.ca : how.cert) = value;
         } else if (key == "tls_name") {
             if (value.empty()) {
                 throw bad("tls_name must be a name");
@@ -189,12 +203,15 @@ Config Config::from_url(std::string_view url) {
     }
     // A setting that says how to verify the server is not one to drop
     // quietly: with `tls=off` beside it, the URL contradicts itself.
-    const bool verifies = how.ca.has_value() || how.name.has_value();
+    const bool verifies = how.ca.has_value() || how.cert.has_value() || how.name.has_value();
     if (on == false && verifies) {
         throw bad("tls=off beside a setting that only TLS uses");
     }
     if (on.value_or(false) || verifies) {
         config.tls = how;
+    }
+    if (config.tls && config.socket) {
+        throw bad("a Unix domain socket is not encrypted: give socket or TLS, not both");
     }
     return config;
 }

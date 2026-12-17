@@ -321,6 +321,12 @@ Expr val(Value value) {
 Expr null() {
     return val(Value());
 }
+Expr param(std::int64_t n) {
+    if (n < 0 || n > 0xFFFFFFFFLL) {
+        throw std::out_of_range(std::to_string(n) + " is not a parameter's number: they are 0 to 4294967295");
+    }
+    return Expr(ast::Expr{ast::Param{static_cast<std::uint32_t>(n)}});
+}
 Expr now() {
     return call(Func::Now);
 }
@@ -555,6 +561,12 @@ Query Query::index_ranges(std::string_view index, std::vector<KeyRange> ranges) 
     }
     ast::QuerySpec spec = spec_;
     spec.access = std::move(access);
+    return Query(std::move(spec));
+}
+
+Query Query::whole() const {
+    ast::QuerySpec spec = spec_;
+    spec.access = ast::Whole{};
     return Query(std::move(spec));
 }
 

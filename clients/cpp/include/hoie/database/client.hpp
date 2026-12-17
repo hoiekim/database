@@ -23,6 +23,7 @@
 #define HOIE_DATABASE_CLIENT_HPP
 
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iosfwd>
@@ -42,10 +43,6 @@
 #include "values.hpp"
 
 namespace hoie::database {
-
-/// How many times `Client::transaction` runs its work beside other writers
-/// before it runs it as the only one.
-inline constexpr int OPTIMISTIC_RUNS = 2;
 
 namespace detail {
 class Pool;
@@ -120,6 +117,101 @@ private:
     std::vector<Row> rows_;
 };
 
+/// What a query made the server read: the answer of `Db::explain`.
+///
+/// A query reads the range it names, in order, and filters what that
+/// gives; one that names none reads a range the server chose from its
+/// filter, or the whole table. What can be wrong with either is that far
+/// more is read than the query returns, and these figures say so, with
+/// the way in that was taken.
+struct Explained {
+    /// Entries read from indexes: those of an ordered index's range, the
+    /// children a tree walk found, a search's hits.
+    std::uint64_t index_entries = 0;
+    /// Rows read from tables: in key order, through an index, and by joins
+    /// and subqueries.
+    std::uint64_t rows_read = 0;
+    /// Rows the query returned.
+    std::uint64_t rows_returned = 0;
+    /// How long the server took over it.
+    std::chrono::microseconds took{0};
+    /// The way into each table: the query's own if it named one, then each
+    /// the server chose, for the query or for a join or subquery of it,
+    /// marked `chosen`. For example `"mails" by index "mails_user_date",
+    /// chosen`, or `"mails" by the whole table, chosen` where nothing fit.
+    std::string way;
+};
+
+/// A statement to run many times with different values, as a prepared
+/// statement is in SQL. Where the values go it says `param(0)`,
+/// `param(1)`, and so on; `Db::execute` then runs it with a value for
+/// each.
+///
+/// Each connection sends the statement to the server once, which keeps it
+/// as it is decoded; after that only its number and the values travel.
+/// That is most of what a small request costs either side, so it is worth
+/// doing for whatever an application runs often: build each such
+/// statement once, when the application starts, and keep it.
+///
+///   const Prepared by_token(Query::table("sessions").index("sessions_token", KeyRange::eq({param(0)})));
+///   std::optional<Row> session = db.execute(by_token, {token_hash}).opt();
+///
+/// Cheap to copy and to share between threads. It belongs to no client or
+/// connection, and may be used with any, inside a transaction or not.
+class Prepared {
+public:
+    explicit Prepared(const Query& query);
+    explicit Prepared(const Insert& insert);
+    explicit Prepared(const Update& update);
+    explicit Prepared(const Delete& del);
+
+    /// What connections know it by: unlike any other's in this process.
+    std::uint64_t id() const noexcept { return id_; }
+    /// The request that runs it with these values. The statement goes
+    /// along; a connection that has sent it before leaves it out.
+    codec::request::Prepared run(std::vector<Value> params) const;
+
+private:
+    explicit Prepared(codec::Request statement);
+
+    std::uint64_t id_;
+    codec::RequestPtr statement_;
+};
+
+/// Statements to run as one transaction, sent to the server whole: see
+/// `Client::batch`. Each method returns a new batch and leaves this one
+/// as it was.
+class Batch {
+public:
+    Batch() = default;
+
+    /// Adds a statement, to run after those added before it.
+    Batch add(const Query& query) const;
+    Batch add(const Insert& insert) const;
+    Batch add(const Update& update) const;
+    Batch add(const Delete& del) const;
+    /// Adds a prepared statement with the values to run it with.
+    Batch add_prepared(const Prepared& prepared, std::vector<Value> params = {}) const;
+    /// Says how many rows the statement added last must affect (a query:
+    /// return). If it affects any other number the batch stops there with
+    /// `ErrorCode::Unmet`, and nothing of it takes effect. This is how a
+    /// later statement is made to depend on an earlier one: debit an
+    /// account `filter`ed on its balance and `expect(1)`, and the credit
+    /// after it happens only if the debit did. A negative number is
+    /// refused here, with `std::out_of_range`; on a batch of no statements
+    /// this does nothing.
+    Batch expect(std::int64_t rows) const;
+
+    std::size_t size() const noexcept { return items_.size(); }
+    bool empty() const noexcept { return items_.empty(); }
+    const std::vector<codec::request::BatchItem>& items() const noexcept { return items_; }
+
+private:
+    Batch with(codec::Request statement) const;
+
+    std::vector<codec::request::BatchItem> items_;
+};
+
 /// What a `Client` and a `Transaction` have in common, so code that reads
 /// and writes can be handed either.
 ///
@@ -142,6 +234,16 @@ public:
     Rows insert(const Insert& insert);
     Rows update(const Update& update);
     Rows delete_(const Delete& del);
+    /// Runs a prepared statement with a value for each of its `param`s, in
+    /// order: see `Prepared`. The result is what the statement gives when
+    /// run as it is: a query's rows, or what a write returns.
+    Rows execute(const Prepared& prepared, std::vector<Value> params = {});
+    /// Runs a query and says what it made the server read, instead of
+    /// giving its rows: see `Explained`. For finding out why a query is
+    /// slow, or whether one will be when the table has grown.
+    Explained explain(const Query& query);
+    /// The same for a prepared query run with these values.
+    Explained explain_prepared(const Prepared& prepared, std::vector<Value> params = {});
 
     /// Creates a table. An error if one of that name exists.
     void create_table(const TableDef& table);
@@ -183,7 +285,12 @@ private:
 /// a time.
 class Transaction : public Db {
 public:
+    /// A transaction begun on the server already, on this connection.
     explicit Transaction(detail::Lease lease);
+    /// A transaction that begins on the server with its first statement,
+    /// as `begin` asks: the two travel as one request. Until then nothing
+    /// has been sent, and it reads and holds nothing.
+    Transaction(detail::Lease lease, codec::request::Begin begin);
     Transaction(Transaction&&) noexcept;
     Transaction& operator=(Transaction&&) noexcept;
     ~Transaction() override;
@@ -238,6 +345,7 @@ private:
 };
 
 class Admin;
+class Roles;
 
 /// A handle on the database, safe to share between threads. It keeps a
 /// small pool of connections and opens them as they are needed. Copies
@@ -297,10 +405,25 @@ public:
     /// therefore do nothing but talk to the database through the
     /// transaction it is given; use `exclusive` for work that must run
     /// exactly once.
+    ///
+    /// How many runs it gets beside the others is `Config::optimistic_runs`,
+    /// 2 unless set. While more than a third of this client's transactions
+    /// conflict on their first run, a second such run would mostly
+    /// conflict again, and a transaction that conflicts goes straight to
+    /// the write lock instead; and only one transaction in eight is then
+    /// run beside the others at all, which is enough to notice when the
+    /// conflicts are over.
+    ///
+    /// The transaction begins on the server with its first statement, not
+    /// when `work` is called: the two are sent as one request. What it
+    /// sees of the database is as of that statement. (For statements that
+    /// need no answers from each other, `batch` sends the whole
+    /// transaction as one.)
     template <class Work>
     auto transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
     /// Runs `work(tx)`, once, in a transaction that is the database's only
-    /// writer while it runs (see `begin`).
+    /// writer while it runs (see `begin`). It becomes the writer with its
+    /// first statement, which is when it begins on the server.
     template <class Work>
     auto exclusive(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
     /// Runs `work(tx)`, once, in a transaction that is the database's only
@@ -334,10 +457,23 @@ public:
     template <class Work>
     auto serial(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
     /// The same for a transaction that only reads: `work` sees one moment
-    /// of the database.
+    /// of the database, that of its first statement.
     template <class Work>
     auto read(Work&& work) -> std::invoke_result_t<Work&, Transaction&>;
 
+    /// Runs the statements of `batch` as one transaction, in one request:
+    /// all of them take effect or none does, nothing else is written
+    /// between them, and they are on disk when this returns. Gives one
+    /// result for each statement, in order; a batch of none sends nothing.
+    ///
+    /// This is for a transaction whose statements need nothing from each
+    /// other's answers. Where `transaction` talks to the server once per
+    /// statement and may be run again after a conflict, a batch is one
+    /// round trip and runs once, as the database's only writer for the
+    /// moment it takes. A statement can still be made a condition of the
+    /// rest: see `Batch::expect`. A batch of queries alone reads one moment
+    /// of the database and holds nobody up.
+    std::vector<Rows> batch(const Batch& batch);
     /// Takes the named lock, waiting as long as it takes. The lock belongs
     /// to the guard, not to a transaction: it is held until the guard
     /// unlocks it or is destroyed. For work that only one process should
@@ -348,12 +484,17 @@ public:
 
     /// Server-wide operations. Most need the administrator's password.
     Admin admin() const;
+    /// The roles of this client's database: who else may connect to it,
+    /// and what they may do. For a client that connected with the
+    /// database's own password or the administrator's, not as a role.
+    Roles roles() const;
 
 protected:
     codec::Response call(const codec::Request& request) override;
 
 private:
     friend class Admin;
+    friend class Roles;
     friend class WeakClient;
     friend struct detail::Access;
     explicit Client(std::shared_ptr<detail::Pool> pool) : pool_(std::move(pool)) {}
@@ -361,6 +502,12 @@ private:
     /// A serial transaction, if the connection is one that has them (see
     /// `serial`); none, having begun nothing, if not.
     std::optional<Transaction> begin_serial();
+    /// A transaction that begins on the server with its first statement.
+    Transaction begin_later(TxnKind kind);
+    // The pool's count of conflicts, for `transaction`: see pool.hpp.
+    std::uint32_t first_run();
+    bool contended() const;
+    void note_first_run(bool conflicted, std::uint32_t stood_for);
     std::optional<LockGuard> lock_for(std::string_view name, std::int64_t wait_ms);
 
     std::shared_ptr<detail::Pool> pool_;
@@ -376,6 +523,86 @@ public:
 
 private:
     std::weak_ptr<detail::Pool> pool_;
+};
+
+/// What a role of the database may do: one entry of `Roles::list`.
+struct RoleRights {
+    std::string role;
+    /// The table the rights are on; none for the rights the role holds on
+    /// every table, which every role is listed with, held or not.
+    std::optional<std::string> table;
+    Rights rights;
+
+    friend bool operator==(const RoleRights& a, const RoleRights& b) noexcept { return a.role == b.role && a.table == b.table && a.rights == b.rights; }
+    friend bool operator!=(const RoleRights& a, const RoleRights& b) noexcept { return !(a == b); }
+};
+
+/// The roles of a database. See `Client::roles`.
+///
+/// A role is a name with a password of its own and rights on tables. A
+/// client connects as one by naming it (`Config::role`, `?role=` in the
+/// URL) with the role's password, and each of its statements is then
+/// refused unless the role holds the right for everything the statement
+/// would read or change.
+class Roles {
+public:
+    explicit Roles(Client client) : client_(std::move(client)) {}
+
+    /// Makes a role, which may do nothing until it is granted rights.
+    void create(std::string_view name, std::string_view password);
+    /// Makes a role unless there is one of that name, which is left as it
+    /// is, password and rights.
+    void create_if_not_exists(std::string_view name, std::string_view password);
+    /// Removes a role and its rights. Its connections are refused from
+    /// their next statement on.
+    void drop(std::string_view name);
+    void drop_if_exists(std::string_view name);
+    /// Changes a role's password. Connections already open stay open.
+    void set_password(std::string_view name, std::string_view password);
+    /// Gives a role rights on one table.
+    void grant(std::string_view role, Rights rights, std::string_view table);
+    /// Gives a role rights on every table of the database, those made
+    /// later included. `Rights::SCHEMA` so given is also the right to
+    /// create tables.
+    void grant_everywhere(std::string_view role, Rights rights);
+    /// Takes rights on one table from a role. Fails, having changed
+    /// nothing, if the role holds one of them on every table: such a right
+    /// is taken with `revoke_everywhere`.
+    void revoke(std::string_view role, Rights rights, std::string_view table);
+    /// Takes rights from a role on every table, however they were granted.
+    /// When this returns, no statement that begins runs by them.
+    void revoke_everywhere(std::string_view role, Rights rights);
+    /// Every role and what it may do, by role and then by table.
+    std::vector<RoleRights> list();
+
+private:
+    codec::Response call(codec::request::Admin action);
+
+    Client client_;
+};
+
+/// A database held for a move: see `Admin::hold`. Destroyed, or released,
+/// it closes its connection, and the database takes writes again.
+class Held {
+public:
+    Held(detail::Lease lease, std::string name);
+    Held(Held&&) noexcept;
+    Held& operator=(Held&&) noexcept;
+    ~Held();
+
+    const std::string& name() const noexcept { return name_; }
+    /// Drops the held database, on the connection that holds it. If the
+    /// hold was lost meanwhile (the server restarted, the connection
+    /// broke), so was the connection, and nothing is dropped: a database
+    /// that took writes since it was copied is never removed by this. The
+    /// hold ends with it, whatever the answer.
+    void drop_database();
+    /// Lets go of the database, which takes writes again.
+    void release() noexcept;
+
+private:
+    std::unique_ptr<detail::Lease> lease_;
+    std::string name_;
 };
 
 /// Server-wide operations. See `Client::admin`.
@@ -407,6 +634,45 @@ public:
     /// and verified.
     void restore(std::istream& source, bool replace = false);
 
+    /// Writes a base of the named databases, or of all of them when none
+    /// is named, to the server's archive: the data file as of a
+    /// checkpoint, which the archived log after it brings to any later
+    /// moment. The server writes one by itself where the archive has none;
+    /// a newer one makes a restore shorter, and lets what is older be
+    /// removed from the archive. Returns a line for each base.
+    std::string base(const std::vector<std::string>& databases = {});
+    /// Reads the server's archive and reports what it holds of the
+    /// histories `history` names: a database's name, one history's name,
+    /// or nothing for all of them. An error if one is not whole: a base or
+    /// a log file is damaged or missing. With `commits`, the report has a
+    /// line for every commit: its position in the log, as
+    /// `Moment::position` takes it, and its time.
+    std::string archive(std::string_view history = "", bool commits = false);
+    /// Makes the database `target` what `from` held at the moment `to`,
+    /// from the server's archive. `from` is a database's name, or the
+    /// name of one history in the archive. `target` must not exist unless
+    /// `replace` is given; replaced, it keeps its password, and new, it
+    /// takes `password`. The server is as it was if this fails.
+    std::string recover(std::string_view from, const Moment& to, std::string_view target, bool replace, std::string_view password);
+
+    /// Holds the named database for a move to another server: once this
+    /// returns it takes no write, and a dump taken from then on holds
+    /// every commit it ever acknowledged. Reads go on. The hold lasts as
+    /// long as the guard: destroyed, or lost with its connection or with
+    /// the server, the database takes writes again. See `move_database`.
+    /// Only a server built with its `cluster` feature holds.
+    Held hold(std::string_view name);
+    /// Asks a server of a cluster to have the named database, restoring
+    /// it from the cluster's archive if no server has it. With `force`,
+    /// also when another server has it: for a server that is gone for
+    /// good, at the price of what it committed since its last log file
+    /// reached the archive.
+    void attach(std::string_view name, bool force = false);
+    /// Asks a server of a cluster to let the named database go: all of it
+    /// is then in the cluster's archive, and the next connection to it has
+    /// it restored on whichever server is given it.
+    void detach(std::string_view name);
+
 private:
     codec::Response call(codec::request::Admin action);
     std::string text(codec::request::Admin action, std::string_view what);
@@ -414,33 +680,72 @@ private:
     Client client_;
 };
 
+/// Moves a database from one server to another, with everything it holds:
+/// tables, rows, counters, roles and its password. `source` and
+/// `destination` are clients with each server's administrator's password.
+/// Returns the bytes copied.
+///
+/// The database takes no write from the moment the move begins: a write
+/// is answered `Unavailable`, and reads go on. It is then copied as it
+/// stands, and dropped from the source only once the destination holds
+/// all of it. So every commit acknowledged before the move is at the
+/// destination after it, and none was acknowledged during it. A move that
+/// fails, or is cut off, before the destination has been sent the end of
+/// the restore leaves the database on the source, taking writes again,
+/// and nothing at the destination.
+///
+/// The outcomes that are not one of those two come after that. The
+/// connection to the source lost while it is asked to drop the database:
+/// whether it did is then not known here. The connection to the
+/// destination lost once it has been sent the end of the restore: whether
+/// the destination put the database in place is not known here. Either
+/// error says so and what to look at, and nothing is removed. And a move
+/// cut off once the destination has been sent that end (its process or
+/// the source killed) may leave the database on both; the source's then
+/// takes writes again and is the one to keep.
+///
+/// The source must be a server built with its `cluster` feature (see
+/// `Admin::hold`), and its client must have room for two connections: one
+/// holds the database while the other dumps it.
+std::uint64_t move_database(const Client& source, const Client& destination, std::string_view name);
+
 // ------------------------------------------------------------ templates
 
 template <class Work>
 auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction&> {
     using Result = std::invoke_result_t<Work&, Transaction&>;
-    for (int run = 0; run < OPTIMISTIC_RUNS; ++run) {
-        Transaction tx = begin_optimistic();
-        bool conflicted = false;
+    // Where conflicts are the rule, a run beside the others mostly
+    // conflicts: a second such run is not made, and of the first runs only
+    // enough to notice when that is over.
+    const std::uint32_t first = first_run();
+    const std::size_t runs = config().optimistic_runs;
+    for (std::size_t run = 0; run < runs; ++run) {
+        if (run == 0 ? first == 0 : contended()) {
+            break;
+        }
+        Transaction tx = begin_later(TxnKind::Optimistic);
         try {
             if constexpr (std::is_void_v<Result>) {
                 work(tx);
                 tx.commit();
+                if (run == 0) note_first_run(false, first);
                 return;
             } else {
                 Result value = work(tx);
                 tx.commit();
+                if (run == 0) note_first_run(false, first);
                 return value;
             }
         } catch (const std::exception&) {
             // A conflict met inside the work or at its commit, and nothing
             // else, is a reason to run it again.
-            conflicted = tx.conflicted();
+            const bool conflicted = tx.conflicted();
             tx.abandon();
             if (!conflicted) {
                 throw;
             }
         }
+        if (run == 0) note_first_run(true, 1);
     }
     return exclusive(std::forward<Work>(work));
 }
@@ -448,7 +753,7 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
 template <class Work>
 auto Client::exclusive(Work&& work) -> std::invoke_result_t<Work&, Transaction&> {
     using Result = std::invoke_result_t<Work&, Transaction&>;
-    Transaction tx = begin();
+    Transaction tx = begin_later(TxnKind::Exclusive);
     if constexpr (std::is_void_v<Result>) {
         work(tx);
         tx.commit();
@@ -498,7 +803,7 @@ auto Client::serial(Work&& work) -> std::invoke_result_t<Work&, Transaction&> {
 
 template <class Work>
 auto Client::read(Work&& work) -> std::invoke_result_t<Work&, Transaction&> {
-    Transaction tx = begin_read();
+    Transaction tx = begin_later(TxnKind::Read);
     // The transaction only reads: it is ended, whether the work returns or
     // throws, by the rollback of its destructor.
     return work(tx);

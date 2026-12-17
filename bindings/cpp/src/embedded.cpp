@@ -245,6 +245,7 @@ Client Embedded::client(std::string_view name, bool admin, const Settings& setti
     if (settings.pool_size) config.pool_size = *settings.pool_size;
     if (settings.statement_timeout) config.statement_timeout = *settings.statement_timeout;
     if (settings.lock_wait) config.lock_wait = *settings.lock_wait;
+    if (settings.optimistic_runs) config.optimistic_runs = *settings.optimistic_runs;
     Client made = Client::connect(config, [database] { return std::make_unique<Connection>(database); });
     std::unique_lock<std::mutex> hold(state_->mutex);
     if (state_->closed.load()) {

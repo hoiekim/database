@@ -1583,8 +1583,10 @@ A restore reads the stream into new databases under temporary names,
 row by row, rebuilding every index as it goes. The rows are taken as
 they were dumped: each record's checksum is verified, but unique keys,
 foreign keys and checks are not tested again. Only when the whole stream
-has been read and verified are the databases renamed into place. A stream that is cut short or
-damaged leaves the server as it was.
+has been read and verified, and the client has said it is the end
+(`RestoreEnd`), are the databases renamed into place. A stream that is
+cut short or damaged, or a connection that ends before that word, even
+after the last byte of the dump, leaves the server as it was.
 
 ## A cluster (`server/src/cluster.rs`, `server/src/route.rs`)
 
@@ -1856,13 +1858,20 @@ since it was copied is never the one dropped.
 
 **The order** (`move_database`): the destination is asked whether it
 has the name; the source is held; the restore builds the database
-aside and names it only when the stream has ended whole; the source
-drops. A failure before the drop leaves the source, let go of, and
-nothing at the destination. One outcome is not settled by the command:
-the connection lost while the source is asked to drop. The request may
-be in the server or nowhere, and asking afterwards does not decide it,
-since a drop under way would still show the database. So the command
-removes nothing and says what to look at.
+aside and names it only when the client sends its end (`RestoreEnd`),
+after the whole stream; the source drops. A failure before the
+destination has been sent that end leaves the source, let go of, and
+nothing at the destination. Two outcomes are not settled by the
+command. The connection lost while the source is asked to drop: the
+request may be in the server or nowhere, and asking afterwards does not
+decide it, since a drop under way would still show the database. And a
+move cut off once the destination has been sent the end, before the
+drop: the command or the source killed, or the destination's answer
+lost. The destination runs a request it has read to its end, so it may
+have put the database in place while the source, let go of, takes
+writes again; the database is then on both, and the source's is the one
+to keep. In neither does the command remove anything; where it is
+still running, it says what to look at.
 
 ## Limits worth knowing
 
