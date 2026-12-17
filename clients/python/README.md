@@ -48,7 +48,8 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
 
 - **Names the language takes get an underscore:** `and_`, `or_`, `not_`,
   `KeyRange.is_`, `Delete.from_`, `all_`, `any_`, `list_`, `sum_`, `min_`,
-  `max_`. `Expr.Depth` and `Expr.Rank` are `depth()` and `rank()`.
+  `max_`, and `recover(from_=...)`. `Expr.Depth` and `Expr.Rank` are
+  `depth()` and `rank()`.
   Constructors are plain calls: `TableDef("t")`, `ColumnDef("c", Type.INT)`,
   `IndexDef("i")`.
 - **Expressions are built with methods, not `and`/`or`/`not`:**
@@ -57,30 +58,36 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   instead of silently dropping half a filter. `+ - * / %` and unary `-`
   work on expressions.
 - **Builders do not change:** each method returns a new builder, so a
-  query kept in a variable can be narrowed twice.
+  query kept in a variable can be narrowed twice. A `Batch` is the same.
 - **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
   so it needs a server that speaks it: one released with summary indexes
   (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` raises; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `serial(work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `exclusive` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `keep_start(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
+- **Properties where Rust has methods without arguments:** `db.admin`
+  and `db.roles`. Rights are `Rights`, an `enum.IntFlag`:
+  `Rights.READ | Rights.INSERT`.
+- **A hold is a context manager** (`with db.admin.hold("shop") as
+  held:`), and `move_database(source, destination, name)` is a function
+  of the package.
+- **`serial(work)`** begins a serial transaction on a directory held in
+  the application's process, and is `exclusive` over a server
+  (`docs/CLIENT.md`).
 - **Calls block.** A `Client` may be shared between threads; it keeps a
   pool of connections (8 by default, `?pool=n` in the URL). A
   transaction is used by one thread at a time.
 - **A transaction is a context manager:** it commits when the block
   ends and rolls back if the block raises. `db.transaction(work)` is the
-  one that runs `work` again after a conflict, as in the Rust client:
-  twice beside other writers, then as the database's only writer.
+  one that runs `work` again after a conflict, as in the Rust client
+  (`docs/CLIENT.md`, "Transactions"): `optimistic_runs` times beside
+  other writers, 2 unless set (`?optimistic_runs=1` in the URL, or 0 to
+  take the write lock from the start), then as the database's only
+  writer; and while more than a third of a client's transactions
+  conflict on their first run, only one in eight still runs beside the
+  others first. `transaction`, `exclusive` and `read` begin with their
+  first statement, in the same request; `begin()`, `begin_optimistic()`
+  and `begin_read()` begin at once.
 
 ```python
 with db.begin() as tx:              # exclusive; begin_optimistic(), begin_read()
@@ -90,6 +97,39 @@ with db.lock("shop.migrate"):       # a named lock, held until the block ends
     migrate(db)
 ```
 
+
+## Prepared statements, batches and explain
+
+A statement run often is built once with `param(n)` where its values
+go, and run with `execute`: each connection sends it to the server
+once, and after that only its number and the values travel.
+
+```python
+by_user = Prepared(Query.table("mails").index("mails_user_date", KeyRange.eq([param(0)])).limit(50))
+page = db.execute(by_user, [user_id])
+```
+
+A `Batch` is several statements sent as one request and run as one
+transaction, which is one round trip instead of one per statement.
+`expect(n)` after a statement makes the batch stop with
+`ErrorCode.UNMET`, and leaves nothing of it done, unless that statement
+affected exactly `n` rows:
+
+```python
+moved = db.batch(
+    Batch()
+    .add(Update.table("accounts").key([1]).filter(col("balance").ge(10)).set("balance", col("balance") - 10))
+    .expect(1)
+    .add(Update.table("accounts").key([2]).set("balance", col("balance") + 10))
+    .add_prepared(by_user, [user_id])
+)  # a Rows for each statement
+```
+
+`db.explain(query)` (or `explain_prepared`) runs a query and answers
+what it made the server read: `index_entries`, `rows_read`,
+`rows_returned`, `took` and `way`, the way into each table, such as
+`"mails" by index "mails_user_date", chosen`. `Query.whole()` makes a
+query read the table itself in primary key order, whatever its filter.
 
 ## Summary indexes
 
@@ -159,6 +199,14 @@ length, then by bytes. The server keeps an integer inside JSON exactly
 from -2^63 to 2^64-1 and reads a larger one as a float, so one beyond
 that raises `ValueError`; `float(n)` writes the float.
 
+## On the server's host
+
+An application on the server's own host can connect through the
+server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:
+`?socket=/run/database/database.sock` in the URL, or `socket=` in a
+`Config`. The host and port are then not used. A socket is never
+encrypted, so a socket and TLS together are refused.
+
 ## TLS
 
 Without a setting a connection is in the clear, the password included,
@@ -180,17 +228,18 @@ Client.connect("database://shop:secret@database.example.com?tls=on")
 |---|---|---|
 | `tls=on` | `Tls()` | TLS, the server verified against the system's certificate authorities |
 | `tls_ca=<file>` | `Tls(ca=...)` | verified against the authorities in that PEM file, and no other |
+| `tls_cert=<file>` | `Tls(cert=...)` | the server must present exactly the first certificate in that PEM file, as for a certificate of its own making; neither its names nor its dates are checked |
 | `tls_name=<name>` | `Tls(name=...)` | the name or address the certificate must be for, where that is not the host |
 | `tls=off` | `None` | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
+`tls=off` beside any of them is an invalid URL, as are `tls_ca` and
+`tls_cert` together. A client that asks for TLS always verifies the
 certificate and the name it is for: there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, raises a
 `DbError` of code `CONNECTION` before the password is sent. Only
-TLS 1.3 is spoken. The Rust client's `tls_cert`, which takes one exact
-certificate for the server's, is not here.
+TLS 1.3 is spoken.
 
 ## Errors
 
@@ -222,6 +271,23 @@ cluster").
 and a dump of the connection's own database need the administrator's
 password (`Client.connect("database://<admin password>@host")`).
 
+With the server's archive (`DATABASE_ARCHIVE`, `docs/OPERATIONS.md`),
+`base(databases)` writes a base of them to it, `archive(history,
+commits=False)` reports what it holds, and `recover(from_, to, target,
+replace=False, password="")` makes `target` what `from_` held at
+`Moment.end()`, `Moment.time(datetime)` or `Moment.position(generation,
+offset)` (as `archive(..., commits=True)` lists them).
+
+`hold(name)` holds a database for a move to another server: it takes no
+write until the `Held` is released, and a dump taken then holds every
+commit it acknowledged. `move_database(source, destination, name)`
+does the whole move with two clients that have each server's
+administrator's password: hold, dump into the destination, and drop at
+the source only once the destination has all of it. A server of a
+cluster is asked to have a database with `attach(name, force=False)`,
+and to let one go with `detach(name)`. Holding needs a server built
+with clusters.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -240,10 +306,17 @@ raises `DbError` with the same code, and a message that names the role
 and the table: `role "reader" may not read table "orders"`. A revoke
 binds the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+Roles are made and granted through `db.roles`, connected with the
+database's own password:
+
+```python
+db.roles.create("reader", "<role password>")      # create_if_not_exists, drop, drop_if_exists, set_password
+db.roles.grant("reader", Rights.READ, "orders")
+db.roles.grant_everywhere("writer", Rights.READ | Rights.INSERT | Rights.UPDATE)
+db.roles.revoke("reader", Rights.READ, "orders")  # revoke_everywhere
+for entry in db.roles.list():                     # a RoleRights per role and table
+    print(entry.role, entry.table, entry.rights)  # table None: the rights on every table
+```
 
 ## In the application's process
 
@@ -252,12 +325,14 @@ and gives this client of it (`bindings/python` in the repository). It
 does so with `Client.connect(config, connector)`: the connector opens a
 `Transport` for each of the client's connections, which answers the
 frames the client writes as a server would, and the address in
-`config` is not used.
+`config` is not used. Its clients have serial transactions:
+`serial(work)` begins one on the directory the process holds
+(`docs/CLIENT.md`).
 
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS and clusters of it
 cd clients/python
 python -m unittest discover -s tests -t .
 ```
@@ -272,11 +347,18 @@ python -m unittest discover -s tests -t .
   it on a server, describes it back as sent, and reads its totals after
   inserts, updates and deletes.
 - `tests/test_values.py`: Python values, URLs and rows, without a server.
+- `tests/test_requests.py`: the requests the vectors do not hold
+  (prepared statements, batches, `explain`, transactions that begin with
+  a statement, roles, the archive, holds) encode to the bytes
+  `docs/PROTOCOL.md` gives, what is refused before anything is sent,
+  and how a client counts conflicts, without a server.
 - `tests/test_integration.py`: every kind of request against a real
   server, in the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role (the roles themselves
-  are made with the server binary's `database role` commands). Skipped if
-  no server binary is found; `DATABASE_BIN` names one. With
+  `protocol/fixtures/tls`, through a Unix domain socket, as a role, with
+  the server's archive, and moving a database between two servers.
+  Skipped if no server binary is found; `DATABASE_BIN` names one. The
+  tests of holding and moving are skipped on a server built without
+  `cluster`, unless `DATABASE_TEST_CLUSTER` is set: then they fail. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by the package `hoie-database`, built in
   `bindings/python` and installed, but for those about what only a server

@@ -207,6 +207,14 @@ class Urls(unittest.TestCase):
         authority = Config.from_url("database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com")
         self.assertEqual(authority.tls, Tls(ca="/etc/database/ca.pem", name="db.example.com"))
         self.assertEqual(Config.from_url("database://shop:pw@db?tls_name=db.example.com&tls=on").tls, Tls(name="db.example.com"))
+        # Trusting one certificate exactly turns TLS on by itself.
+        exactly = Config.from_url("database://shop:pw@db?tls_cert=%2Fetc%2Fdatabase%2Fserver.pem&tls_name=db")
+        self.assertEqual(exactly.tls, Tls(cert="/etc/database/server.pem", name="db"))
+        self.assertEqual(Config.from_url("database://shop:pw@db?tls=on&tls_cert=server.pem").tls, Tls(cert="server.pem"))
+        self.assertEqual((c.socket, c.optimistic_runs, c.address()), (None, 2, "h:5454"))
+        local = Config.from_url("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1")
+        self.assertEqual((local.socket, local.optimistic_runs, local.address()), ("/run/database/database.sock", 1, "/run/database/database.sock"))
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=0").optimistic_runs, 0)
         self.assertIsNone(c.role)
         # A role is a setting, and the password before the host is then
         # the role's.
@@ -231,7 +239,15 @@ class Urls(unittest.TestCase):
             "database://a:b@h/d?tls_name=db&tls=off",
             "database://a:b@h/d?tls_ca=",
             "database://a:b@h/d?tls_name=",
-            "database://a:b@h/d?tls_cert=server.pem",
+            "database://a:b@h/d?tls_cert=",
+            "database://a:b@h/d?tls_ca=a&tls_cert=b",
+            "database://a:b@h/d?tls_cert=a&tls_cert=b",
+            "database://a:b@h/d?tls=off&tls_cert=server.pem",
+            "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?tls_cert=server.pem&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?socket=",
+            "database://a:b@h/d?optimistic_runs=two",
+            "database://a:b@h/d?optimistic_runs=-1",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             # A role is a role of a database, and this URL names none.

@@ -8,13 +8,15 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Protocol, Union
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, TypeVar, Union
 from urllib.parse import unquote_to_bytes
 
 from . import ast, codec
 from .errors import DbError, ErrorCode
 
 DEFAULT_PORT = 5454
+
+T = TypeVar("T")
 
 #: A pooled connection that sat idle this long is pinged before it is
 #: trusted with a request: a server restart may have closed it.
@@ -28,6 +30,22 @@ _LONGEST_WAIT = 86_400.0
 #: What stands between a database's name and a role's in the greeting:
 #: ``shop/reader``.
 _ROLE_SEPARATOR = "/"
+
+#: How many prepared statements a connection remembers the server keeps
+#: for it. The server keeps 256 and forgets the oldest; a connection that
+#: remembers one the server forgot sends it without its statement, is
+#: answered ``NOT_PREPARED`` and sends it again whole. Past this many the
+#: connection forgets them all and starts over.
+_REMEMBERED_STATEMENTS = 4 * 256
+
+#: A transaction's first run beside the other writers that conflicts
+#: counts 2 towards this many, and one that commits takes away what it
+#: stood for: past ``_CONFLICTS_MANY``, conflicts are the rule.
+_CONFLICTS_MOST = 16
+_CONFLICTS_MANY = 8
+#: While conflicts are the rule, one transaction in this many is still
+#: run beside the others first.
+_PROBE_EVERY = 8
 
 
 def _lost(what: object) -> DbError:
@@ -66,10 +84,21 @@ class Tls:
     #: carries (an address, or a name that only resolves inside a
     #: container network).
     name: Optional[str] = None
+    #: A PEM file whose first certificate the server must present, byte
+    #: for byte, in place of one an authority signed: for a server with a
+    #: certificate of its own making. Neither its names nor its dates are
+    #: checked, so ``name`` is only what the client says it wants to
+    #: reach; a renewed certificate is refused until the file is replaced.
+    #: Not together with ``ca``.
+    cert: Optional[str] = None
 
     def context(self) -> ssl.SSLContext:
         """What a client's connections are verified against: made once
         for the client, so the authorities are read once."""
+        if self.cert is not None:
+            if self.ca is not None:
+                raise DbError(ErrorCode.INVALID_REQUEST, "TLS cannot be set up: give one of ca and cert, not both")
+            return _pinned(self.cert)
         try:
             # This kind of context verifies the certificate and its name,
             # and trusts no authority until it is given one.
@@ -84,6 +113,40 @@ class Tls:
             where = "" if self.ca is None else f"{self.ca}: "
             raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {where}{e}") from None
         return context
+
+
+class _Pinned(ssl.SSLContext):
+    """A context that takes one certificate and no other: the handshake
+    proves the server holds that certificate's key, and ``_secure``
+    compares what it presented with ``certificate``."""
+
+    certificate = b""
+    path = ""
+
+
+def _pinned(path: str) -> _Pinned:
+    try:
+        with open(path, encoding="ascii") as f:
+            pem = f.read()
+    except (OSError, ValueError) as e:
+        raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: {e}") from None
+    begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
+    start = pem.find(begin)
+    stop = pem.find(end, start)
+    if start == -1 or stop == -1:
+        raise DbError(ErrorCode.INVALID_REQUEST, f"{path} holds no certificate")
+    try:
+        der = ssl.PEM_cert_to_DER_cert(pem[start : stop + len(end)])
+    except ValueError as e:
+        raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {path}: {e}") from None
+    context = _Pinned(ssl.PROTOCOL_TLS_CLIENT)
+    # Neither a chain nor a name is checked: the certificate itself is.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.certificate = der
+    context.path = path
+    return context
 
 
 @dataclass
@@ -116,20 +179,43 @@ class Config:
     #: known to be the server. ``None`` sends everything in the clear, the
     #: password included, which is right only on a network nobody else
     #: can listen on. A server may refuse such a connection (its
-    #: ``DATABASE_TLS``).
+    #: ``DATABASE_TLS``). A Unix domain socket is never encrypted, so a
+    #: configuration with both this and ``socket`` is refused.
     tls: Optional[Tls] = None
+    #: A Unix domain socket the server listens on (its
+    #: ``DATABASE_SOCKET``). When set, connections go through it and
+    #: ``host`` and ``port`` are not used: for a client on the server's
+    #: own host, where it saves each request the trip through the
+    #: network stack.
+    socket: Optional[str] = None
+    #: How many times ``Client.transaction`` runs its work beside other
+    #: writers before it runs it as the database's only writer: 2 unless
+    #: set. With 1 a transaction goes straight to the write lock after
+    #: its first conflict, which is right where conflicts are the rule
+    #: (many transactions changing the same row): a second run beside
+    #: the others would only conflict again. With 0 every transaction
+    #: takes the lock from the start.
+    optimistic_runs: int = 2
+
+    def address(self) -> str:
+        """Where connections go, for messages."""
+        return self.socket if self.socket is not None else f"{self.host}:{self.port}"
 
     @staticmethod
     def from_url(url: str) -> "Config":
         """Reads ``database://<database>:<password>@<host>[:<port>][/<database>]``
         with optional ``?pool=8&connect_timeout=10&statement_timeout=60&lock_wait=30&name=app``
-        (times in seconds), and ``&role=reader`` to connect as a role of
+        (times in seconds), ``&socket=/run/database/database.sock`` to
+        connect through the server's Unix domain socket instead of the
+        host and port, ``&optimistic_runs=1`` (see ``Config.optimistic_runs``),
+        and ``&role=reader`` to connect as a role of
         the database, with the role's password in the password's place.
         ``&tls=on`` encrypts the connection and
         verifies the server against the system's certificate authorities;
         ``&tls_ca=<file>`` against the authorities in that file instead;
+        ``&tls_cert=<file>`` by its being exactly that certificate;
         ``&tls_name=<name>`` names what the certificate must be for, where
-        that is not the host. Each of the last two turns TLS on by itself,
+        that is not the host. Each of the last three turns TLS on by itself,
         and ``&tls=off`` is the default: see ``Config.tls``. The database
         may be named before the password or as the path; an
         administrator's URL names none (``database://<password>@<host>``),
@@ -188,16 +274,27 @@ class Config:
                 config.statement_timeout = seconds()
             elif key == "lock_wait":
                 config.lock_wait = seconds()
+            elif key == "optimistic_runs":
+                if not value.isdigit():
+                    raise bad("optimistic_runs must be a number")
+                config.optimistic_runs = int(value)
+            elif key == "socket":
+                if not value:
+                    raise bad("socket must be a path")
+                config.socket = value
             elif key == "name":
                 config.name = value
             elif key == "tls":
                 if value not in ("on", "off"):
                     raise bad("tls must be on or off")
                 on = value == "on"
-            elif key == "tls_ca":
-                if not value:
-                    raise bad("tls_ca must be a path")
-                how.ca = value
+            elif key in ("tls_ca", "tls_cert"):
+                if not value or how.ca is not None or how.cert is not None:
+                    raise bad("one of tls_ca and tls_cert, which must be a path")
+                if key == "tls_ca":
+                    how.ca = value
+                else:
+                    how.cert = value
             elif key == "tls_name":
                 if not value:
                     raise bad("tls_name must be a name")
@@ -210,11 +307,13 @@ class Config:
                 raise bad("an unknown setting")
         # A setting that says how to verify the server is not one to drop
         # quietly: with ``tls=off`` beside it, the URL contradicts itself.
-        verifies = how.ca is not None or how.name is not None
+        verifies = how.ca is not None or how.cert is not None or how.name is not None
         if on is False and verifies:
             raise bad("tls=off beside a setting that only TLS uses")
         if on or verifies:
             config.tls = how
+        if config.tls is not None and config.socket is not None:
+            raise bad("a Unix domain socket is not encrypted: give socket or TLS, not both")
         return config
 
 
@@ -227,7 +326,7 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         return DbError(ErrorCode.CONNECTION, f"the TLS handshake with the database at {where} failed: {why}")
 
     try:
-        return context.wrap_socket(sock, server_hostname=name)
+        secured = context.wrap_socket(sock, server_hostname=name)
     except socket.timeout:
         raise failed("no answer in time") from None
     except ssl.SSLCertVerificationError as e:
@@ -238,6 +337,10 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         raise failed(f"{e}: the server closed the connection, as one that does not serve TLS does") from None
     except (OSError, ValueError) as e:
         raise failed(e) from None
+    if isinstance(context, _Pinned) and secured.getpeercert(binary_form=True) != context.certificate:
+        secured.close()
+        raise failed(f"its certificate is not the one in {context.path}")
+    return secured
 
 
 class Transport(Protocol):
@@ -312,9 +415,17 @@ class _Answered:
         self._transport.close()
 
 
+def _no_socket_and_tls(config: Config) -> None:
+    if config.socket is not None and config.tls is not None:
+        raise DbError(ErrorCode.INVALID_REQUEST, "a Unix domain socket is not encrypted: configure a socket or TLS, not both")
+
+
 def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
     """A socket to the server, secured if ``config`` asks for TLS."""
-    where = f"{config.host}:{config.port}"
+    _no_socket_and_tls(config)
+    where = config.address()
+    if config.socket is not None:
+        return _open_unix(config.socket, config.connect_timeout, where)
     host = config.host.strip("[]")
     if config.tls is not None and context is None:
         context = config.tls.context()
@@ -337,6 +448,41 @@ def _open(config: Config, context: Optional[ssl.SSLContext]) -> socket.socket:
         sock.close()
         raise
     return sock
+
+
+def _open_unix(path: str, timeout: float, where: str) -> socket.socket:
+    family = getattr(socket, "AF_UNIX", None)
+    if family is None:
+        raise DbError(ErrorCode.CONNECTION, "this system has no Unix domain sockets: connect by host and port")
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(min(timeout, _LONGEST_WAIT))
+        sock.connect(path)
+    except socket.timeout:
+        sock.close()
+        raise DbError(ErrorCode.CONNECTION, f"timed out connecting to the database at {where}") from None
+    except OSError as e:
+        sock.close()
+        raise DbError(ErrorCode.CONNECTION, f"cannot reach the database at {where}: {e}") from None
+    return sock
+
+
+def _with_statements(request: ast.Request, change: Callable[[int, Optional[ast.Request]], Optional[ast.Request]]) -> ast.Request:
+    """The request with the statement of each ``Prepared`` in it, however
+    deep, replaced by what ``change`` makes of its number and statement."""
+    kind, args = request.kind, request.args
+    if kind == codec.PREPARED:
+        id_, statement, params = args
+        return ast.Request(kind, (id_, change(id_, statement), params))
+    if kind == codec.BEGIN_WITH:
+        txn, lock_wait_ms, statement = args
+        return ast.Request(kind, (txn, lock_wait_ms, _with_statements(statement, change)))
+    if kind == codec.BATCH:
+        (items,) = args
+        return ast.Request(kind, (tuple((_with_statements(statement, change), expect) for statement, expect in items),))
+    if kind == codec.EXPLAIN:
+        return ast.Request(kind, (_with_statements(args[0], change),))
+    return request
 
 
 def _greeting_database(config: Config) -> str:
@@ -368,6 +514,12 @@ class Conn:
         #: is not kept for another request: the next one opens its own,
         #: which finds the database where it now is.
         self.gone = False
+        #: Set while the last request never left this side: the server
+        #: knows nothing of it, and the connection is as it was before.
+        self.unsent = False
+        #: The prepared statements the server keeps for this connection,
+        #: by number: those sent before with a request it took in.
+        self.kept: Set[int] = set()
         self.last_used = time.monotonic()
         self.sock: Union[socket.socket, _Answered]
         self.sock = _Answered(connector()) if connector is not None else _open(config, context)
@@ -409,6 +561,7 @@ class Conn:
         return b"".join(chunks)
 
     def send(self, request: ast.Request, deadline: Optional[float] = None) -> None:
+        self.unsent = True
         payload = codec.encode_request(request, self.statement_timeout_ms)
         if len(payload) > codec.MAX_FRAME:
             raise DbError(ErrorCode.INVALID_REQUEST, f"a request of {len(payload)} bytes is larger than the {codec.MAX_FRAME} allowed")
@@ -417,6 +570,7 @@ class Conn:
             # unread: the next answer read would be that one.
             raise _lost("an earlier request on this connection was abandoned before its answer was read")
         self.broken = True
+        self.unsent = False
         self.sock.settimeout(min(max(0.001, (deadline or time.monotonic() + self.patience) - time.monotonic()), _LONGEST_WAIT))
         try:
             self.sock.sendall(struct.pack("<I", len(payload)) + payload)
@@ -471,34 +625,114 @@ class Conn:
         self.broken = False
         self.last_used = time.monotonic()
 
-    def _exchange(self, request: ast.Request, deadline: float) -> ast.Response:
-        self.send(request, deadline)
+    def _answer(self, deadline: float) -> ast.Response:
+        """Reads one whole answer: a result that came in several frames
+        is put back together. An error is returned, not raised."""
         merged: Optional[ast.RowSet] = None
         while True:
             response = self.receive(deadline)
-            if response.kind == codec.R_ROWS:
-                rows: ast.RowSet = response.value
-                if merged is not None:
-                    # A result in several frames: the first frame's head,
-                    # every frame's rows.
-                    merged.rows.extend(rows.rows)
-                    rows = merged
-                if response.more:
-                    merged = rows
-                    continue
-                self.settle()
+            if response.kind != codec.R_ROWS:
+                return response
+            rows: ast.RowSet = response.value
+            if merged is not None:
+                # A result in several frames: the first frame's head,
+                # every frame's rows.
+                merged.rows.extend(rows.rows)
+                rows = merged
+            if not response.more:
                 return ast.Response(codec.R_ROWS, rows)
-            self.settle()
+            merged = rows
+
+    def _raise(self, error: DbError) -> None:
+        if error.code == ErrorCode.UNAVAILABLE:
+            self.gone = True
+        raise error
+
+    def _exchange(self, request: ast.Request, deadline: float) -> ast.Response:
+        self.send(request, deadline)
+        response = self._answer(deadline)
+        self.settle()
+        if response.kind == codec.R_ERROR:
+            self._raise(response.value)
+        return response
+
+    def _exchange_batch(self, request: ast.Request, statements: int, deadline: float) -> List[ast.Response]:
+        self.send(request, deadline)
+        answers: List[ast.Response] = []
+        for _ in range(statements):
+            response = self._answer(deadline)
             if response.kind == codec.R_ERROR:
-                if response.value.code == ErrorCode.UNAVAILABLE:
-                    self.gone = True
-                raise response.value
-            return response
+                # A batch that failed is answered with its error and
+                # nothing else.
+                self.settle()
+                self._raise(response.value)
+            answers.append(response)
+        self.settle()
+        return answers
 
     def call(self, request: ast.Request) -> ast.Response:
         """Sends a request and reads its whole answer. An error from the
         server is raised and leaves the connection usable."""
-        return self._exchange(request, time.monotonic() + self.patience)
+        return self._with_kept(request, lambda request: self._exchange(request, time.monotonic() + self.patience))
+
+    def call_batch(self, request: ast.Request, statements: int) -> List[ast.Response]:
+        """Sends a batch and reads the answer of each of its ``statements``."""
+        return self._with_kept(request, lambda request: self._exchange_batch(request, statements, time.monotonic() + self.patience))
+
+    def _with_kept(self, request: ast.Request, exchange: Callable[[ast.Request], T]) -> T:
+        """Runs ``exchange`` with the request less the prepared statements
+        the server keeps for this connection: their numbers are enough.
+        Where the server has forgotten one, it is sent again whole."""
+        held: Dict[int, ast.Request] = {}
+
+        def hold_back(id_: int, statement: Optional[ast.Request]) -> Optional[ast.Request]:
+            if statement is not None and id_ in self.kept:
+                held[id_] = statement
+                return None
+            return statement
+
+        def give_back(id_: int, statement: Optional[ast.Request]) -> Optional[ast.Request]:
+            if statement is None and id_ in held:
+                self.kept.discard(id_)
+                return held[id_]
+            return statement
+
+        if self.kept:
+            request = _with_statements(request, hold_back)
+        try:
+            try:
+                answer = exchange(request)
+            except DbError as e:
+                if not held or e.code != ErrorCode.NOT_PREPARED:
+                    raise
+                request = _with_statements(request, give_back)
+                answer = exchange(request)
+        except DbError as e:
+            self._note_kept(request, e)
+            raise
+        self._note_kept(request, None)
+        return answer
+
+    def _note_kept(self, request: ast.Request, error: Optional[DbError]) -> None:
+        """Remembers which statements the server now keeps: those sent
+        with a request that it took in. A request refused as it stood,
+        before its statements were looked at, proves nothing."""
+        if error is not None and error.code in (ErrorCode.CONNECTION, ErrorCode.INVALID_REQUEST, ErrorCode.NOT_PREPARED, ErrorCode.UNAVAILABLE):
+            return
+
+        def note(id_: int, statement: Optional[ast.Request]) -> Optional[ast.Request]:
+            if statement is not None:
+                if len(self.kept) >= _REMEMBERED_STATEMENTS:
+                    self.kept.clear()
+                self.kept.add(id_)
+            return statement
+
+        _with_statements(request, note)
+
+    def never_left(self) -> bool:
+        """Whether the last call's request never left this side: the
+        server knows nothing of it, and the connection is as it was."""
+        return self.unsent
 
 
 class Lease:
@@ -552,6 +786,41 @@ class Pool:
         #: Counts the calls of ``clear``: a connection leased before one
         #: is closed when it comes back.
         self._generation = 0
+        #: How many of the latest transactions' first runs beside the
+        #: other writers conflicted, as ``note_first_run`` counts.
+        self._conflicts = 0
+        #: Transactions begun while conflicts were the rule.
+        self._begun_contended = 0
+
+    def note_first_run(self, conflicted: bool, stood_for: int) -> None:
+        """Counts how a transaction's first run beside the other writers
+        ended; ``stood_for`` is how many transactions it stands for."""
+        with self._lock:
+            self._conflicts = min(self._conflicts + 2, _CONFLICTS_MOST) if conflicted else max(self._conflicts - stood_for, 0)
+
+    def contended(self) -> bool:
+        """Whether conflicts have lately been the rule. A transaction that
+        conflicts then is not run beside the others a second time, where
+        it would conflict again: it goes straight to the write lock."""
+        with self._lock:
+            return self._conflicts >= _CONFLICTS_MANY
+
+    def first_run(self) -> Optional[int]:
+        """Whether a transaction that begins now is run beside the other
+        writers first, and how many transactions that run then stands
+        for: always, and for itself, unless conflicts have lately been
+        the rule. Then one in ``_PROBE_EVERY`` still is, so that the
+        client goes on learning how such runs end and notices when the
+        conflicts are over, and the others go straight to the write lock
+        (``None``): a first run that conflicts costs its statements twice,
+        once on the server at its commit, and that second time is spent
+        holding the turn every other writer waits for."""
+        with self._lock:
+            if self._conflicts < _CONFLICTS_MANY:
+                return 1
+            n = self._begun_contended
+            self._begun_contended += 1
+            return _PROBE_EVERY if n % _PROBE_EVERY == 0 else None
 
     def acquire(self) -> Lease:
         with self._lock:
@@ -567,7 +836,9 @@ class Pool:
                     conn = self._idle.pop() if self._idle else None
                     generation = self._generation
                 if conn is None:
-                    if self._connector is None and self.config.tls is not None and self._context is None:
+                    # A socket with TLS is refused when the connection
+                    # opens, before any context is made for it.
+                    if self._connector is None and self.config.socket is None and self.config.tls is not None and self._context is None:
                         self._context = self.config.tls.context()
                     return Lease(self, Conn(self.config, self._context, self._connector), generation)
                 if time.monotonic() - conn.last_used > _IDLE_CHECK_SECONDS:
