@@ -1859,7 +1859,7 @@ TEST(a_client_refuses_a_server_it_cannot_verify) {
     DbError unread = REFUSED(Connection, url(required(), "localhost", "tls_ca=%2Fnowhere%2Fca.pem"));
     matches(unread.message(), "TLS cannot be set up: /nowhere/ca.pem: .");
     DbError empty = REFUSED(Connection, url(required(), "localhost", "tls_ca=" + percent(harness::fixture("server.key"))));
-    matches(empty.message(), "TLS cannot be set up: .*server\\.key: .");
+    matches(empty.message(), "TLS cannot be set up: .*server\\.key holds no certificate");
 }
 
 // A client told to use TLS never talks in the clear instead.
@@ -2038,8 +2038,9 @@ Key new_key() {
 /// A certificate of `key` with the common name `common`, signed by
 /// `signer` as `issuer` (by itself when there is no issuer): an authority,
 /// or a server's certificate for the subject alternative names `names`
-/// (none when empty).
-Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, const std::string& names, X509* issuer, EVP_PKEY* signer) {
+/// (none when empty), with the key usage `usage` (none when empty).
+Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, const std::string& names, X509* issuer, EVP_PKEY* signer,
+                    const std::string& usage = "") {
     static long serial = 1;
     Certificate made(X509_new(), &X509_free);
     X509* x = made.get();
@@ -2058,6 +2059,7 @@ Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, co
     } else {
         extensions = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_ext_key_usage, "serverAuth"}};
         if (!names.empty()) extensions.emplace_back(NID_subject_alt_name, names);
+        if (!usage.empty()) extensions.emplace_back(NID_key_usage, usage);
     }
     for (const auto& [nid, value] : extensions) {
         X509_EXTENSION* extension = X509V3_EXT_nconf_nid(nullptr, &v3, nid, value.c_str());
@@ -2080,6 +2082,17 @@ std::string write_certificates(const std::string& path, std::initializer_list<X5
 std::string write_key(const std::string& path, EVP_PKEY* key) {
     std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
     if (!out || PEM_write_bio_PrivateKey(out.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) check::fail("cannot write " + path);
+    return path;
+}
+
+/// Writes the key and then the certificates to one new file, as a server's
+/// certificate and key are sometimes kept, and says where.
+std::string write_key_and_certificates(const std::string& path, EVP_PKEY* key, std::initializer_list<X509*> certificates) {
+    std::unique_ptr<BIO, decltype(&BIO_free)> out(BIO_new_file(path.c_str(), "w"), &BIO_free);
+    if (!out || PEM_write_bio_PrivateKey(out.get(), key, nullptr, nullptr, 0, nullptr, nullptr) != 1) check::fail("cannot write " + path);
+    for (X509* certificate : certificates) {
+        if (PEM_write_bio_X509(out.get(), certificate) != 1) check::fail("cannot write " + path);
+    }
     return path;
 }
 
@@ -2142,6 +2155,59 @@ TEST(a_name_is_taken_from_the_alternative_names_and_any_authority_given_is_trust
     }
     // An authority that did not sign it is still refused.
     handshake_refused(chained, "localhost", "tls_ca=" + percent(harness::fixture("ca.pem")));
+}
+
+// A certificate in the `tls_ca` file is trusted as the issuer of one in
+// the chain, as the Rust client (webpki) trusts it: the server's own
+// certificate alone in the file is refused, since nothing there issued
+// it, unless it is its own issuer. And only the file's certificates are
+// read, whatever else it holds.
+TEST(a_file_of_authorities_trusts_issuers_and_reads_only_its_certificates) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    Key root_key = new_key();
+    Certificate root = certify(root_key.get(), "test root", true, "", nullptr, nullptr);
+    Key leaf_key = new_key();
+    Certificate leaf = certify(leaf_key.get(), "server", false, "DNS:localhost", root.get(), root_key.get());
+    const std::string leaf_file = write_certificates(dir + "/leaf.pem", {leaf.get()});
+    harness::Server& signed_by_root = serving("leaf-alone", leaf_file, write_key(dir + "/leaf.key", leaf_key.get()));
+
+    // The server's certificate alone, as the file of authorities: refused,
+    // here and with the fixtures' server, whose authority is ca.pem.
+    handshake_refused(signed_by_root, "localhost", "tls_ca=" + percent(leaf_file));
+    handshake_refused(required(), "localhost", "tls_ca=" + percent(harness::fixture("server.pem")));
+    // Its authority verifies it, and so does the certificate taken as itself.
+    Client::connect(url(signed_by_root, "localhost", "tls_ca=" + percent(write_certificates(dir + "/root.pem", {root.get()})))).ping();
+    Client::connect(url(signed_by_root, "localhost", "tls_cert=" + percent(leaf_file))).ping();
+
+    // A certificate that is its own issuer is trusted alone, whatever its
+    // key usage says (webpki does not look at an anchor's).
+    Key own_key = new_key();
+    Certificate own = certify(own_key.get(), "server", false, "DNS:localhost", nullptr, nullptr, "critical,digitalSignature");
+    const std::string own_file = write_certificates(dir + "/own.pem", {own.get()});
+    harness::Server& self_signed = serving("self-signed", own_file, write_key(dir + "/own.key", own_key.get()));
+    Client::connect(url(self_signed, "localhost", "tls_ca=" + percent(own_file))).ping();
+    // Its name is still checked.
+    handshake_refused(self_signed, "127.0.0.1", "tls_ca=" + percent(own_file) + "&tls_name=elsewhere.test");
+
+    // A file that holds a private key beside its certificates: the key is
+    // passed over, as tls_ca and as tls_cert, which takes the first
+    // certificate after it.
+    const std::string combined_ca = write_key_and_certificates(dir + "/root-and-key.pem", root_key.get(), {root.get()});
+    Client::connect(url(signed_by_root, "localhost", "tls_ca=" + percent(combined_ca))).ping();
+    const std::string combined = write_key_and_certificates(dir + "/leaf-and-key.pem", leaf_key.get(), {leaf.get(), root.get()});
+    Client::connect(url(signed_by_root, "localhost", "tls_cert=" + percent(combined))).ping();
+    // The first certificate is the one taken: the server's is not first here.
+    const std::string root_first = write_key_and_certificates(dir + "/root-first.pem", leaf_key.get(), {root.get(), leaf.get()});
+    handshake_refused(signed_by_root, "localhost", "tls_cert=" + percent(root_first));
+    // A file with no certificate is refused before anything is sent.
+    const std::string key_only = write_key(dir + "/key-only.pem", leaf_key.get());
+    for (const std::string setting : {"tls_ca=", "tls_cert="}) {
+        check::part(setting, [&] {
+            DbError e = REFUSED(Connection, url(signed_by_root, "localhost", setting + percent(key_only)));
+            CHECK_EQ(e.message(), "TLS cannot be set up: " + key_only + " holds no certificate");
+        });
+    }
 }
 #endif
 

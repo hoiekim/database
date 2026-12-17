@@ -622,6 +622,86 @@ std::vector<unsigned char> der_of(X509* certificate) {
     return out;
 }
 
+using Certificate = std::unique_ptr<X509, decltype(&X509_free)>;
+
+/// The certificates of a PEM file, in order, read as the Rust client reads
+/// them: its CERTIFICATE blocks alone, whatever else the file holds (the
+/// server's private key, say). A file that cannot be read, a block that is
+/// not PEM, a certificate that cannot be read, or no certificate at all
+/// is a `Connection` error.
+std::vector<Certificate> certificates_of(const std::string& path) {
+    const auto refused = [&](const std::string& fallback) { return DbError(ErrorCode::Connection, "TLS cannot be set up: " + path + ": " + openssl_error(fallback)); };
+    ERR_clear_error();
+    std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(path.c_str(), "r"), &BIO_free);
+    if (!in) {
+        throw refused("the file cannot be read");
+    }
+    std::vector<Certificate> certificates;
+    for (;;) {
+        char* name = nullptr;
+        char* header = nullptr;
+        unsigned char* data = nullptr;
+        long length = 0;
+        if (PEM_read_bio(in.get(), &name, &header, &data, &length) != 1) {
+            const unsigned long last = ERR_peek_last_error();
+            if (ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE) {
+                // No block after the last one.
+                ERR_clear_error();
+                break;
+            }
+            throw refused("the file is not PEM");
+        }
+        const bool certificate = std::strcmp(name, PEM_STRING_X509) == 0;
+        X509* read = nullptr;
+        if (certificate) {
+            const unsigned char* at = data;
+            read = d2i_X509(nullptr, &at, length);
+        }
+        OPENSSL_free(name);
+        OPENSSL_free(header);
+        OPENSSL_free(data);
+        if (certificate) {
+            if (read == nullptr) {
+                throw refused("a certificate in the file cannot be read");
+            }
+            certificates.emplace_back(read, &X509_free);
+        }
+    }
+    if (certificates.empty()) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: " + path + " holds no certificate");
+    }
+    return certificates;
+}
+
+/// Whether a certificate is its own issuer, as webpki takes a trust anchor
+/// to be one: its issuer is its subject, and its own key signed it. Its
+/// key usage is not looked at, as webpki does not look at an anchor's.
+bool own_issuer(X509* certificate) {
+    EVP_PKEY* key = X509_get0_pubkey(certificate);
+    const bool own = X509_NAME_cmp(X509_get_subject_name(certificate), X509_get_issuer_name(certificate)) == 0 && key != nullptr &&
+                     X509_verify(certificate, key) == 1;
+    ERR_clear_error();
+    return own;
+}
+
+/// OpenSSL's verification, for `Tls::ca`, with each certificate of the
+/// file trusted only as the issuer of one in the chain, as the Rust client
+/// (webpki) trusts it. With X509_V_FLAG_PARTIAL_CHAIN, OpenSSL also takes
+/// the server's own certificate found in the file as trusted by itself,
+/// and its chain is then that certificate alone: unless it is its own
+/// issuer, nothing in the file issued it, and it is refused.
+int as_issuers(int verified, X509_STORE_CTX* store) {
+    if (verified == 1 && X509_STORE_CTX_get_error_depth(store) == 0) {
+        STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(store);
+        X509* server = X509_STORE_CTX_get_current_cert(store);
+        if (chain != nullptr && sk_X509_num(chain) == 1 && server != nullptr && !own_issuer(server)) {
+            X509_STORE_CTX_set_error(store, X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
+            return 0;
+        }
+    }
+    return verified;
+}
+
 /// In place of OpenSSL's verification, for `Tls::cert`: the server's
 /// certificate must be the one given, byte for byte. Nobody's signature
 /// on it, its names and its dates are not looked at. That the server
@@ -664,29 +744,33 @@ std::shared_ptr<const detail::TlsContext> tls_context(const Tls& tls) {
         throw refused("TLS 1.3 is not available");
     }
     if (tls.cert) {
-        std::unique_ptr<BIO, decltype(&BIO_free)> in(BIO_new_file(tls.cert->c_str(), "r"), &BIO_free);
-        if (!in) {
-            throw refused("the file cannot be read");
-        }
-        X509* pinned = PEM_read_bio_X509(in.get(), nullptr, nullptr, nullptr);
-        if (pinned == nullptr) {
-            ERR_clear_error();
-            throw DbError(ErrorCode::Connection, "TLS cannot be set up: " + *tls.cert + " holds no certificate");
-        }
-        context->pinned = pinned;
-        SSL_CTX_set_cert_verify_callback(ctx, exactly, pinned);
+        // The first certificate of the file, whatever comes before or
+        // after it.
+        context->pinned = certificates_of(*tls.cert).front().release();
+        SSL_CTX_set_cert_verify_callback(ctx, exactly, context->pinned);
         return context;
     }
-    const int loaded = tls.ca ? SSL_CTX_load_verify_locations(ctx, tls.ca->c_str(), nullptr) : SSL_CTX_set_default_verify_paths(ctx);
-    if (loaded != 1) {
-        throw refused(tls.ca ? "no certificates could be read from the file" : "the system's certificate authorities cannot be read");
+    if (!tls.ca) {
+        if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            throw refused("the system's certificate authorities cannot be read");
+        }
+        return context;
     }
-    // Every authority in the file is trusted as it is, as the Rust client
-    // trusts it: one that is itself signed by another (an intermediate)
-    // ends the chain, and the authority above it need not be there.
-    if (tls.ca && X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN) != 1) {
+    X509_STORE* store = SSL_CTX_get_cert_store(ctx);
+    for (const Certificate& certificate : certificates_of(*tls.ca)) {
+        if (X509_STORE_add_cert(store, certificate.get()) != 1) {
+            throw refused("a certificate of the file cannot be trusted");
+        }
+    }
+    // Every certificate in the file is trusted as an issuer, as the Rust
+    // client trusts it: an authority that is itself signed by another (an
+    // intermediate) ends the chain, and the one above it need not be
+    // there; the server's own certificate is trusted only if it is its
+    // own issuer (as_issuers).
+    if (X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx), X509_V_FLAG_PARTIAL_CHAIN) != 1) {
         throw refused("the authorities cannot be set up");
     }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, as_issuers);
     return context;
 }
 

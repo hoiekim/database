@@ -282,9 +282,16 @@ certificate: by an authority, and then also the name it is for, taken
 from the certificate's subject alternative names alone (never its common
 name, and a wildcard only as a whole first label, `*.example.com`), as
 the Rust client does; or, with `tls_cert`, by being exactly that
-certificate, whose name is then not looked at. An authority in the
-`tls_ca` file is trusted as it is, so the file may hold an intermediate
-authority alone. There is no setting that encrypts without verifying,
+certificate, whose name is then not looked at. Each certificate in the
+`tls_ca` file is trusted only as the issuer of one in the server's
+chain, as the Rust client trusts it: the file may hold the root
+authority, an intermediate authority alone, or a server certificate that
+is its own issuer (self-signed), but the server's own certificate alone,
+issued by an authority that is not in the file, is refused. Only the
+`CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it may
+hold the private key too; a file with no certificate throws a `DbError`
+of code `Connection`, `TLS cannot be set up: <file> holds no
+certificate`. There is no setting that encrypts without verifying,
 and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
 `DbError` of code `Connection` before the password is sent. Only
