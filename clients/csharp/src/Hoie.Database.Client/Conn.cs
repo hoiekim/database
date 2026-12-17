@@ -841,6 +841,24 @@ internal sealed class TlsContext
     /// </summary>
     private static readonly HashSet<string> s_known = ["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2.5.29.31", "2.5.29.37", "1.3.6.1.4.1.11129.2.4.2"];
 
+    /// <summary>
+    /// The keys webpki distrusts wherever they are in a chain, the
+    /// authority included (its <c>DISTRUSTED_SPKIS</c>, eMudhra's G3
+    /// intermediates): the SHA-256 of each SubjectPublicKeyInfo, whole.
+    /// </summary>
+    private static readonly HashSet<string> s_distrusted = new(
+        [
+            "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+            "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+            "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+            "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+            "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+            "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+            "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+            "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+        ],
+        StringComparer.OrdinalIgnoreCase);
+
     /// <summary>A certificate's parts: what is signed, how, and the signature.</summary>
     private static (ReadOnlyMemory<byte> Signed, ReadOnlyMemory<byte> Algorithm, byte[] Signature) Parts(X509Certificate2 certificate)
     {
@@ -862,8 +880,10 @@ internal sealed class TlsContext
     /// Whether a certificate's key is one of <see cref="s_keys"/> as ring
     /// reads it, from the SubjectPublicKeyInfo of the certificate's own
     /// bytes (the system will not export an Ed25519 key): RSA of 2048 to
-    /// 8192 bits whose exponent is odd, at least 3 and below 2^33; a P-256
-    /// or P-384 point written uncompressed; or Ed25519.
+    /// 8192 bits whose exponent is odd, at least 3 and below 2^33 (each
+    /// integer written in as few bytes as it takes, as DER has it); a P-256
+    /// or P-384 point written uncompressed; or Ed25519. None of
+    /// <see cref="s_distrusted"/>.
     /// </summary>
     private static bool KeyTaken(X509Certificate2 certificate)
     {
@@ -877,7 +897,12 @@ internal sealed class TlsContext
         {
             fields.ReadEncodedValue();
         }
-        AsnReader info = fields.ReadSequence();
+        ReadOnlyMemory<byte> spki = fields.ReadEncodedValue();
+        if (s_distrusted.Contains(Convert.ToHexString(SHA256.HashData(spki.Span))))
+        {
+            return false;
+        }
+        AsnReader info = new AsnReader(spki, AsnEncodingRules.DER).ReadSequence();
         ReadOnlyMemory<byte> algorithm = info.ReadEncodedValue();
         byte[] key = info.ReadBitString(out int unused);
         info.ThrowIfNotEmpty();
@@ -944,7 +969,8 @@ internal sealed class TlsContext
     /// whatever the system's verifier keeps. The chain runs from the
     /// server's certificate to <paramref name="anchor"/>, its authority,
     /// which is the server's own where it is alone. Each key of them must be
-    /// one of <see cref="s_keys"/>, and each certificate below the authority
+    /// one of <see cref="s_keys"/> and none of <see cref="s_distrusted"/>,
+    /// and each certificate below the authority
     /// (the server's own also where it is alone) be version 3; be signed by
     /// an algorithm of <see cref="s_signatures"/>; mark no extension
     /// critical but those of <see cref="s_known"/>; say it is an authority

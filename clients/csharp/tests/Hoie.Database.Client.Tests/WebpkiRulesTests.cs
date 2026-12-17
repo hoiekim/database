@@ -292,19 +292,49 @@ public sealed class WebpkiRulesTests
         return info.ReadBitString(out _);
     }
 
-    /// <summary>A P-256 key whose point is written compressed, which ring will not read.</summary>
-    private static Own Compressed()
+    /// <summary>
+    /// A P-256 or P-384 key whose point is written compressed, or hybrid
+    /// (both coordinates after 6 or 7), which ring will not read; it signs
+    /// with SHA-256.
+    /// </summary>
+    private static Own Compressed(bool hybrid = false, string curve = "p256")
     {
-        var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var key = (ECDsa)Keys[curve]();
         ECParameters point = key.ExportParameters(false);
-        byte[] compressed = [(byte)(2 | (point.Q.Y![^1] & 1)), .. point.Q.X!];
+        byte odd = (byte)(point.Q.Y![^1] & 1);
+        byte[] written = hybrid ? [(byte)(6 | odd), .. point.Q.X!, .. point.Q.Y!] : [(byte)(2 | odd), .. point.Q.X!];
         var writer = new AsnWriter(AsnEncodingRules.DER);
         using (writer.PushSequence())
         {
-            writer.WriteEncodedValue(Convert.FromHexString("301306072a8648ce3d020106082a8648ce3d030107"));
-            writer.WriteBitString(compressed);
+            writer.WriteEncodedValue(Convert.FromHexString(curve == "p256" ? "301306072a8648ce3d020106082a8648ce3d030107" : "301006072a8648ce3d020106052b81040022"));
+            writer.WriteBitString(written);
         }
         return new Own(writer.Encode(), data => key.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+    }
+
+    /// <summary>
+    /// An RSA key of 2048 bits whose exponent, 65537, is written with a
+    /// needless 0x00 before it (02 04 00 01 00 01), which ring will not
+    /// read; it signs with PKCS#1 and SHA-256.
+    /// </summary>
+    private static Own PaddedExponent()
+    {
+        var key = RSA.Create(2048);
+        RSAParameters parameters = key.ExportParameters(false);
+        Assert.Equal([1, 0, 1], parameters.Exponent!);
+        var numbers = new AsnWriter(AsnEncodingRules.DER);
+        using (numbers.PushSequence())
+        {
+            numbers.WriteIntegerUnsigned(parameters.Modulus!);
+            numbers.WriteEncodedValue(Convert.FromHexString("020400010001"));
+        }
+        var writer = new AsnWriter(AsnEncodingRules.DER);
+        using (writer.PushSequence())
+        {
+            writer.WriteEncodedValue(Convert.FromHexString("300d06092a864886f70d0101010500"));
+            writer.WriteBitString(numbers.Encode());
+        }
+        return new Own(writer.Encode(), data => key.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
     }
 
     private static BigInteger Inverse(BigInteger value, BigInteger modulus)
@@ -686,6 +716,10 @@ public sealed class WebpkiRulesTests
     [InlineData("taken-ed25519-middle")]
     [InlineData("taken-ed25519-leaf")]
     [InlineData("root-p256-compressed")]
+    [InlineData("root-p256-hybrid")]
+    [InlineData("root-p384-compressed")]
+    [InlineData("root-p384-hybrid")]
+    [InlineData("middle-rsa-exponent-padded")]
     [InlineData("root-rsa-exponent-1")]
     [InlineData("root-rsa-exponent-even")]
     [InlineData("root-rsa-exponent-big")]
@@ -829,8 +863,17 @@ public sealed class WebpkiRulesTests
                 break;
             // 11. Keys as ring reads them, the authority's too.
             case "root-p256-compressed":
-                Made compressed = Make("CN=root", Authority, null, Compressed());
+            case "root-p256-hybrid":
+            case "root-p384-compressed":
+            case "root-p384-hybrid":
+                Made compressed = Make("CN=root", Authority, null, Compressed(row.EndsWith("hybrid", StringComparison.Ordinal), row[5..9]));
                 await Refused([LeafOf(compressed, Leaf)], compressed);
+                break;
+            // 14. An RSA key's integers as ring reads them: the same
+            // exponent, written with a byte too many.
+            case "middle-rsa-exponent-padded":
+                middle = Make("CN=middle", Authority, root, PaddedExponent());
+                await Refused([LeafOf(middle, Leaf with { Signed = "rsa-sha256" }), middle], root);
                 break;
             case "root-rsa-exponent-1":
             case "root-rsa-exponent-even":
@@ -871,6 +914,44 @@ public sealed class WebpkiRulesTests
             issuers.Add(Make($"CN=middle{at}", Authority, issuers[^1]));
         }
         return [Make("CN=leaf", Leaf, issuers[^1]), .. issuers.Skip(1).Reverse()];
+    }
+
+    // 13. A key webpki distrusts (one of eMudhra's G3 intermediates'),
+    // anywhere in the chain, the authority included. No one holds those
+    // keys, so the chain check is asked of chains whose certificates carry
+    // one in place of their own: what the key signed does not verify, but
+    // the chain is built all the same.
+    [Fact]
+    public void AKeyWebpkiDistrustsIsRefusedAnywhereInTheChain()
+    {
+        byte[] distrusted = Convert.FromHexString(
+            "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e1" +
+            "2cbc2038ec1e4f0e3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc93" +
+            "7ca2460e238453c892935d29d44f91e15606b63ccedab468");
+        Assert.Equal("ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105", Convert.ToHexString(SHA256.HashData(distrusted)).ToLowerInvariant());
+        using var other = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+        var own = new Own(distrusted, data => other.SignData(data, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        var context = new TlsContext(new Tls());
+        bool Kept(params Made[] path)
+        {
+            using var chain = new X509Chain();
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.CustomTrustStore.Add(path[^1].Certificate);
+            chain.ChainPolicy.ExtraStore.AddRange(path[1..^1].Select(made => made.Certificate).ToArray());
+            chain.Build(path[0].Certificate);
+            Assert.Equal(path.Select(made => made.Certificate.Thumbprint), chain.ChainElements.Select(element => element.Certificate.Thumbprint));
+            return context.Trusted(chain, SslPolicyErrors.None);
+        }
+        Made root = Make("CN=root", Authority, null);
+        Made middle = Make("CN=middle", Authority, root);
+        Assert.True(Kept(Make("CN=leaf", Leaf, middle), middle, root));
+        Assert.False(Kept(Make("CN=leaf", Leaf, middle, own), middle, root));
+        Made distrustedMiddle = Make("CN=middle", Authority, root, own);
+        Assert.False(Kept(Make("CN=leaf", Leaf, distrustedMiddle), distrustedMiddle, root));
+        Made distrustedRoot = Make("CN=root", Authority, null, own);
+        Made under = Make("CN=middle", Authority, distrustedRoot);
+        Assert.False(Kept(Make("CN=leaf", Leaf, under), under, distrustedRoot));
     }
 
     // With the system's authorities (tls=on) the same rules are kept: the

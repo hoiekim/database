@@ -306,7 +306,9 @@ SHA-384, Ed25519, RSA-PSS or PKCS#1 with SHA-256, SHA-384 or SHA-512) by
 a key it takes (RSA of 2048 to 8192 bits whose exponent is odd, from 3 to
 2^33-1; a P-256 or P-384 point written uncompressed; or Ed25519), say it
 is an authority if and only if it is one, and mark no extension critical
-that webpki does not know; and the name is
+that webpki does not know; no certificate of the chain, the authority
+included, may have a key webpki distrusts (eMudhra's G3 intermediates);
+and the name is
 looked for among the certificate's subjectAltName names and addresses
 alone, never its common name, without regard to case, with `*` only as
 a whole leftmost label standing for exactly one. Two kinds of certificate are
