@@ -2,16 +2,25 @@ package io.github.hoiekim.database.client;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedTrustManager;
 
 /**
  * How a client that connects over TLS knows the server. A client that asks
@@ -25,16 +34,18 @@ import javax.net.ssl.TrustManagerFactory;
  */
 public final class Tls {
     private final String ca;
+    private final String certificate;
     private final String name;
 
-    private Tls(String ca, String name) {
+    private Tls(String ca, String certificate, String name) {
         this.ca = ca;
+        this.certificate = certificate;
         this.name = name;
     }
 
     /** Verifies the server against the authorities this Java trusts. */
     public static Tls system() {
-        return new Tls(null, null);
+        return new Tls(null, null, null);
     }
 
     /**
@@ -42,7 +53,19 @@ public final class Tls {
      * certificates, and no other.
      */
     public static Tls authority(String caFile) {
-        return new Tls(Objects.requireNonNull(caFile), null);
+        return new Tls(Objects.requireNonNull(caFile), null, null);
+    }
+
+    /**
+     * Verifies the server by its presenting exactly the first certificate of
+     * a file of PEM certificates, byte for byte, and proving in the
+     * handshake that it holds that certificate's key. Nobody else's word is
+     * taken, and the certificate's name and dates are not looked at: holding
+     * the file is knowing the server. This is how the server's own commands
+     * know it, from the file it was started with ({@code DATABASE_TLS_CERT}).
+     */
+    public static Tls certificate(String certificateFile) {
+        return new Tls(null, Objects.requireNonNull(certificateFile), null);
     }
 
     /**
@@ -51,12 +74,17 @@ public final class Tls {
      * (an address, or a name that only resolves inside a container network).
      */
     public Tls name(String name) {
-        return new Tls(ca, Objects.requireNonNull(name));
+        return new Tls(ca, certificate, Objects.requireNonNull(name));
     }
 
-    /** The file of authorities, or null for the ones this Java trusts. */
+    /** The file of authorities, or null for the ones this Java trusts or for {@link #certificate()}. */
     public String ca() {
         return ca;
+    }
+
+    /** The file whose first certificate the server must present (see {@link #certificate(String)}), or null. */
+    public String certificate() {
+        return certificate;
     }
 
     /** The name the certificate must be for, or null for the host. */
@@ -71,19 +99,18 @@ public final class Tls {
      */
     SSLContext context() {
         try {
+            if (certificate != null) {
+                SSLContext context = SSLContext.getInstance("TLSv1.3");
+                context.init(null, new TrustManager[] {new Exactly(certificate, read(certificate).get(0))}, null);
+                return context;
+            }
             TrustManagerFactory trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             if (ca == null) {
                 trust.init((KeyStore) null);
             } else {
                 KeyStore store = KeyStore.getInstance(KeyStore.getDefaultType());
                 store.load(null, null);
-                Collection<? extends Certificate> certificates;
-                try (InputStream in = Files.newInputStream(Path.of(ca))) {
-                    certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
-                }
-                if (certificates.isEmpty()) {
-                    throw new GeneralSecurityException("no certificate in the file");
-                }
+                List<Certificate> certificates = read(ca);
                 int i = 0;
                 for (Certificate certificate : certificates) {
                     store.setCertificateEntry("authority-" + i++, certificate);
@@ -94,23 +121,94 @@ public final class Tls {
             context.init(null, trust.getTrustManagers(), null);
             return context;
         } catch (IOException | GeneralSecurityException | RuntimeException e) {
-            String where = ca == null ? "" : ca + ": ";
+            String file = ca != null ? ca : certificate;
+            String where = file == null ? "" : file + ": ";
             throw new DbException(ErrorCode.CONNECTION, "TLS cannot be set up: " + where + e);
+        }
+    }
+
+    /** The certificates of a PEM file, at least one. */
+    private static List<Certificate> read(String file) throws IOException, GeneralSecurityException {
+        Collection<? extends Certificate> certificates;
+        try (InputStream in = Files.newInputStream(Path.of(file))) {
+            certificates = CertificateFactory.getInstance("X.509").generateCertificates(in);
+        }
+        if (certificates.isEmpty()) {
+            throw new GeneralSecurityException("no certificate in the file");
+        }
+        return List.copyOf(certificates);
+    }
+
+    /**
+     * Takes a certificate for the server's if it is, byte for byte, the one
+     * it was given. The handshake still has the server prove it holds that
+     * certificate's key; the name it is for and its dates are not looked at.
+     */
+    private static final class Exactly extends X509ExtendedTrustManager {
+        private final String file;
+        private final byte[] expected;
+
+        Exactly(String file, Certificate certificate) throws CertificateEncodingException {
+            this.file = file;
+            this.expected = certificate.getEncoded();
+        }
+
+        private void check(X509Certificate[] chain) throws CertificateException {
+            if (chain == null || chain.length == 0 || !Arrays.equals(chain[0].getEncoded(), expected)) {
+                throw new CertificateException("the server's certificate is not the one in " + file);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            check(chain);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            check(chain);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            check(chain);
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            throw new CertificateException("a client's certificate is not taken");
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            throw new CertificateException("a client's certificate is not taken");
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            throw new CertificateException("a client's certificate is not taken");
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
         }
     }
 
     @Override
     public boolean equals(Object other) {
-        return other instanceof Tls t && Objects.equals(t.ca, ca) && Objects.equals(t.name, name);
+        return other instanceof Tls t && Objects.equals(t.ca, ca) && Objects.equals(t.certificate, certificate)
+                && Objects.equals(t.name, name);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(ca, name);
+        return Objects.hash(ca, certificate, name);
     }
 
     @Override
     public String toString() {
-        return "Tls(ca=" + ca + ", name=" + name + ")";
+        return certificate != null ? "Tls(certificate=" + certificate + ", name=" + name + ")"
+                : "Tls(ca=" + ca + ", name=" + name + ")";
     }
 }

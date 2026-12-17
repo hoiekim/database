@@ -9,17 +9,40 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.StandardProtocolFamily;
+import java.net.UnixDomainSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.SocketChannel;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 
-/** One connection: a socket, or a {@link Transport}, that carries one request at a time. */
+/**
+ * One connection: a socket over TCP, a Unix domain socket, or a
+ * {@link Transport}, that carries one request at a time.
+ */
 final class Conn {
+    /**
+     * How many statements a connection remembers having sent the server to
+     * keep before it forgets them all and sends each again when next used.
+     * The server keeps fewer (256), and says so when asked for one it let
+     * go.
+     */
+    static final int REMEMBERED_STATEMENTS = 4 * 256;
+
     /**
      * The longest one wait on a socket is set to; a longer wait is taken in
      * pieces.
@@ -52,8 +75,23 @@ final class Conn {
     volatile boolean gone;
     /** When the connection last finished an exchange, by {@link System#nanoTime()}. */
     volatile long lastUsed = System.nanoTime();
+    /**
+     * Whether the last request never left this side: it was refused here,
+     * before a byte of it was written, so the server knows nothing of it and
+     * the connection is as it was before.
+     */
+    volatile boolean unsent;
+    /**
+     * The prepared statements the server keeps for this connection, by
+     * number: named again, one is sent without the statement itself.
+     */
+    private final Set<Long> kept = new HashSet<>();
 
     private final Socket socket;
+    /** A Unix domain socket, read and written without blocking so that a wait can end. */
+    private final SocketChannel channel;
+    private final Selector selector;
+    private final SelectionKey key;
     private final InputStream in;
     private final OutputStream out;
     private final Transport transport;
@@ -104,8 +142,27 @@ final class Conn {
             socket = null;
             in = null;
             out = null;
+            channel = null;
+            selector = null;
+            key = null;
+        } else if (config.socket() != null) {
+            transport = null;
+            socket = null;
+            in = null;
+            out = null;
+            channel = openUnix(config);
+            try {
+                selector = Selector.open();
+                key = channel.register(selector, SelectionKey.OP_READ);
+            } catch (IOException e) {
+                closeQuietly(channel);
+                throw lost(e.getMessage());
+            }
         } else {
             transport = null;
+            channel = null;
+            selector = null;
+            key = null;
             socket = open(config, context);
             try {
                 in = socket.getInputStream();
@@ -170,7 +227,7 @@ final class Conn {
                 // Nothing is sent before the server is known to be the
                 // server: the greeting carries the password.
                 String name = config.tls().name() != null ? config.tls().name() : host;
-                return secure(socket, context, name, where, timeout);
+                return secure(socket, context, name, config.tls().certificate() == null, where, timeout);
             }
             return socket;
         } catch (IOException e) {
@@ -182,28 +239,79 @@ final class Conn {
         }
     }
 
-    private static void closeQuietly(Socket socket) {
+    private static void closeQuietly(AutoCloseable socket) {
         try {
             socket.close();
-        } catch (IOException e) {
+        } catch (Exception e) {
             // Closing a socket that failed to connect only frees it.
         }
     }
 
     /**
-     * The handshake, over a connection just opened. Returns once the
-     * server's certificate and its name are verified; {@code name} is a name
-     * or an address.
+     * A Unix domain socket to a server on this host, connected within the
+     * configuration's connect timeout. It is left not blocking: reads and
+     * writes wait on a selector, which a deadline can end.
      */
-    private static Socket secure(Socket plain, SSLContext context, String name, String where, int timeout)
-            throws IOException {
+    private static SocketChannel openUnix(Config config) {
+        String where = config.socket();
+        SocketChannel channel;
+        try {
+            channel = SocketChannel.open(StandardProtocolFamily.UNIX);
+        } catch (IOException | UnsupportedOperationException e) {
+            throw new DbException(ErrorCode.CONNECTION, "this system has no Unix domain sockets: connect by host and port ("
+                    + e.getMessage() + ")");
+        }
+        long deadline = System.nanoTime() + nanos(config.connectTimeout());
+        try (Selector waiting = Selector.open()) {
+            channel.configureBlocking(false);
+            if (!channel.connect(UnixDomainSocketAddress.of(Path.of(where)))) {
+                channel.register(waiting, SelectionKey.OP_CONNECT);
+                while (!channel.finishConnect()) {
+                    long left = deadline - System.nanoTime();
+                    if (left <= 0) {
+                        throw new DbException(ErrorCode.CONNECTION, "timed out connecting to the database at " + where);
+                    }
+                    waiting.select(Math.max(1, Math.min(left / 1_000_000, LONGEST_WAIT_MS)));
+                    waiting.selectedKeys().clear();
+                }
+            }
+            return channel;
+        } catch (IOException | RuntimeException e) {
+            closeQuietly(channel);
+            if (e instanceof DbException db) {
+                throw db;
+            }
+            throw new DbException(ErrorCode.CONNECTION, "cannot reach the database at " + where + ": " + e);
+        }
+    }
+
+    /** Waits on the Unix domain socket for {@code ops}, until the deadline. Returns false once it has passed. */
+    private boolean await(int ops, long deadline) throws IOException {
+        long left = deadline - System.nanoTime();
+        if (left <= 0) {
+            return false;
+        }
+        key.interestOps(ops);
+        selector.select(Math.max(1, Math.min(left / 1_000_000, LONGEST_WAIT_MS)));
+        selector.selectedKeys().clear();
+        return true;
+    }
+
+    /**
+     * The handshake, over a connection just opened. Returns once the
+     * server's certificate is verified, and with {@code checkName} its name;
+     * {@code name} is a name or an address.
+     */
+    private static Socket secure(Socket plain, SSLContext context, String name, boolean checkName, String where,
+            int timeout) throws IOException {
         SSLSocket socket = (SSLSocket) context.getSocketFactory().createSocket(plain, name, plain.getPort(), true);
         SSLParameters parameters = socket.getSSLParameters();
         // The server speaks TLS 1.3 and nothing older.
         parameters.setProtocols(new String[] {"TLSv1.3"});
         // Checks that the certificate is for the name, as well as that an
-        // authority vouches for it.
-        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        // authority vouches for it. A certificate taken because it is the
+        // one in a file is not asked what it is for.
+        parameters.setEndpointIdentificationAlgorithm(checkName ? "HTTPS" : null);
         try {
             parameters.setServerNames(List.of(new SNIHostName(name)));
         } catch (IllegalArgumentException e) {
@@ -257,6 +365,9 @@ final class Conn {
             transport.close();
         } else if (socket != null) {
             closeQuietly(socket);
+        } else if (channel != null) {
+            closeQuietly(channel);
+            closeQuietly(selector);
         }
     }
 
@@ -270,6 +381,23 @@ final class Conn {
             }
             System.arraycopy(answer, answerAt, buf, 0, n);
             answerAt += n;
+            return buf;
+        }
+        if (channel != null) {
+            ByteBuffer into = ByteBuffer.wrap(buf);
+            try {
+                while (into.hasRemaining()) {
+                    int r = channel.read(into);
+                    if (r < 0) {
+                        throw lost("the server closed the connection");
+                    }
+                    if (r == 0 && !await(SelectionKey.OP_READ, deadline)) {
+                        throw lost("no answer in time");
+                    }
+                }
+            } catch (IOException e) {
+                throw lost(e.getMessage());
+            }
             return buf;
         }
         while (got < n) {
@@ -305,6 +433,7 @@ final class Conn {
      * write until the connection breaks.
      */
     void send(Request request, long deadline) {
+        unsent = true;
         byte[] payload = Codec.encodeRequest(request, statementTimeoutMs);
         if (payload.length > Codec.MAX_FRAME) {
             throw new DbException(ErrorCode.INVALID_REQUEST,
@@ -316,6 +445,7 @@ final class Conn {
             throw lost("an earlier request on this connection was abandoned before its answer was read");
         }
         broken = true;
+        unsent = false;
         byte[] frame = new byte[4 + payload.length];
         int length = payload.length;
         for (int i = 0; i < 4; i++) {
@@ -326,6 +456,14 @@ final class Conn {
             if (transport != null) {
                 long left = Math.max(1_000_000L, deadline - System.nanoTime());
                 answered(transport.call(frame, Duration.ofNanos(left)));
+            } else if (channel != null) {
+                ByteBuffer from = ByteBuffer.wrap(frame);
+                while (from.hasRemaining()) {
+                    if (channel.write(from) == 0 && !await(SelectionKey.OP_WRITE, deadline)) {
+                        throw new SocketTimeoutException();
+                    }
+                }
+                key.interestOps(SelectionKey.OP_READ);
             } else {
                 out.write(frame);
                 out.flush();
@@ -437,7 +575,11 @@ final class Conn {
             case Codec.INSERT:
             case Codec.UPDATE:
             case Codec.DELETE:
+            case Codec.PREPARED:
+            case Codec.EXPLAIN:
                 return Codec.R_ROWS;
+            case Codec.BEGIN_WITH:
+                return answers((Request) request.args[2]);
             case Codec.DESCRIBE:
                 return Codec.R_TABLES;
             case Codec.LOCK:
@@ -450,7 +592,12 @@ final class Conn {
                         return Codec.R_NAMES;
                     case Codec.CHECK:
                     case Codec.STATS:
+                    case Codec.BASE:
+                    case Codec.ARCHIVE:
+                    case Codec.RECOVER:
                         return Codec.R_TEXT;
+                    case Codec.LIST_ROLES:
+                        return Codec.R_ROWS;
                     default:
                         return Codec.R_OK;
                 }
@@ -462,6 +609,18 @@ final class Conn {
     private Response exchange(Request request, long deadline) {
         int expected = answers(request);
         send(request, deadline);
+        Response response = answer(expected, deadline);
+        settle();
+        return response;
+    }
+
+    /**
+     * Reads one whole answer, which on success is {@code expected}: a result
+     * that came in several frames is put back together. The caller settles
+     * the connection once it has read all it was sent; an error from the
+     * server between two answers settles it here, and is thrown.
+     */
+    private Response answer(int expected, long deadline) {
         Response.RowSet merged = null;
         while (true) {
             Response response = receive(deadline);
@@ -477,7 +636,6 @@ final class Conn {
                     merged = rows;
                     continue;
                 }
-                settle();
                 return new Response(Codec.R_ROWS, rows, false);
             }
             if (response.kind == Codec.R_ERROR) {
@@ -497,9 +655,92 @@ final class Conn {
                 // be taken for the answer to another request.
                 throw lost("the server answered with something other than the answer to the request");
             }
-            settle();
             return response;
         }
+    }
+
+    private List<Response> exchangeBatch(Request request, int statements, long deadline) {
+        send(request, deadline);
+        List<Response> answers = new ArrayList<>(statements);
+        for (int i = 0; i < statements; i++) {
+            // A batch that failed is answered with its error and nothing else.
+            answers.add(answer(Codec.R_ROWS, deadline));
+        }
+        settle();
+        return answers;
+    }
+
+    /** Calls {@code f} with each prepared statement a request holds: itself, a transaction's first statement, the statements of a batch. */
+    @SuppressWarnings("unchecked")
+    private static void preparedIn(Request request, Consumer<Request> f) {
+        switch (request.kind) {
+            case Codec.PREPARED -> f.accept(request);
+            case Codec.BEGIN_WITH -> preparedIn((Request) request.args[2], f);
+            case Codec.EXPLAIN -> preparedIn((Request) request.args[0], f);
+            case Codec.BATCH -> {
+                for (Batch.Item item : (List<Batch.Item>) request.args[0]) {
+                    preparedIn(item.statement(), f);
+                }
+            }
+            default -> {}
+        }
+    }
+
+    /**
+     * Takes out of a request the prepared statements the server keeps for
+     * this connection: their numbers are enough. Returns what it took, in
+     * order.
+     */
+    private List<Object> holdBack(Request request) {
+        List<Object> held = new ArrayList<>();
+        if (!kept.isEmpty()) {
+            preparedIn(request, prepared -> {
+                if (prepared.args[1] != null && kept.contains((Long) prepared.args[0])) {
+                    held.add(prepared.args[1]);
+                    prepared.args[1] = null;
+                }
+            });
+        }
+        return held;
+    }
+
+    /**
+     * Puts back what {@link #holdBack} took: the server keeps fewer
+     * statements than this connection thought, and is sent them again.
+     */
+    private void giveBack(Request request, List<Object> held) {
+        Iterator<Object> statements = held.iterator();
+        preparedIn(request, prepared -> {
+            if (prepared.args[1] == null && statements.hasNext()) {
+                prepared.args[1] = statements.next();
+                kept.remove((Long) prepared.args[0]);
+            }
+        });
+    }
+
+    /**
+     * Remembers which statements the server now keeps: those sent with a
+     * request that it took in. A request refused as it stood, before its
+     * statements were looked at, proves nothing.
+     */
+    private void noteKept(Request request, DbException error) {
+        if (error != null && (error.code() == ErrorCode.CONNECTION || error.code() == ErrorCode.INVALID_REQUEST
+                || error.code() == ErrorCode.NOT_PREPARED || error.code() == ErrorCode.UNAVAILABLE)) {
+            return;
+        }
+        preparedIn(request, prepared -> {
+            if (prepared.args[1] != null) {
+                if (kept.size() >= REMEMBERED_STATEMENTS) {
+                    kept.clear();
+                }
+                kept.add((Long) prepared.args[0]);
+            }
+        });
+    }
+
+    /** For tests: how many prepared statements this connection takes the server to keep. */
+    int keptStatements() {
+        return kept.size();
     }
 
     /**
@@ -507,6 +748,45 @@ final class Conn {
      * is thrown and leaves the connection usable.
      */
     Response call(Request request) {
-        return exchange(request, System.nanoTime() + patienceNanos);
+        List<Object> held = holdBack(request);
+        try {
+            Response answer;
+            try {
+                answer = exchange(request, System.nanoTime() + patienceNanos);
+            } catch (DbException e) {
+                if (held.isEmpty() || e.code() != ErrorCode.NOT_PREPARED) {
+                    throw e;
+                }
+                giveBack(request, held);
+                answer = exchange(request, System.nanoTime() + patienceNanos);
+            }
+            noteKept(request, null);
+            return answer;
+        } catch (DbException e) {
+            noteKept(request, e);
+            throw e;
+        }
+    }
+
+    /** Sends a batch and reads the answer of each of its {@code statements}. */
+    List<Response> callBatch(Request request, int statements) {
+        List<Object> held = holdBack(request);
+        try {
+            List<Response> answers;
+            try {
+                answers = exchangeBatch(request, statements, System.nanoTime() + patienceNanos);
+            } catch (DbException e) {
+                if (held.isEmpty() || e.code() != ErrorCode.NOT_PREPARED) {
+                    throw e;
+                }
+                giveBack(request, held);
+                answers = exchangeBatch(request, statements, System.nanoTime() + patienceNanos);
+            }
+            noteKept(request, null);
+            return answers;
+        } catch (DbException e) {
+            noteKept(request, e);
+            throw e;
+        }
     }
 }

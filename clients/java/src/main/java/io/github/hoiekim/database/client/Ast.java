@@ -21,7 +21,7 @@ public final class Ast {
     /** An expression as the wire carries it. */
     public sealed interface ExprNode
             permits Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case,
-                    Cast, ListOf, Agg, Subquery {}
+                    Cast, ListOf, Agg, Subquery, Param {}
 
     /**
      * A constant. The value is any of the kinds {@link Expr#val} takes; it
@@ -120,6 +120,19 @@ public final class Ast {
 
     /** In a full-text search: how well the row matches. */
     public record Rank() implements ExprNode {}
+
+    /**
+     * In a prepared statement: the {@code n}th value it is run with,
+     * counting from 0. {@code n} must fit 32 bits unsigned.
+     */
+    public record Param(long n) implements ExprNode {
+        public Param {
+            if (n < 0 || n > 0xFFFF_FFFFL) {
+                throw new IllegalArgumentException("a parameter's number must be a whole number from 0 to " + 0xFFFF_FFFFL
+                        + ": " + n);
+            }
+        }
+    }
 
     public record Not(ExprNode expr) implements ExprNode {
         public Not {
@@ -273,7 +286,7 @@ public final class Ast {
     }
 
     /** How a query reaches its table's rows. */
-    public sealed interface Access permits Primary, Index, Walk, Search {}
+    public sealed interface Access permits Primary, Index, Walk, Search, Whole {}
 
     /** Ranges of the primary key. */
     public record Primary(List<KeyRangeSpec> ranges, boolean reverse) implements Access {
@@ -303,6 +316,12 @@ public final class Ast {
             Objects.requireNonNull(direction);
         }
     }
+
+    /**
+     * Every row, read from the table itself in primary key order, whatever
+     * the filter: the server chooses no other way in.
+     */
+    public record Whole() implements Access {}
 
     /** A full-text search of one index. */
     public record Search(String index, List<ExprNode> prefix, ExprNode query, boolean matchPrefix) implements Access {

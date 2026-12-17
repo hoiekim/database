@@ -1074,8 +1074,8 @@ class IntegrationTest {
             db.createTable(users());
             db.createTable(orders());
             db.insert(Insert.into("users").set("name", "ann"));
-            server().role("reader-password", "create", name, "reader");
-            server().role("", "grant", name, "reader", "read", "users");
+            db.roles().create("reader", "reader-password");
+            db.roles().grant("reader", Rights.READ, "users");
         }
 
         Config config(String role, String password) {
@@ -1135,7 +1135,7 @@ class IntegrationTest {
             // The role's password is not the database's.
             code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config(null, "reader-password")));
             // A role that was dropped connects no more.
-            server().role("", "drop", name, "reader");
+            db.roles().drop("reader");
             code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config("reader", "reader-password")));
         }
 
@@ -1143,14 +1143,64 @@ class IntegrationTest {
         void aRevokeBindsTheNextStatementOfARoleAlreadyConnected() {
             Client reader = asRole("reader", "reader-password");
             assertEquals(1, reader.query(Query.table("users")).size());
-            // R-A4: the revoke is answered when the command returns, and the
+            // R-A4: the revoke is answered when the call returns, and the
             // read that begins after it goes over the connection made before it.
-            server().role("", "revoke", name, "reader", "read", "users");
+            db.roles().revoke("reader", Rights.READ, "users");
             DbException refused = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("users")));
             assertTrue(refused.message().contains("role \"reader\""), refused::message);
-            server().role("", "grant", name, "reader", "read");
+            db.roles().grantEverywhere("reader", Rights.READ);
             assertEquals(1, reader.query(Query.table("users")).size());
             assertEquals(0, reader.query(Query.table("orders")).size());
+        }
+
+        @Test
+        void rolesAreMadeChangedListedAndDroppedByTheClient() {
+            io.github.hoiekim.database.client.Roles roles = db.roles();
+            code(ErrorCode.ALREADY_EXISTS, () -> roles.create("reader", "again"));
+            // Left as it is, password and rights.
+            roles.createIfNotExists("reader", "ignored");
+            asRole("reader", "reader-password").close();
+            roles.create("clerk", "clerk-password");
+            roles.grant("clerk", Rights.READ.and(Rights.INSERT), "orders");
+            roles.grant("clerk", Rights.parse("read, update"), "users");
+            roles.grantEverywhere("clerk", Rights.SCHEMA);
+            assertEquals(List.of(
+                    new RoleRights("clerk", null, Rights.SCHEMA),
+                    new RoleRights("clerk", "orders", Rights.READ.and(Rights.INSERT)),
+                    new RoleRights("clerk", "users", Rights.READ.and(Rights.UPDATE)),
+                    new RoleRights("reader", null, Rights.NONE),
+                    new RoleRights("reader", "users", Rights.READ)), roles.list());
+
+            // What the rights say is what the role may do.
+            Client clerk = asRole("clerk", "clerk-password");
+            long ann = (Long) clerk.queryOne(Query.table("users")).get("id");
+            clerk.update(Update.table("users").key(List.of(ann)).set("age", 40));
+            code(ErrorCode.ACCESS_DENIED, () -> clerk.delete(Delete.from("users").key(List.of(ann))));
+            clerk.createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
+
+            // A right held on every table is taken back there, not on one.
+            code(ErrorCode.INVALID_REQUEST, () -> roles.revoke("clerk", Rights.SCHEMA, "users"));
+            roles.revokeEverywhere("clerk", Rights.SCHEMA.and(Rights.UPDATE));
+            code(ErrorCode.ACCESS_DENIED, () -> clerk.update(Update.table("users").key(List.of(ann)).set("age", 41)));
+            assertEquals(List.of(
+                    new RoleRights("clerk", null, Rights.NONE),
+                    new RoleRights("clerk", "orders", Rights.READ.and(Rights.INSERT)),
+                    new RoleRights("clerk", "users", Rights.READ)), roles.list().subList(0, 3));
+
+            // A new password opens new connections; the old one opens none.
+            roles.setPassword("clerk", "new-password");
+            assertEquals(1, clerk.query(Query.table("users")).size(), "a connection already open stays open");
+            code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config("clerk", "clerk-password")));
+            asRole("clerk", "new-password").close();
+
+            roles.drop("clerk");
+            roles.dropIfExists("clerk");
+            code(ErrorCode.NOT_FOUND, () -> roles.drop("clerk"));
+            assertEquals(List.of("reader", "reader"), roles.list().stream().map(RoleRights::role).toList());
+            // A role does not administer roles.
+            Client reader = asRole("reader", "reader-password");
+            code(ErrorCode.ACCESS_DENIED, () -> reader.roles().create("mine", "pw"));
+            code(ErrorCode.ACCESS_DENIED, () -> reader.roles().list());
         }
     }
 
@@ -1356,6 +1406,27 @@ class IntegrationTest {
             assertTrue(empty.message().matches("TLS cannot be set up: .*server\\.key: .+"), empty::message);
         }
 
+        // tls_cert: the server must present exactly this certificate, whose
+        // name is not looked at; no authority's word is taken for another.
+        @Test
+        void aClientThatTrustsOneCertificateIsServedByTheServerThatHasIt() {
+            String exactly = "tls_cert=" + quote(TestServer.fixture("server.pem"));
+            Client db = connect(url(required, "localhost", exactly));
+            db.ping();
+            assertEquals(Tls.certificate(TestServer.fixture("server.pem")), db.config().tls());
+            connect(url(optional, "127.0.0.1", exactly + "&tls_name=elsewhere.test")).ping();
+            Config byConfig = required.config("test").withTls(Tls.certificate(TestServer.fixture("server.pem")).name("nothing.test"));
+            connect(byConfig).ping();
+            // Not another certificate, nor the authority that signed this one.
+            for (String other : List.of("stranger.pem", "ca.pem")) {
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_cert=" + quote(TestServer.fixture(other))));
+                String expected = "the TLS handshake with the database at localhost:" + required.port + " failed: ";
+                assertTrue(refused.message().startsWith(expected), () -> other + ": " + refused.message());
+            }
+            DbException unread = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"));
+            assertTrue(unread.message().matches("TLS cannot be set up: /nowhere/server\\.pem: .+"), unread::message);
+        }
+
         // R-O12: a client told to use TLS never talks in the clear instead.
         @Test
         void aClientAskedForTlsDoesNotTalkToAServerThatServesNone() {
@@ -1385,6 +1456,568 @@ class IntegrationTest {
                 socket.startHandshake();
                 return socket.getSession().getProtocol();
             }
+        }
+    }
+
+    // ------------------------------------------------ protocol versions 3 to 10
+
+    /** Statements prepared once and run by their number, and statements sent together. */
+    @Nested
+    class PreparedAndBatches extends Case {
+        @BeforeEach
+        void accounts() {
+            db.createTable(new TableDef("accounts").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("balance", Type.INT)).primaryKey(List.of("id")));
+            db.insert(Insert.into("accounts").columns(List.of("id", "balance")).values(List.of(1, 100))
+                    .values(List.of(2, 100)));
+        }
+
+        long balance(int account) {
+            return db.get("accounts", List.of(account)).orElseThrow().getLong("balance");
+        }
+
+        Update move(Object account, Object amount) {
+            return Update.table("accounts").key(List.of(account)).set("balance", col("balance").add(amount));
+        }
+
+        @Test
+        void aPreparedStatementRunsWithTheValuesItIsGiven() {
+            Prepared byKey = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(100L, db.execute(byKey, List.of(1)).get(0).get("balance"));
+            assertEquals(List.of(2L), db.execute(byKey, List.of(2)).column("id"));
+            assertEquals(0, db.execute(byKey, List.of(3)).size());
+
+            Prepared add = new Prepared(Insert.into("accounts").set("id", Expr.param(0)).set("balance", Expr.param(1)));
+            db.execute(add, List.of(3, 7));
+            Prepared credit = new Prepared(move(Expr.param(0), Expr.param(1)));
+            assertEquals(1, db.execute(credit, List.of(3, 5)).affected());
+            assertEquals(12, balance(3));
+            Prepared remove = new Prepared(Delete.from("accounts").filter(col("balance").lt(Expr.param(0))));
+            assertEquals(1, db.execute(remove, List.of(50)).affected());
+
+            // In a transaction, the first statement prepared included, and
+            // from another client, which has not seen the statement yet.
+            db.transaction(tx -> {
+                tx.execute(credit, List.of(1, -10));
+                return tx.execute(credit, List.of(2, 10));
+            });
+            assertEquals(List.of(90L, 110L), db.query(Query.table("accounts")).column("balance"));
+            Client other = later(target.client(name));
+            assertEquals(110L, other.execute(byKey, List.of(2)).get(0).get("balance"));
+
+            // A value of the wrong kind is refused by the statement, which
+            // runs again with the right one.
+            code(ErrorCode.TYPE_MISMATCH, () -> db.execute(credit, List.of(1, "ten")));
+            db.execute(credit, List.of(1, 10));
+            assertEquals(100, balance(1));
+            // A parameter with no value given.
+            code(ErrorCode.INVALID_REQUEST, () -> db.execute(credit, List.of(1)));
+            assertEquals(100, balance(1));
+        }
+
+        @Test
+        void aStatementTheServerLetGoIsSentAgain() {
+            // The server keeps 256 statements a connection; this connection
+            // ran more, so the first is gone there, and the client, which
+            // still takes it for kept, sends it again when told.
+            Client one = later(target.client(name, c -> c.withPoolSize(1)));
+            Prepared first = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(1, one.execute(first, List.of(1)).size());
+            for (int n = 0; n < 300; n++) {
+                one.execute(new Prepared(Query.table("accounts").key(List.of(Expr.param(0))).limit(n + 1)), List.of(2));
+            }
+            Conn conn = one.pool.idle().get(0);
+            assertTrue(conn.keptStatements() > 256, "the client takes more for kept than the server keeps");
+            assertEquals(1, one.execute(first, List.of(1)).size());
+            // Once more, by its number alone.
+            assertEquals(1, one.execute(first, List.of(2)).size());
+            assertEquals(1, one.pool.idle().size(), "the connection is kept");
+        }
+
+        @Test
+        void aBatchIsOneTransactionWithAResultForEachStatement() {
+            Prepared byKey = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            Batch transfer = new Batch().add(move(1, -30)).expect(1).add(move(2, 30)).expect(1)
+                    .addPrepared(byKey, List.of(1)).add(Insert.into("accounts").set("id", 3).set("balance", 0));
+            List<Rows> results = db.batch(transfer);
+            assertEquals(4, results.size());
+            assertEquals(List.of(1L, 1L), List.of(results.get(0).affected(), results.get(1).affected()));
+            assertEquals(List.of(70L), results.get(2).column("balance"));
+            assertEquals(1, results.get(3).affected());
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+
+            // A statement that changes other than the rows it expects undoes
+            // the whole batch, and so does one that fails.
+            Batch missing = new Batch().add(move(1, -30)).expect(1).add(move(9, 30)).expect(1);
+            DbException unmet = code(ErrorCode.UNMET, () -> db.batch(missing));
+            assertTrue(unmet.message().contains("1"), unmet::message);
+            code(ErrorCode.UNIQUE_VIOLATION,
+                    () -> db.batch(new Batch().add(move(1, -30)).add(Insert.into("accounts").set("id", 3).set("balance", 1))));
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+            assertEquals(List.of(), db.batch(new Batch()));
+
+            // The same batch, run again on this client and then on another
+            // that has never seen its prepared statement.
+            Batch read = new Batch().addPrepared(byKey, List.of(2)).addPrepared(byKey, List.of(3));
+            assertEquals(List.of(130L), db.batch(read).get(0).column("balance"));
+            assertEquals(List.of(0L), db.batch(read).get(1).column("balance"));
+            Client other = later(target.client(name, c -> c.withPoolSize(1)));
+            assertEquals(List.of(130L), other.batch(read).get(0).column("balance"));
+        }
+
+        @Test
+        void aQueryIsExplainedAndTheWholeTableIsAskedFor() {
+            for (int id = 3; id <= 50; id++) {
+                db.insert(Insert.into("accounts").set("id", id).set("balance", id));
+            }
+            Explained byKey = db.explain(Query.table("accounts").key(List.of(7)));
+            assertEquals(1, byKey.rowsReturned());
+            assertTrue(byKey.rowsRead() <= 1, byKey::toString);
+            assertFalse(byKey.way().isEmpty());
+            assertFalse(byKey.way().contains("whole table"), byKey::way);
+
+            Query all = Query.table("accounts").whole().filter(col("balance").ge(40));
+            Explained whole = db.explain(all);
+            assertEquals(50, whole.rowsRead());
+            // 40 to 50, and the two of 100.
+            assertEquals(13, whole.rowsReturned());
+            assertEquals("\"accounts\" by the whole table", whole.way());
+            assertFalse(whole.took().isNegative());
+            assertEquals(db.query(Query.table("accounts").filter(col("balance").ge(40))), db.query(all));
+            // A whole table has no order to reverse.
+            assertEquals(db.query(Query.table("accounts").whole()), db.query(Query.table("accounts").whole().reverse()));
+            assertEquals(50, db.query(Query.table("accounts").whole()).size());
+
+            Prepared byParam = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(1, db.explainPrepared(byParam, List.of(9)).rowsReturned());
+            // Only a query is explained.
+            Prepared insert = new Prepared(Insert.into("accounts").set("id", Expr.param(0)));
+            code(ErrorCode.INVALID_REQUEST, () -> db.explainPrepared(insert, List.of(99)));
+            assertTrue(db.get("accounts", List.of(99)).isEmpty());
+        }
+    }
+
+    /** Transactions that begin with their first statement, and the retry loop. */
+    @Nested
+    class Beginnings extends Case {
+        @BeforeEach
+        void accounts() {
+            db.createTable(new TableDef("accounts").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("balance", Type.INT)).primaryKey(List.of("id")));
+            db.insert(Insert.into("accounts").set("id", 1).set("balance", 0));
+        }
+
+        Update bump() {
+            return Update.table("accounts").key(List.of(1)).set("balance", col("balance").add(1));
+        }
+
+        long balance() {
+            return db.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+        }
+
+        @Test
+        void aTransactionSeesWhatWasCommittedBeforeItsFirstStatement() {
+            Client other = later(target.client(name));
+            long seen = db.read(tx -> {
+                // Begun on the server only now, after the other's commit.
+                other.update(bump());
+                return tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+            });
+            assertEquals(1, seen);
+            // A transaction begun at once sees what was there when it began.
+            try (Transaction tx = db.beginRead()) {
+                other.update(bump());
+                assertEquals(1, tx.get("accounts", List.of(1)).orElseThrow().getLong("balance"));
+            }
+        }
+
+        @Test
+        void anExclusiveTransactionWaitsForTheLockOnlyWhenItRunsAStatement() {
+            Client other = later(target.client(name, c -> c.withLockWait(Duration.ofMillis(200))));
+            try (Transaction holder = db.begin()) {
+                holder.update(bump());
+                // Nothing run, nothing waited for.
+                assertEquals("nothing", other.exclusive(tx -> "nothing"));
+                code(ErrorCode.LOCK_TIMEOUT, () -> other.exclusive(tx -> tx.query(Query.table("accounts"))));
+                holder.commit();
+            }
+            assertEquals(1L, other.<Long>exclusive(tx -> tx.update(bump()).affected()));
+            assertEquals(2, balance());
+            // A transaction whose first statement could not be written
+            // begins with the next one.
+            // (The builders refuse a value the database has none for; a
+            // request made here without them reaches the encoding with it.)
+            Prepared set = new Prepared(Update.table("accounts").key(List.of(1)).set("balance", Expr.param(0)));
+            Request unwritable = new Request(Codec.PREPARED, set.id(), Prepared.request(set.statement()), List.of(new Object()));
+            assertEquals(3L, db.<Long>exclusive(tx -> {
+                assertThrows(IllegalArgumentException.class, () -> tx.call(unwritable));
+                tx.update(bump());
+                return tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+            }));
+            // And one whose work throws after it is rolled back.
+            assertThrows(IllegalStateException.class, () -> db.exclusive(tx -> {
+                tx.update(bump());
+                throw new IllegalStateException("no");
+            }));
+            assertEquals(3, balance());
+            // A savepoint first begins it too.
+            db.exclusive(tx -> {
+                tx.savepoint("a");
+                tx.update(bump());
+                tx.rollbackTo("a");
+                return null;
+            });
+            assertEquals(3, balance());
+        }
+
+        /** Runs a transaction that conflicts in each run made beside the others, and says which kinds ran. */
+        List<TxnKind> conflicting(Client client, Client other, boolean conflict) {
+            List<TxnKind> kinds = new ArrayList<>();
+            client.transaction(tx -> {
+                kinds.add(tx.kind);
+                // What it is told, a commit beside it then changes.
+                long seen = tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+                if (conflict && tx.kind == TxnKind.OPTIMISTIC) {
+                    other.update(bump());
+                }
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", seen + 1));
+                return null;
+            });
+            return kinds;
+        }
+
+        @Test
+        void theRetryLoopRunsBesideTheOthersAsOftenAsItIsToldAndThenTakesTheLock() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            Client two = later(target.client(name));
+            assertEquals(List.of(o, o, e), conflicting(two, other, true));
+            assertEquals(List.of(o), conflicting(two, other, false));
+            long before = balance();
+            conflicting(two, other, false);
+            assertEquals(before + 1, balance());
+        }
+
+        // The embedded package takes only a Config's pool size, statement
+        // timeout and lock wait.
+        @Test
+        @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+        void theRunsBesideTheOthersAreSetByTheConfigurationOrTheUrl() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            Client one = later(target.client(name, c -> c.withOptimisticRuns(1)));
+            assertEquals(List.of(o, e), conflicting(one, other, true));
+            Client three = later(Client.connect("database://" + name + ":" + TestServer.PASSWORD + "@127.0.0.1:"
+                    + server().port + "?optimistic_runs=3"));
+            assertEquals(List.of(o, o, o, e), conflicting(three, other, true));
+            Client none = later(Client.connect("database://" + name + ":" + TestServer.PASSWORD + "@127.0.0.1:"
+                    + server().port + "?optimistic_runs=0"));
+            assertEquals(List.of(e), conflicting(none, other, true));
+            assertEquals(List.of(e), conflicting(none, other, false));
+            none = later(target.client(name, c -> c.withOptimisticRuns(0)));
+            assertEquals(List.of(e), conflicting(none, other, true));
+        }
+
+        @Test
+        void whileConflictsAreTheRuleOnlyOneTransactionInEightRunsBesideTheOthers() {
+            Client other = later(target.client(name));
+            Client db = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            List<List<TxnKind>> runs = new ArrayList<>();
+            for (int n = 0; n < 12; n++) {
+                runs.add(conflicting(db, other, true));
+            }
+            List<List<TxnKind>> expected = new ArrayList<>();
+            // Three first runs that conflict are not yet the rule.
+            for (int n = 0; n < 3; n++) {
+                expected.add(List.of(o, o, e));
+            }
+            // The fourth makes it so: no second run beside the others.
+            expected.add(List.of(o, e));
+            // Then one in eight probes, and the others take the lock at once.
+            expected.add(List.of(o, e));
+            for (int n = 0; n < 7; n++) {
+                expected.add(List.of(e));
+            }
+            assertEquals(expected, runs);
+            // The probe that commits shows the conflicts are over.
+            assertEquals(List.of(o), conflicting(db, other, false));
+            assertEquals(List.of(o), conflicting(db, other, false));
+            assertEquals(List.of(o, o, e), conflicting(db, other, true));
+        }
+    }
+
+    /** A server's own Unix domain socket, beside its TCP port. */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class OverASocket {
+        @Test
+        void aClientConnectsOverTheServersSocketAndDoesEverythingThere() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_SOCKET", "{dir}/database.sock"));
+            later(own::stop);
+            String socket = own.dir.resolve("database.sock").toString();
+            later(own.client("shop")).createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("body", Type.TEXT)).primaryKey(List.of("id")));
+            // The host and port are not used: there is nothing there.
+            Config config = new Config("nowhere.invalid", 1).withSocket(socket).withDatabase("shop")
+                    .withPassword(TestServer.PASSWORD);
+            Client db = later(Client.connect(config));
+            // A result of several frames, and requests far larger than a
+            // socket's buffer.
+            String body = "z".repeat(400_000);
+            for (int n = 0; n < 12; n++) {
+                db.insert(Insert.into("notes").set("id", n).set("body", n + ":" + body));
+            }
+            Rows rows = db.query(Query.table("notes"));
+            assertEquals(12, rows.size());
+            for (Row row : rows) {
+                assertEquals(row.get("id") + ":" + body, row.get("body"));
+            }
+            assertEquals(1L, db.<Long>transaction(tx -> tx.update(Update.table("notes").key(List.of(3)).set("body", "short")).affected()));
+            Prepared byKey = new Prepared(Query.table("notes").key(List.of(Expr.param(0))));
+            assertEquals("short", db.execute(byKey, List.of(3)).get(0).get("body"));
+
+            // By URL, the path percent-encoded.
+            Client byUrl = later(Client.connect("database://shop:" + TestServer.PASSWORD + "@localhost?socket="
+                    + OverTls.quote(socket)));
+            assertEquals(12, byUrl.query(Query.table("notes").columns(List.of("id"))).size());
+            // The administrator too.
+            Client admin = later(Client.connect("database://" + TestServer.ADMIN_PASSWORD + "@localhost?socket="
+                    + OverTls.quote(socket)));
+            assertTrue(admin.admin().listDatabases().contains("shop"));
+            // The password is checked there as over TCP.
+            code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config.withPassword("not-the-password")));
+
+            String missing = own.dir.resolve("nothing.sock").toString();
+            DbException absent = code(ErrorCode.CONNECTION, () -> Client.connect(config.withSocket(missing)));
+            assertTrue(absent.message().startsWith("cannot reach the database at " + missing + ": "), absent::message);
+        }
+    }
+
+    /** A server with an archive: its bases, its listing, and what it restores. */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class Archive {
+        @Test
+        void aDatabaseIsRestoredFromTheArchiveToAMomentOfItsHistory() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_ARCHIVE", "{dir}/archive", "DATABASE_ARCHIVE_SECONDS", "1"));
+            later(own::stop);
+            Client db = later(own.client("shop"));
+            Admin admin = later(own.admin()).admin();
+            db.createTable(new TableDef("orders").column(new ColumnDef("id", Type.INT)).column(new ColumnDef("item", Type.TEXT))
+                    .primaryKey(List.of("id")));
+            for (int id = 0; id < 10; id++) {
+                db.insert(Insert.into("orders").set("id", id).set("item", "tea"));
+            }
+            Instant afterTen = db.now();
+            admin.checkpoint();
+            db.delete(Delete.from("orders").filter(col("id").ge(5)));
+            admin.checkpoint();
+
+            // Each commit is listed with its position: the moment before the
+            // rows are deleted is the commit before the delete.
+            String listed = admin.archive("shop", true);
+            List<String> positions = listed.lines().filter(line -> line.contains(" bytes") && !line.contains("base"))
+                    .map(line -> line.trim().split("\\s+")[0]).toList();
+            assertEquals(12, positions.size(), () -> "the table, ten rows and the delete: " + listed);
+            String[] at = positions.get(10).split(":");
+            Moment before = Moment.position(Long.parseLong(at[0]), Long.parseLong(at[1]));
+            assertTrue(admin.archive("shop", false).contains("whole"), "without the commits, the files and whether they are whole");
+
+            // Only the administrator restores, and not over a database unasked.
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().recover("shop", before, "shop", true, ""));
+            code(ErrorCode.ALREADY_EXISTS, () -> admin.recover("shop", before, "shop", false, ""));
+            DbException noPassword = code(ErrorCode.INVALID_REQUEST, () -> admin.recover("shop", before, "copy", false, ""));
+            assertTrue(noPassword.message().contains("no password yet"), noPassword::message);
+            code(ErrorCode.NOT_FOUND, () -> admin.recover("none", before, "copy", false, TestServer.PASSWORD));
+
+            String report = admin.recover("shop", before, "copy", false, TestServer.PASSWORD);
+            assertTrue(report.contains("restored from shop."), report);
+            assertEquals(10, later(Client.connect(own.config("copy"))).query(Query.table("orders")).size());
+            admin.recover("shop", Moment.time(afterTen), "then", false, TestServer.PASSWORD);
+            assertEquals(10, later(Client.connect(own.config("then"))).query(Query.table("orders")).size());
+            admin.recover("shop", Moment.LATEST, "now", false, TestServer.PASSWORD);
+            assertEquals(5, later(Client.connect(own.config("now"))).query(Query.table("orders")).size());
+            // Over the database itself: its connections are told.
+            admin.recover("shop", before, "shop", true, "");
+            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("orders")));
+            assertEquals(10, db.query(Query.table("orders")).size());
+
+            // A base, of one database and of all.
+            assertFalse(admin.base(List.of("shop")).isEmpty());
+            assertFalse(admin.base().isEmpty());
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().base());
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().archive("shop", false));
+
+            // A server without an archive says so.
+            DbException plain = code(ErrorCode.INVALID_REQUEST, () -> later(server().admin()).admin().base());
+            assertTrue(plain.message().contains("DATABASE_ARCHIVE"), plain::message);
+        }
+    }
+
+    /**
+     * Holding a database for a move, moving it, and the servers of a
+     * cluster letting it go and asking for it. The server must be built with
+     * the cluster feature.
+     */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class Moves {
+        TestServer own(Map<String, String> settings) {
+            TestServer own = new TestServer(null, settings);
+            later(own::stop);
+            return own;
+        }
+
+        Admin admin(TestServer server) {
+            return later(server.admin()).admin();
+        }
+
+        Held hold(Admin admin, String name) {
+            try {
+                return admin.hold(name);
+            } catch (DbException e) {
+                if (e.code() == ErrorCode.INVALID_REQUEST) {
+                    throw new AssertionError("the server does not hold databases: build it with the cluster feature "
+                            + "(cargo build -p hoie-database --features tls,cluster): " + e.message(), e);
+                }
+                throw e;
+            }
+        }
+
+        TableDef events() {
+            return new TableDef("events").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id"));
+        }
+
+        List<Object> ids(Client db) {
+            return db.query(Query.table("events")).column("id");
+        }
+
+        /** Waits until {@code check} passes, which it does once the server has noticed what the test did. */
+        void until(Runnable check) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (true) {
+                try {
+                    check.run();
+                    return;
+                } catch (DbException | AssertionError e) {
+                    if (System.nanoTime() > deadline) {
+                        throw e;
+                    }
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+
+        @Test
+        void aHeldDatabaseTakesNoWritesUntilItIsLetGo() {
+            TestServer server = own(Map.of());
+            Client db = later(server.client("shop"));
+            db.createTable(events());
+            db.insert(Insert.into("events").set("id", 1));
+            Held held = hold(admin(server), "shop");
+            assertEquals("shop", held.name());
+            DbException write = code(ErrorCode.UNAVAILABLE, () -> db.insert(Insert.into("events").set("id", 2)));
+            assertFalse(write.message().isEmpty());
+            assertEquals(List.of(1L), ids(db), "reads go on");
+            // Held once at a time, by the administrator, and only what is there.
+            Admin other = admin(server);
+            code(ErrorCode.UNAVAILABLE, () -> other.hold("shop"));
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().hold("shop"));
+            code(ErrorCode.NOT_FOUND, () -> other.hold("nothing"));
+
+            held.release();
+            until(() -> db.insert(Insert.into("events").set("id", 2)));
+            assertEquals(List.of(1L, 2L), ids(db));
+            code(ErrorCode.INVALID_REQUEST, held::dropDatabase);
+
+            // Dropped on the connection that holds it.
+            try (Held again = hold(other, "shop")) {
+                again.dropDatabase();
+            }
+            assertFalse(other.listDatabases().contains("shop"));
+        }
+
+        @Test
+        void aDatabaseIsMovedToAnotherServerWithEverythingItHolds() {
+            TestServer from = own(Map.of());
+            TestServer to = own(Map.of());
+            Client db = later(from.client("shop"));
+            db.createTable(events());
+            for (int id = 1; id <= 3; id++) {
+                db.insert(Insert.into("events").set("id", id));
+            }
+            db.roles().create("reader", "reader-password");
+            db.roles().grant("reader", Rights.READ, "events");
+            Client source = later(Client.connect(from.config("").withPoolSize(2)));
+            Client destination = later(to.admin());
+
+            long bytes = Client.moveDatabase(source, destination, "shop");
+            assertTrue(bytes > 0);
+            assertFalse(source.admin().listDatabases().contains("shop"));
+            assertTrue(destination.admin().listDatabases().contains("shop"));
+            Client moved = later(Client.connect(to.config("shop")));
+            assertEquals(List.of(1L, 2L, 3L), ids(moved));
+            moved.insert(Insert.into("events").set("id", 4));
+            Client reader = later(Client.connect(to.config("shop", "reader-password").withRole("reader")));
+            assertEquals(4, reader.query(Query.table("events")).size());
+
+            // Not over a database of the same name, nor one that is not there:
+            // the source's stays as it was, and takes writes.
+            Client again = later(from.client("shop"));
+            again.createTable(events());
+            DbException there = code(ErrorCode.ALREADY_EXISTS, () -> Client.moveDatabase(source, destination, "shop"));
+            assertTrue(there.message().contains("nothing was moved"), there::message);
+            again.insert(Insert.into("events").set("id", 9));
+            code(ErrorCode.NOT_FOUND, () -> Client.moveDatabase(source, destination, "nothing"));
+            assertEquals(List.of(1L, 2L, 3L, 4L), ids(moved));
+        }
+
+        @Test
+        void aServerOfAClusterLetsADatabaseGoAndAnotherAsksForIt() throws IOException {
+            java.nio.file.Path shared = java.nio.file.Files.createTempDirectory("database-java-cluster-");
+            later(() -> TestServer.remove(shared));
+            Map<String, String> cluster = Map.of("DATABASE_CLUSTER", shared.resolve("cluster").toString(),
+                    "DATABASE_ARCHIVE", shared.resolve("archive").toString(), "DATABASE_NODE", "127.0.0.1:{port}",
+                    "DATABASE_IDLE_SECONDS", "0");
+            TestServer first = own(cluster);
+            TestServer second = own(cluster);
+            Admin one = admin(first);
+            Admin two = admin(second);
+            one.createDatabase("shop", TestServer.PASSWORD);
+            Client onFirst = later(Client.connect(first.config("shop")));
+            onFirst.createTable(events());
+            for (int id = 1; id <= 3; id++) {
+                onFirst.insert(Insert.into("events").set("id", id));
+            }
+
+            // Let go by the one that has it, and asked for by the other.
+            code(ErrorCode.NOT_FOUND, () -> two.detach("shop"));
+            one.detach("shop");
+            code(ErrorCode.CONNECTION, () -> onFirst.query(Query.table("events")));
+            two.attach("shop", false);
+            two.attach("shop", false);
+            code(ErrorCode.UNAVAILABLE, () -> one.attach("shop", false));
+            Client onSecond = later(Client.connect(second.config("shop")));
+            assertEquals(List.of(1L, 2L, 3L), ids(onSecond));
+            onSecond.insert(Insert.into("events").set("id", 4));
+            two.checkpoint();
+            onSecond.insert(Insert.into("events").set("id", 5));
+
+            // The server that has it is gone: taken by force, from what the
+            // archive has of it.
+            second.kill();
+            code(ErrorCode.UNAVAILABLE, () -> one.attach("shop", false));
+            one.attach("shop", true);
+            assertEquals(List.of(1L, 2L, 3L, 4L), ids(later(Client.connect(first.config("shop")))));
         }
     }
 }

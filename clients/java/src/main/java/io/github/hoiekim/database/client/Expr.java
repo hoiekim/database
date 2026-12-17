@@ -418,6 +418,18 @@ public final class Expr {
         return new Expr(new Ast.Depth());
     }
 
+    /**
+     * In a prepared statement: the {@code n}th value it is run with,
+     * counting from 0. The statement is then sent once and run many times
+     * with different values, as SQL's {@code $1} is: see {@link Prepared}.
+     *
+     * @throws IllegalArgumentException if {@code n} is negative or does not
+     *     fit 32 bits
+     */
+    public static Expr param(long n) {
+        return new Expr(new Ast.Param(n));
+    }
+
     /** In a full-text search: how well the row matches. */
     public static Expr rank() {
         return new Expr(new Ast.Rank());

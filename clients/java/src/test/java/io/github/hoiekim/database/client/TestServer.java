@@ -10,9 +10,7 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
@@ -23,8 +21,9 @@ import java.util.stream.Stream;
  * empty data directory and a free port, stopped and removed afterwards.
  *
  * <p>The binary is {@code $DATABASE_BIN} if that is set, and otherwise
- * {@code target/debug/database} of this repository, built with TLS, which the
- * tests ask of it ({@code cargo build --features tls -p hoie-database}). With
+ * {@code target/debug/database} of this repository, built with TLS and the
+ * cluster feature, which the tests ask of it
+ * ({@code cargo build --features tls,cluster -p hoie-database}). With
  * neither there, the tests that need a server are skipped; with
  * {@code DATABASE_BIN} set to something that is not there, they fail, so that
  * CI cannot pass by testing nothing.
@@ -107,8 +106,10 @@ final class TestServer implements Target {
 
     final String tls;
     final int port;
+    /** More of the server's settings, by their variables. */
+    private final Map<String, String> settings;
     private final Path path;
-    private final Path dir;
+    final Path dir;
     private final File log;
     private Process process;
 
@@ -118,6 +119,15 @@ final class TestServer implements Target {
      * only where TLS is optional.
      */
     TestServer(String tls) {
+        this(tls, Map.of());
+    }
+
+    /**
+     * With {@code settings}, more of the server's variables: a value may
+     * name {@code {dir}}, the server's own directory, and {@code {port}},
+     * its port.
+     */
+    TestServer(String tls, Map<String, String> settings) {
         this.tls = tls;
         Path found = binary();
         if (found == null) {
@@ -130,6 +140,10 @@ final class TestServer implements Target {
             throw new IllegalStateException(e);
         }
         port = freePort();
+        Map<String, String> filled = new java.util.HashMap<>();
+        settings.forEach((name, value) -> filled.put(name,
+                value.replace("{dir}", dir.toString()).replace("{port}", String.valueOf(port))));
+        this.settings = Map.copyOf(filled);
         log = dir.resolve("server.log").toFile();
         start();
     }
@@ -144,6 +158,7 @@ final class TestServer implements Target {
             environment.put("DATABASE_TLS_KEY", fixture("server.key"));
             environment.put("DATABASE_TLS", tls);
         }
+        environment.putAll(settings);
         return environment;
     }
 
@@ -221,37 +236,6 @@ final class TestServer implements Target {
         return Client.connect(settings.apply(config(database)));
     }
 
-    /**
-     * Runs {@code database role <arguments>} against this server: this client
-     * does not send the requests that make a role or grant it anything. {@code password} is the new role's, for
-     * {@code create}.
-     */
-    void role(String password, String... arguments) {
-        List<String> command = new ArrayList<>();
-        command.add(path.toString());
-        command.add("role");
-        command.addAll(List.of(arguments));
-        ProcessBuilder builder = new ProcessBuilder(command);
-        environment(builder).put("DATABASE_PASSWORD", password);
-        builder.redirectErrorStream(true);
-        try {
-            Process done = builder.start();
-            String output = new String(done.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            if (!done.waitFor(60, TimeUnit.SECONDS)) {
-                done.destroyForcibly();
-                throw new IllegalStateException("database role " + String.join(" ", arguments) + " did not finish");
-            }
-            if (done.exitValue() != 0) {
-                throw new IllegalStateException("database role " + String.join(" ", arguments) + " failed: " + output.strip());
-            }
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new IllegalStateException(e);
-        }
-    }
-
     private void stopProcess() {
         if (process == null || !process.isAlive()) {
             return;
@@ -276,6 +260,18 @@ final class TestServer implements Target {
     void restart() {
         stopProcess();
         start();
+    }
+
+    /** Kills the server, as a machine that goes down would: its files stay. */
+    void kill() {
+        if (process == null || !process.isAlive()) {
+            return;
+        }
+        try {
+            process.destroyForcibly().waitFor();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     @Override

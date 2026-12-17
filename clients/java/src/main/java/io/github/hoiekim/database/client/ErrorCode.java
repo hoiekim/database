@@ -54,14 +54,13 @@ public enum ErrorCode {
     CONFLICT(22),
     /**
      * A prepared statement was named by its number alone on a connection
-     * that does not keep it. Only in answer to a request this client does
-     * not send (protocol version 3).
+     * that does not keep it. The client sends the statement again by
+     * itself, so this is not thrown to a caller.
      */
     NOT_PREPARED(23),
     /**
      * A statement of a batch did not affect as many rows as the batch said
-     * it must. Only in answer to a request this client does not send
-     * (protocol version 3).
+     * it must (see {@link Batch#expect}); nothing of the batch took effect.
      */
     UNMET(24);
 

@@ -14,7 +14,7 @@ import java.util.Objects;
  * An insert: {@code Insert.into("users").set("name", "ann")}. Immutable: a
  * method returns a new one.
  */
-public final class Insert {
+public final class Insert implements Statement {
     private final InsertSpec spec;
 
     /** An insert made of its plain data. */

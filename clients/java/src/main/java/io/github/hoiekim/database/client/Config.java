@@ -32,6 +32,8 @@ public final class Config {
     private final String name;
     private final String role;
     private final Tls tls;
+    private final String socket;
+    private final int optimisticRuns;
 
     /** The server at this host, on the default port. */
     public Config(String host) {
@@ -42,15 +44,17 @@ public final class Config {
      * The server at this host and port, to be administered (no database
      * named, no password) until told otherwise: 8 connections at most, 10
      * seconds to connect, 60 for a statement and 30 to wait for the write
-     * lock, in the clear.
+     * lock, in the clear, and two runs of a transaction beside other writers
+     * before it runs as the only one.
      */
     public Config(String host, int port) {
         this(host, port, "", "", 8, Duration.ofSeconds(10), Duration.ofSeconds(60), Duration.ofSeconds(30), "", null,
-                null);
+                null, null, 2);
     }
 
     private Config(String host, int port, String database, String password, int poolSize, Duration connectTimeout,
-            Duration statementTimeout, Duration lockWait, String name, String role, Tls tls) {
+            Duration statementTimeout, Duration lockWait, String name, String role, Tls tls, String socket,
+            int optimisticRuns) {
         this.host = Objects.requireNonNull(host);
         this.port = port;
         this.database = Objects.requireNonNull(database);
@@ -62,6 +66,17 @@ public final class Config {
         this.name = Objects.requireNonNull(name);
         this.role = role;
         this.tls = tls;
+        if (socket != null && socket.isEmpty()) {
+            throw new IllegalArgumentException("socket must be a path");
+        }
+        if (socket != null && tls != null) {
+            throw new IllegalArgumentException("a Unix domain socket is not encrypted: configure a socket or TLS, not both");
+        }
+        this.socket = socket;
+        if (optimisticRuns < 0) {
+            throw new IllegalArgumentException("optimisticRuns cannot be negative: " + optimisticRuns);
+        }
+        this.optimisticRuns = optimisticRuns;
     }
 
     private static Duration nonNegative(Duration d) {
@@ -141,51 +156,106 @@ public final class Config {
         return tls;
     }
 
+    /**
+     * A Unix domain socket the server listens on (its
+     * {@code DATABASE_SOCKET}), to connect through instead of the host and
+     * port; null for the host and port. For a client on the same host: no
+     * network is crossed, and the socket file's permissions say who may
+     * connect. A Unix domain socket is never encrypted, so a configuration
+     * cannot have both this and {@link #tls()}.
+     */
+    public String socket() {
+        return socket;
+    }
+
+    /**
+     * How many times {@link Client#transaction} runs its work beside other
+     * writers before it runs it as the database's only writer: 2 unless set.
+     * With 1 a transaction goes straight to the write lock after its first
+     * conflict, which is right where conflicts are the rule (many
+     * transactions changing the same row): a second run beside the others
+     * would only conflict again. With 0 every transaction takes the lock
+     * from the start.
+     */
+    public int optimisticRuns() {
+        return optimisticRuns;
+    }
+
+    /** Where connections go: the socket's path, or {@code host:port}. */
+    String address() {
+        return socket != null ? socket : host + ":" + port;
+    }
+
     public Config withHost(String host) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withPort(int port) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withDatabase(String database) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withPassword(String password) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     /** At least one: a smaller number is taken as one. */
     public Config withPoolSize(int poolSize) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withConnectTimeout(Duration connectTimeout) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withStatementTimeout(Duration statementTimeout) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withLockWait(Duration lockWait) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     public Config withName(String name) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     /** Connects as this role of the database; null for none. */
     public Config withRole(String role) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
-    /** Encrypts connections and verifies the server so; null for the clear. */
+    /**
+     * Encrypts connections and verifies the server so; null for the clear.
+     *
+     * @throws IllegalArgumentException beside a {@link #socket()}, which is
+     *     never encrypted
+     */
     public Config withTls(Tls tls) {
-        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
+    }
+
+    /**
+     * Connects through this Unix domain socket instead of the host and port;
+     * null for the host and port. See {@link #socket()}.
+     *
+     * @throws IllegalArgumentException for an empty path, or beside
+     *     {@link #tls()}
+     */
+    public Config withSocket(String socket) {
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
+    }
+
+    /**
+     * See {@link #optimisticRuns()}.
+     *
+     * @throws IllegalArgumentException for a negative number
+     */
+    public Config withOptimisticRuns(int optimisticRuns) {
+        return new Config(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     /** What the greeting names: the database, and the role after it if the connection is a role's. */
@@ -198,12 +268,13 @@ public final class Config {
         return other instanceof Config c && c.host.equals(host) && c.port == port && c.database.equals(database)
                 && c.password.equals(password) && c.poolSize == poolSize && c.connectTimeout.equals(connectTimeout)
                 && c.statementTimeout.equals(statementTimeout) && c.lockWait.equals(lockWait) && c.name.equals(name)
-                && Objects.equals(c.role, role) && Objects.equals(c.tls, tls);
+                && Objects.equals(c.role, role) && Objects.equals(c.tls, tls) && Objects.equals(c.socket, socket)
+                && c.optimisticRuns == optimisticRuns;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls);
+        return Objects.hash(host, port, database, password, poolSize, connectTimeout, statementTimeout, lockWait, name, role, tls, socket, optimisticRuns);
     }
 
     /** Leaves the password out. */
@@ -305,7 +376,13 @@ public final class Config {
      * against the authorities in that file instead; {@code &tls_name=<name>}
      * names what the certificate must be for, where that is not the host.
      * Each of the last two turns TLS on by itself, and {@code &tls=off} is
-     * the default: see {@link #tls()}. The database may be named before the
+     * the default: see {@link #tls()}. {@code &tls_cert=<file>} verifies the
+     * server by its presenting exactly the first certificate of that file
+     * (see {@link Tls#certificate}), in place of {@code tls_ca}.
+     * {@code &socket=/run/database/database.sock} connects through the
+     * server's Unix domain socket instead of the host and port, and cannot
+     * stand beside TLS. {@code &optimistic_runs=1} sets
+     * {@link #optimisticRuns()}. The database may be named before the
      * password or as the path; an administrator's URL names none
      * ({@code database://<password>@<host>}), and so can name no role.
      * Percent-encoding is decoded in the database, the password and the
@@ -355,8 +432,9 @@ public final class Config {
         }
         Config config = new Config(host, port).withDatabase(decode(path.isEmpty() ? user : path)).withPassword(decode(password));
         Boolean on = null;
-        String ca = null;
+        Tls trust = null;
         String tlsName = null;
+        String socket = null;
         for (String pair : query.split("&")) {
             if (pair.isEmpty()) {
                 continue;
@@ -386,11 +464,28 @@ public final class Config {
                     }
                     on = value.equals("on");
                 }
-                case "tls_ca" -> {
-                    if (value.isEmpty()) {
-                        throw bad("tls_ca must be a path");
+                case "tls_ca", "tls_cert" -> {
+                    if (value.isEmpty() || trust != null) {
+                        throw bad("one of tls_ca and tls_cert, which must be a path");
                     }
-                    ca = value;
+                    trust = key.equals("tls_ca") ? Tls.authority(value) : Tls.certificate(value);
+                }
+                case "socket" -> {
+                    if (value.isEmpty()) {
+                        throw bad("socket must be a path");
+                    }
+                    socket = value;
+                }
+                case "optimistic_runs" -> {
+                    // A count, read as the server's own client reads one: an
+                    // optional +, then digits, up to 2^64 - 1. More runs than
+                    // an int holds are as many as there will ever be.
+                    String digits = value.startsWith("+") ? value.substring(1) : value;
+                    if (digits.isEmpty() || !digits.chars().allMatch(c -> c >= '0' && c <= '9')
+                            || new BigInteger(digits).bitLength() > 64) {
+                        throw bad("optimistic_runs must be a number");
+                    }
+                    config = config.withOptimisticRuns(new BigInteger(digits).min(BigInteger.valueOf(Integer.MAX_VALUE)).intValue());
                 }
                 case "tls_name" -> {
                     if (value.isEmpty()) {
@@ -409,14 +504,18 @@ public final class Config {
         }
         // A setting that says how to verify the server is not one to drop
         // quietly: with tls=off beside it, the URL contradicts itself.
-        boolean verifies = ca != null || tlsName != null;
+        boolean verifies = trust != null || tlsName != null;
         if (Boolean.FALSE.equals(on) && verifies) {
             throw bad("tls=off beside a setting that only TLS uses");
         }
+        Tls tls = null;
         if (Boolean.TRUE.equals(on) || verifies) {
-            Tls how = ca == null ? Tls.system() : Tls.authority(ca);
-            config = config.withTls(tlsName == null ? how : how.name(tlsName));
+            Tls how = trust == null ? Tls.system() : trust;
+            tls = tlsName == null ? how : how.name(tlsName);
         }
-        return config;
+        if (tls != null && socket != null) {
+            throw bad("a Unix domain socket is not encrypted: give socket or TLS, not both");
+        }
+        return config.withTls(tls).withSocket(socket);
     }
 }

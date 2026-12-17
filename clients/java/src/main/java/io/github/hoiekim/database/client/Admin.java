@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /** Server-wide operations; see {@link Client#admin()}. */
 public final class Admin {
@@ -75,6 +76,98 @@ public final class Admin {
 
     public String stats() {
         return text(Codec.STATS, "stats");
+    }
+
+    private String text(String what, Object... args) {
+        Response response = call(args);
+        if (response.kind != Codec.R_TEXT) {
+            throw Db.unexpected(what);
+        }
+        return (String) response.value;
+    }
+
+    /** A base of every database; see {@link #base(List)}. */
+    public String base() {
+        return base(List.of());
+    }
+
+    /**
+     * Writes a base of the named databases, or of all of them when none is
+     * named, to the server's archive (its {@code DATABASE_ARCHIVE}): the
+     * data file as of a checkpoint, which the archived log after it brings
+     * to any later moment. The server writes one by itself where the archive
+     * has none; a newer one makes a recovery shorter, and lets what is older
+     * be removed from the archive. Returns a line for each base.
+     */
+    public String base(List<String> databases) {
+        return text("base", Codec.BASE, List.copyOf(databases));
+    }
+
+    /**
+     * Reads the server's archive and reports what it holds of the histories
+     * {@code history} names: a database's name, one history's name, or the
+     * empty string for all of them. Throws if one is not whole: a base or a
+     * log file is damaged or missing. With {@code commits}, the report has a
+     * line for every commit: its position in the log, as
+     * {@link Moment#position} takes it, and its time.
+     */
+    public String archive(String history, boolean commits) {
+        return text("archive", Codec.ARCHIVE, Objects.requireNonNull(history, "history"), commits);
+    }
+
+    /**
+     * Makes the database {@code target} what {@code from} held at the moment
+     * {@code to}, from the server's archive. {@code from} is a database's
+     * name, or the name of one history in the archive. {@code target} must
+     * not exist unless {@code replace} is given; replaced, it keeps its
+     * password, and new, it takes {@code password}. The server is as it was
+     * if this fails. Returns a report.
+     */
+    public String recover(String from, Moment to, String target, boolean replace, String password) {
+        return text("recover", Codec.RECOVER, Objects.requireNonNull(from, "from"), Objects.requireNonNull(to, "to"),
+                Objects.requireNonNull(target, "target"), replace, Objects.requireNonNull(password, "password"));
+    }
+
+    /**
+     * Holds the named database for a move to another server: once this
+     * returns it takes no write, and a dump taken from then on holds every
+     * commit it ever acknowledged. Reads go on. The hold occupies one of the
+     * client's connections and lasts as long as the guard: released, or lost
+     * with its connection or with the server, the database takes writes
+     * again. Only a server of a cluster holds a database. See
+     * {@link Client#moveDatabase}.
+     */
+    public Held hold(String name) {
+        Lease lease = client.pool.acquire();
+        // Closed when the guard goes, never used again by another.
+        lease.held = true;
+        try {
+            Db.ok(lease.conn().call(new Request(Codec.ADMIN, Codec.HOLD, Objects.requireNonNull(name, "name"))));
+        } catch (RuntimeException | Error e) {
+            lease.release();
+            throw e;
+        }
+        return new Held(lease, name);
+    }
+
+    /**
+     * Asks a server of a cluster to have the named database, restoring it
+     * from the cluster's archive if no server has it. With {@code force},
+     * also when another server has it: for a server that is gone for good,
+     * at the price of what it committed since its last log file reached the
+     * archive.
+     */
+    public void attach(String name, boolean force) {
+        Db.ok(call(Codec.ATTACH, Objects.requireNonNull(name, "name"), force));
+    }
+
+    /**
+     * Asks a server of a cluster to let the named database go: all of it is
+     * then in the cluster's archive, and the next connection to it has it
+     * restored on whichever server is given it.
+     */
+    public void detach(String name) {
+        Db.ok(call(Codec.DETACH, Objects.requireNonNull(name, "name")));
     }
 
     /** A dump of every database; see {@link #dump(OutputStream, List)}. */
