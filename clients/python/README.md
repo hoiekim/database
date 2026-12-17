@@ -247,13 +247,22 @@ the names and addresses it lists as subject alternative names, never for
 its subject's common name, with a wildcard standing for the whole
 leftmost label only. Each certificate of the `tls_ca` file is trusted as
 the issuer of one the server presents: an intermediate authority's as
-well as a root's, but not the server's own certificate unless it is its
-own issuer: named so, by its names and, where it has both, its key
-identifiers, and signed by its own key. On Python 3.9, which shows no
-verified chain, a file holding the server's own certificate is taken
-only where another of its certificates is named as that one's issuer, so
-the server's certificate beside the authority of an intermediate the
-server sends is refused, though the server's own client takes it. Only
+well as a root's, but not the server's own certificate unless it signed
+itself: named as its own issuer, with an authority key identifier, where
+it has one, whose key identifier, serial number and issuer's name, each
+where given, are its own, signed with an algorithm of its own key's
+kind, and by its own key (with OpenSSL before 3, also with a keyUsage,
+where it has one, that lets it sign certificates). On Python 3.9, which
+shows no verified chain, a file holding the server's own certificate is
+refused unless that certificate signed itself, also beside the authority
+that issued it, which the server's own client takes. A self-signed
+certificate of the file is asked its dates and what it is for as any
+other is. Where the server's certificate or an intermediate below the
+authority says what it is for (extendedKeyUsage), it must say
+`serverAuth`; Python 3.9 shows the client the server's certificate
+alone, and takes an intermediate for Server Gated Cryptography alone,
+as OpenSSL does. An authority's name constraints bind the certificates
+below it, those of the file's own authority as well. Only
 the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it
 may hold a private key or other text beside them; a file that cannot be
 read, or holds no certificate, raises `CONNECTION` before anything is

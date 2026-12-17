@@ -19,7 +19,7 @@ import time
 import unittest
 import uuid
 from decimal import Decimal
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 from urllib.parse import quote
 
 from hoie_database_client import *
@@ -1668,6 +1668,89 @@ class Restarts(unittest.TestCase):
         self.assertEqual(db.query(Query.table("t")).column(), [2])
 
 
+#: The extensions of a server's certificate made for a test, and of an
+#: authority's.
+LEAF = "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+AUTHORITY = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+
+
+class Made:
+    """Certificates made with openssl for one test, in a directory of their
+    own that goes with it, each with exactly the extensions asked for."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            test.skipTest("no openssl to make the certificates with")
+        self.openssl = openssl
+        self.test = test
+        self.dir = tempfile.mkdtemp(prefix="database-python-certificates-")
+        test.addCleanup(shutil.rmtree, self.dir, True)
+        self.keys: Dict[str, str] = {}
+        self.serials: Dict[str, int] = {}
+        self.next_serial = 100
+
+    def path(self, name: str) -> str:
+        return os.path.join(self.dir, name)
+
+    def run(self, *arguments: str) -> str:
+        return subprocess.run([self.openssl, *arguments], cwd=self.dir, check=True, capture_output=True, text=True).stdout
+
+    def write(self, name: str, content: bytes) -> str:
+        with open(self.path(name), "wb") as f:
+            f.write(content)
+        return self.path(name)
+
+    def key(self, name: str, rsa: bool = False) -> None:
+        """A key of P-256, or of RSA, in ``name.key``."""
+        kind = ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"] if rsa else ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]
+        self.run("genpkey", *kind, "-out", f"{name}.key")
+
+    def certificate(self, name: str, subject: str, extensions: str, key: Optional[str] = None, issuer: Optional[str] = None, serial: Optional[int] = None, days: int = 3650) -> None:
+        """``name.pem`` for the key ``key`` (a new one, ``name.key``,
+        where none is named), signed by the certificate made as ``issuer``
+        or by its own key."""
+        if key is None:
+            self.key(name)
+            key = name
+        elif key != name:
+            shutil.copy(self.path(f"{key}.key"), self.path(f"{name}.key"))
+        self.keys[name] = key
+        if serial is None:
+            serial = self.next_serial
+            self.next_serial += 1
+        self.serials[name] = serial
+        with open(self.path(f"{name}.ext"), "w") as f:
+            f.write(extensions)
+        self.run("req", "-new", "-key", f"{key}.key", "-subj", subject, "-out", f"{name}.csr")
+        signer = ["-signkey", f"{key}.key"] if issuer is None else ["-CA", f"{issuer}.pem", "-CAkey", f"{self.keys[issuer]}.key"]
+        self.run("x509", "-req", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), "-extfile", f"{name}.ext", "-out", f"{name}.pem")
+
+    def chain(self, name: str, *certificates: str) -> None:
+        """``name.pem``, the certificates in this order, and ``name.key``,
+        the first one's key: what a server is started with."""
+        content = b"".join(open(self.path(f"{certificate}.pem"), "rb").read() for certificate in certificates)
+        self.write(f"{name}.pem", content)
+        shutil.copy(self.path(f"{certificates[0]}.key"), self.path(f"{name}.key"))
+
+    def key_id(self, name: str) -> str:
+        """The subject key identifier OpenSSL gives the key ``name.key``,
+        in hexadecimal."""
+        self.run("req", "-new", "-x509", "-key", f"{self.keys.get(name, name)}.key", "-subj", "/CN=key-id", "-days", "1", "-addext", "subjectKeyIdentifier=hash", "-out", f"{name}-key-id.pem")
+        shown = self.run("x509", "-in", f"{name}-key-id.pem", "-noout", "-ext", "subjectKeyIdentifier")
+        return shown.splitlines()[-1].strip().replace(":", "")
+
+    def serial_of(self, name: str) -> int:
+        return int(self.serials[name])
+
+    def server(self, name: str) -> Server:
+        """A server, requiring TLS, of ``name.pem`` and ``name.key``."""
+        to = Server("required", certificate=self.path(name))
+        self.test.addCleanup(to.stop)
+        to.client("test").close()
+        return to
+
+
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class OverTls(unittest.TestCase):
     """Against a server that serves nothing in the clear, one that serves
@@ -1780,34 +1863,39 @@ class OverTls(unittest.TestCase):
     # an intermediate authority alone is enough, and the server's own
     # certificate, which it did not issue itself, vouches for nothing.
     def test_an_authority_is_trusted_as_the_issuer_of_a_certificate(self) -> None:
-        # The intermediate, its own authority, or the server's file, whose
-        # second certificate is the intermediate.
-        for authority in ("intermediate-ca.pem", "chain-ca.pem", "intermediate.pem"):
+        # The intermediate, or its own authority.
+        for authority in ("intermediate-ca.pem", "chain-ca.pem"):
             with self.subTest(authority=authority):
                 self.connect(self.url(self.chained, "localhost", "tls_ca=" + quote(fixture(authority), safe=""))).ping()
         for to, authority in [(self.required, "server.pem"), (self.chained, "ca.pem")]:
             with self.subTest(certificate=to.certificate, authority=authority):
                 refused = self.code(ErrorCode.CONNECTION, self.url(to, "localhost", "tls_ca=" + quote(fixture(authority), safe="")))
                 self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .")
-        # Beside it, the authority that issued it is: the server's own
-        # certificate in the file changes nothing.
-        both = self.file("both.pem", self.read(fixture("server.pem")) + self.read(fixture("ca.pem")))
-        self.connect(self.url(self.required, "localhost", "tls_ca=" + quote(both, safe=""))).ping()
         # The server's own certificate alone, the first of its file, is
         # refused also where the server sends its intermediate beside it,
-        # which no certificate of the file issued; beside the
-        # intermediate's own authority, it is taken. Python 3.9 shows no
-        # verified chain and decides by the issuer's name, which the
-        # intermediate's is not: it refuses that pair (README).
+        # which no certificate of the file issued. Beside the authority
+        # that issued it, or beside the intermediate's own authority, it is
+        # taken: the server's own certificate in the file changes nothing.
+        # Python 3.9 shows no verified chain, and cannot tell a certificate
+        # taken alone from one verified up to its issuer: it refuses each
+        # file that holds the server's own certificate (README).
         leaf = self.read(fixture("intermediate.pem")).split(b"-----END CERTIFICATE-----")[0] + b"-----END CERTIFICATE-----\n"
         alone = self.file("leaf.pem", leaf)
         refused = self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", "tls_ca=" + quote(alone, safe="")))
         self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{self.chained.port} failed: .")
-        with_its_authority = "tls_ca=" + quote(self.file("leaf-chain.pem", leaf + self.read(fixture("chain-ca.pem"))), safe="")
-        if sys.version_info >= (3, 10):
-            self.connect(self.url(self.chained, "localhost", with_its_authority)).ping()
-        else:
-            self.code(ErrorCode.CONNECTION, self.url(self.chained, "localhost", with_its_authority))
+        beside = [
+            (self.required, self.file("both.pem", self.read(fixture("server.pem")) + self.read(fixture("ca.pem")))),
+            (self.chained, fixture("intermediate.pem")),
+            (self.chained, self.file("leaf-chain.pem", leaf + self.read(fixture("chain-ca.pem")))),
+        ]
+        for to, path in beside:
+            with self.subTest(beside=path):
+                url = self.url(to, "localhost", "tls_ca=" + quote(path, safe=""))
+                if sys.version_info >= (3, 10):
+                    self.connect(url).ping()
+                else:
+                    refused = self.code(ErrorCode.CONNECTION, url)
+                    self.assertEqual(refused.message, f"the TLS handshake with the database at localhost:{to.port} failed: certificate verify failed: no authority in {path} issued its certificate")
 
     # R-O12: a certificate is for the names and addresses of its subject
     # alternative names, never for its common name, and a wildcard is a
@@ -1840,45 +1928,175 @@ class OverTls(unittest.TestCase):
 
     # R-O12: a certificate of tls_ca that names itself as its issuer is its
     # own authority only where its own key signed it, as the server's own
-    # client takes one: by its names and, where it has both, its key
-    # identifiers, and then by its signature.
+    # client takes one. Signed by another key under the same name it is
+    # refused: with key identifiers that differ, with none, with key
+    # identifiers that agree but an authority key identifier whose serial
+    # number or issuer's name is not its own, and with a signature of
+    # another kind than its key's.
     def test_a_certificate_that_names_itself_its_issuer_vouches_for_itself_only_if_it_signed_itself(self) -> None:
-        openssl = shutil.which("openssl")
-        if openssl is None:
-            self.skipTest("no openssl to make the certificates with")
-        made = tempfile.mkdtemp(prefix="database-python-certificates-")
-        self.addCleanup(shutil.rmtree, made, True)
-
-        def run(*arguments: str) -> None:
-            subprocess.run([openssl, *arguments], cwd=made, check=True, capture_output=True)
-
-        subject, names = "/CN=self-issued.test", "subjectAltName=DNS:localhost,IP:127.0.0.1"
+        made = Made(self)
+        subject = "/CN=self-issued.test"
+        made.certificate("self-signed", subject, LEAF)
         for key in ("own", "other"):
-            run("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", f"{key}.key")
-        # Signed by its own key; and two signed by another key under the
-        # same name, one whose key identifiers differ and one without any.
-        run("req", "-x509", "-new", "-key", "own.key", "-subj", subject, "-days", "3650", "-addext", names, "-addext", "basicConstraints=CA:FALSE", "-out", "self-signed.pem")
-        run("req", "-x509", "-new", "-key", "other.key", "-subj", subject, "-days", "3650", "-out", "other.pem")
-        run("req", "-new", "-key", "own.key", "-subj", subject, "-out", "own.csr")
-        for serial, (made_as, identifiers) in enumerate([("key-ids", "hash\nauthorityKeyIdentifier=keyid:always"), ("no-key-ids", "none\nauthorityKeyIdentifier=none")], 2):
-            with open(os.path.join(made, f"{made_as}.ext"), "w") as f:
-                f.write(f"{names}\nbasicConstraints=CA:FALSE\nsubjectKeyIdentifier={identifiers}\n")
-            run("x509", "-req", "-in", "own.csr", "-CA", "other.pem", "-CAkey", "other.key", "-set_serial", str(serial), "-days", "3650", "-extfile", f"{made_as}.ext", "-out", f"{made_as}.pem")
-        for made_as in ("self-signed", "key-ids", "no-key-ids"):
-            shutil.copy(os.path.join(made, "own.key"), os.path.join(made, f"{made_as}.key"))
-        for made_as, taken in [("self-signed", True), ("key-ids", False), ("no-key-ids", False)]:
-            with self.subTest(certificate=made_as):
-                to = Server("required", certificate=os.path.join(made, made_as))
-                self.addCleanup(to.stop)
-                to.client("test").close()
-                url = self.url(to, "localhost", "tls_ca=" + quote(os.path.join(made, f"{made_as}.pem"), safe=""))
+            made.key(key)
+        made.key("rsa", rsa=True)
+        made.certificate("other", subject, AUTHORITY, key="other")
+        made.certificate("rsa", subject, AUTHORITY, key="rsa")
+        own = made.key_id("own")
+        # Another key's certificates whose key identifier is the server's,
+        # one of serial number 99 under the server's name, and one under
+        # the server's name and serial number that another name issued.
+        made.certificate("other-as-own", subject, AUTHORITY.replace("subjectKeyIdentifier=hash", f"subjectKeyIdentifier={own}"), key="other", serial=99)
+        made.certificate("elsewhere", "/CN=elsewhere.test", AUTHORITY)
+        made.certificate("other-as-own-elsewhere", subject, AUTHORITY.replace("subjectKeyIdentifier=hash", f"subjectKeyIdentifier={own}"), key="other", issuer="elsewhere", serial=8)
+        with_akid = LEAF.replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=keyid:always,issuer:always")
+        shapes = [
+            ("key-ids", "other", LEAF, None),
+            ("no-key-ids", "other", LEAF.replace("subjectKeyIdentifier=hash", "subjectKeyIdentifier=none").replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=none"), None),
+            ("signed-with-rsa", "rsa", LEAF.replace("subjectKeyIdentifier=hash", "subjectKeyIdentifier=none").replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=none"), None),
+            ("another-serial", "other-as-own", with_akid, 8),
+            ("another-issuer-name", "other-as-own-elsewhere", with_akid, 8),
+        ]
+        for name, issuer, extensions, serial in shapes:
+            made.certificate(name, subject, extensions, key="own", issuer=issuer, serial=serial)
+        for name, taken in [("self-signed", True)] + [(shape[0], False) for shape in shapes]:
+            with self.subTest(certificate=name):
+                to = made.server(name)
+                url = self.url(to, "localhost", "tls_ca=" + quote(made.path(f"{name}.pem"), safe=""))
                 if taken:
                     self.connect(url).ping()
                 else:
+                    # OpenSSL checks the signature of one it takes for
+                    # self-signed, and this client refuses the others.
                     refused = self.code(ErrorCode.CONNECTION, url)
-                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .")
+                    self.assertIn(refused.message, [f"the TLS handshake with the database at localhost:{to.port} failed: {why}" for why in ("certificate signature failure", f"certificate verify failed: no authority in {made.path(name + '.pem')} issued its certificate")])
                 # Trusted exactly, each is taken: its key is the server's.
-                self.connect(self.url(to, "localhost", "tls_cert=" + quote(os.path.join(made, f"{made_as}.pem"), safe=""))).ping()
+                self.connect(self.url(to, "localhost", "tls_cert=" + quote(made.path(f"{name}.pem"), safe=""))).ping()
+
+    # R-O12: the server's own certificate in tls_ca is taken only through a
+    # certificate beside it that issued it, and one that is only named as
+    # its issuer does not do: one of another key whose key identifier is
+    # not the one the server's certificate names, one of a key of another
+    # kind, one whose serial number is not the one it names. Python 3.9,
+    # which shows no verified chain, refuses the server's own certificate
+    # beside its issuer too (README).
+    def test_the_servers_own_certificate_is_taken_beside_its_issuer_and_no_other(self) -> None:
+        made = Made(self)
+        issuer = "/CN=issuer.test"
+        made.certificate("authority", issuer, AUTHORITY)
+        made.key("stranger")
+        made.key("rsa", rsa=True)
+        made.certificate("leaf", "/CN=leaf.test", LEAF.replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=keyid:always,issuer:always"), issuer="authority", serial=3)
+        authority_id = made.key_id("authority")
+        same_id = AUTHORITY.replace("subjectKeyIdentifier=hash", f"subjectKeyIdentifier={authority_id}")
+        made.certificate("another-key-id", issuer, AUTHORITY, key="stranger", serial=made.serial_of("authority"))
+        made.certificate("another-kind", issuer, same_id, key="rsa", serial=made.serial_of("authority"))
+        made.certificate("another-serial", issuer, same_id, key="stranger", serial=made.serial_of("authority") + 1)
+        to = made.server("leaf")
+        leaf = self.read(made.path("leaf.pem"))
+        for beside, taken in [("authority", True), ("another-key-id", False), ("another-kind", False), ("another-serial", False)]:
+            with self.subTest(beside=beside):
+                path = made.write(f"leaf-and-{beside}.pem", leaf + self.read(made.path(f"{beside}.pem")))
+                url = self.url(to, "localhost", "tls_ca=" + quote(path, safe=""))
+                if taken and sys.version_info >= (3, 10):
+                    self.connect(url).ping()
+                else:
+                    refused = self.code(ErrorCode.CONNECTION, url)
+                    self.assertEqual(refused.message, f"the TLS handshake with the database at localhost:{to.port} failed: certificate verify failed: no authority in {path} issued its certificate")
+
+    # R-O12: a self-signed certificate of tls_ca, the server's own, is still
+    # asked its dates and what it is for.
+    def test_a_self_signed_certificate_is_still_asked_its_dates_and_its_purpose(self) -> None:
+        made = Made(self)
+        for name, extensions, days in [
+            ("for-servers", LEAF + "extendedKeyUsage=serverAuth\n", 3650),
+            ("expired", LEAF, -1),
+            ("for-clients", LEAF + "extendedKeyUsage=clientAuth\n", 3650),
+        ]:
+            made.certificate(name, "/CN=self-signed.test", extensions, days=days)
+            with self.subTest(certificate=name):
+                to = made.server(name)
+                url = self.url(to, "localhost", "tls_ca=" + quote(made.path(f"{name}.pem"), safe=""))
+                if name == "for-servers":
+                    self.connect(url).ping()
+                else:
+                    refused = self.code(ErrorCode.CONNECTION, url)
+                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: (certificate has expired|unsuitable certificate purpose)$")
+
+    # R-O12: the server's certificate and each intermediate below the
+    # authority, where they say what they are for (extendedKeyUsage), must
+    # say serverAuth: a purpose that stands for any, an empty list, or
+    # Server Gated Cryptography's, which OpenSSL takes in its place, are
+    # refused. Python 3.9 shows the client the server's certificate alone,
+    # and there takes an intermediate that OpenSSL takes (README).
+    def test_the_certificates_of_the_chain_must_be_for_a_server(self) -> None:
+        made = Made(self)
+        made.certificate("root", "/CN=root.test", AUTHORITY)
+        purposes = {
+            "server": "extendedKeyUsage=serverAuth\n",
+            "client": "extendedKeyUsage=clientAuth\n",
+            "any": "extendedKeyUsage=anyExtendedKeyUsage\n",
+            "empty": "extendedKeyUsage=DER:30:00\n",
+            "ms-sgc": "extendedKeyUsage=msSGC\n",
+            "ns-sgc": "extendedKeyUsage=nsSGC\n",
+        }
+        ca = "tls_ca=" + quote(made.path("root.pem"), safe="")
+        for purpose, extension in purposes.items():
+            for at in ("leaf", "intermediate"):
+                if at == "intermediate" and purpose == "server":
+                    continue
+                name = f"{at}-{purpose}"
+                made.certificate(f"{name}-ca", f"/CN={name}.test", AUTHORITY + (extension if at == "intermediate" else purposes["server"]), issuer="root")
+                made.certificate(f"{name}-own", "/CN=leaf.test", LEAF + (extension if at == "leaf" else purposes["server"]), issuer=f"{name}-ca")
+                made.chain(name, f"{name}-own", f"{name}-ca")
+                with self.subTest(certificate=name):
+                    to = made.server(name)
+                    url = self.url(to, "localhost", ca)
+                    if purpose == "server" or (at == "intermediate" and purpose.endswith("sgc") and sys.version_info < (3, 10)):
+                        self.connect(url).ping()
+                    else:
+                        refused = self.code(ErrorCode.CONNECTION, url)
+                        self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .*(unsuitable certificate purpose|does not name serverAuth)")
+
+    # R-O12: the names an authority may vouch for (nameConstraints) bind
+    # the certificates below it, the authority of tls_ca's own as well as
+    # an intermediate's.
+    def test_an_authority_vouches_only_for_the_names_it_may(self) -> None:
+        made = Made(self)
+        elsewhere = "nameConstraints=critical,permitted;DNS:.example.test\n"
+        here = "nameConstraints=critical,permitted;DNS:localhost,permitted;IP:127.0.0.1/255.255.255.255\n"
+        made.certificate("root", "/CN=root.test", AUTHORITY)
+        made.certificate("root-elsewhere", "/CN=root-elsewhere.test", AUTHORITY + elsewhere)
+        made.certificate("root-here", "/CN=root-here.test", AUTHORITY + here)
+        made.certificate("intermediate-elsewhere", "/CN=intermediate-elsewhere.test", AUTHORITY + elsewhere, issuer="root")
+        for authority in ("root-elsewhere", "root-here", "intermediate-elsewhere"):
+            made.certificate(f"{authority}-own", "/CN=leaf.test", LEAF, issuer=authority)
+        made.chain("under-intermediate", "intermediate-elsewhere-own", "intermediate-elsewhere")
+        for name, server, authority, taken in [
+            ("root-elsewhere", "root-elsewhere-own", "root-elsewhere", False),
+            ("root-here", "root-here-own", "root-here", True),
+            ("intermediate", "under-intermediate", "root", False),
+            ("intermediate-as-authority", "under-intermediate", "intermediate-elsewhere", False),
+        ]:
+            with self.subTest(case=name):
+                to = made.server(server)
+                url = self.url(to, "localhost", "tls_ca=" + quote(made.path(f"{authority}.pem"), safe=""))
+                if taken:
+                    self.connect(url).ping()
+                    self.connect(self.url(to, "127.0.0.1", "tls_ca=" + quote(made.path(f"{authority}.pem"), safe=""))).ping()
+                else:
+                    refused = self.code(ErrorCode.CONNECTION, url)
+                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: permitted subtree violation$")
+
+    # R-O12: the signature a certificate of the tls_ca file that OpenSSL
+    # takes for self-signed bears is checked, since the server's own may
+    # be among them; the system's authorities are taken as they are, as
+    # the server's own client takes them, which also keeps a policy that
+    # refuses their older signatures (SHA-1) from refusing them.
+    def test_only_a_files_self_signed_certificates_have_their_signatures_checked(self) -> None:
+        check_ss_signature = 0x4000
+        self.assertFalse(Tls().context().verify_flags & check_ss_signature)
+        self.assertTrue(Tls(ca=fixture("ca.pem")).context().verify_flags & check_ss_signature)
 
     # R-O12: an empty name is no name a certificate can be for, whether it
     # is given as the name or is the host's, and is refused before the

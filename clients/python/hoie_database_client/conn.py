@@ -129,10 +129,7 @@ class Tls:
         # authority is trusted as itself, also one that an authority
         # trusted nowhere signed: an intermediate alone is enough.
         context.hostname_checks_common_name = False
-        # A certificate that names itself as its issuer and is taken as an
-        # authority must also be signed by its own key, which OpenSSL
-        # otherwise takes on its word.
-        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN | _CHECK_SS_SIGNATURE)
+        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _PARTIAL_CHAIN)
         if self.ca is None:
             try:
                 context.load_default_certs()
@@ -144,6 +141,11 @@ class Tls:
             context.load_verify_locations(cadata=b"".join(anchors))
         except (OSError, ValueError) as e:
             raise DbError(ErrorCode.CONNECTION, f"TLS cannot be set up: {self.ca}: {e}") from None
+        # A certificate of the file that OpenSSL takes for one its own key
+        # signed must be so signed, which OpenSSL otherwise takes on its
+        # word: the server's own may be among them. The system's are
+        # taken as they are.
+        context.verify_flags = ssl.VerifyFlags(context.verify_flags | _CHECK_SS_SIGNATURE)
         context.anchors = anchors
         context.path = self.ca
         return context
@@ -215,113 +217,243 @@ def _pinned(path: str) -> _Pinned:
 
 
 def _element(der: bytes, at: int) -> Tuple[int, int, int]:
-    """A DER element's tag's, contents' and next element's offsets."""
+    """A DER element's tag's, contents' and next element's offsets; a
+    ``ValueError`` where it is not one."""
+    if at + 2 > len(der):
+        raise ValueError("a DER element cut short")
     length = der[at + 1]
     start = at + 2
     if length & 0x80:
         count = length & 0x7F
+        if not 1 <= count <= 4:
+            raise ValueError("a DER length of no definite size")
         length = int.from_bytes(der[start : start + count], "big")
         start += count
+    if start + length > len(der):
+        raise ValueError("a DER element longer than what holds it")
     return at, start, start + length
 
 
-#: The DER of the object identifiers of the subject's and the authority's
-#: key identifiers.
-_SUBJECT_KEY_ID, _AUTHORITY_KEY_ID = b"\x06\x03\x55\x1d\x0e", b"\x06\x03\x55\x1d\x23"
+def _oid(der: bytes, element: Tuple[int, int, int]) -> str:
+    """An object identifier's DER as its dotted numbers."""
+    if der[element[0]] != 0x06:
+        raise ValueError("not an object identifier")
+    numbers: List[int] = []
+    n = 0
+    for byte in der[element[1] : element[2]]:
+        n = n << 7 | byte & 0x7F
+        if not byte & 0x80:
+            numbers.extend((n,) if numbers else divmod(n, 40) if n < 80 else (2, n - 80))
+            n = 0
+    return ".".join(map(str, numbers))
 
 
-def _names(der: bytes) -> Optional[Tuple[bytes, bytes, Optional[bytes], Optional[bytes]]]:
-    """A certificate's issuer and subject, each as its DER bytes, and the
-    key identifiers of its subject and of its authority where it has them;
-    ``None`` where the certificate cannot be read so far."""
-    try:
-        _, certificate, _ = _element(der, 0)
-        _, at, end = _element(der, certificate)  # into tbsCertificate
-        if der[at] == 0xA0:  # the version
-            at = _element(der, at)[2]
-        at = _element(der, at)[2]  # the serial number
-        at = _element(der, at)[2]  # the signature's algorithm
-        issuer = _element(der, at)
-        validity = _element(der, issuer[2])
-        subject = _element(der, validity[2])
-        at = _element(der, subject[2])[2]  # past the public key
-        subject_key: Optional[bytes] = None
-        authority_key: Optional[bytes] = None
-        while at < end:
-            field = _element(der, at)
-            at = field[2]
-            if der[field[0]] != 0xA3:  # not the extensions
-                continue
-            _, extension, extensions_end = _element(der, field[1])
-            while extension < extensions_end:
-                _, inside, extension = _element(der, extension)
-                oid = _element(der, inside)
-                value = _element(der, oid[2])
-                if der[value[0]] == 0x01:  # critical
-                    value = _element(der, value[2])
-                if der[oid[0] : oid[2]] == _SUBJECT_KEY_ID:
-                    key = _element(der, value[1])
-                    subject_key = der[key[1] : key[2]]
-                elif der[oid[0] : oid[2]] == _AUTHORITY_KEY_ID:
-                    _, part, parts_end = _element(der, value[1])
-                    while part < parts_end:
-                        key = _element(der, part)
-                        part = key[2]
-                        if der[key[0]] == 0x80:  # [0] keyIdentifier
-                            authority_key = der[key[1] : key[2]]
-    except IndexError:
-        return None
-    return der[issuer[0] : issuer[2]], der[subject[0] : subject[2]], subject_key, authority_key
+#: The kinds of public key.
+_RSA_KEY, _PSS_KEY, _EC_KEY, _ED25519, _ED448 = "1.2.840.113549.1.1.1", "1.2.840.113549.1.1.10", "1.2.840.10045.2.1", "1.3.101.112", "1.3.101.113"
+
+#: The kinds of public key each signature algorithm is made with, as
+#: OpenSSL tells a certificate's issuer by its key (its
+#: ``check_sig_alg_match``): RSA's with each digest, RSA-PSS, ECDSA's,
+#: Ed25519 and Ed448. A certificate signed with another is taken here for
+#: one its own key did not sign.
+_SIGNED_WITH: Dict[str, Set[str]] = {
+    **{f"1.2.840.113549.1.1.{n}": {_RSA_KEY} for n in (2, 3, 4, 5, 11, 12, 13, 14, 15, 16)},
+    **{f"2.16.840.1.101.3.4.3.{n}": {_RSA_KEY} for n in (13, 14, 15, 16)},
+    _PSS_KEY: {_RSA_KEY, _PSS_KEY},
+    **{oid: {_EC_KEY} for oid in ("1.2.840.10045.4.1", "1.2.840.10045.4.3.1", "1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "1.2.840.10045.4.3.4")},
+    **{f"2.16.840.1.101.3.4.3.{n}": {_EC_KEY} for n in (9, 10, 11, 12)},
+    _ED25519: {_ED25519},
+    _ED448: {_ED448},
+}
+
+#: The extensions read, and the purpose a server's certificate is for.
+_SUBJECT_KEY_ID, _KEY_USAGE, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE = "2.5.29.14", "2.5.29.15", "2.5.29.35", "2.5.29.37"
+_SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
 
 
-def _self_issued(der: bytes) -> bool:
-    """Whether a certificate names itself as its issuer, as OpenSSL takes
-    one to: by its names, and by its key identifiers where it has both."""
-    names = _names(der)
-    if names is None:
+@dataclass
+class _Certificate:
+    """What of a certificate tells its issuer and what it is for, each
+    name as its DER bytes."""
+
+    serial: bytes
+    #: The algorithm its issuer signed it with.
+    signed_with: str
+    issuer: bytes
+    subject: bytes
+    #: The kind of its own public key.
+    key: str
+    subject_key: Optional[bytes] = None
+    #: The authority key identifier's three parts: the issuer's key
+    #: identifier, the first directory name among the issuer's names, and
+    #: the issuer's serial number.
+    authority_key: Optional[bytes] = None
+    authority_name: Optional[bytes] = None
+    authority_serial: Optional[bytes] = None
+    #: Its keyUsage's bits, where it has that extension.
+    key_usage: Optional[bytes] = None
+    #: Its extendedKeyUsage's purposes, where it has that extension.
+    purposes: Optional[List[str]] = None
+
+    @staticmethod
+    def read(der: bytes) -> Optional["_Certificate"]:
+        """``None`` where it cannot be read so far, or names an extension
+        twice."""
+        try:
+            _, certificate, _ = _element(der, 0)
+            _, at, end = _element(der, certificate)  # into tbsCertificate
+            if der[at] == 0xA0:  # the version
+                at = _element(der, at)[2]
+            serial = _element(der, at)
+            algorithm = _element(der, serial[2])
+            issuer = _element(der, algorithm[2])
+            validity = _element(der, issuer[2])
+            subject = _element(der, validity[2])
+            key = _element(der, subject[2])
+            read = _Certificate(
+                serial=der[serial[1] : serial[2]],
+                signed_with=_oid(der, _element(der, algorithm[1])),
+                issuer=der[issuer[0] : issuer[2]],
+                subject=der[subject[0] : subject[2]],
+                key=_oid(der, _element(der, _element(der, key[1])[1])),
+            )
+            at = key[2]
+            seen: Set[str] = set()
+            while at < end:
+                field = _element(der, at)
+                at = field[2]
+                if der[field[0]] != 0xA3:  # not the extensions
+                    continue
+                _, extension, extensions_end = _element(der, field[1])
+                while extension < extensions_end:
+                    _, inside, extension = _element(der, extension)
+                    oid_at = _element(der, inside)
+                    oid = _oid(der, oid_at)
+                    if oid in seen:
+                        return None
+                    seen.add(oid)
+                    value = _element(der, oid_at[2])
+                    if der[value[0]] == 0x01:  # critical
+                        value = _element(der, value[2])
+                    held = _element(der, value[1])  # what the OCTET STRING holds
+                    if oid == _SUBJECT_KEY_ID:
+                        read.subject_key = der[held[1] : held[2]]
+                    elif oid == _KEY_USAGE:
+                        read.key_usage = der[held[1] + 1 : held[2]]  # past the unused bits' count
+                    elif oid == _EXTENDED_KEY_USAGE:
+                        read.purposes = []
+                        part = held[1]
+                        while part < held[2]:
+                            purpose = _element(der, part)
+                            read.purposes.append(_oid(der, purpose))
+                            part = purpose[2]
+                    elif oid == _AUTHORITY_KEY_ID:
+                        part = held[1]
+                        while part < held[2]:
+                            piece = _element(der, part)
+                            part = piece[2]
+                            if der[piece[0]] == 0x80:  # [0] keyIdentifier
+                                read.authority_key = der[piece[1] : piece[2]]
+                            elif der[piece[0]] == 0x82:  # [2] authorityCertSerialNumber
+                                read.authority_serial = der[piece[1] : piece[2]]
+                            elif der[piece[0]] == 0xA1:  # [1] authorityCertIssuer
+                                name = piece[1]
+                                while name < piece[2] and read.authority_name is None:
+                                    general = _element(der, name)
+                                    name = general[2]
+                                    if der[general[0]] == 0xA4:  # a directoryName
+                                        inner = _element(der, general[1])
+                                        read.authority_name = der[inner[0] : inner[2]]
+        except (IndexError, ValueError):
+            return None
+        return read
+
+    def signs_certificates(self) -> bool:
+        """Whether its keyUsage, if it has one, lets its key sign
+        certificates (keyCertSign)."""
+        return self.key_usage is None or (len(self.key_usage) > 0 and bool(self.key_usage[0] & 0x04))
+
+
+def _self_signed(certificate: _Certificate) -> bool:
+    """Whether OpenSSL takes a certificate for one its own key signed
+    (``EXFLAG_SS``), which it then verifies, with ``_CHECK_SS_SIGNATURE``,
+    instead of taking it on its word: named as its own issuer; its
+    authority key identifier, where it has one, naming it by each part
+    that is given, key identifier, serial number and first directory name
+    (OpenSSL's ``X509_check_akid``); and signed with an algorithm of its
+    own key's kind (``check_sig_alg_match``). Names are compared byte for
+    byte, which OpenSSL may find equal where these differ: where this
+    holds, so does OpenSSL's test. OpenSSL before 3 asks too that its
+    keyUsage, if any, let it sign certificates."""
+    if certificate.issuer != certificate.subject:
         return False
-    issuer, subject, subject_key, authority_key = names
-    return issuer == subject and (subject_key is None or authority_key is None or subject_key == authority_key)
+    if certificate.authority_key is not None and certificate.subject_key is not None and certificate.authority_key != certificate.subject_key:
+        return False
+    if certificate.authority_serial is not None and certificate.authority_serial != certificate.serial:
+        return False
+    if certificate.authority_name is not None and certificate.authority_name != certificate.issuer:
+        return False
+    if certificate.key not in _SIGNED_WITH.get(certificate.signed_with, set()):
+        return False
+    return ssl.OPENSSL_VERSION_INFO >= (3,) or certificate.signs_certificates()
 
 
-def _issued_by_an_anchor(secured: ssl.SSLSocket, context: _Authorities) -> bool:
+def _verified_chain(secured: ssl.SSLSocket) -> Optional[List[bytes]]:
+    """The chain OpenSSL verified, from the server's certificate to the
+    authority, each in DER; ``None`` on Python 3.9, which shows none."""
+    public = getattr(secured, "get_verified_chain", None)
+    if public is not None:  # Python 3.13 on
+        return list(public() or [])
+    private = getattr(getattr(secured, "_sslobj", None), "get_verified_chain", None)
+    if private is not None:  # Python 3.10 to 3.12
+        return [certificate.public_bytes(2) for certificate in private() or []]  # ssl's ENCODING_DER
+    return None
+
+
+def _issued_by_an_anchor(chain: Optional[List[bytes]], leaf: bytes, context: _Authorities) -> bool:
     """Whether the server's certificate was verified as issued by one of
     the authorities, as a certificate must be: OpenSSL told to take an
     intermediate alone as an authority (``_PARTIAL_CHAIN``) also takes,
     as a last resort, the server's own certificate found among them, which
     then vouches for itself, and with it whatever the server sent beside
-    it. Only one that is its own issuer may."""
-    chain: Optional[List[bytes]] = None
-    public = getattr(secured, "get_verified_chain", None)
-    if public is not None:  # Python 3.13 on
-        chain = list(public() or [])
-    else:
-        private = getattr(getattr(secured, "_sslobj", None), "get_verified_chain", None)
-        if private is not None:  # Python 3.10 to 3.12
-            chain = [certificate.public_bytes(2) for certificate in private() or []]  # ssl's ENCODING_DER
+    it. Only one that signed itself may."""
     anchors = set(context.anchors)
     if chain is not None:
         if not chain:
             # Nothing was verified that could be checked.
             return False
+        own = _Certificate.read(chain[0])
         if not context.path:
             # The system's authorities: the chain ends at one of them,
-            # unless the certificate stood alone and is not its own issuer.
-            return len(chain) != 1 or _self_issued(chain[0])
+            # unless the certificate stood alone and did not sign itself.
+            return len(chain) != 1 or (own is not None and _self_signed(own))
         # A certificate of the file stands in the chain as the issuer of
-        # the one before it, or is the server's own and its own issuer.
-        return any(certificate in anchors for certificate in chain[1:]) or (chain[0] in anchors and _self_issued(chain[0]))
-    # Python 3.9 shows no chain: the certificate is taken for its own
-    # authority where it is among them and none of the others is named as
-    # its issuer (an intermediate the server sent may be, which this
-    # cannot see).
-    leaf = secured.getpeercert(binary_form=True)
-    if leaf is None:
-        return False
-    if leaf not in anchors or _self_issued(leaf):
+        # the one before it, or is the server's own and signed itself.
+        return any(certificate in anchors for certificate in chain[1:]) or (chain[0] in anchors and own is not None and _self_signed(own))
+    # Python 3.9 shows no chain. A certificate of the server's not among
+    # the authorities was verified up to one of them. One among them may
+    # have been taken alone, which cannot be told from its having been
+    # verified up to its issuer: it is taken only where it signed itself.
+    if leaf not in anchors:
         return True
-    names = _names(leaf)
-    return names is not None and any((_names(anchor) or (b"", b"", None, None))[1] == names[0] for anchor in context.anchors if anchor != leaf)
+    own = _Certificate.read(leaf)
+    return own is not None and _self_signed(own)
+
+
+def _not_for_a_server(chain: List[bytes]) -> Optional[str]:
+    """Why the server's certificate or an intermediate below the authority
+    may not vouch for a server, if one may not: an extendedKeyUsage that
+    does not name serverAuth, where OpenSSL also takes Server Gated
+    Cryptography's purposes in its place. The authority, the last of a
+    chain of more than one, is taken as it is, as the server's own client
+    takes it."""
+    for depth, der in enumerate(chain[: max(1, len(chain) - 1)]):
+        certificate = _Certificate.read(der)
+        if certificate is None:
+            return f"its certificate at depth {depth} cannot be read"
+        if certificate.purposes is not None and _SERVER_AUTH not in certificate.purposes:
+            return f"the certificate at depth {depth} is not for a TLS server: its extendedKeyUsage does not name serverAuth"
+    return None
 
 
 @dataclass
@@ -519,9 +651,17 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
     if isinstance(context, _Pinned) and secured.getpeercert(binary_form=True) != context.certificate:
         secured.close()
         raise failed(f"its certificate is not the one in {context.path}")
-    if isinstance(context, _Authorities) and not _issued_by_an_anchor(secured, context):
-        secured.close()
-        raise failed(f"certificate verify failed: no authority {'in ' + context.path if context.path else 'of this system'} issued its certificate")
+    if isinstance(context, _Authorities):
+        leaf = secured.getpeercert(binary_form=True) or b""
+        chain = _verified_chain(secured)
+        if not _issued_by_an_anchor(chain, leaf, context):
+            secured.close()
+            raise failed(f"certificate verify failed: no authority {'in ' + context.path if context.path else 'of this system'} issued its certificate")
+        # Python 3.9 shows the server's certificate alone.
+        why = _not_for_a_server(chain if chain is not None else [leaf])
+        if why is not None:
+            secured.close()
+            raise failed(f"certificate verify failed: {why}")
     return secured
 
 

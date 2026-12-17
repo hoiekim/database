@@ -286,18 +286,20 @@ class Urls(unittest.TestCase):
 
 
 class Certificates(unittest.TestCase):
-    """How the client tells a certificate that is its own issuer, which
-    alone may vouch for itself among the authorities of tls_ca."""
+    """How the client tells a certificate that signed itself, which alone
+    may vouch for itself among the authorities of tls_ca."""
 
     @staticmethod
     def der(name: str) -> bytes:
         return connection._certificates(fixture(name))[0]
 
-    def test_a_certificate_is_its_own_issuer_when_its_names_are_the_same(self) -> None:
+    def test_a_certificate_is_taken_for_self_signed_when_it_names_itself_its_issuer(self) -> None:
         for name, own in [("ca.pem", True), ("chain-ca.pem", True), ("server.pem", False), ("intermediate-ca.pem", False), ("intermediate.pem", False)]:
             with self.subTest(certificate=name):
-                self.assertIs(connection._self_issued(self.der(name)), own)
-        self.assertFalse(connection._self_issued(self.der("server.pem")[:40]))
+                read = connection._Certificate.read(self.der(name))
+                assert read is not None
+                self.assertIs(connection._self_signed(read), own)
+        self.assertIsNone(connection._Certificate.read(self.der("server.pem")[:40]))
 
     def test_the_servers_own_certificate_among_the_authorities_vouches_only_for_itself(self) -> None:
         class Shown:
@@ -335,7 +337,8 @@ class Certificates(unittest.TestCase):
             # No file: the system's authorities.
             context.anchors = [self.der(a) for a in anchors]
             context.path = "ca.pem" if anchors else ""
-            return connection._issued_by_an_anchor(Secured(self.der(leaf), chain, shown), context)  # type: ignore[arg-type]
+            secured = Secured(self.der(leaf), chain, shown)
+            return connection._issued_by_an_anchor(connection._verified_chain(secured), secured.getpeercert(True), context)  # type: ignore[arg-type]
 
         server, ca, own = self.der("server.pem"), self.der("ca.pem"), self.der("ca.pem")
         # The first certificate of intermediate.pem, the intermediate it
@@ -364,11 +367,12 @@ class Certificates(unittest.TestCase):
                 self.assertFalse(issued("server.pem", [server], shown=shown))
                 self.assertTrue(issued("server.pem", [server, ca], shown=shown))
                 self.assertTrue(issued("ca.pem", [own], shown=shown))
-        # No chain shown: the certificate among the authorities, with its
-        # issuer beside it or without.
+        # No chain shown: the certificate among the authorities is taken
+        # only where it signed itself, since one taken alone cannot be told
+        # from one verified up to its issuer beside it.
         self.assertFalse(issued("server.pem", None, "server.pem", shown="none"))
         self.assertFalse(issued("server.pem", None, "server.pem", "stranger-ca.pem", shown="none"))
-        self.assertTrue(issued("server.pem", None, "server.pem", "ca.pem", shown="none"))
+        self.assertFalse(issued("server.pem", None, "server.pem", "ca.pem", shown="none"))
         self.assertTrue(issued("server.pem", None, "ca.pem", shown="none"))
         self.assertTrue(issued("ca.pem", None, "ca.pem", shown="none"))
         self.assertTrue(issued("server.pem", None, shown="none"))
