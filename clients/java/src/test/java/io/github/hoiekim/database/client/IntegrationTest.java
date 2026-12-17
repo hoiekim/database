@@ -1497,6 +1497,121 @@ class IntegrationTest {
             assertRefused(required, "localhost", "tls_cert=" + quote(joined("server.key", "stranger.pem", "server.pem")));
         }
 
+        /** A self-signed certificate and its key, each a PEM file, made by the JDK's keytool. */
+        record SelfSigned(String pem, String key) {}
+
+        /**
+         * A self-signed RSA certificate for localhost, 127.0.0.1 and
+         * database.test, made with keytool's {@code options} added (dates,
+         * extendedKeyUsage), with no basicConstraints.
+         */
+        SelfSigned selfSigned(String... options) throws Exception {
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("database-java-self-signed-");
+            later(() -> {
+                try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {
+                    for (java.nio.file.Path file : files.toList()) {
+                        java.nio.file.Files.delete(file);
+                    }
+                }
+                java.nio.file.Files.delete(dir);
+            });
+            java.nio.file.Path store = dir.resolve("self-signed.p12");
+            List<String> command = new ArrayList<>(List.of(
+                    java.nio.file.Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                    "-genkeypair", "-alias", "server", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=database.test",
+                    "-ext", "san=dns:localhost,dns:database.test,ip:127.0.0.1",
+                    "-keystore", store.toString(), "-storetype", "PKCS12", "-storepass", "password", "-keypass", "password"));
+            command.addAll(List.of(options));
+            Process keytool = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String said = new String(keytool.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, keytool.waitFor(), () -> String.join(" ", command) + ": " + said);
+            java.security.KeyStore keys = java.security.KeyStore.getInstance("PKCS12");
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(store)) {
+                keys.load(in, "password".toCharArray());
+            }
+            java.util.Base64.Encoder base64 = java.util.Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+            java.nio.file.Path pem = dir.resolve("server.pem");
+            java.nio.file.Path key = dir.resolve("server.key");
+            java.nio.file.Files.writeString(pem, "-----BEGIN CERTIFICATE-----\n"
+                    + base64.encodeToString(keys.getCertificate("server").getEncoded()) + "\n-----END CERTIFICATE-----\n");
+            java.nio.file.Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n"
+                    + base64.encodeToString(keys.getKey("server", "password".toCharArray()).getEncoded()) + "\n-----END PRIVATE KEY-----\n");
+            return new SelfSigned(pem.toString(), key.toString());
+        }
+
+        /** A server serving this certificate, where TLS is optional. */
+        TestServer serving(SelfSigned certificate) {
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", certificate.pem(),
+                    "DATABASE_TLS_KEY", certificate.key()));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        // A self-signed certificate given as tls_ca is still asked, as the
+        // Rust client (webpki) asks the server's certificate whatever vouched
+        // for it, to be in its dates and, where it says what it is for, to
+        // be for a TLS server; the JVM would trust it as its own anchor and
+        // ask neither (docs/OPERATIONS.md: no client connects to an
+        // expired certificate).
+        @Test
+        void aSelfSignedCertificateInTheFileIsAskedItsDatesAndItsUse() throws Exception {
+            SelfSigned fine = selfSigned("-ext", "eku=serverAuth,clientAuth");
+            connect(url(serving(fine), "localhost", "tls_ca=" + quote(fine.pem()))).ping();
+            SelfSigned expired = selfSigned("-startdate", "-10d", "-validity", "1");
+            TestServer servingExpired = serving(expired);
+            assertRefused(servingExpired, "localhost", "tls_ca=" + quote(expired.pem()));
+            assertTrue(refused(ErrorCode.CONNECTION, url(servingExpired, "localhost", "tls_ca=" + quote(expired.pem())))
+                    .message().contains("NotAfter"));
+            // tls_cert, which looks at no dates, still takes it.
+            connect(url(servingExpired, "localhost", "tls_cert=" + quote(expired.pem()))).ping();
+            for (String usage : List.of("clientAuth", "anyExtendedKeyUsage")) {
+                SelfSigned other = selfSigned("-ext", "eku=" + usage);
+                DbException refused = refused(ErrorCode.CONNECTION, url(serving(other), "localhost", "tls_ca=" + quote(other.pem())));
+                assertTrue(refused.message().contains("without serverAuth"), () -> usage + ": " + refused.message());
+            }
+        }
+
+        // tls=on: the system's authorities vouch, and the name is then
+        // looked for as with tls_ca. The JVM is pointed at a store holding
+        // the test authority, which a client's trust manager reads when the
+        // client is made.
+        @Test
+        void theSystemsAuthoritiesAreAskedForTheNameToo() throws Exception {
+            java.nio.file.Path file = java.nio.file.Files.createTempFile("database-java-truststore-", ".jks");
+            later(() -> java.nio.file.Files.deleteIfExists(file));
+            java.security.KeyStore store = java.security.KeyStore.getInstance("JKS");
+            store.load(null, null);
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Path.of(TestServer.fixture("ca.pem")))) {
+                store.setCertificateEntry("ca", java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(in));
+            }
+            try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file)) {
+                store.store(out, "password".toCharArray());
+            }
+            Map<String, String> settings = Map.of("javax.net.ssl.trustStore", file.toString(),
+                    "javax.net.ssl.trustStoreType", "JKS", "javax.net.ssl.trustStorePassword", "password");
+            Map<String, String> kept = new java.util.HashMap<>();
+            settings.keySet().forEach(name -> kept.put(name, System.getProperty(name)));
+            try {
+                settings.forEach(System::setProperty);
+                connect(url(required, "localhost", "tls=on")).ping();
+                connect(url(required, "127.0.0.1", "tls=on&tls_name=database.test")).ping();
+                assertRefused(required, "localhost", "tls=on&tls_name=elsewhere.test");
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls=on&tls_name=elsewhere.test"));
+                assertTrue(refused.message().contains("is not for elsewhere.test"), refused::message);
+            } finally {
+                kept.forEach((name, value) -> {
+                    if (value == null) {
+                        System.clearProperty(name);
+                    } else {
+                        System.setProperty(name, value);
+                    }
+                });
+            }
+            // Back on the JVM's own authorities, which never signed it.
+            assertRefused(required, "localhost", "tls=on");
+        }
+
         // tls_cert: the server must present exactly this certificate, whose
         // name is not looked at; no authority's word is taken for another.
         @Test

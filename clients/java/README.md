@@ -295,7 +295,10 @@ addresses, never its common name, without regard to case, with `*` only
 as a whole leftmost label standing for one label, and never for an
 address. Each certificate of a `tls_ca` file is taken as the issuer of
 one in the server's chain: an intermediate authority alone will do, the
-server's own certificate alone will not unless it is self-signed. Only a
+server's own certificate alone will not unless it is self-signed. Even
+a self-signed one must be within its dates and, if it names its uses
+(extendedKeyUsage), name serverAuth, as every server certificate must
+with `tls_ca` or the system's authorities. Only a
 file's `CERTIFICATE` blocks are read, so a private key beside them is
 passed over; a file with none is refused. With `tls_cert` nobody's
 word is taken for the certificate, and its name and dates are not

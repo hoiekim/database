@@ -122,6 +122,24 @@ final class Verifier extends X509ExtendedTrustManager {
         }
     }
 
+    private static final String SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
+
+    /**
+     * What webpki asks of the server's own certificate whatever vouched for
+     * it: that it is in its dates, and that an extendedKeyUsage, where it
+     * has one, names serverAuth. The JVM's PKIX check asks neither of a
+     * certificate it trusts for itself (a self-signed one in tls_ca), and
+     * takes anyExtendedKeyUsage for serverAuth, which webpki does not.
+     */
+    static void endEntity(X509Certificate server) throws CertificateException {
+        server.checkValidity();
+        List<String> usages = server.getExtendedKeyUsage();
+        if (usages != null && !usages.contains(SERVER_AUTH)) {
+            throw new CertificateException("the server's certificate is not for a TLS server: its extendedKeyUsage is "
+                    + String.join(", ", usages) + ", without serverAuth (" + SERVER_AUTH + ")");
+        }
+    }
+
     private static void name(X509Certificate[] chain, SSLSession session) throws CertificateException {
         String name = session == null ? null : session.getPeerHost();
         if (name == null) {
@@ -136,12 +154,14 @@ final class Verifier extends X509ExtendedTrustManager {
     @Override
     public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
         over(chain).checkServerTrusted(chain, authType, socket);
+        endEntity(chain[0]);
         name(chain, socket instanceof SSLSocket ssl ? ssl.getHandshakeSession() : null);
     }
 
     @Override
     public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
         over(chain).checkServerTrusted(chain, authType, engine);
+        endEntity(chain[0]);
         name(chain, engine == null ? null : engine.getHandshakeSession());
     }
 
@@ -305,6 +325,24 @@ final class Verifier extends X509ExtendedTrustManager {
             return null;
         }
     }
+
+    // dnsMatches and validDnsId below are ports of rustls-webpki's
+    // presented_id_matches_reference_id and is_valid_dns_id
+    // (src/subject_name/dns_name.rs), under its license:
+    //
+    // Copyright 2015-2020 Brian Smith.
+    //
+    // Permission to use, copy, modify, and/or distribute this software for any
+    // purpose with or without fee is hereby granted, provided that the above
+    // copyright notice and this permission notice appear in all copies.
+    //
+    // THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+    // WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+    // MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+    // ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+    // WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+    // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+    // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
     /** webpki's presented_id_matches_reference_id, for a name the client connects by. */
     static boolean dnsMatches(byte[] presented, byte[] reference) {
