@@ -143,12 +143,18 @@ function oid(der: Buffer, at: number): string {
 /** What of a certificate is read here, beyond what `X509Certificate` reads. */
 interface Read {
   der: Buffer;
+  /** Its version: 1 where it names none, else the one it names plus one, as said (0 where that is more than a byte). */
+  version: number;
   /** The content of the AlgorithmIdentifier of its signature, in hex. */
   algorithm: string;
   issuer: Buffer;
   subject: Buffer;
+  /** Its public key's bits, as its subjectPublicKeyInfo holds them. */
+  key: Buffer;
   /** Its extensions by object identifier: whether each is critical, and where its value's content begins in `der`. */
   extensions: Map<string, { critical: boolean; value: number }>;
+  /** Whether its basicConstraints say it is an authority's (cA), whatever the uses of its key. */
+  authority: boolean;
 }
 
 function read(certificate: X509Certificate): Read {
@@ -158,8 +164,12 @@ function read(certificate: X509Certificate): Read {
   // The version, where there is one, then the serial, the signature's
   // algorithm, the issuer, the dates, the subject and the key, then what
   // is optional.
-  if (der[fields[0]!] === 0xa0) fields.shift();
-  const [, , issuer, , subject, , ...optional] = fields as [number, number, number, number, number, number, ...number[]];
+  let version = 1;
+  if (der[fields[0]!] === 0xa0) {
+    const number = element(der, element(der, fields.shift()!).content);
+    version = number.end - number.content === 1 ? der[number.content]! + 1 : 0;
+  }
+  const [, , issuer, , subject, publicKey, ...optional] = fields as [number, number, number, number, number, number, ...number[]];
   const extensions = new Map<string, { critical: boolean; value: number }>();
   for (const at of optional.filter((at) => der[at] === 0xa3)) {
     for (const extension of within(der, element(der, at).content)) {
@@ -168,13 +178,19 @@ function read(certificate: X509Certificate): Read {
       extensions.set(oid(der, id), { critical, value: element(der, rest[rest.length - 1]!).content });
     }
   }
+  const constraints = extensions.get("2.5.29.19");
+  const cA = constraints === undefined ? undefined : within(der, constraints.value)[0];
+  const bits = element(der, within(der, publicKey)[1]!);
   const algorithm = element(der, signature);
   return {
     der,
+    version,
     algorithm: der.subarray(algorithm.content, algorithm.end).toString("hex"),
     issuer: der.subarray(issuer, element(der, issuer).end),
     subject: der.subarray(subject, element(der, subject).end),
+    key: der.subarray(bits.content + 1, bits.end),
     extensions,
+    authority: cA !== undefined && der[cA] === 0x01 && der[element(der, cA).content] !== 0,
   };
 }
 
@@ -213,14 +229,27 @@ const CRITICAL = new Set(["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2
 
 const SERVING = "1.3.6.1.5.5.7.3.1";
 
-/** Why a key cannot verify a signature as the Rust client verifies it, or nothing if it can. */
-function unusable(certificate: X509Certificate): string | undefined {
-  const key = certificate.publicKey;
-  const details = key.asymmetricKeyDetails ?? {};
-  if (key.asymmetricKeyType === "rsa" && details.modulusLength! >= 2048 && details.modulusLength! <= 8192) return undefined;
-  if (key.asymmetricKeyType === "ec" && (details.namedCurve === "prime256v1" || details.namedCurve === "secp384r1")) return undefined;
-  if (key.asymmetricKeyType === "ed25519") return undefined;
-  const what = key.asymmetricKeyType === "rsa" ? `an RSA key of ${details.modulusLength} bits` : key.asymmetricKeyType === "ec" ? `an EC key on ${details.namedCurve}` : `a key of type ${key.asymmetricKeyType}`;
+/** The most certificates webpki takes between the server's and the authority. */
+const INTERMEDIATES = 6;
+
+/**
+ * Why a key cannot verify a signature as the Rust client (webpki, with
+ * ring) verifies it, or nothing if it can: RSA of 2048 to 8192 bits with
+ * an odd exponent of 3 to 2^33-1, EC on P-256 or P-384 with its point
+ * uncompressed, or Ed25519.
+ */
+function unusable(certificate: X509Certificate, key: Buffer): string | undefined {
+  const type = certificate.publicKey.asymmetricKeyType;
+  const details = certificate.publicKey.asymmetricKeyDetails ?? {};
+  if (type === "rsa" && details.modulusLength! >= 2048 && details.modulusLength! <= 8192) {
+    const exponent = details.publicExponent!;
+    return exponent % 2n === 1n && exponent >= 3n && exponent < 2n ** 33n ? undefined : `an RSA key of exponent ${exponent}, where only an odd one of 3 to 2^33-1 is`;
+  }
+  if (type === "ec" && (details.namedCurve === "prime256v1" || details.namedCurve === "secp384r1")) {
+    return key[0] === 0x04 && key.length === (details.namedCurve === "prime256v1" ? 65 : 97) ? undefined : "an EC key whose point is not uncompressed, where only an uncompressed one is";
+  }
+  if (type === "ed25519") return undefined;
+  const what = type === "rsa" ? `an RSA key of ${details.modulusLength} bits` : type === "ec" ? `an EC key on ${details.namedCurve}` : `a key of type ${type}`;
   return `${what}, where only RSA of 2048 to 8192 bits, EC on P-256 or P-384, and Ed25519 are`;
 }
 
@@ -228,13 +257,15 @@ function unusable(certificate: X509Certificate): string | undefined {
  * Why the path from the server's certificate up to the authority that
  * vouches for it is not one the Rust client (webpki) verifies, or nothing
  * if it is. OpenSSL has verified it (dates, signatures, path lengths, and
- * that each certificate above the server's is an authority of version 3),
- * and what it allows beyond webpki is asked here of each certificate
- * below the authority, and of the server's own where it is its own
- * authority: signed with an algorithm of `SIGNED_WITH`; no extension
+ * that each certificate above the server's is an authority), and what it
+ * allows beyond webpki is asked here: no more than `INTERMEDIATES`
+ * between the server's and the authority; and of each certificate below
+ * the authority, and of the server's own where it is its own authority:
+ * of version 3; signed with an algorithm of `SIGNED_WITH`; no extension
  * critical but those of `CRITICAL`; serving itself among the uses of its
  * key, where it names them (neither any use nor Server Gated Cryptography
- * stands for it); the server's own no authority's. Every key of the path,
+ * stands for it); the server's own not an authority's by its
+ * basicConstraints, whatever the uses of its key. Every key of the path,
  * the authority's too, is one webpki verifies with. The authority is not
  * asked its own extensions, unless it is the server's own: webpki holds
  * that one to the names it constrains, which nothing here would, so it
@@ -242,17 +273,19 @@ function unusable(certificate: X509Certificate): string | undefined {
  */
 function unlike(path: X509Certificate[]): string | undefined {
   const anchor = path.length - 1;
+  if (anchor - 1 > INTERMEDIATES) return `the server's chain has ${anchor - 1} certificates between its own and the authority, where at most ${INTERMEDIATES} are taken`;
   for (const [at, certificate] of path.entries()) {
     const which = at === 0 ? "the server's certificate" : `the certificate of ${certificate.subject.split("\n").join(", ")} in the server's chain`;
-    const key = unusable(certificate);
-    if (key !== undefined) return `${which} has ${key}`;
+    const { der, version, algorithm, key, extensions, authority } = read(certificate);
+    const unfit = unusable(certificate, key);
+    if (unfit !== undefined) return `${which} has ${unfit}`;
     if (at === anchor && at > 0) break;
-    const { der, algorithm, extensions } = read(certificate);
+    if (version !== 3) return `${which} is of version ${version}, where only version 3 is taken`;
     if (!SIGNED_WITH.has(algorithm)) return `${which} is signed with an algorithm the client does not verify`;
     for (const [id, { critical }] of extensions) if (critical && !CRITICAL.has(id)) return `${which} has a critical extension the client does not know, ${id}`;
     const uses = extensions.get("2.5.29.37");
     if (uses !== undefined && !within(der, uses.value).some((use) => oid(der, use) === SERVING)) return `${which} is not for serving: the uses of its key do not name it`;
-    if (at === 0 && certificate.ca) return `${which} is an authority's`;
+    if (at === 0 && authority) return `${which} is an authority's`;
     if (at === anchor && extensions.has("2.5.29.30")) return `${which} is its own authority, and constrains the names it is for`;
   }
   return undefined;

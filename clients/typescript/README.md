@@ -280,15 +280,19 @@ and its own key made its signature), and even then it is asked what
 follows. An intermediate alone as `tls_ca` needs Node 20.18 or 22.9 and
 later; an older Node refuses it. With `tls_ca` and with `tls=on` alike,
 each certificate below the authority (and the server's own, where it is
-its own authority) is within its dates; where it names the uses of its
-key, serving itself is one of them (any use is not, nor is Server Gated
-Cryptography); it is signed with RSA and SHA-256, -384 or -512 (RSA-PSS
-too), ECDSA and SHA-256 or SHA-384, or Ed25519; it marks no extension
-critical but keyUsage, subjectAltName, basicConstraints,
-nameConstraints, cRLDistributionPoints and extendedKeyUsage; the
-server's own is no authority's, and every one above it is one, within
-the path length it allows. Every key of the chain, the authority's
-included, is RSA of 2048 to 8192 bits, EC on P-256 or P-384, or Ed25519.
+its own authority) is of version 3 and within its dates; where it names
+the uses of its key, serving itself is one of them (any use is not, nor
+is Server Gated Cryptography); it is signed with RSA and SHA-256, -384
+or -512 (RSA-PSS too), ECDSA and SHA-256 or SHA-384, or Ed25519; it
+marks no extension critical but keyUsage, subjectAltName,
+basicConstraints, nameConstraints, cRLDistributionPoints and
+extendedKeyUsage; the server's own is no authority's by its
+basicConstraints, whatever the uses of its key, and every one above it
+is one, within the path length it allows, and at most six of them stand
+between the server's own and the authority. The authority itself is
+asked only its key: every key of the chain, the authority's included,
+is RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, EC on
+P-256 or P-384 with its point uncompressed, or Ed25519.
 The names an authority or an intermediate is constrained to are kept;
 the server's own certificate that is its own authority and constrains
 names is refused, since Node would not hold it to them. The name

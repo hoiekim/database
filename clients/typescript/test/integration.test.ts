@@ -1960,11 +1960,42 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
         made.withoutParameters(name, `${name}-ca`);
         return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
       };
+      // Those signed again by hand as of a version but 3, their
+      // extensions kept: the server's own, or its intermediate.
+      const belowOfVersion = (name: string, which: "leaf" | "ca", version: 1 | 2): Row => {
+        below(name);
+        if (which === "leaf") made.version(name, `${name}-ca`, version);
+        else made.version(`${name}-ca`, "root", version);
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
+      const aloneOfVersion = (name: string, version: 1 | 2): Row => {
+        alone(name);
+        made.version(name, name, version);
+        return { served: made.bundle(`${name}-served`, name), authority: name };
+      };
+      // A chain of `count` intermediates, each signed by the one above.
+      const deeper = (name: string, count: number): Row => {
+        let by = "root";
+        const intermediates: string[] = [];
+        for (let at = 1; at <= count; at++) {
+          made.make(`${name}-ca${at}`, { subject: `/CN=${name} intermediate ${at}`, extensions: AUTHORITY, by });
+          intermediates.unshift((by = `${name}-ca${at}`));
+        }
+        made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by });
+        return { served: made.bundle(`${name}-served`, name, ...intermediates), authority: "root" };
+      };
       interface Row {
         served: string;
         authority: string;
       }
       made.make("weak-root", { subject: "/CN=Weak root", extensions: AUTHORITY, keyType: RSA(1024) });
+      // The authority is not asked its signature, its version or its
+      // extensions, only its key.
+      made.make("sha1-root", { subject: "/CN=SHA-1 root", extensions: AUTHORITY, keyType: RSA(2048), signing: ["-sha1"] });
+      made.make("version-1-root", { subject: "/CN=Version 1 root", extensions: [] });
+      made.make("huge-root", { subject: "/CN=Huge root", extensions: AUTHORITY, keyType: RSA(8200) });
+      made.make("compressed-root", { subject: "/CN=Compressed root", extensions: AUTHORITY, point: "compressed" });
+      const exponent = (e: number): string[] => [...RSA(2048), "-pkeyopt", `rsa_keygen_pubexp:${e}`];
       made.make("deep-ca", { subject: "/CN=Deep top", extensions: [...AUTHORITY, "basicConstraints=critical,CA:TRUE,pathlen:0"], by: "root" });
       made.make("deep-ca2", { subject: "/CN=Deep below", extensions: AUTHORITY, by: "deep-ca" });
       made.make("deep", { subject: "/CN=deep", extensions: SERVER, by: "deep-ca2" });
@@ -2007,6 +2038,32 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
         ["under-path-length", { served: made.bundle("deep-served", "deep", "deep-ca2", "deep-ca"), authority: "root" }, false],
         ["leaf-version-1", below("leaf-version-1", { leaf: { extensions: [] } }), false, "stand-in"],
         ["self-version-1", alone("self-version-1", { extensions: [] }), false, "stand-in"],
+        // Of version 2, or of 1 with extensions, the server's own or its intermediate.
+        ["leaf-version-2", belowOfVersion("leaf-version-2", "leaf", 2), false, "stand-in"],
+        ["leaf-version-1-extensions", belowOfVersion("leaf-version-1-extensions", "leaf", 1), false, "stand-in"],
+        ["under-version-2", belowOfVersion("under-version-2", "ca", 2), false],
+        ["under-version-1-extensions", belowOfVersion("under-version-1-extensions", "ca", 1), false],
+        ["self-version-2", aloneOfVersion("self-version-2", 2), false, "stand-in"],
+        ["self-version-1-extensions", aloneOfVersion("self-version-1-extensions", 1), false, "stand-in"],
+        // An authority by its basicConstraints though its key only signs.
+        ["leaf-authority-signing-only", below("leaf-authority-signing-only", { leaf: { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth"] } }), false],
+        ["self-authority-signing-only", alone("self-authority-signing-only", { extensions: [...serving.slice(0, 1), "basicConstraints=CA:TRUE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=serverAuth"] }), false],
+        // 12. At most six intermediates.
+        ["six-intermediates", deeper("six-intermediates", 6), true],
+        ["seven-intermediates", deeper("seven-intermediates", 7), false],
+        // 11. Keys as ring reads them: an EC point uncompressed, an RSA
+        // exponent odd and of 3 to 2^33-1.
+        ["under-compressed-point", below("under-compressed-point", { ca: { point: "compressed" } }), false],
+        ["under-hybrid-point", below("under-hybrid-point", { ca: { point: "hybrid" } }), false],
+        ["leaf-compressed-point", below("leaf-compressed-point", { leaf: { point: "compressed" } }), false, "stand-in"],
+        ["below-compressed-root", below("below-compressed-root", { root: "compressed-root" }), false],
+        ["under-exponent-3", below("under-exponent-3", { ca: { keyType: exponent(3) } }), true],
+        ["under-exponent-largest", below("under-exponent-largest", { ca: { keyType: exponent(2 ** 33 - 1) } }), true],
+        ["under-exponent-too-large", below("under-exponent-too-large", { ca: { keyType: exponent(2 ** 33 + 1) } }), false],
+        // The authority's signature, version and extensions are its own.
+        ["below-sha1-root", below("below-sha1-root", { root: "sha1-root" }), true],
+        ["below-version-1-root", below("below-version-1-root", { root: "version-1-root" }), true],
+        ["below-huge-root", below("below-huge-root", { root: "huge-root" }), false],
         // 10. No extension webpki does not know is critical.
         ["under-critical-policies", below("under-critical-policies", { ca: { extensions: [...AUTHORITY, "certificatePolicies=critical,1.2.3.4"] } }), false],
         ["leaf-critical-policies", below("leaf-critical-policies", { leaf: { extensions: [...SERVER, "certificatePolicies=critical,1.2.3.4"] } }), false, "stand-in"],
@@ -2017,7 +2074,7 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
       ];
       // Those that signed themselves, as the system's authorities.
       const system = made.path("system.pem");
-      writeFileSync(system, ["root", "weak-root", ...rows.filter(([name]) => name.startsWith("self-")).map(([name]) => name)].map((name) => readFileSync(made.path(`${name}.pem`), "latin1")).join(""));
+      writeFileSync(system, ["root", "weak-root", "sha1-root", "version-1-root", "huge-root", "compressed-root", ...rows.filter(([name]) => name.startsWith("self-")).map(([name]) => name)].map((name) => readFileSync(made.path(`${name}.pem`), "latin1")).join(""));
       const failures: string[] = [];
       // A refusal is the handshake's, said as the client says it.
       const refusal = (outcome: string): string | undefined => (/^DbError: the TLS handshake with the database at localhost:\d+ failed: ./.test(outcome) ? outcome : undefined);

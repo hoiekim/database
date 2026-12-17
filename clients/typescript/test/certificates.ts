@@ -34,6 +34,8 @@ export interface Made {
   keyType?: string[];
   /** How it is signed, as `openssl x509` takes it (`-sha1`, `-sigopt ...`); SHA-256 when left out. */
   signing?: string[];
+  /** How the point of its EC key is written, where its key is made here and not uncompressed. */
+  point?: "compressed" | "hybrid";
 }
 
 /** The extensions of a server's certificate for `localhost` and `127.0.0.1`. */
@@ -59,7 +61,10 @@ export class Certificates {
   make(name: string, how: Made): string {
     const key = how.key ?? name;
     const by = how.by ?? name;
-    if (!existsSync(this.path(`${key}.key`))) this.openssl("genpkey", ...(how.keyType ?? ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]), "-out", `${key}.key`);
+    if (!existsSync(this.path(`${key}.key`))) {
+      this.openssl("genpkey", ...(how.keyType ?? ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]), "-out", `${key}.key`);
+      if (how.point !== undefined) this.openssl("ec", "-in", `${key}.key`, "-conv_form", how.point, "-out", `${key}.key`);
+    }
     this.openssl("req", "-new", "-key", `${key}.key`, "-subj", how.subject, "-out", `${name}.csr`);
     writeFileSync(this.path(`${name}.ext`), `${(how.extensions ?? []).join("\n")}\n`);
     const signer = by === name ? ["-key", `${key}.key`] : ["-CA", `${by}.pem`, "-CAkey", `${this.keyOf(by)}.key`];
@@ -74,6 +79,33 @@ export class Certificates {
    * and beside it, as some issuers write it.
    */
   withoutParameters(name: string, by: string): void {
+    const named = Buffer.from("300d06092a864886f70d01010b0500", "hex");
+    const unnamed = Buffer.from("300b06092a864886f70d01010b", "hex");
+    this.resign(name, by, (signed) => {
+      const at = signed.indexOf(named);
+      return Buffer.concat([signed.subarray(0, at), unnamed, signed.subarray(at + named.length)]);
+    }, unnamed);
+  }
+
+  /**
+   * Signs `<name>.pem` again, made signed by `by` with SHA-256, as of
+   * `version` (1 or 2) with its extensions kept: what `openssl` makes of
+   * no other version but 3 where there are extensions.
+   */
+  version(name: string, by: string, version: 1 | 2): void {
+    const three = Buffer.from("a003020102", "hex");
+    this.resign(name, by, (signed) => {
+      if (!signed.subarray(0, three.length).equals(three)) throw new Error(`${name} is not of version 3`);
+      return version === 1 ? signed.subarray(three.length) : Buffer.concat([Buffer.from("a003020101", "hex"), signed.subarray(three.length)]);
+    });
+  }
+
+  /**
+   * Signs `<name>.pem` again with the key of `by` and SHA-256, what is
+   * signed changed by `edit` (given its content), and its signature's
+   * algorithm `algorithm` where given.
+   */
+  private resign(name: string, by: string, edit: (signed: Buffer) => Buffer, algorithm?: Buffer): void {
     const der = new X509Certificate(readFileSync(this.path(`${name}.pem`))).raw;
     /** Where the content of the element at `at` begins, and where it ends. */
     const element = (at: number): [number, number] => {
@@ -86,15 +118,11 @@ export class Certificates {
       const length = content.length < 0x80 ? Buffer.from([content.length]) : Buffer.from([0x82, content.length >> 8, content.length & 0xff]);
       return Buffer.concat([Buffer.from([tag]), length, content]);
     };
-    const named = Buffer.from("300d06092a864886f70d01010b0500", "hex");
-    const unnamed = Buffer.from("300b06092a864886f70d01010b", "hex");
     const [content, end] = element(element(0)[0]);
-    const signed = der.subarray(content, end);
-    const at = signed.indexOf(named);
-    const tbs = wrap(0x30, Buffer.concat([signed.subarray(0, at), unnamed, signed.subarray(at + named.length)]));
+    const tbs = wrap(0x30, edit(der.subarray(content, end)));
     const signature = sign("sha256", tbs, createPrivateKey(readFileSync(this.path(`${this.keyOf(by)}.key`))));
-    const certificate = wrap(0x30, Buffer.concat([tbs, unnamed, wrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
-    writeFileSync(this.path(`${name}.pem`), `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END CERTIFICATE-----\n`);
+    const certificate = wrap(0x30, Buffer.concat([tbs, algorithm ?? der.subarray(end, element(end)[1]), wrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
+    writeFileSync(this.path(`${name}.pem`), `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
   }
 
   private keyOf(name: string): string {
