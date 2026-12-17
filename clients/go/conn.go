@@ -59,7 +59,9 @@ type TLS struct {
 	// Name is the name the certificate must be for. Empty for the host
 	// the client connects to; set when that is not a name the certificate
 	// carries (an address, or a name that only resolves inside a
-	// container network).
+	// container network). With TLS, a client whose name is empty, with
+	// no host and no Name, is refused before it dials, as the Rust
+	// client refuses it, whichever of CA and Cert is set.
 	Name string
 }
 
@@ -90,6 +92,9 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 			}
 			return nil
 		}
+		if err := certificateName(config.ServerName); err != nil {
+			return nil, err
+		}
 		return config, nil
 	}
 	if t.CA != "" {
@@ -109,7 +114,21 @@ func (t *TLS) clientConfig(host string) (*tls.Config, error) {
 			return verifyChain(state.PeerCertificates, authorities, name)
 		}
 	}
+	if err := certificateName(config.ServerName); err != nil {
+		return nil, err
+	}
 	return config, nil
+}
+
+// certificateName refuses a name no certificate can be for, as the Rust
+// client refuses it, whichever way the server is known: an empty one
+// (an empty host, or the URL's host []) would leave Go's check of the
+// name out, and take any certificate the authorities issued.
+func certificateName(name string) error {
+	if name == "" {
+		return dbError(CodeConnection, "TLS cannot be set up: %q is not a name a certificate can be for", name)
+	}
+	return nil
 }
 
 // verifyChain is whether the chain a server presented, its own

@@ -277,7 +277,9 @@ name is looked for only among the certificate's DNS names and addresses,
 never its common name, and a `*` stands for one whole leftmost label
 (`*.example.com`, never `d*.example.com`). Of a PEM file only its
 certificates are read, so one that holds a key as well will do; one
-with none is an error of code `CodeConnection`.
+with none is an error of code `CodeConnection`. So is an empty name (no
+host, or the URL's host `[]`, and no `tls_name`), with any of the TLS
+settings, before anything is dialed.
 
 An application on the server's own host can connect through the
 server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:

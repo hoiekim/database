@@ -454,6 +454,29 @@ func overTLS(t *testing.T, h Harness) {
 		e.matches(empty.Message, `TLS cannot be set up: .*server\.key holds no certificate`)
 	})
 
+	// R-O12: with no host and no tls_name there is no name to verify the
+	// server's certificate for, and the client refuses before it dials,
+	// as the Rust client refuses: Go's check of a certificate leaves the
+	// name out when it is empty, and would take any certificate the
+	// authorities issued for any name.
+	run("AClientWithNoNameForTheCertificateRefusesBeforeDialing", func(e *env) {
+		noName := regexp.QuoteMeta(`TLS cannot be set up: "" is not a name a certificate can be for`)
+		for _, settings := range []string{ca, "tls=on", "tls_cert=" + Escaped(Fixture("server.pem"))} {
+			// The URL's host [] is an empty address.
+			url := fmt.Sprintf("database://test:%s@[]:%d?%s", Password, required.Port, settings)
+			e.matches(e.refused(database.CodeConnection, url).Message, "^"+noName+"$")
+		}
+		for _, how := range []database.TLS{{CA: Fixture("ca.pem")}, {}, {Cert: Fixture("server.pem")}} {
+			config := required.Config("test")
+			config.Host = ""
+			config.TLS = &how
+			e.matches(e.refused(database.CodeConnection, config).Message, "^"+noName+"$")
+		}
+		// A file that cannot be read is said first, as the Rust client says it.
+		unread := e.refused(database.CodeConnection, fmt.Sprintf("database://test:%s@[]:%d?tls_ca=%%2Fnowhere%%2Fca.pem", Password, required.Port))
+		e.matches(unread.Message, "TLS cannot be set up: /nowhere/ca.pem: .")
+	})
+
 	// R-O12: a client given the server's certificate takes that one and
 	// no other, whoever signed the other and whatever name it carries.
 	run("AClientGivenTheCertificateTakesExactlyThatOne", func(e *env) {
