@@ -819,11 +819,13 @@ private final class KeepsNone: Transport {
     }
 }
 
+/// A client of `transport`, opened lazily: `Client.connect`'s ping would
+/// be the first of what the transport is sent.
 private func scriptedClient(_ transport: Scripted, optimisticRuns: Int = 2) throws -> Client {
     var config = Config(host: "", port: 0, database: "shop")
     config.poolSize = 1
     config.optimisticRuns = optimisticRuns
-    return try Client.connect(config, connector: { transport })
+    return try Client.lazy(config, connector: { transport })
 }
 
 /// Answers statements with no rows, and with `conflict` while
@@ -884,7 +886,7 @@ final class ScriptedTests: XCTestCase {
         let transport = KeepsNone(Scripted { what in [what == "rollback" ? okFrame() : rowsFrame()] })
         var config = Config(host: "", port: 0, database: "shop")
         config.poolSize = 1
-        let db = try Client.connect(config, connector: { transport })
+        let db = try Client.lazy(config, connector: { transport })
         let prepared = Prepared(byKey())
         for n in 1...4 {
             _ = try db.execute(prepared, [n])
