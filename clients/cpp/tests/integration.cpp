@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <limits>
 #include <mutex>
@@ -2035,25 +2036,44 @@ Key new_key() {
     return Key(key, &EVP_PKEY_free);
 }
 
+using Extensions = std::vector<std::pair<int, std::string>>;
+
+/// A certificate of `key` with the common name `common` and `extensions`
+/// (in OpenSSL's configuration words), valid from `from` until `until`
+/// seconds from now, named as issued by `issuer` (by itself when there is
+/// no issuer) and signed by `signer` (its own key when there is none).
+/// `more` adds to it what the words cannot say, before it is signed.
+Certificate make(EVP_PKEY* key, const std::string& common, X509* issuer, EVP_PKEY* signer, const Extensions& extensions, long from = -3600,
+                 long until = 30L * 24 * 3600, const std::function<void(X509*)>& more = {}) {
+    static long serial = 1;
+    Certificate made(X509_new(), &X509_free);
+    X509* x = made.get();
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
+    X509_gmtime_adj(X509_getm_notBefore(x), from);
+    X509_gmtime_adj(X509_getm_notAfter(x), until);
+    X509_set_pubkey(x, key);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common.c_str()), -1, -1, 0);
+    X509_set_issuer_name(x, issuer != nullptr ? X509_get_subject_name(issuer) : X509_get_subject_name(x));
+    X509V3_CTX v3;
+    X509V3_set_ctx(&v3, issuer != nullptr ? issuer : x, x, nullptr, nullptr, 0);
+    for (const auto& [nid, value] : extensions) {
+        X509_EXTENSION* extension = X509V3_EXT_nconf_nid(nullptr, &v3, nid, value.c_str());
+        if (extension == nullptr || X509_add_ext(x, extension, -1) != 1) check::fail("cannot add " + value);
+        X509_EXTENSION_free(extension);
+    }
+    if (more) more(x);
+    if (X509_sign(x, signer != nullptr ? signer : key, EVP_sha256()) == 0) check::fail("cannot sign " + common);
+    return made;
+}
+
 /// A certificate of `key` with the common name `common`, signed by
 /// `signer` as `issuer` (by itself when there is no issuer): an authority,
 /// or a server's certificate for the subject alternative names `names`
 /// (none when empty), with the key usage `usage` (none when empty).
 Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, const std::string& names, X509* issuer, EVP_PKEY* signer,
                     const std::string& usage = "") {
-    static long serial = 1;
-    Certificate made(X509_new(), &X509_free);
-    X509* x = made.get();
-    X509_set_version(x, 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(x), serial++);
-    X509_gmtime_adj(X509_getm_notBefore(x), -3600);
-    X509_gmtime_adj(X509_getm_notAfter(x), 30L * 24 * 3600);
-    X509_set_pubkey(x, key);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common.c_str()), -1, -1, 0);
-    X509_set_issuer_name(x, issuer != nullptr ? X509_get_subject_name(issuer) : X509_get_subject_name(x));
-    X509V3_CTX v3;
-    X509V3_set_ctx(&v3, issuer != nullptr ? issuer : x, x, nullptr, nullptr, 0);
-    std::vector<std::pair<int, std::string>> extensions;
+    Extensions extensions;
     if (authority) {
         extensions = {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
     } else {
@@ -2061,13 +2081,7 @@ Certificate certify(EVP_PKEY* key, const std::string& common, bool authority, co
         if (!names.empty()) extensions.emplace_back(NID_subject_alt_name, names);
         if (!usage.empty()) extensions.emplace_back(NID_key_usage, usage);
     }
-    for (const auto& [nid, value] : extensions) {
-        X509_EXTENSION* extension = X509V3_EXT_nconf_nid(nullptr, &v3, nid, value.c_str());
-        if (extension == nullptr || X509_add_ext(x, extension, -1) != 1) check::fail("cannot add " + value);
-        X509_EXTENSION_free(extension);
-    }
-    if (X509_sign(x, signer != nullptr ? signer : key, EVP_sha256()) == 0) check::fail("cannot sign " + common);
-    return made;
+    return make(key, common, issuer, signer, extensions);
 }
 
 /// Writes the certificates to a new file, in order, and says where.
@@ -2222,6 +2236,233 @@ TEST(a_file_of_authorities_trusts_issuers_and_reads_only_its_certificates) {
             CHECK_EQ(e.message(), "TLS cannot be set up: " + key_only + " holds no certificate");
         });
     }
+}
+
+namespace {
+/// Adds an extended key usage that lists nothing.
+void empty_usage(X509* x) {
+    EXTENDED_KEY_USAGE* none = sk_ASN1_OBJECT_new_null();
+    if (none == nullptr || X509_add1_ext_i2d(x, NID_ext_key_usage, none, 0, X509V3_ADD_DEFAULT) != 1) check::fail("cannot add an empty usage");
+    sk_ASN1_OBJECT_free(none);
+}
+
+/// Adds an authority key identifier naming the certificate itself, by its
+/// own key's identifier, its own name and the serial number `serial`.
+void naming_itself(X509* x, long serial) {
+    AUTHORITY_KEYID* id = AUTHORITY_KEYID_new();
+    GENERAL_NAME* name = GENERAL_NAME_new();
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (id == nullptr || name == nullptr || X509_pubkey_digest(x, EVP_sha1(), digest, &length) != 1) check::fail("cannot name the certificate");
+    id->keyid = ASN1_OCTET_STRING_new();
+    ASN1_OCTET_STRING_set(id->keyid, digest, static_cast<int>(length));
+    name->type = GEN_DIRNAME;
+    name->d.directoryName = X509_NAME_dup(X509_get_subject_name(x));
+    id->issuer = sk_GENERAL_NAME_new_null();
+    sk_GENERAL_NAME_push(id->issuer, name);
+    id->serial = ASN1_INTEGER_new();
+    ASN1_INTEGER_set(id->serial, serial);
+    if (X509_add1_ext_i2d(x, NID_authority_key_identifier, id, 0, X509V3_ADD_DEFAULT) != 1) check::fail("cannot name the certificate");
+    AUTHORITY_KEYID_free(id);
+}
+
+/// The extensions, and an extended key usage of `usage`.
+Extensions with(Extensions extensions, const char* usage) {
+    extensions.emplace_back(NID_ext_key_usage, usage);
+    return extensions;
+}
+
+const long DAY = 24L * 3600;
+}  // namespace
+
+// The server's own certificate in the `tls_ca` file is trusted alone only
+// if it is its own issuer, as the Rust client (webpki) takes it: its
+// issuer is its subject and its own key signed it, whatever its key
+// identifiers say. Trusted so, it is still the server's certificate, and
+// its dates and its extended key usage are asked as any server's are.
+TEST(a_certificate_that_is_its_own_issuer_signed_itself_and_is_still_asked_its_dates_and_usage) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    const Extensions server = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_subject_alt_name, "DNS:localhost"}};
+    const Extensions for_servers = with(server, "serverAuth");
+    Extensions identified = for_servers;
+    identified.emplace_back(NID_subject_key_identifier, "hash");
+    Key other_key = new_key();
+    struct Case {
+        const char* name;
+        Extensions extensions;
+        EVP_PKEY* signer;
+        long from, until;
+        std::function<void(X509*)> more;
+    };
+    const Case cases[] = {
+        // Named as its own issuer, but another key signed it: with no key
+        // identifier, with its own as the authority's, and with that and
+        // a serial number that is not its own.
+        {"signed-by-another", for_servers, other_key.get(), -3600, 30 * DAY, {}},
+        {"signed-by-another-identified", identified, other_key.get(), -3600, 30 * DAY, [](X509* x) { naming_itself(x, 0); }},
+        {"signed-by-another-other-serial", identified, other_key.get(), -3600, 30 * DAY, [](X509* x) { naming_itself(x, 999'999); }},
+        // Its own, but out of date, or not yet in date.
+        {"expired", for_servers, nullptr, -2 * DAY, -DAY, {}},
+        {"not-yet-valid", for_servers, nullptr, DAY, 2 * DAY, {}},
+        // Its own, for another use, for any use, or for none listed.
+        {"for-clients", with(server, "clientAuth"), nullptr, -3600, 30 * DAY, {}},
+        {"for-any-use", with(server, "anyExtendedKeyUsage"), nullptr, -3600, 30 * DAY, {}},
+        {"for-no-use", server, nullptr, -3600, 30 * DAY, empty_usage},
+    };
+    for (const Case& c : cases) {
+        check::part(c.name, [&] {
+            Key key = new_key();
+            Certificate certificate = make(key.get(), "server", nullptr, c.signer, c.extensions, c.from, c.until, c.more);
+            const std::string file = write_certificates(dir + "/" + c.name + ".pem", {certificate.get()});
+            harness::Server& to = serving(std::string("own-issuer-") + c.name, file, write_key(dir + "/" + c.name + ".key", key.get()));
+            handshake_refused(to, "localhost", "tls_ca=" + percent(file));
+            // Taken as itself it is served, and taken: it was the trust.
+            Client::connect(url(to, "localhost", "tls_cert=" + percent(file))).ping();
+        });
+    }
+}
+
+// An extended key usage, where a certificate has one, must list the
+// server's use, on the server's certificate and on every authority
+// between it and the one in the `tls_ca` file, as the Rust client
+// (webpki) asks: one for any use alone, or one that lists nothing, is
+// refused. A certificate without one is for any use.
+TEST(an_extended_key_usage_must_list_the_servers_on_the_certificate_and_its_intermediates) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    Key root_key = new_key();
+    Certificate root = certify(root_key.get(), "test root", true, "", nullptr, nullptr);
+    const std::string authority = "tls_ca=" + percent(write_certificates(dir + "/root.pem", {root.get()}));
+    const Extensions server = {{NID_basic_constraints, "critical,CA:FALSE"}, {NID_subject_alt_name, "DNS:localhost"}};
+    const Extensions issuer = {{NID_basic_constraints, "critical,CA:TRUE"}, {NID_key_usage, "critical,keyCertSign,cRLSign"}};
+    struct Case {
+        const char* name;
+        Extensions extensions;
+        std::function<void(X509*)> more;
+        bool taken;
+    };
+    const Case leaves[] = {
+        {"none", server, {}, true},
+        {"also-any", with(server, "anyExtendedKeyUsage, serverAuth"), {}, true},
+        {"for-clients", with(server, "clientAuth"), {}, false},
+        {"for-any-use", with(server, "anyExtendedKeyUsage"), {}, false},
+        {"for-no-use", server, empty_usage, false},
+    };
+    for (const Case& c : leaves) {
+        check::part(std::string("server certificate ") + c.name, [&] {
+            Key key = new_key();
+            Certificate leaf = make(key.get(), "server", root.get(), root_key.get(), c.extensions, -3600, 30 * DAY, c.more);
+            const std::string name = std::string("usage-leaf-") + c.name;
+            harness::Server& to = serving(name, write_certificates(dir + "/" + name + ".pem", {leaf.get()}), write_key(dir + "/" + name + ".key", key.get()));
+            if (c.taken) {
+                Client::connect(url(to, "localhost", authority)).ping();
+            } else {
+                handshake_refused(to, "localhost", authority);
+            }
+        });
+    }
+    const Case intermediates[] = {
+        {"for-servers", with(issuer, "serverAuth"), {}, true},
+        {"for-clients", with(issuer, "clientAuth"), {}, false},
+        {"for-any-use", with(issuer, "anyExtendedKeyUsage"), {}, false},
+        {"for-no-use", issuer, empty_usage, false},
+    };
+    for (const Case& c : intermediates) {
+        check::part(std::string("intermediate ") + c.name, [&] {
+            Key middle_key = new_key();
+            Certificate middle = make(middle_key.get(), "test intermediate", root.get(), root_key.get(), c.extensions, -3600, 30 * DAY, c.more);
+            Key key = new_key();
+            Certificate leaf = certify(key.get(), "server", false, "DNS:localhost", middle.get(), middle_key.get());
+            const std::string name = std::string("usage-intermediate-") + c.name;
+            harness::Server& to = serving(name, write_certificates(dir + "/" + name + ".pem", {leaf.get(), middle.get()}),
+                                          write_key(dir + "/" + name + ".key", key.get()));
+            if (c.taken) {
+                Client::connect(url(to, "localhost", authority)).ping();
+            } else {
+                handshake_refused(to, "localhost", authority);
+            }
+        });
+    }
+}
+
+// The names an authority is limited to hold below it, for the one in the
+// `tls_ca` file as for an intermediate, as the Rust client (webpki) holds
+// them: a certificate for a name outside them is refused.
+TEST(an_authority_limited_to_names_holds_the_certificates_below_it_to_them) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string dir = harness::temp_dir();
+    const Extensions limited = {{NID_basic_constraints, "critical,CA:TRUE"},
+                                {NID_key_usage, "critical,keyCertSign,cRLSign"},
+                                {NID_name_constraints, "critical,permitted;DNS:.example.test"}};
+    Key limited_key = new_key();
+    Certificate limited_root = make(limited_key.get(), "limited root", nullptr, nullptr, limited);
+    const std::string limited_file = write_certificates(dir + "/limited-root.pem", {limited_root.get()});
+    Key root_key = new_key();
+    Certificate root = certify(root_key.get(), "test root", true, "", nullptr, nullptr);
+    const std::string root_file = write_certificates(dir + "/root.pem", {root.get()});
+    Key middle_key = new_key();
+    Certificate middle = make(middle_key.get(), "limited intermediate", root.get(), root_key.get(), limited);
+    const std::string middle_file = write_certificates(dir + "/limited-intermediate.pem", {middle.get()});
+
+    // Under the limited root, for a name outside the limit and for one in it.
+    Key outside_key = new_key();
+    Certificate outside = certify(outside_key.get(), "server", false, "DNS:localhost, IP:127.0.0.1", limited_root.get(), limited_key.get());
+    harness::Server& outside_root = serving("limited-root-outside", write_certificates(dir + "/outside.pem", {outside.get()}),
+                                            write_key(dir + "/outside.key", outside_key.get()));
+    Key inside_key = new_key();
+    Certificate inside = certify(inside_key.get(), "server", false, "DNS:db.example.test", limited_root.get(), limited_key.get());
+    harness::Server& inside_root =
+        serving("limited-root-inside", write_certificates(dir + "/inside.pem", {inside.get()}), write_key(dir + "/inside.key", inside_key.get()));
+    check::part(limited_file, [&] {
+        handshake_refused(outside_root, "localhost", "tls_ca=" + percent(limited_file));
+        handshake_refused(outside_root, "127.0.0.1", "tls_ca=" + percent(limited_file));
+        Client::connect(url(inside_root, "127.0.0.1", "tls_ca=" + percent(limited_file) + "&tls_name=db.example.test")).ping();
+    });
+
+    // Under the limited intermediate, which is the file's or is below it.
+    Key below_key = new_key();
+    Certificate below = certify(below_key.get(), "server", false, "DNS:localhost, IP:127.0.0.1", middle.get(), middle_key.get());
+    harness::Server& outside_middle = serving("limited-intermediate-outside", write_certificates(dir + "/below.pem", {below.get(), middle.get()}),
+                                              write_key(dir + "/below.key", below_key.get()));
+    Key within_key = new_key();
+    Certificate within = certify(within_key.get(), "server", false, "DNS:db.example.test", middle.get(), middle_key.get());
+    harness::Server& inside_middle = serving("limited-intermediate-inside", write_certificates(dir + "/within.pem", {within.get(), middle.get()}),
+                                             write_key(dir + "/within.key", within_key.get()));
+    for (const std::string& file : {root_file, middle_file}) {
+        check::part(file, [&] {
+            handshake_refused(outside_middle, "localhost", "tls_ca=" + percent(file));
+            handshake_refused(outside_middle, "127.0.0.1", "tls_ca=" + percent(file));
+            Client::connect(url(inside_middle, "127.0.0.1", "tls_ca=" + percent(file) + "&tls_name=db.example.test")).ping();
+        });
+    }
+}
+
+// With no host and no tls_name there is no name the certificate could be
+// for: the client refuses before it dials, however the server is to be
+// verified, as the Rust client refuses.
+TEST(a_client_with_no_name_for_the_certificate_refuses_before_dialing) {
+    if (!built_with_tls()) check::skip("this build of the client has no TLS");
+    const std::string no_name = "TLS cannot be set up: \"\" is not a name a certificate can be for";
+    // Nothing listens on the port: a client that dialed would say so.
+    const std::string nowhere = "database://test:" + PASSWORD + "@[]:1?";
+    const std::string cert = harness::fixture("server.pem");
+    for (const std::string& settings : {ca(), std::string("tls=on"), "tls_cert=" + percent(cert)}) {
+        check::part(settings, [&] { CHECK_EQ(REFUSED(Connection, nowhere + settings).message(), no_name); });
+    }
+    for (const Tls& how : {Tls{harness::fixture("ca.pem"), std::nullopt, std::nullopt}, Tls{}, Tls{std::nullopt, std::nullopt, cert}}) {
+        Config config("", 1, "test", PASSWORD);
+        config.tls = how;
+        CHECK_EQ(REFUSED(Connection, config).message(), no_name);
+    }
+    // An empty name given is no name either, whatever the host.
+    for (const Tls& how : {Tls{harness::fixture("ca.pem"), std::string()}, Tls{std::nullopt, std::string()}, Tls{std::nullopt, std::string(), cert}}) {
+        Config config("localhost", 1, "test", PASSWORD);
+        config.tls = how;
+        CHECK_EQ(REFUSED(Connection, config).message(), no_name);
+    }
+    // A file that cannot be read is said first, as the Rust client says it.
+    matches(REFUSED(Connection, nowhere + "tls_ca=%2Fnowhere%2Fca.pem").message(), "TLS cannot be set up: /nowhere/ca.pem: .");
 }
 #endif
 

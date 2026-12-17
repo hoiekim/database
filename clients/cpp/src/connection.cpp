@@ -830,6 +830,14 @@ std::unique_ptr<detail::Link> open_link(const Config& config, std::shared_ptr<co
     if (config.tls && !context) {
         context = tls_context(*config.tls);
     }
+    // An empty name (no host, the URL's host `[]`, or an empty tls_name)
+    // is no name a certificate can be for: refused before anything is
+    // dialed, as the Rust client refuses it, and not left to OpenSSL,
+    // which refuses it only once the server is dialed, as a name it
+    // cannot send.
+    if (config.tls && config.tls->name.value_or(host).empty()) {
+        throw DbError(ErrorCode::Connection, "TLS cannot be set up: \"\" is not a name a certificate can be for");
+    }
     const Clock::time_point deadline = after(config.connect_timeout);
     std::unique_ptr<Socket> sock = open_socket(host, config.port, where, deadline);
     if (!config.tls) {

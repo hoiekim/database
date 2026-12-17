@@ -289,7 +289,16 @@ authority, an intermediate authority alone, or a server certificate that
 is its own issuer (self-signed), but the server's own certificate alone,
 issued by an authority that is not in the file, is refused, even when
 the server sends that authority after it; beside the root authority
-above it, it is trusted through that root. Only the
+above it, it is trusted through that root. A certificate is its own
+issuer only if its own key signed it, and, trusted so, its dates and its
+extended key usage are still checked; an extended key usage, on the
+server's certificate or on an authority below the file's, must list the
+server's use (one for any use alone, or one that lists nothing, is
+refused); and the names an authority is limited to, the file's own
+included, hold below it. With no name for the certificate (no host, the
+URL's host `[]`, or an empty `tls_name`), the client throws a `DbError`
+of code `Connection`, `TLS cannot be set up: "" is not a name a
+certificate can be for`, before it dials. Only the
 `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it may
 hold the private key too; a file with no certificate throws a `DbError`
 of code `Connection`, `TLS cannot be set up: <file> holds no
