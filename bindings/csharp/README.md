@@ -48,7 +48,9 @@ as the client's namespace, and names the type with
   cannot be is an `ArgumentException`, and nothing is opened.
 - `here.DatabaseAsync(name, settings)` is a client of the database
   `name`, which is created if there is none. `settings` may set
-  `PoolSize`, `StatementTimeout` and `LockWait`, as in a `Config`. The
+  `PoolSize`, `StatementTimeout`, `LockWait` and `OptimisticRuns`, as in
+  a `Config` (`OptimisticRuns = 0`: a transaction holds the write lock
+  from its first statement). The
   client is of the database as it is now: if the database is dropped,
   or restored over, the client is told so with `Unavailable`; ask again.
 - `here.AdminAsync()` is a client on no database, for creating, dropping

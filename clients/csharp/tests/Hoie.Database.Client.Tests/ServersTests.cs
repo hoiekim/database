@@ -273,7 +273,7 @@ public sealed class ServersTests
 
             Config direct = from.Config();
             byte[] drop = Codec.EncodeRequest(new Request.Admin(new AdminRequest.DropDatabase("shop", false)), Durations.Millis(direct.StatementTimeout));
-            await using var gate = new DropGate(direct.Port, drop);
+            await using var gate = Gate.Holding(direct.Port, drop);
             await using DbClient source = await DbClient.ConnectAsync(direct with { Port = gate.Port }), destination = await to.AdminAsync();
             using var cancel = new CancellationTokenSource();
             Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop", cancel.Token);
@@ -294,35 +294,349 @@ public sealed class ServersTests
         });
     }
 
+    /// <summary>A database "shop" of several megabytes, which a dump gives in many pieces.</summary>
+    private static async Task BigShopAsync(Server server)
+    {
+        DbClient shop = await server.ClientAsync("shop");
+        await shop.CreateTableAsync(Events());
+        string body = new('x', 4000);
+        for (int chunk = 0; chunk < 10; chunk++)
+        {
+            Insert insert = Insert.Into("events").Columns(["id", "body"]);
+            for (int n = 0; n < 100; n++)
+            {
+                insert = insert.Values([(chunk * 100) + n, body]);
+            }
+            await shop.InsertAsync(insert);
+        }
+        shop.Close();
+    }
+
+    /// <summary>Waits until <paramref name="done"/>, failing if <paramref name="moving"/> ends first.</summary>
+    private static async Task UntilAsync(Func<bool> done, Task moving, string what)
+    {
+        while (!done())
+        {
+            if (moving.IsCompleted)
+            {
+                await moving;
+                Assert.Fail($"the move ended before {what}");
+            }
+            await Task.Delay(10);
+        }
+    }
+
+    private static bool Restoring(Server server) =>
+        Directory.EnumerateFileSystemEntries(server.Dir, "*--restoring*", SearchOption.AllDirectories).Any();
+
+    /// <summary>
+    /// The dump in pieces of 64 KiB, each given in the same memory, which is
+    /// written over for the next; <paramref name="ended"/> is called before
+    /// the pieces end.
+    /// </summary>
+    private static async IAsyncEnumerable<ReadOnlyMemory<byte>> SharedPiecesAsync(byte[] dump, Func<Task> ended)
+    {
+        byte[] shared = new byte[64 * 1024];
+        for (int at = 0; at < dump.Length; at += shared.Length)
+        {
+            int n = Math.Min(shared.Length, dump.Length - at);
+            dump.AsSpan(at, n).CopyTo(shared);
+            yield return shared.AsMemory(0, n);
+            await Task.Yield();
+        }
+        await ended();
+    }
+
+    // R-O1: a restore cancelled once every piece but the end of the dump has
+    // been given loads nothing, though the server puts a whole dump in place
+    // when its connection closes; and pieces given in the same memory, one
+    // after the other, are restored as they were given.
+    [Fact]
+    public async Task ARestoreCancelledBeforeItsEndLoadsNothing()
+    {
+        await WithServersAsync([Plain], async servers =>
+        {
+            Server server = servers[0];
+            await BigShopAsync(server);
+            await using DbClient admin = await server.AdminAsync();
+            var buffer = new MemoryStream();
+            await admin.Admin.DumpAsync(buffer, ["shop"]);
+            byte[] dump = buffer.ToArray();
+            await admin.Admin.DropDatabaseAsync("shop");
+
+            using var cancel = new CancellationTokenSource();
+            Task restoring = admin.Admin.RestoreAsync(SharedPiecesAsync(dump, async () =>
+            {
+                // Every piece but the last has reached the server, which loads them.
+                while (!Restoring(server))
+                {
+                    await Task.Delay(10);
+                }
+                cancel.Cancel();
+            }), cancellationToken: cancel.Token);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => restoring);
+            // The server's loader ends once the connection has closed.
+            while (Restoring(server))
+            {
+                await Task.Delay(10);
+            }
+            Assert.Empty(await admin.Admin.ListDatabasesAsync());
+
+            await admin.Admin.RestoreAsync(SharedPiecesAsync(dump, () => Task.CompletedTask));
+            await using DbClient shop = await DbClient.ConnectAsync(server.Config("shop"));
+            Assert.Equal(Enumerable.Range(0, 1000).Select(id => (long)id), await IdsAsync(shop));
+        });
+    }
+
+    // R-O15: a move the caller cancels once the destination has been asked
+    // to end the restore still ends as a move does: the destination ends it
+    // whatever becomes of the connection, so the source is dropped too. The
+    // end of the restore is held on its way to the destination until the
+    // caller has cancelled.
+    [Fact]
+    public async Task AMoveCancelledAsTheDestinationEndsTheCopyStillEnds()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            await BigShopAsync(from);
+
+            Config there = to.Config();
+            byte[] end = Codec.EncodeRequest(new Request.Admin(new AdminRequest.RestoreEnd()), Durations.Millis(there.StatementTimeout));
+            await using var gate = Gate.Holding(there.Port, end);
+            await using DbClient source = await from.AdminAsync(), destination = await DbClient.ConnectAsync(there with { Port = gate.Port });
+            using var cancel = new CancellationTokenSource();
+            Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop", cancel.Token);
+            if (await Task.WhenAny(gate.Seen, moving) == moving)
+            {
+                await moving;
+                Assert.Fail("the move ended before it asked the destination to end the restore");
+            }
+            cancel.Cancel();
+            gate.Release();
+
+            Assert.True(await moving > 4_000_000);
+            Assert.Empty(await source.Admin.ListDatabasesAsync());
+            Assert.Equal(["shop"], await destination.Admin.ListDatabasesAsync());
+            await using DbClient moved = await DbClient.ConnectAsync(to.Config("shop"));
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+        });
+    }
+
+    // R-O15: a move the caller cancels while the destination has all but the
+    // end of the dump leaves nothing there: the destination would put a whole
+    // dump in place once its connection closed, so the last piece is passed
+    // on only after the token is looked at, once the source has given all of
+    // it. The source's last answer to the dump is held on its way back until
+    // the caller has cancelled.
+    [Fact]
+    public async Task AMoveCancelledBeforeTheDestinationHasTheEndLeavesNothingThere()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            await BigShopAsync(from);
+
+            Config here = from.Config(), there = to.Config();
+            // The bytes of the dump: those the source gave, each in a Chunk
+            // (9) of its answers, until the Ok (1) that ends them; and those
+            // passed on to the destination, each in a request to load them.
+            bool dumping = false;
+            await using var sourceGate = new Gate(
+                here.Port,
+                answer: frame => (dumping |= frame[0] == 9) && frame is [1],
+                counted: (request, frame) => !request && frame[0] == 9 ? ((Response.Chunk)Codec.DecodeResponse(frame)).Bytes.Length : 0);
+            byte[] empty = Codec.EncodeRequest(new Request.Admin(new AdminRequest.RestoreChunk(ReadOnlyMemory<byte>.Empty)), Durations.Millis(there.StatementTimeout));
+            // All of it but the length of the bytes, which is the last byte here.
+            byte[] head = empty[..^1];
+            long Loaded(bool request, byte[] frame)
+            {
+                if (!request || !frame.AsSpan().StartsWith(head))
+                {
+                    return 0;
+                }
+                int at = head.Length;
+                while ((frame[at++] & 0x80) != 0)
+                {
+                }
+                return frame.Length - at;
+            }
+            await using var destinationGate = new Gate(there.Port, counted: Loaded);
+            await using DbClient source = await DbClient.ConnectAsync(here with { Port = sourceGate.Port }), destination = await DbClient.ConnectAsync(there with { Port = destinationGate.Port });
+            using var cancel = new CancellationTokenSource();
+            Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop", cancel.Token);
+            await UntilAsync(() => sourceGate.Seen.IsCompleted, moving, "the source gave all of the dump");
+            // All of it has left the source; the destination is given all but
+            // its last piece, and loads it.
+            (long total, long last) = (sourceGate.Count, sourceGate.Last);
+            Assert.True(total > 4_000_000 && last < total, $"{total} {last}");
+            await UntilAsync(() => destinationGate.Count >= total - last, moving, "the destination had all but the last piece");
+            // The end waits for the source's Ok, which is held: it does not
+            // come, however long this looks. (The second is only how long a
+            // move that passed it on early has to show it.)
+            DateTime until = DateTime.UtcNow.AddSeconds(1);
+            while (destinationGate.Count < total && DateTime.UtcNow < until)
+            {
+                await Task.Delay(10);
+            }
+            Assert.True(destinationGate.Count < total, $"{destinationGate.Count} of {total}");
+            await UntilAsync(() => Restoring(to), moving, "the destination began loading it");
+            cancel.Cancel();
+            sourceGate.Release();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => moving);
+            // The destination's loader ends once its connection has closed.
+            await destinationGate.Closed;
+            while (Restoring(to))
+            {
+                await Task.Delay(10);
+            }
+            await using DbClient direct = await to.AdminAsync();
+            Assert.Empty(await direct.Admin.ListDatabasesAsync());
+            // The source has it whole, and takes writes again.
+            await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
+            await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
+            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events"))).Count);
+        });
+    }
+
+    // R-O15: a move whose dump fails once all of its bytes have reached the
+    // destination leaves nothing there: the restore stops before the last
+    // of them. The connection to the source is cut as the Ok that ends the
+    // dump is on its way.
+    [Fact]
+    public async Task AMoveWhoseDumpFailsAtItsEndLeavesNothingThere()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            await BigShopAsync(from);
+
+            Config here = from.Config();
+            bool dumping = false;
+            await using var gate = new Gate(here.Port, answer: frame => (dumping |= frame[0] == 9) && frame is [1]);
+            await using DbClient source = await DbClient.ConnectAsync(here with { Port = gate.Port }), destination = await to.AdminAsync();
+            Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop");
+            await UntilAsync(() => gate.Seen.IsCompleted, moving, "the source gave all of the dump");
+            await UntilAsync(() => Restoring(to), moving, "the destination began loading it");
+            gate.Cut();
+
+            var failed = await CodeAsync(ErrorCode.Connection, () => moving);
+            Assert.Contains("the source did not give it whole", failed.Message, StringComparison.Ordinal);
+            // The destination's loader ends once its connection has closed.
+            while (Restoring(to))
+            {
+                await Task.Delay(10);
+            }
+            Assert.Empty(await destination.Admin.ListDatabasesAsync());
+            await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
+            await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
+            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events"))).Count);
+        });
+    }
+
+    // R-O15: the connection to the destination lost once it has every byte
+    // of the dump: the destination puts the database in place all the
+    // same, the source takes writes again, and the error says so. The end
+    // of the restore is held on its way, and the connection cut.
+    [Fact]
+    public async Task AMoveThatLosesTheDestinationAtTheEndSaysWhatToLookAt()
+    {
+        await WithServersAsync([Plain, Plain], async servers =>
+        {
+            (Server from, Server to) = (servers[0], servers[1]);
+            await BigShopAsync(from);
+
+            Config there = to.Config();
+            byte[] end = Codec.EncodeRequest(new Request.Admin(new AdminRequest.RestoreEnd()), Durations.Millis(there.StatementTimeout));
+            await using var gate = Gate.Holding(there.Port, end);
+            await using DbClient source = await from.AdminAsync(), destination = await DbClient.ConnectAsync(there with { Port = gate.Port });
+            Task<long> moving = Admin.MoveDatabaseAsync(source, destination, "shop");
+            await UntilAsync(() => gate.Seen.IsCompleted, moving, "it asked the destination to end the restore");
+            await UntilAsync(() => Restoring(to), moving, "the destination began loading it");
+            gate.Cut();
+
+            var lost = await CodeAsync(ErrorCode.Connection, () => moving);
+            Assert.Contains("lost as it was given the end of the copy", lost.Message, StringComparison.Ordinal);
+            Assert.Contains("drop it there", lost.Message, StringComparison.Ordinal);
+            // The source takes writes again.
+            await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
+            await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
+            // And the destination put its copy in place, as the error warns.
+            while (Restoring(to))
+            {
+                await Task.Delay(10);
+            }
+            await using DbClient direct = await to.AdminAsync();
+            Assert.Equal(["shop"], await direct.Admin.ListDatabasesAsync());
+        });
+    }
+
     /// <summary>
     /// A proxy in front of a server that passes everything on, except that
-    /// it holds the first frame equal to <c>held</c> until <see cref="Release"/>.
+    /// it holds the first request for which <c>request</c> is true, or the
+    /// first answer for which <c>answer</c> is true (each a frame's
+    /// payload), until <see cref="Release"/>. It adds up what <c>counted</c>
+    /// (told whether the frame is a request) makes of each frame it passed,
+    /// and keeps the last that was not 0.
     /// </summary>
-    private sealed class DropGate : IAsyncDisposable
+    private sealed class Gate : IAsyncDisposable
     {
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly int _target;
-        private readonly byte[] _held;
+        private readonly Func<byte[], bool>? _request;
+        private readonly Func<byte[], bool>? _answer;
+        private readonly Func<bool, byte[], long>? _counted;
         private readonly TaskCompletionSource _seen = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly List<TcpClient> _open = [];
         private readonly Task _accepting;
         private int _caught;
+        private long _count;
+        private long _last;
 
-        public DropGate(int target, byte[] held)
+        public Gate(int target, Func<byte[], bool>? request = null, Func<byte[], bool>? answer = null, Func<bool, byte[], long>? counted = null)
         {
             _target = target;
-            _held = held;
+            _request = request;
+            _answer = answer;
+            _counted = counted;
             _listener.Start();
             _accepting = AcceptAsync();
         }
+
+        /// <summary>A gate that holds the first request equal to <paramref name="held"/>.</summary>
+        public static Gate Holding(int target, byte[] held) => new(target, request: frame => frame.AsSpan().SequenceEqual(held));
 
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
         /// <summary>Done once the frame has arrived, and not passed on.</summary>
         public Task Seen => _seen.Task;
 
+        /// <summary>Done once a connection through the gate has been closed by either side.</summary>
+        public Task Closed => _closed.Task;
+
+        /// <summary>What the frames passed on counted for, together.</summary>
+        public long Count => Interlocked.Read(ref _count);
+
+        /// <summary>What the last frame passed on that counted for something counted for.</summary>
+        public long Last => Interlocked.Read(ref _last);
+
         public void Release() => _release.TrySetResult();
+
+        /// <summary>Closes every connection through the gate, as a network that fails would.</summary>
+        public void Cut()
+        {
+            lock (_open)
+            {
+                foreach (TcpClient open in _open)
+                {
+                    open.Dispose();
+                }
+            }
+            Release();
+        }
 
         private async Task AcceptAsync()
         {
@@ -338,8 +652,8 @@ public sealed class ServersTests
                         _open.Add(client);
                         _open.Add(server);
                     }
-                    _ = PumpAsync(client.GetStream(), server.GetStream(), framed: true);
-                    _ = PumpAsync(server.GetStream(), client.GetStream(), framed: false);
+                    _ = PumpAsync(client.GetStream(), server.GetStream(), _request, true);
+                    _ = PumpAsync(server.GetStream(), client.GetStream(), _answer, false);
                 }
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException or InvalidOperationException)
@@ -348,28 +662,29 @@ public sealed class ServersTests
             }
         }
 
-        private async Task PumpAsync(NetworkStream from, NetworkStream to, bool framed)
+        private async Task PumpAsync(NetworkStream from, NetworkStream to, Func<byte[], bool>? held, bool requests)
         {
             try
             {
-                if (!framed)
-                {
-                    await from.CopyToAsync(to);
-                    return;
-                }
                 byte[] length = new byte[4];
                 while (true)
                 {
                     await from.ReadExactlyAsync(length);
                     byte[] payload = new byte[BinaryPrimitives.ReadUInt32LittleEndian(length)];
                     await from.ReadExactlyAsync(payload);
-                    if (payload.AsSpan().SequenceEqual(_held) && Interlocked.Exchange(ref _caught, 1) == 0)
+                    if (held is not null && held(payload) && Interlocked.Exchange(ref _caught, 1) == 0)
                     {
                         _seen.TrySetResult();
                         await _release.Task;
                     }
                     await to.WriteAsync(length);
                     await to.WriteAsync(payload);
+                    long counts = _counted?.Invoke(requests, payload) ?? 0;
+                    if (counts != 0)
+                    {
+                        Interlocked.Exchange(ref _last, counts);
+                        Interlocked.Add(ref _count, counts);
+                    }
                 }
             }
             catch (Exception e) when (e is IOException or EndOfStreamException or ObjectDisposedException or SocketException)
@@ -380,6 +695,7 @@ public sealed class ServersTests
             {
                 from.Close();
                 to.Close();
+                _closed.TrySetResult();
             }
         }
 

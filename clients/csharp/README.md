@@ -124,7 +124,9 @@ Row? session = (await db.ExecuteAsync(ByToken, [hash])).Opt();
 
 Each connection sends the statement whole once, and its number after
 that; where the server has since let it go, the request is sent again
-whole, which the caller does not see. A `Prepared` belongs to no
+whole, which the caller does not see. The database held in the
+application's process (`Hoie.Database`) keeps none, so there each
+request brings the statement whole. A `Prepared` belongs to no
 client or connection; `tx.ExecuteAsync(..)` runs it in a transaction and
 `Batch.AddPrepared(..)` in a batch. Its values are turned into the
 wire's form when it is run, so one the database has no kind for throws
@@ -355,12 +357,20 @@ between two servers, given a client on each with its administrator's
 password: the database takes no write from the start, its dump is
 passed to the destination one piece at a time, and it is dropped from
 the source only once the destination has all of it. A move that fails
-leaves it where it was, and nothing at the destination; the one
-exception is a connection to the source lost as it is asked to drop the
-database, when whether it did is not known, and the `Connection` error
-says what to look at. Its `CancellationToken` stops it while it
-copies, as a failure does; once the destination has all of it, the
-source is asked to drop it whatever the token says. `HoldAsync(name)`
+leaves it where it was, and nothing at the destination. Two exceptions
+each throw a `Connection` error that says what to look at: the
+connection to the destination lost once it was sent the last bytes of
+the dump (the destination may put the database in place all the same,
+while the source takes writes again), and the connection to the source
+lost as it is asked to drop the database (whether it did is not known).
+Its `CancellationToken` stops it, as a failure does, until the last
+bytes of the dump are sent to the destination: they are sent only once
+the source has given all of it, and only if the token has not been
+cancelled by then, since a server that has them puts the database in
+place even if its connection closes. From then on the move ends as if
+it had not been cancelled. A restore takes its token the same way: one
+cancelled before the last bytes are sent loads nothing, and from then on
+it ends as the server answers. `HoldAsync(name)`
 is its first step by itself: it returns a `Held`, and the database
 takes writes again when that is released or disposed. In a cluster, `AttachAsync(name, force)` and
 `DetachAsync(name)` ask a server to have a database or to let it go.

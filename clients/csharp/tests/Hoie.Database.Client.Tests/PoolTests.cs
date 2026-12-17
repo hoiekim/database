@@ -18,8 +18,12 @@ namespace Hoie.Database.Client.Tests;
 
 public sealed class PoolTests
 {
-    /// <summary>One connection: the greeting is answered as a server answers it, and every other request as the test says.</summary>
-    private sealed class Scripted : ITransport
+    /// <summary>
+    /// One connection: the greeting is answered as a server answers it, and
+    /// every other request as the test says. As the database held in the
+    /// process, it keeps no prepared statements.
+    /// </summary>
+    private class Scripted : ITransport
     {
         private readonly Func<Request, Task<byte[]>> _answer;
         private readonly List<string> _asked = [];
@@ -93,6 +97,11 @@ public sealed class PoolTests
         public void Close() => Volatile.Write(ref _closed, 1);
     }
 
+    /// <summary>The same, standing in for a connection to a server, which keeps prepared statements.</summary>
+    private sealed class Keeping(Func<Request, Task<byte[]>> answer) : Scripted(answer), IKeepsStatements
+    {
+    }
+
     /// <summary>The frame of a response of the golden vectors, its length first.</summary>
     private static byte[] Answer(string vector) => Framed(Describe.Unhex((string)Describe.Vector(vector)["hex"]!));
 
@@ -110,7 +119,7 @@ public sealed class PoolTests
     private static DbClient Over(List<Scripted> opened, Func<Request, Task<byte[]>> answer, bool serial = false) =>
         DbClient.Lazy(new Config("", 0, "test", "") with { PoolSize = 1 }, _ =>
         {
-            var transport = new Scripted(answer, serial);
+            Scripted transport = serial ? new Scripted(answer, serial) : new Keeping(answer);
             opened.Add(transport);
             return Task.FromResult<ITransport>(transport);
         });
@@ -210,7 +219,7 @@ public sealed class PoolTests
     private static DbClient Over(List<Scripted> opened, Func<Request, Task<byte[]>> answer, Func<Config, Config> settings) =>
         DbClient.Lazy(settings(new Config("", 0, "test", "") with { PoolSize = 1 }), _ =>
         {
-            var transport = new Scripted(answer);
+            Scripted transport = new Keeping(answer);
             opened.Add(transport);
             return Task.FromResult<ITransport>(transport);
         });
@@ -245,6 +254,39 @@ public sealed class PoolTests
         await db.ExecuteAsync(byId, [3]);
         Assert.Equal(2, opened.Count);
         Assert.NotNull(Run(opened[1].Requests.Single()).Statement);
+    }
+
+    // R-X11: the database held in the process keeps no statements: each
+    // request that names one brings it whole, and no request is refused for
+    // want of it and sent again.
+    [Fact]
+    public async Task APreparedStatementIsSentWholeEachTimeToTheDatabaseInTheProcess()
+    {
+        var opened = new List<Scripted>();
+        DbClient db = DbClient.Lazy(new Config("", 0, "test", "") with { PoolSize = 1 }, _ =>
+        {
+            var transport = new Scripted(request => request switch
+            {
+                Request.Prepared { Statement: null } => Answering("response.error.NotPrepared"),
+                Request.Commit => Answering("response.ok"),
+                _ => Answering("response.rows.one"),
+            });
+            opened.Add(transport);
+            return Task.FromResult<ITransport>(transport);
+        });
+        Prepared byId = ById();
+        for (int n = 0; n < 4; n++)
+        {
+            await db.ExecuteAsync(byId, [n]);
+        }
+        await db.TransactionAsync(tx => tx.ExecuteAsync(byId, [4]));
+        await db.BatchAsync(new Batch().AddPrepared(byId, [5]));
+        Request[] sent = opened.Single().Requests;
+        Assert.Equal(["Prepared", "Prepared", "Prepared", "Prepared", "BeginWith", "Commit", "Batch"], sent.Select(r => r.GetType().Name));
+        Assert.All(sent[..4], r => Assert.IsType<Request.Query>(Run(r).Statement));
+        Assert.IsType<Request.Query>(Run(Assert.IsType<Request.BeginWith>(sent[4]).Statement).Statement);
+        Assert.IsType<Request.Query>(Run(Assert.IsType<Request.Batch>(sent[6]).Items.Single().Statement).Statement);
+        Assert.Empty(Assert.Single(db.Pool.Idle()).Kept);
     }
 
     // R-X11: a server that has let the statement go says so, and the
@@ -511,5 +553,41 @@ public sealed class PoolTests
             await db.TransactionAsync(tx => tx.QueryAsync(q));
             Assert.Equal(kinds, Kinds(opened.Single()));
         }
+    }
+
+    // A conflict a statement reported on a first run counts as one at the
+    // commit does: once they are the rule, a transaction is not run beside
+    // the others a second time, and most go straight to the lock.
+    [Fact]
+    public async Task ConflictsStatementsReportOnFirstRunsSendTransactionsToTheLock()
+    {
+        var opened = new List<Scripted>();
+        // Every run beside the others is told of a conflict by its first
+        // statement; a run as the only writer is not.
+        DbClient db = Over(opened, request => request switch
+        {
+            Request.BeginWith { Txn: TxnKind.Optimistic } => Answering("response.error.Conflict"),
+            Request.Commit or Request.Rollback => Answering("response.ok"),
+            _ => Answering("response.rows.one"),
+        });
+        Query q = Query.Table("t");
+        var expected = new List<TxnKind>();
+        // While first runs have mostly committed, two runs beside the others.
+        for (int n = 0; n < 3; n++)
+        {
+            await db.TransactionAsync(tx => tx.QueryAsync(q));
+            expected.AddRange([TxnKind.Optimistic, TxnKind.Optimistic, TxnKind.Exclusive]);
+        }
+        // After several first runs that conflicted, one.
+        await db.TransactionAsync(tx => tx.QueryAsync(q));
+        expected.AddRange([TxnKind.Optimistic, TxnKind.Exclusive]);
+        // Then one transaction in eight runs beside the others first, and the
+        // others take the lock from the start.
+        for (int n = 0; n < Pool.ProbeEvery; n++)
+        {
+            await db.TransactionAsync(tx => tx.QueryAsync(q));
+            expected.AddRange(n == 0 ? [TxnKind.Optimistic, TxnKind.Exclusive] : [TxnKind.Exclusive]);
+        }
+        Assert.Equal(expected, Kinds(opened.Single()));
     }
 }

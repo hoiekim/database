@@ -445,7 +445,8 @@ internal readonly struct Deadline
 /// A request goes in as the bytes a client writes to a socket, its length
 /// (four bytes, little-endian) then the frame, and the answer comes back
 /// as the bytes a server writes back: one frame or several, each after
-/// its length.
+/// its length. Such a connection keeps no prepared statements: each
+/// request that names one brings it whole.
 /// </summary>
 public interface ITransport
 {
@@ -471,6 +472,15 @@ public interface ITransport
     /// locks are let go of, as a server does when a socket closes.
     /// </summary>
     void Close();
+}
+
+/// <summary>
+/// A transport that keeps prepared statements as a connection to a server
+/// does, so that a statement sent once is named by its number alone after:
+/// one that stands in for a server, in tests.
+/// </summary>
+internal interface IKeepsStatements : ITransport
+{
 }
 
 /// <summary>Opens an <see cref="ITransport"/> for each connection a client makes, in place of a socket to a server.</summary>
@@ -664,9 +674,10 @@ internal sealed class Conn
     private readonly TimeSpan _patience;
     private DbException? _failure;
 
-    private Conn(Stream stream, Config config)
+    private Conn(Stream stream, Config config, bool keeps)
     {
         _stream = stream;
+        _keeps = keeps;
         _statementTimeoutMs = Durations.Millis(config.StatementTimeout);
         _patience = config.StatementTimeout == TimeSpan.Zero
             ? NoLimitPatience
@@ -701,6 +712,13 @@ internal sealed class Conn
 
     /// <summary>The prepared statements the server keeps for this connection, by number: named again, one is sent without the statement itself.</summary>
     private readonly HashSet<ulong> _kept = [];
+
+    /// <summary>
+    /// Whether the other end keeps prepared statements: a server does, and
+    /// the database held in this process (<see cref="ITransport"/>) does
+    /// not, so each request there brings its statement whole.
+    /// </summary>
+    private readonly bool _keeps;
 
     /// <summary>The numbers of the statements the server keeps for this connection, as far as it knows.</summary>
     internal IReadOnlyCollection<ulong> Kept => _kept;
@@ -791,7 +809,7 @@ internal sealed class Conn
             socket.Dispose();
             throw;
         }
-        return await GreetAsync(stream, config, cancellationToken).ConfigureAwait(false);
+        return await GreetAsync(stream, config, keeps: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The handshake, over a connection just opened. Returns once the server's certificate and its name are verified.</summary>
@@ -838,11 +856,11 @@ internal sealed class Conn
 
     /// <summary>A connection over <paramref name="transport"/> in place of a socket. The address in <paramref name="config"/> is not used.</summary>
     public static Task<Conn> OverAsync(ITransport transport, Config config, CancellationToken cancellationToken) =>
-        GreetAsync(new Answered(transport), config, cancellationToken);
+        GreetAsync(new Answered(transport), config, keeps: transport is IKeepsStatements, cancellationToken);
 
-    private static async Task<Conn> GreetAsync(Stream stream, Config config, CancellationToken cancellationToken)
+    private static async Task<Conn> GreetAsync(Stream stream, Config config, bool keeps, CancellationToken cancellationToken)
     {
-        var conn = new Conn(stream, config);
+        var conn = new Conn(stream, config, keeps);
         try
         {
             var hello = new Request.Hello(Protocol.Version, config.GreetingDatabase, config.Password, config.Name);
@@ -1189,7 +1207,7 @@ internal sealed class Conn
     /// </summary>
     private void NoteKept(Request sent, DbException? failed)
     {
-        if (failed?.Code is ErrorCode.Connection or ErrorCode.InvalidRequest or ErrorCode.NotPrepared or ErrorCode.Unavailable)
+        if (!_keeps || failed?.Code is ErrorCode.Connection or ErrorCode.InvalidRequest or ErrorCode.NotPrepared or ErrorCode.Unavailable)
         {
             return;
         }

@@ -5,6 +5,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -1281,14 +1282,22 @@ public sealed class Admin
     /// for the dump's. Nothing is changed unless the whole dump is read
     /// and verified.
     /// </summary>
+    /// <remarks>
+    /// The server puts a whole dump in place even when the connection closes
+    /// before it is asked to end the restore. So the last bytes of the dump
+    /// are sent only once all of it has been read, and
+    /// <paramref name="cancellationToken"/> is looked at once more before
+    /// they are: a restore cancelled up to then loads nothing. From then on
+    /// it ends as the server answers, whatever the token says.
+    /// </remarks>
     public Task RestoreAsync(ReadOnlyMemory<byte> dump, bool replace = false, CancellationToken cancellationToken = default) =>
-        RestoreAsync(One(dump), replace, cancellationToken);
+        RestoreAsync(One(dump), replace, kept: true, ending: null, cancellationToken);
 
     /// <summary>The same, read from <paramref name="source"/> as it comes.</summary>
     public Task RestoreAsync(Stream source, bool replace = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return RestoreAsync(Pieces(source, cancellationToken), replace, cancellationToken);
+        return RestoreAsync(Pieces(source, cancellationToken), replace, kept: true, ending: null, cancellationToken);
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> One(ReadOnlyMemory<byte> dump)
@@ -1312,27 +1321,61 @@ public sealed class Admin
     }
 
     /// <summary>The same, from pieces of a dump as they come.</summary>
-    public async Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace = false, CancellationToken cancellationToken = default)
+    public Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace = false, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(pieces);
+        return RestoreAsync(pieces, replace, kept: false, ending: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// The restore. <paramref name="kept"/>: the memory of a piece is not
+    /// used again by whoever gave it, so a piece held back need not be
+    /// copied. <paramref name="ending"/> is set once the last bytes are on
+    /// their way, from when the server may put the dump in place whatever
+    /// becomes of the connection.
+    /// </summary>
+    private async Task RestoreAsync(IAsyncEnumerable<ReadOnlyMemory<byte>> pieces, bool replace, bool kept, StrongBox<bool>? ending, CancellationToken cancellationToken)
+    {
         Lease lease = await _pool.AcquireAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // Until the restore ends, the connection holds a half-loaded dump.
+            // Until the restore ends, the connection holds a half-loaded
+            // dump: closed, never given to another.
             lease.Held = true;
             Conn conn = lease.Conn;
             Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreBegin(replace)), cancellationToken).ConfigureAwait(false));
+            // Each chunk is sent once the next is known, so the last waits
+            // for the pieces to end: until it is sent, a connection that
+            // closes leaves nothing at the server.
+            ReadOnlyMemory<byte>? held = null;
             await foreach (ReadOnlyMemory<byte> piece in pieces.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
                 for (int at = 0; at < piece.Length; at += RestoreChunk)
                 {
-                    ReadOnlyMemory<byte> chunk = piece.Slice(at, Math.Min(RestoreChunk, piece.Length - at));
-                    Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreChunk(chunk)), cancellationToken).ConfigureAwait(false));
+                    if (held is { } chunk)
+                    {
+                        Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreChunk(chunk)), cancellationToken).ConfigureAwait(false));
+                    }
+                    held = piece.Slice(at, Math.Min(RestoreChunk, piece.Length - at));
                 }
+                if (!kept && held is { } last && piece.Length > 0)
+                {
+                    // The next piece may be given in the same memory.
+                    held = last.ToArray();
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (ending is not null)
+            {
+                ending.Value = true;
             }
             try
             {
-                Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreEnd()), cancellationToken).ConfigureAwait(false));
+                if (held is { } end)
+                {
+                    Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreChunk(end)), CancellationToken.None).ConfigureAwait(false));
+                }
+                Db.Ok(await conn.CallAsync(new Request.Admin(new AdminRequest.RestoreEnd()), CancellationToken.None).ConfigureAwait(false));
             }
             finally
             {
@@ -1343,6 +1386,11 @@ public sealed class Admin
         {
             lease.Release();
         }
+    }
+
+    /// <summary>The pieces of a dump stopped because the dump failed: its own error is the one to give.</summary>
+    private sealed class DumpStopped : Exception
+    {
     }
 
     private static string Quoted(string name) => "\"" + name.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
@@ -1358,23 +1406,31 @@ public sealed class Admin
     /// <para>
     /// The database takes no write from the moment the move begins: a write
     /// is answered <see cref="ErrorCode.Unavailable"/>, and reads go on. It is
-    /// then copied as it stands, piece by piece, each piece passed on to the
-    /// destination before the next is read, and dropped from the source only
-    /// once the destination holds all of it. So every commit acknowledged
+    /// then copied as it stands, piece by piece, with no more than a few
+    /// pieces held here at a time, and dropped from the source only once
+    /// the destination holds all of it. So every commit acknowledged
     /// before the move is at the destination after it, and none was
     /// acknowledged during it. A move that fails leaves the database on the
     /// source, taking writes again, and nothing at the destination.
     /// </para>
     /// <para>
-    /// The one outcome that is not one of those two: the connection to the
-    /// source is lost while it is asked to drop the database. Whether it did
-    /// is then not known here, and the error says so and what to look at.
-    /// The copy at the destination is left alone.
+    /// Two outcomes are neither of those, and each is a
+    /// <see cref="ErrorCode.Connection"/> error that says what to look at.
+    /// The connection to the destination is lost once it has been sent the
+    /// last bytes of the dump: it may put the database in place all the
+    /// same, while the source takes writes again. Or the connection to the
+    /// source is lost while it is asked to drop the database: whether it did
+    /// is not known here, and the copy at the destination is left alone.
     /// </para>
     /// <para>
-    /// <paramref name="cancellationToken"/> stops the move while it copies,
-    /// as a failure does. Once the destination holds all of it, the source
-    /// is asked to drop it whatever the token says.
+    /// <paramref name="cancellationToken"/> stops the move, as a failure
+    /// does, until the last bytes of the dump are sent to the destination.
+    /// They are sent only once the source has given all of it, and only if
+    /// the token has not been cancelled by then, since a destination that
+    /// has them puts the database in place even if its connection closes.
+    /// From then on the move ends as if it had not been cancelled: the
+    /// destination is asked to end the restore, and the source to drop the
+    /// database, whatever the token says.
     /// </para>
     /// </remarks>
     public static async Task<long> MoveDatabaseAsync(Client source, Client destination, string name, CancellationToken cancellationToken = default)
@@ -1387,17 +1443,20 @@ public sealed class Admin
             throw new DbException(ErrorCode.AlreadyExists, $"the destination already has a database {Quoted(name)}: nothing was moved");
         }
         Held held = await source.Admin.HoldAsync(name, cancellationToken).ConfigureAwait(false);
+        var ending = new StrongBox<bool>();
         long bytes;
         try
         {
-            // One piece at a time between the two: the dump reads the next
-            // only once the restore has taken the last.
+            // A piece at a time between the two: the dump reads the next only
+            // once the restore has taken the last, which it sends as it takes
+            // the one after.
             Channel<ReadOnlyMemory<byte>> pipe = Channel.CreateBounded<ReadOnlyMemory<byte>>(new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
             async Task<long> Dump()
             {
+                bool whole = false;
                 try
                 {
-                    return await source.Admin.DumpAsync(
+                    long dumped = await source.Admin.DumpAsync(
                         async (piece, token) =>
                         {
                             try
@@ -1411,18 +1470,26 @@ public sealed class Admin
                         },
                         [name],
                         cancellationToken).ConfigureAwait(false);
+                    whole = true;
+                    return dumped;
                 }
                 finally
                 {
-                    // The end of the stream, which the restore waits for.
-                    pipe.Writer.TryComplete();
+                    // The end of the stream, which the restore waits for to
+                    // send its last bytes: a dump that did not end whole
+                    // stops it before them instead, and the destination
+                    // keeps nothing.
+                    pipe.Writer.TryComplete(whole ? null : new DumpStopped());
                 }
             }
             async Task Restore()
             {
                 try
                 {
-                    await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, cancellationToken).ConfigureAwait(false);
+                    // The token stops the restore up to its last bytes, and
+                    // no further: from them on, the destination puts the
+                    // database in place whatever becomes of the connection.
+                    await destination.Admin.RestoreAsync(pipe.Reader.ReadAllAsync(cancellationToken), false, kept: true, ending, cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1441,29 +1508,30 @@ public sealed class Admin
             {
                 // Each is looked at below.
             }
-            // A restore that failed stopped the dump too: its reason is the one.
-            if (restoring.IsFaulted || restoring.IsCanceled)
+            // A restore that failed stopped the dump too: its reason is the
+            // one, unless it stopped because the dump did.
+            if (restoring.IsCanceled || (restoring.IsFaulted && restoring.Exception?.InnerException is not (DumpStopped or ChannelClosedException { InnerException: DumpStopped })))
             {
                 Exception failed = restoring.Exception?.InnerException ?? new OperationCanceledException(cancellationToken);
                 if (failed is not DbException e)
                 {
                     throw failed;
                 }
+                if (ending.Value && e.Code == ErrorCode.Connection)
+                {
+                    // The destination had all of it, and may put it in place.
+                    throw new DbException(
+                        ErrorCode.Connection,
+                        $"database {Quoted(name)} was not moved: the connection to the destination was lost as it was given the end of the copy: {e.Message}. The source keeps it and takes writes again. Look at the destination (`database list`): if it has {Quoted(name)}, now or in a moment, drop it there",
+                        inner: e);
+                }
                 throw new DbException(e.Code, $"database {Quoted(name)} was not moved: the destination did not take it: {e.Message}", e.Constraint, e.Table, e);
             }
             if (dumping.IsFaulted || dumping.IsCanceled)
             {
+                // The restore stopped before the last bytes of the dump, so
+                // the destination keeps nothing.
                 Exception failed = dumping.Exception?.InnerException ?? new OperationCanceledException(cancellationToken);
-                // The restore ended on a stream that did: it loaded nothing,
-                // or it would have failed. Nothing is left to chance.
-                try
-                {
-                    await destination.Admin.DropDatabaseIfExistsAsync(name, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (DbException)
-                {
-                    // The move's own error is the one to give.
-                }
                 if (failed is not DbException e)
                 {
                     throw failed;

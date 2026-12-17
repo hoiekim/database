@@ -32,6 +32,27 @@ public sealed record Settings
     public TimeSpan? StatementTimeout { get; init; }
 
     public TimeSpan? LockWait { get; init; }
+
+    /// <summary>
+    /// How many times a transaction runs beside the other writers before it
+    /// runs as the only one (<see cref="Config.OptimisticRuns"/>): 0 holds
+    /// the write lock from a transaction's first statement. A negative
+    /// number is refused.
+    /// </summary>
+    public int? OptimisticRuns { get; init; }
+
+    /// <summary>The client's configuration for the database <paramref name="name"/>: what is set here, the rest a <see cref="Config"/>'s defaults.</summary>
+    internal Config ClientConfig(string name)
+    {
+        var defaults = new Config("", 0, name, "");
+        return defaults with
+        {
+            PoolSize = PoolSize ?? defaults.PoolSize,
+            StatementTimeout = StatementTimeout ?? defaults.StatementTimeout,
+            LockWait = LockWait ?? defaults.LockWait,
+            OptimisticRuns = OptimisticRuns ?? defaults.OptimisticRuns,
+        };
+    }
 }
 
 /// <summary>
@@ -234,15 +255,17 @@ public sealed class Embedded : IAsyncDisposable
         {
             throw new DbException(ErrorCode.InvalidRequest, "a database name with a zero byte in it");
         }
+        // Settings that cannot be are refused before anything is had.
+        Config config = (settings ?? new Settings()).ClientConfig(name);
         DatabaseHandle database = await Task.Run(() => Made(Native.Database(_directory, name, out IntPtr error), error), cancellationToken).ConfigureAwait(false);
-        return await ClientAsync(database, name, settings ?? new Settings(), cancellationToken).ConfigureAwait(false);
+        return await ClientAsync(database, config, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>A client on no database: for creating, dropping and listing them, and restoring.</summary>
     public async Task<DbClient> AdminAsync(CancellationToken cancellationToken = default)
     {
         DatabaseHandle database = await Task.Run(() => Made(Native.Admin(_directory, out IntPtr error), error), cancellationToken).ConfigureAwait(false);
-        return await ClientAsync(database, "", new Settings(), cancellationToken).ConfigureAwait(false);
+        return await ClientAsync(database, new Settings().ClientConfig(""), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -306,15 +329,8 @@ public sealed class Embedded : IAsyncDisposable
         return database;
     }
 
-    private async Task<DbClient> ClientAsync(DatabaseHandle database, string name, Settings settings, CancellationToken cancellationToken)
+    private async Task<DbClient> ClientAsync(DatabaseHandle database, Config config, CancellationToken cancellationToken)
     {
-        var defaults = new Config("", 0, name, "");
-        var config = defaults with
-        {
-            PoolSize = settings.PoolSize ?? defaults.PoolSize,
-            StatementTimeout = settings.StatementTimeout ?? defaults.StatementTimeout,
-            LockWait = settings.LockWait ?? defaults.LockWait,
-        };
         Task<ITransport> Connect(CancellationToken _) => Task.FromResult<ITransport>(new Transport(Native.Connect(database)));
         DbClient client;
         try
