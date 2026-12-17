@@ -79,7 +79,30 @@ class VerifierTest {
         loopback[15] = 1;
         assertArrayEquals(loopback, Verifier.address("::1"));
         // An IPv4 address within IPv6 stays an IPv6 one, as in Rust.
-        assertEquals(16, Verifier.address("::ffff:127.0.0.1").length);
+        byte[] mapped = new byte[16];
+        mapped[10] = (byte) 0xff;
+        mapped[11] = (byte) 0xff;
+        mapped[12] = 127;
+        mapped[15] = 1;
+        assertArrayEquals(mapped, Verifier.address("::ffff:127.0.0.1"));
+        assertArrayEquals(mapped, Verifier.address("0:0:0:0:0:FFFF:127.0.0.1"));
+        byte[] full = new byte[16];
+        for (int i = 0; i < 16; i += 2) {
+            full[i + 1] = (byte) (i / 2 + 1);
+        }
+        assertArrayEquals(full, Verifier.address("1:2:3:4:5:6:7:8"));
+        assertArrayEquals(full, Verifier.address("0001:2:3:4:5:6:7:8"));
+        assertArrayEquals(new byte[16], Verifier.address("::"));
+        byte[] first = new byte[16];
+        first[1] = 1;
+        assertArrayEquals(first, Verifier.address("1::"));
+        // Strings of the same letters that are no address are refused, and
+        // never looked up as a name.
+        for (String name : List.of("1:2", ":::", "1:::2", "1::2::3", ":1::", "1::2:", "1:2:3:4:5:6:7:8:9",
+                "1:2:3:4:5:6:7::8", "1:2:3:4:5:6:7:8::", "00001::", "::1.2.3", "::1.2.3.04", "1.2.3.4::",
+                "::1.2.3.4:5", "1:2:3:4:5:6:7:1.2.3.4", "::g", "...:", "")) {
+            assertNull(Verifier.address(name), name);
+        }
     }
 
     @Test

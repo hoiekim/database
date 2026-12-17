@@ -1,6 +1,5 @@
 package io.github.hoiekim.database.client;
 
-import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
@@ -652,37 +651,80 @@ final class Verifier extends X509ExtendedTrustManager {
      * anything else. Only a literal is read: no name is looked up.
      */
     static byte[] address(String name) {
-        if (name.matches("(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}")) {
-            byte[] bytes = new byte[4];
-            String[] parts = name.split("\\.");
-            for (int i = 0; i < 4; i++) {
-                int part = Integer.parseInt(parts[i]);
-                if (part > 255) {
+        byte[] four = ipv4(name);
+        return four != null ? four : ipv6(name);
+    }
+
+    /** Four decimal numbers up to 255, without leading zeros: Rust's Ipv4Addr. */
+    private static byte[] ipv4(String name) {
+        if (!name.matches("(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}")) {
+            return null;
+        }
+        byte[] bytes = new byte[4];
+        String[] parts = name.split("\\.");
+        for (int i = 0; i < 4; i++) {
+            int part = Integer.parseInt(parts[i]);
+            if (part > 255) {
+                return null;
+            }
+            bytes[i] = (byte) part;
+        }
+        return bytes;
+    }
+
+    /**
+     * Rust's Ipv6Addr, read here rather than by InetAddress, which looks a
+     * name up when it is not a literal: eight groups of one to four hex
+     * digits, or fewer around one "::" standing for at least one, the last
+     * two of either side possibly an IPv4 address.
+     */
+    private static byte[] ipv6(String name) {
+        int gap = name.indexOf("::");
+        if (gap >= 0 && name.indexOf("::", gap + 1) >= 0) {
+            return null;
+        }
+        List<Integer> head = groups(gap < 0 ? name : name.substring(0, gap), gap < 0);
+        List<Integer> tail = gap < 0 ? List.of() : groups(name.substring(gap + 2), true);
+        if (head == null || tail == null || (gap < 0 ? head.size() != 8 : head.size() + tail.size() > 7)) {
+            return null;
+        }
+        byte[] bytes = new byte[16];
+        for (int i = 0; i < head.size(); i++) {
+            bytes[2 * i] = (byte) (head.get(i) >> 8);
+            bytes[2 * i + 1] = (byte) (int) head.get(i);
+        }
+        for (int i = 0, at = 8 - tail.size(); i < tail.size(); i++, at++) {
+            bytes[2 * at] = (byte) (tail.get(i) >> 8);
+            bytes[2 * at + 1] = (byte) (int) tail.get(i);
+        }
+        return bytes;
+    }
+
+    /**
+     * The 16-bit groups of one side of an IPv6 address, an IPv4 address at
+     * its end (where last is set) counting as two; null where it is not one.
+     */
+    private static List<Integer> groups(String side, boolean last) {
+        List<Integer> groups = new ArrayList<>();
+        if (side.isEmpty()) {
+            return groups;
+        }
+        String[] parts = side.split(":", -1);
+        for (int i = 0; i < parts.length; i++) {
+            if (last && i == parts.length - 1 && parts[i].contains(".")) {
+                byte[] four = ipv4(parts[i]);
+                if (four == null) {
                     return null;
                 }
-                bytes[i] = (byte) part;
+                groups.add(((four[0] & 0xff) << 8) | (four[1] & 0xff));
+                groups.add(((four[2] & 0xff) << 8) | (four[3] & 0xff));
+            } else if (parts[i].matches("[0-9A-Fa-f]{1,4}")) {
+                groups.add(Integer.parseInt(parts[i], 16));
+            } else {
+                return null;
             }
-            return bytes;
         }
-        if (!name.contains(":") || !name.matches("[0-9A-Fa-f:.]+")) {
-            return null;
-        }
-        try {
-            InetAddress parsed = InetAddress.getByName(name);
-            byte[] bytes = parsed.getAddress();
-            if (parsed instanceof Inet4Address) {
-                // Java reads ::ffff:a.b.c.d as an IPv4 address; Rust keeps
-                // it an IPv6 one.
-                byte[] mapped = new byte[16];
-                mapped[10] = (byte) 0xff;
-                mapped[11] = (byte) 0xff;
-                System.arraycopy(bytes, 0, mapped, 12, 4);
-                return mapped;
-            }
-            return bytes;
-        } catch (UnknownHostException e) {
-            return null;
-        }
+        return groups;
     }
 
     // within, dnsWithin, addressWithin, dnsMatches and validDnsId below are
