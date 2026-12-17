@@ -142,10 +142,10 @@ packed as a release would be, and nothing is published or tagged. Its
 run is where a change to the workflow is seen to work before it is
 merged.
 
-**A green run does not prove trusted publishing.** npm and the
-`rust-publish` job both fall back to a token without failing when the
-trusted exchange doesn't work. (`csharp-publish` has no token to fall
-back on, so it fails instead.) Check what each registry recorded for the
+**A green run does not prove trusted publishing.** The `rust-publish`
+job falls back to a token without failing when the trusted exchange
+doesn't work. (The npm jobs and `csharp-publish` have no token to fall
+back on, so they fail instead.) Check what each registry recorded for the
 new version `Y`:
 
 ```sh
@@ -206,17 +206,32 @@ there, `embedded-c-publish` uploads only the archives its release lacks
 ## Adding a package
 
 - **crates.io and npm** set up trusted publishing only on a package that
-  exists, so a new package's first version goes up with the token the
-  publish job reads: `CARGO_REGISTRY_TOKEN` for `rust-publish`, `NPM_TOKEN`
-  for the npm jobs. Then add a trusted publisher in the package's settings:
-  GitHub Actions, repository `hoiekim/database`, workflow `publish.yml`
-  (the file name alone), and the environment its publish job names
-  (`crates-io` or `npm`). Compare it field by field with a package that
-  already works: a mismatch fails as quietly as a missing one.
+  exists. A new crate's first version goes up with the token
+  `rust-publish` reads, `CARGO_REGISTRY_TOKEN`. The npm jobs read no
+  token, since npm keeps a token that can publish for 90 days at most: a
+  new npm package's first version is published by hand, from the tarball
+  the run built and tested (its artifact, as `npm-wasm` is for
+  `@hoie/database-wasm`), its job then failing:
+
+  ```sh
+  gh run download <run-id> -n <artifact> -D first
+  npm login
+  npm publish ./first/<file>.tgz --access public
+  ```
+
+  npm may list a `0.0.0-stage` version beside it; that is npm's own
+  placeholder, and installs take the version published. Re-running the
+  failed job then skips the version and tags it. Then add a trusted
+  publisher in the package's settings: GitHub Actions, repository
+  `hoiekim/database`, workflow `publish.yml` (the file name alone), and
+  the environment its publish job names (`crates-io` or `npm`). Compare it
+  field by field with a package that already works: a mismatch fails as
+  quietly as a missing one.
 - **npm** shows a new trusted publisher as "pending validation" until a
   publish goes through it, and one not validated within 48 hours of its
   creation expires. Release within 48 hours of adding one, and check
-  `_npmUser` on that release as above.
+  `_npmUser` on that release as above; one that expired is added again,
+  on the day of the next release.
 - **PyPI** takes a project's first upload from a pending publisher, added
   before the first release. It refuses two pending publishers with the
   same repository, workflow and environment, so each PyPI project

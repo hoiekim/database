@@ -63,10 +63,12 @@ name: publish
 # merged; it publishes nothing and tags nothing.
 #
 # Each registry takes the upload by trusted publishing. crates.io and npm
-# set that up only on a package that already exists, so a new package's
-# first version goes up with a token (below). Both try trusted publishing
-# before the token, so a token left in its secret after it expired is
-# harmless. PyPI takes a project's first
+# set that up only on a package that already exists. A new crate's first
+# version goes up with a token (below); trusted publishing is tried before
+# it, so a token left in its secret after it expired is harmless. The npm
+# jobs have no token at all: a new npm package's first version is
+# published by hand before its trusted publisher is added
+# (docs/RELEASING.md, "Adding a package"). PyPI takes a project's first
 # upload from a pending publisher, and it refuses two pending publishers
 # with the same repository, workflow and environment, so its two projects
 # publish from two environments: hoie-database-client from `pypi-client`,
@@ -418,8 +420,6 @@ jobs:
           name: npm-package
           path: npm
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         # `./`: without it npm reads `npm/<name>.tgz` as a GitHub repository.
         run: npm publish ./npm/*.tgz --access public
 
@@ -618,8 +618,6 @@ jobs:
       # The platforms' packages first: the one that names them comes last.
       # One a run cut short already published is skipped.
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for package in ./npm/hoie-database-[a-z]*.tgz ./npm/hoie-database-[0-9]*.tgz; do
             name=$(tar -xzOf "$package" package/package.json | jq -r .name)
@@ -955,8 +953,6 @@ jobs:
           name: npm-wasm
           path: npm
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for package in ./npm/hoie-database-wasm-*.tgz; do
             name=$(tar -xzOf "$package" package/package.json | jq -r .name)
