@@ -168,6 +168,20 @@ final class Pki implements AutoCloseable {
         sign.addAll(signing);
         sign.addAll(List.of("-out", pem.toString()));
         openssl(sign.toArray(String[]::new));
+        if (version1 && !ofVersion1(pem)) {
+            // OpenSSL 3.5's x509 -req makes version 3 with key identifiers;
+            // its req -x509v1 (OpenSSL 3.2 and later) still makes version 1.
+            List<String> again = new ArrayList<>(List.of("req", "-x509", "-x509v1", "-config", config.toString(), "-in",
+                    dir.resolve(name + ".csr").toString(), "-days", "30"));
+            again.addAll(issuer == null ? List.of("-key", key.toString())
+                    : List.of("-CA", issuer.pem(), "-CAkey", issuer.key(), "-set_serial", String.valueOf(1000 + made[0])));
+            again.addAll(signing);
+            again.addAll(List.of("-out", pem.toString()));
+            openssl(again.toArray(String[]::new));
+            if (!ofVersion1(pem)) {
+                throw new IOException(pem + " is not of version 1");
+            }
+        }
         try {
             X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
                     .generateCertificate(new ByteArrayInputStream(Files.readAllBytes(pem)));
@@ -274,6 +288,21 @@ final class Pki implements AutoCloseable {
         }
         Files.writeString(file, text);
         return file.toString();
+    }
+
+    /** Whether openssl reads the certificate at {@code pem} as one of version 1. */
+    private static boolean ofVersion1(Path pem) throws IOException {
+        Process process = new ProcessBuilder("openssl", "x509", "-in", pem.toString(), "-noout", "-text").redirectErrorStream(true).start();
+        String said = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        try {
+            if (process.waitFor() != 0) {
+                throw new IOException("openssl x509 -in " + pem + ": " + said);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        }
+        return said.contains("Version: 1 (0x0)");
     }
 
     private void openssl(String... arguments) throws IOException {
