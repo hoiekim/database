@@ -1151,6 +1151,13 @@ std::uint64_t move_database(const Client& source, const Client& destination, std
     // A restore that failed stopped the dump too: its reason is the one.
     if (restored) {
         const DbError e = as_error(restored);
+        // Lost on the way, the restore's end may have reached the
+        // destination, which then put the database in place.
+        if (e.code() == ErrorCode::Connection) {
+            throw DbError(e.code(), "database " + quoted + " was not moved: the connection to the destination was lost (" + e.message() +
+                                        "); it takes writes again here; if the destination now has " + quoted +
+                                        " (`database list` there), drop it there");
+        }
         throw DbError(e.code(), "database " + quoted + " was not moved: the destination did not take it: " + e.message());
     }
     if (dumped) {

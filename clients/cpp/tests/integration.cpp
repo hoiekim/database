@@ -22,6 +22,9 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -45,6 +48,10 @@
 #include <openssl/x509v3.h>
 
 #include "../src/tls.hpp"
+#endif
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 using namespace hoie::database;
@@ -1640,6 +1647,170 @@ TEST(a_database_moves_to_another_server_with_everything_it_holds) {
     CODE(AccessDenied, move_database(stays, to.admin(), "stays"));
     stays.insert(Insert::into("users").set("name", "cat"));
     CHECK_EQ(to.admin().admin().list_databases(), std::vector<std::string>{"shop"});
+}
+
+namespace {
+/// A TCP forwarder on a port of its own to a server's: each connection
+/// carries what the client sends until it has carried `limit` bytes to the
+/// server, and is then closed both ways, as a network cut leaves it.
+class Cutter {
+public:
+    Cutter(std::uint16_t onward, std::size_t limit) : onward_(onward), limit_(limit) {
+        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t length = sizeof at;
+        if (listener_ < 0 || ::bind(listener_, reinterpret_cast<sockaddr*>(&at), sizeof at) != 0 || ::listen(listener_, 8) != 0 ||
+            ::getsockname(listener_, reinterpret_cast<sockaddr*>(&at), &length) != 0) {
+            check::fail("cannot listen for a forwarder");
+        }
+        port_ = ntohs(at.sin_port);
+        if (::pipe(stop_) != 0) check::fail("cannot make a forwarder's stop pipe");
+        accepting_ = std::thread([this] {
+            for (;;) {
+                pollfd fds[2] = {{listener_, POLLIN, 0}, {stop_[0], POLLIN, 0}};
+                if (::poll(fds, 2, -1) < 0 || fds[1].revents != 0) return;
+                const int client = ::accept(listener_, nullptr, nullptr);
+                if (client < 0) return;
+                const int server = ::socket(AF_INET, SOCK_STREAM, 0);
+                sockaddr_in to{};
+                to.sin_family = AF_INET;
+                to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                to.sin_port = htons(onward_);
+                if (server < 0 || ::connect(server, reinterpret_cast<sockaddr*>(&to), sizeof to) != 0) {
+                    if (server >= 0) ::close(server);
+                    ::close(client);
+                    continue;
+                }
+#ifdef SO_NOSIGPIPE
+                // Where send has no MSG_NOSIGNAL, a peer gone is an error
+                // here too, not a SIGPIPE.
+                const int no_sigpipe = 1;
+                ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+                ::setsockopt(server, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof no_sigpipe);
+#endif
+                std::lock_guard<std::mutex> lock(mutex_);
+                pairs_.push_back({client, server});
+                carrying_.emplace_back([this, client, server] { carry(client, server); });
+            }
+        });
+    }
+    ~Cutter() {
+        const char stop = 0;
+        (void)!::write(stop_[1], &stop, 1);
+        accepting_.join();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& [client, server] : pairs_) {
+                ::shutdown(client, SHUT_RDWR);
+                ::shutdown(server, SHUT_RDWR);
+            }
+        }
+        for (std::thread& t : carrying_) t.join();
+        for (const auto& [client, server] : pairs_) {
+            ::close(client);
+            ::close(server);
+        }
+        ::close(stop_[0]);
+        ::close(stop_[1]);
+        ::close(listener_);
+    }
+    Cutter(const Cutter&) = delete;
+    Cutter& operator=(const Cutter&) = delete;
+    std::uint16_t port() const { return port_; }
+
+private:
+    static bool send_all(int fd, const char* data, std::size_t size) {
+        while (size > 0) {
+            const ssize_t sent = ::send(fd, data, size, MSG_NOSIGNAL);
+            if (sent <= 0) return false;
+            data += sent;
+            size -= static_cast<std::size_t>(sent);
+        }
+        return true;
+    }
+    void carry(int client, int server) {
+        std::thread back([client, server] {
+            char buf[8192];
+            for (;;) {
+                const ssize_t got = ::recv(server, buf, sizeof buf, 0);
+                if (got <= 0 || !send_all(client, buf, static_cast<std::size_t>(got))) return;
+            }
+        });
+        char buf[8192];
+        std::size_t carried = 0;
+        while (carried < limit_) {
+            const ssize_t got = ::recv(client, buf, sizeof buf, 0);
+            if (got <= 0 || !send_all(server, buf, static_cast<std::size_t>(got))) break;
+            carried += static_cast<std::size_t>(got);
+        }
+        // Both ways closed, as a network cut leaves them.
+        ::shutdown(client, SHUT_RDWR);
+        ::shutdown(server, SHUT_RDWR);
+        back.join();
+    }
+
+    std::uint16_t onward_;
+    std::size_t limit_;
+    int listener_ = -1;
+    int stop_[2] = {-1, -1};
+    std::uint16_t port_ = 0;
+    std::thread accepting_;
+    std::mutex mutex_;
+    std::vector<std::pair<int, int>> pairs_;
+    std::vector<std::thread> carrying_;
+};
+}  // namespace
+
+// R-O15: a connection to the destination lost during the restore. The
+// move cannot tell from here whether the restore's end reached the
+// destination, which then put the database in place, so it says what to
+// look at; this one is cut before the end, and the destination has none.
+TEST(a_move_whose_connection_to_the_destination_is_lost_says_what_to_look_at) {
+    if (harness::embedded()) check::skip(harness::SERVER_ALONE);
+    harness::Server& from = harness::own_server("cut-move-from");
+    harness::need_cluster(from);
+    harness::Server& to = harness::own_server("cut-move-to");
+    Client shop = from.client("shop");
+    shop.create_table(TableDef("events")
+                          .column(ColumnDef("id", Type::Int))
+                          .column(ColumnDef("body", Type::Text).default_(""))
+                          .primary_key({"id"}));
+    const std::string body(4000, 'x');
+    Insert insert = Insert::into("events").columns({"id", "body"});
+    for (std::int64_t id = 0; id < 100; ++id) insert = insert.values({id, body});
+    shop.insert(insert);
+
+    // The destination reached through a forwarder that cuts a connection
+    // once it has carried 64 KiB to the server: part way through the dump
+    // of 400 KB, and long after the greeting.
+    Cutter cutter(to.port(), 64u << 10);
+    Config through = to.config();
+    through.port = cutter.port();
+    Client destination = Client::connect(through);
+
+    DbError lost = CODE(Connection, move_database(from.admin(), destination, "shop"));
+    const std::string start = "database \"shop\" was not moved: the connection to the destination was lost (";
+    const std::string end = "); it takes writes again here; if the destination now has \"shop\" (`database list` there), drop it there";
+    CHECK(lost.message().rfind(start, 0) == 0);
+    CHECK(lost.message().size() >= start.size() + end.size() &&
+          lost.message().compare(lost.message().size() - end.size(), end.size(), end) == 0);
+    // It is here, taking writes once the source has seen the holding
+    // connection close; and cut before its end, the restore kept nothing
+    // there.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
+        try {
+            shop.insert(Insert::into("events").set("id", std::int64_t{100}));
+            break;
+        } catch (const DbError& e) {
+            if (e.code() != ErrorCode::Unavailable || std::chrono::steady_clock::now() > deadline) throw;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK_EQ(shop.query(Query::table("events")).size(), std::size_t{101});
+    CHECK(to.admin().admin().list_databases().empty());
 }
 
 TEST(servers_of_a_cluster_hand_a_database_on) {

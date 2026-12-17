@@ -690,13 +690,19 @@ private:
 /// stands, and dropped from the source only once the destination holds
 /// all of it. So every commit acknowledged before the move is at the
 /// destination after it, and none was acknowledged during it. A move that
-/// fails leaves the database on the source, taking writes again, and
-/// nothing at the destination.
+/// fails, or is cut off, before the destination has been sent the end of
+/// the restore leaves the database on the source, taking writes again,
+/// and nothing at the destination.
 ///
-/// The one outcome that is not one of those two: the connection to the
-/// source is lost while it is asked to drop the database. Whether it did
-/// is then not known here, and the error says so and what to look at. The
-/// copy at the destination is left alone.
+/// The outcomes that are not one of those two come after that. The
+/// connection to the source lost while it is asked to drop the database:
+/// whether it did is then not known here. The connection to the
+/// destination lost once it has been sent the end of the restore: whether
+/// the destination put the database in place is not known here. Either
+/// error says so and what to look at, and nothing is removed. And a move
+/// cut off once the destination has been sent that end (its process or
+/// the source killed) may leave the database on both; the source's then
+/// takes writes again and is the one to keep.
 ///
 /// The source must be a server built with its `cluster` feature (see
 /// `Admin::hold`), and its client must have room for two connections: one

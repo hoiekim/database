@@ -390,8 +390,15 @@ on the connection that holds it, and `release()` or its destruction lets
 it go. `move_database(source, destination, name)` moves a database from
 one server's administrator client to another's with everything it
 holds, its roles included, and returns the bytes it copied; the
-database takes no write from when the move begins, and a move that
-fails leaves it where it was. On a server of a cluster
+database takes no write from when the move begins. A move that fails,
+or is cut off, before the destination has been sent the end of the
+restore leaves it where it was, taking writes again, and nothing at the
+destination. After that, a connection lost to the source as it is asked
+to drop the database, or to the destination once it has been sent that
+end, leaves it not known whether that server did: the error says so and
+what to look at, and nothing is removed. A move cut off then (its
+process or the source killed) may leave the database on both; the
+source's then takes writes again and is the one to keep. On a server of a cluster
 (`docs/OPERATIONS.md`, "A cluster"), `attach(name, force)` asks it to
 have the database and `detach(name)` to let it go to the cluster's
 archive. `hold`, and so `move_database`, need a server built with its
