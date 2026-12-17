@@ -19,7 +19,8 @@ import time
 import unittest
 import uuid
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from unittest import mock
 from urllib.parse import quote
 
 from hoie_database_client import *
@@ -1701,15 +1702,23 @@ class Made:
             f.write(content)
         return self.path(name)
 
-    def key(self, name: str, rsa: bool = False) -> None:
-        """A key of P-256, or of RSA, in ``name.key``."""
-        kind = ["-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"] if rsa else ["-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]
-        self.run("genpkey", *kind, "-out", f"{name}.key")
+    def key(self, name: str, kind: str = "P-256") -> None:
+        """A key in ``name.key``: of the curve ``kind`` (``P-256``,
+        ``P-384``, ``P-521``), of RSA of ``RSA-<bits>``, of RSA-PSS
+        (``RSA-PSS``), of ``ED25519`` or of ``ED448``."""
+        if kind.startswith("P-"):
+            how = ["-algorithm", "EC", "-pkeyopt", f"ec_paramgen_curve:{kind}"]
+        elif kind.startswith("RSA-") and kind != "RSA-PSS":
+            how = ["-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{kind[4:]}"]
+        else:
+            how = ["-algorithm", kind]
+        self.run("genpkey", *how, "-out", f"{name}.key")
 
-    def certificate(self, name: str, subject: str, extensions: str, key: Optional[str] = None, issuer: Optional[str] = None, serial: Optional[int] = None, days: int = 3650) -> None:
+    def certificate(self, name: str, subject: str, extensions: Optional[str], key: Optional[str] = None, issuer: Optional[str] = None, serial: Optional[int] = None, days: int = 3650, signing: Sequence[str] = ()) -> None:
         """``name.pem`` for the key ``key`` (a new one, ``name.key``,
         where none is named), signed by the certificate made as ``issuer``
-        or by its own key."""
+        or by its own key, with the options ``signing`` (a digest, how to
+        pad); of version 1 where ``extensions`` is ``None``."""
         if key is None:
             self.key(name)
             key = name
@@ -1720,17 +1729,23 @@ class Made:
             serial = self.next_serial
             self.next_serial += 1
         self.serials[name] = serial
-        with open(self.path(f"{name}.ext"), "w") as f:
-            f.write(extensions)
+        extended: List[str] = []
+        if extensions is not None:
+            with open(self.path(f"{name}.ext"), "w") as f:
+                f.write(extensions)
+            extended = ["-extfile", f"{name}.ext"]
         self.run("req", "-new", "-key", f"{key}.key", "-subj", subject, "-out", f"{name}.csr")
         signer = ["-signkey", f"{key}.key"] if issuer is None else ["-CA", f"{issuer}.pem", "-CAkey", f"{self.keys[issuer]}.key"]
-        self.run("x509", "-req", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), "-extfile", f"{name}.ext", "-out", f"{name}.pem")
+        self.run("x509", "-req", "-in", f"{name}.csr", *signer, "-set_serial", str(serial), "-days", str(days), *extended, *signing, "-out", f"{name}.pem")
 
     def chain(self, name: str, *certificates: str) -> None:
         """``name.pem``, the certificates in this order, and ``name.key``,
         the first one's key: what a server is started with."""
-        content = b"".join(open(self.path(f"{certificate}.pem"), "rb").read() for certificate in certificates)
-        self.write(f"{name}.pem", content)
+        content = []
+        for certificate in certificates:
+            with open(self.path(f"{certificate}.pem"), "rb") as f:
+                content.append(f.read())
+        self.write(f"{name}.pem", b"".join(content))
         shutil.copy(self.path(f"{certificates[0]}.key"), self.path(f"{name}.key"))
 
     def key_id(self, name: str) -> str:
@@ -1739,6 +1754,27 @@ class Made:
         self.run("req", "-new", "-x509", "-key", f"{self.keys.get(name, name)}.key", "-subj", "/CN=key-id", "-days", "1", "-addext", "subjectKeyIdentifier=hash", "-out", f"{name}-key-id.pem")
         shown = self.run("x509", "-in", f"{name}-key-id.pem", "-noout", "-ext", "subjectKeyIdentifier")
         return shown.splitlines()[-1].strip().replace(":", "")
+
+    def rename_algorithm(self, name: str, issuer: str) -> None:
+        """``name.pem``, which ``issuer`` (of RSA) signed with
+        sha256WithRSAEncryption and its NULL parameters, signed again with
+        the same, its signed part naming the algorithm with no parameters."""
+
+        def element(content: bytes, tag: int = 0x30) -> bytes:
+            size = len(content).to_bytes(2, "big")
+            return bytes([tag, 0x82]) + size + content
+
+        with open(self.path(f"{name}.pem")) as f:
+            der = ssl.PEM_cert_to_DER_cert(f.read())
+        # The certificate's header and the signed part's are four bytes long.
+        signed_part = der[4 : 8 + int.from_bytes(der[6:8], "big")]
+        named = bytes.fromhex("300d06092a864886f70d01010b0500")
+        renamed = element(signed_part[4:].replace(named, bytes.fromhex("300b06092a864886f70d01010b"), 1))
+        self.write(f"{name}.tbs", renamed)
+        self.run("dgst", "-sha256", "-sign", f"{self.keys[issuer]}.key", "-out", f"{name}.sig", f"{name}.tbs")
+        with open(self.path(f"{name}.sig"), "rb") as f:
+            signature = f.read()
+        self.write(f"{name}.pem", ssl.DER_cert_to_PEM_cert(element(renamed + named + element(b"\x00" + signature, 0x03))).encode())
 
     def serial_of(self, name: str) -> int:
         return int(self.serials[name])
@@ -1896,6 +1932,14 @@ class OverTls(unittest.TestCase):
                 else:
                     refused = self.code(ErrorCode.CONNECTION, url)
                     self.assertEqual(refused.message, f"the TLS handshake with the database at localhost:{to.port} failed: certificate verify failed: no authority in {path} issued its certificate")
+        # Nor is one taken that names no key identifiers to tell its
+        # issuer by: its issuer's name is not its own.
+        made = Made(self)
+        made.certificate("root", "/CN=root.test", AUTHORITY)
+        made.certificate("leaf", "/CN=leaf.test", LEAF.replace("subjectKeyIdentifier=hash", "subjectKeyIdentifier=none").replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=none"), issuer="root")
+        to = made.server("leaf")
+        refused = self.code(ErrorCode.CONNECTION, self.url(to, "localhost", "tls_ca=" + quote(made.path("leaf.pem"), safe="")))
+        self.assertEqual(refused.message, f"the TLS handshake with the database at localhost:{to.port} failed: certificate verify failed: no authority in {made.path('leaf.pem')} issued its certificate")
 
     # R-O12: a certificate is for the names and addresses of its subject
     # alternative names, never for its common name, and a wildcard is a
@@ -1939,7 +1983,7 @@ class OverTls(unittest.TestCase):
         made.certificate("self-signed", subject, LEAF)
         for key in ("own", "other"):
             made.key(key)
-        made.key("rsa", rsa=True)
+        made.key("rsa", "RSA-2048")
         made.certificate("other", subject, AUTHORITY, key="other")
         made.certificate("rsa", subject, AUTHORITY, key="rsa")
         own = made.key_id("own")
@@ -1985,7 +2029,7 @@ class OverTls(unittest.TestCase):
         issuer = "/CN=issuer.test"
         made.certificate("authority", issuer, AUTHORITY)
         made.key("stranger")
-        made.key("rsa", rsa=True)
+        made.key("rsa", "RSA-2048")
         made.certificate("leaf", "/CN=leaf.test", LEAF.replace("authorityKeyIdentifier=keyid", "authorityKeyIdentifier=keyid:always,issuer:always"), issuer="authority", serial=3)
         authority_id = made.key_id("authority")
         same_id = AUTHORITY.replace("subjectKeyIdentifier=hash", f"subjectKeyIdentifier={authority_id}")
@@ -2012,6 +2056,10 @@ class OverTls(unittest.TestCase):
             ("for-servers", LEAF + "extendedKeyUsage=serverAuth\n", 3650),
             ("expired", LEAF, -1),
             ("for-clients", LEAF + "extendedKeyUsage=clientAuth\n", 3650),
+            # Server Gated Cryptography's purposes, which OpenSSL takes for
+            # serverAuth, are not it.
+            ("for-ms-sgc", LEAF + "extendedKeyUsage=msSGC\n", 3650),
+            ("for-ns-sgc", LEAF + "extendedKeyUsage=nsSGC\n", 3650),
         ]:
             made.certificate(name, "/CN=self-signed.test", extensions, days=days)
             with self.subTest(certificate=name):
@@ -2021,7 +2069,7 @@ class OverTls(unittest.TestCase):
                     self.connect(url).ping()
                 else:
                     refused = self.code(ErrorCode.CONNECTION, url)
-                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: (certificate has expired|unsuitable certificate purpose)$")
+                    self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: (certificate has expired|unsuitable certificate purpose|certificate verify failed: .* does not name serverAuth)$")
 
     # R-O12: the server's certificate and each intermediate below the
     # authority, where they say what they are for (extendedKeyUsage), must
@@ -2087,6 +2135,94 @@ class OverTls(unittest.TestCase):
                 else:
                     refused = self.code(ErrorCode.CONNECTION, url)
                     self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: permitted subtree violation$")
+
+    # R-O12: each certificate below the authority, and a self-signed one
+    # that is its own, is asked what the server's own client asks of it,
+    # whether the authority is tls_ca's or the system's (tls=on): version 3;
+    # signed with an algorithm it takes, by a key it takes; no critical
+    # extension it does not understand; the server's certificate not an
+    # authority's, each intermediate one, within its pathLenConstraint;
+    # and one that is its own authority constrains no names. Python 3.9
+    # shows the client the server's certificate alone, and takes what only
+    # an intermediate or the issuer's key would show (README).
+    def test_the_chain_is_read_as_the_servers_own_client_reads_it(self) -> None:
+        made = Made(self)
+        for kind in ("P-256", "P-384", "P-521", "RSA-2048", "RSA-1024", "RSA-PSS", "ED25519", "ED448"):
+            made.key(f"root-{kind}", kind)
+            made.certificate(f"root-{kind}", f"/CN=root-{kind}.test", AUTHORITY, key=f"root-{kind}")
+        no_key_ids = LEAF.replace("authorityKeyIdentifier=keyid\n", "")
+        pss = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:"]
+        # Each case: its name; the certificates of the server, the first
+        # made as (subject, extensions, issuer, signing options), each
+        # issued by the one after it, and the last by the authority (None
+        # for a self-signed certificate, its own); whether it is taken;
+        # and whether Python 3.9 sees why not. Where OpenSSL refuses it
+        # too (SHA-1, RSA-1024, an intermediate that is not an authority's
+        # or names another algorithm than it was signed with, a path too
+        # long), the case guards against its taking it. A server's own
+        # certificate of version 1, or with a critical extension the
+        # server's own client does not understand, is not served at all.
+        Shape = Tuple[str, Optional[str], Optional[str], Sequence[str]]
+        cases: List[Tuple[str, List[Shape], bool, bool]] = [
+            ("self-signed", [("/CN=self.test", LEAF, None, ())], True, True),
+            ("self-signed, constraining names", [("/CN=self.test", LEAF + "nameConstraints=critical,permitted;DNS:.example.test\n", None, ())], False, True),
+            ("self-signed with SHA-1", [("/CN=self.test", LEAF, None, ("-sha1",))], False, True),
+            ("self-signed with SHA-224", [("/CN=self.test", LEAF, None, ("-sha224",))], False, True),
+            ("self-signed, an authority's", [("/CN=self.test", LEAF.replace("CA:FALSE", "CA:TRUE"), None, ())], False, True),
+            ("RSA with SHA-256", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha256",))], True, True),
+            ("RSA with SHA-512", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha512",))], True, True),
+            ("RSA with SHA-1", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha1",))], False, True),
+            ("RSA with SHA-224", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha224",))], False, True),
+            ("RSA-PSS, salt as long as the hash", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha256", *pss[:3], pss[3] + "digest"))], True, True),
+            ("RSA-PSS, salt of 20", [("/CN=leaf.test", LEAF, "root-RSA-2048", ("-sha256", *pss[:3], pss[3] + "20"))], False, True),
+            ("ECDSA with SHA-512", [("/CN=leaf.test", LEAF, "root-P-256", ("-sha512",))], False, True),
+            ("P-256 with SHA-384", [("/CN=leaf.test", LEAF, "root-P-256", ("-sha384",))], True, True),
+            ("P-384 with SHA-256", [("/CN=leaf.test", LEAF, "root-P-384", ("-sha256",))], True, True),
+            ("an issuer of P-521", [("/CN=leaf.test", LEAF, "root-P-521", ())], False, False),
+            ("an issuer of RSA-1024", [("/CN=leaf.test", LEAF, "root-RSA-1024", ())], False, False),
+            ("an issuer of an RSA-PSS key", [("/CN=leaf.test", LEAF, "root-RSA-PSS", ())], False, True),
+            ("an issuer of Ed25519", [("/CN=leaf.test", LEAF, "root-ED25519", ())], True, True),
+            ("an issuer of Ed448", [("/CN=leaf.test", LEAF, "root-ED448", ())], False, True),
+            ("the server's, an authority's", [("/CN=leaf.test", LEAF.replace("CA:FALSE", "CA:TRUE"), "root-P-256", ())], False, True),
+            ("critical extensions it understands", [("/CN=leaf.test", "subjectAltName=critical,DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,serverAuth\n", "root-P-256", ())], True, True),
+            ("an intermediate", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-P-256", ())], True, True),
+            ("an intermediate, a critical policy", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY + "certificatePolicies=critical,1.2.3.4\n", "root-P-256", ())], False, False),
+            ("an intermediate naming its algorithm otherwise", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, "root-RSA-2048", ("renamed",))], False, False),
+            ("an intermediate, no basicConstraints", [("/CN=leaf.test", no_key_ids, None, ()), ("/CN=intermediate.test", "keyUsage=critical,keyCertSign\n", "root-P-256", ())], False, False),
+            ("an intermediate of version 1", [("/CN=leaf.test", no_key_ids, None, ()), ("/CN=intermediate.test", None, "root-P-256", ())], False, True),
+            ("pathLenConstraint 0, one below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], True, True),
+            ("pathLenConstraint 0, two below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=below.test", AUTHORITY, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], False, True),
+            ("pathLenConstraint 0, a self-issued one below", [("/CN=leaf.test", LEAF, None, ()), ("/CN=intermediate.test", AUTHORITY, None, ()), ("/CN=intermediate.test", AUTHORITY.replace("CA:TRUE", "CA:TRUE,pathlen:0"), "root-P-256", ())], False, False),
+        ]
+        for n, (case, certificates, taken, seen_on_3_9) in enumerate(cases):
+            if not seen_on_3_9 and sys.version_info < (3, 10):
+                # What OpenSSL makes of it (README).
+                continue
+            names = [f"case{n}-{depth}" for depth in range(len(certificates))]
+            # The authority first, then down to the server's.
+            for depth in reversed(range(len(certificates))):
+                subject, extensions, issuer, signing = certificates[depth]
+                if depth + 1 < len(certificates):
+                    issuer = names[depth + 1]
+                # A certificate whose signed part names its algorithm with
+                # no parameters, signed with them.
+                renamed = tuple(signing) == ("renamed",)
+                made.certificate(names[depth], subject, extensions, issuer=issuer, signing=("-sha256",) if renamed else signing)
+                if renamed and issuer is not None:
+                    made.rename_algorithm(names[depth], issuer)
+            made.chain(f"case{n}", *names)
+            authority = made.path(f"{certificates[-1][2]}.pem" if certificates[-1][2] else f"{names[0]}.pem")
+            to = made.server(f"case{n}")
+            # The system's authorities are those of SSL_CERT_FILE, and
+            # none of SSL_CERT_DIR, which has no index.
+            for how, settings, environment in [("tls_ca", "tls_ca=" + quote(authority, safe=""), {}), ("tls=on", "tls=on", {"SSL_CERT_FILE": authority, "SSL_CERT_DIR": made.dir})]:
+                with self.subTest(case=case, how=how), mock.patch.dict(os.environ, environment):
+                    url = self.url(to, "localhost", settings)
+                    if taken:
+                        self.connect(url).ping()
+                    else:
+                        refused = self.code(ErrorCode.CONNECTION, url)
+                        self.assertRegex(refused.message, f"^the TLS handshake with the database at localhost:{to.port} failed: .")
 
     # R-O12: the signature a certificate of the tls_ca file that OpenSSL
     # takes for self-signed bears is checked, since the server's own may

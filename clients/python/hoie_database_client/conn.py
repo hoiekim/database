@@ -248,41 +248,71 @@ def _oid(der: bytes, element: Tuple[int, int, int]) -> str:
     return ".".join(map(str, numbers))
 
 
-#: The kinds of public key.
-_RSA_KEY, _PSS_KEY, _EC_KEY, _ED25519, _ED448 = "1.2.840.113549.1.1.1", "1.2.840.113549.1.1.10", "1.2.840.10045.2.1", "1.3.101.112", "1.3.101.113"
+def _identifier(content: str) -> bytes:
+    """An AlgorithmIdentifier's DER, of its contents in hexadecimal."""
+    raw = bytes.fromhex(content)
+    return bytes([0x30, len(raw)]) + raw
 
-#: The kinds of public key each signature algorithm is made with, as
-#: OpenSSL tells a certificate's issuer by its key (its
-#: ``check_sig_alg_match``): RSA's with each digest, RSA-PSS, ECDSA's,
-#: Ed25519 and Ed448. A certificate signed with another is taken here for
-#: one its own key did not sign.
-_SIGNED_WITH: Dict[str, Set[str]] = {
-    **{f"1.2.840.113549.1.1.{n}": {_RSA_KEY} for n in (2, 3, 4, 5, 11, 12, 13, 14, 15, 16)},
-    **{f"2.16.840.1.101.3.4.3.{n}": {_RSA_KEY} for n in (13, 14, 15, 16)},
-    _PSS_KEY: {_RSA_KEY, _PSS_KEY},
-    **{oid: {_EC_KEY} for oid in ("1.2.840.10045.4.1", "1.2.840.10045.4.3.1", "1.2.840.10045.4.3.2", "1.2.840.10045.4.3.3", "1.2.840.10045.4.3.4")},
-    **{f"2.16.840.1.101.3.4.3.{n}": {_EC_KEY} for n in (9, 10, 11, 12)},
-    _ED25519: {_ED25519},
-    _ED448: {_ED448},
+
+#: The kinds of public key.
+_RSA_KEY, _EC_KEY, _ED25519 = "1.2.840.113549.1.1.1", "1.2.840.10045.2.1", "1.3.101.112"
+
+#: The signature algorithms the server's own client takes (rustls with
+#: ring), each as its AlgorithmIdentifier's DER, byte for byte as
+#: rustls-pki-types writes them, and the kind of key each is made with:
+#: RSA's with SHA-256, -384 and -512, their parameters NULL or absent;
+#: RSA-PSS with each, its MGF1 of the same hash and a salt as long; ECDSA
+#: with SHA-256 and -384; Ed25519. A certificate signed with another is
+#: refused, and is not taken for one its own key signed.
+_ALGORITHMS: Dict[bytes, str] = {
+    **{_identifier(f"06092a864886f70d0101{n}{null}"): _RSA_KEY for n in ("0b", "0c", "0d") for null in ("0500", "")},
+    **{
+        _identifier(f"06092a864886f70d01010a3034a00f300d0609608648016503040{n}0500a11c301a06092a864886f70d010108300d0609608648016503040{n}0500a2030201{salt}"): _RSA_KEY
+        for n, salt in (("201", "20"), ("202", "30"), ("203", "40"))
+    },
+    **{_identifier(f"06082a8648ce3d04030{n}"): _EC_KEY for n in (2, 3)},
+    _identifier("06032b6570"): _ED25519,
+}
+
+#: The keys whose signatures it verifies, each as its AlgorithmIdentifier's
+#: DER, and how long the key itself is: RSA's of 2048 to 8192 bits (the
+#: length its modulus is checked for), EC's of P-256 and P-384 as
+#: uncompressed points (as long as one), and Ed25519's.
+_KEYS: Dict[bytes, Tuple[int, int]] = {
+    _identifier("06092a864886f70d0101010500"): (2048, 8192),
+    _identifier("06072a8648ce3d020106082a8648ce3d030107"): (65, 65),
+    _identifier("06072a8648ce3d020106052b81040022"): (97, 97),
+    _identifier("06032b6570"): (32, 32),
 }
 
 #: The extensions read, and the purpose a server's certificate is for.
-_SUBJECT_KEY_ID, _KEY_USAGE, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE = "2.5.29.14", "2.5.29.15", "2.5.29.35", "2.5.29.37"
+_SUBJECT_KEY_ID, _KEY_USAGE, _BASIC_CONSTRAINTS, _NAME_CONSTRAINTS, _AUTHORITY_KEY_ID, _EXTENDED_KEY_USAGE = "2.5.29.14", "2.5.29.15", "2.5.29.19", "2.5.29.30", "2.5.29.35", "2.5.29.37"
 _SERVER_AUTH = "1.3.6.1.5.5.7.3.1"
+#: The extensions the server's own client understands, which alone may be
+#: critical: keyUsage, subjectAltName, basicConstraints, nameConstraints,
+#: cRLDistributionPoints, extendedKeyUsage, and the list of signed
+#: certificate timestamps.
+_UNDERSTOOD = {"2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2.5.29.31", "2.5.29.37", "1.3.6.1.4.1.11129.2.4.2"}
 
 
 @dataclass
 class _Certificate:
-    """What of a certificate tells its issuer and what it is for, each
-    name as its DER bytes."""
+    """What of a certificate tells its issuer, what it is for and what the
+    server's own client asks of it, each name as its DER bytes."""
 
+    #: Its version as written: 2 for version 3, 0 for version 1.
+    version: int
     serial: bytes
-    #: The algorithm its issuer signed it with.
-    signed_with: str
+    #: The AlgorithmIdentifier its issuer signed it with, as its DER (the
+    #: one its signed part names, which OpenSSL verifies is the same).
+    signed_with: bytes
     issuer: bytes
     subject: bytes
-    #: The kind of its own public key.
+    #: The kind of its own public key, its AlgorithmIdentifier's DER, and
+    #: the key itself.
     key: str
+    key_algorithm: bytes
+    public_key: bytes
     subject_key: Optional[bytes] = None
     #: The authority key identifier's three parts: the issuer's key
     #: identifier, the first directory name among the issuer's names, and
@@ -294,6 +324,14 @@ class _Certificate:
     key_usage: Optional[bytes] = None
     #: Its extendedKeyUsage's purposes, where it has that extension.
     purposes: Optional[List[str]] = None
+    #: Its basicConstraints: whether it is an authority's, and how many
+    #: authorities may stand below it.
+    authority: bool = False
+    path_length: Optional[int] = None
+    #: Whether it has nameConstraints.
+    constrains_names: bool = False
+    #: The extensions it marks critical.
+    critical: Tuple[str, ...] = ()
 
     @staticmethod
     def read(der: bytes) -> Optional["_Certificate"]:
@@ -301,24 +339,35 @@ class _Certificate:
         twice."""
         try:
             _, certificate, _ = _element(der, 0)
-            _, at, end = _element(der, certificate)  # into tbsCertificate
-            if der[at] == 0xA0:  # the version
-                at = _element(der, at)[2]
+            signed_part = _element(der, certificate)
+            _, at, end = signed_part
+            version = 0
+            if der[at] == 0xA0:
+                field = _element(der, at)
+                version = int.from_bytes(der[_element(der, field[1])[1] : field[2]], "big")
+                at = field[2]
             serial = _element(der, at)
             algorithm = _element(der, serial[2])
             issuer = _element(der, algorithm[2])
             validity = _element(der, issuer[2])
             subject = _element(der, validity[2])
             key = _element(der, subject[2])
+            key_algorithm = _element(der, key[1])
+            public_key = _element(der, key_algorithm[2])
+            signed_with = _element(der, signed_part[2])
             read = _Certificate(
+                version=version,
                 serial=der[serial[1] : serial[2]],
-                signed_with=_oid(der, _element(der, algorithm[1])),
+                signed_with=der[signed_with[0] : signed_with[2]],
                 issuer=der[issuer[0] : issuer[2]],
                 subject=der[subject[0] : subject[2]],
-                key=_oid(der, _element(der, _element(der, key[1])[1])),
+                key=_oid(der, _element(der, key_algorithm[1])),
+                key_algorithm=der[key_algorithm[0] : key_algorithm[2]],
+                public_key=der[public_key[1] + 1 : public_key[2]],  # past the unused bits' count
             )
             at = key[2]
             seen: Set[str] = set()
+            critical: List[str] = []
             while at < end:
                 field = _element(der, at)
                 at = field[2]
@@ -333,7 +382,9 @@ class _Certificate:
                         return None
                     seen.add(oid)
                     value = _element(der, oid_at[2])
-                    if der[value[0]] == 0x01:  # critical
+                    if der[value[0]] == 0x01:  # critical, or said not to be
+                        if der[value[1]]:
+                            critical.append(oid)
                         value = _element(der, value[2])
                     held = _element(der, value[1])  # what the OCTET STRING holds
                     if oid == _SUBJECT_KEY_ID:
@@ -347,6 +398,17 @@ class _Certificate:
                             purpose = _element(der, part)
                             read.purposes.append(_oid(der, purpose))
                             part = purpose[2]
+                    elif oid == _BASIC_CONSTRAINTS:
+                        part = held[1]
+                        if part < held[2] and der[part] == 0x01:  # cA
+                            flag = _element(der, part)
+                            read.authority = der[flag[1]] != 0
+                            part = flag[2]
+                        if part < held[2]:  # pathLenConstraint
+                            length = _element(der, part)
+                            read.path_length = int.from_bytes(der[length[1] : length[2]], "big")
+                    elif oid == _NAME_CONSTRAINTS:
+                        read.constrains_names = True
                     elif oid == _AUTHORITY_KEY_ID:
                         part = held[1]
                         while part < held[2]:
@@ -364,9 +426,27 @@ class _Certificate:
                                     if der[general[0]] == 0xA4:  # a directoryName
                                         inner = _element(der, general[1])
                                         read.authority_name = der[inner[0] : inner[2]]
+            read.critical = tuple(critical)
         except (IndexError, ValueError):
             return None
         return read
+
+    def key_refused(self) -> bool:
+        """Whether its key is one the server's own client verifies no
+        signature with: not RSA of 2048 to 8192 bits, EC of P-256 or P-384
+        as an uncompressed point, or Ed25519."""
+        if self.key_algorithm not in _KEYS:
+            return True
+        least, most = _KEYS[self.key_algorithm]
+        if self.key == _RSA_KEY:
+            try:
+                modulus = _element(self.public_key, _element(self.public_key, 0)[1])
+            except (IndexError, ValueError):
+                return True
+            size = int.from_bytes(self.public_key[modulus[1] : modulus[2]], "big").bit_length()
+        else:
+            size = len(self.public_key)
+        return not least <= size <= most
 
     def signs_certificates(self) -> bool:
         """Whether its keyUsage, if it has one, lets its key sign
@@ -381,10 +461,11 @@ def _self_signed(certificate: _Certificate) -> bool:
     authority key identifier, where it has one, naming it by each part
     that is given, key identifier, serial number and first directory name
     (OpenSSL's ``X509_check_akid``); and signed with an algorithm of its
-    own key's kind (``check_sig_alg_match``). Names are compared byte for
-    byte, which OpenSSL may find equal where these differ: where this
-    holds, so does OpenSSL's test. OpenSSL before 3 asks too that its
-    keyUsage, if any, let it sign certificates."""
+    own key's kind (``check_sig_alg_match``), of those the server's own
+    client takes. Names are compared byte for byte, which OpenSSL may find
+    equal where these differ: where this holds, so does OpenSSL's test.
+    OpenSSL before 1.1.1h asks too that its keyUsage, if any, let it sign
+    certificates."""
     if certificate.issuer != certificate.subject:
         return False
     if certificate.authority_key is not None and certificate.subject_key is not None and certificate.authority_key != certificate.subject_key:
@@ -393,9 +474,9 @@ def _self_signed(certificate: _Certificate) -> bool:
         return False
     if certificate.authority_name is not None and certificate.authority_name != certificate.issuer:
         return False
-    if certificate.key not in _SIGNED_WITH.get(certificate.signed_with, set()):
+    if _ALGORITHMS.get(certificate.signed_with) != certificate.key:
         return False
-    return ssl.OPENSSL_VERSION_INFO >= (3,) or certificate.signs_certificates()
+    return ssl.OPENSSL_VERSION_INFO >= (1, 1, 1, 8) or certificate.signs_certificates()
 
 
 def _verified_chain(secured: ssl.SSLSocket) -> Optional[List[bytes]]:
@@ -440,19 +521,50 @@ def _issued_by_an_anchor(chain: Optional[List[bytes]], leaf: bytes, context: _Au
     return own is not None and _self_signed(own)
 
 
-def _not_for_a_server(chain: List[bytes]) -> Optional[str]:
-    """Why the server's certificate or an intermediate below the authority
-    may not vouch for a server, if one may not: an extendedKeyUsage that
-    does not name serverAuth, where OpenSSL also takes Server Gated
-    Cryptography's purposes in its place. The authority, the last of a
-    chain of more than one, is taken as it is, as the server's own client
+def _refused(chain: List[bytes], anchored: bool) -> Optional[str]:
+    """Why the server's own client would refuse a chain OpenSSL verified,
+    if it would: ``chain`` is the server's certificate, each intermediate
+    and, where ``anchored``, the authority; a certificate alone that is
+    anchored is its own authority. Asked of each certificate below the
+    authority, the server's among them: version 3; signed with an
+    algorithm the server's own client takes (``_ALGORITHMS``); no critical
+    extension it does not understand; an extendedKeyUsage, where there is
+    one, that names serverAuth itself, where OpenSSL also takes Server
+    Gated Cryptography's purposes; the server's certificate not an
+    authority's, and each intermediate one, with no more intermediates
+    below it than its pathLenConstraint allows. Of every certificate, the
+    authority's too, the key is asked to be one the server's own client
+    verifies signatures with; and a certificate that is its own authority
+    may not constrain names, which OpenSSL would not hold it to. The
+    authority is otherwise taken as it is, as the server's own client
     takes it."""
-    for depth, der in enumerate(chain[: max(1, len(chain) - 1)]):
+    below = chain[:-1] if anchored and len(chain) > 1 else chain
+    for depth, der in enumerate(chain):
         certificate = _Certificate.read(der)
         if certificate is None:
             return f"its certificate at depth {depth} cannot be read"
+        at = f"the certificate at depth {depth}"
+        if certificate.key_refused():
+            return f"{at} has a key the server's own client does not verify with"
+        if depth >= len(below):
+            continue
+        if certificate.version != 2:
+            return f"{at} is not of version 3"
+        if certificate.signed_with not in _ALGORITHMS:
+            return f"{at} is signed with an algorithm the server's own client does not take"
+        unknown = [oid for oid in certificate.critical if oid not in _UNDERSTOOD]
+        if unknown:
+            return f"{at} has a critical extension the server's own client does not understand: {unknown[0]}"
         if certificate.purposes is not None and _SERVER_AUTH not in certificate.purposes:
-            return f"the certificate at depth {depth} is not for a TLS server: its extendedKeyUsage does not name serverAuth"
+            return f"{at} is not for a TLS server: its extendedKeyUsage does not name serverAuth"
+        if depth == 0 and certificate.authority:
+            return f"{at}, the server's own, is an authority's (CA:TRUE)"
+        if depth > 0 and not certificate.authority:
+            return f"{at} is not an authority's (no basicConstraints CA:TRUE)"
+        if depth > 0 and certificate.path_length is not None and depth - 1 > certificate.path_length:
+            return f"{at} has more authorities below it than its pathLenConstraint allows"
+        if anchored and len(chain) == 1 and certificate.constrains_names:
+            return f"{at} is its own authority and constrains names (nameConstraints), which are not checked against it"
     return None
 
 
@@ -657,8 +769,13 @@ def _secure(sock: socket.socket, context: ssl.SSLContext, name: str, where: str)
         if not _issued_by_an_anchor(chain, leaf, context):
             secured.close()
             raise failed(f"certificate verify failed: no authority {'in ' + context.path if context.path else 'of this system'} issued its certificate")
-        # Python 3.9 shows the server's certificate alone.
-        why = _not_for_a_server(chain if chain is not None else [leaf])
+        if chain is None:
+            # Python 3.9 shows the server's certificate alone, which is
+            # its own authority where it signed itself.
+            own = _Certificate.read(leaf)
+            why = _refused([leaf], own is not None and _self_signed(own))
+        else:
+            why = _refused(chain, True)
         if why is not None:
             secured.close()
             raise failed(f"certificate verify failed: {why}")

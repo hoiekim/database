@@ -251,19 +251,41 @@ well as a root's, but not the server's own certificate unless it signed
 itself: named as its own issuer, with an authority key identifier, where
 it has one, whose key identifier, serial number and issuer's name, each
 where given, are its own, signed with an algorithm of its own key's
-kind, and by its own key (with OpenSSL before 3, also with a keyUsage,
-where it has one, that lets it sign certificates). On Python 3.9, which
-shows no verified chain, a file holding the server's own certificate is
-refused unless that certificate signed itself, also beside the authority
-that issued it, which the server's own client takes. A self-signed
-certificate of the file is asked its dates and what it is for as any
-other is. Where the server's certificate or an intermediate below the
-authority says what it is for (extendedKeyUsage), it must say
-`serverAuth`; Python 3.9 shows the client the server's certificate
-alone, and takes an intermediate for Server Gated Cryptography alone,
-as OpenSSL does. An authority's name constraints bind the certificates
-below it, those of the file's own authority as well. Only
-the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it
+kind, and by its own key (with OpenSSL before 1.1.1h, also with a
+keyUsage, where it has one, that lets it sign certificates). On Python
+3.9, which shows no verified chain, a file holding the server's own
+certificate is refused unless that certificate signed itself, also
+beside the authority that issued it, which the server's own client
+takes. A self-signed certificate of the file is asked its dates and what
+it is for as any other is, and is refused where it constrains names
+(nameConstraints), which OpenSSL does not hold it to. An authority's name
+constraints bind the certificates below it, those of the file's own
+authority as well. Whether the authority is the file's or the system's,
+each certificate below it, the server's among them (and a self-signed
+one that is its own authority):
+
+- where it says what it is for (extendedKeyUsage), must say `serverAuth`
+  itself, Server Gated Cryptography's purposes, which OpenSSL takes in
+  its place, not being it;
+- must be signed with RSA (PKCS #1, or PSS with its salt as long as its
+  hash) with SHA-256, -384 or -512, ECDSA with SHA-256 or -384, or
+  Ed25519, and each key of the chain, the authority's too, must be RSA
+  of 2048 to 8192 bits, EC of P-256 or P-384, or Ed25519;
+- must be of version 3, the server's not an authority's (CA:TRUE) and
+  each intermediate one, with no more intermediates below it than its
+  pathLenConstraint allows;
+- may mark critical no extension but keyUsage, subjectAltName,
+  basicConstraints, nameConstraints, cRLDistributionPoints,
+  extendedKeyUsage and the signed certificate timestamps.
+
+Python 3.9 shows the client the server's certificate alone, and asks
+these of it alone: of an intermediate, and of the key that signed the
+server's certificate, it takes what OpenSSL takes (an intermediate for
+Server Gated Cryptography alone, or with a critical certificatePolicies,
+or under a pathLenConstraint that OpenSSL does not count it against, an
+issuer's key of P-521).
+
+Only the `CERTIFICATE` blocks of a `tls_ca` or `tls_cert` file are read, so it
 may hold a private key or other text beside them; a file that cannot be
 read, or holds no certificate, raises `CONNECTION` before anything is
 sent, as does an empty name (`Tls(name="")`, or an empty host with no
