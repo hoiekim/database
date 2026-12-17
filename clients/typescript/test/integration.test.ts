@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { X509Certificate, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -14,7 +14,7 @@ import { createServer as createTlsServer } from "node:tls";
 import { promisify } from "node:util";
 
 import { Conn } from "../src/conn.js";
-import { dial } from "../src/socket.js";
+import { dial, unlike } from "../src/socket.js";
 import {
   Batch,
   Bound,
@@ -63,7 +63,7 @@ import {
   type Transaction,
   type ast,
 } from "../src/index.js";
-import { AUTHORITY, Certificates, SERVER, noOpenssl, type Made } from "./certificates.js";
+import { AUTHORITY, Certificates, Factored, SERVER, noOpenssl, type Made } from "./certificates.js";
 import { EMBEDDED, PASSWORD, Server, binary, fixture } from "./server.js";
 import { ordersByTag } from "./summary.js";
 
@@ -1818,6 +1818,33 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     }
   });
 
+  // 13. A key webpki distrusts (one of eMudhra's G3 authorities', which
+  // nobody here holds) refuses the chain wherever it is, the authority
+  // included.
+  test("a chain with a key webpki distrusts is refused", { skip: noOpenssl() }, () => {
+    const made = new Certificates();
+    try {
+      made.make("root", { subject: "/CN=Root", extensions: AUTHORITY });
+      made.make("ca", { subject: "/CN=Intermediate", extensions: AUTHORITY, by: "root" });
+      made.make("leaf", { subject: "/CN=leaf", extensions: SERVER, by: "ca" });
+      const names = ["leaf", "ca", "root"];
+      const chain = (): X509Certificate[] => names.map((name) => new X509Certificate(readFileSync(made.path(`${name}.pem`))));
+      assert.equal(unlike(chain()), undefined);
+      const distrusted = Buffer.from(
+        "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d44f91e15606b63ccedab468",
+        "hex",
+      );
+      for (const [at, name] of names.entries()) {
+        const original = readFileSync(made.path(`${name}.pem`));
+        made.withKey(name, names[at + 1] ?? name, distrusted);
+        assert.match(unlike(chain()) ?? "taken", /has a key webpki distrusts$/, name);
+        writeFileSync(made.path(`${name}.pem`), original);
+      }
+    } finally {
+      made.remove();
+    }
+  });
+
   // R-O12, rule 17(d): a chain is verified as the Rust client (webpki)
   // verifies it, against certificates made here: the server's own
   // certificate is no authority unless it signed itself, and is still
@@ -1996,6 +2023,17 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
       made.make("huge-root", { subject: "/CN=Huge root", extensions: AUTHORITY, keyType: RSA(8200) });
       made.make("compressed-root", { subject: "/CN=Compressed root", extensions: AUTHORITY, point: "compressed" });
       const exponent = (e: number): string[] => [...RSA(2048), "-pkeyopt", `rsa_keygen_pubexp:${e}`];
+      // An intermediate whose key is `key` (signed again by the root), on a
+      // modulus whose primes are known, the server's certificate signed for
+      // that key by hand.
+      const factored = new Factored(65537n * 32769n);
+      const keyed = (name: string, e: bigint, written?: string): Row => {
+        below(name, { ca: { keyType: RSA(2048) } });
+        // An even exponent signs only what has a square root: made again until it has.
+        while (!made.signedBy(name, (encoded) => factored.sign(encoded, e))) made.make(name, { subject: `/CN=${name}`, extensions: SERVER, by: `${name}-ca` });
+        made.withKey(`${name}-ca`, "root", factored.key(e, written));
+        return { served: made.bundle(`${name}-served`, name, `${name}-ca`), authority: "root" };
+      };
       made.make("deep-ca", { subject: "/CN=Deep top", extensions: [...AUTHORITY, "basicConstraints=critical,CA:TRUE,pathlen:0"], by: "root" });
       made.make("deep-ca2", { subject: "/CN=Deep below", extensions: AUTHORITY, by: "deep-ca" });
       made.make("deep", { subject: "/CN=deep", extensions: SERVER, by: "deep-ca2" });
@@ -2060,6 +2098,11 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
         ["under-exponent-3", below("under-exponent-3", { ca: { keyType: exponent(3) } }), true],
         ["under-exponent-largest", below("under-exponent-largest", { ca: { keyType: exponent(2 ** 33 - 1) } }), true],
         ["under-exponent-too-large", below("under-exponent-too-large", { ca: { keyType: exponent(2 ** 33 + 1) } }), false],
+        ["under-exponent-signed-by-hand", keyed("under-exponent-signed-by-hand", 65537n), true],
+        ["under-exponent-1", keyed("under-exponent-1", 1n), false],
+        ["under-exponent-even", keyed("under-exponent-even", 65538n), false],
+        // 14. The same exponent with a needless leading zero.
+        ["under-exponent-padded", keyed("under-exponent-padded", 65537n, "00010001"), false],
         // The authority's signature, version and extensions are its own.
         ["below-sha1-root", below("below-sha1-root", { root: "sha1-root" }), true],
         ["below-version-1-root", below("below-version-1-root", { root: "version-1-root" }), true],

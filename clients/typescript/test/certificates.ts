@@ -2,7 +2,7 @@
 // verification the fixtures of `protocol/fixtures/tls` do not hold.
 
 import { execFileSync } from "node:child_process";
-import { X509Certificate, createPrivateKey, sign } from "node:crypto";
+import { X509Certificate, createHash, createPrivateKey, generatePrimeSync, sign } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -100,12 +100,37 @@ export class Certificates {
     });
   }
 
+  /** Signs `<name>.pem` again with the key of `by` and SHA-256, its key `key` (a whole DER subjectPublicKeyInfo). */
+  withKey(name: string, by: string, key: Buffer): void {
+    const own = new X509Certificate(readFileSync(this.path(`${name}.pem`))).publicKey.export({ type: "spki", format: "der" });
+    this.resign(name, by, (signed) => {
+      const at = signed.indexOf(own);
+      return Buffer.concat([signed.subarray(0, at), key, signed.subarray(at + own.length)]);
+    });
+  }
+
   /**
-   * Signs `<name>.pem` again with the key of `by` and SHA-256, what is
-   * signed changed by `edit` (given its content), and its signature's
-   * algorithm `algorithm` where given.
+   * Signs `<name>.pem` again, as signed with RSA and SHA-256, by `signer`:
+   * given what PKCS#1 v1.5 makes of the hash, the signature, or nothing
+   * where it can make none. Returns whether it made one.
    */
-  private resign(name: string, by: string, edit: (signed: Buffer) => Buffer, algorithm?: Buffer): void {
+  signedBy(name: string, signer: (encoded: bigint) => bigint | undefined): boolean {
+    let signed = true;
+    this.resign(name, "", (tbs) => tbs, undefined, (tbs) => {
+      const hash = Buffer.concat([Buffer.from("3031300d060960864801650304020105000420", "hex"), createHash("sha256").update(tbs).digest()]);
+      const signature = signer(BigInt(`0x0001${"ff".repeat(256 - 3 - hash.length)}00${hash.toString("hex")}`));
+      signed = signature !== undefined;
+      return Buffer.from((signature ?? 0n).toString(16).padStart(512, "0"), "hex");
+    });
+    return signed;
+  }
+
+  /**
+   * Signs `<name>.pem` again with the key of `by` and SHA-256 (or by
+   * `signer`), what is signed changed by `edit` (given its content), and
+   * its signature's algorithm `algorithm` where given.
+   */
+  private resign(name: string, by: string, edit: (signed: Buffer) => Buffer, algorithm?: Buffer, signer?: (tbs: Buffer) => Buffer): void {
     const der = new X509Certificate(readFileSync(this.path(`${name}.pem`))).raw;
     /** Where the content of the element at `at` begins, and where it ends. */
     const element = (at: number): [number, number] => {
@@ -120,7 +145,7 @@ export class Certificates {
     };
     const [content, end] = element(element(0)[0]);
     const tbs = wrap(0x30, edit(der.subarray(content, end)));
-    const signature = sign("sha256", tbs, createPrivateKey(readFileSync(this.path(`${this.keyOf(by)}.key`))));
+    const signature = signer?.(tbs) ?? sign("sha256", tbs, createPrivateKey(readFileSync(this.path(`${this.keyOf(by)}.key`))));
     const certificate = wrap(0x30, Buffer.concat([tbs, algorithm ?? der.subarray(end, element(end)[1]), wrap(0x03, Buffer.concat([Buffer.from([0]), signature]))]));
     writeFileSync(this.path(`${name}.pem`), `-----BEGIN CERTIFICATE-----\n${certificate.toString("base64").match(/.{1,64}/g)!.join("\n")}\n-----END CERTIFICATE-----\n`);
   }
@@ -143,4 +168,83 @@ export class Certificates {
   remove(): void {
     rmSync(this.dir, { recursive: true, force: true });
   }
+}
+
+/** `base` to the power `exponent`, modulo `modulus`. */
+function power(base: bigint, exponent: bigint, modulus: bigint): bigint {
+  let result = 1n;
+  for (base %= modulus; exponent > 0n; exponent >>= 1n, base = (base * base) % modulus) if (exponent & 1n) result = (result * base) % modulus;
+  return result;
+}
+
+/** A DER INTEGER of `value`'s content as written (`written`, in hex) or as DER writes it. */
+function integer(value: bigint, written?: string): string {
+  let hex = value.toString(16);
+  if (hex.length % 2) hex = `0${hex}`;
+  if (parseInt(hex.slice(0, 2), 16) >= 0x80) hex = `00${hex}`;
+  return der("02", written ?? hex);
+}
+
+function der(tag: string, hex: string): string {
+  const length = hex.length / 2;
+  const bytes = length < 0x80 ? [length] : length < 0x100 ? [0x81, length] : [0x82, length >> 8, length & 0xff];
+  return `${tag}${Buffer.from(bytes).toString("hex")}${hex}`;
+}
+
+/**
+ * An RSA modulus of 2048 bits whose two primes are known, each 3 modulo
+ * 4 and sharing no factor with `odd` less one, so that keys of any odd
+ * exponent dividing `odd`, or twice one, can sign: keys OpenSSL makes
+ * none of.
+ */
+export class Factored {
+  readonly primes: [bigint, bigint];
+  readonly modulus: bigint;
+  constructor(odd: bigint) {
+    const prime = (): bigint => {
+      for (;;) {
+        const p = generatePrimeSync(1024, { bigint: true, add: 4n, rem: 3n });
+        if (inverse(odd, p - 1n) !== undefined) return p;
+      }
+    };
+    do this.primes = [prime(), prime()];
+    while ((this.modulus = this.primes[0] * this.primes[1]) < 1n << 2047n);
+  }
+
+  /** Its subjectPublicKeyInfo with exponent `exponent`, written as `written` (the INTEGER's content, in hex) where given. */
+  key(exponent: bigint, written?: string): Buffer {
+    const rsa = der("30", integer(this.modulus) + integer(exponent, written));
+    return Buffer.from(der("30", `300d06092a864886f70d0101010500${der("03", `00${rsa}`)}`), "hex");
+  }
+
+  /**
+   * The signature of `encoded` for `exponent`: by each prime, its root
+   * of the exponent's odd part, then its square root where the exponent is
+   * even and there is one, joined; nothing where there is none.
+   */
+  sign(encoded: bigint, exponent: bigint): bigint | undefined {
+    const squared = exponent % 2n === 0n;
+    const roots: bigint[] = [];
+    for (const p of this.primes) {
+      let root = power(encoded, inverse(squared ? exponent / 2n : exponent, p - 1n)!, p);
+      if (squared) {
+        if (power(root, (p - 1n) / 2n, p) !== 1n) return undefined;
+        root = power(root, (p + 1n) / 4n, p);
+      }
+      roots.push(root);
+    }
+    const [p, q] = this.primes;
+    const [rp, rq] = roots as [bigint, bigint];
+    return (rq + q * (((rp - rq) * inverse(q, p)!) % p + p)) % this.modulus;
+  }
+}
+
+/** The inverse of `value` modulo `modulus`, or nothing where the two share a factor. */
+function inverse(value: bigint, modulus: bigint): bigint | undefined {
+  let [a, b, x, y] = [value % modulus, modulus, 1n, 0n];
+  while (b !== 0n) {
+    const quotient = a / b;
+    [a, b, x, y] = [b, a - quotient * b, y, x - quotient * y];
+  }
+  return a === 1n ? ((x % modulus) + modulus) % modulus : undefined;
 }

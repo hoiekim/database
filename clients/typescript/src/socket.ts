@@ -5,7 +5,7 @@
 // sockets and a client there connects only to a database held in its own
 // page (a `Connector`).
 
-import { X509Certificate } from "node:crypto";
+import { X509Certificate, createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import * as net from "node:net";
 import * as tls from "node:tls";
@@ -149,6 +149,8 @@ interface Read {
   algorithm: string;
   issuer: Buffer;
   subject: Buffer;
+  /** Its subjectPublicKeyInfo, whole. */
+  spki: Buffer;
   /** Its public key's bits, as its subjectPublicKeyInfo holds them. */
   key: Buffer;
   /** Its extensions by object identifier: whether each is critical, and where its value's content begins in `der`. */
@@ -188,6 +190,7 @@ function read(certificate: X509Certificate): Read {
     algorithm: der.subarray(algorithm.content, algorithm.end).toString("hex"),
     issuer: der.subarray(issuer, element(der, issuer).end),
     subject: der.subarray(subject, element(der, subject).end),
+    spki: der.subarray(publicKey, element(der, publicKey).end),
     key: der.subarray(bits.content + 1, bits.end),
     extensions,
     authority: cA !== undefined && der[cA] === 0x01 && der[element(der, cA).content] !== 0,
@@ -229,20 +232,42 @@ const CRITICAL = new Set(["2.5.29.15", "2.5.29.17", "2.5.29.19", "2.5.29.30", "2
 
 const SERVING = "1.3.6.1.5.5.7.3.1";
 
+/**
+ * The SHA-256 of each subjectPublicKeyInfo webpki distrusts wherever it is
+ * in a path, the authority's included: those of eMudhra's G3 TLS and code
+ * signing authorities (webpki's DISTRUSTED_SPKIS).
+ */
+const DISTRUSTED = new Set([
+  "ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105",
+  "49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f",
+  "e0254c7fcdc265e2f0f8a428dabb75ab4ae039b4872d62f5ee57f0877d5a8a41",
+  "5c0660a2b164910d8ff589c18e14552e9e0ec237dcefe2cb736d41a4811f81a0",
+  "ec4ffa1ad0ac88081314b7aaffef6a91f97cd57291bb5ba686c5415f5eb4f6b6",
+  "92c063d67e8f14db71d288e11266ffdaf69cbf115f7bab14f3bc2f68d25e0e30",
+  "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b",
+  "63ecefee431d49523bc1136c4e72d0206a477086caf606cd5cf025686c109cf8",
+]);
+
 /** The most certificates webpki takes between the server's and the authority. */
 const INTERMEDIATES = 6;
 
 /**
  * Why a key cannot verify a signature as the Rust client (webpki, with
  * ring) verifies it, or nothing if it can: RSA of 2048 to 8192 bits with
- * an odd exponent of 3 to 2^33-1, EC on P-256 or P-384 with its point
- * uncompressed, or Ed25519.
+ * an odd exponent of 3 to 2^33-1, both written as DER writes a
+ * non-negative integer (no needless leading zero, never negative), EC on
+ * P-256 or P-384 with its point uncompressed, or Ed25519.
  */
 function unusable(certificate: X509Certificate, key: Buffer): string | undefined {
   const type = certificate.publicKey.asymmetricKeyType;
   const details = certificate.publicKey.asymmetricKeyDetails ?? {};
   if (type === "rsa" && details.modulusLength! >= 2048 && details.modulusLength! <= 8192) {
     const exponent = details.publicExponent!;
+    const unwritten = within(key, 0).some((at) => {
+      const { content, end } = element(key, at);
+      return end === content || key[content]! >= 0x80 || (key[content] === 0 && end - content > 1 && key[content + 1]! < 0x80);
+    });
+    if (unwritten) return "an RSA key whose modulus or exponent is not written as DER writes a non-negative integer";
     return exponent % 2n === 1n && exponent >= 3n && exponent < 2n ** 33n ? undefined : `an RSA key of exponent ${exponent}, where only an odd one of 3 to 2^33-1 is`;
   }
   if (type === "ec" && (details.namedCurve === "prime256v1" || details.namedCurve === "secp384r1")) {
@@ -266,19 +291,21 @@ function unusable(certificate: X509Certificate, key: Buffer): string | undefined
  * key, where it names them (neither any use nor Server Gated Cryptography
  * stands for it); the server's own not an authority's by its
  * basicConstraints, whatever the uses of its key. Every key of the path,
- * the authority's too, is one webpki verifies with. The authority is not
+ * the authority's too, is one webpki verifies with, and none one it
+ * distrusts (`DISTRUSTED`). The authority is not
  * asked its own extensions, unless it is the server's own: webpki holds
  * that one to the names it constrains, which nothing here would, so it
  * is refused if it constrains any.
  */
-function unlike(path: X509Certificate[]): string | undefined {
+export function unlike(path: X509Certificate[]): string | undefined {
   const anchor = path.length - 1;
   if (anchor - 1 > INTERMEDIATES) return `the server's chain has ${anchor - 1} certificates between its own and the authority, where at most ${INTERMEDIATES} are taken`;
   for (const [at, certificate] of path.entries()) {
     const which = at === 0 ? "the server's certificate" : `the certificate of ${certificate.subject.split("\n").join(", ")} in the server's chain`;
-    const { der, version, algorithm, key, extensions, authority } = read(certificate);
+    const { der, version, algorithm, spki, key, extensions, authority } = read(certificate);
     const unfit = unusable(certificate, key);
     if (unfit !== undefined) return `${which} has ${unfit}`;
+    if (DISTRUSTED.has(createHash("sha256").update(spki).digest("hex"))) return `${which} has a key webpki distrusts`;
     if (at === anchor && at > 0) break;
     if (version !== 3) return `${which} is of version ${version}, where only version 3 is taken`;
     if (!SIGNED_WITH.has(algorithm)) return `${which} is signed with an algorithm the client does not verify`;

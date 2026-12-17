@@ -291,8 +291,10 @@ basicConstraints, whatever the uses of its key, and every one above it
 is one, within the path length it allows, and at most six of them stand
 between the server's own and the authority. The authority itself is
 asked only its key: every key of the chain, the authority's included,
-is RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, EC on
-P-256 or P-384 with its point uncompressed, or Ed25519.
+is RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, both
+written as DER writes them (no needless leading zero), EC on P-256 or
+P-384 with its point uncompressed, or Ed25519, and none is one of the
+eMudhra keys webpki distrusts.
 The names an authority or an intermediate is constrained to are kept;
 the server's own certificate that is its own authority and constrains
 names is refused, since Node would not hold it to them. The name
