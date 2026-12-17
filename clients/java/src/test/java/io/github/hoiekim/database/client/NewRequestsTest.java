@@ -756,6 +756,18 @@ class NewRequestsTest {
                 move(new Move(dumped, frames(error(ErrorCode.IO)), frames(ok())), source, destination));
         assertEquals(List.of(HOLD, DUMP), source, "the source keeps it");
 
+        // Its end sent and no answer: whether the destination put it in
+        // place is not known, and nothing is dropped on either side.
+        source.clear();
+        destination.clear();
+        String cut = move(new Move(dumped, null, frames(ok())), source, destination);
+        assertTrue(cut.startsWith("CONNECTION: database \"shop\" was not moved: the connection to the destination was lost ("),
+                cut);
+        assertTrue(cut.endsWith("); it takes writes again here; if the destination now has \"shop\" (`database list` there), "
+                + "drop it there"), cut);
+        assertEquals(List.of(HOLD, DUMP), source, "the source keeps it");
+        assertEquals(END, destination.get(destination.size() - 1), "what the destination has is left alone");
+
         source.clear();
         destination.clear();
         assertEquals("IO: database \"shop\" was not moved: the source did not give it whole: as the test says",

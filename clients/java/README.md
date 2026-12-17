@@ -406,10 +406,15 @@ A server built with the cluster feature holds and moves databases:
   server to another: held, copied, and dropped from the source once the
   destination has all of it. Both are clients with each server's
   administrator's password, and the source's pool needs two
-  connections. A move that fails leaves the database on the source,
-  taking writes again, and nothing at the destination; the one other
-  outcome, a connection to the source lost while it drops the database,
-  throws an error that says what to look at.
+  connections. A move that fails, or is cut off, before the destination
+  has been sent the end of the restore leaves the database on the
+  source, taking writes again, and nothing at the destination. After
+  that, a connection to the source lost while it drops the database, or
+  to the destination once it has been sent the end of the restore,
+  throws an error that says what is not known and what to look at, and
+  nothing is removed; a move cut off there (the process or the source
+  killed) may leave the database on both, and the source's, which takes
+  writes again, is the one to keep.
 - On a server of a cluster, `detach("shop")` lets a database go to the
   cluster's archive, and `attach("shop", force)` asks for it; `force`
   takes it from a server that is gone for good, at the price of what it

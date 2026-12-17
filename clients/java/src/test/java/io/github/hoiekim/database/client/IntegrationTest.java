@@ -25,9 +25,14 @@ import io.github.hoiekim.database.client.Ast.TableSpec;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -2613,6 +2618,108 @@ class IntegrationTest {
             again.insert(Insert.into("events").set("id", 9));
             code(ErrorCode.NOT_FOUND, () -> Client.moveDatabase(source, destination, "nothing"));
             assertEquals(List.of(1L, 2L, 3L, 4L), ids(moved));
+        }
+
+        /**
+         * A connection to the destination lost during the restore. The move
+         * cannot tell from here whether the restore's end reached the
+         * destination, which then put the database in place, so it says what
+         * to look at; this one is cut before the end, and the destination has
+         * none.
+         */
+        @Test
+        void aMoveWhoseConnectionToTheDestinationIsLostSaysWhatToLookAt() throws IOException {
+            TestServer from = own(Map.of());
+            TestServer to = own(Map.of());
+            Client shop = later(from.client("shop"));
+            shop.createTable(events().column(new ColumnDef("body", Type.TEXT).defaultValue("")));
+            String body = "x".repeat(4000);
+            Insert insert = Insert.into("events").columns(List.of("id", "body"));
+            for (int id = 0; id < 100; id++) {
+                insert = insert.values(List.of(id, body));
+            }
+            shop.insert(insert);
+
+            // The destination reached through a forwarder that cuts a
+            // connection once it has carried 64 KiB to the server: part way
+            // through the dump of 400 KB, and long after the greeting.
+            ServerSocket listener = later(new ServerSocket(0, 50, InetAddress.getLoopbackAddress()));
+            Thread accepting = new Thread(() -> {
+                while (true) {
+                    Socket client;
+                    try {
+                        client = listener.accept();
+                    } catch (IOException e) {
+                        return; // Closed with the test.
+                    }
+                    Thread forwarding = new Thread(() -> forwardCutting(client, to.port, 64 << 10), "forwarder");
+                    forwarding.setDaemon(true);
+                    forwarding.start();
+                }
+            }, "forwarder-accept");
+            accepting.setDaemon(true);
+            accepting.start();
+            Client source = later(Client.connect(from.config("").withPoolSize(2)));
+            Client destination = later(Client.connect(to.config("").withPort(listener.getLocalPort())));
+
+            DbException lost = code(ErrorCode.CONNECTION, () -> Client.moveDatabase(source, destination, "shop"));
+            assertTrue(lost.message().startsWith("database \"shop\" was not moved: the connection to the destination was lost ("),
+                    lost::message);
+            assertTrue(lost.message().endsWith("); it takes writes again here; if the destination now has \"shop\" "
+                    + "(`database list` there), drop it there"), lost::message);
+            // It is here, taking writes once the source has seen the holding
+            // connection close; and cut before its end, the restore kept
+            // nothing there.
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (true) {
+                try {
+                    shop.insert(Insert.into("events").set("id", 100));
+                    break;
+                } catch (DbException e) {
+                    assertTrue(e.code() == ErrorCode.UNAVAILABLE && System.nanoTime() < deadline, e::toString);
+                }
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+            assertEquals(101, ids(shop).size());
+            assertTrue(admin(to).listDatabases().isEmpty(), () -> admin(to).listDatabases().toString());
+        }
+
+        /**
+         * Carries {@code client}'s bytes to the server on {@code port} until
+         * it has carried {@code limit} of them, and the server's back all
+         * the while; then closes both ways, as a network cut leaves them.
+         */
+        void forwardCutting(Socket client, int port, int limit) {
+            try (client; Socket server = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                Thread back = new Thread(() -> {
+                    try {
+                        server.getInputStream().transferTo(client.getOutputStream());
+                    } catch (IOException e) {
+                        // Cut, as the test means it to be.
+                    }
+                }, "forwarder-back");
+                back.setDaemon(true);
+                back.start();
+                InputStream in = client.getInputStream();
+                OutputStream out = server.getOutputStream();
+                byte[] buf = new byte[8192];
+                int carried = 0;
+                while (carried < limit) {
+                    int n = in.read(buf);
+                    if (n < 0) {
+                        break;
+                    }
+                    out.write(buf, 0, n);
+                    carried += n;
+                }
+            } catch (IOException e) {
+                // Either side gone: the connection ends here.
+            }
         }
 
         @Test
