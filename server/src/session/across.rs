@@ -592,12 +592,13 @@ impl Session {
         }
         // A savepoint named that is not there, and a statement to be
         // sent again whole, leave the transaction as it was, as they
-        // do on one database. Anything else that fails is a statement
-        // of the transaction that failed.
+        // do on one database; and so does any statement of one that
+        // only reads, which has nothing to commit. Anything else that
+        // fails is a statement of the transaction that failed.
         let fails = !matches!(request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Describe | Request::Ping);
         let answer = Box::pin(self.spanning_statement(request)).await;
         if let (true, Err(e), Some(spanning)) = (fails, &answer, self.spanning.as_mut()) {
-            spanning.failed |= e.code != ErrorCode::NotPrepared;
+            spanning.failed |= spanning.kind != TxnKind::Read && e.code != ErrorCode::NotPrepared;
         }
         answer
     }

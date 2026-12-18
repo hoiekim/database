@@ -235,7 +235,8 @@ impl Across {
             return answer;
         }
         let answer = self.statement(request).await;
-        self.failed |= answer.is_err();
+        // One that only reads has nothing to commit, and goes on.
+        self.failed |= self.kind != TxnKind::Read && answer.is_err();
         answer
     }
 
