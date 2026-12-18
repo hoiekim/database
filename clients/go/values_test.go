@@ -5,6 +5,14 @@ package database
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"math"
 	"math/big"
@@ -276,7 +284,7 @@ func TestJSONIsWrittenCompactlyAndReadAsItsText(t *testing.T) {
 func TestTextMustBeUTF8(t *testing.T) {
 	refusedValue(t, "a\xffb")
 	refusedValue(t, []any{"ok", "\xed\xa0\x80"})
-	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Spec()), 0); err == nil {
+	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Spec()), 0, nil); err == nil {
 		t.Error("a table name that is not UTF-8 was written")
 	}
 }
@@ -310,8 +318,19 @@ func TestReadsAURL(t *testing.T) {
 	if err != nil || c.Host != "db" || c.Port != 6000 || c.Database != "shop" || c.Password != "s3cr@t" || c.PoolSize != 3 || c.StatementTimeout != 1500*time.Millisecond || c.Name != "shop-1" {
 		t.Errorf("%+v %v", c, err)
 	}
-	if c.ConnectTimeout != 10*time.Second || c.LockWait != 30*time.Second {
+	if c.ConnectTimeout != 10*time.Second || c.LockWait != 30*time.Second || c.OptimisticRuns != 2 || c.Socket != "" {
 		t.Errorf("the defaults: %+v", c)
+	}
+	// Through the server's Unix domain socket: the host is then only a name.
+	local, err := ParseURL("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1")
+	if err != nil || local.Socket != "/run/database/database.sock" || local.OptimisticRuns != 1 || local.address() != "/run/database/database.sock" || local.TLS != nil {
+		t.Errorf("%+v %v", local, err)
+	}
+	if never, _ := ParseURL("database://shop:pw@localhost?optimistic_runs=0&tls=off&socket=s"); never.OptimisticRuns != 0 || never.Socket != "s" {
+		t.Errorf("%+v", never)
+	}
+	if c, _ := ParseURL("database://shop:pw@db?tls=on&tls_cert=server.pem"); c.TLS == nil || *c.TLS != (TLS{Cert: "server.pem"}) || c.address() != "db:5454" {
+		t.Errorf("%+v", c.TLS)
 	}
 	if c, _ := ParseURL("database://anything:pw@localhost/blog"); c.Port != DefaultPort || c.Database != "blog" {
 		t.Errorf("%+v", c)
@@ -372,8 +391,18 @@ func TestReadsAURL(t *testing.T) {
 		"database://a:b@h/d?tls_name=db&tls=off",
 		"database://a:b@h/d?tls_ca=",
 		"database://a:b@h/d?tls_name=",
-		"database://a:b@h/d?tls_cert=server.pem",
-		"database://a:b@h/d?socket=%2Ftmp%2Fs",
+		"database://a:b@h/d?tls_ca=a&tls_cert=b",
+		"database://a:b@h/d?tls_cert=a&tls_cert=b",
+		"database://a:b@h/d?tls_ca=a&tls_ca=b",
+		"database://a:b@h/d?tls_cert=",
+		"database://a:b@h/d?tls=off&tls_cert=server.pem",
+		"database://a:b@h/d?socket=",
+		"database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+		"database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_cert=server.pem",
+		"database://a:b@h/d?optimistic_runs=two",
+		"database://a:b@h/d?optimistic_runs=-1",
+		"database://a:b@h/d?optimistic_runs=+1",
+		"database://a:b@h/d?optimistic_runs=",
 		"database://a:b@h/d?role=",
 		"database://a:b@h/d?role",
 		// A role is a role of a database, and this URL names none.
@@ -389,6 +418,18 @@ func TestReadsAURL(t *testing.T) {
 	}
 	if _, err := LazyConfig(Config{Host: "h", StatementTimeout: -time.Second}); err == nil {
 		t.Error("a negative time was taken")
+	}
+	// What a URL cannot say, a configuration can: it is refused when the
+	// client is made.
+	for _, bad := range []Config{
+		{Host: "h", OptimisticRuns: -1},
+		{Host: "h", Socket: "/run/db.sock", TLS: &TLS{}},
+		{Host: "h", TLS: &TLS{CA: "ca.pem", Cert: "server.pem"}},
+	} {
+		_, err := LazyConfig(bad)
+		if code, isDb := CodeOf(err); !isDb || code != CodeInvalidRequest {
+			t.Errorf("%+v: %v", bad, err)
+		}
 	}
 }
 
@@ -458,5 +499,111 @@ func TestAnErrorCodeThisVersionDoesNotKnowIsInternal(t *testing.T) {
 	}
 	if !strings.Contains(CodeConflict.String(), "Conflict") {
 		t.Error(CodeConflict.String())
+	}
+}
+
+// R-O12: where Go verified more than one chain and the Rust client takes
+// none of them, the refusal says why it does not take the first.
+func TestWhyNoChainIsTakenIsSaidOfTheFirst(t *testing.T) {
+	authority := &x509.Certificate{}
+	first := []*x509.Certificate{{IsCA: true}, authority}
+	second := []*x509.Certificate{{Extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 5, 29, 32}, Critical: true}}}, authority}
+	for _, chains := range [][][]*x509.Certificate{{first, second}, {second, first}} {
+		why := forServers(chains)
+		if want := notTaken(chains[0]); why == nil || want == nil || why.Error() != want.Error() {
+			t.Errorf("%v, not %v", why, want)
+		}
+	}
+	if why := forServers(nil); why == nil || why.Error() != "the server's certificate leads to no authority" {
+		t.Error(why)
+	}
+}
+
+// R-O12: a key webpki distrusts (one of eMudhra's G3 authorities') is
+// refused wherever it stands in a chain Go verified: the server's
+// certificate, one above it, or the authority given. No one holds such
+// a key, so each certificate here is the same one with that key written
+// in place of its own, and not signed again (the chain check does not
+// look at signatures; Go's verification did that).
+func TestADistrustedKeyIsRefusedWhereverItStands(t *testing.T) {
+	distrustedKey, err := hex.DecodeString("3076301006072a8648ce3d020106052b810400220362000473897aa0eb3cfdca8b12402ffaf0abc4e1212baf8dee778ac9ee2d6db83fac280c5e05638ae7a2acd71c322a8e361cdeb9f69c4302b9dd8d73d1cc6caab2cc0aee4e216ce979dd518a4af4b626e5684cdd658037ed0c854e4cc12f4cf8646d0d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum := sha256.Sum256(distrustedKey); hex.EncodeToString(sum[:]) != "43bffa19d6ef651451f6841e019931e96f6f2eaeff28ab4b6f1ce4576de2717b" {
+		t.Fatalf("the key copied is not the one listed: %x", sum)
+	}
+	issue := func(name string, authority bool, issuer *x509.Certificate, issuerKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: name},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(time.Hour),
+			BasicConstraintsValid: true,
+			IsCA:                  authority,
+			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+			DNSNames:              []string{"localhost"},
+		}
+		if issuer == nil {
+			issuer, issuerKey = template, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, template, issuer, &key.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certificate, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return certificate, key
+	}
+	// distrust is certificate with the distrusted key in place of its own.
+	distrust := func(certificate *x509.Certificate) *x509.Certificate {
+		sequence := func(parts ...[]byte) []byte {
+			der, err := asn1.Marshal(asn1.RawValue{Tag: asn1.TagSequence, IsCompound: true, Bytes: bytes.Join(parts, nil)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return der
+		}
+		var signed struct{ Certificate, Algorithm, Signature asn1.RawValue }
+		if _, err := asn1.Unmarshal(certificate.Raw, &signed); err != nil {
+			t.Fatal(err)
+		}
+		var parts [][]byte
+		for rest := signed.Certificate.Bytes; len(rest) > 0; {
+			var part asn1.RawValue
+			if rest, err = asn1.Unmarshal(rest, &part); err != nil {
+				t.Fatal(err)
+			}
+			parts = append(parts, part.FullBytes)
+		}
+		// version, serialNumber, signature, issuer, validity, subject,
+		// subjectPublicKeyInfo.
+		parts[6] = distrustedKey
+		changed, err := x509.ParseCertificate(sequence(sequence(parts...), signed.Algorithm.FullBytes, signed.Signature.FullBytes))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	root, rootKey := issue("root", true, nil, nil)
+	intermediate, intermediateKey := issue("intermediate", true, root, rootKey)
+	leaf, _ := issue("localhost", false, intermediate, intermediateKey)
+	if err := notTaken([]*x509.Certificate{leaf, intermediate, root}); err != nil {
+		t.Fatal(err)
+	}
+	for name, chain := range map[string][]*x509.Certificate{
+		"the server's":    {distrust(leaf), intermediate, root},
+		"an intermediate": {leaf, distrust(intermediate), root},
+		"the authority":   {leaf, intermediate, distrust(root)},
+	} {
+		if err := notTaken(chain); err == nil || !strings.Contains(err.Error(), "distrusted") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

@@ -611,7 +611,8 @@ var allColumns = []ast.Select{{Name: AllColumns, Expr: ast.Column{Name: AllColum
 // applies the rest in a fixed sequence: joins, Each, Filter, grouping,
 // sort, offset and limit, select. A query that names no way in
 // (QueryTable as it stands) is given a range by the server where its
-// filter is one, and answers the same either way.
+// filter is one, and answers the same either way; one that says Whole
+// is not.
 type Query struct{ spec ast.QuerySpec }
 
 // Spec is the plain data the wire carries.
@@ -664,6 +665,14 @@ func (q Query) IndexRanges(index string, ranges ...KeyRange) Query {
 		specs[i] = r.spec
 	}
 	q.spec.Access = ast.Index{Index: index, Ranges: specs}
+	return q
+}
+
+// Whole is every row, read from the table itself in primary key order,
+// whatever the filter: the server chooses no other way in. For a query
+// meant to read the whole table, and for comparing a chosen way with it.
+func (q Query) Whole() Query {
+	q.spec.Access = ast.Whole{}
 	return q
 }
 

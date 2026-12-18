@@ -305,7 +305,7 @@ class ValuesTest {
             "database://a:b@h/d?tls_name=db&tls=off",
             "database://a:b@h/d?tls_ca=",
             "database://a:b@h/d?tls_name=",
-            "database://a:b@h/d?tls_cert=server.pem",
+            "database://a:b@h/d?tls_cert=server.pem&tls_ca=ca.pem",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             // A role is a role of a database, and this URL names none.

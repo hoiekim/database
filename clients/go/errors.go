@@ -67,12 +67,11 @@ const (
 	// run it again.
 	CodeConflict ErrorCode = 22
 	// CodeNotPrepared: a prepared statement was named by its number alone
-	// on a connection that does not keep it. Only in answer to a request
-	// this client does not send (protocol version 3).
+	// on a connection that does not keep it. The client then sends the
+	// statement again by itself, so a caller does not see this.
 	CodeNotPrepared ErrorCode = 23
-	// CodeUnmet: a statement of a batch did not affect as many rows as the
-	// batch said it must. Only in answer to a request this client does not
-	// send (protocol version 3).
+	// CodeUnmet: a statement of a batch did not affect as many rows as
+	// Batch.Expect said it must. Nothing of the batch took effect.
 	CodeUnmet ErrorCode = 24
 )
 

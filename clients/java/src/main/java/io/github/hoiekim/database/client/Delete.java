@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Objects;
 
 /** Removes the rows a query finds from the query's table. Immutable: a method returns a new one. */
-public final class Delete {
+public final class Delete implements Statement {
     private final DeleteSpec spec;
 
     /** A delete made of its plain data. */

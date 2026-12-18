@@ -88,8 +88,9 @@ public final class Embedded implements AutoCloseable {
 
     /**
      * The same, with {@code settings} applied to the client's {@link Config}.
-     * Its pool size, statement timeout and lock wait are used; the rest of a
-     * {@code Config} is for reaching a server, and is not.
+     * Its pool size, statement timeout, lock wait and optimistic runs are
+     * used; the rest of a {@code Config} is for reaching a server, and is
+     * not.
      */
     public Client database(String name, UnaryOperator<Config> settings) {
         NativeDatabase database;
@@ -119,7 +120,8 @@ public final class Embedded implements AutoCloseable {
             Config asked = settings.apply(base);
             Config config = base.withPoolSize(asked.poolSize())
                     .withStatementTimeout(asked.statementTimeout())
-                    .withLockWait(asked.lockWait());
+                    .withLockWait(asked.lockWait())
+                    .withOptimisticRuns(asked.optimisticRuns());
             client = Client.connect(config, database::connect);
         } catch (RuntimeException | Error e) {
             // Refused at its greeting, or never asked: nothing holds the

@@ -59,7 +59,7 @@ func TestEveryRequestEncodesToTheServersBytes(t *testing.T) {
 			continue
 		}
 		t.Run(vector.Name, func(t *testing.T) {
-			encoded, err := encodeRequest(requestFrom(vector.Message), u64(vector.TimeoutMs))
+			encoded, err := encodeRequest(requestFrom(vector.Message), u64(vector.TimeoutMs), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

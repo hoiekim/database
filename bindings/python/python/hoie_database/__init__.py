@@ -146,17 +146,19 @@ class Embedded:
         #: The clients made here, to be closed with the directory.
         self._made: List[Tuple["weakref.ref[Client]", "weakref.ref[_native.Database]"]] = []
 
-    def database(self, name: str, *, pool_size: Optional[int] = None, statement_timeout: Optional[float] = None, lock_wait: Optional[float] = None) -> Client:
+    def database(self, name: str, *, pool_size: Optional[int] = None, statement_timeout: Optional[float] = None, lock_wait: Optional[float] = None, optimistic_runs: Optional[int] = None) -> Client:
         """A client of the database ``name``, as its owner: the database is
         created if there is none of that name. It is a client of the
         database as it is now: if the database is dropped, or restored
-        over, ask again. The settings are a ``Config``'s, in seconds."""
-        return self._client(self._directory.database(name), name, pool_size, statement_timeout, lock_wait)
+        over, ask again. The settings are a ``Config``'s, times in
+        seconds; each one not given, or given as None, is a ``Config``'s
+        default."""
+        return self._client(self._directory.database(name), name, pool_size, statement_timeout, lock_wait, optimistic_runs)
 
     def admin(self) -> Client:
         """A client on no database: for creating, dropping and listing
         them, and restoring."""
-        return self._client(self._directory.admin(), "", None, None, None)
+        return self._client(self._directory.admin(), "", None, None, None, None)
 
     def close(self) -> None:
         """Writes a checkpoint of every database, so that the next opening
@@ -184,7 +186,7 @@ class Embedded:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
-    def _client(self, database: _native.Database, name: str, pool_size: Optional[int], statement_timeout: Optional[float], lock_wait: Optional[float]) -> Client:
+    def _client(self, database: _native.Database, name: str, pool_size: Optional[int], statement_timeout: Optional[float], lock_wait: Optional[float], optimistic_runs: Optional[int]) -> Client:
         config = Config("", 0, name)
         if pool_size is not None:
             config.pool_size = pool_size
@@ -192,6 +194,8 @@ class Embedded:
             config.statement_timeout = statement_timeout
         if lock_wait is not None:
             config.lock_wait = lock_wait
+        if optimistic_runs is not None:
+            config.optimistic_runs = optimistic_runs
         client = Client.connect(config, database.connect)
         with self._lock:
             self._made = [(c, d) for c, d in self._made if c() is not None]

@@ -50,15 +50,22 @@ function lost(what: unknown): DbError {
 export interface Tls {
   /**
    * A file of PEM certificates: the authorities whose word is taken for
-   * the server's certificate, and no other. Without it, the authorities
-   * Node trusts.
+   * the server's certificate, and no other. Without it (and without
+   * `cert`), the authorities Node trusts.
    */
   ca?: string;
+  /**
+   * A file of PEM certificates, the first of which the server must
+   * present exactly. Nobody else's word is taken, and the certificate's
+   * name and dates are not looked at: holding the file is knowing the
+   * server. Not with `ca`.
+   */
+  cert?: string;
   /**
    * The name the certificate must be for. Without it, the host the
    * client connects to; set when that is not a name the certificate
    * carries (an address, or a name that only resolves inside a container
-   * network).
+   * network). With `cert`, only the name the client asks the server for.
    */
   name?: string;
 }
@@ -67,6 +74,16 @@ export interface Tls {
 export interface Config {
   host: string;
   port: number;
+  /**
+   * A Unix domain socket the server listens on (its `DATABASE_SOCKET`).
+   * When set, connections go through it and `host` and `port` are not
+   * used: for a client on the server's own host, where it saves each
+   * request the trip through the network stack. A Unix domain socket is
+   * never encrypted, so a configuration with both this and `tls` is
+   * refused. Without it, or with `null`, connections go to the host and
+   * port.
+   */
+  socket?: string | null;
   /**
    * Whether connections are encrypted, and how the server is then known
    * to be the server. Without it everything is sent in the clear, the
@@ -91,12 +108,37 @@ export interface Config {
   statementTimeout: number;
   /** How long a write waits for the database's write lock before it fails with `LockTimeout`. */
   lockWait: number;
+  /**
+   * How many times `Client.transaction` runs its work beside other
+   * writers before it runs it as the database's only writer: 2 unless
+   * set. With 1 a transaction goes straight to the write lock after its
+   * first conflict, which is right where conflicts are the rule (many
+   * transactions changing the same row): a second run beside the others
+   * would only conflict again. With 0 every transaction takes the lock
+   * from the start.
+   */
+  optimisticRuns: number;
   /** Sent to the server in the greeting. */
   name: string;
 }
 
 export function config(host: string, port = DEFAULT_PORT, database = "", password = ""): Config {
-  return { host, port, database, password, poolSize: 8, connectTimeout: 10, statementTimeout: 60, lockWait: 30, name: "" };
+  return { host, port, database, password, poolSize: 8, connectTimeout: 10, statementTimeout: 60, lockWait: 30, optimisticRuns: 2, name: "" };
+}
+
+/** Where connections go, for messages: the socket's path, or the host and port. */
+export function address(config: Config): string {
+  return config.socket != null ? config.socket : `${config.host}:${config.port}`;
+}
+
+/**
+ * Refuses a configuration that cannot be connected with as it says,
+ * before anything is connected to: a Unix domain socket under TLS, and a
+ * certificate to trust beside authorities to trust.
+ */
+function check(config: Config): void {
+  if (config.tls && config.socket != null) throw new DbError(ErrorCode.InvalidRequest, "a Unix domain socket is not encrypted: configure a socket or TLS, not both");
+  if (config.tls?.ca !== undefined && config.tls.cert !== undefined) throw new DbError(ErrorCode.InvalidRequest, "TLS takes one of ca and cert, not both");
 }
 
 /** What stands between a database's name and a role's in the greeting: `shop/reader`. */
@@ -123,13 +165,16 @@ function decode(text: string): string {
 /**
  * Reads `database://<database>:<password>@<host>[:<port>][/<database>]`
  * with optional `?pool=8&connect_timeout=10&statement_timeout=60&lock_wait=30&name=app`
- * (times in seconds), and `&role=reader` to connect as a role of the
- * database, with the role's password in the password's place. `&tls=on`
- * encrypts the connection and verifies the
+ * (times in seconds), `&socket=/run/database/database.sock` to connect
+ * through the server's Unix domain socket instead of the host and port,
+ * `&optimistic_runs=1` (see `Config.optimisticRuns`), and `&role=reader`
+ * to connect as a role of the database, with the role's password in the
+ * password's place. `&tls=on` encrypts the connection and verifies the
  * server against the authorities Node trusts; `&tls_ca=<file>` against
- * the authorities in that file instead; `&tls_name=<name>` names what the
+ * the authorities in that file instead; `&tls_cert=<file>` by its being
+ * exactly that certificate; `&tls_name=<name>` names what the
  * certificate must be for, where that is not the host. Each of the last
- * two turns TLS on by itself, and `&tls=off` is the default: see
+ * three turns TLS on by itself, and `&tls=off` is the default: see
  * `Config.tls`. The database may be named before the password or as the
  * path; an administrator's URL names none (`database://<password>@<host>`),
  * and so can name no role. Percent-encoding is decoded in the database,
@@ -190,6 +235,16 @@ export function configFromUrl(url: string): Config {
       case "lock_wait":
         out.lockWait = seconds();
         break;
+      case "optimistic_runs":
+        // As Rust reads a count: digits, after an optional `+`, below 2^64.
+        if (!/^\+?\d+$/.test(value) || BigInt(value) > (1n << 64n) - 1n) throw bad("optimistic_runs must be a number");
+        // More runs than a number holds exactly are as many as ever run.
+        out.optimisticRuns = Math.min(Number(value), Number.MAX_SAFE_INTEGER);
+        break;
+      case "socket":
+        if (value === "") throw bad("socket must be a path");
+        out.socket = value;
+        break;
       case "name":
         out.name = value;
         break;
@@ -198,8 +253,10 @@ export function configFromUrl(url: string): Config {
         on = value === "on";
         break;
       case "tls_ca":
-        if (value === "") throw bad("tls_ca must be a path");
-        how.ca = value;
+      case "tls_cert":
+        if (value === "" || how.ca !== undefined || how.cert !== undefined) throw bad("one of tls_ca and tls_cert, which must be a path");
+        if (key === "tls_ca") how.ca = value;
+        else how.cert = value;
         break;
       case "tls_name":
         if (value === "") throw bad("tls_name must be a name");
@@ -215,9 +272,10 @@ export function configFromUrl(url: string): Config {
   }
   // A setting that says how to verify the server is not one to drop
   // quietly: with `tls=off` beside it, the URL contradicts itself.
-  const verifies = how.ca !== undefined || how.name !== undefined;
+  const verifies = how.ca !== undefined || how.cert !== undefined || how.name !== undefined;
   if (on === false && verifies) throw bad("tls=off beside a setting that only TLS uses");
   if (on === true || verifies) out.tls = how;
+  if (out.tls && out.socket != null) throw bad("a Unix domain socket is not encrypted: give socket or TLS, not both");
   return out;
 }
 
@@ -374,6 +432,17 @@ export class Conn {
   gone = false;
   lastUsed = Date.now();
 
+  /**
+   * The prepared statements the server keeps for this connection, by
+   * number: named again, one is sent without the statement itself.
+   */
+  private readonly kept = new Set<bigint>();
+  /**
+   * Whether the last call ended without its request having left: it was
+   * refused here, before a byte of it was written.
+   */
+  private unsent = false;
+
   private readonly chunks: Uint8Array[] = [];
   private buffered = 0;
   private failure: DbError | null = null;
@@ -387,6 +456,12 @@ export class Conn {
   private constructor(
     private readonly socket: Stream,
     config: Config,
+    /**
+     * Whether the other side keeps prepared statements. A database in
+     * this process, over a `Transport`, keeps none: each request brings
+     * its statement, which is the client's own and costs nothing to send.
+     */
+    private readonly keeps: boolean,
   ) {
     this.statementTimeoutMs = Math.trunc(config.statementTimeout * 1000);
     this.patienceMs = config.statementTimeout === 0 ? 86_400_000 : (config.statementTimeout + config.lockWait + 10) * 1000;
@@ -402,20 +477,20 @@ export class Conn {
 
   /** `context` is what `tlsContext` made of `config.tls`, for a caller that opens more than one connection. */
   static async open(config: Config, context?: SecureContext): Promise<Conn> {
-    return Conn.greet(await dial(config, context), config);
+    return Conn.greet(await dial(config, context), config, true);
   }
 
   /** A connection over `transport` in place of a socket. The address in `config` is not used. */
   static over(transport: Transport, config: Config): Promise<Conn> {
-    return Conn.greet(new Answered(transport), config);
+    return Conn.greet(new Answered(transport), config, false);
   }
 
-  private static async greet(socket: Stream, config: Config): Promise<Conn> {
-    const conn = new Conn(socket, config);
+  private static async greet(socket: Stream, config: Config, keeps: boolean): Promise<Conn> {
+    const conn = new Conn(socket, config, keeps);
     try {
       const hello: ast.Request = { kind: "hello", version: PROTOCOL_VERSION, database: greetingDatabase(config), password: config.password, client: config.name };
-      const answer = await conn.exchange(hello, Date.now() + config.connectTimeout * 1000);
-      if (answer.kind !== "hello") throw lost("unexpected answer to the greeting");
+      const [answer] = await conn.exchange(hello, 1, Date.now() + config.connectTimeout * 1000);
+      if (answer!.kind !== "hello") throw lost("unexpected answer to the greeting");
       return conn;
     } catch (e) {
       conn.close();
@@ -481,12 +556,14 @@ export class Conn {
   }
 
   async send(request: ast.Request): Promise<void> {
+    this.unsent = true;
     const payload = encodeRequest(request, this.statementTimeoutMs);
     if (payload.length > MAX_FRAME) throw new DbError(ErrorCode.InvalidRequest, `a request of ${payload.length} bytes is larger than the ${MAX_FRAME} allowed`);
     // An earlier call that was abandoned midway left its answer unread:
     // the next answer read would be that one.
     if (this.broken) throw this.failure ?? lost("an earlier request on this connection was abandoned before its answer was read");
     this.broken = true;
+    this.unsent = false;
     const frame = new Uint8Array(4 + payload.length);
     new DataView(frame.buffer).setUint32(0, payload.length, true);
     frame.set(payload, 4);
@@ -540,8 +617,22 @@ export class Conn {
     this.lastUsed = Date.now();
   }
 
-  private async exchange(request: ast.Request, deadline: number): Promise<ast.Response> {
-    await this.send(request);
+  /**
+   * Whether the last call's request never left this side: refused here,
+   * before a byte of it was written (too large, or a value it could not
+   * be written with). The server knows nothing of it, and the connection
+   * is as it was before.
+   */
+  get neverLeft(): boolean {
+    return this.unsent;
+  }
+
+  /**
+   * Reads one whole answer: a result that came in several frames is put
+   * back together. An error the server answered is returned like any
+   * other answer.
+   */
+  private async answer(deadline: number): Promise<ast.Response> {
     let merged: (ast.Response & { kind: "rows" }) | null = null;
     for (;;) {
       const response = await this.receive(deadline);
@@ -550,24 +641,131 @@ export class Conn {
         if (merged) for (const row of response.rows) merged.rows.push(row);
         else merged = response;
         if (response.more) continue;
-        this.settle();
         return { ...merged, more: false };
-      }
-      this.settle();
-      if (response.kind === "error") {
-        if (response.error.code === ErrorCode.Unavailable) this.gone = true;
-        throw response.error;
       }
       return response;
     }
+  }
+
+  /** Sends a request and reads the answers of its `statements`, settling the connection after the last or after an error. */
+  private async exchange(request: ast.Request, statements: number, deadline: number): Promise<ast.Response[]> {
+    await this.send(request);
+    const answers: ast.Response[] = [];
+    while (answers.length < statements) {
+      const answer = await this.answer(deadline);
+      if (answer.kind === "error") {
+        // A batch that failed is answered with its error and nothing else.
+        this.settle();
+        throw answer.error;
+      }
+      answers.push(answer);
+    }
+    this.settle();
+    return answers;
+  }
+
+  /**
+   * Sends a request whose answer is that of `statements` statements, and
+   * reads them all. The prepared statements the server keeps for this
+   * connection go by their numbers alone; if it no longer keeps one, the
+   * request is sent again with them.
+   */
+  private async exchangeKept(request: ast.Request, statements: number): Promise<ast.Response[]> {
+    const short = this.kept.size > 0 ? withoutKept(request, this.kept) : request;
+    let sent = short;
+    let result: ast.Response[];
+    try {
+      try {
+        result = await this.exchange(short, statements, Date.now() + this.patienceMs);
+      } catch (e) {
+        let heldBack = false;
+        forEachPrepared(short, (id, statement) => void (statement === null && this.kept.has(id) && (heldBack = true)));
+        if (!(heldBack && e instanceof DbError && e.code === ErrorCode.NotPrepared)) throw e;
+        // The server keeps fewer statements than this connection
+        // thought: they are all sent again.
+        sent = request;
+        forEachPrepared(short, (id, statement) => void (statement === null && this.kept.delete(id)));
+        result = await this.exchange(request, statements, Date.now() + this.patienceMs);
+      }
+    } catch (e) {
+      if (e instanceof DbError && e.code === ErrorCode.Unavailable) this.gone = true;
+      this.noteKept(sent, e);
+      throw e;
+    }
+    this.noteKept(sent, null);
+    return result;
+  }
+
+  /**
+   * Remembers which statements the server now keeps: those sent with a
+   * request that it took in. A request refused as it stood, before its
+   * statements were looked at, proves nothing; nor does one that never
+   * left.
+   */
+  private noteKept(sent: ast.Request, error: unknown): void {
+    if (!this.keeps) return;
+    if (error !== null) {
+      if (!(error instanceof DbError) || this.unsent) return;
+      const nothing: number[] = [ErrorCode.Connection, ErrorCode.InvalidRequest, ErrorCode.NotPrepared, ErrorCode.Unavailable];
+      if (nothing.includes(error.code)) return;
+    }
+    forEachPrepared(sent, (id, statement) => {
+      if (statement === null) return;
+      if (this.kept.size >= REMEMBERED_STATEMENTS) this.kept.clear();
+      this.kept.add(id);
+    });
   }
 
   /**
    * Sends a request and reads its whole answer. An error from the server
    * is thrown and leaves the connection usable.
    */
-  call(request: ast.Request): Promise<ast.Response> {
-    return this.exchange(request, Date.now() + this.patienceMs);
+  async call(request: ast.Request): Promise<ast.Response> {
+    return (await this.exchangeKept(request, 1))[0]!;
+  }
+
+  /** Sends a batch of `statements` and reads the answer of each. An error from the server is thrown and leaves the connection usable. */
+  callBatch(request: ast.Request & { kind: "batch" }, statements: number): Promise<ast.Response[]> {
+    return this.exchangeKept(request, statements);
+  }
+}
+
+/**
+ * How many prepared statements a connection remembers having sent the
+ * server to keep, before it forgets them all and sends each again when
+ * next used. The server keeps 256, and says so when asked for one it let
+ * go.
+ */
+const REMEMBERED_STATEMENTS = 4 * 256;
+
+/** Calls `f` with each prepared statement a request holds: itself, a transaction's first statement, an explained one, the statements of a batch. */
+function forEachPrepared(request: ast.Request, f: (id: bigint, statement: ast.Request | null) => void): void {
+  switch (request.kind) {
+    case "prepared":
+      return f(request.id, request.statement);
+    case "begin_with":
+    case "explain":
+      return forEachPrepared(request.statement, f);
+    case "batch":
+      for (const item of request.items) forEachPrepared(item.statement, f);
+      return;
+    default:
+      return;
+  }
+}
+
+/** The request with the prepared statements the server keeps for the connection named by their numbers alone. */
+function withoutKept(request: ast.Request, kept: ReadonlySet<bigint>): ast.Request {
+  switch (request.kind) {
+    case "prepared":
+      return request.statement !== null && kept.has(request.id) ? { ...request, statement: null } : request;
+    case "begin_with":
+    case "explain":
+      return { ...request, statement: withoutKept(request.statement, kept) };
+    case "batch":
+      return { ...request, items: request.items.map((item) => ({ ...item, statement: withoutKept(item.statement, kept) })) };
+    default:
+      return request;
   }
 }
 
@@ -594,6 +792,17 @@ export class Lease {
   }
 }
 
+/**
+ * The count of conflicts at which the pool finds the database contended.
+ * A conflict adds 2 and a commit takes 1 off, so the count climbs while
+ * more than a third of first runs conflict.
+ */
+const CONFLICTS_MANY = 8;
+/** The most the count of conflicts reaches, so that it comes down again soon after the contention ends. */
+const CONFLICTS_MOST = 16;
+/** While the database is contended, one transaction in this many still begins optimistically, to find when the contention ends. */
+const PROBE_EVERY = 8;
+
 export class Pool {
   private idle: Conn[] = [];
   private free: number;
@@ -601,6 +810,14 @@ export class Pool {
   private generation = 0;
   private readonly waiters: (() => void)[] = [];
   private context: SecureContext | undefined;
+  /**
+   * How contended `transaction` finds the database, from 0 to
+   * `CONFLICTS_MOST`: a first run that ended in a conflict adds 2, one
+   * that committed takes off what it stood for.
+   */
+  private conflicts = 0;
+  /** How many transactions began while the pool found the database contended: every `PROBE_EVERY`th of them still begins optimistically. */
+  private begunContended = 0;
 
   /** With a `connector`, the connections are the ones it opens and the address in `config` is not used. */
   constructor(
@@ -612,8 +829,31 @@ export class Pool {
 
   private async open(): Promise<Conn> {
     if (this.connector) return Conn.over(await this.connector(), this.config);
+    check(this.config);
     if (this.config.tls) this.context ??= tlsContext(this.config.tls);
     return Conn.open(this.config, this.context);
+  }
+
+  /**
+   * Whether `transaction` should begin optimistically, and what its first
+   * run stands for in the count of conflicts: `null` while more than a
+   * third of first runs conflict, for all but one transaction in
+   * `PROBE_EVERY`, which goes on trying and stands for that many.
+   */
+  firstRun(): number | null {
+    if (!this.contended()) return 1;
+    return this.begunContended++ % PROBE_EVERY === 0 ? PROBE_EVERY : null;
+  }
+
+  /** Whether more than a third of the transactions' first runs lately ended in a conflict. */
+  contended(): boolean {
+    return this.conflicts >= CONFLICTS_MANY;
+  }
+
+  /** Counts how a transaction's first optimistic run ended, for `firstRun`. */
+  noteFirstRun(conflicted: boolean, standsFor: number): void {
+    if (conflicted) this.conflicts = Math.min(this.conflicts + 2, CONFLICTS_MOST);
+    else this.conflicts = Math.max(this.conflicts - standsFor, 0);
   }
 
   async acquire(): Promise<Lease> {

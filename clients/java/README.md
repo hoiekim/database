@@ -64,7 +64,14 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   (`eq(1)`, `set("age", 31)`) is a literal; `val(x)` makes one where an
   `Expr` is needed to call a method on.
 - **Builders do not change:** each method returns a new builder, so a
-  query kept in a variable can be narrowed twice.
+  query kept in a variable can be narrowed twice. So does a `Batch`.
+- **What Rust has as free functions, enums and options:**
+  `Client.moveDatabase(source, destination, name)` is the static method
+  for `move_database`; a `Moment` is `Moment.LATEST` (`Moment::End`),
+  `Moment.time(instant)` or `Moment.position(generation, offset)`; the
+  fields of `Explained` and `RoleRights` are methods; a missing value
+  that Rust has as `None`, such as the table of rights held on every
+  table, is `null`.
 - **It greets the server with protocol version 10**, so it needs a
   server that speaks it: one released with summary indexes
   (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the greeting with
@@ -72,25 +79,20 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
   does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `serial(work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `exclusive` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `keepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
+- `serial(work)` begins a serial transaction on a directory held in the
+  application's process, and is `exclusive` over a server
+  (`docs/CLIENT.md`).
+- **Values that can only be checked at run time are checked when a
+  request is built:** a value the database has no kind for, given to
+  `val`, `set`, `Prepared` parameters or a batch, throws
+  `IllegalArgumentException` there, before anything is sent, where the
+  Rust compiler would have refused it.
 - **Calls block.** A `Client` may be shared between threads; it keeps a
   pool of connections (8 by default, `?pool=n` in the URL). A
   transaction is used by one thread at a time.
 - **A transaction is `AutoCloseable`:** closing one that was not
   committed rolls it back, so in a try-with-resources block the commit is
-  written out and an exception rolls back. `db.transaction(work)` is the
-  one that runs `work` again after a conflict, as in the Rust client:
-  twice beside other writers, then as the database's only writer.
-  `db.exclusive(work)` and `db.read(work)` run `work` once.
+  written out and an exception rolls back.
 
 ```java
 try (Transaction tx = db.begin()) {    // exclusive; beginOptimistic(), beginRead()
@@ -106,6 +108,85 @@ try (LockGuard guard = db.lock("shop.migrate")) {   // a named lock, held until 
 A transaction or a lock guard holds a connection of the pool until it
 ends: one that is neither ended nor closed keeps its connection, and on
 the server its locks, for as long as the client lives.
+
+## Transactions
+
+`db.transaction(work)` runs `work` beside other writers and commits; on
+a conflict it runs it again, as in the Rust client: `optimistic_runs`
+times beside the others (2 by default; `?optimistic_runs=n` in the URL,
+or `Config.withOptimisticRuns(n)`), then once as the database's only
+writer, which cannot conflict. With 0 it goes to the lock at once. While
+more than a third of the first runs of a client's transactions
+conflict, conflicts are the rule: a transaction that conflicts is not
+run beside the others a second time, and only one in eight is run
+beside them first at all, to notice when they are over. The others wait
+for the lock straight away. `db.exclusive(work)` and `db.read(work)`
+run `work` once.
+
+These three begin on the server with their first statement, in the
+same request (`BeginWith`): a transaction that runs no statement sends
+nothing at all, an exclusive one waits for the write lock only once it
+has something to do, and a reading one sees what was committed up to
+its first statement. A first statement that could not be written was
+never sent, and the next one begins the transaction. `db.begin()`,
+`beginOptimistic()` and `beginRead()` begin at once.
+
+## Prepared statements and batches
+
+A statement prepared once is sent with its first run on a connection
+and by its number after that; the server parses and plans it once.
+`Expr.param(n)` is the n-th value given to the run:
+
+```java
+Prepared byUser = new Prepared(Query.table("mails")
+        .index("mails_user_date", KeyRange.eq(List.of(Expr.param(0)))).limit(50));
+Rows page = db.execute(byUser, List.of(userId));
+db.execute(byUser, List.of(otherUserId));          // only the number and the value go
+tx.execute(byUser, List.of(userId));               // in a transaction too
+```
+
+A `Prepared` is shared by every client and connection; each connection
+sends the statement the first time it runs it. The server keeps 256
+statements a connection: a run the server answers `NOT_PREPARED` is sent
+again with its statement, by itself, so this is never thrown. The
+database held in the application's own process (a `Connector`, as the
+package `kim.hoie:database` makes) keeps no statements: there each run
+hands it the statement whole, which costs no more than any other request
+does there.
+
+A `Batch` is statements sent in one request and run as one transaction
+of their own, which commits only if each succeeds. `expect(n)` after a
+statement says how many rows it must change; if it changes another
+number, the whole batch is undone and `ErrorCode.UNMET` thrown. Each
+statement has its own `Rows`:
+
+```java
+List<Rows> results = db.batch(new Batch()
+        .add(Update.table("accounts").key(List.of(1)).set("balance", col("balance").sub(30))).expect(1)
+        .add(Update.table("accounts").key(List.of(2)).set("balance", col("balance").add(30))).expect(1)
+        .addPrepared(byUser, List.of(userId)));
+```
+
+A `Batch` does not change: `add` and `expect` return a new one. An
+empty batch sends nothing and returns an empty list.
+
+## Explain and the whole table
+
+`db.explain(query)` (and `explainPrepared(prepared, values)`) runs a
+query and answers with what it read in place of its rows: an
+`Explained` with `indexEntries()`, `rowsRead()`, `rowsReturned()`,
+`took()` and `way()`, the way into each table it read, in words. Only a
+query is explained; anything else is `INVALID_REQUEST`.
+
+`Query.table("t").whole()` reads every row of the table in primary key
+order, on purpose: the server never replaces it with a range of its own
+choosing, as it may for a query that names no way in. `reverse()`
+leaves it as it is.
+
+```java
+Explained cost = db.explain(Query.table("mails").whole().filter(col("read").eq(false)));
+// cost.way(): "\"mails\" by the whole table"
+```
 
 ## Summary indexes
 
@@ -200,16 +281,69 @@ Client.connect("database://shop:secret@database.example.com?tls=on");
 | `tls=on` | `Tls.system()` | TLS, the server verified against the JVM's trusted authorities |
 | `tls_ca=<file>` | `Tls.authority(file)` | verified against the authorities in that PEM file, and no other |
 | `tls_name=<name>` | `.name(name)` | the name or address the certificate must be for, where that is not the host |
+| `tls_cert=<file>` | `Tls.certificate(file)` | the server must present exactly the first certificate of that PEM file |
 | `tls=off` | `null` | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
-certificate and the name it is for: there is no setting that encrypts
-without verifying, and no falling back to a connection in the clear. A
-server that cannot be verified, or that serves no TLS, throws a
-`DbException` of code `CONNECTION` before the password is sent. Only
-TLS 1.3 is spoken. The Rust client's `tls_cert`, which takes one exact
-certificate for the server's, is not here.
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves; `tls=off`
+beside any of them, or `tls_ca` beside `tls_cert`, is an invalid URL. A
+client that asks for TLS always verifies the certificate: there is no
+setting that encrypts without verifying, and no falling back to a
+connection in the clear. With `tls_ca` or the system's authorities the
+name the certificate is for is verified too, as the Rust client verifies
+it: only against the certificate's subjectAltName DNS names and
+addresses, never its common name, without regard to case, with `*` only
+as a whole leftmost label standing for one label, and never for an
+address. Each certificate of a `tls_ca` file, or of the JVM's trusted
+authorities, is taken as the issuer of one in the server's chain: an
+intermediate authority alone will do, the server's own certificate alone
+will not unless it is self-signed. Every certificate below the trusted
+authority, the server's own included (a self-signed one is both), is
+then asked what the Rust client asks, where the JVM asks less: to be
+within its dates and of version 3; to mark critical no extension but
+keyUsage, subjectAltName, basicConstraints, nameConstraints,
+cRLDistributionPoints and extendedKeyUsage; if it names its uses
+(extendedKeyUsage), to name serverAuth itself, not anyExtendedKeyUsage
+or Server Gated Cryptography; to be signed with RSA (PKCS#1, or PSS as
+the Rust client encodes it) over SHA-256, -384 or -512, ECDSA over
+SHA-256 or -384, or Ed25519, by a key, the trusted authority's included,
+of RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1 (each
+written as a DER INTEGER, with no needless leading zero), EC on
+P-256 or P-384 (an uncompressed point), or Ed25519; to be an
+authority (basicConstraints CA:TRUE, within the pathLenConstraint of
+any intermediate above it) unless it is the server's own, and not to be
+one if it is, with at most six authorities between the trusted one and
+the server's own;
+not to have, nor the trusted authority, a key the Rust client
+distrusts (eMudhra's G3 authorities);
+and to have names within the nameConstraints of the trusted authority
+and of every certificate above it. No certificate is looked up to be
+revoked, as the Rust client does not look, unless this Java is told to
+with `-Dcom.sun.net.ssl.checkRevocation=true`. Only a
+file's `CERTIFICATE` blocks are read, so a private key beside them is
+passed over; a file with none is refused. With `tls_cert` nobody's
+word is taken for the certificate, and its name and dates are not
+looked at: holding the file is knowing the server, as for a server with
+a certificate of its own making. A server that cannot be verified, or
+that serves no TLS, throws a `DbException` of code `CONNECTION` before
+the password is sent. In every mode the name (`tls_name`, or the host)
+must be a DNS name or an address, as the Rust client asks: an empty one
+(a host of `[]`, or `.name("")`) is a `CONNECTION` error before anything
+is dialed. Only TLS 1.3 is spoken.
+
+## A Unix domain socket
+
+A server on the same machine may also listen on a Unix domain socket
+(`DATABASE_SOCKET`). `?socket=<path>` in the URL, percent-encoded, or
+`Config.withSocket(path)`, connects there instead of to the host and
+port, which are then not used:
+
+```java
+Client.connect("database://shop:secret@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock");
+Client.connect(new Config("localhost").withSocket("/run/database/database.sock").withDatabase("shop").withPassword("secret"));
+```
+
+A socket is not encrypted, and needs none: TLS beside it is an invalid
+URL, and a `Config` with both cannot be made.
 
 ## Errors
 
@@ -245,6 +379,47 @@ connection's own database need the administrator's password
 (`Client.connect("database://<admin password>@host")`). `dump` and
 `restore` take an `OutputStream` and an `InputStream`.
 
+A server with an archive (`DATABASE_ARCHIVE`) also answers these, with
+the server's report as text:
+
+- `base()`, `base(List.of("shop"))`: takes a base of every database, or
+  of those named, into the archive now.
+- `archive("shop", commits)`: what the archive holds of a database's
+  history, and whether it is whole; with `commits`, each commit with
+  its position.
+- `recover(from, moment, target, replace, password)`: restores the
+  history `from` as it was at `moment` under the name `target`, over a
+  database of that name only with `replace`, and with `password` for a
+  new one (empty to keep the one it had). A `Moment` is
+  `Moment.LATEST`, `Moment.time(instant)` (or `timeMicros`), or
+  `Moment.position(generation, offset)` as `archive(name, true)` lists
+  them.
+
+A server built with the cluster feature holds and moves databases:
+
+- `hold("shop")` returns a `Held`: until it is released (or closed, or
+  its connection lost) the database takes no writes and reads go on.
+  `held.dropDatabase()` drops it on the connection that holds it. A
+  `Held` keeps one of the client's connections.
+- `Client.moveDatabase(source, destination, "shop")` moves a database
+  with everything it holds, roles and password included, from one
+  server to another: held, copied, and dropped from the source once the
+  destination has all of it. Both are clients with each server's
+  administrator's password, and the source's pool needs two
+  connections. A move that fails, or is cut off, before the destination
+  has been sent the end of the restore leaves the database on the
+  source, taking writes again, and nothing at the destination. After
+  that, a connection to the source lost while it drops the database, or
+  to the destination once it has been sent the end of the restore,
+  throws an error that says what is not known and what to look at, and
+  nothing is removed; a move cut off there (the process or the source
+  killed) may leave the database on both, and the source's, which takes
+  writes again, is the one to keep.
+- On a server of a cluster, `detach("shop")` lets a database go to the
+  cluster's archive, and `attach("shop", force)` asks for it; `force`
+  takes it from a server that is gone for good, at the price of what it
+  committed since its last log file reached the archive.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -264,10 +439,25 @@ throws `DbException` with the same code, and a message that names the
 role and the table: `role "reader" may not read table "orders"`. A revoke
 binds the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+Roles are made and given rights by a client with the database's own
+password, through `db.roles()`:
+
+```java
+Roles roles = db.roles();
+roles.create("reader", "<role password>");          // createIfNotExists leaves one that is there as it is
+roles.grant("reader", Rights.READ, "orders");
+roles.grant("clerk", Rights.parse("read, insert"), "orders");
+roles.grantEverywhere("auditor", Rights.READ);       // every table
+roles.revoke("clerk", Rights.INSERT, "orders");       // revokeEverywhere takes back what grantEverywhere gave
+roles.setPassword("reader", "<new password>");       // connections already open stay open
+roles.drop("clerk");                                 // dropIfExists
+List<RoleRights> all = roles.list();                 // role, table (null for every table), rights
+```
+
+`Rights` are `READ`, `INSERT`, `UPDATE`, `DELETE` and `SCHEMA`, joined
+with `and` (`WRITE` is insert, update and delete; `ALL` is all five), or
+read from their names with `Rights.parse`. A role's own client cannot
+make or change roles.
 
 ## In the application's process
 
@@ -281,7 +471,7 @@ would, and the address in `config` is not used.
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS and the cluster of it
 cd clients/java
 mvn verify
 ```
@@ -295,11 +485,21 @@ mvn verify
   server, describes it back as sent, and reads its totals after inserts,
   updates and deletes.
 - `ValuesTest`: Java values, URLs and rows, without a server.
+- `NewRequestsTest`: the requests of protocol versions 3 to 10, byte for
+  byte as `docs/PROTOCOL.md` gives them, the settings that came with
+  them, and, against a transport that answers what each test says,
+  prepared statements sent again when the server let them go, the
+  retry loop, transactions begun with their first statement, and a
+  move that fails at each step.
 - `IntegrationTest`: every kind of request against a real server, in the
-  clear and under TLS with the certificates of `protocol/fixtures/tls`,
-  and connecting as a role (the roles themselves are made with the server
-  binary's `database role` commands). Skipped if no server binary is
-  found; `DATABASE_BIN` names one, and the tests fail if it is not there.
+  clear, under TLS with the certificates of `protocol/fixtures/tls` and
+  with ones `Pki` makes as each test runs, by `openssl` (3.x) on the
+  `PATH`, and over a Unix domain socket; roles made, granted and connected as; a
+  server with an archive; and holding, moving, letting go of and asking
+  for databases on servers started with a cluster of their own. Skipped
+  if no server binary is found; `DATABASE_BIN` names one, and the tests
+  fail if it is not there. A binary built without the cluster feature
+  fails the tests of moves, saying so.
 
 With `DATABASE_TEST_EMBEDDED=1` the integration tests run against a
 directory held in the test's process by the package
