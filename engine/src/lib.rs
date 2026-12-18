@@ -19,6 +19,8 @@ pub mod engine;
 pub mod error;
 pub mod eval;
 pub mod exec;
+#[cfg(feature = "cluster")]
+pub mod fast;
 pub mod fts;
 pub mod keys;
 #[cfg(feature = "cluster")]

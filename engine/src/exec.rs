@@ -109,7 +109,7 @@ fn bound_prefix(ctx: &Ctx, scope: &Scope, exprs: &[Expr], parts: &KeyParts) -> R
 
 /// A range as the first key to read and the first key not to: `None` for
 /// the tree's own ends. An empty range is `Ok(None)`.
-fn range_bytes(ctx: &Ctx, scope: &Scope, range: &KeyRange, parts: &KeyParts) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
+pub(crate) fn range_bytes(ctx: &Ctx, scope: &Scope, range: &KeyRange, parts: &KeyParts) -> Result<Option<(Option<Vec<u8>>, Option<Vec<u8>>)>> {
     // The bytes of a bound, or `None` if it holds a NULL that is to
     // match nothing, as a comparison with NULL does.
     let prefix = |exprs: &[Expr]| -> Result<Option<Vec<u8>>> {
@@ -963,7 +963,7 @@ fn split<'q>(e: &'q Expr, outputs: &[&str], plain: &mut Vec<&'q Expr>, aggs: &mu
     }
 }
 
-enum Acc {
+pub(crate) enum Acc {
     Count(u64),
     Sum(Value),
     Best(Value),
@@ -972,10 +972,10 @@ enum Acc {
     Bool(Option<bool>),
 }
 
-struct Group {
-    known: AggValues,
-    accs: Vec<Acc>,
-    seen: Vec<HashSet<Vec<u8>>>,
+pub(crate) struct Group {
+    pub(crate) known: AggValues,
+    pub(crate) accs: Vec<Acc>,
+    pub(crate) seen: Vec<HashSet<Vec<u8>>>,
 }
 
 fn add(a: &Value, b: &Value) -> Result<Value> {
@@ -1048,7 +1048,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let stopped = Cell::new(false);
-    for_each_match(ctx, q, outer, &stopped, &mut |scope, _| {
+    let mut row = |scope: &Scope, _: &Hit| {
         let key = row_key(&q.group_by.iter().map(|e| eval(ctx, scope, e)).collect::<Result<Vec<_>>>()?);
         let g = match index.get(&key) {
             Some(g) => *g,
@@ -1104,7 +1104,22 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             }
         }
         Ok(true)
-    })?;
+    };
+    #[cfg(not(feature = "cluster"))]
+    for_each_match(ctx, q, outer, &stopped, &mut row)?;
+    // In a cluster's build the rows are read where they lie, if the
+    // query is one that can be (`fast.rs`): else as here, by the way in
+    // that was found for it.
+    #[cfg(feature = "cluster")]
+    {
+        let table = table_of(ctx, &q.table)?;
+        let alias = q.alias.as_deref().unwrap_or(&table.name);
+        let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+        match crate::fast::groups(ctx, q, table, alias, chosen.as_ref(), outer, &plain, &agg_nodes)? {
+            Some(found) => groups = found,
+            None => matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut row)?,
+        }
+    }
 
     // With no group keys there is always one group, even of no rows.
     if groups.is_empty() && q.group_by.is_empty() {

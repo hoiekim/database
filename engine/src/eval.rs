@@ -182,6 +182,11 @@ impl Cost {
         self.rows.store(self.rows.load(Relaxed) + 1, Relaxed);
     }
 
+    #[cfg(feature = "cluster")]
+    pub fn rows(&self, n: u64) {
+        self.rows.store(self.rows.load(Relaxed) + n, Relaxed);
+    }
+
     /// Notes a way in that was chosen for `table`, unless it is noted
     /// already.
     pub fn chose(&self, table: &str, way: Way) {

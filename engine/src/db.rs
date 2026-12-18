@@ -1889,6 +1889,11 @@ impl Pages for Recent<'_> {
     fn view(&self, id: PageId, read: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         crate::near::view(self.store, id, read)
     }
+
+    #[cfg(feature = "cluster")]
+    fn page_once(&self, id: PageId) -> Result<crate::page::Page> {
+        self.store.read(id)
+    }
 }
 
 impl ReadTxn {
