@@ -586,8 +586,12 @@ shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
   asks the other copies to let it have the part. With the word of one
   of them it has the longer of the two logs, writes itself into the
   cluster's record as the part's server, and takes the part up from
-  the archive's pages and that log. No answered commit is missing from
-  it, and nobody has acted. A part took writes again 3.1 to 3.9
+  the archive's pages and that log. While it does, which takes a
+  second or several, a connection to the part waits and is answered
+  from nothing the server has so far, and the other follower, which
+  hears from no primary either, is told the part is being taken up and
+  leaves it be. No answered commit is missing from it, and nobody has
+  acted. A part took writes again 3.1 to 3.9
   seconds after its server was killed (`PERFORMANCE.md`, "What a
   cluster costs"). A client sees its connection to that part fail, or
   `Unavailable`, and connects again as after any move.

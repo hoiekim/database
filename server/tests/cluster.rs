@@ -642,9 +642,15 @@ impl Process {
         panic!("the server did not come up");
     }
 
-    fn kill(mut self) {
+    /// Kills it, and returns what it had logged.
+    fn kill(mut self) -> String {
         self.child.kill().unwrap();
+        let mut said = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+        }
         self.child.wait().unwrap();
+        said
     }
 
     /// Holds it still (`STOP`), or lets it go on (`CONT`): a server
@@ -1027,7 +1033,7 @@ async fn silent_for_a_while(committing: bool) -> DbResult<()> {
     let others = (0..3).filter(|n| *n != silent);
     let mut committing = match committing {
         true => {
-            others.clone().for_each(|n| servers[n].take().unwrap().kill());
+            others.clone().for_each(|n| drop(servers[n].take().unwrap().kill()));
             let writer = Client::connect_url(&direct).await?;
             let commit = tokio::spawn(async move { writer.update(Update::table("accounts").key([id]).set("balance", 55)).await });
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1192,6 +1198,8 @@ async fn takeovers(writers: usize, payload: usize, rounds: usize) -> DbResult<Ve
         }));
     }
     let in_shard = |shard: u32, from: i64| (from..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).unwrap();
+    // What each server logged, to when it was killed.
+    let mut said = Vec::new();
     let mut took = Vec::new();
     for round in 0..rounds {
         let part = ["shop--0", "shop--1"][round % 2];
@@ -1199,7 +1207,7 @@ async fn takeovers(writers: usize, payload: usize, rounds: usize) -> DbResult<Ve
         let before = record(part);
         let victim = ports.iter().position(|port| before.node == format!("127.0.0.1:{port}")).expect("one of the three has it");
         let killed = Instant::now();
-        servers[victim].take().unwrap().kill();
+        said.push(servers[victim].take().unwrap().kill());
         // A row of that part is written again once another server has it.
         let key = in_shard(round as u32 % 2, 5000 + 100 * round as i64);
         let back = loop {
@@ -1227,23 +1235,35 @@ async fn takeovers(writers: usize, payload: usize, rounds: usize) -> DbResult<Ve
     // Every row that was answered is there, once.
     let answered = answered.lock().unwrap().clone();
     assert!(answered.len() > 50, "{} rows were answered while servers were killed", answered.len());
-    let (mut held, mut first) = (BTreeSet::new(), BTreeSet::new());
-    for _ in 0..200 {
+    // Read once every shard is somewhere again, which after the last
+    // kill takes what a takeover takes: rows that could not be read
+    // are not rows that are lost, and are not said to be.
+    let (mut held, mut first, mut unread) = (BTreeSet::new(), BTreeSet::new(), None);
+    for _ in 0..600 {
         match (shop.query(Query::table("notes").columns(["id"])).await, shop.query(Query::table("accounts").columns(["id"])).await) {
             (Ok(notes), Ok(accounts)) => {
                 held = column::<i64>(&notes, "id").into_iter().collect();
                 first = column::<i64>(&accounts, "id").into_iter().collect();
+                unread = None;
                 break;
             }
-            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            (notes, accounts) => {
+                unread = notes.err().or(accounts.err());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
+    assert!(unread.is_none(), "the database could not be read half a minute after its servers were back: {unread:?}");
     let lost: Vec<&i64> = answered.iter().filter(|id| !held.contains(id)).collect();
     assert!(lost.is_empty(), "rows that were answered are not there: {lost:?}");
     assert!((0..40).all(|id| first.contains(&id)));
-    for server in servers.into_iter().flatten() {
-        server.kill();
-    }
+    said.extend(servers.into_iter().flatten().map(Process::kill));
+    // A server that is given a part takes it up and has it. None found
+    // the part given to another meanwhile: that is a server that took
+    // it up for nothing, and had until then a copy of it that nobody
+    // may be answered from.
+    let for_nothing: Vec<&str> = said.iter().flat_map(|log| log.lines()).filter(|line| line.contains("was given to another server meanwhile")).collect();
+    assert!(for_nothing.is_empty(), "{for_nothing:?}");
     Ok(took)
 }
 

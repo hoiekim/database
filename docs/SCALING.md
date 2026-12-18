@@ -461,13 +461,49 @@ three seconds becomes a candidate:
    writes the record that names the history. From then on it serves,
    and sends its own log to the other two.
 
+**Between step 3 and step 4** the candidate has the record and not yet
+the shard: the log is being replayed and a layer written, which takes
+a second or several. Three things hold meanwhile.
+
+- *It answers nobody from what it has.* The files it makes are a copy
+  of the shard that becomes the shard with step 4's record, and not
+  before: until then the record can still give the shard to another
+  server, and the copy then goes. A greeting for the shard waits for
+  the record, and what is left in an order is not finished from a copy
+  of the order.
+- *It gives no other server its word.* It is itself a copy that hears
+  from no primary, and a second candidate that asked it then would be
+  promised, and would write the next record over step 3's. So from
+  before it writes step 3's record until step 4 is done, it answers a
+  request for a promise with `Unavailable`, and a candidate that is
+  told so stops there, whatever the others would promise: the server
+  that has the record is at work. If that server dies at it, it
+  answers nothing, and the others decide as for any server that is
+  lost.
+- *It reads the old history as of one checkpoint*, the newest there
+  was when it began. The old primary may be alive, or back: it hands
+  its files to the archive under the old history, a checkpoint's pages
+  among them, at any moment (below). A page read from that checkpoint,
+  among pages of the one before, would be of another moment than
+  theirs. A log file the archive has whole by then is taken from
+  there, and holds what the copies hold and what the old primary wrote
+  after: the same log, further on.
+
+A copy that the record gives to another server after all, which only
+an administrator's force does now, goes from the server with the
+history that was made for it. The history it carried on is not ended
+with it: that one is the shard's, and whoever has the shard reads its
+pages.
+
 **A layer waits for the majority.** A log file is ended only once all
 of it is on a majority, and a checkpoint's pages are of commits in
 ended files. Otherwise a primary could store pages that hold a commit
 the next primary does not have.
 
-**Why no answered commit is lost.** Every answered commit is on a
-majority of the three copies of its history's log. Any majority that
+**Why no answered commit is lost.** A commit is answered only by the
+server the record names, with the history the record names, and every
+answered commit is on a majority of the three copies of its history's
+log. Any majority that
 promises a later term includes a copy that has it, and the longest log
 among them has all that any of them has, so step 2 takes a log that
 has it. From the promises on, the old primary can add nothing that

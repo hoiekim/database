@@ -1488,6 +1488,13 @@ copy of that history's log. To `Fetch` the answer is a `Chunk` of up to
 the file ends there, and an `Io` error if it holds no such file; it
 changes nothing and is answered in any term.
 
+A server that is taking the database up answers `Promise` with an
+`Unavailable` error and promises nothing: the database's record gives
+it the database, or is about to, and it is at work on it
+(`SCALING.md`, section 4, "Between step 3 and step 4"). A server that
+would take the database over and is told so asks no further. It
+answers the other four as any copy.
+
 A server that is the database's primary answers `Promise` and `Fetch`
 about its own log, in the history it writes. It promises only a term
 later than its own, and only if no follower has answered it for half

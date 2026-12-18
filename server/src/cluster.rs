@@ -453,6 +453,11 @@ pub(crate) struct Cluster {
     /// this one has handed its copy to the archive: nobody is
     /// answered from one, whoever asks.
     deposed: Mutex<std::collections::HashSet<String>>,
+    /// The databases this server is taking up, counted by who is at
+    /// it: here already perhaps, and not this server's until the
+    /// record says so. Nobody is answered from one meanwhile, and it
+    /// is promised to no other server (`arrive`).
+    arriving: Mutex<HashMap<String, usize>>,
     /// The use made of each database this server has.
     uses: Mutex<HashMap<String, Arc<Activity>>>,
     stopping: AtomicBool,
@@ -578,6 +583,7 @@ impl Cluster {
             copies: config.copies,
             turns: Mutex::new(HashMap::new()),
             deposed: Mutex::default(),
+            arriving: Mutex::default(),
             uses: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -590,6 +596,31 @@ impl Cluster {
             maps: Mutex::new(HashMap::new()),
             following: Arc::new(crate::follow::Following::new(data, config.lead_after)?),
         })
+    }
+
+    /// Notes that this server is taking `name` up, until what is
+    /// returned is dropped.
+    ///
+    /// A database is in the engine from when its files are made here,
+    /// which is before the record gives it to this server for good: the
+    /// record may give it to another yet (a server that asked the
+    /// cluster for it at the same moment, or took it by force), and the
+    /// copy made here then goes. A commit answered from it meanwhile
+    /// would go with it, and one read from it may be one the database
+    /// never has. So a greeting for it waits for whoever is taking it
+    /// up (`admit`), and nothing left in an order is finished from it
+    /// (`order::sweeping`). And it is promised to no other server that
+    /// would take it over (`Following::answer`): the server that has
+    /// the record is there and at work, as a primary that is heard from.
+    pub(crate) fn arrive(state: &Arc<State>, name: &str) -> Arriving {
+        let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+        *cluster.arriving.lock().unwrap().entry(name.to_string()).or_default() += 1;
+        Arriving { state: state.clone(), name: name.to_string() }
+    }
+
+    /// Whether this server is taking `name` up: see `arrive`.
+    pub(crate) fn is_arriving(&self, name: &str) -> bool {
+        self.arriving.lock().unwrap().contains_key(name)
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
@@ -672,6 +703,25 @@ impl Cluster {
     }
 }
 
+/// Held by whoever is taking a database up: `Cluster::arrive`.
+pub(crate) struct Arriving {
+    state: Arc<State>,
+    name: String,
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let Some(cluster) = &self.state.cluster else { return };
+        let mut arriving = cluster.arriving.lock().unwrap();
+        if let Some(count) = arriving.get_mut(&self.name) {
+            *count -= 1;
+            if *count == 0 {
+                arriving.remove(&self.name);
+            }
+        }
+    }
+}
+
 /// Before a greeting is answered: has the database it names here, if it
 /// is this server's to have. `password` is checked against the
 /// cluster's record before anything is restored, so that a database is
@@ -694,7 +744,9 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     // A name that could be no database's, or the name of one that is
     // here: the greeting is answered as on any server. Nothing is kept
     // or waited for on the word of a peer that has proved nothing.
-    if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || state.engine.database(name).is_ok() {
+    // One that is being taken up is not here yet: its greeting waits,
+    // below, for whoever is taking it up.
+    if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || (state.engine.database(name).is_ok() && !cluster.is_arriving(name)) {
         return Ok(false);
     }
     let (catalog, known) = (cluster.catalog.clone(), name.to_string());
@@ -809,6 +861,9 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             // Created, and its server died before it had a history.
             return Err(unknown());
         }
+        // From here until the record says it is here, and its log is
+        // kept where the record says: nobody is answered from it.
+        let _arriving = Cluster::arrive(&state, &name);
         // If this server let it go and kept its file, and no server has
         // had it since, the file is the database: the archive is not read.
         let warm = kept_history(&state, &name).is_some_and(|kept| kept == record.history) && state.engine.resume_database(&name).map_err(|e| e.into_db())?;
@@ -840,16 +895,18 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, ..record.clone() };
         if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
             // Taken away meanwhile, which only force does: the copy made
-            // here was written to by nobody. One restored from the
-            // archive has a history of its own, which ends with it. One
-            // resumed carries on the history the record names, which is
-            // the database's still, wherever it is now: only the files go.
-            if warm {
-                if let Ok(db) = state.engine.database(&name) {
-                    let _ = state.engine.abandon_database(&db);
-                }
-            } else {
-                let _ = state.engine.drop_database(&name);
+            // here was written to by nobody, and read by nobody. Only
+            // the files go. One resumed carries on the history the
+            // record names, which is the database's still, wherever it
+            // is now. One taken up from the archive has a history of
+            // its own, which ends with it, and that alone: the history
+            // it carried on is the one the database is taken up from
+            // by the server that has it now, which reads its pages.
+            if let Ok(db) = state.engine.database(&name) {
+                let _ = state.engine.abandon_database(&db);
+            }
+            if !warm {
+                let _ = state.engine.end_history_named(&loaded.history);
             }
             let _ = state.access.lock().unwrap().remove(&name);
             return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} was given to another server meanwhile; reconnect")));
@@ -1509,6 +1566,236 @@ mod tests {
         assert_eq!(catalog.all().unwrap().len(), 1);
         // A name that is no database's is no path.
         assert_eq!(catalog.read("../nodes").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where a test's servers keep what they have, and what they share.
+    fn place() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("database-cluster-{}-{}", std::process::id(), TEMPORARIES.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// How a server of the cluster under `dir` is set up, at `node`:
+    /// one that lets nothing go for being idle, keeps no file of what
+    /// it lets go, and asks for a database a third of a second after
+    /// the server that has it was last heard from.
+    fn config(dir: &Path, node: &str) -> crate::ServerConfig {
+        let mut config = crate::ServerConfig::new(dir.join(node.replace(':', "-")), "the-administrator");
+        config.archive = Some(dir.join("archive"));
+        config.listen = node.parse().unwrap_or(config.listen);
+        config.cluster = Some(ClusterConfig { idle: Duration::ZERO, warm: 0, lead_after: Duration::from_millis(300), settle_after: Duration::from_millis(400), ..ClusterConfig::new(dir.join("cluster"), node) });
+        config
+    }
+
+    /// An address on this machine that nobody listens at.
+    fn free() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("127.0.0.1:{port}")
+    }
+
+    /// Waits up to ten seconds for `holds`.
+    async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("waited ten seconds for {what}");
+    }
+
+    // R-O24, R-O18. A database is in the engine from when its files
+    // are made on a server, and is that server's only when the record
+    // says so. Until then nobody is answered from it: a greeting waits.
+    // And if the record gives it to another server meanwhile, the copy
+    // made here goes, and of the archive's histories only its own ends:
+    // the one it carried on is the database's, wherever that is now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_being_taken_up_is_served_to_nobody_until_the_record_gives_it_to_this_server() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        // A database that was let go: all of it is in the archive.
+        assert!(claim(&state, "shop").unwrap());
+        state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        note_local(&state).unwrap();
+        detach(&state, "shop").await.unwrap();
+        let asleep = cluster.catalog.read("shop").unwrap().unwrap();
+        assert!(asleep.node.is_empty() && !asleep.history.is_empty());
+
+        // Taken up again, and held between the making of its files and
+        // the record that says it is here: where its password is noted.
+        let held = state.access.lock().unwrap();
+        let taking = tokio::spawn({
+            let state = state.clone();
+            async move { attach(&state, "shop", false, false).await }
+        });
+        until("the database's files to be made", || state.engine.database("shop").is_ok()).await;
+        let claimed = cluster.catalog.read("shop").unwrap().unwrap();
+        assert!(claimed.node == "a:1" && !claimed.loaded, "{claimed:?}");
+        assert!(cluster.is_arriving("shop"));
+        let greeting = tokio::spawn({
+            let state = state.clone();
+            async move { admit(&state, "shop", "a-password").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!greeting.is_finished(), "a greeting was answered from a database that was not yet this server's");
+
+        // The record gives it to another server meanwhile.
+        assert!(cluster.catalog.swap("shop", claimed.epoch, &Record { epoch: claimed.epoch + 1, node: "b:1".into(), ..claimed.clone() }).unwrap());
+        drop(held);
+        assert_eq!(taking.await.unwrap().unwrap_err().code, ErrorCode::Unavailable);
+        let told = greeting.await.unwrap().unwrap_err();
+        assert!(told.code == ErrorCode::Unavailable && told.message.contains("b:1"), "{told:?}");
+        assert!(state.engine.database("shop").is_err() && !cluster.is_arriving("shop"));
+        assert!(!state.config.data_dir.join("shop.db").exists());
+        let archive = database_engine::archive::Archive::new(Arc::new(database_engine::vfs::DiskVfs), &dir.join("archive"));
+        assert_eq!(archive.ended(&asleep.history).unwrap(), None, "the history the database is taken up from was ended by a server that did not get it");
+        let own: Vec<String> = archive.histories().unwrap().into_iter().filter(|history| *history != asleep.history).collect();
+        assert_eq!(own.len(), 1, "{own:?}");
+        assert!(archive.ended(&own[0]).unwrap().is_some(), "the history of a copy nobody has was left as one that goes on");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O24. A server that is taking a database up gives no other
+    // server its word for it, though it keeps a copy of the log whose
+    // primary is silent: it is the one the record names, or about to be.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_is_taking_a_database_up_promises_it_to_no_other() {
+        use database_protocol::message::Follow;
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        let promise = |term: u64| cluster.following.answer(&state, "shop--0", term, "h", Follow::Promise);
+        cluster.following.answer(&state, "shop--0", 1, "h", Follow::Append { generation: 2, offset: 0, bytes: b"a log".to_vec() }).unwrap();
+        std::thread::sleep(cluster.following.lead_after());
+        let taking = Cluster::arrive(&state, "shop--0");
+        // Counted, by whoever is at it.
+        let again = Cluster::arrive(&state, "shop--0");
+        drop(again);
+        assert_eq!(promise(2).unwrap_err().code, ErrorCode::Unavailable);
+        // A primary that still sends to its copy is told where the
+        // copy stands, as ever: only a promise is refused.
+        let told = cluster.following.answer(&state, "shop--0", 1, "h", Follow::Lead);
+        assert!(matches!(told, Ok(database_protocol::message::Response::Chunk(_))), "{told:?}");
+        drop(taking);
+        // Its primary was heard from just now, and is silent again.
+        std::thread::sleep(cluster.following.lead_after());
+        let database_protocol::message::Response::Chunk(position) = promise(2).unwrap() else { panic!("where a copy stands") };
+        assert_eq!(crate::follow::Position::decode(&position).unwrap().promised, 2);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O24. The server the record gives a database to is taking it
+    // up, and that takes a while. The servers that keep its log hear
+    // from nobody meanwhile, and could give one another their word: it
+    // is not taken over while that server says it is at work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_database_is_not_taken_over_from_the_server_that_is_taking_it_up() {
+        use database_protocol::message::Follow;
+        let dir = place();
+        let nodes = [free(), free(), free()];
+        let mut servers = Vec::new();
+        for node in &nodes {
+            servers.push(crate::Server::start(config(&dir, node)).await.unwrap());
+        }
+        let (name, history) = ("shop--0", format!("shop--0.{}", "5f".repeat(16)));
+        let catalog = servers[0].state.cluster.as_ref().unwrap().catalog.clone();
+        let claim = Record { node: nodes[0].clone(), loaded: false, history: history.clone(), copies: 3, followers: vec![nodes[1].clone(), nodes[2].clone()], term: 1, ..Record::default() };
+        assert!(catalog.swap(name, 0, &claim).unwrap());
+        let taking = Cluster::arrive(&servers[0].state, name);
+        for server in &servers[1..] {
+            let state = &server.state;
+            state.cluster.as_ref().unwrap().following.answer(state, name, 1, &history, Follow::Append { generation: 2, offset: 0, bytes: b"a log".to_vec() }).unwrap();
+        }
+        // Several times as long as a copy waits before its server asks.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(catalog.read(name).unwrap(), Some(Record { epoch: 1, ..claim.clone() }), "it was taken from a server that was taking it up");
+        // And once that server is at it no more, one of them asks and
+        // is given the other's word, as for any server that is silent.
+        drop(taking);
+        until("one of the servers that keep the log to ask for the database", || catalog.read(name).unwrap().is_some_and(|now| now.node != nodes[0])).await;
+        for server in servers {
+            server.stop().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O24. A server that takes a database over says it is taking it
+    // up from before it writes the record that gives it the database:
+    // whoever reads that record and asks finds it at work.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_takes_a_database_over_is_taking_it_up_from_before_the_record_says_so() {
+        use database_protocol::message::Follow;
+        let dir = place();
+        let nodes = [free(), free()];
+        let lost = free();
+        let mut servers = Vec::new();
+        for node in &nodes {
+            servers.push(crate::Server::start(config(&dir, node)).await.unwrap());
+        }
+        let (name, history) = ("shop--0", format!("shop--0.{}", "5f".repeat(16)));
+        let catalog = servers[0].state.cluster.as_ref().unwrap().catalog.clone();
+        let had = Record { node: lost, loaded: true, history: history.clone(), copies: 3, followers: nodes.to_vec(), term: 1, ..Record::default() };
+        assert!(catalog.swap(name, 0, &had).unwrap());
+        // Whichever of them is given it gets no further than its turn
+        // to take it up, which this test has.
+        let clusters: Vec<&Cluster> = servers.iter().map(|server| server.state.cluster.as_ref().unwrap()).collect();
+        let turns = [clusters[0].turn(name).await, clusters[1].turn(name).await];
+        for server in &servers {
+            let state = &server.state;
+            state.cluster.as_ref().unwrap().following.answer(state, name, 1, &history, Follow::Append { generation: 2, offset: 0, bytes: b"a log".to_vec() }).unwrap();
+        }
+        until("one of the servers that keep the log to be given the database", || catalog.read(name).unwrap().is_some_and(|now| nodes.contains(&now.node))).await;
+        let claimed = catalog.read(name).unwrap().unwrap();
+        let claimant = nodes.iter().position(|node| *node == claimed.node).unwrap();
+        assert!(!claimed.loaded && claimed.term > 1, "{claimed:?}");
+        assert!(clusters[claimant].is_arriving(name), "the server the record names is not taking the database up by its own account");
+        assert_eq!(clusters[claimant].following.answer(&servers[claimant].state, name, claimed.term + 9, &history, Follow::Promise).unwrap_err().code, ErrorCode::Unavailable);
+        // And the other, which hears from nobody, takes nothing from it.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert_eq!(catalog.read(name).unwrap(), Some(claimed));
+        drop(turns);
+        drop(clusters);
+        for server in servers {
+            server.stop().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O21, R-O24. What is left in an order is finished by the server
+    // that has the order, and an order that is being taken up is not
+    // yet here: nothing is read from it, and nothing done on its word.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_order_that_is_being_taken_up_is_not_looked_at_for_what_is_left_in_it() {
+        use database_protocol::query::Insert;
+        use database_protocol::value::Value;
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        let order = state.engine.create_shard("shop--order", 2).unwrap();
+        let mut txn = order.begin_write(state.config.lock_wait, false).unwrap();
+        for def in crate::order::order_tables() {
+            txn.ddl(&database_protocol::message::Ddl::CreateTable { def, if_not_exists: false }, None).unwrap();
+        }
+        txn.insert(&Insert::into("entries").set("role", "").set("body", Value::Bytes(Vec::new())), None).unwrap();
+        txn.commit().unwrap();
+        let looked = || cluster.uses.lock().unwrap().contains_key("shop--order");
+        let taking = Cluster::arrive(&state, "shop--order");
+        let sweeping = crate::order::sweeping(&state);
+        cluster.orders.notify_one();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!looked(), "an order that was not yet this server's was read for what is left in it");
+        drop(taking);
+        cluster.orders.notify_one();
+        until("the order to be looked at", looked).await;
+        sweeping.abort();
+        drop(order);
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

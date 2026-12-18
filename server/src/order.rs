@@ -795,6 +795,11 @@ pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
             for name in state.engine.names() {
                 let Some(database) = database_engine::engine::sharded_of(&name).filter(|database| name == order_name(database)) else { continue };
                 let Ok(order) = state.engine.database(&name) else { continue };
+                // Not one that is being taken up: what it holds is not
+                // the order's until the record says it is here.
+                if cluster.is_arriving(&name) {
+                    continue;
+                }
                 // Read here, not asked for: a look that finds nothing
                 // is no use of the order.
                 let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").limit(1).columns(["at"]), None));

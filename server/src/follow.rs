@@ -26,7 +26,11 @@
 //! holds copied to itself, writes the database's next record in the
 //! catalog with itself as the server that has it, and takes the
 //! database up from the archive's pages and that log
-//! (`Engine::take_up_with`), as a history of its own.
+//! (`Engine::take_up_with`), as a history of its own. From before it
+//! writes that record until the database is taken up, it gives no
+//! other server its word (`Cluster::arrive`): it hears from no primary
+//! itself, and a second follower that asked it then would write the
+//! next record over its own. Whoever is told so asks no further.
 //!
 //! **Why that loses nothing.** A history's log is written by one server
 //! only, the primary that made the history, so every copy of it is a
@@ -87,7 +91,7 @@ impl Position {
         w.buf
     }
 
-    fn decode(bytes: &[u8]) -> DbResult<Position> {
+    pub(crate) fn decode(bytes: &[u8]) -> DbResult<Position> {
         let mut r = Reader::new(bytes);
         let position = Position { promised: r.varint()?, history: r.str()?, generation: r.varint()?, offset: r.varint()? };
         r.finish()?;
@@ -303,6 +307,12 @@ impl Following {
         let leading = self.leading.lock().unwrap().get(name).cloned();
         if let Some(leading) = leading {
             return self.answer_as_primary(state, &leading, term, history, ask);
+        }
+        // One this server is taking up is its own by the record, or is
+        // about to be, and it is at work on it: it gives no other
+        // server its word, as a primary that is heard from gives none.
+        if matches!(ask, Follow::Promise) && state.cluster.as_ref().is_some_and(|cluster| cluster.is_arriving(name)) {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("this server is taking database {name:?} up, and promises it to no other")));
         }
         let answer = self.answer_as_copy(name, term, history, ask);
         // A copy is kept from here on, perhaps the first: looked at
@@ -846,13 +856,17 @@ impl Following {
         let others: Vec<String> = std::iter::once(record.node.clone()).chain(record.followers.iter().filter(|node| **node != me).cloned()).collect();
         let mut promised = Vec::new();
         for node in &others {
-            if let Ok(position) = self.ask(state, node, name, term, &record.history, Follow::Promise).await {
+            match self.ask(state, node, name, term, &record.history, Follow::Promise).await {
                 // Of a server that holds this history's log, however
                 // little of it: one that holds none of it says nothing
                 // about where it ends.
-                if position.promised == term && position.history == record.history {
-                    promised.push((node.clone(), (position.generation, position.offset)));
-                }
+                Ok(position) if position.promised == term && position.history == record.history => promised.push((node.clone(), (position.generation, position.offset))),
+                // A server that is taking the database up: the record
+                // gives it the database, or is about to. It is there,
+                // and nothing is taken from it, whatever the others
+                // would promise.
+                Err(e) if e.code == ErrorCode::Unavailable => return Ok(false),
+                _ => {}
             }
         }
         // With its own, more than half of the copies there are.
@@ -864,7 +878,10 @@ impl Following {
             self.fetch(state, node, name, term, &record.history, &dir, mine, *end).await?;
         }
         // The database's next record: this server's, in this term. Made
-        // by one server only: another that would take it over finds it.
+        // by one server only: another that would take it over finds it,
+        // and is told by this server that it is taking the database up
+        // from before the record is written until it is taken up.
+        let _arriving = crate::cluster::Cluster::arrive(state, name);
         let followers: Vec<String> = others.clone();
         let claim = Record { epoch: record.epoch + 1, node: me.clone(), loaded: false, term, followers, ..record.clone() };
         let (catalog, wanted, claimed) = (cluster.catalog.clone(), name.to_string(), claim.clone());
