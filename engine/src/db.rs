@@ -567,6 +567,13 @@ impl Database {
     /// archive is not known to hold, is first emptied and given the log
     /// files the archive has from its newest pages on: it is then
     /// opened as of those, and recovery brings it to its last commit.
+    ///
+    /// One that is being built from the archive (`archive_read_only`)
+    /// reads a history that is not its own, as of the checkpoint it was
+    /// begun with and no later one: the server that had the history
+    /// may be adding to it still, and a page read from a checkpoint it
+    /// wrote meanwhile, among pages of the one before, is a page of
+    /// another moment than theirs.
     #[cfg(feature = "cluster")]
     fn cached(vfs: &dyn Vfs, dir: &Path, name: &str, file: Arc<dyn crate::vfs::File>, options: &Options, new: bool) -> Result<(Arc<dyn crate::vfs::File>, Option<Arc<crate::cached::Cached>>)> {
         use crate::cached::{side_path, Cached};
@@ -578,10 +585,11 @@ impl Database {
         if cached.is_sparse() {
             let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
             let (from, of) = (archive.clone(), history.clone());
-            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, None)));
+            let upto = cached.layered().filter(|_| options.archive_read_only);
+            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, upto)));
             let whole = cached.layered().is_some() && crate::store::Store::peek(&*cached).is_ok_and(|meta| cached.layered() == Some(meta.wal_gen));
             if !whole {
-                let pages = crate::layer::Pages::open(archive, &history, None)?.ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and the archive holds none of {history}")))?;
+                let pages = crate::layer::Pages::open(archive, &history, upto)?.ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and the archive holds none of {history}")))?;
                 eprintln!("database: {name:?}: the archive does not hold the pages of this server's last checkpoint of it: its pages are read again from {history} as of log file {}, and the log since is applied", pages.generation);
                 cached.forget_all(u64::from(pages.pages))?;
                 // The log from there on: what this server still has of

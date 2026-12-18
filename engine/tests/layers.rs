@@ -21,7 +21,7 @@ use hoie_database_engine::db::Database;
 use hoie_database_engine::engine::{Engine, EngineOptions};
 use hoie_database_engine::layer::Pages;
 use hoie_database_engine::page::PAGE_SIZE;
-use hoie_database_engine::vfs::{Fate, Fault, MemVfs, OpKind, Rng, Vfs};
+use hoie_database_engine::vfs::{Fate, Fault, MemVfs, Op, OpKind, Rng, Vfs};
 
 const ARCHIVE: &str = "/archive";
 
@@ -441,4 +441,74 @@ fn a_copy_of_the_log_with_a_gap_before_it_is_refused() {
     let refused = second.take_up_with(&history, "test", Some(copy));
     assert!(refused.is_err(), "{refused:?}");
     assert!(second.database("test").is_err());
+}
+
+// R-O24: the server that had a history may add to it while another
+// takes it up: back after it was lost, it hands the archive its last
+// checkpoint's pages and the rest of its log. What is taken up is the
+// history as of one checkpoint, the one the taking began with, and the
+// log from there: no page of it is read as of a checkpoint the other
+// server wrote meanwhile.
+#[test]
+fn a_history_its_last_server_adds_to_meanwhile_is_taken_up_as_of_one_checkpoint() {
+    // The other server's checkpoint comes as the data file is made
+    // here, before the archive is asked which log files it has, or as
+    // the first log file is, after.
+    for (made, whole_log) in [(".db", true), (".wal-", false)] {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(29), Model::new());
+        let first = server(&vfs, "/a", 0);
+        let db = create(&first);
+        add(&db, &mut model, &mut rng, 300);
+        db.checkpoint().unwrap();
+        let history = first.history_of("test").unwrap();
+        // Committed since, and in the copy another server keeps.
+        add(&db, &mut model, &mut rng, 300);
+        let copy = Path::new("/b/followed/test");
+        vfs.create_dir_all(copy).unwrap();
+        for generation in hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap() {
+            let from = vfs.open(&hoie_database_engine::wal::wal_path(Path::new("/a"), "test", generation), false).unwrap();
+            let mut bytes = vec![0u8; from.len().unwrap() as usize];
+            hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+            let to = vfs.open(&copy.join(format!("wal-{generation}")), true).unwrap();
+            to.write_at(&bytes, 0).unwrap();
+            to.sync().unwrap();
+        }
+        // What the server that had it commits then is in no copy, and
+        // nobody is answered for it; its checkpoint's pages go to the
+        // archive, and the log file that ended with it.
+        db.tidy_archive_if(Arc::new(|| false));
+        let unanswered = Arc::new(std::sync::Mutex::new(model.clone()));
+        let (old, theirs, mut more, mut done) = (db.clone(), unanswered.clone(), Rng::new(31), false);
+        let second = server(&vfs, "/b", 4);
+        vfs.set_plan(Some(Box::new(move |op: &Op| {
+            let path = op.path.to_string_lossy();
+            if !done && matches!(op.kind, OpKind::Create) && path.contains("/b/test--") && path.contains(made) {
+                done = true;
+                add(&old, &mut theirs.lock().unwrap(), &mut more, 300);
+                old.checkpoint().unwrap();
+            }
+            Fault::None
+        })));
+        assert!(second.take_up_with(&history, "test", Some(copy)).unwrap());
+        vfs.set_plan(None);
+        let unanswered = unanswered.lock().unwrap().clone();
+        assert!(unanswered.len() > model.len(), "the other server's checkpoint came while the history was taken up");
+        // Every commit the copy holds; and where the archive had the
+        // log file whole by then, what the other server committed to
+        // the end of it, which is the same log.
+        let mut model = if whole_log { unanswered } else { model };
+        let taken = second.database("test").unwrap();
+        verify(&taken, &model);
+        taken.check().unwrap();
+        // And so it is read wherever it is taken up next.
+        add(&taken, &mut model, &mut rng, 10);
+        let handed = second.detach_database(&taken, false).unwrap();
+        drop(taken);
+        let third = server(&vfs, "/c", 0);
+        assert!(third.take_up(&handed, "test").unwrap());
+        let db = third.database("test").unwrap();
+        verify(&db, &model);
+        db.check().unwrap();
+    }
 }
