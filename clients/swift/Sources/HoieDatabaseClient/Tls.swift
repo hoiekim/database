@@ -676,7 +676,7 @@ func openTls(_ config: Config, _ tls: Tls, host: String, deadline: Double) throw
     // is told as that, whether or not the server can be reached.
     switch tls.trust {
     case .system:
-        _ = try systemBundle()
+        _ = try pemCertificates(file: systemBundle())
     case .authority(let path), .certificate(let path):
         _ = try pemCertificates(file: path)
     }

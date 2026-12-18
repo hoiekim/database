@@ -1486,13 +1486,16 @@ public struct Roles {
         try expectOk(call(.grant(role: role, table: nil, rights: rights.wire())))
     }
 
-    /// Takes the rights on one table away. Rights the role holds on every
-    /// table it keeps on this one too.
+    /// Takes rights on one table from a role. Fails with
+    /// `.invalidRequest`, having changed nothing, if the role holds one of
+    /// them on every table: such a right is taken with `revokeEverywhere`.
     public func revoke(_ role: String, _ rights: Rights, on table: String) throws {
         try expectOk(call(.revoke(role: role, table: table, rights: rights.wire())))
     }
 
-    /// Takes the rights on every table away; those on one table stay.
+    /// Takes rights from a role on every table, however they were granted,
+    /// those granted on one table included. When this returns, no statement
+    /// that begins runs by them.
     public func revokeEverywhere(_ role: String, _ rights: Rights) throws {
         try expectOk(call(.revoke(role: role, table: nil, rights: rights.wire())))
     }

@@ -820,6 +820,25 @@ final class TlsTests: OwnServerCase {
         refused(with(Tls.authority(tlsFixture("server.pem"))), handshake)
         refused(with(Tls.authority("/nowhere/ca.pem")), "TLS cannot be set up: /nowhere/ca.pem")
         refused(with(Tls.authority(tlsFixture("server.key"))), "holds no certificate")
+        #if !canImport(Network)
+        // The system's file is read before anything is sent too: one that
+        // cannot be read, or holds no certificate, is told as that, even
+        // where no server listens.
+        var nowhere = try Config(url: "database://test:\(testPassword)@127.0.0.1:1?tls=on")
+        nowhere.connectTimeout = 5
+        let before = ProcessInfo.processInfo.environment["SSL_CERT_FILE"]
+        defer {
+            if let before = before {
+                setenv("SSL_CERT_FILE", before, 1)
+            } else {
+                unsetenv("SSL_CERT_FILE")
+            }
+        }
+        setenv("SSL_CERT_FILE", "/nowhere/system.pem", 1)
+        refused(nowhere, "TLS cannot be set up: /nowhere/system.pem")
+        setenv("SSL_CERT_FILE", tlsFixture("server.key"), 1)
+        refused(nowhere, "TLS cannot be set up: \(tlsFixture("server.key")) holds no certificate")
+        #endif
     }
 
     /// The authorities of `tls_ca` and the names a certificate is for are
