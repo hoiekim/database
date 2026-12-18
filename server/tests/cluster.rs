@@ -1380,6 +1380,17 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     tx.update(Update::table("accounts").key([there]).set("balance", 1)).await?;
     tx.rollback().await?;
     assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (95, 0));
+    // A savepoint stands on every shard it comes to, before and after.
+    let tx = shop.begin_optimistic().await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 96)).await?;
+    tx.savepoint("s").await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 1)).await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 1)).await?;
+    tx.rollback_to("s").await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 2)).await?;
+    tx.commit().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (96, 2));
+    shop.batch(Batch::new().add(Update::table("accounts").key([here]).set("balance", 95)).add(Update::table("accounts").key([there]).set("balance", 0))).await?;
 
     // On one shard it is that shard's transaction, of any kind.
     shop.transaction(async |tx| tx.update(Update::table("accounts").key([elsewhere]).set("balance", col("balance") + 1)).await).await?;

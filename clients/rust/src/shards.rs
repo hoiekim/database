@@ -125,6 +125,9 @@ pub(crate) struct Across {
     time: Option<i64>,
     /// The shards it has begun on, each with the connection it holds.
     open: Vec<(u32, PooledConn)>,
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    savepoints: Vec<String>,
 }
 
 fn unexpected(what: &str) -> DbError {
@@ -133,7 +136,7 @@ fn unexpected(what: &str) -> DbError {
 
 impl Across {
     pub(crate) fn new(whole: Arc<Pool>, shards: Arc<Shards>, kind: TxnKind, lock_wait_ms: u64) -> Across {
-        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new() }
+        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new() }
     }
 
     /// Whether it has begun on more than one shard.
@@ -145,7 +148,6 @@ impl Across {
     fn shard_for(&self, request: &Request) -> DbResult<u32> {
         let map = self.shards.map.lock().unwrap().clone();
         let route = match request {
-            Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) => return Err(DbError::invalid("a savepoint is of one database: a transaction on a sharded database has none")),
             Request::Ddl(_) => return Err(DbError::invalid("the tables of a sharded database are changed outside a transaction")),
             request => map.route(request, &[]),
         };
@@ -177,11 +179,39 @@ impl Across {
             },
         }
         conn.held = true;
+        for name in &self.savepoints {
+            conn.conn().call(Request::Savepoint(name.clone())).await?;
+        }
         self.open.push((shard, conn));
         Ok(&mut self.open.last_mut().expect("just pushed").1)
     }
 
+    /// A savepoint made, gone back to or let go of: on every shard the
+    /// transaction has begun on.
+    async fn savepoint(&mut self, request: Request) -> DbResult<Response> {
+        let unknown = |name: &str| DbError::not_found(format!("no savepoint {name:?}"));
+        match &request {
+            Request::Savepoint(name) => self.savepoints.push(name.clone()),
+            Request::RollbackTo(name) => {
+                let at = self.savepoints.iter().rposition(|kept| kept == name).ok_or_else(|| unknown(name))?;
+                self.savepoints.truncate(at + 1);
+            }
+            Request::Release(name) => {
+                let at = self.savepoints.iter().rposition(|kept| kept == name).ok_or_else(|| unknown(name))?;
+                self.savepoints.truncate(at);
+            }
+            _ => unreachable!("asked only for the requests about savepoints"),
+        }
+        for (_, conn) in &mut self.open {
+            conn.conn().call(request.clone()).await?;
+        }
+        Ok(Response::Ok)
+    }
+
     pub(crate) async fn call(&mut self, request: Box<Request>) -> DbResult<Response> {
+        if matches!(*request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_)) {
+            return self.savepoint(*request).await;
+        }
         let shard = self.shard_for(&request)?;
         let (shards, whole) = (self.shards.clone(), self.whole.clone());
         match self.on(shard).await?.conn().call_boxed(request).await {

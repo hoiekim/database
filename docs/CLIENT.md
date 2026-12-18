@@ -1093,9 +1093,8 @@ db.create_reference_table(items).await?;                // copied whole into eve
   reference tables. `exclusive` and `begin` are on one shard: a
   statement of theirs for a second shard is refused. A reading
   transaction reads each shard as it was when it first came to it, so
-  what it reads on two shards may be of two moments. Savepoints work
-  through a server; the Rust client, which sends statements to the
-  shards itself, refuses them on a sharded database.
+  what it reads on two shards may be of two moments. A savepoint
+  stands on every shard the transaction comes to.
 - **Not on a sharded database:** named locks, and `dump`, `restore`,
   `base` and `recover` of the database as a whole (each shard is a
   database named `shop--0`, `shop--1` and so on, and is dumped as one).
