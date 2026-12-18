@@ -3311,6 +3311,57 @@ answered before or during a kill was there afterwards. The same with
 one client and rows of a few bytes, the test that runs with the
 others: 3.1 to 3.9 s over twelve kills.
 
+**What a read and a write on one shard cost (G8).** YCSB as above
+("TPC-C and YCSB, one node each"): 100,000 records of a kilobyte,
+100,000 requests a workload from 16 connections, by a client that
+sends each request to its shard. First on one server, where the plain
+cluster's router and server are what a shard's are, three runs each
+taken in turn and the middle one given:
+
+```sh
+BENCH_SERVERS=1 BENCH_SHARDS=1 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
+BENCH_SERVERS=1 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
+```
+
+| Reads only (workload C) | a database of the cluster | a sharded database of one shard | | a database of the cluster | of four shards |
+|---|---:|---:|---|---:|---:|
+| Reads a second | 66,431 (65,504–68,455) | 72,645 (72,565–78,932) | | 70,498 (70,432–85,452) | 64,440 (59,311–76,481) |
+| Median, 99th percentile | 207 µs, 771 µs | 190 µs, 683 µs | | 193 µs, 704 µs | 215 µs, 734 µs |
+| The server's CPU for a read | 17 µs | 15 µs | | 15 µs | 19 µs |
+
+A read sent to a shard costs its server what a read costs any database
+of the cluster: with one shard, 15 µs against 17, and 0.92 of the time
+at the median. G8 asks for that within a tenth. With four shards on
+the one server the same sixteen connections are spread over four
+databases, each then answering a quarter as often for each time it is
+woken, and a read costs 19 µs against 15 and takes 1.11 times as long.
+That is what spreading costs on one machine, where nothing was gained
+by it; it is not paid for each read of a shard.
+
+A write, on three servers and four shards, workload A (half reads,
+half updates), beside the plain cluster on one server:
+
+| Workload A | a database of the cluster, one server | four shards on three servers, the log on one | the log on three |
+|---|---:|---:|---:|
+| Requests a second | 38,356 (36,142–44,483) | 27,987 | 19,985 (17,872–22,221) |
+| Median | 361 µs | 435 µs | 655 µs |
+
+Four runs of the first and last, one of the middle. Kept on three
+servers, the log costs an update the trip to a follower and its sync,
+about 0.2 ms at the median of all requests, half of which are reads:
+G8 names that as the price of a write on a shard. With the log on one,
+a request takes 1.2 times as long as on the plain cluster: four logs
+are then synced to the one disk where the plain cluster syncs one, and
+fewer commits share each sync.
+
+**The write rate against shards (G2)** was not shown. G2 is the total
+write rate at twelve servers against three; here every server, the
+router and the benchmark's client share four cores and one disk.
+Workload A on three servers with the log on one, two runs each: 36,719
+and 40,160 requests a second with one shard, 40,333 and 43,729 with
+two, 39,894 and 40,846 with four, 33,506 and 41,123 with eight. The
+machine, not the number of writers, sets that rate.
+
 ## One user's account list
 
 The mail application asks for a user's accounts on every account list
