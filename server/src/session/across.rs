@@ -38,6 +38,9 @@ fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>>
         Response::Rows { set, .. } => Ok(set),
         other => Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} where rows were expected"))),
     });
+    if let Merge::Read(q) = merge {
+        return Ok(rows(read_of(q, sets.collect::<DbResult<_>>()?)?));
+    }
     let mut all = sets.next().ok_or_else(|| DbError::new(ErrorCode::Internal, "no shard answered a statement"))??;
     if *merge != Merge::Same {
         for set in sets {
@@ -50,10 +53,30 @@ fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>>
             };
         }
     }
-    if let Merge::Read(q) = merge {
-        put_in_order(q, &mut all);
-    }
     Ok(rows(all))
+}
+
+/// The answer to `q` from what each of several shards answered
+/// `asked_of_each(q)`, in the order of the shards: their groups put
+/// together, for a query that groups or aggregates, and else their
+/// rows, in the query's order and cut as it says.
+fn read_of(q: &Query, sets: Vec<RowSet>) -> DbResult<RowSet> {
+    if q.is_aggregate() {
+        // What it selects outside its aggregates each shard worked
+        // out, parameters and the time among it: none is needed here.
+        return database_engine::exec::of_shards(q, &[], 0, sets).map_err(|e| e.into_db());
+    }
+    let mut sets = sets.into_iter();
+    let mut all = sets.next().ok_or_else(|| DbError::new(ErrorCode::Internal, "no shard answered a query"))?;
+    for set in sets {
+        all.rows.extend(set.rows);
+        all.total = match (all.total, set.total) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        };
+    }
+    put_in_order(q, &mut all);
+    Ok(all)
 }
 
 /// A query for several shards as each of them is asked it: its first
@@ -61,7 +84,7 @@ fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>>
 /// ordered by after their columns.
 fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
     if q.is_aggregate() {
-        return Err(DbError::invalid("a query that counts or groups over several shards is not answered yet: give the shard key, or ask each shard"));
+        return database_engine::exec::asked_of_each_shard(q).map_err(|e| e.into_db());
     }
     let mut each = q.clone();
     each.offset = 0;
@@ -447,22 +470,7 @@ impl Session {
                 other => return Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} to a query"))),
             };
         }
-        let mut all: Option<RowSet> = None;
-        for set in sets.into_values() {
-            match &mut all {
-                None => all = Some(set),
-                Some(all) => {
-                    all.rows.extend(set.rows);
-                    all.total = match (all.total, set.total) {
-                        (Some(a), Some(b)) => Some(a + b),
-                        _ => None,
-                    };
-                }
-            }
-        }
-        let mut all = all.ok_or_else(|| DbError::new(ErrorCode::Internal, "a sharded database of no shards"))?;
-        put_in_order(q, &mut all);
-        Ok(rows(all))
+        Ok(rows(read_of(q, sets.into_values().collect())?))
     }
 
     /// A change to the tables: the same on every shard, at one place in

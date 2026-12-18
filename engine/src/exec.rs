@@ -985,7 +985,10 @@ fn add(a: &Value, b: &Value) -> Result<Value> {
     eval::arith(ArithOp::Add, a, b)
 }
 
-fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
+/// The parts of a query that groups: the largest parts of what it
+/// selects, tests and sorts by that hold no aggregate, and its
+/// aggregates, each where it stands in the query.
+fn parts_of(q: &Query) -> Result<(Vec<&Expr>, Vec<&Expr>)> {
     if q.select.is_empty() {
         return Err(invalid("a query that groups must say what to select"));
     }
@@ -1007,7 +1010,12 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             return Err(invalid("a group key cannot hold an aggregate"));
         }
     }
-    let new_group = |known: AggValues| Group {
+    Ok((plain, agg_nodes))
+}
+
+/// A group of no rows yet.
+fn new_group(agg_nodes: &[&Expr], known: AggValues) -> Group {
+    Group {
         known,
         accs: agg_nodes
             .iter()
@@ -1021,7 +1029,21 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
             })
             .collect(),
         seen: agg_nodes.iter().map(|_| HashSet::new()).collect(),
-    };
+    }
+}
+
+/// Whether `value` takes the place of `best`, the least or the greatest
+/// so far.
+fn betters(func: AggFunc, value: &Value, best: &Value) -> Result<bool> {
+    if best.is_null() {
+        return Ok(true);
+    }
+    let o = eval::compare(value, best)?.unwrap_or(Ordering::Equal);
+    Ok(if func == AggFunc::Min { o == Ordering::Less } else { o == Ordering::Greater })
+}
+
+fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
+    let (plain, agg_nodes) = parts_of(q)?;
 
     let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
@@ -1035,7 +1057,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
                 for e in &plain {
                     known.insert(*e as *const Expr, eval(ctx, scope, e)?);
                 }
-                groups.push(new_group(known));
+                groups.push(new_group(&agg_nodes, known));
                 index.insert(key, groups.len() - 1);
                 groups.len() - 1
             }
@@ -1062,15 +1084,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
                 Acc::Count(count) => *count += 1,
                 Acc::Sum(sum) => *sum = add(sum, &value)?,
                 Acc::Best(best) => {
-                    let better = best.is_null() || {
-                        let o = eval::compare(&value, best)?.unwrap_or(Ordering::Equal);
-                        if *func == AggFunc::Min {
-                            o == Ordering::Less
-                        } else {
-                            o == Ordering::Greater
-                        }
-                    };
-                    if better {
+                    if betters(*func, &value, best)? {
                         *best = value;
                     }
                 }
@@ -1098,9 +1112,14 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
         for e in &plain {
             known.insert(*e as *const Expr, eval(ctx, outer, e).unwrap_or(Value::Null));
         }
-        groups.push(new_group(known));
+        groups.push(new_group(&agg_nodes, known));
     }
+    groups_out(ctx, q, outer, &agg_nodes, groups)
+}
 
+/// The rows a grouping query gives for its groups, each with what its
+/// aggregates came to: tested, sorted and cut as the query says.
+fn groups_out(ctx: &Ctx, q: &Query, outer: &Scope, agg_nodes: &[&Expr], groups: Vec<Group>) -> Result<RowSet> {
     let columns: Vec<String> = q.select.iter().map(|s| s.name.clone()).collect();
     let mut out: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
     for mut group in groups {
@@ -1136,6 +1155,130 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     let rows: Vec<Vec<Value>> = out.into_iter().skip(q.offset as usize).take(q.limit.unwrap_or(u64::MAX) as usize).map(|(_, row)| row).collect();
     let affected = rows.len() as u64;
     Ok(RowSet { columns, rows, affected, total: q.with_total.then_some(total) })
+}
+
+/// A query that groups or aggregates, as each shard of a sharded
+/// database is asked it when it reads several: the shard's groups,
+/// each with its group keys, the parts of the query that hold no
+/// aggregate, how many rows the shard had of it, and what each
+/// aggregate came to there. An average is asked for as its sum and its
+/// count. `of_shards` makes the query's answer of what they give
+/// (`docs/SCALING.md`, section 6).
+#[cfg(feature = "cluster")]
+pub fn asked_of_each_shard(q: &Query) -> Result<Query> {
+    let (plain, agg_nodes) = parts_of(q)?;
+    let mut each = q.clone();
+    (each.having, each.offset, each.limit, each.with_total) = (None, 0, None, false);
+    each.order_by.clear();
+    let item = |name: String, expr: Expr| Select { name, expr };
+    each.select = q.group_by.iter().enumerate().map(|(n, e)| item(format!("key {n}"), e.clone())).collect();
+    each.select.extend(plain.iter().enumerate().map(|(n, e)| item(format!("part {n}"), (*e).clone())));
+    each.select.push(item("rows".to_string(), database_protocol::expr::count()));
+    for (n, node) in agg_nodes.iter().enumerate() {
+        let Expr::Agg { func, arg, filter, distinct } = node else { unreachable!() };
+        if *distinct {
+            // Each shard would count a value the others have too.
+            return Err(invalid("an aggregate over distinct values is not answered over several shards: give the shard key, or group by the values and count the groups"));
+        }
+        if *func == AggFunc::Avg {
+            for (part, func) in [("sum", AggFunc::Sum), ("count", AggFunc::Count)] {
+                each.select.push(item(format!("{part} {n}"), Expr::Agg { func, arg: arg.clone(), filter: filter.clone(), distinct: false }));
+            }
+        } else {
+            each.select.push(item(format!("agg {n}"), (*node).clone()));
+        }
+    }
+    Ok(each)
+}
+
+/// The answer to `q`, a query that groups or aggregates over several
+/// shards, from what each shard answered `asked_of_each_shard(q)`, in
+/// the order of the shards. Counts and sums are added, the least and
+/// the greatest taken, lists joined, and an average divided once the
+/// sums and counts of all are together; then the query's own `having`,
+/// order and cut are applied, as on one database.
+#[cfg(feature = "cluster")]
+pub fn of_shards(q: &Query, params: &[Value], now: i64, shards: Vec<RowSet>) -> Result<RowSet> {
+    struct Nothing;
+    impl btree::Pages for Nothing {
+        fn page(&self, _: crate::page::PageId) -> Result<crate::page::Page> {
+            Err(invalid("a query over several shards reads no table where their answers are put together"))
+        }
+    }
+    let (plain, agg_nodes) = parts_of(q)?;
+    let short = || Error::db(ErrorCode::Internal, "a shard answered fewer columns than it was asked for");
+    let counted = |value: Option<Value>| match value {
+        Some(Value::Int(n)) if n >= 0 => Ok(n as u64),
+        _ => Err(Error::db(ErrorCode::Internal, "a shard answered a count that is none")),
+    };
+    let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+    // Each group, and whether a shard that had rows of it has said
+    // what its parts without aggregates are.
+    let mut groups: Vec<(Group, bool)> = Vec::new();
+    for set in shards {
+        for row in set.rows {
+            let mut cells = row.into_iter();
+            let keys: Vec<Value> = cells.by_ref().take(q.group_by.len()).collect();
+            let parts: Vec<Value> = cells.by_ref().take(plain.len()).collect();
+            if keys.len() < q.group_by.len() || parts.len() < plain.len() {
+                return Err(short());
+            }
+            let rows = counted(cells.next())?;
+            let key = row_key(&keys);
+            let g = *index.entry(key).or_insert_with(|| {
+                groups.push((new_group(&agg_nodes, AggValues::new()), false));
+                groups.len() - 1
+            });
+            let (group, said) = &mut groups[g];
+            // From the first shard that had rows of the group: on one
+            // with none, they were worked out with no row to read.
+            if !*said && (rows > 0 || group.known.is_empty()) {
+                group.known = plain.iter().zip(parts).map(|(e, value)| (*e as *const Expr, value)).collect();
+                *said = rows > 0;
+            }
+            for (node, acc) in agg_nodes.iter().zip(&mut group.accs) {
+                let Expr::Agg { func, .. } = node else { unreachable!() };
+                let value = cells.next().ok_or_else(short)?;
+                match acc {
+                    Acc::Count(count) => *count += counted(Some(value))?,
+                    Acc::Sum(sum) => {
+                        if !value.is_null() {
+                            *sum = add(sum, &value)?;
+                        }
+                    }
+                    Acc::Best(best) => {
+                        if !value.is_null() && betters(*func, &value, best)? {
+                            *best = value;
+                        }
+                    }
+                    Acc::Avg(sum, count) => {
+                        if !value.is_null() {
+                            *sum = add(sum, &value)?;
+                        }
+                        *count += counted(cells.next())?;
+                    }
+                    Acc::Collect(items) => {
+                        if let Value::List(more) = value {
+                            items.extend(more);
+                        }
+                    }
+                    Acc::Bool(state) => {
+                        if let Value::Bool(b) = value {
+                            *state = Some(match (*state, func) {
+                                (None, _) => b,
+                                (Some(s), AggFunc::BoolAnd) => s && b,
+                                (Some(s), _) => s || b,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let groups = groups.into_iter().map(|(group, _)| group).collect();
+    let (catalog, cost) = (crate::catalog::Catalog::default(), eval::Cost::default());
+    let ctx = Ctx { pages: &Nothing, catalog: &catalog, now, deadline: None, tape: None, params, cost: &cost, plan: false, role: None, watch: None, held: None };
+    groups_out(&ctx, q, &Scope::default(), &agg_nodes, groups)
 }
 
 /// The first column of each row of a query inside an expression.

@@ -1228,8 +1228,9 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     let read = shop.batch(Batch::new().add(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).add(Query::table("orders").filter(col("n").eq(1)).columns(["customer"])).add(Query::table("items").order_by(col("id")))).await?;
     assert_eq!(column::<i64>(&read[0], "customer"), [39, 38, 37]);
     assert_eq!((read[0].columns().len(), read[1].len(), column::<i64>(&read[2], "price")), (1, 20, vec![5, 7]));
-    let counted = shop.batch(Batch::new().add(Query::table("orders").select("n", count())).add(Query::table("orders").key([7, 1]))).await.unwrap_err();
-    assert!(counted.message.contains("counts or groups"), "{counted}");
+    // And one that counts is counted over all of them.
+    let counted = shop.batch(Batch::new().add(Query::table("orders").select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
+    assert_eq!((column::<i64>(&counted[0], "n"), counted[1].len()), (vec![60], 1));
     let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
     for refused in [shop.query(Query::table("orders").filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
         let refused = refused.unwrap_err();
@@ -1315,6 +1316,113 @@ fn customer_in(n: u32, shards: u32) -> i64 {
 
 /// How many transactions across shards hold rows of a shard now, as
 /// the shard's own report says.
+// R-O25. A query that counts or groups reads every shard it must and
+// answers as one database that held all the rows would: counts and
+// sums added, the least and the greatest taken, averages worked out
+// over all the rows, and the query's own `having`, order and cut
+// applied to the groups of all the shards together. The same queries
+// are asked of a sharded database and of a database of the cluster
+// with the same rows, and the answers compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_database() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    administrator.admin().create_database("one", PASSWORD).await?;
+    let (shop, one) = (Client::connect_url(&url(&router, "shop")).await?, Client::connect_url(&url(&router, "one")).await?);
+    let sales = || {
+        TableDef::new("sales")
+            .column(ColumnDef::new("customer", Type::Int))
+            .column(ColumnDef::new("n", Type::Int))
+            .column(ColumnDef::new("amount", Type::Int))
+            .column(ColumnDef::new("price", Type::Float).nullable())
+            .column(ColumnDef::new("paid", Type::Bool))
+            .column(ColumnDef::new("note", Type::Text).nullable())
+            .primary_key(["customer", "n"])
+    };
+    shop.create_sharded_table(sales(), ["customer"]).await?;
+    one.create_table(sales()).await?;
+    // 37 customers, of whom some have no price and some no note, so
+    // that every shard has groups the others lack and values that are
+    // NULL.
+    for db in [&shop, &one] {
+        for start in (0..300i64).step_by(50) {
+            let mut insert = Insert::into("sales").columns(["customer", "n", "amount", "price", "paid", "note"]);
+            for row in start..start + 50 {
+                let (customer, n) = (row % 37, row / 37);
+                let price = if row % 5 == 0 { Value::Null } else { Value::Float((row % 11) as f64 * 1.5) };
+                let note = if row % 7 == 0 { Value::Null } else { Value::Text(format!("note {}", row % 4)) };
+                insert = insert.values([Value::Int(customer), Value::Int(n), Value::Int(row * 3 % 101 - 20), price, Value::Bool(row % 3 == 0), note]);
+            }
+            db.insert(insert).await?;
+        }
+    }
+    let total = || sum(col("amount"));
+    let agg = |func: AggFunc, arg: Expr| Expr::Agg { func, arg: Some(Box::new(arg)), filter: None, distinct: false };
+    let count_of = |arg: Expr| agg(AggFunc::Count, arg);
+    // What a query answered: its rows as they came, and how many there
+    // were before it was cut.
+    let answer = |rows: &Rows| (rows.columns().to_vec(), rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(), rows.total());
+    let queries: Vec<(&str, Query)> = vec![
+        ("the rows counted", Query::table("sales").select("rows", count())),
+        ("each aggregate, of all", Query::table("sales").select("rows", count()).select("priced", count_of(col("price"))).select("total", total()).select("cheapest", min(col("price"))).select("dearest", max(col("price"))).select("mean", avg(col("amount"))).select("mean price", avg(col("price")))),
+        ("of no row", Query::table("sales").filter(col("amount").gt(10_000)).select("rows", count()).select("total", total()).select("mean", avg(col("amount"))).select("least", min(col("amount")))),
+        ("by customer", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).select("total", total()).select("mean", avg(col("price"))).order_by(col("customer").asc())),
+        ("by an expression of the key", Query::table("sales").group_by([col("customer") % 5]).select("fifth", col("customer") % 5).select("total", total()).select("dearest", max(col("price"))).order_by((col("customer") % 5).asc())),
+        ("by a column that is no key", Query::table("sales").group_by([col("note")]).select("note", col("note")).select("rows", count()).select("mean", avg(col("amount"))).order_by(col("note").asc())),
+        ("by two", Query::table("sales").group_by([col("paid"), col("note")]).select("paid", col("paid")).select("note", col("note")).select("total", total()).order_by(col("paid").asc()).order_by(col("note").asc())),
+        ("the groups that have much, the greatest first, and cut", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("total", total()).having(total().gt(200)).order_by(total().desc()).order_by(col("customer").asc()).offset(2).limit(5)),
+        ("ordered by a selected item's name, with how many there were", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).order_by(col("rows").desc()).order_by(col("customer").desc()).limit(4).with_total()),
+        ("an aggregate over some of the rows", Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("noted", count().filter(col("note").is_not_null())).select("mean of the dear", avg(col("amount")).filter(col("price").gt(6.0))).order_by(col("paid").asc())),
+        ("what is worked out of aggregates", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("share", total() * 100 / count()).select("spread", max(col("amount")) - min(col("amount"))).order_by(col("customer").asc())),
+        ("whether any, and whether all", Query::table("sales").group_by([col("customer") % 3]).select("third", col("customer") % 3).select("any", agg(AggFunc::BoolOr, col("paid"))).select("all", agg(AggFunc::BoolAnd, col("amount").gt(-21))).order_by((col("customer") % 3).asc())),
+        ("what holds no aggregate, of rows that one shard has", Query::table("sales").filter(col("customer").eq(5)).select("customer", col("customer")).select("doubled", col("customer") * 2).select("rows", count())),
+        ("a filter and a range of the key", Query::table("sales").filter(col("customer").ge(10).and(col("customer").lt(20))).group_by([col("paid")]).select("paid", col("paid")).select("total", total()).order_by(col("paid").asc())),
+    ];
+    for (what, query) in &queries {
+        let (sharded, plain) = (shop.query(query.clone()).await?, one.query(query.clone()).await?);
+        assert_eq!(answer(&sharded), answer(&plain), "{what}");
+        assert!(!plain.is_empty(), "{what}: the plain database answers something");
+    }
+    // The values of a group as a list: every shard's, in whatever order.
+    let listed = Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("amounts", collect(col("amount"))).order_by(col("paid").asc());
+    let lists = |rows: &Rows| -> Vec<Vec<i64>> {
+        let sorted = |row: &Row| {
+            let mut items: Vec<i64> = row.get("amounts").expect("a list of numbers");
+            items.sort();
+            items
+        };
+        rows.iter().map(sorted).collect()
+    };
+    assert_eq!(lists(&shop.query(listed.clone()).await?), lists(&one.query(listed).await?));
+    // With values given each time, and in a batch with other queries.
+    let above = Prepared::new(Query::table("sales").filter(col("amount").gt(param(0))).select("rows", count()).select("total", total() + param(1)));
+    for floor in [-100i64, 0, 50, 500] {
+        assert_eq!(answer(&shop.execute(&above, [floor, 7]).await?), answer(&one.execute(&above, [floor, 7]).await?), "above {floor}");
+    }
+    let both = |db: &Client| {
+        let db = db.clone();
+        async move { db.batch(Batch::new().add(queries_of_a_batch().0).add(queries_of_a_batch().1)).await }
+    };
+    let (sharded, plain) = (both(&shop).await?, both(&one).await?);
+    assert_eq!((answer(&sharded[0]), answer(&sharded[1])), (answer(&plain[0]), answer(&plain[1])));
+    // Each value counted once is the one thing shards cannot each say.
+    let once = shop.query(Query::table("sales").select("notes", count_of(col("note")).distinct())).await.unwrap_err();
+    assert_eq!(once.code, ErrorCode::InvalidRequest);
+    assert!(once.message.contains("distinct"), "{once}");
+    // By its key a customer is on one shard, which answers as it always did.
+    let seven = Query::table("sales").range(KeyRange::eq([7])).select("notes", count_of(col("note")).distinct()).select("total", total());
+    assert_eq!(answer(&shop.query(seven.clone()).await?), answer(&one.query(seven).await?));
+    Ok(())
+}
+
+/// Two queries for one batch: a grouping one and a plain one.
+fn queries_of_a_batch() -> (Query, Query) {
+    (Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))
+}
+
 async fn waiting_on(shard: &Client) -> DbResult<u64> {
     let stats = shard.admin().stats().await?;
     let said = stats.lines().find(|line| line.starts_with("shard ")).unwrap_or_else(|| panic!("a shard says where it is in the order: {stats}"));
