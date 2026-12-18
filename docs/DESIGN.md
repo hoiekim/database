@@ -637,6 +637,123 @@ table as it stood at commits made before the kill. `faults.rs` itself
 runs a second time with an archive on the failing disk
 (`faults_archived.rs`).
 
+### Pages in the archive (`layer.rs`, `cached.rs`)
+
+Only in a build with `cluster`, and only for an engine told to
+(`Options::layers`, which a server of a cluster sets). The archive of
+the log restores a database by copying a base and replaying what
+follows, which costs in proportion to the database. For a database to
+move between servers at the cost of what is then read from it, and to
+be larger than the volume of the server that has it, the archive is
+also given the pages themselves.
+
+**A layer is what one checkpoint wrote.** Whatever is written to the
+data file passes through `Cached`, which stands between the store and
+the file and notes the number of each page written. When a checkpoint
+has handed its log files to the archive, the pages noted since the
+last layer are written there as one file: their numbers, ascending and
+under a checksum, then the pages. A base and the layers after it are
+every page as of each of those checkpoints, and a page is read from
+the newest layer that holds it, or from the base (`Pages`). Sixteen
+layers of a kind in a row are written again as one and removed, so a
+history holds a few dozen however long it runs, and whoever opens it
+reads that many indexes: four bytes for each page changed since the
+base, and no page.
+
+**A page noted as changed is one until a layer that holds it is in
+the archive whole.** A page written while a layer is being copied is
+noted again after its write, so that a copy that caught half of it is
+followed by one that has all. A layer that cannot be written leaves
+its pages noted, and the next holds them too. What the archive is
+known to hold is kept beside the data file, in `<name>.pages`, as the
+number of the log file that follows the newest checkpoint whose pages
+are all there. While every page of the file is here, that is written
+and not synced: lost in a power cut, it costs the archive a base it
+may already have had. Once a page may be missing it is how the page is
+found again, and is synced before any page goes.
+
+**The data file is then a cache.** A page that has not changed since
+its layer may be absent from this server's disk: a hole in the file,
+and a bit beside it that says so. `Cached` brings such a page from the
+archive when the store asks for it, and writes it where it belongs.
+When the engine's databases hold more pages than it may keep
+(`Budget`, `DATABASE_PAGES_MB`), pages that are in the archive and
+were not read lately are let go: their bits are cleared and synced,
+and then their holes are made. The order is what makes a bit true: a
+bit that says a page is here is on disk only after the page, and is
+cleared on disk before the page goes. A bit lost in a power cut costs
+one read from the archive. Bits that do not read as they were written
+say nothing of any page, and none is then taken for here. The bits
+are kept in blocks, and only a block whose bits changed is written: a
+block that was passed over, in a file whose later block was written,
+is zeros there, and says that none of its pages is here.
+
+**Pages are let go before a read or a write, or after it, and not
+under it.** Whoever lets pages go holds the file's gate alone;
+every read holds it shared from before it looks whether pages may be
+missing until it has read, also while every page is here, since that
+can end at any moment. A write holds it from before it looks until
+its bytes are in the file, and where pages may be missing it also
+holds the right to fill them (`filling`), which a reader needs to
+bring a page from the archive: so the reader waits, finds the page
+here and reads what was written, and cannot write the archive's page
+over it. The page is marked as here after the write and not before,
+so that it is never read from the file before it is in it, and is not
+taken for here if the write fails. What a write does before the gate
+(bringing a page it writes only part of, making room in the bits) it
+checks again under it, and does again if pages were let go between.
+
+**A database is taken up as a new history that carries the old one
+on** (`Engine::take_up`). The data file is made with no page; the
+header is brought, given a uuid of its own (`Store::rebrand`), and
+written to the archive as the first layer of the new history, beside
+a file that names the history it carries on and where. Its pages are
+its own layers' and, under them, the old history's as of that point.
+So the invariant of the archive stands, that a database on another
+server is another history: whatever the server that had it may still
+write to the old one is not read. A history that has commits in its
+log after its newest pages is not taken up this way but restored
+whole, as before; unless the server that takes it up kept a copy of
+that log ("Copies of a log"), which is then applied to the pages as a
+recovery applies a log, and what it changed is the new history's first
+layer (`Engine::take_up_with`). A history is given a base of its own
+when one is next due, and the ones it carried on are then marked as
+ended.
+
+Until it has that base, the new history is its first layer and what
+follows it. Its log begins at the file after that layer
+(`Listing::next`): the file the pages were taken at, or a later one
+where a copy of the log was applied, whose commits are in the layer and
+in no file of the new history's log. So its checkpoints go on by
+layers from the first, and none writes a base for want of a log file
+the history never had. And the first layer is not put together with
+those after it (`Archive::merge_layers`): over the old history's
+pages it is the database as the new history began, which a restore to
+any moment of it starts from and then applies its log to. Put together
+with fifteen more, it would be the database sixteen checkpoints on.
+
+**What carries a history on reads the files it found.** The old
+history's pages are read as of one checkpoint, fixed when the new one
+began, for as long as the new one has no base. The server that had the
+old history may be alive and not know: it may add to it, which is not
+read, but must not remove what is. So a database whose log is kept
+elsewhere removes from the archive only after asking whether the
+cluster still gives it the database (`Database::tidy_archive_if`). It
+asks after it has written what stands in for the files it would
+remove, a merged layer or a base, so whoever takes the history up
+after a yes finds that file and reads it, and not the ones that go. A
+server that finds a database given away while it was down hands its
+files to the archive and removes nothing.
+
+**A server that stops between a checkpoint and its layer** starts
+with a data file whose last checkpoint the archive does not hold.
+With every page here, that costs a base at the next checkpoint. With
+pages missing, the pages that are here cannot be told from the
+archive's older ones by the bits alone, so all are forgotten: the file
+is opened as of the archive's newest pages, the log files from there
+on are had from the archive where this server has let them go, and
+recovery applies them (`Database::cached`).
+
 ## Transactions (`db.rs`, `write.rs`)
 
 A **version** is an immutable catalog: every table's definition, its
@@ -931,6 +1048,125 @@ its own on the wire, from protocol version 7), and is then never chosen
 for. And a server started with `DATABASE_PLAN=off` chooses for nobody,
 which is also how a client of an older protocol version gets the old
 behaviour.
+
+## Counting and grouping a whole table (`fast.rs`)
+
+*In a build with `cluster`.*
+
+The executor reads a row as values: each column a query needs is made
+a `Value`, each expression worked out into another, and a row's group
+found by a key built of them. That is about 1.2 µs a row, which is
+nothing for a page of rows and nearly all the time there is for a query
+that adds up a table. `fast.rs` reads such a query's rows where they
+lie in their pages, and gives `exec::aggregate` the groups with what
+their aggregates came to, in the order the executor would have made
+them. The executor then finishes the query as it finishes any: so
+`having`, the order, the cut and the total have one implementation,
+and so does a group of no rows.
+
+**It takes only what it is sure to read as the executor does.** One
+table with no join and no `each`, read whole or by runs of its primary
+key in key order: the way in the query names, or the one chosen for it
+(`plan.rs`), which is then noted as chosen. A filter, and filters of
+aggregates, made of `and`, `or`, `not`, `is null`, a column of
+booleans, and comparisons of a column of integers, dates, timestamps or
+booleans with a value or a column of its kind, and of floats, with
+`+ - *` and integers among them, which the executor works out in
+floats too. Groups by columns of integers, text, booleans, dates,
+timestamps and uuids. `count`; `sum` and `avg` of such floats and of a
+column of integers; `min` and `max` of those and of a column of dates
+or timestamps. Everything else is the executor's: a text compared, a
+decimal summed, an aggregate over distinct values, a group by a float
+(whose zero and minus zero are one group and two encodings), a part of
+an entry of the order, which notes what it reads as it reads. So is a
+query in a transaction that was told to choose nothing
+(`Options::plan`), which is how the two are compared. And so is any
+*row* that holds, at or before a column the query reads, what the scan
+does not read: a value kept outside its row, a tag the column's type
+does not write, or nothing, in a row written before the column was
+added. The scan then answers `None` in the middle, having done nothing
+that shows, and the executor runs the query from its beginning.
+
+**The same answer.** A sum of floats depends on the order they are
+added in, so the scan adds each group's values in the order the rows
+are read, as the executor does; a sum begins at minus zero, the one
+float any other can be added to and come out itself; a sum of integers
+that overflows is the executor's own error; a comparison with nothing
+on a side is unknown, and `and`, `or` and `not` of unknowns are what
+they are there. `engine/tests/scan.rs` runs generated queries both ways
+and compares every answer and error as text. Of a table that is one
+run (below) the two are the same to the last bit. Of a table read in
+runs they are the same but for the rounding of a sum of floats, which
+is then the sum of the runs' sums.
+
+**On every core.** A table whose tree is three levels deep or more is
+cut into runs where its upper branches divide (`btree::cuts`): at most
+64, each whole subtrees. The thread that answers the query and as many
+more as the machine has other cores each take the next run nobody has,
+read it into groups of their own (`fast::read_runs`), and the runs'
+groups are put together in the runs' order (`Groups::add`): a group is
+found by its key or added after those there are, so the groups stand
+in the order of their first rows as the executor has them; counts are
+added, the better of two least or greatest kept, sums added. The
+threads that help are made for the query and end with it, at a lower
+priority than the threads that answer requests (on Linux), and read
+the pages of the version the query holds (`Pages::shared`): a
+transaction that writes, whose pages are its own, reads its tables on
+its own thread.
+
+The runs are a matter of the tree's shape and of nothing else: not of
+how many threads there are, which only decides who reads which. So a
+query's answer is the same on a machine of one core and of sixty-four,
+and from one time to the next. What it is not, for a table large
+enough to be cut, is the rows' sum of floats added one by one to the
+last bit, which is what the executor gives and what `DATABASE_PLAN=off`
+still does.
+
+A sum of integers has one more thing to keep. Added row by row it
+fails when it passes the greatest integer on its way, though what
+follows would bring it back; the runs' sums added together could pass
+it where the rows did not, or not pass it where they did. Each sum
+therefore also adds up the sizes of its values (`Sofar::SumI::far`): if
+those come to no more than the greatest integer, no order of adding
+could have passed it, and the runs' sums are the answer. If they come
+to more, the scan answers nothing and the executor adds the rows.
+
+**A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
+where each remaining row of the cursor's leaf lies in its page, and
+moves to the next leaf, asking the processor for the one after that:
+a leaf is some hundred lines of memory nothing has touched lately, and
+what is asked for a leaf ahead has arrived when it is read. Leaves are
+read past what a thread keeps at hand for its next lookup
+(`Pages::page_once`; `near.rs`), which a reader of every leaf would
+only fill and empty. The walk along a row, from its first column to
+the last the query reads, is made once for the query as a list of
+steps from the table's columns (`Op`): so many integers stepped over,
+floats side by side kept, a text that is part of the key. Each step is
+taken for every row of the leaf before the next step, so a column is
+read in a loop that does nothing else, by what it is known to be, and
+by what a row holds there only where that is something else. Numbers
+of several bytes are read eight bytes at once, with no loop
+(`number`). A row's end is asked once, after the last step: every
+column takes a byte at least, so a walk along more columns than a row
+has ends past it.
+
+**A thousand rows at a time.** What the steps keep goes into a batch:
+a list of floats or integers for each column read, and a list that
+says which rows have nothing there, written only where that is so.
+Each expression of floats is a register filled from those before it by
+one loop over the batch, and what a query writes twice is one register
+(`price * (1 - discount)` in two of its sums). Each condition is a list
+of false, unknown or true, in that order, so that `and` is the least of
+its parts and `or` the greatest. A row's key is the bytes of its group
+columns as one number of sixteen bytes, with their count, and a key
+longer than that is kept by its bytes; the key of the row before is
+looked at first, then the few groups there are, then a table of them.
+The rows a filter does not keep are given the group that is none,
+which every list of what is kept has a place for, so that no loop asks
+of each row whether it is kept. The sums of floats that take every row
+are added up together, row by row: a sum goes on only when its last
+row of the same group has been added, and five sums in five loops wait
+five times.
 
 ## Full-text indexes (`fts.rs`, `text.rs`)
 
@@ -1767,14 +2003,274 @@ counts what it gave each server in the last ten seconds
 (`Recent`): several databases woken in a row do not all go to the
 server that had fewest when the first was.
 
+**A sharded database is databases, and a record that names them.**
+`SCALING.md` splits a database over several servers into shards, each a
+database with one writer. In the catalog it is a record with no files
+and no server of its own, holding how many low bits of a key's hash
+each shard holds and the version of its shard map; and for each shard,
+and for the order its transactions across shards go through, a
+database of the cluster under a name no client can give (`<name>--<n>`,
+`<name>--order`: two dashes, which `check_database_name` refuses and
+`check_stored_name` lets the engine keep in a cluster build). So a
+shard is placed, woken, let go, archived and moved as any database is,
+with no code of its own for any of it. The record is made first, so
+that of two servers asked for the same name one makes it, and a part
+that cannot be made undoes the rest. What answers for the database is
+"A sharded database", below.
+
 **What is not there.** A second copy of a database in use, and so any
-takeover that loses nothing: that is replication, and with it a
-cluster could let a dead server's databases go to another at once.
-Pages read from the archive as they are needed, which would make
-waking a large database cheap. Load-aware placement. `SCALING.md`
-proposes all three, with a database split over several servers and
-transactions across them, for a cluster that holds more than one
-server can; none of it is built.
+takeover that loses nothing, for a database that is not sharded: the
+parts of a sharded one have it ("Copies of a log"). Load-aware
+placement, which `SCALING.md` proposes.
+
+## A sharded database (`server/src/order.rs`, `session/across.rs`, `session/shard.rs`, `engine/src/aside.rs`)
+
+All of it is behind the `cluster` feature, in the protocol, the engine,
+the server and the Rust client: a build without it has none of this
+code. `SCALING.md` gives the reasons; this is what is built.
+
+**Which shard a row is in** is the hash of its shard key, the leading
+columns of its primary key, as their values are written on the wire
+(`protocol/src/shard.rs`, and `PROTOCOL.md` for the function). The
+server, the shards and the clients work it out alike. Each shard's
+catalog keeps its number, how many bits of a hash are its own, the
+version of the map and, for each table, the columns of its shard key
+(`aside::Shard`, stored with the catalog in a form of its own, so a
+database that is no shard is stored as it always was). A shard refuses
+a row whose key is another's (`WrongShard`), which is how a client or a
+server with an old map finds out.
+
+**Any server answers for the database** (`session/across.rs`). A
+connection that greets with its name is held by a server that has none
+of its files. It reads the map from the shards, and sends each
+statement to the shard it is for, as the connection's role
+(`Shard::As`); a query that names no shard to all of them, and puts the
+rows together. A transaction of the connection is begun on each shard
+it comes to, over a connection the server keeps to that shard. A client
+that knows the shards (the Rust client) does the same itself and saves
+the hop.
+
+**A server knows of the database what the connection's role may.**
+The map and the tables it goes by are read from the first shard as
+the role (`shards::sharded`), and kept for each role apart: the
+tables the role holds a right on, as `Describe` gives them. The
+shards hold the rights and check them; the server holds none, but
+what it does with a statement depends on what it knows of the
+statement's tables, and it would otherwise answer differently for a
+table that is not there and for one the role may not touch, which a
+role is not to be told apart (R-A2). With a view of its own for each
+role the two are the same to it. A statement that names a table
+outside the view, after the view was read again, is not the server's
+to refuse: the first shard is asked it, in a transaction that is
+undone, and says what a database says, that the table is not there
+or, to a role without the right, only that it may not. Inside a
+transaction of the connection the statement is refused as one that
+names no shard, alike for both.
+
+**What is sent on is sent once, unless it only reads.** A shard that
+is not where the server thought says so before it runs anything, and
+the request is sent to where it is now (`Peers::ask`, `ask_once`). A
+connection to a shard that breaks under a request leaves it unknown
+whether the request was run. One that only reads is sent again
+(`across::only_reads`: a query, an explain, a describe, a batch of
+those). Anything else is not: whoever asked is answered `Connection`,
+as a client of the shard would be, and a write is never run twice. The
+same holds for the entry a transaction across shards is given in the
+order, which is one insert: sent again, it would be a second entry and
+the transaction would be run for each. If its answer is lost the
+client is told the outcome is not known, and the entry, if it was
+made, is finished by the server that has the order. What the servers
+send each other about an entry is sent again freely, since each of
+those requests leaves things as they are when it was run before: a
+shard runs an entry once whoever brings it, an outcome told twice is
+the same outcome, and a row deleted by its key is gone either way.
+
+**A query that counts or groups** is not sent to the shards as it is.
+Each is asked for its groups, with the group's keys, the parts of the
+query that hold no aggregate, and what each aggregate came to on that
+shard, an average as its sum and its count
+(`exec::asked_of_each_shard`). The server that was asked puts the
+groups of all the shards together by their keys, adding, taking the
+least or the greatest, joining lists, and then finishes the query with
+the code that finishes it on one database (`exec::of_shards`, which
+ends in the same `groups_out`): `having`, the order, the cut and the
+total are worked out once, over all the groups, by the one
+implementation of each. What a group selects outside its aggregates is
+taken from the first shard that had rows of it. An aggregate over
+distinct values is refused, since a value on two shards would be
+counted by both.
+
+**A write on several shards is an entry of the order**
+(`server/src/order.rs`). The order is a database like any other,
+`<name>--order`, with a table of entries numbered by `auto_increment`:
+appending one is a commit to it, and its number is the entry's
+**position**. Whoever appended it carries each shard its part
+(`Shard::Run`). A shard runs its part in its turn, once: what the part
+would write is kept in a record of the shard's log (the vote) and
+undone, the rows it read and wrote are **set aside**, and the shard
+answers yes or no. With every answer in, the outcome is told to each
+shard (`Shard::Decide`), which then writes what it kept, or drops it,
+in another turn. No shard waits for another while it holds its turn,
+and no shard asks another anything. A shard runs the entries that
+touch it in the order of their positions: each part names the entry
+before it for that shard, and a shard that has not run that one says
+so and is brought it first.
+
+**What is set aside** (`engine/src/aside.rs`) is spans of keys: the
+rows a part wrote, and the ranges it read. Until the outcome, readers
+see those rows as they were. A write that would change one, or put a
+row into a range that was read, is refused inside the engine
+(`Error::Aside`) and waits outside the turn for that entry's outcome,
+then runs again. An optimistic transaction of the shard's own is run
+again in its turn at commit, as always, and waits the same way where
+that run meets a row set aside; a writer that keeps the turn across
+requests (an exclusive transaction) takes it only once nothing is set
+aside, and no further entry is voted on while it waits.
+
+**An optimistic transaction across shards** begins on each shard with
+one clock. At commit each shard **seals** its part: ends it without
+committing, and keeps its requests under a ticket. The entry appended
+to the order names the tickets, and each shard runs its requests again
+at the entry's place, where each must answer as it did (the digests an
+optimistic transaction is always held to). So it commits on every shard
+it touched as of one place in the order, or on none.
+
+**An entry nobody finishes** is finished by the server that has the
+order: while the order holds an entry it looks at the oldest every two
+seconds, and carries any that is older than ten seconds to its shards
+as its author would have. With no entry left it looks no more until
+the order is next asked something, which is how an entry gets there:
+a server with no order, or with orders nothing is written across,
+wakes for none of this. An entry is removed from the order once every shard has its
+outcome; a shard keeps the outcomes it knows until it is told that
+every entry up to a position is settled everywhere.
+
+**What a shard's tables may not be** is checked by the shard, at the
+entry that makes or changes them (`Tx::check_shard_tables`): volatile,
+unique on columns that do not begin with the shard key, pointing by a
+foreign key at rows that may be in another shard. An `auto_increment`
+column of a split table is dealt in strides, each shard its own
+numbers, so that they are unique across the database with no shard
+asking another.
+
+## Copies of a log (`server/src/follow.rs`)
+
+Behind `cluster`, and only for a database whose record names
+**followers**: the parts of a sharded database, in a cluster that had
+three servers when it was made. `SCALING.md`, section 4, gives the
+reasons.
+
+**The engine knows one thing of it.** A log may be told to have each
+sync followed by a call (`Wal::keep_elsewhere`), with the file and how
+far its records go, and the sync is done when the call returns. A
+commit waits for its sync as it always did, and is published after it,
+so nothing here touches the commit path; and a log file is ended only
+once the call has returned for all of it, so a checkpoint's pages,
+which follow the end of a file, are never of a commit the call was not
+answered for. A build without `cluster` has no such field.
+
+**The server that has the database, its primary,** answers that call
+(`Leading::keep`): it notes how far the log is wanted, and waits until
+enough followers have said they have it, one of two. A task for each
+follower sends what the primary's disk has and the follower lacks, a
+megabyte at a time, as `Follow::Append` with the file's number and the
+place in it, and reads from the answer where the follower's copy ends.
+A follower that is not where the primary took it to be says where it
+is, and is sent from there, or from the oldest file the primary still
+has. These tasks run on a runtime of their own, one thread, since the
+threads that answer requests are the ones that wait. It is begun with
+the first log a server keeps or has kept, and what looks at a server's
+copies for a primary that has gone silent runs only while it keeps
+one: a server of a cluster that has no sharded database has no thread
+for any of this, and nothing that wakes.
+
+**A follower** writes the bytes at their place under
+`<data>/followed/<name>/wal-<n>`, syncs, and answers. Beside them is
+`state`: the history the log is of, and the highest term it has
+promised. It takes bytes only where its copy ends, or a file from its
+beginning, which replaces that file and all after it. It holds no page
+and runs nothing.
+
+**A history's log has one writer.** This is what the design rests on,
+and what makes it less than Raft. A server that takes a database over
+does not go on writing the log it took: it applies it, and begins a
+history of its own ("Pages in the archive"). So every copy of a
+history's log is a beginning of the one log its primary wrote, the
+longest copy holds all the others, and there is never a choice between
+two logs that differ: no term in the records, nothing to cut from a
+copy, no record of a new term to wait for before the old ones count.
+
+**Taking over** (`Following::take_over`). A follower that has not
+heard from the primary for three seconds, and somewhat longer by a
+wait of its own so that two do not ask together again and again:
+
+1. reads the database's record, and takes a term above the record's
+   and above any it has promised, which it keeps on its disk: from
+   then on it takes nothing from the primary of the record's term;
+2. asks the primary and the other follower to promise that term
+   (`Follow::Promise`). A copy promises a term above any it has
+   promised, for the history it holds, and not while it has heard from
+   the primary in the last second and a half: it counts the primary as
+   heard from when a request of the primary's is done, so that a write
+   its own disk held up is not taken for the primary's silence. The
+   primary, if it is there to be asked and no follower has answered it
+   in the last second and a half, promises too, and commits nothing
+   more in its term. One that a follower still answers promises
+   nothing: the database is served, and the server that asks was cut
+   off or held up by itself;
+3. needs one promise from a server that holds the history's log. With
+   its own that is two of three, and every answered commit is on two
+   of three, so one of the two has it; the longer of their logs has
+   all of the other, so it has it. It copies what it lacks
+   (`Follow::Fetch`);
+4. writes the database's next record, naming itself. The catalog makes
+   a record only if none of that number exists (`Catalog::swap`), so
+   of two servers that got this far one writes it and the other finds
+   it written;
+5. takes the database up as any server takes up one the record gives
+   it (`cluster::attach`), with the copy of the log: a new history,
+   whose first layer is in the archive before the record says the
+   database is loaded.
+
+**Why no answered commit is lost.** A commit is answered after the
+primary's own sync and one follower's. After step 2, neither the
+server that asks nor the one that promised takes more from the
+primary of that term, so the primary has at most itself and, if it
+was the one asked, has stopped: it answers nothing more in that term.
+What it answered before is on two of three and in the log step 3
+takes. It may lead again, in a term past the promise, but only by
+writing the next record itself (`Following::still_mine`), and then
+step 4 fails for the other: the catalog is where the two meet, and it
+lets one through.
+
+**The old primary.** One that is cut off cannot commit, since each
+commit waits for a follower. One whose follower has promised a later
+term reads the record: if the database is still its own, the asking
+came to nothing, and it writes the next record with a term past the
+promise and goes on; if not, it stops serving the database
+(`cluster::deposed`). The name is marked, and until the mark is gone
+no greeting is answered for it and it is not attached, so that
+nobody reads the copy, which is the database of an earlier moment.
+The copy is held, and handed to the archive under the history it is
+of, which removes nothing there: its log is synced without its
+followers for that (`Leading::handed`), and only when every commit
+it holds is on disk already, so that no commit is answered by that
+sync which the followers never had. A commit that was waiting for
+them fails instead, and stops the database as a disk error does:
+that copy is handed over when the server next starts, and the mark
+stays until then. A primary that starts after a stop serves once a
+follower has what its log held, or after three seconds without one:
+its log may end with a commit nobody was answered for and no follower
+has, and a reader should not be shown what a takeover would not have.
+
+**What is not there.** A follower that is gone is not replaced, so a
+database goes on with two copies until it is back. Followers are
+chosen once, when a server takes the database up, from the servers on
+the list. The three-second wait is a field of the configuration and
+no setting. A database that is not part of a sharded one has no
+followers. After the loss of two of the three, including the primary,
+the one copy left is not used: `attach --force` restores from the
+archive alone.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 

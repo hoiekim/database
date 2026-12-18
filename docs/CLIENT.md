@@ -1041,6 +1041,88 @@ name)` in Python and C++, and `hold`, `attach` and `detach` on
 on its `Admin` in C++); the server is still to be built with its
 `cluster` feature.
 
+## A sharded database
+
+A cluster can hold one database on several servers: a **sharded
+database**, whose tables are split into **shards** by a key
+(`SCALING.md`). To an application it is one database, at one URL, with
+the same requests; what differs is said here. The server is built with
+its `cluster` feature, and so is the Rust client for the three requests
+below; the other clients have them with no feature to turn on.
+
+```rust
+admin.admin().create_sharded_database("shop", "password", 16).await?;   // 16 shards: a power of two, from 1 to 1024
+let db = Client::connect_url("database://shop:password@router/shop").await?;
+db.create_sharded_table(orders, ["customer"]).await?;   // split by the first column of its primary key
+db.create_reference_table(items).await?;                // copied whole into every shard
+```
+
+- **A table says how it is split when it is made.** Its **shard key**
+  is the first column of its primary key, or the first several: rows
+  with the same shard key are in the same shard. A **reference table**
+  is in every shard whole: for what is small, seldom written and read
+  beside everything else. `create_table` is refused on a sharded
+  database, and the other changes to tables are the same requests.
+- **What a table of a sharded database cannot have:** `volatile`; a
+  shard key column that is `auto_increment` or of a type other than
+  bool, int, text, bytes, uuid, timestamp or date; an `auto_increment`
+  column in a reference table; a unique index that does not begin with
+  the shard key; a foreign key to a table that is neither a reference
+  table nor split by the same key, with the key among the foreign key's
+  first columns. An `auto_increment` column of a table that is split
+  gives numbers that are unique across the database and not in the
+  order the rows were made.
+- **A statement that names its shard key costs what it costs on any
+  database.** That is a statement by primary key, or by an index that
+  begins with the shard key, whose ranges fix the shard key to one
+  value, and an insert that gives it. Give the key as a value of the
+  column's own type: an int for an int column.
+- **A query that names no shard key is answered by every shard**, and
+  its `order_by`, `distinct`, `limit` and `offset` hold over all of
+  them. It may join a reference table, or a table split by the same key
+  on that key, and not read rows of another shard in a query inside it.
+- **Counting and grouping are over all the shards too.** `count`,
+  `sum`, `min`, `max`, `avg`, `collect` and the two that say whether
+  any or all are true give what they would give of one database with
+  all the rows; `group_by`, `having`, `order_by`, `limit` and
+  `with_total` apply to the groups of all the shards together. A list
+  made by `collect` holds every shard's values, one shard's after
+  another's. One aggregate is refused (`InvalidRequest`): one over
+  `distinct` values, since a value two shards hold would be counted by
+  both. Group by the value and count the groups instead, or give the
+  shard key.
+- **Writes on several shards happen on all of them or on none**: an
+  update or delete that names no shard key, an insert whose rows fall
+  in several shards, a batch, and every write to a reference table. A
+  batch's `expect` counts the rows of all shards together, and the
+  queries of one batch read every shard as of one moment.
+- **Transactions are the same requests.** `transaction` may read and
+  write on several shards, and commits on all of them or on none, with
+  a `Conflict` to run it again if what it read on any of them has
+  changed. Each statement inside one names its shard key, or reads only
+  reference tables. `exclusive` and `begin` are on one shard: a
+  statement of theirs for a second shard is refused (`SeveralShards`).
+  Where `transaction` has gone over to an exclusive run after
+  conflicts and is refused so, it runs optimistically again, up to 24
+  runs in all, and then gives the last `Conflict`. A reading
+  transaction reads each shard as it was when it first came to it, so
+  what it reads on two shards may be of two moments. A savepoint
+  stands on every shard the transaction comes to.
+- **Not on a sharded database:** named locks, and `dump`, `restore`,
+  `base` and `recover` of the database as a whole (each shard is a
+  database named `shop--0`, `shop--1` and so on, and is dumped as one).
+
+The Rust client reads the database's shard map when it first connects
+and sends each statement that is for one shard straight to it, so such
+a statement makes one round trip, as on any database. The TypeScript,
+Python, Go, Java, C#, Swift and C++ clients send every statement to
+the server they are connected to, which sends it on: one round trip
+more inside the cluster, and nothing else differs. Their names for the
+three requests: `createShardedDatabase`, `createShardedTable` and
+`createReferenceTable` in TypeScript, Java and Swift,
+`CreateShardedDatabase`, `CreateShardedTable` and `CreateReferenceTable`
+in Go (`...Async` in C#), and the Rust names in Python and C++.
+
 ## Not here
 
 Things Postgres has that this does not, so that nobody goes looking:

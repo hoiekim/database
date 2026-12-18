@@ -12,7 +12,7 @@ import { DbError, ErrorCode, errorCodeFromWire } from "./errors.js";
 import { MAX_SCALE, type WireValue } from "./values.js";
 
 /** The version of the protocol this client speaks. */
-export const PROTOCOL_VERSION = 10;
+export const PROTOCOL_VERSION = 11;
 /** The largest frame either side accepts. */
 export const MAX_FRAME = 256 * 1024 * 1024;
 /** How deep expressions, queries, lists and list types may nest. */
@@ -1115,6 +1115,22 @@ function putAdmin(w: Writer, a: ast.AdminRequest): void {
     case "detach":
       w.u8(23);
       return w.text(a.name);
+    case "create_sharded":
+      w.u8(24);
+      w.text(a.name);
+      w.text(a.password);
+      w.varint(fits(a.shards, 0xffff_ffff));
+      return w.flag(a.ifNotExists);
+  }
+}
+
+function putShard(w: Writer, s: ast.ShardRequest): void {
+  switch (s.kind) {
+    case "create_table":
+      w.u8(2);
+      putTable(w, s.def);
+      w.varint(fits(s.key, 0xffff_ffff));
+      return w.flag(s.ifNotExists);
   }
 }
 
@@ -1258,6 +1274,10 @@ function putRequest(w: Writer, request: ast.Request): void {
     case "explain":
       w.u8(22);
       putRequest(w, request.statement);
+      break;
+    case "shard":
+      w.u8(23);
+      putShard(w, request.shard);
       break;
   }
 }

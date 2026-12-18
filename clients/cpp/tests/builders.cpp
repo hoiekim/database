@@ -6,9 +6,12 @@
 // `KeyRange::within`, `returning` and the rest mean the same in both.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -397,6 +400,122 @@ TEST(explaining_the_whole_table_comes_out_as_the_protocol_writes_it) {
 TEST(a_grant_comes_out_as_the_protocol_writes_it) {
     CHECK_EQ(encoded(rq::Admin{rq::Grant{"reader", std::string("orders"), Rights::READ | Rights::INSERT}}),
              spaced("e8 07 12 0f 06 72 65 61 64 65 72 01 06 6f 72 64 65 72 73 03"));
+}
+
+// The requests of version 11, as docs/PROTOCOL.md writes them out under
+// "Requests of version 11, byte by byte", and what the client's methods
+// for a sharded database send of them.
+namespace {
+
+TableDef orders_by_customer() {
+    return TableDef("orders").column(ColumnDef("customer", Type::Int)).column(ColumnDef("n", Type::Int)).primary_key({"customer", "n"});
+}
+
+// `orders_by_customer()` as a table's definition, 43 bytes.
+const char* const ORDERS_BY_CUSTOMER =
+    "06 6f 72 64 65 72 73 02 08 63 75 73 74 6f 6d 65 72 02 00 00 00 01 6e 02 00 00 00 02 08 63 75 73 74 6f 6d 65 72 01 6e 00 00 00 00";
+
+TableDef items() {
+    return TableDef("items").column(ColumnDef("id", Type::Int)).primary_key({"id"});
+}
+
+// `items()` as a table's definition, 22 bytes.
+const char* const ITEMS = "05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00";
+
+/// A connection that answers its greeting, and `Ok` to every request
+/// after it, each of which it notes as hex.
+class Noted : public Transport {
+public:
+    explicit Noted(std::shared_ptr<std::vector<std::string>> sent) : sent_(std::move(sent)) {}
+
+    Bytes call(const Bytes& written, std::optional<std::chrono::milliseconds>) override {
+        // The request is after the four bytes of its frame's length.
+        const std::string request = tjson::hex(written.data() + 4, written.size() - 4);
+        codec::Writer answer;
+        if (greeted_) {
+            sent_->push_back(request);
+            answer.u8(1);
+        } else {
+            greeted_ = true;
+            answer.u8(2);
+            answer.u32(codec::PROTOCOL_VERSION);
+            answer.text("noted");
+        }
+        Bytes frame;
+        for (int i = 0; i < 4; ++i) frame.push_back(static_cast<std::uint8_t>((answer.buf.size() >> (8 * i)) & 0xFF));
+        frame.insert(frame.end(), answer.buf.begin(), answer.buf.end());
+        return frame;
+    }
+
+    void close() noexcept override {}
+
+private:
+    std::shared_ptr<std::vector<std::string>> sent_;
+    bool greeted_ = false;
+};
+
+/// A client whose connections are `Noted`, counted in `opened`. A
+/// statement of it has a second, as those of the protocol's examples do.
+Client noted(const std::shared_ptr<std::vector<std::string>>& sent, const std::shared_ptr<int>& opened) {
+    Config config("", 0, "shop");
+    config.statement_timeout = std::chrono::milliseconds(1000);
+    return Client::lazy(config, [sent, opened] {
+        ++*opened;
+        return std::make_unique<Noted>(sent);
+    });
+}
+
+}  // namespace
+
+TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
+    check::part("the database",
+                [] { CHECK_EQ(encoded(rq::Admin{rq::CreateSharded{"shop", "pw", 64, true}}), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01")); });
+    check::part("a table split by a key", [] {
+        CHECK_EQ(encoded(rq::Shard{{orders_by_customer().spec(), 1, false}}), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
+    });
+    check::part("a reference table", [] { CHECK_EQ(encoded(rq::Shard{{items().spec(), 0, true}}), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 01")); });
+}
+
+TEST(the_methods_for_a_sharded_database_send_what_the_protocol_writes) {
+    auto sent = std::make_shared<std::vector<std::string>>();
+    auto opened = std::make_shared<int>(0);
+    Client db = noted(sent, opened);
+    db.admin().create_sharded_database("shop", "pw", 64);
+    db.admin().create_sharded_database_if_not_exists("shop", "pw", 1024);
+    // The shard key is sent as how many of the primary key's first
+    // columns it is.
+    db.create_sharded_table(orders_by_customer(), {"customer"});
+    db.create_sharded_table(orders_by_customer(), {"customer", "n"});
+    db.create_reference_table(items());
+    CHECK_EQ(sent->size(), std::size_t{5});
+    CHECK_EQ(sent->at(0), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 00"));
+    CHECK_EQ(sent->at(1), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 80 08 01"));
+    CHECK_EQ(sent->at(2), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
+    CHECK_EQ(sent->at(3), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 02 00"));
+    CHECK_EQ(sent->at(4), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 00"));
+}
+
+TEST(a_shard_key_that_is_not_the_first_columns_of_the_primary_key_is_refused_before_it_is_sent) {
+    auto sent = std::make_shared<std::vector<std::string>>();
+    auto opened = std::make_shared<int>(0);
+    Client db = noted(sent, opened);
+    const auto refused = [&](const std::vector<std::string>& key, const std::string& listed) {
+        check::part(listed, [&] {
+            DbError e = CHECK_THROWS(DbError, db.create_sharded_table(orders_by_customer(), key));
+            CHECK_EQ(e.code(), ErrorCode::InvalidRequest);
+            CHECK_EQ(e.message(), "the shard key of table \"orders\" is the first columns of its primary key [\"customer\", \"n\"]: not " + listed);
+        });
+    };
+    refused({}, "[]");
+    refused({"n"}, "[\"n\"]");
+    refused({"n", "customer"}, "[\"n\", \"customer\"]");
+    refused({"customer", "n", "item"}, "[\"customer\", \"n\", \"item\"]");
+    // A table of no primary key has no shard key to name.
+    DbError none = CHECK_THROWS(DbError, db.create_sharded_table(TableDef("log").column(ColumnDef("at", Type::Timestamp)), {"at"}));
+    CHECK_EQ(none.message(), std::string("the shard key of table \"log\" is the first columns of its primary key []: not [\"at\"]"));
+    // Nothing of them left: no connection was so much as opened.
+    CHECK_EQ(*opened, 0);
+    CHECK(sent->empty());
 }
 
 CHECK_MAIN

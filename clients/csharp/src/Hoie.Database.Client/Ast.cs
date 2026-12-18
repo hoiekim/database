@@ -636,6 +636,24 @@ namespace Hoie.Database.Client.Ast
         public sealed record Attach(string Name, bool Force) : AdminRequest;
 
         public sealed record Detach(string Name) : AdminRequest;
+
+        /// <summary>Makes a sharded database of <c>Shards</c> shards, a power of two from 1 to 1024.</summary>
+        public sealed record CreateSharded(string Name, string Password, uint Shards, bool IfNotExists) : AdminRequest;
+    }
+
+    /// <summary>What a sharded database is asked.</summary>
+    public abstract record ShardRequest
+    {
+        private ShardRequest()
+        {
+        }
+
+        /// <summary>
+        /// Makes a table. <c>Key</c>: how many of the first columns of its
+        /// primary key are its shard key, by which its rows are split between
+        /// the shards; 0 for a reference table, copied whole into every shard.
+        /// </summary>
+        public sealed record CreateTable(TableSpec Def, uint Key, bool IfNotExists) : ShardRequest;
     }
 
     public abstract record Request
@@ -695,6 +713,9 @@ namespace Hoie.Database.Client.Ast
 
         /// <summary>Runs a query and answers what it made the server read, in place of its rows.</summary>
         public sealed record Explain(Request Statement) : Request;
+
+        /// <summary>Asks something of a sharded database that no other database is asked.</summary>
+        public sealed record Shard(ShardRequest Asked) : Request;
     }
 
     /// <summary>A statement of a batch, and how many rows it must affect, if that is a condition of the rest.</summary>

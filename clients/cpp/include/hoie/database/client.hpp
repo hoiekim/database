@@ -312,6 +312,10 @@ public:
     /// beside it changed something it had read: it can be run again. Only
     /// an optimistic transaction ever is.
     bool conflicted() const noexcept;
+    /// Whether the server has refused the transaction a second shard of
+    /// a sharded database, as the only writer of the first: nothing of
+    /// it took effect, and it can be run beside the other writers.
+    bool came_to_several_shards() const noexcept;
 
     /// Rolls back if still open, and reports nothing.
     void abandon() noexcept;
@@ -377,6 +381,19 @@ public:
     /// reconnect.
     void close();
 
+    /// In a sharded database: creates a table whose rows are split
+    /// between the shards by `key`, the first columns of its primary key.
+    /// Rows that agree on it are in one shard, and a statement that names
+    /// it runs on that shard alone. A `key` that is empty, or is not the
+    /// first columns of the primary key, is refused here, before anything
+    /// is sent, with a `DbError` of code `InvalidRequest`.
+    void create_sharded_table(const TableDef& table, const std::vector<std::string>& key);
+    /// In a sharded database: creates a reference table, copied whole
+    /// into every shard. For small tables read beside the others and
+    /// seldom written: every statement finds it on its own shard, and a
+    /// write to it is made on all of them at once.
+    void create_reference_table(const TableDef& table);
+
     /// Starts a transaction that is the database's only writer until it
     /// ends. It waits for any other writer to finish, and every other
     /// writer then waits for it: keep it short. Its commit cannot
@@ -413,6 +430,13 @@ public:
     /// the write lock instead; and only one transaction in eight is then
     /// run beside the others at all, which is enough to notice when the
     /// conflicts are over.
+    ///
+    /// On a sharded database a transaction that is the only writer is on
+    /// one shard. If the run as the only writer throws a `DbError` of code
+    /// `SeveralShards`, because `work` came to a second shard, `work` is
+    /// run beside the other writers again, and again each time it
+    /// conflicts, until it commits or 24 runs were made in all: the last
+    /// of them then throws its `ErrorCode::Conflict`.
     ///
     /// The transaction begins on the server with its first statement, not
     /// when `work` is called: the two are sent as one request. What it
@@ -672,6 +696,15 @@ public:
     /// is then in the cluster's archive, and the next connection to it has
     /// it restored on whichever server is given it.
     void detach(std::string_view name);
+    /// Asks a server of a cluster to make a sharded database: one database
+    /// to whoever connects to it by its name, split into `shards` shards,
+    /// a power of two from 1 to 1024, which the cluster spreads over its
+    /// servers. Its tables are made with `Client::create_sharded_table`
+    /// and `Client::create_reference_table`.
+    void create_sharded_database(std::string_view name, std::string_view password, std::uint32_t shards);
+    /// The same, unless a database of that name exists, which is left as
+    /// it is.
+    void create_sharded_database_if_not_exists(std::string_view name, std::string_view password, std::uint32_t shards);
 
 private:
     codec::Response call(codec::request::Admin action);
@@ -719,9 +752,37 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
     // enough to notice when that is over.
     const std::uint32_t first = first_run();
     const std::size_t runs = config().optimistic_runs;
-    for (std::size_t run = 0; run < runs; ++run) {
-        if (run == 0 ? first == 0 : contended()) {
-            break;
+    // How many runs a transaction on several shards of a sharded database
+    // is given in all, those before it proved to be one included.
+    static constexpr std::size_t RUNS_ACROSS = 24;
+    // Set once the run as the only writer was refused because the
+    // transaction is on several shards, which have no one writer: from
+    // then on it is run beside the others, again after each conflict.
+    bool across = false;
+    for (std::size_t run = 0;; ++run) {
+        if (!across && (run >= runs || (run == 0 ? first == 0 : contended()))) {
+            Transaction only = begin_later(TxnKind::Exclusive);
+            try {
+                if constexpr (std::is_void_v<Result>) {
+                    work(only);
+                    only.commit();
+                    return;
+                } else {
+                    Result value = work(only);
+                    only.commit();
+                    return value;
+                }
+            } catch (...) {
+                // By what the transaction was told, not by what the
+                // work throws, which may be an exception of its own.
+                const bool several = only.came_to_several_shards();
+                only.abandon();
+                if (!several) {
+                    throw;
+                }
+            }
+            across = true;
+            continue;
         }
         Transaction tx = begin_later(TxnKind::Optimistic);
         try {
@@ -738,16 +799,16 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
             }
         } catch (const std::exception&) {
             // A conflict met inside the work or at its commit, and nothing
-            // else, is a reason to run it again.
+            // else, is a reason to run it again; and across shards not
+            // even that, once it has had its runs.
             const bool conflicted = tx.conflicted();
             tx.abandon();
-            if (!conflicted) {
+            if (!conflicted || (across && run + 1 >= RUNS_ACROSS)) {
                 throw;
             }
         }
         if (run == 0) note_first_run(true, 1);
     }
-    return exclusive(std::forward<Work>(work));
 }
 
 template <class Work>

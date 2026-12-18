@@ -13,6 +13,12 @@ pub enum Error {
     /// An index key longer than a tree page can hold.
     KeyTooLong(usize),
     Db(DbError),
+    /// The transaction would write a row that an entry of the order has
+    /// set aside, or its part of an entry read one that an earlier entry
+    /// is about to write (`aside.rs`): it is to be run again once the
+    /// entry at this position has its outcome.
+    #[cfg(feature = "cluster")]
+    Aside(u64),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -36,6 +42,8 @@ impl Error {
                 ErrorCode::KeyTooLong,
                 format!("an index key of {len} bytes is longer than the {} allowed", crate::btree::MAX_KEY),
             ),
+            #[cfg(feature = "cluster")]
+            Error::Aside(position) => DbError::new(ErrorCode::Conflict, format!("a transaction across shards, at {position} in the database's order, has yet to end, and holds a row this one would write: run it again")),
         }
     }
 }
@@ -47,6 +55,8 @@ impl std::fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "corrupt database: {what}"),
             Error::KeyTooLong(len) => write!(f, "index key of {len} bytes is too long"),
             Error::Db(e) => write!(f, "{e}"),
+            #[cfg(feature = "cluster")]
+            Error::Aside(position) => write!(f, "a row is set aside by the entry at {position} of the order"),
         }
     }
 }

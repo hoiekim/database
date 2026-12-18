@@ -56,7 +56,7 @@ TEST(every_name_has_the_servers_number) {
     same_table(db::AGGREGATES, tables["aggregates"]);
     same_table(db::SUBQUERIES, tables["subqueries"]);
     const auto& codes = tables["error_codes"].members();
-    CHECK_EQ(codes.size(), std::size_t{24});
+    CHECK_EQ(codes.size(), std::size_t{26});
     for (const auto& [name, number] : codes) {
         check::part(name, [&, &name = name, &number = number] {
             db::ErrorCode code = db::error_code_from_wire(static_cast<std::uint8_t>(number.integer()));

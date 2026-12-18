@@ -41,14 +41,14 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/vectors.js
 /// `PROTOCOL_VERSION`, which moves on when a later version adds requests:
 /// a server of a later version still reads every message of this one,
 /// and that is what the vectors hold it to.
-const VECTORS_VERSION: u32 = 10;
+const VECTORS_VERSION: u32 = 11;
 
 // The crate is at that version, or at a later one that still reads it.
 const _: () = assert!(PROTOCOL_VERSION >= VECTORS_VERSION);
 
 /// The highest error code of that version. Codes above it belong to later
 /// versions and are not described here.
-const LAST_ERROR_CODE: u8 = 24;
+const LAST_ERROR_CODE: u8 = 26;
 
 // ------------------------------------------------------------ describing
 //
@@ -179,7 +179,7 @@ const FUNCS: [(Func, &str); 52] = [
     (Func::Headline, "headline"),
 ];
 
-const ERROR_CODES: [(ErrorCode, &str); 24] = [
+const ERROR_CODES: [(ErrorCode, &str); 26] = [
     (ErrorCode::UniqueViolation, "UniqueViolation"),
     (ErrorCode::ForeignKeyViolation, "ForeignKeyViolation"),
     (ErrorCode::NotNullViolation, "NotNullViolation"),
@@ -204,6 +204,8 @@ const ERROR_CODES: [(ErrorCode, &str); 24] = [
     (ErrorCode::Conflict, "Conflict"),
     (ErrorCode::NotPrepared, "NotPrepared"),
     (ErrorCode::Unmet, "Unmet"),
+    (ErrorCode::WrongShard, "WrongShard"),
+    (ErrorCode::SeveralShards, "SeveralShards"),
 ];
 
 fn named<T: PartialEq + Copy>(table: &[(T, &'static str)], item: T) -> &'static str {

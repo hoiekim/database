@@ -352,6 +352,45 @@ pub fn check_database_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// What stands between a sharded database's name and the number of one
+/// of its shards, or the word for its order: `shop--3`, `shop--order`.
+/// Two dashes are no name a client can give (`check_database_name`), so
+/// no database a client makes can be taken for a shard.
+#[cfg(feature = "cluster")]
+pub const SHARD_SEPARATOR: &str = "--";
+
+/// The name of shard `n` of the sharded database `database`.
+#[cfg(feature = "cluster")]
+pub fn shard_name(database: &str, n: u32) -> String {
+    format!("{database}{SHARD_SEPARATOR}{n}")
+}
+
+/// The name of the order of the sharded database `database`.
+#[cfg(feature = "cluster")]
+pub fn order_name(database: &str) -> String {
+    format!("{database}{SHARD_SEPARATOR}order")
+}
+
+/// The sharded database a shard's or an order's name is of, if it is
+/// one's: the name before the separator, followed by a number with no
+/// leading zero, or by `order`.
+#[cfg(feature = "cluster")]
+pub fn sharded_of(name: &str) -> Option<&str> {
+    let (database, rest) = name.split_once(SHARD_SEPARATOR)?;
+    let shard = !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && (rest == "0" || !rest.starts_with('0')) && rest.len() <= 9;
+    (check_database_name(database).is_ok() && (shard || rest == "order")).then_some(database)
+}
+
+/// Whether a database can be kept under `name`: a name a client can give,
+/// and in a cluster also a shard's or an order's (`sharded_of`).
+pub fn check_stored_name(name: &str) -> Result<()> {
+    #[cfg(feature = "cluster")]
+    if sharded_of(name).is_some() {
+        return Ok(());
+    }
+    check_database_name(name)
+}
+
 impl Engine {
     /// Opens the databases in a directory on disk, creating the directory
     /// if need be and recovering each database.
@@ -418,7 +457,7 @@ impl Engine {
         }
         for file in vfs.list(dir)? {
             if let Some(name) = file.strip_suffix(".db") {
-                if check_database_name(name).is_ok() {
+                if check_stored_name(name).is_ok() {
                     let id = inner.next_store.fetch_add(1, Ordering::Relaxed);
                     let db = inner.adopt(Database::open(vfs.clone(), dir, name, inner.cache.clone(), id, inner.options_for(name))?);
                     inner.databases().insert(name.to_string(), db);
@@ -602,6 +641,25 @@ impl Engine {
         self.create_database_unchecked(name)
     }
 
+    /// Creates a shard of a sharded database, or its order: a database
+    /// under a name no client can give (`sharded_of`).
+    #[cfg(feature = "cluster")]
+    pub fn create_shard(&self, name: &str, shards: u32) -> Result<Arc<Database>> {
+        let Some(number) = sharded_of(name).map(|database| &name[database.len() + SHARD_SEPARATOR.len()..]) else {
+            return Err(Error::Db(DbError::invalid(format!("{name:?} is not the name of a shard or an order"))));
+        };
+        let db = self.create_database_unchecked(name)?;
+        // A shard is told which it is, of how many: it then takes the
+        // rows whose key is its own and no other. The order is told
+        // nothing: it is a database like any.
+        if let Ok(number) = number.parse::<u32>() {
+            let mut txn = db.begin_write(std::time::Duration::from_secs(30), false)?;
+            txn.raw()?.set_shard(number, shards.trailing_zeros() as u8);
+            txn.commit()?;
+        }
+        Ok(db)
+    }
+
     /// Creates a database under a name clients cannot use.
     pub(crate) fn create_database_unchecked(&self, name: &str) -> Result<Arc<Database>> {
         let mut dbs = self.inner.databases();
@@ -668,9 +726,20 @@ impl Engine {
             // again, the database carries on from it as after a stop in
             // good order, and the archive's copy of its log continues.
             let kept = format!("{name}{ASLEEP}");
+            crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
+            let ((newest, end), _) = db.log_kept();
             for generation in wal::list_logs(vfs, dir, name)? {
-                vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
+                let path = wal::wal_path(dir, name, generation);
+                // The file being written was begun with the room of the
+                // one before it, zeros up to its length. That room is
+                // not kept through the sleep: the server that has the
+                // database back lets this file go at once, which writes
+                // zeros over all of it again (`wal::let_go`).
+                if generation == newest {
+                    vfs.open(&path, false)?.set_len(end)?;
+                }
+                vfs.rename(&path, &wal::wal_path(dir, &kept, generation))?;
             }
             wal::remove_spare(vfs, dir, name)?;
             vfs.sync_dir(dir)?;
@@ -693,12 +762,186 @@ impl Engine {
         Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
     }
 
+    /// Has the database of `history` here as `name` without copying it:
+    /// its data file begins with no page, and each is read from the
+    /// archive when it is first asked for (`cached.rs`). It is a new
+    /// history that carries the old one on (`layer.rs`), so that what
+    /// its last server may still write to the old one is none of its.
+    ///
+    /// False, with nothing changed, where that cannot be done and the
+    /// database is restored whole instead (`recover_database`): the
+    /// engine writes no layers, the archive holds none of `history`, or
+    /// its log holds commits after its newest pages.
+    #[cfg(feature = "cluster")]
+    pub fn take_up(&self, history: &str, name: &str) -> Result<bool> {
+        self.take_up_with(history, name, None)
+    }
+
+    /// `take_up`, with the log that follows the archive's pages: the
+    /// files of `copy`, a directory that holds the history's log files
+    /// from some file on, each under `wal-<its number>` and as far as
+    /// its records go, as a server that kept a copy of the log has them
+    /// (`docs/SCALING.md`, section 4). What they hold is applied, and
+    /// is the new history's from its first layer on. A log file the
+    /// directory lacks is had from the archive; a gap between the two
+    /// is refused, since the commits in it would be lost.
+    #[cfg(feature = "cluster")]
+    pub fn take_up_with(&self, history: &str, name: &str, copy: Option<&Path>) -> Result<bool> {
+        use crate::cached::Cached;
+        use crate::layer::Pages;
+        let archive = self.archive()?.clone();
+        let Some(budget) = self.inner.options.db.layers.clone() else { return Ok(false) };
+        check_stored_name(name)?;
+        let Some((_, old)) = archive::parse_history(history) else { return Ok(false) };
+        let _one = self.inner.recovering.lock().unwrap();
+        if self.inner.databases().contains_key(name) {
+            return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
+        }
+        let Some(pages) = Pages::open(&archive, history, None)? else { return Ok(false) };
+        let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        let temp = format!("{name}{RECOVERING}");
+        let sweep = || -> Result<()> {
+            let path = data_path(dir, &temp);
+            if vfs.exists(&path) {
+                vfs.remove(&path)?;
+            }
+            crate::cached::rename_side(vfs, dir, &temp, None)?;
+            wal::remove_all_logs(vfs, dir, &temp)?;
+            Ok(vfs.sync_dir(dir)?)
+        };
+        sweep()?;
+        let built = (|| -> Result<bool> {
+            let file = vfs.open(&data_path(dir, &temp), true)?;
+            let cached = Cached::open(vfs, dir, &temp, file, budget.clone())?;
+            // As of the checkpoint found above, however often they are
+            // opened: a server that still writes the history, not
+            // knowing it is being carried on, may add to it meanwhile.
+            let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
+            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
+            cached.forget_all(u64::from(pages.pages))?;
+            // The header is the first of it here.
+            let mut meta = Store::peek(&*cached)?;
+            // The log from there on, file by file: the archive's, where
+            // it has the file whole, and else the copy's.
+            let listing = archive.list(history)?;
+            let (mut generation, mut commits) = (meta.wal_gen, 0u64);
+            loop {
+                let out = wal::wal_path(dir, &temp, generation);
+                let kept = copy.map(|copy| copy.join(format!("wal-{generation}"))).filter(|path| vfs.exists(path));
+                if listing.logs.binary_search(&generation).is_ok() {
+                    let read = archive.read_log(history, &old, generation, &mut |_| {
+                        commits += 1;
+                        Ok(())
+                    })?;
+                    let out = vfs.open(&out, true)?;
+                    out.set_len(0)?;
+                    archive.copy_log(history, generation, read.at.max(wal::FIRST_RECORD), &*out)?;
+                    out.sync()?;
+                } else if let Some(kept) = kept {
+                    let from = vfs.open(&kept, false)?;
+                    let read = wal::replay_file(&*from, &old, generation, &mut |_| {
+                        commits += 1;
+                        Ok(())
+                    })?;
+                    let mut bytes = vec![0u8; read.at.max(wal::FIRST_RECORD).min(from.len()?) as usize];
+                    crate::vfs::read_exact_at(&*from, &mut bytes, 0)?;
+                    let out = vfs.open(&out, true)?;
+                    out.set_len(0)?;
+                    out.write_at(&bytes, 0)?;
+                    out.sync()?;
+                } else {
+                    break;
+                }
+                generation += 1;
+            }
+            // A copy that goes on after a file neither has leaves
+            // commits in between that nobody here holds.
+            let later = copy.and_then(|copy| vfs.list(copy).ok()).unwrap_or_default().iter().filter_map(|file| file.strip_prefix("wal-")?.parse::<u64>().ok()).filter(|kept| *kept > generation).min();
+            if let Some(later) = later {
+                return Err(Error::db(ErrorCode::Unavailable, format!("the log of {history} is here from file {later} on and up to file {generation}: the commits between are with the server that had the database, or in an archive that has not been given them")));
+            }
+            // Without a copy of the log, a history whose log holds
+            // commits after its pages is restored whole, as before.
+            if commits > 0 && copy.is_none() {
+                return Ok(false);
+            }
+            let mut changed = Vec::new();
+            if commits > 0 {
+                vfs.sync_dir(dir)?;
+                // Opened as what it is until then: the old history's
+                // pages as of its newest checkpoint, some of them here.
+                cached.set_history(history)?;
+                cached.set_layered(meta.wal_gen)?;
+                drop(cached);
+                // Recovery, as after a crash: the archive's pages are the
+                // checkpoint, the files are its log. What it writes is
+                // noted, and is this history's first layer below.
+                let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
+                let mut options = self.inner.options_for(&temp);
+                options.archive = Some(archive.clone());
+                options.archive_read_only = true;
+                let db = Database::open(self.inner.vfs.clone(), dir, &temp, self.inner.cache.clone(), id, options)?;
+                db.checkpoint()?;
+                changed = db.changed_pages();
+                meta = db.checkpointed();
+                db.retire();
+                drop(db);
+                wal::remove_all_logs(vfs, dir, &temp)?;
+            } else {
+                drop(cached);
+                wal::remove_all_logs(vfs, dir, &temp)?;
+            }
+            let file = vfs.open(&data_path(dir, &temp), false)?;
+            let cached = Cached::open(vfs, dir, &temp, file, budget)?;
+            let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
+            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
+            // What the log changed is in no layer yet, and stays here
+            // until it is.
+            cached.keep(&changed);
+            let uuid = random_uuid();
+            let child = archive::history_name(name, &uuid);
+            Store::rebrand(&*cached, uuid)?;
+            crate::vfs::File::sync(&*cached)?;
+            // The new history: where it begins, and the one layer that
+            // makes these pages its own: the header under its uuid, and
+            // what the log changed.
+            archive.put_from(&child, pages.generation, history)?;
+            changed.extend(cached.changed());
+            changed.sort_unstable();
+            changed.dedup();
+            // No commit in it was made after now, where the log gave
+            // it any; and else after the pages it was taken up with.
+            let time = if commits > 0 { database_protocol::time::now_micros() } else { pages.time };
+            let put = archive.put_layer(&child, meta.wal_gen, time, meta.next_page.max(pages.pages), &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at));
+            cached.archived(put.is_ok());
+            put?;
+            cached.set_history(&child)?;
+            cached.set_layered(meta.wal_gen)?;
+            Ok(true)
+        })();
+        match built {
+            Ok(true) => {}
+            other => {
+                let _ = sweep();
+                return other;
+            }
+        }
+        wal::remove_all_logs(vfs, dir, name)?;
+        crate::cached::rename_side(vfs, dir, &temp, Some(name))?;
+        vfs.rename(&data_path(dir, &temp), &data_path(dir, name))?;
+        vfs.sync_dir(dir)?;
+        let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
+        let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
+        self.inner.databases().insert(name.to_string(), db);
+        Ok(true)
+    }
+
     /// Has back a database this server let go of and kept the file of
     /// (`detach_database`), as it was then. The caller knows that no
     /// server has had it since. False if no file was kept.
     #[cfg(feature = "cluster")]
     pub fn resume_database(&self, name: &str) -> Result<bool> {
-        check_database_name(name)?;
+        check_stored_name(name)?;
         let _one = self.inner.recovering.lock().unwrap();
         let kept = format!("{name}{ASLEEP}");
         if !self.inner.vfs.exists(&data_path(&self.inner.dir, &kept)) {
@@ -712,6 +955,7 @@ impl Engine {
         for generation in wal::list_logs(vfs, dir, &kept)? {
             vfs.rename(&wal::wal_path(dir, &kept, generation), &wal::wal_path(dir, name, generation))?;
         }
+        crate::cached::rename_side(vfs, dir, &kept, Some(name))?;
         vfs.rename(&data_path(dir, &kept), &data_path(dir, name))?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
@@ -729,6 +973,7 @@ impl Engine {
             self.inner.vfs.remove(&path)?;
             self.inner.vfs.sync_dir(&self.inner.dir)?;
         }
+        crate::cached::rename_side(&*self.inner.vfs, &self.inner.dir, &kept, None)?;
         wal::remove_logs(&*self.inner.vfs, &self.inner.dir, &kept, |_| true)
     }
 
@@ -759,7 +1004,11 @@ impl Engine {
     /// that is no reason to keep the database.
     fn end_history(&self, db: &Database) {
         if let (Some(archive), Some((history, _))) = (&self.inner.options.db.archive, db.archive_progress()) {
-            let _ = archive.end(&history, database_protocol::time::now_micros());
+            let now = database_protocol::time::now_micros();
+            let _ = archive.end(&history, now);
+            // And those it carried on, which were kept for it alone.
+            #[cfg(feature = "cluster")]
+            archive.end_parents(&history, now);
         }
     }
 
@@ -797,6 +1046,8 @@ impl Engine {
             self.end_history(&old);
         }
         crate::wal::remove_all_logs(vfs, dir, name)?;
+        #[cfg(feature = "cluster")]
+        crate::cached::rename_side(vfs, dir, temp, Some(name))?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
         crate::wal::remove_all_logs(vfs, dir, temp)?;
         vfs.sync_dir(dir)?;
@@ -882,7 +1133,7 @@ impl Engine {
     /// where the next says it ended.
     pub fn recover_database(&self, from: &str, to: Moment, target: &str, replace: bool) -> Result<String> {
         let archive = self.archive()?.clone();
-        check_database_name(target)?;
+        check_stored_name(target)?;
         let _one = self.inner.recovering.lock().unwrap();
         let mut histories = self.histories(from)?;
         if histories.len() > 1 {
@@ -907,6 +1158,8 @@ impl Engine {
             if vfs.exists(&path) {
                 vfs.remove(&path)?;
             }
+            #[cfg(feature = "cluster")]
+            crate::cached::rename_side(&**vfs, dir, &temp, None)?;
             wal::remove_all_logs(&**vfs, dir, &temp)?;
             Ok(vfs.sync_dir(dir)?)
         };
@@ -944,25 +1197,56 @@ impl Engine {
                 break;
             }
         }
-        let Some(base) = chosen else {
-            return Err(refused(match listing.bases.first() {
-                Some(oldest) => format!("its oldest base, {oldest}, was taken after it"),
-                None => "the archive holds no base of it".to_string(),
-            }));
-        };
         let file = vfs.open(&data_path(dir, temp), true)?;
         file.set_len(0)?;
-        archive.copy_base(history, &base, Some(&*file))?;
+        // Where the restore begins: the log file that follows the pages
+        // it starts from, and a time no commit in them was made after.
+        let (began, began_at) = match chosen {
+            Some(base) => {
+                archive.copy_base(history, &base, Some(&*file))?;
+                (base.generation, base.time)
+            }
+            // A history that carries another's pages on and has no base
+            // yet begins with the pages it took up: read here whole,
+            // from wherever they are.
+            #[cfg(feature = "cluster")]
+            None if listing.from.is_some() && !listing.layers.is_empty() => {
+                let first = listing.layers.iter().map(|(_, to)| *to).min().expect("it has a layer");
+                let pages = crate::layer::Pages::open(archive, history, Some(first))?.ok_or_else(|| refused("the archive holds no pages of it".to_string()))?;
+                let before = match to {
+                    Moment::End => true,
+                    Moment::Time(time) => pages.time <= time,
+                    Moment::Position { generation, .. } => pages.generation <= generation,
+                };
+                if !before {
+                    return Err(refused(format!("it carries on {} from log file {first}, and the moment is before that: restore that history", pages.histories.get(1).map_or("another history", String::as_str))));
+                }
+                let mut page = vec![0u8; crate::page::PAGE_SIZE];
+                file.set_len(u64::from(pages.pages) * crate::page::PAGE_SIZE as u64)?;
+                for n in 0..pages.pages {
+                    if pages.read(n, &mut page)? {
+                        file.write_at(&page, u64::from(n) * crate::page::PAGE_SIZE as u64)?;
+                    }
+                }
+                (pages.generation, pages.time)
+            }
+            None => {
+                return Err(refused(match listing.bases.first() {
+                    Some(oldest) => format!("its oldest base, {oldest}, was taken after it"),
+                    None => "the archive holds no base of it".to_string(),
+                }))
+            }
+        };
         file.sync()?;
         drop(file);
 
-        let mut restored = Restored { base: base.generation, commits: 0, last: None };
+        let mut restored = Restored { base: began, commits: 0, last: None };
         // The time up to which the files read so far are known to be
         // all that was committed: the base's, then each file's seal.
-        let mut whole_until = base.time;
+        let mut whole_until = began_at;
         // Where the file before ended, if it held records.
         let mut before: Option<u64> = None;
-        let mut generation = base.generation;
+        let mut generation = began;
         loop {
             if listing.logs.binary_search(&generation).is_err() {
                 // The archive ends here, as far as it is whole.
@@ -971,7 +1255,7 @@ impl Engine {
                 }
                 let ends = match restored.last {
                     Some((g, end, time)) => format!("the archive ends with the commit at {}, made {}", archive::position_text(g, end), archive::time_text(time.unwrap_or(0))),
-                    None => format!("the archive holds no commit after base {}", base.generation),
+                    None => format!("the archive holds no commit after base {began}"),
                 };
                 match to {
                     Moment::End => break,
@@ -1132,6 +1416,24 @@ impl std::fmt::Display for Restored {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_shard_s_name_is_one_no_client_can_give_and_names_its_database() {
+        assert_eq!(super::shard_name("shop", 12), "shop--12");
+        assert_eq!(super::order_name("shop"), "shop--order");
+        for (name, of) in [("shop--0", Some("shop")), ("shop--12", Some("shop")), ("shop--order", Some("shop")), ("my-shop--3", Some("my-shop"))] {
+            assert_eq!(super::sharded_of(name), of, "{name}");
+            assert!(super::check_stored_name(name).is_ok(), "{name}");
+            assert!(super::check_database_name(name).is_err(), "{name} is no name a client gives");
+        }
+        // The engine's own names, and shards' that are not well formed.
+        for name in ["shop--creating", "shop--asleep", "shop--0--creating", "shop--01", "shop--", "--0", "shop--1234567890", "Shop--0", "shop--orders"] {
+            assert_eq!(super::sharded_of(name), None, "{name}");
+            assert!(super::check_stored_name(name).is_err(), "{name}");
+        }
+        assert!(super::check_stored_name("shop").is_ok());
+    }
+
     use super::*;
     use crate::vfs::MemVfs;
     use database_protocol::expr::col;

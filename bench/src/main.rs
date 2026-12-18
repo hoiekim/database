@@ -39,9 +39,16 @@
 //! `protocol/fixtures/tls`, found from the repository's root). Postgres
 //! is not given TLS: the setting is for comparing this server with
 //! itself. `--connections` measures what a connection costs instead of
-//! running the workloads (`connections.rs`), and `--accounts` what one
-//! user's account list costs over the rows and from a summary index
-//! (`accounts.rs`).
+//! running the workloads (`connections.rs`). `--tpcc` and `--ycsb` run
+//! those two standard workloads instead (`standard.rs`, `tpcc.rs`,
+//! `ycsb.rs`), on `ours`, `cluster`, `postgres` and `cockroach`, and on
+//! two targets of several servers, each a process on this machine:
+//! `sharded` (this server, built with its `cluster` feature and the
+//! benchmark with its own: `BENCH_SERVERS` servers, 3 unless set, hold
+//! one database of `BENCH_SHARDS` shards, 4 unless set) and
+//! `cockroaches` (three nodes of CockroachDB as one cluster).
+//! `--accounts` measures what one user's account list costs over the
+//! rows and from a summary index (`accounts.rs`).
 
 mod accounts;
 mod connections;
@@ -49,8 +56,12 @@ mod documents;
 mod family;
 mod http;
 mod limits;
+mod order;
 #[cfg(feature = "sqlite")]
 mod sqlite;
+mod standard;
+mod tpcc;
+mod ycsb;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -146,9 +157,10 @@ fn disk_bytes(dir: &Path) -> (u64, u64) {
                     data += d;
                     log += l;
                 }
-            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" || is_pebble_log(&name) {
-                // This server's log, SQLite's, rqlite's Raft log, and
-                // the log of CockroachDB's store.
+            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" || is_pebble_log(&name) || (name.starts_with("wal-") && dir.components().any(|part| part.as_os_str() == "followed")) {
+                // This server's log, SQLite's, rqlite's Raft log, the
+                // log of CockroachDB's store, and the copy a server of
+                // a cluster keeps of another's log.
                 log += meta.len();
             } else {
                 data += meta.len();
@@ -414,6 +426,104 @@ async fn start_cluster(binary: &Path, cache_mb: u32) -> (Server, Cluster, Client
     panic!("the cluster did not come up: is {} built with the cluster feature?", binary.display());
 }
 
+/// What the `sharded` target is called: a database split into shards
+/// over several servers of a cluster, reached through the cluster's
+/// router.
+#[cfg(feature = "cluster")]
+const SHARDED: &str = "database, sharded";
+
+/// How many servers the `sharded` target runs: `BENCH_SERVERS`, 3 unless
+/// set.
+#[cfg(feature = "cluster")]
+fn sharded_servers() -> usize {
+    std::env::var("BENCH_SERVERS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(3)
+}
+
+/// How many shards its database has: `BENCH_SHARDS`, a power of two, 4
+/// unless set.
+#[cfg(feature = "cluster")]
+fn sharded_shards() -> u32 {
+    std::env::var("BENCH_SHARDS").ok().and_then(|n| n.parse().ok()).filter(|n: &u32| n.is_power_of_two()).unwrap_or(4)
+}
+
+/// Starts `servers` of this server as one cluster, each a process of
+/// its own on this machine, with a router in front of them, makes the
+/// database `bench` of `shards` shards, and returns a client that
+/// connects to it through the router. `binary` is a server built with
+/// the `cluster` feature. The archive and the catalog are directories
+/// the servers share.
+#[cfg(feature = "cluster")]
+async fn start_sharded(binary: &Path, servers: usize, shards: u32, cache_mb: u32) -> (Vec<Server>, Cluster, Client) {
+    let shared = bench_dir("sharded-shared");
+    let _ = std::fs::remove_dir_all(&shared);
+    let log = || match std::env::var_os("BENCH_SERVER_LOG") {
+        Some(path) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(path).expect("the server's log file")),
+        None => Stdio::null(),
+    };
+    let mut started = Vec::new();
+    let mut first = 0;
+    for n in 0..servers {
+        let dir = bench_dir(&format!("sharded-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = free_port();
+        if n == 0 {
+            first = node;
+        }
+        let cage = limits().cage("sharded");
+        let child = limits()
+            .command(cage.as_ref(), binary)
+            .arg("serve")
+            .env("DATABASE_DATA", &dir)
+            .env("DATABASE_LISTEN", format!("127.0.0.1:{node}"))
+            .env("DATABASE_ADMIN_PASSWORD", "bench-admin")
+            .env("DATABASE_CACHE_MB", cache_mb.to_string())
+            .env("DATABASE_ARCHIVE", shared.join("archive"))
+            .env("DATABASE_CLUSTER", shared.join("cluster"))
+            .env("DATABASE_NODE", format!("127.0.0.1:{node}"))
+            // Nothing is let go but what the benchmark lets go.
+            .env("DATABASE_IDLE_SECONDS", "0")
+            .env_remove("DATABASE_SOCKET")
+            .env_remove("DATABASE_TLS_CERT")
+            .env_remove("DATABASE_TLS_KEY")
+            .stderr(log())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}. Build it first: cargo build --release -p hoie-database --features cluster", binary.display()));
+        started.push(Server { child: Some(child), dir, as_postgres: false, cage, name: SHARDED });
+    }
+    let port = free_port();
+    let mut router = None;
+    for _ in 0..800 {
+        // The router is started once every server is in the catalog.
+        let listed = std::fs::read_dir(shared.join("cluster").join("nodes")).map_or(0, |nodes| nodes.count());
+        if router.is_none() && listed >= servers {
+            let child = Command::new(binary)
+                .arg("route")
+                .env("DATABASE_LISTEN", format!("127.0.0.1:{port}"))
+                .env("DATABASE_CLUSTER", shared.join("cluster"))
+                .stdout(Stdio::null())
+                .stderr(log())
+                .spawn()
+                .unwrap_or_else(|e| panic!("cannot run {} route: {e}", binary.display()));
+            router = Some(child);
+        }
+        if router.is_some() {
+            if let Ok(admin) = Client::connect(Config::new("127.0.0.1", port, "", "bench-admin")).await {
+                if admin.admin().create_sharded_database_if_not_exists("bench", "bench", shards).await.is_ok() {
+                    let mut config = Config::new("127.0.0.1", port, "bench", "bench");
+                    config.pool_size = CONNECTIONS;
+                    let cluster = Cluster { router: router.take().unwrap(), node: first, shared };
+                    return (started, cluster, Client::connect(config).await.unwrap());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Some(mut router) = router {
+        let _ = router.kill();
+    }
+    panic!("the cluster did not come up: is {} built with the cluster feature?", binary.display());
+}
+
 /// Measures `FIRST_REQUEST`: connections made one after another to a
 /// small database of the server `client` is of, each timed from before
 /// it connects until it has read a row. `before` is run ahead of each
@@ -643,6 +753,94 @@ async fn start_cockroach() -> Option<(Server, Pg)> {
     }
     eprintln!("CockroachDB: {} did not come up: skipping it", binary.display());
     None
+}
+
+/// What the `cockroaches` target is called.
+const COCKROACHES: &str = "CockroachDB, three nodes";
+
+/// What each node of `cockroaches` is started with: a member of a
+/// cluster of the nodes at `join`, otherwise as `cockroach_args`.
+fn cockroaches_args(store: &Path, sql: u16, http: u16, join: &[u16]) -> Vec<String> {
+    let join: Vec<String> = join.iter().map(|port| format!("127.0.0.1:{port}")).collect();
+    vec!["start".to_string(), "--insecure".to_string(), format!("--store={}", store.display()), format!("--listen-addr=127.0.0.1:{sql}"), format!("--http-addr=127.0.0.1:{http}"), format!("--join={}", join.join(","))]
+}
+
+/// Starts three nodes of CockroachDB as one cluster on this machine,
+/// each a process with a store of its own, and connects to all three
+/// in turn. It keeps three copies of every range, one on each node,
+/// which is what it ships with: a commit is on two of the three
+/// before it is answered. `None`, with the reason said, if it is not
+/// installed or does not come up.
+async fn start_cockroaches() -> Option<(Vec<Server>, Pg)> {
+    let Some(binary) = family::find("BENCH_COCKROACH", "cockroach") else {
+        eprintln!("CockroachDB: no `cockroach` on the PATH and no BENCH_COCKROACH: skipping it");
+        return None;
+    };
+    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
+    let mut servers = Vec::new();
+    for (n, port) in ports.iter().enumerate() {
+        let dir = bench_dir(&format!("cockroaches-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let cage = limits().cage("cockroaches");
+        let child = limits()
+            .command(cage.as_ref(), &binary)
+            .args(cockroaches_args(&dir, *port, free_port(), &ports))
+            .env("COCKROACH_SKIP_ENABLING_DIAGNOSTIC_REPORTING", "true")
+            .stdout(Stdio::null())
+            .stderr(match std::env::var_os("BENCH_SERVER_LOG") {
+                Some(path) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(path).expect("the server's log file")),
+                None => Stdio::null(),
+            })
+            .spawn();
+        match spawned_or_said(child, &binary) {
+            Some(child) => servers.push(Server { child: Some(child), dir, as_postgres: false, cage, name: COCKROACHES }),
+            None => return None,
+        }
+    }
+    // The nodes wait to be told they are a new cluster.
+    let mut told = false;
+    for _ in 0..100 {
+        let init = Command::new(&binary).args(["init", "--insecure", &format!("--host=127.0.0.1:{}", ports[0])]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if init.is_ok_and(|status| status.success()) {
+            told = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !told {
+        eprintln!("CockroachDB: three nodes of {} did not become a cluster: skipping it", binary.display());
+        return None;
+    }
+    let targets: Vec<String> = ports.iter().map(|port| format!("host=127.0.0.1 port={port} user=root dbname=defaultdb")).collect();
+    for _ in 0..600 {
+        let mut up = 0;
+        for target in &targets {
+            up += usize::from(tokio_postgres::connect(target, tokio_postgres::NoTls).await.is_ok());
+        }
+        if up == targets.len() {
+            let mut clients = Vec::new();
+            for n in 0..CONNECTIONS {
+                let (client, connection) = tokio_postgres::connect(&targets[n % targets.len()], tokio_postgres::NoTls).await.ok()?;
+                tokio::spawn(connection);
+                clients.push(Arc::new(PgConn { client, prepared: Default::default() }));
+            }
+            return Some((servers, Pg { clients, dialect: Dialect::Cockroach, retried: AtomicU64::new(0) }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("CockroachDB: three nodes of {} did not come up: skipping it", binary.display());
+    None
+}
+
+fn spawned_or_said(spawned: std::io::Result<Child>, binary: &Path) -> Option<Child> {
+    match spawned {
+        Ok(child) => Some(child),
+        Err(e) => {
+            eprintln!("CockroachDB: cannot run {}: {e}: skipping it", binary.display());
+            None
+        }
+    }
 }
 
 // ------------------------------------------------------------- measuring
@@ -2099,6 +2297,11 @@ struct CliArgs {
     /// target: `binary`, if none is named.
     cluster_binary: Option<PathBuf>,
     connections: bool,
+    /// `--tpcc` or `--ycsb`: that workload instead of the others.
+    tpcc: bool,
+    /// `--order`: the model of transfers across shards (`order.rs`).
+    order: bool,
+    ycsb: bool,
     /// `--accounts`: one user's account list, over the rows and from a
     /// summary index (`accounts.rs`).
     accounts: bool,
@@ -2111,6 +2314,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut binary = PathBuf::from("target/release/database");
     let mut cluster_binary = None;
     let mut connections = false;
+    let (mut tpcc, mut ycsb, mut order) = (false, false, false);
     let mut accounts = false;
     let mut json = None;
     let mut workloads = Vec::new();
@@ -2140,6 +2344,18 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 connections = true;
                 i += 1;
             }
+            "--tpcc" => {
+                tpcc = true;
+                i += 1;
+            }
+            "--ycsb" => {
+                ycsb = true;
+                i += 1;
+            }
+            "--order" => {
+                order = true;
+                i += 1;
+            }
             "--accounts" => {
                 accounts = true;
                 i += 1;
@@ -2160,11 +2376,14 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(CliArgs { only, binary, cluster_binary, connections, accounts, json, workloads })
+    if tpcc && ycsb {
+        return Err("--tpcc and --ycsb are run one at a time".to_string());
+    }
+    Ok(CliArgs { only, binary, cluster_binary, connections, accounts, tpcc, order, ycsb, json, workloads })
 }
 
 /// What `--only` may name.
-const TARGETS: [&str; 8] = ["ours", "embedded", "cluster", "postgres", "cockroach", "sqlite", "rqlite", "libsql"];
+const TARGETS: [&str; 10] = ["ours", "embedded", "cluster", "sharded", "postgres", "cockroach", "cockroaches", "sqlite", "rqlite", "libsql"];
 
 fn main() {
     // Before any thread is started: the limits may move this process to
@@ -2198,6 +2417,13 @@ async fn bench() {
     }
     if cli.accounts {
         return accounts::accounts(&cli.binary).await;
+    }
+    if cli.order {
+        return tokio::task::spawn_blocking(order::order_bench).await.unwrap();
+    }
+    if cli.tpcc || cli.ycsb {
+        let cluster_binary = cli.cluster_binary.clone().unwrap_or_else(|| cli.binary.clone());
+        return standard::standard(cli.tpcc, wanted, cli.binary.clone(), cluster_binary).await;
     }
     let mut reports = Vec::new();
     if selected(documents::DOCUMENTS) {
@@ -2396,6 +2622,11 @@ mod tests {
         let parsed = parse_args(&s(&["--only", "cluster,cockroach"])).unwrap();
         assert_eq!(parsed.only.as_deref(), Some(&["cluster".to_string(), "cockroach".to_string()][..]));
         assert!(parse_args(&s(&["--only", "cockroachdb"])).is_err());
+        // TPC-C and YCSB, one at a time, on the targets named.
+        let parsed = parse_args(&s(&["--tpcc", "--only", "cluster,postgres"])).unwrap();
+        assert!(parsed.tpcc && !parsed.ycsb);
+        assert!(parse_args(&s(&["--ycsb"])).unwrap().ycsb);
+        assert!(parse_args(&s(&["--tpcc", "--ycsb"])).is_err());
     }
 
     #[test]

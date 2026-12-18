@@ -59,12 +59,17 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   work on expressions.
 - **Builders do not change:** each method returns a new builder, so a
   query kept in a variable can be narrowed twice. A `Batch` is the same.
-- **It greets the server with protocol version 10** (`PROTOCOL_VERSION`),
-  so it needs a server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the
+- **It greets the server with protocol version 11** (`PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
   greeting with `ProtocolMismatch`, which `connect` raises; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
+- **A sharded database is reached through one server.** The client
+  sends every statement of a sharded database to the server it is
+  connected to, which sends it on to the shard: one round trip more
+  inside the cluster, where the Rust client sends a statement for one
+  shard straight to it.
 - **Properties where Rust has methods without arguments:** `db.admin`
   and `db.roles`. Rights are `Rights`, an `enum.IntFlag`:
   `Rights.READ | Rights.INSERT`.
@@ -349,6 +354,34 @@ cluster is asked to have a database with `attach(name, force=False)`,
 and to let one go with `detach(name)`. Holding needs a server built
 with clusters.
 
+A sharded database (`docs/CLIENT.md`, "A sharded database") is made on
+a server of a cluster with `create_sharded_database(name, password,
+shards)` or `create_sharded_database_if_not_exists`, and each of its
+tables by a client connected to it, which says how the table is split:
+
+```python
+admin = Client.connect("database://<admin password>@database:5454")
+admin.admin.create_sharded_database("shop", "secret", 16)   # 16 shards: a power of two, from 1 to 1024
+db = Client.connect("database://shop:secret@database:5454")
+db.create_sharded_table(orders, ["customer"])   # split by the first column of its primary key
+db.create_reference_table(items)                # copied whole into every shard
+```
+
+The columns given to `create_sharded_table` are the table's shard key:
+the first column of its primary key, or the first several. Any others
+raise `DbError` with `ErrorCode.INVALID_REQUEST` before anything is
+sent. It and `create_reference_table` are methods of a `Client` and not
+of a transaction: the tables of a sharded database are changed outside
+one. `create_table` is refused on a sharded database, and every other
+request is the one it is on any database, with the differences
+`docs/CLIENT.md` lists. Of the transactions, `transaction` may write in
+several shards; `exclusive` and `begin()` are on one shard, and a
+statement of theirs for a second is refused with
+`ErrorCode.SEVERAL_SHARDS`. Where `transaction` has gone over to its
+run as the only writer after conflicts and is refused so, it runs the
+work beside other writers again, up to 24 runs in all, and then raises
+the last conflict.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -410,17 +443,18 @@ python -m unittest discover -s tests -t .
 - `tests/test_values.py`: Python values, URLs and rows, without a server.
 - `tests/test_requests.py`: the requests the vectors do not hold
   (prepared statements, batches, `explain`, transactions that begin with
-  a statement, roles, the archive, holds) encode to the bytes
-  `docs/PROTOCOL.md` gives, what is refused before anything is sent,
-  and how a client counts conflicts, without a server.
+  a statement, roles, the archive, holds, sharded databases) encode to
+  the bytes `docs/PROTOCOL.md` gives, what is refused before anything is
+  sent, and how a client counts conflicts, without a server.
 - `tests/test_integration.py`: every kind of request against a real
   server, in the clear and under TLS with the certificates of
   `protocol/fixtures/tls`, through a Unix domain socket, as a role, with
-  the server's archive, and moving a database between two servers.
-  Skipped if no server binary is found; `DATABASE_BIN` names one. The
-  tests of holding and moving are skipped on a server built without
-  `cluster`, unless `DATABASE_TEST_CLUSTER` is set: then they fail. With
-  `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
-  in the test's process by the package `hoie-database`, built in
-  `bindings/python` and installed, but for those about what only a server
-  has.
+  the server's archive, moving a database between two servers, and on
+  a sharded database of a server started as a cluster of one. Skipped if
+  no server binary is found; `DATABASE_BIN` names one. The tests of
+  holding, of moving and of a sharded database are skipped on a server
+  built without `cluster`, unless `DATABASE_TEST_CLUSTER` is set: then
+  they fail. With `DATABASE_TEST_EMBEDDED=1` the same tests run against a
+  directory held in the test's process by the package `hoie-database`,
+  built in `bindings/python` and installed, but for those about what only
+  a server has.

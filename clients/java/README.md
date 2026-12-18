@@ -72,13 +72,17 @@ are said here. The bytes on the wire are `docs/PROTOCOL.md`.
   fields of `Explained` and `RoleRights` are methods; a missing value
   that Rust has as `None`, such as the table of rights held on every
   table, is `null`.
-- **It greets the server with protocol version 10**, so it needs a
-  server that speaks it: one released with summary indexes
-  (`docs/CLIENT.md`, "Summary indexes") or since. An older server refuses the greeting with
+- **It greets the server with protocol version 11**, so it needs a
+  server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the greeting with
   `ProtocolMismatch`, which `connect` (or a lazy client's first request)
   throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
   does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **Every statement of a sharded database goes to the server the client
+  is connected to**, which sends it on to its shard: one round trip more
+  inside the cluster. The Rust client reads the database's shard map and
+  sends a statement for one shard straight to it.
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -420,6 +424,34 @@ A server built with the cluster feature holds and moves databases:
   takes it from a server that is gone for good, at the price of what it
   committed since its last log file reached the archive.
 
+A cluster also holds sharded databases: one database to the
+application, at one URL, whose tables are split between shards
+(`docs/CLIENT.md`, "A sharded database").
+
+```java
+admin.admin().createShardedDatabase("shop", "<password>", 16);   // 16 shards: a power of two, from 1 to 1024
+Client db = Client.connect("database://shop:<password>@router:5454");
+db.createShardedTable(orders, List.of("customer"));               // split by the first column of its primary key
+db.createReferenceTable(items);                                   // copied whole into every shard
+```
+
+- `createShardedDatabase` is asked of a server of the cluster, with the
+  administrator's password. `createShardedDatabaseIfNotExists` leaves a
+  database of that name as it is.
+- `createShardedTable(table, keyColumns)` takes the table's shard key:
+  the first column of its primary key, or the first several. Other
+  columns, or none, throw `DbException` with `ErrorCode.INVALID_REQUEST`
+  before anything is sent. The server refuses `createTable` on a sharded
+  database. Every other call is the one it is on any database, and
+  `docs/CLIENT.md` says what a statement or a transaction may do there.
+- `db.transaction(work)` may write on several shards. `exclusive` and
+  `begin()` are the only writer of one shard, and a statement of theirs
+  for a second is refused with `ErrorCode.SEVERAL_SHARDS`. Where
+  `transaction` has gone over to its run as the only writer
+  ("Transactions") and is refused so, it runs `work` beside the other
+  writers again, up to 24 runs in all, and then throws the last
+  conflict.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -485,7 +517,7 @@ mvn verify
   server, describes it back as sent, and reads its totals after inserts,
   updates and deletes.
 - `ValuesTest`: Java values, URLs and rows, without a server.
-- `NewRequestsTest`: the requests of protocol versions 3 to 10, byte for
+- `NewRequestsTest`: the requests of protocol versions 3 to 11, byte for
   byte as `docs/PROTOCOL.md` gives them, the settings that came with
   them, and, against a transport that answers what each test says,
   prepared statements sent again when the server let them go, the
@@ -495,8 +527,9 @@ mvn verify
   clear, under TLS with the certificates of `protocol/fixtures/tls` and
   with ones `Pki` makes as each test runs, by `openssl` (3.x) on the
   `PATH`, and over a Unix domain socket; roles made, granted and connected as; a
-  server with an archive; and holding, moving, letting go of and asking
-  for databases on servers started with a cluster of their own. Skipped
+  server with an archive; holding, moving, letting go of and asking for
+  databases on servers started with a cluster of their own; and a
+  sharded database on a server that is a cluster of one. Skipped
   if no server binary is found; `DATABASE_BIN` names one, and the tests
   fail if it is not there. A binary built without the cluster feature
   fails the tests of moves, saying so.

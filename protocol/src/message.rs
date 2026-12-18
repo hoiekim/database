@@ -23,8 +23,9 @@ use crate::value::Value;
 /// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
 /// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
-/// `Admin::Attach`, `Admin::Detach`; version 10: see `SUMMARY_VERSION`).
-pub const PROTOCOL_VERSION: u32 = 10;
+/// `Admin::Attach`, `Admin::Detach`; version 10: see `SUMMARY_VERSION`;
+/// version 11: see `SHARDED_VERSION`).
+pub const PROTOCOL_VERSION: u32 = 11;
 
 /// From this version an index may be a summary index
 /// (`IndexKind::Summary`, kind 2 in `codec::put_index`). A server
@@ -32,6 +33,12 @@ pub const PROTOCOL_VERSION: u32 = 10;
 /// indexes, which it could not decode. Any client can read one, by
 /// naming it as a query's index: that needs nothing new on the wire.
 pub const SUMMARY_VERSION: u32 = 10;
+
+/// From this version a client may ask for a sharded database
+/// (`Admin::CreateSharded`) and send what one is asked (`Request::Shard`).
+/// Only a build with `cluster` has either; a client of any version
+/// connects to a sharded database by its name, as to any other.
+pub const SHARDED_VERSION: u32 = 11;
 
 /// From this version a client may send the requests that make, change
 /// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting
@@ -156,6 +163,86 @@ pub enum Request {
     /// server read, and which way that was where the query named none
     /// and the server chose.
     Explain(Box<Request>),
+    /// A request of a sharded database, or between the servers of a
+    /// cluster that hold its shards (`docs/SCALING.md`). From version
+    /// 11, and only in a build with `cluster`.
+    #[cfg(feature = "cluster")]
+    Shard(Shard),
+}
+
+/// How the name a server gives in its welcome ends when the database
+/// greeted is a sharded one: its client then asks for its shard map
+/// (`Shard::Map`) and sends each statement to its shard.
+#[cfg(feature = "cluster")]
+pub const SHARDED: &str = " (sharded)";
+
+/// What a sharded database is asked beyond what any database is, and
+/// what the servers that hold its shards ask one another.
+#[cfg(feature = "cluster")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shard {
+    /// To a sharded database or one of its shards: its shard map, as
+    /// text (`docs/PROTOCOL.md`, "A sharded database").
+    Map,
+    /// To a sharded database: makes a table whose rows are split by the
+    /// first `key` columns of its primary key or, with `key` 0, a
+    /// reference table, copied whole into every shard.
+    CreateTable { def: TableDef, key: u32, if_not_exists: bool },
+    /// To a shard, from a server of its cluster: run this part of the
+    /// order's entry at `position`, at the entry's `time` and as `role`
+    /// (empty: as the database's owner), and answer the shard's vote.
+    /// `prev` is the position of the entry before it that touched this
+    /// shard, and every entry up to `settled` has its outcome on every
+    /// shard it touched.
+    Run { position: u64, prev: u64, settled: u64, time: i64, role: String, part: Vec<u8> },
+    /// To a shard, from a server of its cluster: the outcome of the
+    /// entry at `position`, which the shard has voted on.
+    Decide { position: u64, commit: bool },
+    /// To a shard, from a server of its cluster: answer this statement
+    /// as `role` would be answered (empty: as the database's owner).
+    /// How a server that answers for the sharded database sends a
+    /// shard what one of its own connections asked.
+    As { role: String, request: Box<Request> },
+    /// To a shard: begin an optimistic transaction that may come to
+    /// span shards, and answer the time its `now()` reads. `at` is that
+    /// time, where the transaction has begun on another shard already:
+    /// its clock then reads the same on every shard.
+    Begin { at: Option<i64> },
+    /// To a shard, in a transaction begun by `Begin`: end it here
+    /// without committing it, keeping its requests to be run again as
+    /// the shard's part of a transaction across shards, and answer the
+    /// ticket they are kept under.
+    Seal,
+    /// To a sharded database: commit the transaction whose parts the
+    /// shards sealed, each under the ticket given here with its shard's
+    /// number, on all of those shards or on none.
+    Commit { parts: Vec<(u32, Vec<u8>)> },
+    /// To a server, from a server of its cluster, about the database
+    /// `name` whose log the server asked keeps a copy of: what its
+    /// primary of `term` sends it, and what a server that would take
+    /// the database over asks. `history` is the history whose log is
+    /// meant (`docs/PROTOCOL.md`, "Copies of a log").
+    Follow { name: String, term: u64, history: String, ask: Follow },
+}
+
+/// What a server that keeps a copy of a database's log is asked.
+#[cfg(feature = "cluster")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Follow {
+    /// By the primary: it is that, and nothing more.
+    Lead,
+    /// By the primary: these bytes of log file `generation`, at
+    /// `offset`.
+    Append { generation: u64, offset: u64, bytes: Vec<u8> },
+    /// By a server that would be the primary in `term`: take nothing
+    /// more from a primary of an earlier term.
+    Promise,
+    /// By the same: up to `most` bytes of log file `generation`, from
+    /// `offset`.
+    Fetch { generation: u64, offset: u64, most: u32 },
+    /// By the primary: the log files before `generation` are needed no
+    /// more.
+    Forget { generation: u64 },
 }
 
 /// The columns of an `Explain`'s answer, all integers: entries read from
@@ -278,6 +365,13 @@ pub enum Admin {
     /// from here, with all of it in the archive, for whichever server
     /// is next asked for it.
     Detach { name: String },
+    /// To a server that is one of a cluster: makes a database split into
+    /// `shards` shards, a power of two, each a database of its own with
+    /// the database's password, and the order its transactions across
+    /// shards go through (`docs/SCALING.md`). From version 11, and only
+    /// in a build with `cluster`.
+    #[cfg(feature = "cluster")]
+    CreateSharded { name: String, password: String, shards: u32, if_not_exists: bool },
 }
 
 /// A moment of a database's history: what `Admin::Recover` restores.
@@ -462,6 +556,83 @@ fn put_request(w: &mut Writer, request: &Request) {
             w.u8(22);
             put_request(w, statement);
         }
+        #[cfg(feature = "cluster")]
+        Request::Shard(shard) => {
+            w.u8(23);
+            match shard {
+                Shard::Map => w.u8(1),
+                Shard::CreateTable { def, key, if_not_exists } => {
+                    w.u8(2);
+                    put_table(w, def);
+                    w.varint(u64::from(*key));
+                    w.bool(*if_not_exists);
+                }
+                Shard::Run { position, prev, settled, time, role, part } => {
+                    w.u8(3);
+                    w.varint(*position);
+                    w.varint(*prev);
+                    w.varint(*settled);
+                    w.zigzag(*time);
+                    w.str(role);
+                    w.bytes(part);
+                }
+                Shard::Decide { position, commit } => {
+                    w.u8(4);
+                    w.varint(*position);
+                    w.bool(*commit);
+                }
+                Shard::As { role, request } => {
+                    w.u8(5);
+                    w.str(role);
+                    put_request(w, request);
+                }
+                Shard::Begin { at } => {
+                    w.u8(6);
+                    match at {
+                        Some(at) => {
+                            w.u8(1);
+                            w.zigzag(*at);
+                        }
+                        None => w.u8(0),
+                    }
+                }
+                Shard::Seal => w.u8(7),
+                Shard::Commit { parts } => {
+                    w.u8(8);
+                    w.varint(parts.len() as u64);
+                    for (shard, ticket) in parts {
+                        w.varint(u64::from(*shard));
+                        w.bytes(ticket);
+                    }
+                }
+                Shard::Follow { name, term, history, ask } => {
+                    w.u8(9);
+                    w.str(name);
+                    w.varint(*term);
+                    w.str(history);
+                    match ask {
+                        Follow::Lead => w.u8(1),
+                        Follow::Append { generation, offset, bytes } => {
+                            w.u8(2);
+                            w.varint(*generation);
+                            w.varint(*offset);
+                            w.bytes(bytes);
+                        }
+                        Follow::Promise => w.u8(3),
+                        Follow::Fetch { generation, offset, most } => {
+                            w.u8(4);
+                            w.varint(*generation);
+                            w.varint(*offset);
+                            w.varint(u64::from(*most));
+                        }
+                        Follow::Forget { generation } => {
+                            w.u8(5);
+                            w.varint(*generation);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -522,6 +693,43 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             Request::Batch(items)
         }
         22 => Request::Explain(Box::new(get_request(r, depth + 1)?)),
+        #[cfg(feature = "cluster")]
+        23 => Request::Shard(match r.u8()? {
+            1 => Shard::Map,
+            2 => Shard::CreateTable {
+                def: get_table(r)?,
+                key: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard key of more columns than a u32 counts"))?,
+                if_not_exists: r.bool()?,
+            },
+            3 => Shard::Run { position: r.varint()?, prev: r.varint()?, settled: r.varint()?, time: r.zigzag()?, role: r.str()?, part: r.bytes()?.to_vec() },
+            4 => Shard::Decide { position: r.varint()?, commit: r.bool()? },
+            5 => Shard::As { role: r.str()?, request: Box::new(get_request(r, depth + 1)?) },
+            6 => Shard::Begin { at: if r.bool()? { Some(r.zigzag()?) } else { None } },
+            7 => Shard::Seal,
+            8 => {
+                let n = r.count()?;
+                let mut parts = Vec::with_capacity(n.min(RESERVE));
+                for _ in 0..n {
+                    let shard = u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard's number past what a u32 counts"))?;
+                    parts.push((shard, r.bytes()?.to_vec()));
+                }
+                Shard::Commit { parts }
+            }
+            9 => Shard::Follow {
+                name: r.str()?,
+                term: r.varint()?,
+                history: r.str()?,
+                ask: match r.u8()? {
+                    1 => Follow::Lead,
+                    2 => Follow::Append { generation: r.varint()?, offset: r.varint()?, bytes: r.bytes()?.to_vec() },
+                    3 => Follow::Promise,
+                    4 => Follow::Fetch { generation: r.varint()?, offset: r.varint()?, most: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("more bytes than a u32 counts"))? },
+                    5 => Follow::Forget { generation: r.varint()? },
+                    other => return Err(DbError::invalid(format!("no request to a copy of a log is numbered {other}"))),
+                },
+            },
+            other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
+        }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
     };
     Ok(request)
@@ -683,6 +891,14 @@ fn put_admin(w: &mut Writer, admin: &Admin) {
             w.u8(23);
             w.str(name);
         }
+        #[cfg(feature = "cluster")]
+        Admin::CreateSharded { name, password, shards, if_not_exists } => {
+            w.u8(24);
+            w.str(name);
+            w.str(password);
+            w.varint(u64::from(*shards));
+            w.bool(*if_not_exists);
+        }
     }
 }
 
@@ -728,6 +944,13 @@ fn get_admin(r: &mut Reader) -> DbResult<Admin> {
         21 => Admin::Hold { name: r.str()? },
         22 => Admin::Attach { name: r.str()?, force: r.bool()? },
         23 => Admin::Detach { name: r.str()? },
+        #[cfg(feature = "cluster")]
+        24 => Admin::CreateSharded {
+            name: r.str()?,
+            password: r.str()?,
+            shards: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a sharded database of more shards than a u32 counts"))?,
+            if_not_exists: r.bool()?,
+        },
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown admin request")),
     })
 }
@@ -1040,6 +1263,31 @@ mod tests {
             Request::Explain(Box::new(Request::Query(sample_query()))),
             Request::Explain(Box::new(Request::Prepared { id: 7, statement: None, params: vec![Value::Int(1)] })),
         ];
+        #[cfg(feature = "cluster")]
+        let requests: Vec<Request> = requests
+            .into_iter()
+            .chain([
+                Request::Admin(Admin::CreateSharded { name: "shop".into(), password: "pw".into(), shards: 64, if_not_exists: true }),
+                Request::Shard(Shard::Map),
+                Request::Shard(Shard::CreateTable { def: table.clone(), key: 1, if_not_exists: true }),
+                Request::Shard(Shard::CreateTable { def: table.clone(), key: 0, if_not_exists: false }),
+                Request::Shard(Shard::Run { position: 7, prev: 5, settled: 3, time: -1_700_000_000_000_000, role: "reader".into(), part: vec![1, 2, 3] }),
+                Request::Shard(Shard::Run { position: u64::MAX, prev: 0, settled: 0, time: 0, role: String::new(), part: Vec::new() }),
+                Request::Shard(Shard::Decide { position: 7, commit: true }),
+                Request::Shard(Shard::As { role: "reader".into(), request: Box::new(Request::Query(sample_query())) }),
+                Request::Shard(Shard::As { role: String::new(), request: Box::new(Request::Batch(vec![BatchItem { statement: Request::Insert(Insert::into("t").set("a", 1)), expect: Some(1) }])) }),
+                Request::Shard(Shard::Begin { at: None }),
+                Request::Shard(Shard::Begin { at: Some(-5) }),
+                Request::Shard(Shard::Seal),
+                Request::Shard(Shard::Commit { parts: vec![(0, vec![1; 16]), (63, vec![2; 16])] }),
+                Request::Shard(Shard::Commit { parts: Vec::new() }),
+                Request::Shard(Shard::Follow { name: "shop--0".into(), term: 3, history: "shop--0.00112233445566778899aabbccddeeff".into(), ask: Follow::Lead }),
+                Request::Shard(Shard::Follow { name: "shop--0".into(), term: u64::MAX, history: String::new(), ask: Follow::Append { generation: 7, offset: 4096, bytes: vec![1, 2, 3] } }),
+                Request::Shard(Shard::Follow { name: "shop--order".into(), term: 4, history: "h".into(), ask: Follow::Promise }),
+                Request::Shard(Shard::Follow { name: "a".into(), term: 0, history: "h".into(), ask: Follow::Fetch { generation: 7, offset: 0, most: 1 << 20 } }),
+                Request::Shard(Shard::Follow { name: "a".into(), term: 1, history: "h".into(), ask: Follow::Forget { generation: 9 } }),
+            ])
+            .collect();
         for request in requests {
             let frame = encode_request(&request, 1500);
             assert_eq!(decode_request(&frame).unwrap(), (request, 1500));
@@ -1056,6 +1304,40 @@ mod tests {
         let mut bad = bytes;
         *bad.last_mut().unwrap() = 0x23;
         assert!(decode_request(&bad).is_err());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_sharded_database_is_asked_for_in_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "Requests of version 11, byte by byte".
+        let create = Request::Admin(Admin::CreateSharded { name: "shop".into(), password: "pw".into(), shards: 64, if_not_exists: true });
+        let bytes = [0xe8, 0x07, 0x12, 0x18, 0x04, b's', b'h', b'o', b'p', 0x02, b'p', b'w', 0x40, 0x01];
+        assert_eq!(encode_request(&create, 1000), bytes);
+        // A count of shards past what a u32 holds is refused, not cut.
+        let mut large = bytes[..12].to_vec();
+        large.extend([0xff, 0xff, 0xff, 0xff, 0x7f, 0x01]);
+        assert!(decode_request(&large).is_err());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_copy_of_a_log_is_asked_in_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "Copies of a log".
+        let follow = |term: u64, ask: Follow| Request::Shard(Shard::Follow { name: "shop--0".into(), term, history: "h".into(), ask });
+        let head = |term: u8| [&[0xe8, 0x07, 0x17, 0x09, 0x07][..], b"shop--0", &[term, 0x01, b'h']].concat();
+        let cases = [
+            (follow(3, Follow::Append { generation: 7, offset: 4096, bytes: vec![1, 2, 3] }), [head(3), vec![0x02, 0x07, 0x80, 0x20, 0x03, 0x01, 0x02, 0x03]].concat()),
+            (follow(3, Follow::Lead), [head(3), vec![0x01]].concat()),
+            (follow(4, Follow::Promise), [head(4), vec![0x03]].concat()),
+            (follow(4, Follow::Fetch { generation: 7, offset: 0, most: 1 << 20 }), [head(4), vec![0x04, 0x07, 0x00, 0x80, 0x80, 0x40]].concat()),
+            (follow(3, Follow::Forget { generation: 9 }), [head(3), vec![0x05, 0x09]].concat()),
+        ];
+        for (request, bytes) in cases {
+            assert_eq!(encode_request(&request, 1000), bytes);
+            assert_eq!(decode_request(&bytes).unwrap(), (request, 1000));
+        }
+        // An ask that has no number is refused.
+        assert!(decode_request(&[head(3), vec![0x06]].concat()).is_err());
     }
 
     #[test]

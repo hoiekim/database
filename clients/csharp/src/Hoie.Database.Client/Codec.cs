@@ -18,7 +18,7 @@ namespace Hoie.Database.Client;
 public static class Protocol
 {
     /// <summary>The version of the protocol this client speaks.</summary>
-    public const uint Version = 10;
+    public const uint Version = 11;
 
     /// <summary>The largest frame either side accepts.</summary>
     public const int MaxFrame = 256 * 1024 * 1024;
@@ -1402,8 +1402,30 @@ internal static class Codec
                 w.U8(23);
                 w.Text(c.Name);
                 break;
+            case AdminRequest.CreateSharded c:
+                w.U8(24);
+                w.Text(c.Name);
+                w.Text(c.Password);
+                w.Varint(c.Shards);
+                w.Flag(c.IfNotExists);
+                break;
             default:
                 throw new ArgumentException($"{a} is not an administrative request the wire carries");
+        }
+    }
+
+    private static void PutShard(Writer w, ShardRequest s)
+    {
+        switch (s)
+        {
+            case ShardRequest.CreateTable c:
+                w.U8(2);
+                PutTable(w, c.Def);
+                w.Varint(c.Key);
+                w.Flag(c.IfNotExists);
+                break;
+            default:
+                throw new ArgumentException($"{s} is not a request of a sharded database the wire carries");
         }
     }
 
@@ -1557,6 +1579,10 @@ internal static class Codec
             case Request.Explain e:
                 w.U8(22);
                 PutRequest(w, e.Statement);
+                break;
+            case Request.Shard s:
+                w.U8(23);
+                PutShard(w, s.Asked);
                 break;
             default:
                 throw new ArgumentException($"{request} is not a request the wire carries");

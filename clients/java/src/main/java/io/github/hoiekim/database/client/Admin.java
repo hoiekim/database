@@ -30,6 +30,29 @@ public final class Admin {
         Db.ok(call(Codec.CREATE_DATABASE, name, password, true));
     }
 
+    /**
+     * Asks a server of a cluster to make a sharded database: one database to
+     * whoever connects to it by its name, held as {@code shards} shards, a
+     * power of two from 1 to 1024, each a database of the cluster with this
+     * password. Its tables are made with {@link Client#createShardedTable}
+     * and {@link Client#createReferenceTable}. An error if a database of
+     * that name exists; a server that is not one of a cluster refuses with
+     * {@link ErrorCode#INVALID_REQUEST}.
+     */
+    public void createShardedDatabase(String name, String password, int shards) {
+        createSharded(name, password, shards, false);
+    }
+
+    /** Makes a sharded database unless a database of that name exists. Does not compare the shards. */
+    public void createShardedDatabaseIfNotExists(String name, String password, int shards) {
+        createSharded(name, password, shards, true);
+    }
+
+    private void createSharded(String name, String password, int shards, boolean ifNotExists) {
+        Db.ok(call(Codec.CREATE_SHARDED, Objects.requireNonNull(name, "name"), Objects.requireNonNull(password, "password"),
+                (long) shards, ifNotExists));
+    }
+
     /** Removes a database and its files. */
     public void dropDatabase(String name) {
         Db.ok(call(Codec.DROP_DATABASE, name, false));

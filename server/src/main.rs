@@ -34,6 +34,7 @@
 //! database attach <name> [--force]     have a database of the cluster on this server
 //! database detach <name>               let a database go from this server, to the cluster's archive
 //! database where                       every database of the cluster, and the server that has it
+//! database create --shards <n> <name>  a database split into n shards: shop--0 and on, and shop--order
 //! ```
 //!
 //! `serve` reads its settings from the environment:
@@ -58,6 +59,8 @@
 //! | `DATABASE_NODE` | (none) | with a cluster: this server's address as the others reach it, `host:port` |
 //! | `DATABASE_IDLE_SECONDS` | `300` | with a cluster: how long a database may have no request before it is let go to the archive; `0` never |
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
+//! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
+//! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
@@ -204,10 +207,27 @@ async fn serve() -> Result<(), String> {
             Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_WARM_MB is not a number of megabytes".to_string())?,
             None => 1024,
         };
-        config.cluster = Some(hoie_database::ClusterConfig { dir: dir.into(), node, idle: std::time::Duration::from_secs(idle), warm: warm << 20 });
+        #[allow(unused_mut)]
+        let mut cluster = hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, ..hoie_database::ClusterConfig::new(dir, &node) };
+        // What only a server that is one of a cluster is told: a build
+        // without the feature does not start as one, and reads no more.
+        #[cfg(feature = "cluster")]
+        {
+            if let Some(megabytes) = env("DATABASE_PAGES_MB") {
+                cluster.pages = megabytes.parse::<u64>().map_err(|_| "DATABASE_PAGES_MB is not a number of megabytes".to_string())? << 20;
+            }
+            cluster.copies = match env("DATABASE_COPIES").as_deref() {
+                None | Some("3") => 3,
+                Some("1") => 1,
+                Some(_) => return Err("DATABASE_COPIES is 3, or 1: the log of a sharded database's part is kept on three servers, or on its own only".to_string()),
+            };
+        }
+        config.cluster = Some(cluster);
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+    #[cfg(all(target_os = "linux", feature = "cluster"))]
+    hoie_database::memory::settle();
     let over = match &tls {
         Some(tls) if tls.plain => " (TLS, and in the clear)",
         Some(_) => " (TLS only)",
@@ -283,9 +303,23 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         "ping" => admin().await?.ping().await.map_err(text),
         "create" => {
             let if_not_exists = take_flag(&mut args, "--if-not-exists");
+            let shards = take_option(&mut args, "--shards");
             let password = new_password(&mut args)?;
-            let name = one_name(&args, "create [--if-not-exists] <name>")?;
+            let name = one_name(&args, "create [--if-not-exists] [--shards <n>] <name>")?;
             let client = admin().await?;
+            if let Some(shards) = shards {
+                #[cfg(feature = "cluster")]
+                {
+                    let shards: u32 = shards.parse().map_err(|_| format!("--shards {shards}: a number of shards, a power of two"))?;
+                    return if if_not_exists {
+                        client.admin().create_sharded_database_if_not_exists(&name, &password, shards).await.map_err(text)
+                    } else {
+                        client.admin().create_sharded_database(&name, &password, shards).await.map_err(text)
+                    };
+                }
+                #[cfg(not(feature = "cluster"))]
+                return Err(format!("--shards {shards}: a sharded database is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster"));
+            }
             if if_not_exists {
                 client.admin().create_database_if_not_exists(&name, &password).await.map_err(text)
             } else {
@@ -426,6 +460,10 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             let mut config = hoie_database::route::RouterConfig::new(cluster);
             config.listen = listen_address()?;
             let router = hoie_database::route::Router::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+            // As a server does, once it has started: what it ran to
+            // start is read from its file again if it is ever wanted.
+            #[cfg(target_os = "linux")]
+            hoie_database::memory::settle();
             eprintln!("database: routing on {}", router.addr());
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
             tokio::select! {
@@ -448,17 +486,23 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
             let catalog = hoie_database::cluster::Catalog::at(std::path::Path::new(&cluster), None).map_err(|e| e.to_string())?;
             for (name, record) in catalog.all().map_err(|e| e.to_string())? {
+                if record.sharded() {
+                    println!("{name}\tsharded, {} shards, map version {}", record.shards.len(), record.map);
+                    continue;
+                }
+                // The servers that keep its log beside the one that has it.
+                let copies = if record.followers.is_empty() { String::new() } else { format!(", its log also on {}", record.followers.join(" and ")) };
                 match (record.node.is_empty(), record.loaded) {
                     (true, _) => println!("{name}\tin the archive"),
-                    (false, true) => println!("{name}\t{}", record.node),
-                    (false, false) => println!("{name}\t{}, which has not taken it up yet", record.node),
+                    (false, true) => println!("{name}\t{}{copies}", record.node),
+                    (false, false) => println!("{name}\t{}, which has not taken it up yet{copies}", record.node),
                 }
             }
             Ok(())
         }
         #[cfg(not(feature = "cluster"))]
         "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
-        _ => Err("usage: database serve | ping | create <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
+        _ => Err("usage: database serve | ping | create [--shards <n>] <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }
 

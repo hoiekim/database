@@ -1,7 +1,8 @@
 //! A cluster: several servers that share an archive and a catalog, and
 //! a router in front of them. A database is on one server at a time or
 //! on none, comes to a server when a connection asks for it, and leaves
-//! when nobody uses it. R-O16 to R-O19.
+//! when nobody uses it. R-O16 to R-O19. And a database split over them
+//! into shards, with transactions across all of it: R-O21 and R-O22.
 //!
 //! Real servers, a real router, and a directory they share.
 //!
@@ -22,6 +23,14 @@ use hoie_database::cluster::Catalog;
 use hoie_database::route::{Router, RouterConfig};
 use hoie_database::ClusterConfig;
 
+/// How long the servers of a test that waits for it leave a
+/// transaction across shards to whoever began it, before the one that
+/// has the order finishes it: a moment, where a server's own setting
+/// is ten seconds. Every other test has ten: on a machine that runs
+/// these tests all at once, a server is that slow now and then, and a
+/// transaction finished for it has answered nobody its statements.
+const SETTLE_AFTER: Duration = Duration::from_millis(400);
+
 /// What the servers of one cluster share: the archive and the catalog.
 ///
 /// A directory. Built with `objects`, the tests of this file keep both
@@ -31,6 +40,11 @@ struct Shared {
     #[cfg_attr(feature = "objects", allow(dead_code))]
     dir: TempDir,
     warm: u64,
+    /// How long a writer of these servers waits for its turn, where
+    /// that is not a server's own setting.
+    lock_wait: Option<Duration>,
+    /// See `SETTLE_AFTER`.
+    settle_after: Duration,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -47,6 +61,8 @@ impl Shared {
         Shared {
             dir,
             warm,
+            lock_wait: None,
+            settle_after: Duration::from_secs(10),
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -100,12 +116,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects) = (self.archive(), self.cluster(), self.warm, self.objects());
+        let (archive, cluster, warm, objects, lock_wait, settle_after) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after);
         TestServer::start_with(dir, move |config| {
+            config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle, warm });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -148,6 +165,24 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("waited six seconds for {what}");
+}
+
+/// Asks again while the database is being let go, or has just been,
+/// as an application does that is told so. These servers let a
+/// database go a third of a second after its last request: one that
+/// was woken a moment ago may be on its way out again before the
+/// first request of whoever woke it, when the machine is busy. A
+/// write is asked again only where it was refused before anything of
+/// it was done (`Unavailable`); a read also where its connection went
+/// with the database.
+async fn again<T, F: std::future::Future<Output = DbResult<T>>>(reads: bool, mut ask: impl FnMut() -> F) -> DbResult<T> {
+    let began = std::time::Instant::now();
+    loop {
+        match ask().await {
+            Err(e) if (e.code == ErrorCode::Unavailable || (reads && e.code == ErrorCode::Connection)) && began.elapsed() < Duration::from_secs(6) => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => return other,
+        }
+    }
 }
 
 // R-O17, R-O18: a database nobody uses is on no server, and the first
@@ -220,7 +255,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     }
     // A role with its password wakes it, as the database's own does.
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    assert_eq!(again(true, || reporting.query(Query::table("events"))).await?.len(), 50);
     drop(reporting);
     let holder = catalog.read("shop").unwrap().unwrap().node;
     Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach("shop").await?;
@@ -228,7 +263,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
 
     // Asked for by its owner, it is back: rows, index, counters, roles.
     let shop = Client::connect_url(&url(&router, "shop")).await?;
-    assert_eq!(ids(&shop).await?, (1..=50).collect());
+    assert_eq!(again(true, || ids(&shop)).await?, (1..=50).collect());
     assert_eq!(column::<i64>(&shop.query(Query::table("events").index("events_body", KeyRange::eq(["b7"]))).await?, "id"), [7]);
     let back = catalog.read("shop").unwrap().unwrap();
     assert!(back.loaded && back.history != away.history, "it carries on as a history of its own");
@@ -236,13 +271,13 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
     assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
     assert_eq!(reporting.insert(Insert::into("events").set("id", 99)).await.unwrap_err().code, ErrorCode::AccessDenied);
-    shop.insert(Insert::into("events").set("id", 51)).await?;
+    again(false, || shop.insert(Insert::into("events").set("id", 51))).await?;
     // Many times over, it is the same database.
     drop(reporting);
     for round in 0..3 {
         shop.close();
         until("the idle database to be let go", || catalog.read("shop").unwrap().is_some_and(|now| now.node.is_empty())).await;
-        shop.insert(Insert::into("events").set("id", 100 + round)).await?;
+        again(false, || shop.insert(Insert::into("events").set("id", 100 + round))).await?;
     }
     assert_eq!(ids(&shop).await?.len(), 54);
     admin(&router).await.admin().check().await?;
@@ -594,7 +629,7 @@ impl Process {
             .env_remove("DATABASE_SOCKET")
             .env_remove("DATABASE_TLS_CERT")
             .env_remove("DATABASE_TLS_KEY")
-            .stderr(Stdio::piped())
+            .stderr(Process::log_of(port))
             .spawn()
             .expect("the server binary starts");
         let process = Process { child };
@@ -607,16 +642,48 @@ impl Process {
         panic!("the server did not come up");
     }
 
-    fn kill(mut self) {
+    /// Kills it, and returns what it had logged.
+    fn kill(mut self) -> String {
         self.child.kill().unwrap();
+        let mut said = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+        }
         self.child.wait().unwrap();
+        said
+    }
+
+    /// Holds it still (`STOP`), or lets it go on (`CONT`): a server
+    /// that is not dead, and for a while does nothing.
+    fn signal(&self, signal: &str) {
+        Command::new("kill").args([format!("-{signal}"), self.child.id().to_string()]).status().unwrap();
+    }
+
+    /// Where what it logs is written, for whoever looks into a test.
+    fn log_of(port: u16) -> Stdio {
+        match std::env::var_os("CLUSTER_SERVER_LOGS") {
+            Some(dir) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(Path::new(&dir).join(format!("{port}.log"))).expect("a log file")),
+            None => Stdio::piped(),
+        }
     }
 
     /// Stops it in good order and returns what it logged.
-    fn stop(self) -> String {
+    fn stop(mut self) -> String {
         Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status().unwrap();
-        let out = self.child.wait_with_output().unwrap();
-        String::from_utf8_lossy(&out.stderr).to_string()
+        let mut said = String::new();
+        if let Some(mut stderr) = self.child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+        }
+        self.child.wait().unwrap();
+        said
+    }
+}
+
+impl Drop for Process {
+    /// A test that fails leaves no server behind it.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -731,6 +798,12 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     };
     let warm: u64 = std::env::var("CLUSTER_WARM_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(0);
     println!("servers keep {warm} MB of what they let go");
+    // CLUSTER_PAGES_MB: how much of its databases' pages a server keeps
+    // on its volume (`DATABASE_PAGES_MB`). Unset: all of them.
+    let pages: u64 = std::env::var("CLUSTER_PAGES_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(0);
+    if pages > 0 {
+        println!("servers keep {pages} MB of their databases' pages");
+    }
     let shared = Shared::new();
     let node = |port: u16| {
         let (archive, cluster, objects) = (shared.archive(), shared.cluster(), shared.objects());
@@ -739,10 +812,16 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             config.sync = true;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle: Duration::ZERO, warm: warm << 20 });
+            config.cluster = Some(ClusterConfig { idle: Duration::ZERO, warm: warm << 20, pages: pages << 20, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
     };
     let nodes = [node(free_port()).await, node(free_port()).await];
+    // What a data file takes of its server's volume, where some of its
+    // pages are holes: the blocks it has, not its length.
+    let taken = |name: &str| -> f64 {
+        use std::os::unix::fs::MetadataExt;
+        nodes.iter().filter_map(|node| std::fs::metadata(node.dir.path().join(format!("{name}.db"))).ok()).map(|meta| meta.blocks() * 512).max().unwrap_or(0) as f64 / 1_048_576.0
+    };
     let router = shared.router().await;
     let catalog = shared.catalog();
     let administrator = admin(&router).await;
@@ -825,9 +904,1657 @@ async fn what_a_cluster_costs() -> DbResult<()> {
         show("  let go", let_go);
         show("  asleep: connected to and a row read", woken);
         show("  awake: connected to and a row read", again);
+        // Rows all over it, by their keys: the first time each brings
+        // its pages from the archive, the second they are here, if the
+        // server may keep them.
+        let db = Client::connect_url(&url(&router, &name)).await?;
+        println!("  on the server's volume after waking: {:.0} MB", taken(&name));
+        for what in ["the first time", "again"] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let from = Instant::now();
+            for _ in 0..2000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                assert!(db.get("events", [1 + (seed >> 33) as i64 % rows]).await?.is_some());
+            }
+            println!("  2,000 rows by their keys, all over it, {what}: {:.2} ms each; on the server's volume: {:.0} MB", ms(from) / 2000.0, taken(&name));
+        }
+        let from = Instant::now();
+        let all = column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0];
+        assert_eq!(all, rows);
+        println!("  every row counted: {:.1} s; on the server's volume: {:.0} MB", from.elapsed().as_secs_f64(), taken(&name));
         if shared.asked().is_some() {
             println!("  requests of the store: {} to let go, {} to wake, {} to connect awake", to_let_go / 5, to_wake / 5, to_connect / 5);
         }
     }
     Ok(())
 }
+
+// R-O23. A database let go by one server is taken up by another without
+// being copied: it answers from the pages it is asked for, and what the
+// first server may still do is nothing to it. Taken back by force, as
+// the archive has it, it is all there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_taken_up_by_another_server_without_being_copied() -> DbResult<()> {
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_database("big", PASSWORD).await?;
+    let db = Client::connect_url(&url(&router, "big")).await?;
+    db.create_table(events()).await?;
+    let body = "x".repeat(1000);
+    for from in (0..4000i64).step_by(500) {
+        let rows = (from..from + 500).fold(Insert::into("events").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text(body.clone())]));
+        db.insert(rows).await?;
+    }
+    let catalog = shared.catalog();
+    let holder = catalog.read("big").unwrap().unwrap().node;
+    let at = |n: usize| format!("127.0.0.1:{}", nodes[n].port);
+    let direct = [nodes[0].admin().await, nodes[1].admin().await];
+    let (first, second) = if at(0) == holder { (0, 1) } else { (1, 0) };
+    direct[first].admin().detach("big").await?;
+    direct[second].admin().attach("big", false).await?;
+    // It is there with a handful of its pages, and answers.
+    let pages = |stats: &str| -> Option<u64> { stats.lines().find(|line| line.starts_with("pages of big:"))?.split_whitespace().nth(3)?.parse().ok() };
+    let there = Client::connect_url(&format!("database://big:{PASSWORD}@{}", at(second))).await?;
+    assert!(there.get("events", [3999]).await?.is_some());
+    let here = pages(&direct[second].admin().stats().await?).expect("the server says how many of its pages it has");
+    assert!(here < 40, "{here} pages of about 600 were read to answer one row");
+    let rows = async |db: &Client| -> DbResult<i64> { Ok(column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0]) };
+    assert_eq!(rows(&there).await?, 4000);
+    there.insert(Insert::into("events").set("id", 4000).set("body", "after")).await?;
+    // By force, the first server takes it as the archive has it: whole.
+    direct[second].admin().checkpoint().await?;
+    direct[first].admin().attach("big", true).await?;
+    let back = Client::connect_url(&format!("database://big:{PASSWORD}@{}", at(first))).await?;
+    assert_eq!(rows(&back).await?, 4001);
+    Ok(())
+}
+
+// R-O24. The log of each part of a sharded database is kept on three
+// servers. One of them is killed: its parts are taken over by servers
+// that kept their logs, with nobody acting, within ten seconds, and
+// every commit that was answered is there. Back again, the killed
+// server serves none of what was taken from it, and keeps logs for the
+// others; and when another is killed, the same happens again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_parts_of_a_killed_server_are_taken_over_with_every_answered_commit() -> DbResult<()> {
+    let took = takeovers(1, 0, 2).await?;
+    assert!(took.iter().all(|back| *back < Duration::from_secs(10)), "{took:?}");
+    Ok(())
+}
+
+// R-O24. A server that was not dead, only silent for a while, finds a
+// part of a sharded database taken over when it goes on. It answers
+// nobody from the copy it has, which is what the part was when it was
+// taken: not a connection it had, not a new one, not another server.
+// It hands the copy to the archive and has it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_was_only_silent_serves_nothing_of_what_was_taken_over() -> DbResult<()> {
+    silent_for_a_while(false).await
+}
+
+// R-O24. The same of a server that went silent in the middle of a
+// commit, which waited for the servers that keep the part's log. The
+// commit is not made, and its client is told so. The copy is one that
+// stopped, which the server hands over when it next starts: until
+// then it has the copy, and answers nobody from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_silent_in_the_middle_of_a_commit_serves_nothing_of_what_was_taken_over() -> DbResult<()> {
+    silent_for_a_while(true).await
+}
+
+async fn silent_for_a_while(committing: bool) -> DbResult<()> {
+    use std::time::Instant;
+    let shared = Shared::new();
+    let dirs = [TempDir::new(), TempDir::new(), TempDir::new()];
+    let ports = [free_port(), free_port(), free_port()];
+    let mut servers = Vec::new();
+    for n in 0..3 {
+        servers.push(Some(Process::start(&shared, dirs[n].path(), ports[n]).await));
+    }
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop"))).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let id = customer_in(0, 2);
+    shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    let before = catalog.read("shop--0").unwrap().unwrap();
+    let silent = ports.iter().position(|port| before.node == format!("127.0.0.1:{port}")).expect("one of the three has it");
+    // A connection to the part itself, on the server that has it.
+    let direct = format!("database://shop--0:{PASSWORD}@127.0.0.1:{}?connect_timeout=2", ports[silent]);
+    let held = Client::connect_url(&direct).await?;
+    assert_eq!(balance(&held, id).await?, 100);
+
+    // A commit that waits for the others, which are gone: killed, as
+    // one that was only silent would be sent the commit when it goes
+    // on, and would keep it.
+    let others = (0..3).filter(|n| *n != silent);
+    let mut committing = match committing {
+        true => {
+            others.clone().for_each(|n| drop(servers[n].take().unwrap().kill()));
+            let writer = Client::connect_url(&direct).await?;
+            let commit = tokio::spawn(async move { writer.update(Update::table("accounts").key([id]).set("balance", 55)).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!commit.is_finished(), "a commit was made that no other server keeps");
+            Some(commit)
+        }
+        false => None,
+    };
+    let silent_one = servers[silent].take().unwrap();
+    silent_one.signal("STOP");
+    for n in others {
+        if servers[n].is_none() {
+            servers[n] = Some(Process::start(&shared, dirs[n].path(), ports[n]).await);
+        }
+    }
+    let stopped = Instant::now();
+    until("the part to be taken over", || catalog.read("shop--0").unwrap().is_some_and(|now| now.node != before.node && !now.node.is_empty())).await;
+    // Written to where it is now: asked of the part itself, which the
+    // router sends to the server its record names. (The database is
+    // answered for by any server, and one that is silent without being
+    // dead still takes connections.)
+    loop {
+        let written = match Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop--0"))).await {
+            Ok(part) => part.update(Update::table("accounts").key([id]).set("balance", 7)).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(()) => break,
+            Err(e) if stopped.elapsed() > Duration::from_secs(30) => panic!("the part takes no write half a minute after its server went silent: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    silent_one.signal("CONT");
+
+    // It learns of it when it next reaches a server that keeps the
+    // part's log: until then it answers what it has, a read of an
+    // earlier moment. The connection it had is told then.
+    let learned = Instant::now();
+    while balance(&held, id).await.is_ok() {
+        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stops = committing.is_some();
+    if let Some(commit) = committing.take() {
+        let made = tokio::time::timeout(Duration::from_secs(10), commit).await.expect("the commit is answered").unwrap();
+        assert!(made.is_err(), "a commit that no other server kept was answered as made");
+    }
+    // From here on it says to nobody what it has: it answers that the
+    // part is not here, or what the part holds now, once it has been
+    // given it again or sends on to who has it.
+    let seen = async |client: DbResult<Client>| match client {
+        Ok(client) => balance(&client, id).await,
+        Err(e) => Err(e),
+    };
+    let handed = Instant::now();
+    let mut silent_one = Some(silent_one);
+    loop {
+        for answer in [balance(&held, id).await, seen(Client::connect_url(&direct).await).await, seen(Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}/shop--0?connect_timeout=2", ports[silent])).await).await] {
+            assert!(!matches!(answer, Ok(100 | 55)), "what the server that was silent has of the part: {answer:?}");
+        }
+        // Its copy goes to the archive, and the files are here no more:
+        // but for one that stopped, which is here until the server
+        // starts again, and is looked at for a while.
+        let here = dirs[silent].path().join("shop--0.db").exists();
+        match (here, stops) {
+            (false, false) => break,
+            (false, true) => panic!("a copy that stopped in the middle of a commit was handed over as it was"),
+            // Still here a quarter of a minute on. That is as it
+            // should be only if the server found the copy stopped: a
+            // commit of its own making, or a checkpoint, was on its
+            // way to the log when it went silent, which nothing here
+            // can keep from happening. It says so; anything else it
+            // says is a copy it failed to hand over.
+            (true, false) if handed.elapsed() > Duration::from_secs(15) => {
+                let said = silent_one.take().unwrap().stop();
+                assert!(said.contains("it had stopped when it was taken over") || said.contains("in the middle of a commit"), "the copy that was taken over is still on the server that had it, which said:\n{said}");
+                break;
+            }
+            (true, true) if handed.elapsed() > Duration::from_secs(3) => break,
+            (true, _) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    if stops {
+        // Nor does the server have the part again by being told to,
+        // with the copy it has, which would then be the part.
+        let told = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}?connect_timeout=2", ports[silent])).await?.admin().attach("shop--0", false).await;
+        assert_eq!(told.err().map(|e| e.code), Some(ErrorCode::Unavailable), "a copy that was taken over was attached as the part");
+    }
+    // And the database is what was written to it since: a connection
+    // that went through the server while it was silent is made anew.
+    let now = loop {
+        match balance(&shop, id).await {
+            Ok(now) => break now,
+            Err(e) if e.code == ErrorCode::Connection || e.code == ErrorCode::Unavailable => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => return Err(e),
+        }
+    };
+    assert_eq!(now, 7);
+    Ok(())
+}
+
+// How long a part of a sharded database takes no writes after its
+// server is killed, while eight clients write rows of a kilobyte to
+// it: `PERFORMANCE.md`, "A log on three servers".
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn what_a_takeover_costs() -> DbResult<()> {
+    let mut took = takeovers(8, 1000, 8).await?;
+    took.sort();
+    println!("writes again after {:?} at the least, {:?} in the middle, {:?} at the most, of {} servers killed", took[0], took[took.len() / 2], took[took.len() - 1], took.len());
+    Ok(())
+}
+
+/// Three servers and a sharded database of two shards, to which
+/// `writers` clients write rows with `payload` bytes each all the
+/// while. `rounds` times, the server that has a shard is killed, and
+/// started again once the shard takes writes on another. Returns how
+/// long each shard took no writes, having checked that every row that
+/// was answered is there.
+async fn takeovers(writers: usize, payload: usize, rounds: usize) -> DbResult<Vec<Duration>> {
+    use std::time::Instant;
+    let shared = Shared::new();
+    let dirs = [TempDir::new(), TempDir::new(), TempDir::new()];
+    let ports = [free_port(), free_port(), free_port()];
+    let mut servers = Vec::new();
+    for n in 0..3 {
+        servers.push(Some(Process::start(&shared, dirs[n].path(), ports[n]).await));
+    }
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2&pool={}", url(&router, "shop"), writers + 2)).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_sharded_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    for id in 0..40i64 {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let parts = ["shop--0", "shop--1", "shop--order"];
+    let record = |part: &str| catalog.read(part).unwrap().unwrap();
+    for part in parts {
+        let record = record(part);
+        assert_eq!((record.copies, record.followers.len()), (3, 2), "{part} has its log on two other servers: {record:?}");
+        assert!(!record.followers.contains(&record.node));
+    }
+    // Rows are written all the while, and those answered are counted.
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let mut writing = Vec::new();
+    for writer in 0..writers as i64 {
+        let (shop, stop, answered) = (shop.clone(), stop.clone(), answered.clone());
+        let body = "x".repeat(payload);
+        writing.push(tokio::spawn(async move {
+            let mut id = 1000 + writer;
+            while !stop.load(Ordering::Relaxed) {
+                id += writers as i64;
+                match shop.insert(Insert::into("notes").set("id", id).set("body", body.as_str())).await {
+                    Ok(_) => answered.lock().unwrap().push(id),
+                    // Not answered: it may be there or not.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        }));
+    }
+    let in_shard = |shard: u32, from: i64| (from..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == shard).unwrap();
+    // What each server logged, to when it was killed.
+    let mut said = Vec::new();
+    let mut took = Vec::new();
+    for round in 0..rounds {
+        let part = ["shop--0", "shop--1"][round % 2];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = record(part);
+        let victim = ports.iter().position(|port| before.node == format!("127.0.0.1:{port}")).expect("one of the three has it");
+        let killed = Instant::now();
+        said.push(servers[victim].take().unwrap().kill());
+        // A row of that part is written again once another server has it.
+        let key = in_shard(round as u32 % 2, 5000 + 100 * round as i64);
+        let back = loop {
+            match shop.insert(Insert::into("accounts").set("id", key).set("balance", 7)).await {
+                Ok(_) => break killed.elapsed(),
+                Err(e) if e.code == ErrorCode::UniqueViolation => break killed.elapsed(),
+                Err(e) if killed.elapsed() > Duration::from_secs(30) => panic!("{part} takes no write half a minute after its server was killed: {e}"),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        println!("{part} took writes again {back:?} after its server was killed");
+        took.push(back);
+        let after = record(part);
+        assert!(after.node != before.node && after.term > before.term && after.history != before.history, "{before:?} then {after:?}");
+        // The killed server is back: it has what the catalog gives it,
+        // which is none of what was taken over, and the cluster has
+        // three servers to keep its logs on again.
+        servers[victim] = Some(Process::start(&shared, dirs[victim].path(), ports[victim]).await);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    // Every row that was answered is there, once.
+    let answered = answered.lock().unwrap().clone();
+    assert!(answered.len() > 50, "{} rows were answered while servers were killed", answered.len());
+    // Read once every shard is somewhere again, which after the last
+    // kill takes what a takeover takes: rows that could not be read
+    // are not rows that are lost, and are not said to be.
+    let (mut held, mut first, mut unread) = (BTreeSet::new(), BTreeSet::new(), None);
+    for _ in 0..600 {
+        match (shop.query(Query::table("notes").columns(["id"])).await, shop.query(Query::table("accounts").columns(["id"])).await) {
+            (Ok(notes), Ok(accounts)) => {
+                held = column::<i64>(&notes, "id").into_iter().collect();
+                first = column::<i64>(&accounts, "id").into_iter().collect();
+                unread = None;
+                break;
+            }
+            (notes, accounts) => {
+                unread = notes.err().or(accounts.err());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    assert!(unread.is_none(), "the database could not be read half a minute after its servers were back: {unread:?}");
+    let lost: Vec<&i64> = answered.iter().filter(|id| !held.contains(id)).collect();
+    assert!(lost.is_empty(), "rows that were answered are not there: {lost:?}");
+    assert!((0..40).all(|id| first.contains(&id)));
+    said.extend(servers.into_iter().flatten().map(Process::kill));
+    // A server that is given a part takes it up and has it. None found
+    // the part given to another meanwhile: that is a server that took
+    // it up for nothing, and had until then a copy of it that nobody
+    // may be answered from.
+    let for_nothing: Vec<&str> = said.iter().flat_map(|log| log.lines()).filter(|line| line.contains("was given to another server meanwhile")).collect();
+    assert!(for_nothing.is_empty(), "{for_nothing:?}");
+    Ok(took)
+}
+
+// R-O21. A sharded database (docs/SCALING.md, section 1): its shards and its
+// order are databases of the cluster under names no client can give, and
+// it is made, listed and dropped as one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let admin = admin(&router).await;
+    for refused in [0, 3, 2048] {
+        assert_eq!(admin.admin().create_sharded_database("shop", PASSWORD, refused).await.unwrap_err().code, ErrorCode::InvalidRequest, "{refused} shards");
+    }
+    admin.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    admin.admin().create_sharded_database_if_not_exists("shop", PASSWORD, 4).await?;
+    assert_eq!(admin.admin().create_sharded_database("shop", PASSWORD, 4).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    assert_eq!(admin.admin().create_database("shop", PASSWORD).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    let record = catalog.read("shop").unwrap().expect("its record");
+    assert_eq!((record.shards.as_slice(), record.map), (&[2u8, 2, 2, 2][..], 1), "four shards of two bits each, map version 1");
+    assert_eq!(admin.admin().list_databases().await?, ["shop"], "listed once, its shards not");
+
+    // Each shard, and the order, is a database with the database's
+    // password, reached through the router as any is. A shard's tables
+    // are the database's, and are not changed on one shard alone.
+    for part in ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"] {
+        assert!(catalog.read(part).unwrap().is_some(), "{part} has a record");
+        let db = Client::connect_url(&url(&router, part)).await?;
+        db.ping().await?;
+        if part != "shop--order" {
+            let refused = db.create_table(events()).await.unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidRequest, "{part}");
+            assert!(refused.message.contains("through the database"), "{}", refused.message);
+            assert_eq!(db.roles().create("reader", "p").await.unwrap_err().code, ErrorCode::InvalidRequest, "{part}");
+            assert!(db.describe().await?.is_empty());
+        }
+        let wrong = Client::connect_url(&format!("database://{part}:wrong@{}", router.addr())).await;
+        assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{part} with the wrong password");
+    }
+    // Its own name is answered by whichever server the connection
+    // reaches, to whoever has its password.
+    Client::connect_url(&url(&router, "shop")).await?.ping().await?;
+    let wrong = Client::connect_url(&format!("database://shop:wrong@{}", router.addr())).await;
+    assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    // The parts are spread over the servers, not kept by the one that
+    // made them: each of the two has some of the five.
+    for node in &_nodes {
+        let has = ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"].iter().filter(|part| catalog.read(part).unwrap().unwrap().node == at(node)).count();
+        assert!((2..=3).contains(&has), "a server has {has} of the five parts");
+    }
+    // Its password is every part's, and is changed on all of them.
+    admin.admin().set_password("shop", "another-password").await?;
+    for part in ["shop", "shop--0", "shop--3", "shop--order"] {
+        let old = Client::connect_url(&url(&router, part)).await;
+        assert_eq!(old.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{part} with the password it had");
+        Client::connect_url(&format!("database://{part}:another-password@{}", router.addr())).await?.ping().await?;
+    }
+    // No client makes a database of a shard's name.
+    assert_eq!(admin.admin().create_database("other--0", PASSWORD).await.unwrap_err().code, ErrorCode::InvalidRequest);
+
+    // Dropped, all of it goes; made again, it is new.
+    admin.admin().drop_database("shop").await?;
+    for name in ["shop", "shop--0", "shop--3", "shop--order"] {
+        assert!(catalog.read(name).unwrap().is_none(), "{name} is dropped");
+    }
+    assert!(admin.admin().list_databases().await?.is_empty());
+    admin.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    assert!(catalog.read("shop--2").unwrap().is_none(), "two shards now");
+    let shard = Client::connect_url(&url(&router, "shop--1")).await?;
+    assert!(shard.describe().await?.is_empty(), "a shard made again holds nothing of before");
+    Ok(())
+}
+
+fn orders() -> TableDef {
+    TableDef::new("orders")
+        .column(ColumnDef::new("customer", Type::Int))
+        .column(ColumnDef::new("n", Type::Int))
+        .column(ColumnDef::new("item", Type::Int))
+        .column(ColumnDef::new("quantity", Type::Int).default(1))
+        .primary_key(["customer", "n"])
+}
+
+fn items() -> TableDef {
+    TableDef::new("items").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("price", Type::Int)).column(ColumnDef::new("stock", Type::Int).default(100)).primary_key(["id"])
+}
+
+/// The rows of `orders` each shard holds, by the customers they are of.
+async fn customers_by_shard(router: &Router, shards: u32) -> DbResult<Vec<BTreeSet<i64>>> {
+    let mut held = Vec::new();
+    for n in 0..shards {
+        let shard = Client::connect_url(&url(router, &format!("shop--{n}"))).await?;
+        held.push(column::<i64>(&shard.query(Query::table("orders")).await?, "customer").into_iter().collect());
+    }
+    Ok(held)
+}
+
+// R-O21. A sharded database answers as one database does: its tables are made
+// on every shard, a row is in the shard its key says, a statement that
+// names a key runs there, one that names none runs on every shard, and
+// a write over several shards is made on all of them or on none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+
+    // A table says how it is split, or it is not made.
+    let refused = shop.create_table(orders()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("how it is split"), "{}", refused.message);
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    shop.create_reference_table(items()).await?;
+    assert_eq!(shop.create_sharded_table(orders(), ["customer"]).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    assert_eq!(shop.create_sharded_table(orders(), ["n"]).await.unwrap_err().code, ErrorCode::InvalidRequest, "a key that is not the primary key's first columns");
+    let mut tables: Vec<String> = shop.describe().await?.into_iter().map(|table| table.name).collect();
+    tables.sort();
+    assert_eq!(tables, ["items", "orders"]);
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(shard.describe().await?.len(), 2, "shard {n} has both tables");
+    }
+
+    // A reference table's rows are on every shard.
+    shop.insert(Insert::into("items").columns(["id", "price"]).values([1, 5]).values([2, 7])).await?;
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(column::<i64>(&shard.query(Query::table("items")).await?, "price"), [5, 7], "shard {n}");
+    }
+    // Rows of a table that is split: one at a time, and forty at once,
+    // which fall on every shard. Each is where its key says, and once.
+    for customer in 1..=20i64 {
+        assert_eq!(shop.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).await?.affected(), 1);
+    }
+    let many = (1..=40i64).fold(Insert::into("orders").columns(["customer", "n", "item"]), |insert, customer| insert.values([customer, 2, 2]));
+    assert_eq!(shop.insert(many).await?.affected(), 40);
+    let held = customers_by_shard(&router, 4).await?;
+    assert!(held.iter().all(|customers| customers.len() > 3), "the rows are spread: {held:?}");
+    assert_eq!(held.iter().map(BTreeSet::len).sum::<usize>(), 40, "each customer is in one shard");
+    assert_eq!(held.iter().flatten().copied().collect::<BTreeSet<i64>>(), (1..=40).collect());
+
+    // By the key: one shard answers. By nothing: every shard does.
+    let seven = shop.query(Query::table("orders").range(KeyRange::eq([7])).columns(["n", "item"])).await?;
+    assert_eq!((column::<i64>(&seven, "n"), column::<i64>(&seven, "item")), (vec![1, 2], vec![1, 2]));
+    assert_eq!(shop.query(Query::table("orders")).await?.len(), 60);
+    let first = shop.query(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).await?;
+    assert_eq!(column::<i64>(&first, "customer"), [39, 38, 37], "ordered over every shard, then cut");
+    let read = shop.query(Query::table("items").key([2]).columns(["price"])).await?;
+    assert_eq!(column::<i64>(&read, "price"), [7]);
+    // Over every shard a query may join a reference table, or a table
+    // split by the same key on that key: each shard has what it needs.
+    // What would read another shard's rows is refused, not half read.
+    let priced = shop.query(Query::table("orders").join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
+    assert_eq!((column::<i64>(&priced, "customer"), column::<i64>(&priced, "price")), (vec![40, 39, 38], vec![7, 7, 7]));
+    let first = |column: &str| Expr::Column(Some("a".into()), column.into());
+    let twice = shop.query(Query::table("orders").alias("a").filter(first("n").eq(1)).join(Query::table("orders").alias("o").key([first("customer"), val(2)])).select("customer", first("customer"))).await?;
+    assert_eq!(twice.len(), 20, "each first order beside the same customer's second");
+    // Queries in one batch read every shard at one place in the order:
+    // each is ordered and cut over all the shards, as when sent alone.
+    let read = shop.batch(Batch::new().add(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).add(Query::table("orders").filter(col("n").eq(1)).columns(["customer"])).add(Query::table("items").order_by(col("id")))).await?;
+    assert_eq!(column::<i64>(&read[0], "customer"), [39, 38, 37]);
+    assert_eq!((read[0].columns().len(), read[1].len(), column::<i64>(&read[2], "price")), (1, 20, vec![5, 7]));
+    // And one that counts is counted over all of them.
+    let counted = shop.batch(Batch::new().add(Query::table("orders").select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
+    assert_eq!((column::<i64>(&counted[0], "n"), counted[1].len()), (vec![60], 1));
+    let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
+    for refused in [shop.query(Query::table("orders").filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.contains("another shard"), "{refused}");
+    }
+
+    // A write that names no key is made on every shard, at once.
+    let dearer = shop.update(Update::table("orders").filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
+    assert_eq!(dearer.affected(), 40);
+    assert_eq!(shop.delete(Delete::from("orders").filter(col("customer").gt(30))).await?.affected(), 10);
+    assert_eq!(shop.query(Query::table("orders")).await?.len(), 50);
+    // A write to a reference table is the same write on every shard.
+    assert_eq!(shop.update(Update::table("items").key([1]).set("price", 6)).await?.affected(), 1);
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(column::<i64>(&shard.query(Query::table("items").key([1])).await?, "price"), [6], "shard {n}");
+    }
+
+    // A batch over several shards takes effect on all of them, or on
+    // none: here its last statement finds no row where it must find one.
+    let moved = Batch::new()
+        .add(Update::table("orders").key([1, 1]).set("quantity", col("quantity") - 1))
+        .expect(1)
+        .add(Update::table("orders").key([2, 1]).set("quantity", col("quantity") + 1))
+        .expect(1)
+        .add(Query::table("items").key([1]).columns(["price"]));
+    let answers = shop.batch(moved.clone()).await?;
+    assert_eq!((answers[0].affected(), answers[1].affected(), column::<i64>(&answers[2], "price")), (1, 1, vec![6]));
+    let quantity = async |customer: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, 1])).await?, "quantity")[0]) };
+    assert_eq!((quantity(1).await?, quantity(2).await?), (0, 2));
+    let unmet = moved.add(Update::table("orders").key([999, 1]).set("quantity", 0)).expect(1);
+    let refused = shop.batch(unmet).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Unmet, "{refused}");
+    assert_eq!((quantity(1).await?, quantity(2).await?), (0, 2), "nothing of it took effect");
+    // What had to be affected over every shard is counted over them.
+    let all = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 9)).expect(20);
+    assert_eq!(shop.batch(all).await?[0].affected(), 20);
+    let short = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 8)).expect(21);
+    assert_eq!(shop.batch(short).await.unwrap_err().code, ErrorCode::Unmet);
+    assert_eq!(quantity(1).await?, 9);
+
+    // Connections to the database itself are spread over the servers,
+    // any of which answers for it: of nine, each of the three servers
+    // answers some.
+    let answered = async || -> DbResult<Vec<u64>> {
+        let mut counts = Vec::new();
+        for node in &_nodes {
+            let stats = node.admin().await.admin().stats().await?;
+            let line = stats.lines().find_map(|line| line.strip_prefix("requests: ")).unwrap_or_else(|| panic!("{stats}"));
+            counts.push(line.parse().unwrap());
+        }
+        Ok(counts)
+    };
+    let before = answered().await?;
+    let mut others = Vec::new();
+    for _ in 0..9 {
+        let another = Client::connect_url(&url(&router, "shop")).await?;
+        another.describe().await?;
+        others.push(another);
+    }
+    // A server that was sent none has answered its administrator, just
+    // now, and nobody else.
+    let more: Vec<u64> = answered().await?.iter().zip(&before).map(|(after, before)| after - before).collect();
+    assert!(more.iter().all(|more| *more >= 3), "each server answered for the database: {more:?}");
+    drop(others);
+
+    // A row that is another shard's is refused by a shard asked to take it.
+    let wrong = (0..4u32).find(|n| !held[*n as usize].contains(&3)).unwrap();
+    let shard = Client::connect_url(&url(&router, &format!("shop--{wrong}"))).await?;
+    assert_eq!(shard.insert(Insert::into("orders").set("customer", 3).set("n", 9).set("item", 1)).await.unwrap_err().code, ErrorCode::WrongShard);
+    // The order holds nothing once every transaction has its outcome.
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty());
+    Ok(())
+}
+
+/// A customer whose orders are in shard `n` of `shards`.
+fn customer_in(n: u32, shards: u32) -> i64 {
+    use hoie_database::Value;
+    (1..).find(|customer| hoie_database::shard_of(&[Value::Int(*customer)], shards) == n).unwrap()
+}
+
+/// How many transactions across shards hold rows of a shard now, as
+/// the shard's own report says.
+// R-O25. A query that counts or groups reads every shard it must and
+// answers as one database that held all the rows would: counts and
+// sums added, the least and the greatest taken, averages worked out
+// over all the rows, and the query's own `having`, order and cut
+// applied to the groups of all the shards together. The same queries
+// are asked of a sharded database and of a database of the cluster
+// with the same rows, and the answers compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_database() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    administrator.admin().create_database("one", PASSWORD).await?;
+    let (shop, one) = (Client::connect_url(&url(&router, "shop")).await?, Client::connect_url(&url(&router, "one")).await?);
+    let sales = || {
+        TableDef::new("sales")
+            .column(ColumnDef::new("customer", Type::Int))
+            .column(ColumnDef::new("n", Type::Int))
+            .column(ColumnDef::new("amount", Type::Int))
+            .column(ColumnDef::new("price", Type::Float).nullable())
+            .column(ColumnDef::new("paid", Type::Bool))
+            .column(ColumnDef::new("note", Type::Text).nullable())
+            .primary_key(["customer", "n"])
+    };
+    shop.create_sharded_table(sales(), ["customer"]).await?;
+    one.create_table(sales()).await?;
+    // 37 customers, of whom some have no price and some no note, so
+    // that every shard has groups the others lack and values that are
+    // NULL.
+    for db in [&shop, &one] {
+        for start in (0..300i64).step_by(50) {
+            let mut insert = Insert::into("sales").columns(["customer", "n", "amount", "price", "paid", "note"]);
+            for row in start..start + 50 {
+                let (customer, n) = (row % 37, row / 37);
+                let price = if row % 5 == 0 { Value::Null } else { Value::Float((row % 11) as f64 * 1.5) };
+                let note = if row % 7 == 0 { Value::Null } else { Value::Text(format!("note {}", row % 4)) };
+                insert = insert.values([Value::Int(customer), Value::Int(n), Value::Int(row * 3 % 101 - 20), price, Value::Bool(row % 3 == 0), note]);
+            }
+            db.insert(insert).await?;
+        }
+    }
+    let total = || sum(col("amount"));
+    let agg = |func: AggFunc, arg: Expr| Expr::Agg { func, arg: Some(Box::new(arg)), filter: None, distinct: false };
+    let count_of = |arg: Expr| agg(AggFunc::Count, arg);
+    // What a query answered: its rows as they came, and how many there
+    // were before it was cut.
+    let answer = |rows: &Rows| (rows.columns().to_vec(), rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(), rows.total());
+    let queries: Vec<(&str, Query)> = vec![
+        ("the rows counted", Query::table("sales").select("rows", count())),
+        ("each aggregate, of all", Query::table("sales").select("rows", count()).select("priced", count_of(col("price"))).select("total", total()).select("cheapest", min(col("price"))).select("dearest", max(col("price"))).select("mean", avg(col("amount"))).select("mean price", avg(col("price")))),
+        ("of no row", Query::table("sales").filter(col("amount").gt(10_000)).select("rows", count()).select("total", total()).select("mean", avg(col("amount"))).select("least", min(col("amount")))),
+        ("by customer", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).select("total", total()).select("mean", avg(col("price"))).order_by(col("customer").asc())),
+        ("by an expression of the key", Query::table("sales").group_by([col("customer") % 5]).select("fifth", col("customer") % 5).select("total", total()).select("dearest", max(col("price"))).order_by((col("customer") % 5).asc())),
+        ("by a column that is no key", Query::table("sales").group_by([col("note")]).select("note", col("note")).select("rows", count()).select("mean", avg(col("amount"))).order_by(col("note").asc())),
+        ("by two", Query::table("sales").group_by([col("paid"), col("note")]).select("paid", col("paid")).select("note", col("note")).select("total", total()).order_by(col("paid").asc()).order_by(col("note").asc())),
+        ("the groups that have much, the greatest first, and cut", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("total", total()).having(total().gt(200)).order_by(total().desc()).order_by(col("customer").asc()).offset(2).limit(5)),
+        ("ordered by a selected item's name, with how many there were", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).order_by(col("rows").desc()).order_by(col("customer").desc()).limit(4).with_total()),
+        ("an aggregate over some of the rows", Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("noted", count().filter(col("note").is_not_null())).select("mean of the dear", avg(col("amount")).filter(col("price").gt(6.0))).order_by(col("paid").asc())),
+        ("what is worked out of aggregates", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("share", total() * 100 / count()).select("spread", max(col("amount")) - min(col("amount"))).order_by(col("customer").asc())),
+        ("whether any, and whether all", Query::table("sales").group_by([col("customer") % 3]).select("third", col("customer") % 3).select("any", agg(AggFunc::BoolOr, col("paid"))).select("all", agg(AggFunc::BoolAnd, col("amount").gt(-21))).order_by((col("customer") % 3).asc())),
+        ("what holds no aggregate, of rows that one shard has", Query::table("sales").filter(col("customer").eq(5)).select("customer", col("customer")).select("doubled", col("customer") * 2).select("rows", count())),
+        ("a filter and a range of the key", Query::table("sales").filter(col("customer").ge(10).and(col("customer").lt(20))).group_by([col("paid")]).select("paid", col("paid")).select("total", total()).order_by(col("paid").asc())),
+    ];
+    for (what, query) in &queries {
+        let (sharded, plain) = (shop.query(query.clone()).await?, one.query(query.clone()).await?);
+        assert_eq!(answer(&sharded), answer(&plain), "{what}");
+        assert!(!plain.is_empty(), "{what}: the plain database answers something");
+    }
+    // The values of a group as a list: every shard's, in whatever order.
+    let listed = Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("amounts", collect(col("amount"))).order_by(col("paid").asc());
+    let lists = |rows: &Rows| -> Vec<Vec<i64>> {
+        let sorted = |row: &Row| {
+            let mut items: Vec<i64> = row.get("amounts").expect("a list of numbers");
+            items.sort();
+            items
+        };
+        rows.iter().map(sorted).collect()
+    };
+    assert_eq!(lists(&shop.query(listed.clone()).await?), lists(&one.query(listed).await?));
+    // With values given each time, and in a batch with other queries.
+    let above = Prepared::new(Query::table("sales").filter(col("amount").gt(param(0))).select("rows", count()).select("total", total() + param(1)));
+    for floor in [-100i64, 0, 50, 500] {
+        assert_eq!(answer(&shop.execute(&above, [floor, 7]).await?), answer(&one.execute(&above, [floor, 7]).await?), "above {floor}");
+    }
+    let both = |db: &Client| {
+        let db = db.clone();
+        async move { db.batch(Batch::new().add(queries_of_a_batch().0).add(queries_of_a_batch().1)).await }
+    };
+    let (sharded, plain) = (both(&shop).await?, both(&one).await?);
+    assert_eq!((answer(&sharded[0]), answer(&sharded[1])), (answer(&plain[0]), answer(&plain[1])));
+    // Each value counted once is the one thing shards cannot each say.
+    let once = shop.query(Query::table("sales").select("notes", count_of(col("note")).distinct())).await.unwrap_err();
+    assert_eq!(once.code, ErrorCode::InvalidRequest);
+    assert!(once.message.contains("distinct"), "{once}");
+    // By its key a customer is on one shard, which answers as it always did.
+    let seven = Query::table("sales").range(KeyRange::eq([7])).select("notes", count_of(col("note")).distinct()).select("total", total());
+    assert_eq!(answer(&shop.query(seven.clone()).await?), answer(&one.query(seven).await?));
+    Ok(())
+}
+
+/// Two queries for one batch: a grouping one and a plain one.
+fn queries_of_a_batch() -> (Query, Query) {
+    (Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))
+}
+
+async fn waiting_on(shard: &Client) -> DbResult<u64> {
+    let stats = shard.admin().stats().await?;
+    let said = stats.lines().find(|line| line.starts_with("shard ")).unwrap_or_else(|| panic!("a shard says where it is in the order: {stats}"));
+    let before = said.split(" transactions across shards waiting").next().unwrap();
+    Ok(before.rsplit(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{said}")))
+}
+
+// R-O22. While a transaction across shards waits for a shard's vote, the rows
+// it touched on the shards that have voted are set aside: a write of
+// such a shard's own to one of them waits for the outcome and is made
+// after it, and a write to any other row is made at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waits_for_the_row_a_transaction_across_shards_has_set_aside_and_for_no_other() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for (customer, n) in [(here, 1), (here, 2), (there, 1)] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let quantity = async |customer: i64, n: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, n])).await?, "quantity")[0]) };
+
+    // Shard 1 gives its turn to nobody: a transaction across both
+    // shards gets shard 0's vote, and waits for shard 1's.
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let across = {
+        let shop = shop.clone();
+        tokio::spawn(async move {
+            let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+            shop.batch(both).await.map(|_| ())
+        })
+    };
+    for _ in 0..1000 {
+        if waiting_on(&shards[0]).await? == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "shard 0 has voted");
+    // Shard 0 goes on: a row the transaction did not touch is written,
+    // the row it did touch is read as it was, and a write to it waits.
+    shop.update(Update::table("orders").key([here, 2]).set("quantity", 50)).await?;
+    assert_eq!((quantity(here, 2).await?, quantity(here, 1).await?), (50, 1));
+    let write = {
+        let shop = shop.clone();
+        tokio::spawn(async move { shop.update(Update::table("orders").key([here, 1]).set("quantity", 100)).await.map(|rows| rows.affected()) })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!write.is_finished() && !across.is_finished(), "the write waits for the outcome, which waits for shard 1");
+    // Shard 1 gets its turn: the transaction commits on both shards,
+    // and then the write is made, on top of it.
+    held.commit().await?;
+    across.await.unwrap()?;
+    assert_eq!(write.await.unwrap()?, 1);
+    assert_eq!((quantity(here, 1).await?, quantity(there, 1).await?), (100, 2));
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+// R-O22. A transaction of one shard waits as a lone write does: an optimistic
+// one that would write a row set aside is run again after the outcome,
+// and one that takes the shard for itself begins once no transaction
+// across shards holds rows of it. Neither is told to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_of_one_shard_waits_for_the_transactions_across_shards_that_hold_its_rows() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for (customer, n) in [(here, 1), (here, 2), (there, 1)] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let across = {
+        let shop = shop.clone();
+        tokio::spawn(async move {
+            let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+            shop.batch(both).await.map(|_| ())
+        })
+    };
+    for _ in 0..1000 {
+        if waiting_on(&shards[0]).await? == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "shard 0 has voted");
+
+    // An optimistic transaction of shard 0 that writes another row
+    // commits at once.
+    let beside = shards[0].begin_optimistic().await?;
+    beside.update(Update::table("orders").key([here, 2]).set("quantity", 50)).await?;
+    beside.commit().await?;
+    // One that writes the row set aside is held at its commit, and one
+    // that takes the shard for itself at its beginning.
+    let optimistic = {
+        let shard = shards[0].clone();
+        tokio::spawn(async move {
+            let tx = shard.begin_optimistic().await?;
+            let changed = tx.update(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 10)).await?.affected();
+            tx.commit().await.map(|()| changed)
+        })
+    };
+    let exclusive = {
+        let shard = shards[0].clone();
+        tokio::spawn(async move {
+            let tx = shard.begin().await?;
+            let changed = tx.update(Update::table("orders").key([here, 1]).set("item", 9)).await?.affected();
+            tx.commit().await.map(|()| changed)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!optimistic.is_finished() && !exclusive.is_finished() && !across.is_finished(), "both wait for the outcome, which waits for shard 1");
+    held.commit().await?;
+    across.await.unwrap()?;
+    assert_eq!((optimistic.await.unwrap()?, exclusive.await.unwrap()?), (1, 1));
+    let row = shop.query(Query::table("orders").key([here, 1])).await?;
+    assert_eq!((column::<i64>(&row, "quantity")[0], column::<i64>(&row, "item")[0]), (12, 9), "each was made on top of the transaction across shards");
+    assert_eq!(column::<i64>(&shop.query(Query::table("orders").key([here, 2])).await?, "quantity")[0], 50);
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+/// Stands between the servers of a cluster and one of them, which
+/// names this as its address: carries what they send each other, and
+/// can be told to lose one answer, with its connection, once the
+/// server has given it.
+struct Between {
+    port: u16,
+    /// The database whose connection is to be broken, and what the
+    /// request holds whose answer is lost.
+    lose: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl Between {
+    async fn start(server: u16) -> Between {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lose: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let losing = lose.clone();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let lose = losing.clone();
+                tokio::spawn(async move {
+                    let Ok(mut far) = tokio::net::TcpStream::connect(("127.0.0.1", server)).await else { return };
+                    let holds = |all: &[u8], part: &str| all.windows(part.len()).any(|window| window == part.as_bytes());
+                    let (mut asked, mut lost) = (Vec::new(), false);
+                    let (mut out, mut back) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+                    loop {
+                        tokio::select! {
+                            read = near.read(&mut out) => {
+                                let Ok(n @ 1..) = read else { return };
+                                asked.extend_from_slice(&out[..n]);
+                                {
+                                    let mut lose = lose.lock().unwrap();
+                                    if lose.as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked, mark)) {
+                                        (*lose, lost) = (None, true);
+                                    }
+                                }
+                                if far.write_all(&out[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            read = far.read(&mut back) => {
+                                let Ok(n @ 1..) = read else { return };
+                                // Answered, so run: and the answer goes
+                                // no further, nor the connection.
+                                if lost || near.write_all(&back[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Between { port, lose }
+    }
+
+    fn lose(&self, database: &str, mark: &str) {
+        *self.lose.lock().unwrap() = Some((database.to_string(), mark.to_string()));
+    }
+
+    fn lost(&self) -> bool {
+        self.lose.lock().unwrap().is_none()
+    }
+}
+
+// R-O21, R-O22. A write that one server sends on to another is run
+// once: when the connection between them breaks after the write was
+// run and before its answer came back, it is not sent again, and
+// whoever asked is told that its outcome is not known, as a client is
+// whose own connection breaks. So is a transaction across shards whose
+// place in the order was taken and not heard of: it has one place, and
+// is finished from there. What only reads is sent again, and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_sent_on_to_another_server_is_run_once_though_its_answer_is_lost() -> DbResult<()> {
+    use database_protocol::message::Request;
+    let mut shared = Shared::new();
+    shared.settle_after = SETTLE_AFTER;
+    // One server, which is told to be reached through what stands
+    // between: every server reaches a shard at the address its server
+    // gave, itself too.
+    let listen = free_port();
+    let between = Between::start(listen).await;
+    let (archive, cluster, objects, settle_after) = (shared.archive(), shared.cluster(), shared.objects(), shared.settle_after);
+    let _node = TestServer::start_with(TempDir::new(), move |config| {
+        config.objects = objects;
+        config.listen = ([127, 0, 0, 1], listen).into();
+        config.archive = Some(archive);
+        config.cluster = Some(ClusterConfig { idle: Duration::ZERO, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{}", between.port)) });
+    })
+    .await;
+    let direct = |database: &str| format!("database://{database}:{PASSWORD}@127.0.0.1:{listen}");
+    Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{listen}")).await?.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&direct("shop")).await?;
+    let tallies = TableDef::new("tallies").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("n", Type::Int)).column(ColumnDef::new("note", Type::Text).default("")).primary_key(["id"]);
+    shop.create_sharded_table(tallies, ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("tallies").set("id", id).set("n", 0)).await?;
+    }
+    let counted = async |id: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("tallies").key([id])).await?, "n")[0]) };
+    let count = |id: i64, note: &str| Update::table("tallies").key([id]).set("n", col("n") + 1).set("note", note);
+    // As a client that leaves the shards to the server it asks.
+    let mut conn = shop.keep().await?;
+
+    // A read is asked again of the shard, and answered.
+    between.lose("shop--0", "read me twice");
+    let read = conn.ask(Request::Query(Query::table("tallies").key([here]).filter(col("note").ne("read me twice"))), 1).await;
+    assert!(between.lost(), "the answer to the read was lost on the way");
+    assert!(read.is_ok(), "{read:?}");
+
+    // A write on one shard: run there, and its answer lost.
+    between.lose("shop--0", "counted once");
+    let unknown = conn.ask(Request::Update(count(here, "counted once")), 1).await.unwrap_err();
+    assert!(between.lost(), "the answer to the write was lost on the way");
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    assert_eq!(counted(here).await?, 1, "the write was run, and once");
+
+    // A write on both: its place in the order is taken, and the answer
+    // that says which is lost. It is finished from the order, once.
+    between.lose("shop--order", "counted across");
+    let both = Batch::new().add(count(here, "counted across")).expect(1).add(count(there, "counted across")).expect(1);
+    let unknown = shop.batch(both).await.unwrap_err();
+    assert!(between.lost(), "the answer of the order was lost on the way");
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    let order = Client::connect_url(&direct("shop--order")).await?;
+    for _ in 0..1000 {
+        if order.query(Query::table("entries")).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries")).await?.is_empty(), "the order holds what nobody finishes");
+    assert_eq!((counted(here).await?, counted(there).await?), (2, 1), "the write across shards was run, and once");
+    Ok(())
+}
+
+// R-O22. A transaction across shards that the server which began it could not
+// see to its end stays in the order, and the server that has the order
+// finishes it: on every shard, or on none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_shards_left_in_the_order_is_finished_by_the_server_that_has_the_order() -> DbResult<()> {
+    let mut shared = Shared::new();
+    // A writer waits this long for its turn, and a server as long for a
+    // shard's vote.
+    shared.lock_wait = Some(Duration::from_millis(300));
+    shared.settle_after = SETTLE_AFTER;
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for customer in [here, there] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    let quantity = async |customer: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, 1])).await?, "quantity")[0]) };
+
+    // Shard 1 gives its turn to nobody for longer than a server waits:
+    // whoever asked is told that the outcome is not known, which is so.
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+    let unknown = shop.batch(both).await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    assert!(unknown.message.contains("not known here"), "{unknown}");
+    assert_eq!(order.query(Query::table("entries")).await?.len(), 1, "it is in the order");
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "and shard 0 has voted on it");
+    // Shard 1 is free again: with nobody asking, the transaction is
+    // carried to it, and commits on both shards.
+    held.commit().await?;
+    for _ in 0..1000 {
+        if order.query(Query::table("entries")).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty(), "the order holds nothing that is finished");
+    assert_eq!((quantity(here).await?, quantity(there).await?), (2, 2));
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+fn accounts() -> TableDef {
+    TableDef::new("accounts").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"])
+}
+
+// R-O22. Money moved between accounts in different shards, by many at once, is
+// neither lost nor made: every transfer takes effect on both shards or
+// on neither, whatever else is in flight on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    const ACCOUNTS: i64 = 24;
+    for id in 0..ACCOUNTS {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let mut movers = Vec::new();
+    for mover in 0..8u64 {
+        let shop = shop.clone();
+        movers.push(tokio::spawn(async move {
+            let (mut moved, mut refused) = (0, 0);
+            let mut seed = mover * 7919 + 1;
+            let mut next = |below: i64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as i64).rem_euclid(below)
+            };
+            for _ in 0..40 {
+                let (from, to, amount) = (next(ACCOUNTS), next(ACCOUNTS), 1 + next(60));
+                if from == to {
+                    continue;
+                }
+                // Only from an account that holds as much: or nothing.
+                let transfer = Batch::new().add(Update::table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance") - amount)).expect(1).add(Update::table("accounts").key([to]).set("balance", col("balance") + amount)).expect(1);
+                match shop.batch(transfer).await {
+                    Ok(_) => moved += 1,
+                    Err(e) if e.code == ErrorCode::Unmet => refused += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((moved, refused))
+        }));
+    }
+    let (mut moved, mut refused) = (0, 0);
+    for mover in movers {
+        let (m, r) = mover.await.unwrap()?;
+        moved += m;
+        refused += r;
+    }
+    assert!(moved > 50 && refused > 0, "{moved} transfers were made and {refused} refused: both happen");
+    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    assert_eq!(balances.len() as i64, ACCOUNTS);
+    assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
+    assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
+    Ok(())
+}
+
+async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
+    Ok(column::<i64>(&db.query(Query::table("accounts").key([id])).await?, "balance")[0])
+}
+
+// R-A2, R-O21. A role of a sharded database is told nothing of a table
+// it holds no right on: not its name, in the shard map that a server
+// or a shard gives it, and nothing of a statement on it that it would
+// not be told of a table that is not there. Whatever the statement, on
+// its own, in a batch or in a transaction, it is refused in the same
+// words for the one and for the other, and they are the words a
+// database on one server has for it. The owner is told that a table
+// is not there, as by any database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_of_a_sharded_database_is_not_told_of_a_table_it_has_no_right_on() -> DbResult<()> {
+    use database_protocol::message::{BatchItem, Request, Response, Shard, TxnKind};
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_sharded_table(TableDef::new("secrets").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"]), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for table in ["accounts", "secrets"] {
+        for id in [here, there] {
+            shop.insert(Insert::into(table).set("id", id).set("balance", 100)).await?;
+        }
+    }
+    shop.roles().create("reader", "role-password").await?;
+    shop.roles().grant("reader", Rights::READ, "accounts").await?;
+    let as_reader = |database: &str| format!("database://{database}:role-password@{}?role=reader", router.addr());
+
+    // The tables the map names: to the owner both, to the role its own,
+    // from a server that answers for the database and from a shard.
+    let tables = |mut answer: Vec<Response>| match answer.pop() {
+        Some(Response::Text(map)) => map.lines().filter_map(|line| line.strip_prefix("table ")).map(|table| table.split_once(' ').unwrap().1.to_string()).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    let hex = |name: &str| name.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let mut owner = shop.keep().await?;
+    assert_eq!(tables(owner.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    // Each server has given the owner the map, and keeps it: what it
+    // then gives the role is not that one.
+    for node in &nodes {
+        let mut owner = Client::connect_url(&format!("database://shop:{PASSWORD}@{}", at(node))).await?.keep().await?;
+        assert_eq!(tables(owner.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    }
+    let mut reader = Client::connect_url(&as_reader("shop")).await?.keep().await?;
+    assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts")]);
+    for shard in ["shop--0", "shop--1"] {
+        let mut reader = Client::connect_url(&as_reader(shard)).await?.keep().await?;
+        assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts")], "{shard}");
+        // And for a role the shard has not, as a server may ask for a
+        // connection whose role was dropped since: none.
+        let mut server = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}/{shard}", router.addr())).await?.keep().await?;
+        let for_a_role = |role: &str| Request::Shard(Shard::As { role: role.into(), request: Box::new(Request::Shard(Shard::Map)) });
+        assert_eq!(tables(server.ask(for_a_role("reader"), 1).await?), [hex("accounts")], "{shard}");
+        assert!(tables(server.ask(for_a_role("nobody"), 1).await?).is_empty(), "{shard}");
+    }
+
+    // Statements of every kind a server takes apart itself, on a table
+    // by name.
+    type Statement = Box<dyn Fn(&str) -> Request>;
+    let batch = |statements: Vec<Request>| Request::Batch(statements.into_iter().map(|statement| BatchItem { statement, expect: None }).collect());
+    let statements: Vec<(&str, Statement)> = vec![
+        ("every row", Box::new(|table| Request::Query(Query::table(table)))),
+        ("every row in order", Box::new(|table| Request::Query(Query::table(table).order_by(col("id"))))),
+        ("a row by its key", Box::new(move |table| Request::Query(Query::table(table).key([here])))),
+        ("a count", Box::new(|table| Request::Query(Query::table(table).select("n", count())))),
+        ("its own rows, where the other has one", Box::new(|table| Request::Query(Query::table("accounts").filter(exists(Query::table(table)))))),
+        ("a row inserted", Box::new(move |table| Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1)))),
+        ("rows inserted for two shards", Box::new(move |table| Request::Insert(Insert::into(table).columns(["id", "balance"]).values([here + 1000, 1]).values([there + 1000, 1])))),
+        ("a row inserted without what would be its shard key", Box::new(|table| Request::Insert(Insert::into(table).set("balance", 1)))),
+        ("a row updated by its key", Box::new(move |table| Request::Update(Update::table(table).key([here]).set("balance", 1)))),
+        ("rows updated wherever they are", Box::new(|table| Request::Update(Update::table(table).filter(col("balance").gt(0)).set("balance", 1)))),
+        ("a row deleted by its key", Box::new(move |table| Request::Delete(Delete::from(table).key([there])))),
+        ("a batch that comes to it after a read of its own", Box::new(move |table| batch(vec![Request::Query(Query::table("accounts").key([here])), Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1))]))),
+        ("a batch across shards", Box::new(move |table| batch(vec![Request::Update(Update::table(table).key([here]).set("balance", 1)), Request::Update(Update::table(table).key([there]).set("balance", 1))]))),
+    ];
+    let said = |answer: DbResult<Vec<Response>>, table: &str| {
+        let refused = answer.expect_err("refused");
+        (refused.code, refused.message.replace(table, "<the table>"))
+    };
+    for (what, statement) in &statements {
+        let answers = match statement("secrets") {
+            Request::Batch(items) => items.len(),
+            _ => 1,
+        };
+        let (on_one_it_may_not, on_none) = (said(reader.ask(statement("secrets"), answers).await, "secrets"), said(reader.ask(statement("nothing"), answers).await, "nothing"));
+        assert_eq!(on_one_it_may_not, on_none, "{what}");
+        assert_eq!(on_none.0, ErrorCode::AccessDenied, "{what}: {}", on_none.1);
+        // And inside a transaction.
+        let mut inside = Vec::new();
+        for table in ["secrets", "nothing"] {
+            if answers > 1 {
+                continue;
+            }
+            reader.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+            inside.push(said(reader.ask(statement(table), 1).await, table));
+            reader.ask(Request::Rollback, 1).await?;
+        }
+        assert!(inside.len() < 2 || inside[0] == inside[1], "{what}, in a transaction: {inside:?}");
+        // The owner is told what there is.
+        let to_owner = said(owner.ask(statement("nothing"), answers).await, "nothing");
+        assert_eq!(to_owner.0, ErrorCode::NotFound, "{what}: {}", to_owner.1);
+    }
+    // Nothing of it was done.
+    for table in ["accounts", "secrets"] {
+        assert_eq!(column::<i64>(&shop.query(Query::table(table).order_by(col("id"))).await?, "balance"), [100, 100], "{table}");
+    }
+    // What it may read it reads, and it is granted a table and told of it.
+    let read = match reader.ask(Request::Query(Query::table("accounts").order_by(col("id"))), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => set.rows,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(read.len(), 2);
+    shop.roles().grant("reader", Rights::READ, "secrets").await?;
+    assert!(reader.ask(Request::Query(Query::table("secrets").order_by(col("id"))), 1).await.is_ok());
+    assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    Ok(())
+}
+
+// R-A2, R-O22. A transaction sealed on a shard is run again there as
+// who sealed it, and for nobody else: the ticket that names it is
+// given by whoever commits, who may give any. One sealed by the
+// database's owner is nothing to a role that commits it, and a
+// database that is no shard seals nothing to be carried to one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_transaction_is_committed_only_by_who_sealed_it_on_the_shard_it_ran_on() -> DbResult<()> {
+    use database_protocol::message::{Request, Response, Shard};
+    use hoie_database::Rights;
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    administrator.admin().create_database("other", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let other = Client::connect_url(&url(&router, "other")).await?;
+    other.create_table(accounts()).await?;
+    for id in 0..8 {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+        other.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    shop.roles().create("reader", "role-password").await?;
+    shop.roles().grant("reader", Rights::READ, "accounts").await?;
+    let reader = Client::connect_url(&format!("database://shop:role-password@{}?role=reader", router.addr())).await?;
+    let balances = async || Ok::<_, DbError>(column::<i64>(&shop.query(Query::table("accounts")).await?, "balance"));
+    let emptied = |id: i64| Request::Update(Update::table("accounts").key([id]).set("balance", 0));
+
+    // What the owner of another database did there, sealed, would be
+    // run again on a shard as its owner: it is not sealed.
+    let mut plain = other.keep().await?;
+    plain.ask(Request::Shard(Shard::Begin { at: None }), 1).await?;
+    plain.ask(emptied(0), 1).await?;
+    let refused = plain.ask(Request::Shard(Shard::Seal), 1).await.unwrap_err();
+    assert!(refused.code == ErrorCode::InvalidRequest && refused.message.starts_with("only a shard"), "{refused:?}");
+    drop(plain);
+
+    // What the database's owner sealed on its shards, a role that may
+    // only read commits to no effect: the shards hold nothing of that
+    // role's under those tickets, and vote no.
+    let mut tickets = Vec::new();
+    for shard in 0..2u32 {
+        let mut conn = Client::connect_url(&url(&router, &format!("shop--{shard}"))).await?.keep().await?;
+        conn.ask(Request::Shard(Shard::Begin { at: None }), 1).await?;
+        for id in (0..8).filter(|id| hoie_database::shard_of(&[hoie_database::Value::Int(*id)], 2) == shard) {
+            conn.ask(emptied(id), 1).await?;
+        }
+        let Some(Response::Chunk(ticket)) = conn.ask(Request::Shard(Shard::Seal), 1).await?.pop() else { panic!("a sealed transaction is answered with its ticket") };
+        conn.settled();
+        tickets.push((shard, ticket));
+    }
+    let commit = || Request::Shard(Shard::Commit { parts: tickets.clone() });
+    assert_eq!(reader.answers(commit(), 1).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(balances().await?, [100; 8]);
+    // Nor is one shard's transaction another's, whoever names it so.
+    let swapped = Request::Shard(Shard::Commit { parts: vec![(0, tickets[1].1.clone()), (1, tickets[0].1.clone())] });
+    assert_eq!(shop.answers(swapped, 1).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(balances().await?, [100; 8]);
+    // And is still the owner's to commit.
+    shop.answers(commit(), 1).await?;
+    assert_eq!(balances().await?, [0; 8]);
+    Ok(())
+}
+
+// R-X1, R-O22. A transaction across shards one of whose statements
+// failed can only be rolled back, as on one database: whether the
+// statement failed on a shard, or was refused before any shard was
+// sent it, which no shard knows. Its commit is refused, nothing of it
+// takes effect, and no shard is left holding its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_shards_with_a_statement_that_failed_commits_nothing() -> DbResult<()> {
+    use database_protocol::message::{Request, TxnKind};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let both = async || Ok::<_, DbError>((balance(&shop, here).await?, balance(&shop, there).await?));
+    let add = |id: i64, by: i64| Update::table("accounts").key([id]).set("balance", col("balance") + by);
+    // A key that is taken: refused by the shard that has it. And an
+    // update that names no shard key: refused before any shard hears
+    // of it.
+    let taken = || Insert::into("accounts").set("id", there).set("balance", 1);
+    let nowhere = || Update::table("accounts").filter(col("balance").gt(0)).set("balance", 7);
+
+    // Through a server, for a client that does not know the shards.
+    let mut conn = shop.keep().await?;
+    for failing in [Request::Insert(taken()), Request::Update(nowhere())] {
+        conn.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+        conn.ask(Request::Update(add(here, -10)), 1).await?;
+        conn.ask(Request::Update(add(there, 10)), 1).await?;
+        conn.ask(Request::Savepoint("before".into()), 1).await?;
+        conn.ask(failing.clone(), 1).await.expect_err("a statement that fails");
+        // Only a rollback is left: not a statement, not a savepoint.
+        assert_eq!(conn.ask(Request::Update(add(here, -1)), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(conn.ask(Request::Savepoint("after".into()), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted, "{failing:?}");
+        assert_eq!(both().await?, (100, 100), "{failing:?}");
+    }
+    // Back at a savepoint made before the failure, it goes on, and
+    // commits what it did before and after.
+    conn.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+    conn.ask(Request::Update(add(here, -10)), 1).await?;
+    conn.ask(Request::Savepoint("before".into()), 1).await?;
+    conn.ask(Request::Update(add(there, 99)), 1).await?;
+    conn.ask(Request::Update(nowhere()), 1).await.expect_err("a statement that fails");
+    conn.ask(Request::RollbackTo("before".into()), 1).await?;
+    conn.ask(Request::Update(add(there, 10)), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!(both().await?, (90, 110));
+    conn.settled();
+
+    // And by the client that knows them, which holds a connection to
+    // each shard.
+    for failing in [0, 1] {
+        let tx = shop.begin_optimistic().await?;
+        tx.update(add(here, -10)).await?;
+        tx.update(add(there, 10)).await?;
+        match failing {
+            0 => tx.insert(taken()).await.map(|_| ()).expect_err("a key that is taken"),
+            _ => tx.update(nowhere()).await.map(|_| ()).expect_err("an update of no shard"),
+        };
+        assert_eq!(tx.update(add(here, -1)).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::TransactionAborted, "{failing}");
+        assert_eq!(both().await?, (90, 110), "{failing}");
+    }
+    // One that only reads has nothing to commit: a statement of it
+    // that is refused leaves it reading, as on one database.
+    let tx = shop.begin_read().await?;
+    assert_eq!(balance(&tx, here).await?, 90);
+    tx.update(add(here, -1)).await.expect_err("a write in a transaction that reads");
+    assert_eq!(balance(&tx, there).await?, 110);
+    tx.commit().await?;
+    // A shard seals no transaction that can only be rolled back, for a
+    // client that speaks to it itself and goes on regardless.
+    let mut shard = Client::connect_url(&url(&router, "shop--1")).await?.keep().await?;
+    shard.ask(Request::Shard(database_protocol::message::Shard::Begin { at: None }), 1).await?;
+    shard.ask(Request::Insert(taken()), 1).await.expect_err("a key that is taken");
+    assert_eq!(shard.ask(Request::Shard(database_protocol::message::Shard::Seal), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    drop(shard);
+    // No shard was left with the rows set aside: the next transaction
+    // on them commits at once.
+    tokio::time::timeout(Duration::from_secs(5), shop.transaction(async |tx| {
+        tx.update(add(here, -10)).await?;
+        tx.update(add(there, 10)).await?;
+        Ok::<_, DbError>(())
+    }))
+    .await
+    .expect("the shards hold nothing of the transactions that failed")?;
+    assert_eq!(both().await?, (80, 120));
+    Ok(())
+}
+
+// R-O22. An optimistic transaction of a sharded database begins on each shard
+// its statements come to, reads one clock on all of them, and commits
+// on all of them or on none: what it read on any shard must still be so
+// at the one place in the order where it commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_reference_table(items()).await?;
+    shop.insert(Insert::into("items").set("id", 1).set("price", 5)).await?;
+    let (here, there, elsewhere) = (customer_in(0, 4), customer_in(1, 4), customer_in(2, 4));
+    for id in [here, there, elsewhere] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+
+    // Read on two shards, written on two shards, committed on both.
+    let moved: i64 = shop
+        .transaction(async |tx| {
+            let (from, to) = (balance(&tx, here).await?, balance(&tx, there).await?);
+            let price = column::<i64>(&tx.query(Query::table("items").key([1])).await?, "price")[0];
+            tx.update(Update::table("accounts").key([here]).set("balance", from - price)).await?;
+            tx.update(Update::table("accounts").key([there]).set("balance", to + price)).await?;
+            // It reads its own writes on each shard, and one clock on both.
+            assert_eq!((balance(&tx, here).await?, balance(&tx, there).await?), (95, 105));
+            let clock = async |id: i64| -> DbResult<Vec<Timestamp>> { Ok(column::<Timestamp>(&tx.query(Query::table("accounts").key([id]).select("at", now())).await?, "at")) };
+            assert_eq!(clock(here).await?, clock(there).await?);
+            Ok::<_, DbError>(price)
+        })
+        .await?;
+    assert_eq!((moved, balance(&shop, here).await?, balance(&shop, there).await?), (5, 95, 105));
+
+    // What it read on one shard is changed by another's commit before
+    // it commits: it conflicts as a whole, and its write on the other
+    // shard is not made.
+    let tx = shop.begin_optimistic().await?;
+    let seen = balance(&tx, there).await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", seen + 1000)).await?;
+    shop.update(Update::table("accounts").key([there]).set("balance", 0)).await?;
+    let conflict = tx.commit().await.unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict, "{conflict}");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (95, 0));
+    // Rolled back, it leaves nothing on any shard.
+    let tx = shop.begin_optimistic().await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 1)).await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 1)).await?;
+    tx.rollback().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (95, 0));
+    // A savepoint stands on every shard it comes to, before and after.
+    let tx = shop.begin_optimistic().await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 96)).await?;
+    tx.savepoint("s").await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 1)).await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 1)).await?;
+    tx.rollback_to("s").await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 2)).await?;
+    tx.commit().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (96, 2));
+    shop.batch(Batch::new().add(Update::table("accounts").key([here]).set("balance", 95)).add(Update::table("accounts").key([there]).set("balance", 0))).await?;
+
+    // On one shard it is that shard's transaction, of any kind.
+    shop.transaction(async |tx| tx.update(Update::table("accounts").key([elsewhere]).set("balance", col("balance") + 1)).await).await?;
+    shop.exclusive(async |tx| tx.update(Update::table("accounts").key([elsewhere]).set("balance", col("balance") + 1)).await).await?;
+    assert_eq!(balance(&shop, elsewhere).await?, 102);
+    // The only writer of one shard is not the only writer of two; and a
+    // statement inside a transaction says which shard it is for.
+    let exclusive = shop.begin().await?;
+    exclusive.update(Update::table("accounts").key([here]).set("balance", 7)).await?;
+    let refused = exclusive.update(Update::table("accounts").key([there]).set("balance", 7)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SeveralShards);
+    assert!(refused.message.contains("one shard"), "{refused}");
+    // Committed regardless, nothing of it takes effect.
+    assert_eq!(exclusive.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(balance(&shop, here).await?, 95);
+    let tx = shop.begin_optimistic().await?;
+    let refused = tx.update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("names the shard key"), "{refused}");
+    tx.rollback().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?, balance(&shop, elsewhere).await?), (95, 0, 102));
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
+    Ok(())
+}
+
+// R-O21, R-O22. A client that knows nothing of shards has transactions on a sharded
+// database all the same: the server it is connected to begins them on
+// each shard its statements come to, and commits them on all or none.
+// Asked here as such a client asks, a request at a time on one
+// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any_server() -> DbResult<()> {
+    use database_protocol::message::{Request, Response, TxnKind};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let add = |id: i64, by: i64| Request::Update(Update::table("accounts").key([id]).set("balance", col("balance") + by));
+    let read = |id: i64| Request::Query(Query::table("accounts").key([id]));
+    let seen = |mut answers: Vec<Response>| match answers.pop() {
+        Some(Response::Rows { set, .. }) => set.rows[0][1].clone(),
+        other => panic!("{other:?}"),
+    };
+    let begin = |kind| Request::Begin { kind, lock_wait_ms: 0 };
+    let mut conn = shop.keep().await?;
+
+    // Written on two shards and read back inside it; seen by nobody
+    // else until it commits, and then on both.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -10), 1).await?;
+    conn.ask(add(there, 10), 1).await?;
+    assert_eq!((seen(conn.ask(read(here), 1).await?), seen(conn.ask(read(there), 1).await?)), (Value::Int(90), Value::Int(110)));
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (100, 100));
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (90, 110));
+
+    // Rolled back, it leaves nothing; and back to a savepoint, what
+    // came after it on every shard.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -50), 1).await?;
+    conn.ask(add(there, 50), 1).await?;
+    conn.ask(Request::Rollback, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (90, 110));
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -1), 1).await?;
+    conn.ask(Request::Savepoint("s".into()), 1).await?;
+    conn.ask(add(here, -5), 1).await?;
+    conn.ask(add(there, 5), 1).await?;
+    conn.ask(Request::RollbackTo("s".into()), 1).await?;
+    conn.ask(add(there, 1), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (89, 111));
+
+    // What it read on one shard is changed before it commits: it
+    // conflicts as a whole, and its write on the other is not made.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    assert_eq!(seen(conn.ask(read(there), 1).await?), Value::Int(111));
+    conn.ask(add(here, 1000), 1).await?;
+    shop.update(Update::table("accounts").key([there]).set("balance", 0)).await?;
+    let conflict = conn.ask(Request::Commit, 1).await.unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict, "{conflict}");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (89, 0));
+
+    // On one shard it is that shard's transaction, of any kind; the
+    // only writer of one shard is not the only writer of two.
+    for kind in [TxnKind::Optimistic, TxnKind::Exclusive] {
+        conn.ask(begin(kind), 1).await?;
+        conn.ask(add(here, 1), 1).await?;
+        conn.ask(Request::Commit, 1).await?;
+    }
+    assert_eq!(balance(&shop, here).await?, 91);
+    // Its clock is read on the shard it is on, whichever that is.
+    for id in [here, there] {
+        conn.ask(begin(TxnKind::Exclusive), 1).await?;
+        conn.ask(add(id, 0), 1).await?;
+        assert!(matches!(conn.ask(Request::Now, 1).await?.pop(), Some(Response::Time(_))));
+        conn.ask(Request::Rollback, 1).await?;
+    }
+    conn.ask(begin(TxnKind::Exclusive), 1).await?;
+    conn.ask(add(here, 1), 1).await?;
+    let refused = conn.ask(add(there, 1), 1).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::SeveralShards);
+    assert!(refused.message.contains("one shard"), "{refused}");
+    // Refused so, it can only be ended, and what it did on the first
+    // shard is undone even by a commit.
+    assert_eq!(conn.ask(add(here, 1), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(balance(&shop, here).await?, 91);
+    // A reading transaction reads each shard as it was when it came to it.
+    conn.ask(begin(TxnKind::Read), 1).await?;
+    assert_eq!(seen(conn.ask(read(here), 1).await?), Value::Int(91));
+    shop.update(Update::table("accounts").key([here]).set("balance", 5)).await?;
+    assert_eq!(seen(conn.ask(read(here), 1).await?), Value::Int(91));
+    let refused = conn.ask(add(here, 1), 1).await.unwrap_err();
+    assert_ne!(refused.code, ErrorCode::Internal, "{refused}");
+    conn.ask(Request::Commit, 1).await?;
+
+    // Begun with a statement that is refused, it can only be ended; and
+    // nothing is open after that.
+    let whole = Request::Update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0));
+    let refused = conn.ask(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(whole) }, 1).await.unwrap_err();
+    assert!(refused.message.contains("names the shard key"), "{refused}");
+    assert_eq!(conn.ask(add(here, 1), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    conn.ask(Request::Rollback, 1).await?;
+    assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    conn.ask(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(add(there, 7)) }, 1).await?;
+    conn.ask(add(here, 1), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (6, 7));
+
+    // A connection that ends inside one leaves nothing on any shard.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, 100), 1).await?;
+    conn.ask(add(there, 100), 1).await?;
+    drop(conn);
+    shop.update(Update::table("accounts").key([here]).set("balance", col("balance") + 1)).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (7, 7));
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
+    Ok(())
+}
+
+// R-O22. Many clients each read two accounts in different shards and write
+// both by what they read: every such transaction that commits saw both
+// as they were at its commit, so no money is lost or made.
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_that_read_and_write_across_shards_are_serializable() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    const ACCOUNTS: i64 = 12;
+    for id in 0..ACCOUNTS {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let mut movers = Vec::new();
+    for mover in 0..6u64 {
+        let shop = shop.clone();
+        movers.push(tokio::spawn(async move {
+            let (mut moved, mut conflicted) = (0, 0);
+            let mut seed = mover * 104729 + 7;
+            let mut next = |below: i64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as i64).rem_euclid(below)
+            };
+            for _ in 0..30 {
+                let (from, to, amount) = (next(ACCOUNTS), next(ACCOUNTS), 1 + next(40));
+                if from == to {
+                    continue;
+                }
+                let done = shop
+                    .transaction(async |tx| {
+                        let (had, has) = (balance(&tx, from).await?, balance(&tx, to).await?);
+                        if had < amount {
+                            return Ok::<_, DbError>(false);
+                        }
+                        tx.update(Update::table("accounts").key([from]).set("balance", had - amount)).await?;
+                        tx.update(Update::table("accounts").key([to]).set("balance", has + amount)).await?;
+                        Ok(true)
+                    })
+                    .await;
+                match done {
+                    Ok(true) => moved += 1,
+                    Ok(false) => {}
+                    // It conflicted every time it was run: nothing of it took effect.
+                    Err(e) if e.code == ErrorCode::Conflict => conflicted += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((moved, conflicted))
+        }));
+    }
+    let mut moved = 0;
+    for mover in movers {
+        moved += mover.await.unwrap()?.0;
+    }
+    assert!(moved > 40, "{moved} transfers were made");
+    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
+    assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
+    Ok(())
+}
+

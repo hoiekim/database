@@ -16,7 +16,13 @@ mod access;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 #[cfg(feature = "cluster")]
+mod follow;
+#[cfg(feature = "cluster")]
+mod order;
+#[cfg(feature = "cluster")]
 pub mod route;
+#[cfg(feature = "cluster")]
+mod shards;
 #[cfg(feature = "objects")]
 pub mod objects;
 mod embedded;
@@ -223,11 +229,46 @@ pub struct ClusterConfig {
     /// files of, to have them back without reading the archive if it is
     /// the next to be asked for them. Zero: none.
     pub warm: u64,
+    /// How long a transaction across shards may be in its database's
+    /// order before the server that has the order carries it to its
+    /// shards itself: longer than whoever put it there takes to finish
+    /// it when nothing has failed.
+    #[cfg(feature = "cluster")]
+    pub settle_after: Duration,
+    /// How many bytes of its databases' pages this server keeps on its
+    /// disk, of those the archive also holds: past that, the pages not
+    /// read lately are let go, and read from the archive when they are
+    /// next asked for. Zero: all of them.
+    #[cfg(feature = "cluster")]
+    pub pages: u64,
+    /// How long a server that keeps a copy of a database's log hears
+    /// nothing from the server that has the database before it asks the
+    /// other copies to let it take the database over.
+    #[cfg(feature = "cluster")]
+    pub lead_after: Duration,
+    /// On how many servers the log of each part of a sharded database
+    /// made by this server is kept, the one that has the part among
+    /// them: 3 where the cluster has that many, or 1 for its own only.
+    #[cfg(feature = "cluster")]
+    pub copies: u8,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30 }
+        ClusterConfig {
+            dir: dir.into(),
+            node: node.to_string(),
+            idle: Duration::from_secs(300),
+            warm: 1 << 30,
+            #[cfg(feature = "cluster")]
+            settle_after: Duration::from_secs(10),
+            #[cfg(feature = "cluster")]
+            pages: 0,
+            #[cfg(feature = "cluster")]
+            lead_after: Duration::from_secs(3),
+            #[cfg(feature = "cluster")]
+            copies: 3,
+        }
     }
 }
 
@@ -299,8 +340,15 @@ impl State {
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
         let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
-        #[cfg_attr(not(feature = "objects"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "objects", feature = "cluster")), allow(unused_mut))]
         let mut options = options;
+        // A server of a cluster gives the archive each checkpoint's
+        // pages, so that another server takes a database up without
+        // copying it, and none keeps more of one than it may.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = &config.cluster {
+            options.db.layers = Some(Arc::new(database_engine::cached::Budget::new(cluster.pages)));
+        }
         if let Some(archive) = &config.archive {
             refuse_objects(archive, "DATABASE_ARCHIVE")?;
             #[cfg(feature = "objects")]
@@ -332,7 +380,7 @@ impl State {
         #[cfg(feature = "cluster")]
         let cluster = match &config.cluster {
             Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
-            Some(cluster) => Some(cluster::Cluster::open(cluster, config.objects.as_ref())?),
+            Some(cluster) => Some(cluster::Cluster::open_in(cluster, config.objects.as_ref(), &config.data_dir)?),
             None => None,
         };
         #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]

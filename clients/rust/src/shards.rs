@@ -1,0 +1,313 @@
+//! A sharded database, as its client sees it: one database, whose
+//! statements the client sends each to the shard that has its rows.
+//!
+//! A sharded database is made of shards, each a database on some server
+//! of a cluster. A connection that names the database itself reaches a
+//! server that answers for all of it, at the price of that server
+//! sending each statement on. So a client that is told the database is
+//! sharded (the server's welcome says so) asks once for its **map**,
+//! which says how many shards there are and which columns of each table
+//! decide a row's shard, and from then on sends a statement that names
+//! those columns straight to its shard: it then costs what it costs on
+//! any database. Whatever names no one shard still goes to a server
+//! that answers for the whole database.
+//!
+//! A shard that is sent a row that is not its own refuses it
+//! (`ErrorCode::WrongShard`): the map changed. The client reads the map
+//! again, and the statement goes by the long way that once.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use database_protocol::error::{DbError, DbResult, ErrorCode};
+use database_protocol::message::{Request, Response, Shard, TxnKind};
+use database_protocol::shard::{Map, Route};
+
+use crate::conn::{Pool, PooledConn};
+
+/// The shard that holds the rows with this shard key, in a sharded
+/// database made with `shards` shards and not split since: for whoever
+/// lays data out by shard before it is loaded. A statement finds its
+/// shard by the database's own map, which this does not read.
+pub fn shard_of(key: &[database_protocol::value::Value], shards: u32) -> u32 {
+    database_protocol::shard::hash(key) & shards.saturating_sub(1)
+}
+
+/// What a client keeps of the sharded database it is connected to.
+pub(crate) struct Shards {
+    map: Mutex<Arc<Map>>,
+    /// The connections to each shard this client has sent something.
+    pools: Mutex<HashMap<u32, Arc<Pool>>>,
+    /// Which shard is next asked what any shard can answer.
+    next: AtomicU32,
+}
+
+/// The name of shard `n` of `database`, as a connection to it gives it.
+fn shard_name(database: &str, n: u32) -> String {
+    format!("{database}--{n}")
+}
+
+async fn read_map(whole: &Arc<Pool>) -> DbResult<Map> {
+    let mut conn = whole.acquire().await?;
+    let text = match conn.conn().call(Request::Shard(Shard::Map)).await? {
+        Response::Text(text) => text,
+        _ => return Err(DbError::new(ErrorCode::Internal, "the server gave no shard map")),
+    };
+    let tables = match conn.conn().call(Request::Describe).await? {
+        Response::Tables(tables) => tables,
+        _ => return Err(DbError::new(ErrorCode::Internal, "the server gave no tables with its shard map")),
+    };
+    Map::parse(&text, &tables)
+}
+
+impl Shards {
+    /// Reads the database's map through `whole`, the connections to the
+    /// database itself.
+    pub(crate) async fn read(whole: &Arc<Pool>) -> DbResult<Shards> {
+        Ok(Shards { map: Mutex::new(Arc::new(read_map(whole).await?)), pools: Mutex::new(HashMap::new()), next: AtomicU32::new(0) })
+    }
+
+    /// Reads the map again: a shard has said that the one kept is old.
+    pub(crate) async fn read_again(&self, whole: &Arc<Pool>) -> DbResult<()> {
+        let map = read_map(whole).await?;
+        *self.map.lock().unwrap() = Arc::new(map);
+        Ok(())
+    }
+
+    /// The shard a request can be sent straight to, if there is one:
+    /// the one that holds every row it names, or any shard for what
+    /// reads only tables that every shard holds whole.
+    pub(crate) fn shard_for(&self, request: &Request) -> Option<u32> {
+        let map = self.map.lock().unwrap().clone();
+        match map.route(request, &[]) {
+            Route::Any => Some(self.next.fetch_add(1, Ordering::Relaxed) % map.bits.len() as u32),
+            route => route.one(),
+        }
+    }
+
+    /// The connections to one shard, as `whole` is configured.
+    pub(crate) fn pool(&self, whole: &Pool, shard: u32) -> Arc<Pool> {
+        let mut pools = self.pools.lock().unwrap();
+        pools
+            .entry(shard)
+            .or_insert_with(|| {
+                let mut config = whole.config.clone();
+                config.database = shard_name(&config.database, shard);
+                Arc::new(Pool::new(config, None))
+            })
+            .clone()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.pools.lock().unwrap().values().for_each(|pool| pool.clear());
+    }
+}
+
+/// A transaction of a sharded database: begun on each shard a statement
+/// of it comes to, with the one clock, and ended on all of them at
+/// once.
+///
+/// A statement inside it names its shard, or reads tables every shard
+/// holds whole. A transaction that stays on one shard is that shard's,
+/// and commits there as on any database. One that came to several
+/// commits through the database's order: each shard **seals** its part
+/// (ends it without committing, keeping its requests), and a server
+/// that answers for the database has every shard run its part again at
+/// one place in the order, where each request must answer as it did.
+pub(crate) struct Across {
+    /// The connections to the database itself.
+    whole: Arc<Pool>,
+    shards: Arc<Shards>,
+    kind: TxnKind,
+    lock_wait_ms: u64,
+    /// What `now()` reads in it, once it has begun somewhere.
+    time: Option<i64>,
+    /// The shards it has begun on, each with the connection it holds.
+    open: Vec<(u32, PooledConn)>,
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    savepoints: Vec<String>,
+    /// It was refused a second shard, as its first shard's only writer:
+    /// it can only be ended, and nothing of it takes effect.
+    refused: bool,
+    /// A statement of it failed: only a rollback is left.
+    failed: bool,
+}
+
+fn failed() -> DbError {
+    DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
+}
+
+fn unexpected(what: &str) -> DbError {
+    DbError::new(ErrorCode::Internal, format!("a shard gave an unexpected answer to {what}"))
+}
+
+impl Across {
+    pub(crate) fn new(whole: Arc<Pool>, shards: Arc<Shards>, kind: TxnKind, lock_wait_ms: u64) -> Across {
+        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), refused: false, failed: false }
+    }
+
+    /// Whether it has begun on more than one shard.
+    pub(crate) fn spans(&self) -> bool {
+        self.open.len() > 1
+    }
+
+    /// The shard a request of the transaction is for.
+    fn shard_for(&self, request: &Request) -> DbResult<u32> {
+        let map = self.shards.map.lock().unwrap().clone();
+        let route = match request {
+            Request::Ddl(_) => return Err(DbError::invalid("the tables of a sharded database are changed outside a transaction")),
+            request => map.route(request, &[]),
+        };
+        match route {
+            // What any shard answers alike, a shard it is on already does.
+            Route::Any => Ok(self.open.first().map_or_else(|| self.shards.next.fetch_add(1, Ordering::Relaxed) % map.bits.len() as u32, |(shard, _)| *shard)),
+            route => route.one().ok_or_else(|| DbError::invalid("inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch")),
+        }
+    }
+
+    /// The transaction's connection to a shard, begun there if it has
+    /// not been.
+    async fn on(&mut self, shard: u32) -> DbResult<&mut PooledConn> {
+        if let Some(at) = self.open.iter().position(|(open, _)| *open == shard) {
+            return Ok(&mut self.open[at].1);
+        }
+        if self.kind == TxnKind::Exclusive && !self.open.is_empty() {
+            self.refused = true;
+            return Err(DbError::new(ErrorCode::SeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards"));
+        }
+        let mut conn = self.shards.pool(&self.whole, shard).acquire().await?;
+        match self.kind {
+            TxnKind::Optimistic => match conn.conn().call(Request::Shard(Shard::Begin { at: self.time })).await? {
+                Response::Time(time) => self.time = Some(time),
+                _ => return Err(unexpected("the beginning of a transaction")),
+            },
+            kind => match conn.conn().call(Request::Begin { kind, lock_wait_ms: self.lock_wait_ms }).await? {
+                Response::Ok => {}
+                _ => return Err(unexpected("the beginning of a transaction")),
+            },
+        }
+        conn.held = true;
+        for name in &self.savepoints {
+            conn.conn().call(Request::Savepoint(name.clone())).await?;
+        }
+        self.open.push((shard, conn));
+        Ok(&mut self.open.last_mut().expect("just pushed").1)
+    }
+
+    /// A savepoint made, gone back to or let go of: on every shard the
+    /// transaction has begun on.
+    async fn savepoint(&mut self, request: Request) -> DbResult<Response> {
+        let unknown = |name: &str| DbError::not_found(format!("no savepoint {name:?}"));
+        match &request {
+            Request::Savepoint(name) => self.savepoints.push(name.clone()),
+            Request::RollbackTo(name) => {
+                let at = self.savepoints.iter().rposition(|kept| kept == name).ok_or_else(|| unknown(name))?;
+                self.savepoints.truncate(at + 1);
+            }
+            Request::Release(name) => {
+                let at = self.savepoints.iter().rposition(|kept| kept == name).ok_or_else(|| unknown(name))?;
+                self.savepoints.truncate(at);
+            }
+            _ => unreachable!("asked only for the requests about savepoints"),
+        }
+        for (_, conn) in &mut self.open {
+            conn.conn().call(request.clone()).await?;
+        }
+        Ok(Response::Ok)
+    }
+
+    pub(crate) async fn call(&mut self, request: Box<Request>) -> DbResult<Response> {
+        // After a statement that failed, only a rollback is left, to
+        // the transaction's beginning or to a savepoint: as on one
+        // database, where the server holds to it. Here a statement can
+        // fail before any shard is sent it, and no shard knows.
+        if self.failed && !matches!(*request, Request::RollbackTo(_)) {
+            return Err(failed());
+        }
+        if matches!(*request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_)) {
+            let back = matches!(*request, Request::RollbackTo(_));
+            let answer = self.savepoint(*request).await;
+            // Every savepoint that stands was made before anything
+            // failed: back at one, nothing has.
+            self.failed &= !(back && answer.is_ok());
+            return answer;
+        }
+        let answer = self.statement(request).await;
+        // One that only reads has nothing to commit, and goes on.
+        self.failed |= self.kind != TxnKind::Read && answer.is_err();
+        answer
+    }
+
+    async fn statement(&mut self, request: Box<Request>) -> DbResult<Response> {
+        let shard = self.shard_for(&request)?;
+        let (shards, whole) = (self.shards.clone(), self.whole.clone());
+        match self.on(shard).await?.conn().call_boxed(request).await {
+            // The shards changed under it: nothing was run, and the
+            // transaction can be run again by the map as it is now.
+            Err(e) if e.code == ErrorCode::WrongShard => {
+                shards.read_again(&whole).await?;
+                Err(DbError::new(ErrorCode::Conflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again"))
+            }
+            answer => answer,
+        }
+    }
+
+    /// Commits the transaction, or rolls it back, on every shard it
+    /// has begun on.
+    pub(crate) async fn finish(mut self, commit: bool) -> DbResult<()> {
+        // Refused a second shard, what it did on the first is undone:
+        // also for whoever goes on to commit regardless.
+        let failed_before = commit && self.failed && !self.refused;
+        let (commit, refused) = (commit && !self.refused && !self.failed, commit && self.refused);
+        let mut open = std::mem::take(&mut self.open);
+        let end = async |conn: &mut PooledConn, request: Request| {
+            // Whatever the answer, the shard has ended it.
+            let result = conn.conn().call(request).await;
+            conn.held = false;
+            result.map(|_| ())
+        };
+        if !commit || open.len() < 2 || self.kind != TxnKind::Optimistic {
+            let mut outcome = Ok(());
+            for (_, conn) in &mut open {
+                let ended = end(conn, if commit { Request::Commit } else { Request::Rollback }).await;
+                outcome = outcome.and(ended);
+            }
+            if refused {
+                return Err(DbError::new(ErrorCode::TransactionAborted, "the transaction was refused a second shard: nothing of it took effect"));
+            }
+            if failed_before {
+                return Err(failed());
+            }
+            return outcome;
+        }
+        // On several shards: each seals its part, and the database
+        // commits them at one place in its order, or none of them.
+        let mut parts = Vec::with_capacity(open.len());
+        let mut failed = None;
+        for (shard, conn) in &mut open {
+            if failed.is_some() {
+                let _ = end(conn, Request::Rollback).await;
+                continue;
+            }
+            match conn.conn().call(Request::Shard(Shard::Seal)).await {
+                Ok(Response::Chunk(ticket)) => {
+                    conn.held = false;
+                    parts.push((*shard, ticket));
+                }
+                Ok(_) => failed = Some(unexpected("the sealing of a transaction")),
+                Err(e) => failed = Some(e),
+            }
+            if failed.is_some() {
+                let _ = end(conn, Request::Rollback).await;
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        drop(open);
+        let mut conn = self.whole.acquire().await?;
+        conn.conn().call(Request::Shard(Shard::Commit { parts })).await.map(|_| ())
+    }
+}

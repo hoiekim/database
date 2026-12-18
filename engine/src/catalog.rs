@@ -209,6 +209,11 @@ pub struct Catalog {
     /// until it is changed: a role that is the same allocation in two
     /// versions is the same role.
     pub roles: Arc<Roles>,
+    /// For a shard of a sharded database: which it is, how its tables
+    /// are split, and the entries of its database's order that it has
+    /// voted on and not yet seen the outcome of (`aside.rs`).
+    #[cfg(feature = "cluster")]
+    pub shard: Arc<crate::aside::Shard>,
 }
 
 /// The catalog as it has always been stored, and as it is stored with
@@ -218,6 +223,12 @@ pub struct Catalog {
 /// database to its one password with the roles forgotten.
 const STORED_PLAIN: u8 = 1;
 const STORED_WITH_ROLES: u8 = 2;
+/// A shard of a sharded database: its roles, though there be none, and
+/// then what it keeps as a shard. Only a build with `cluster` writes it
+/// or reads it: any other refuses it, rather than serve the shard with
+/// its votes and its keys forgotten.
+#[cfg(feature = "cluster")]
+const STORED_WITH_ORDER: u8 = 3;
 
 /// Writes a role as the catalog and the log store it.
 pub fn put_role(w: &mut Writer, role: &Role) {
@@ -619,7 +630,16 @@ impl Catalog {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u8(if self.roles.is_empty() { STORED_PLAIN } else { STORED_WITH_ROLES });
+        #[cfg(feature = "cluster")]
+        let ordered = !self.shard.is_empty();
+        #[cfg(not(feature = "cluster"))]
+        let ordered = false;
+        w.u8(match (ordered, self.roles.is_empty()) {
+            #[cfg(feature = "cluster")]
+            (true, _) => STORED_WITH_ORDER,
+            (_, true) => STORED_PLAIN,
+            (_, false) => STORED_WITH_ROLES,
+        });
         w.u32(self.next_table_id);
         w.varint(self.tables.len() as u64);
         for table in self.tables.values() {
@@ -658,26 +678,34 @@ impl Catalog {
             };
             codec::put_table(&mut w, &rest);
         }
-        if !self.roles.is_empty() {
+        if ordered || !self.roles.is_empty() {
             w.varint(self.roles.len() as u64);
             for role in self.roles.values() {
                 put_role(&mut w, role);
             }
+        }
+        #[cfg(feature = "cluster")]
+        if ordered {
+            self.shard.put(&mut w);
         }
         w.buf
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Catalog> {
         if bytes.is_empty() {
-            return Ok(Catalog { tables: BTreeMap::new(), next_table_id: 1, roles: Arc::default() });
+            return Ok(Catalog { next_table_id: 1, ..Catalog::default() });
         }
         let bad = |e: DbError| Error::corrupt(format!("the stored catalog is damaged: {}", e.message));
         let mut r = Reader::new(bytes);
         let stored = r.u8().map_err(bad)?;
-        if stored != STORED_PLAIN && stored != STORED_WITH_ROLES {
+        #[cfg(feature = "cluster")]
+        let ordered = stored == STORED_WITH_ORDER;
+        #[cfg(not(feature = "cluster"))]
+        let ordered = false;
+        if stored != STORED_PLAIN && stored != STORED_WITH_ROLES && !ordered {
             return Err(Error::corrupt("the stored catalog is of an unknown version"));
         }
-        let mut catalog = Catalog { tables: BTreeMap::new(), next_table_id: r.u32().map_err(bad)?, roles: Arc::default() };
+        let mut catalog = Catalog { next_table_id: r.u32().map_err(bad)?, ..Catalog::default() };
         for _ in 0..r.count().map_err(bad)? {
             let id = r.u32().map_err(bad)?;
             let name = r.str().map_err(bad)?;
@@ -717,13 +745,17 @@ impl Catalog {
             let table = Table { meta: Arc::new(meta), root, blobs, next_blob, rows, index_roots, serials };
             catalog.tables.insert(Arc::from(table.name.as_str()), Arc::new(table));
         }
-        if stored == STORED_WITH_ROLES {
+        if stored == STORED_WITH_ROLES || ordered {
             let mut roles = Roles::new();
             for _ in 0..r.count().map_err(bad)? {
                 let role = get_role(&mut r).map_err(bad)?;
                 roles.insert(role.name.clone(), Arc::new(role));
             }
             catalog.roles = Arc::new(roles);
+        }
+        #[cfg(feature = "cluster")]
+        if ordered {
+            catalog.shard = Arc::new(crate::aside::Shard::get(&mut r).map_err(bad)?);
         }
         Ok(catalog)
     }
@@ -772,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_catalog_survives_being_stored() {
-        let mut catalog = Catalog { tables: BTreeMap::new(), next_table_id: 3, roles: Arc::default() };
+        let mut catalog = Catalog { next_table_id: 3, ..Catalog::default() };
         let mut users = Table::create(&users(), 1, &catalog).unwrap();
         users.root = 17;
         users.rows = 5;

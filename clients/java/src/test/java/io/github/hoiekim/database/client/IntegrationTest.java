@@ -2761,4 +2761,110 @@ class IntegrationTest {
             assertEquals(List.of(1L, 2L, 3L, 4L), ids(later(Client.connect(first.config("shop")))));
         }
     }
+
+    /**
+     * A sharded database, on a server that is a cluster of one: the client
+     * sends it every statement, and the server sends each on to its shard.
+     * The server must be built with the cluster feature.
+     */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class Sharded {
+        Update item(long customer, long item) {
+            return Update.table("orders").key(List.of(customer, 1)).set("item", item);
+        }
+
+        Object itemOf(Client db, long customer) {
+            return db.get("orders", List.of(customer, 1)).orElseThrow().get("item");
+        }
+
+        @Test
+        void aShardedDatabaseIsOneDatabaseToItsClient() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_CLUSTER", "{dir}/cluster", "DATABASE_ARCHIVE", "{dir}/archive",
+                    "DATABASE_NODE", "127.0.0.1:{port}", "DATABASE_IDLE_SECONDS", "0"));
+            later(own::stop);
+            Admin admin = later(own.admin()).admin();
+            admin.createShardedDatabase("shop", TestServer.PASSWORD, 2);
+            code(ErrorCode.ALREADY_EXISTS, () -> admin.createShardedDatabase("shop", TestServer.PASSWORD, 2));
+            admin.createShardedDatabaseIfNotExists("shop", TestServer.PASSWORD, 2);
+            code(ErrorCode.INVALID_REQUEST, () -> admin.createShardedDatabase("three", TestServer.PASSWORD, 3));
+            assertEquals(List.of("shop"), admin.listDatabases(), "listed once, by its own name");
+
+            Client shop = later(Client.connect(own.config("shop")));
+            TableDef orders = new TableDef("orders").column(new ColumnDef("customer", Type.INT))
+                    .column(new ColumnDef("n", Type.INT)).column(new ColumnDef("item", Type.INT))
+                    .primaryKey(List.of("customer", "n"));
+            TableDef items = new TableDef("items").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("price", Type.INT)).primaryKey(List.of("id"));
+            shop.createShardedTable(orders, List.of("customer"));
+            shop.createReferenceTable(items);
+            // A table says how it is split, or that it is not.
+            code(ErrorCode.INVALID_REQUEST, () -> shop.createTable(new TableDef("plain")
+                    .column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id"))));
+            assertEquals(Set.of("orders", "items"), shop.describe().stream().map(TableSpec::name).collect(Collectors.toSet()));
+
+            shop.insert(Insert.into("items").set("id", 1).set("price", 10));
+            shop.insert(Insert.into("items").set("id", 2).set("price", 20));
+            for (long customer = 1; customer <= 20; customer++) {
+                shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", 1));
+            }
+            // One query, answered by both shards; ordered and cut over the
+            // rows of both.
+            List<Long> customers = IntStream.rangeClosed(1, 20).mapToObj(Long::valueOf).toList();
+            Rows all = shop.query(Query.table("orders"));
+            assertEquals(20, all.size());
+            assertEquals(Set.copyOf(customers), Set.copyOf(all.column("customer")));
+            assertEquals(List.of(20L, 19L, 18L, 17L, 16L),
+                    shop.query(Query.table("orders").orderBy(col("customer").desc()).limit(5)).column("customer"));
+            // Each shard is a database of its own, with its share of the
+            // orders and every item: customer 1 is in the first and
+            // customer 2 in the second.
+            Client first = later(Client.connect(own.config("shop--0")));
+            Client second = later(Client.connect(own.config("shop--1")));
+            List<Object> inFirst = first.query(Query.table("orders")).column("customer");
+            List<Object> inSecond = second.query(Query.table("orders")).column("customer");
+            assertTrue(inFirst.contains(1L) && inSecond.contains(2L), () -> inFirst + " and " + inSecond);
+            assertEquals(20, inFirst.size() + inSecond.size());
+            assertEquals(2, first.query(Query.table("items")).size());
+            assertEquals(2, second.query(Query.table("items")).size());
+
+            // A transaction that writes on both shards commits on both.
+            assertEquals(2L, shop.<Long>transaction(tx -> tx.update(item(1, 2)).affected() + tx.update(item(2, 2)).affected()));
+            assertEquals(List.of(2L, 2L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+            assertEquals(1L, itemOf(shop, 3));
+            // One that gives up leaves both as they were.
+            IllegalStateException given = assertThrows(IllegalStateException.class, () -> shop.transaction(tx -> {
+                tx.update(item(1, 1));
+                tx.update(item(2, 1));
+                assertEquals(1L, tx.get("orders", List.of(2, 1)).orElseThrow().get("item"), "it reads what it wrote");
+                throw new IllegalStateException("given up");
+            }));
+            assertEquals("given up", given.getMessage());
+            assertEquals(List.of(2L, 2L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+
+            // The only writer is one shard's. A transaction that is told to
+            // be that at once is refused its second shard, and goes back to
+            // run beside the others; one asked to be nothing else stays
+            // refused, and leaves nothing.
+            Client atOnce = later(Client.connect(own.config("shop").withOptimisticRuns(0)));
+            List<TxnKind> kinds = new ArrayList<>();
+            assertEquals(2L, atOnce.<Long>transaction(tx -> {
+                kinds.add(tx.kind);
+                return tx.update(item(1, 3)).affected() + tx.update(item(2, 3)).affected();
+            }));
+            assertEquals(List.of(TxnKind.EXCLUSIVE, TxnKind.OPTIMISTIC), kinds);
+            assertEquals(List.of(3L, 3L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+            code(ErrorCode.SEVERAL_SHARDS,
+                    () -> shop.exclusive(tx -> tx.update(item(1, 4)).affected() + tx.update(item(2, 4)).affected()));
+            try (Transaction tx = shop.begin()) {
+                tx.update(item(2, 4));
+                code(ErrorCode.SEVERAL_SHARDS, () -> tx.update(item(1, 4)));
+            }
+            assertEquals(List.of(3L, 3L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+            assertEquals(1L, shop.<Long>exclusive(tx -> tx.update(item(2, 4)).affected()), "on one shard it is as on any database");
+
+            admin.dropDatabase("shop");
+            assertEquals(List.of(), admin.listDatabases());
+        }
+    }
 }

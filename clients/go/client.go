@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +19,11 @@ import (
 // beside other writers before it runs it as the only one, unless
 // Config.OptimisticRuns says otherwise.
 const OptimisticRuns = 2
+
+// runsAcrossShards is how many times in all Client.Transaction runs work
+// that writes on several shards of a sharded database, where it can only
+// run beside other writers, before it returns a conflict.
+const runsAcrossShards = 24
 
 // lockSlice is how long one LOCK request waits, so that a statement
 // timeout cannot cut a longer wait: Lock asks again until it has the lock.
@@ -388,6 +395,9 @@ type Transaction struct {
 	// conflicted is whether the server has ended the transaction because
 	// a commit made beside it changed something it had read.
 	conflicted bool
+	// severalShards is whether the server has refused the transaction,
+	// an exclusive one, a statement for a second shard.
+	severalShards bool
 }
 
 // beginning is a transaction's begin, still to be sent.
@@ -405,8 +415,11 @@ func newTransaction(l *lease) *Transaction {
 }
 
 func (tx *Transaction) note(err error) {
-	if code, isDb := CodeOf(err); isDb && code == CodeConflict {
+	switch code, _ := CodeOf(err); code {
+	case CodeConflict:
 		tx.conflicted = true
+	case CodeSeveralShards:
+		tx.severalShards = true
 	}
 }
 
@@ -474,6 +487,16 @@ func (tx *Transaction) Conflicted() bool {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	return tx.conflicted
+}
+
+// spansShards is whether the server has refused the transaction a
+// statement because it is the only writer of one shard of a sharded
+// database, and the statement was for another: its work can only be run
+// beside other writers.
+func (tx *Transaction) spansShards() bool {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return tx.severalShards
 }
 
 // Ended is whether the transaction was committed or rolled back.
@@ -623,6 +646,39 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// CreateShardedTable creates a table of a sharded database whose rows
+// are split between the shards by keyColumns, the first columns of its
+// primary key. Rows that agree on them are in one shard, and a statement
+// that names them runs on that shard alone. keyColumns that are none, or
+// not the first columns of the primary key, are refused with
+// CodeInvalidRequest before anything is sent. A sharded database refuses
+// CreateTable: each of its tables is made by this or by
+// CreateReferenceTable.
+func (c *Client) CreateShardedTable(ctx context.Context, t TableDef, keyColumns ...string) error {
+	primary := t.spec.PrimaryKey
+	if len(keyColumns) == 0 || len(keyColumns) > len(primary) || !slices.Equal(primary[:len(keyColumns)], keyColumns) {
+		return dbError(CodeInvalidRequest, "the shard key of table %q is the first columns of its primary key %s: not %s", t.spec.Name, quotedNames(primary), quotedNames(keyColumns))
+	}
+	return ok(c.call(ctx, shardCreateTableRequest(t.spec, len(keyColumns), false)))
+}
+
+// quotedNames is names as a refusal lists them: ["customer", "n"].
+func quotedNames(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = strconv.Quote(name)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// CreateReferenceTable creates a reference table of a sharded database,
+// copied whole into every shard. For small tables read beside the others
+// and seldom written: every statement finds it on its own shard, and a
+// write to it is made on all of the shards or on none.
+func (c *Client) CreateReferenceTable(ctx context.Context, t TableDef) error {
+	return ok(c.call(ctx, shardCreateTableRequest(t.spec, 0, false)))
+}
+
 // ------------------------------------------------------------ transactions
 
 func (c *Client) begin(ctx context.Context, kind ast.TxnKind) (*Transaction, error) {
@@ -653,7 +709,9 @@ func (c *Client) beginLater(ctx context.Context, kind ast.TxnKind) (*Transaction
 
 // Begin starts a transaction that is the database's only writer until it
 // ends. It waits for any other writer to finish, and every other writer
-// then waits for it: keep it short. Its commit cannot conflict.
+// then waits for it: keep it short. Its commit cannot conflict. In a
+// sharded database it is the only writer of one shard, and a statement
+// of it for a second is refused with CodeSeveralShards.
 func (c *Client) Begin(ctx context.Context) (*Transaction, error) {
 	return c.begin(ctx, ast.TxnExclusive)
 }
@@ -698,42 +756,66 @@ func (c *Client) BeginRead(ctx context.Context) (*Transaction, error) {
 // when work is called: the two are sent as one request. What it sees of
 // the database is as of that statement. (For statements that need no
 // answers from each other, Batch sends the whole transaction as one.)
+//
+// In a sharded database the only writer of one shard is not the only
+// writer of another. Work that writes on several, run as the only
+// writer, is refused there with CodeSeveralShards, and is then run
+// beside the other writers again for as long as it conflicts: 24 runs
+// in all, after which the last conflict is returned.
 func (c *Client) Transaction(ctx context.Context, work func(tx *Transaction) error) error {
 	// Where conflicts are the rule, a run beside the others mostly
 	// conflicts: a second such run is not made, and of the first runs
 	// only enough to notice when that is over.
 	standsFor, first := c.pool.firstRun()
+	runs := 0
+	var conflict error
 	for attempt := range c.config.OptimisticRuns {
 		if attempt == 0 && !first || attempt > 0 && c.pool.contended() {
 			break
 		}
-		tx, err := c.beginLater(ctx, ast.TxnOptimistic)
-		if err != nil {
+		runs++
+		conflicted, err := c.optimistic(ctx, work)
+		if !conflicted {
+			if err == nil && attempt == 0 {
+				c.pool.noteFirstRun(false, standsFor)
+			}
 			return err
 		}
-		if err := run(tx, work); err != nil {
-			conflicted := tx.Conflicted()
-			tx.abandon()
-			if !conflicted {
-				return err
-			}
-		} else {
-			err = tx.Commit(ctx)
-			if err == nil {
-				if attempt == 0 {
-					c.pool.noteFirstRun(false, standsFor)
-				}
-				return nil
-			}
-			if !isCode(err, CodeConflict) {
-				return err
-			}
-		}
+		conflict = err
 		if attempt == 0 {
 			c.pool.noteFirstRun(true, 1)
 		}
 	}
-	return c.Exclusive(ctx, work)
+	runs++
+	severalShards, err := c.exclusive(ctx, work)
+	if !severalShards {
+		return err
+	}
+	for ; runs < runsAcrossShards; runs++ {
+		conflicted, err := c.optimistic(ctx, work)
+		if !conflicted {
+			return err
+		}
+		conflict = err
+	}
+	return conflict
+}
+
+// optimistic runs work once beside the other writers and commits it.
+// conflicted is whether a commit made meanwhile changed something the
+// run was told: nothing of it took effect, and it can be run again.
+func (c *Client) optimistic(ctx context.Context, work func(tx *Transaction) error) (conflicted bool, err error) {
+	tx, err := c.beginLater(ctx, ast.TxnOptimistic)
+	if err != nil {
+		return false, err
+	}
+	if err := run(tx, work); err != nil {
+		conflicted := tx.Conflicted()
+		tx.abandon()
+		return conflicted, err
+	}
+	err = tx.Commit(ctx)
+	return isCode(err, CodeConflict), err
 }
 
 // run calls work, rolling the transaction back if work panics.
@@ -753,15 +835,25 @@ func run(tx *Transaction, work func(tx *Transaction) error) error {
 // only writer while it runs (see Begin). It becomes the writer with its
 // first statement, which is when it begins on the server.
 func (c *Client) Exclusive(ctx context.Context, work func(tx *Transaction) error) error {
+	_, err := c.exclusive(ctx, work)
+	return err
+}
+
+// exclusive is Exclusive. severalShards is whether the run failed where
+// the server refused it a second shard of a sharded database: nothing of
+// it took effect, and it can be run beside the other writers.
+func (c *Client) exclusive(ctx context.Context, work func(tx *Transaction) error) (severalShards bool, err error) {
 	tx, err := c.beginLater(ctx, ast.TxnExclusive)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := run(tx, work); err != nil {
+		severalShards := tx.spansShards()
 		tx.abandon()
-		return err
+		return severalShards, err
 	}
-	return tx.Commit(ctx)
+	err = tx.Commit(ctx)
+	return isCode(err, CodeSeveralShards), err
 }
 
 // Serial runs work, once, in a transaction that is the database's only
@@ -892,6 +984,23 @@ func (a *Admin) CreateDatabase(ctx context.Context, name, password string) error
 
 func (a *Admin) CreateDatabaseIfNotExists(ctx context.Context, name, password string) error {
 	return ok(a.client.call(ctx, createDatabaseRequest(name, password, true)))
+}
+
+// CreateShardedDatabase asks a server of a cluster to make a sharded
+// database: one database to whoever connects to it by its name, with its
+// tables split between shards, which the cluster spreads over its
+// servers. shards is how many: a power of two from 1 to 1024. Its tables
+// are made with Client.CreateShardedTable and
+// Client.CreateReferenceTable. A server that is not one of a cluster
+// refuses with CodeInvalidRequest.
+func (a *Admin) CreateShardedDatabase(ctx context.Context, name, password string, shards uint32) error {
+	return ok(a.client.call(ctx, createShardedRequest(name, password, shards, false)))
+}
+
+// CreateShardedDatabaseIfNotExists is CreateShardedDatabase unless a
+// database of that name exists, which is left as it is.
+func (a *Admin) CreateShardedDatabaseIfNotExists(ctx context.Context, name, password string, shards uint32) error {
+	return ok(a.client.call(ctx, createShardedRequest(name, password, shards, true)))
 }
 
 // DropDatabase removes a database and its files.

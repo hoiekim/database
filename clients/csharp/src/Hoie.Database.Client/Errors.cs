@@ -65,6 +65,21 @@ public enum ErrorCode : byte
     /// it must (<see cref="Batch.Expect"/>). Nothing of the batch took effect.
     /// </summary>
     Unmet = 24,
+    /// <summary>
+    /// A shard of a sharded database was sent a row whose shard key another
+    /// shard holds. Only a client that sends statements to the shards itself
+    /// is told so; this one sends every statement to the database, which
+    /// finds the shard.
+    /// </summary>
+    WrongShard = 25,
+    /// <summary>
+    /// A transaction that is the only writer was sent a statement for a
+    /// second shard of a sharded database, where it is on one. The statement
+    /// was not run. A transaction that runs beside the other writers may
+    /// span shards, and <see cref="Client.TransactionAsync{T}"/> goes back
+    /// to such runs by itself.
+    /// </summary>
+    SeveralShards = 26,
 }
 
 /// <summary>An error from the server, or from the connection to it.</summary>
@@ -95,7 +110,7 @@ public class DbException : Exception
     /// know reads as <see cref="ErrorCode.Internal"/>, as the server's own decoder has it.
     /// </summary>
     public static ErrorCode CodeFromWire(byte code) =>
-        code is >= (byte)ErrorCode.UniqueViolation and <= (byte)ErrorCode.Unmet ? (ErrorCode)code : ErrorCode.Internal;
+        code is >= (byte)ErrorCode.UniqueViolation and <= (byte)ErrorCode.SeveralShards ? (ErrorCode)code : ErrorCode.Internal;
 
     internal static DbException Lost(string what) =>
         new(ErrorCode.Connection, $"connection to the database lost: {what}");

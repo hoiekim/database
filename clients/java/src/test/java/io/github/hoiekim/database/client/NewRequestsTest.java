@@ -29,10 +29,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 /**
- * What protocol versions 3 to 10 added, without a server: the bytes of each
+ * What protocol versions 3 to 11 added, without a server: the bytes of each
  * new request as {@code docs/PROTOCOL.md} gives them, the settings that came
  * with them, and how a connection keeps prepared statements and begins a
  * transaction with its first statement, against a transport that answers
@@ -142,6 +143,54 @@ class NewRequestsTest {
         assertEquals("e8071217" + "0161", encoded(new Request(Codec.ADMIN, Codec.DETACH, "a")));
     }
 
+    /** The tables PROTOCOL.md's examples of version 11 make: {@code orders}, split by its first column, and {@code items}. */
+    static final TableDef ORDERS = new TableDef("orders").column(new ColumnDef("customer", Type.INT))
+            .column(new ColumnDef("n", Type.INT)).primaryKey(List.of("customer", "n"));
+    static final String ORDERS_HEX = "066f7264657273" + "02" + "08637573746f6d6572" + "02000000" + "016e" + "02000000"
+            + "02" + "08637573746f6d6572" + "016e" + "00000000";
+    static final TableDef ITEMS = new TableDef("items").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id"));
+    static final String ITEMS_HEX = "056974656d73" + "01" + "026964" + "02000000" + "01" + "026964" + "00000000";
+
+    @Test
+    void theRequestsOfAShardedDatabaseAreTheBytesTheProtocolGives() {
+        assertEquals("e807" + "12" + "18" + "0473686f70" + "027077" + "40" + "01",
+                encoded(new Request(Codec.ADMIN, Codec.CREATE_SHARDED, "shop", "pw", 64L, true)));
+        assertEquals("e807" + "17" + "02" + ORDERS_HEX + "01" + "00",
+                encoded(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, ORDERS.spec(), 1L, false)));
+        assertEquals("e807" + "17" + "02" + ITEMS_HEX + "00" + "01",
+                encoded(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, ITEMS.spec(), 0L, true)));
+    }
+
+    /** A payload after its {@code timeout_ms}: the request alone. */
+    static String request(Sent sent) {
+        Codec.Reader r = new Codec.Reader(sent.payload(), false);
+        r.varintBits();
+        return Describe.hex(Arrays.copyOfRange(sent.payload(), r.pos, sent.payload().length));
+    }
+
+    @Test
+    void theClientMakesAShardedDatabaseAndItsTablesWithThoseRequests() {
+        List<Sent> sent = new ArrayList<>();
+        try (Client db = scripted(sent, request -> frames(ok()))) {
+            db.admin().createShardedDatabaseIfNotExists("shop", "pw", 64);
+            db.admin().createShardedDatabase("shop", "pw", 1024);
+            db.createShardedTable(ORDERS, List.of("customer"));
+            db.createShardedTable(ORDERS, List.of("customer", "n"));
+            db.createReferenceTable(ITEMS);
+            assertEquals(List.of(
+                    "12" + "18" + "0473686f70" + "027077" + "40" + "01",
+                    "12" + "18" + "0473686f70" + "027077" + "8008" + "00",
+                    "17" + "02" + ORDERS_HEX + "01" + "00",
+                    "17" + "02" + ORDERS_HEX + "02" + "00",
+                    "17" + "02" + ITEMS_HEX + "00" + "00"), sent.stream().map(NewRequestsTest::request).toList());
+        }
+        // The error a shard answers is thrown with its code, and the connection is kept.
+        try (Client db = scripted(new ArrayList<>(), request -> frames(error(ErrorCode.WRONG_SHARD)))) {
+            assertEquals(ErrorCode.WRONG_SHARD, assertThrows(DbException.class, () -> db.createReferenceTable(ITEMS)).code());
+            assertEquals(1, db.pool.idle().size());
+        }
+    }
+
     // ------------------------------------------------- refused when built
 
     @Test
@@ -165,6 +214,35 @@ class NewRequestsTest {
         // A parameter's number read off the wire must fit 32 bits too.
         assertThrows(ProtocolError.class, () -> Codec.getExpr(new Codec.Reader(Describe.hex("1680808080" + "10"), false)));
         assertEquals(new Ast.Param(7), Codec.getExpr(new Codec.Reader(Describe.hex("1607"), false)));
+    }
+
+    @Test
+    void aShardKeyThatIsNotTheFirstColumnsOfThePrimaryKeyIsRefusedBeforeAnythingIsSent() {
+        List<Sent> sent = new ArrayList<>();
+        try (Client db = scripted(sent, request -> frames(ok()))) {
+            DbException second = assertThrows(DbException.class, () -> db.createShardedTable(ORDERS, List.of("n")));
+            assertEquals(ErrorCode.INVALID_REQUEST, second.code());
+            assertEquals("the shard key of table \"orders\" is the first columns of its primary key [\"customer\", \"n\"]: "
+                    + "not [\"n\"]", second.message());
+            DbException none = assertThrows(DbException.class, () -> db.createShardedTable(ORDERS, List.of()));
+            assertEquals(ErrorCode.INVALID_REQUEST, none.code());
+            assertEquals("the shard key of table \"orders\" is the first columns of its primary key [\"customer\", \"n\"]: "
+                    + "not []", none.message());
+            // Out of order, longer than the primary key, and right only where it begins.
+            for (List<String> key : List.of(List.of("n", "customer"), List.of("customer", "n", "n"), List.of("customer", "item"))) {
+                DbException refused = assertThrows(DbException.class, () -> db.createShardedTable(ORDERS, key), key.toString());
+                assertEquals(ErrorCode.INVALID_REQUEST, refused.code(), key.toString());
+            }
+            // A table without a primary key has no shard key to give.
+            DbException keyless = assertThrows(DbException.class,
+                    () -> db.createShardedTable(new TableDef("log").column(new ColumnDef("line", Type.TEXT)), List.of("line")));
+            assertEquals("the shard key of table \"log\" is the first columns of its primary key []: not [\"line\"]",
+                    keyless.message());
+            // A count of shards that its field cannot hold is refused when the request is written.
+            assertThrows(IllegalArgumentException.class, () -> db.admin().createShardedDatabase("shop", "pw", -1));
+            assertEquals(List.of(), sent, "nothing was sent");
+            assertEquals(1, db.pool.idle().size(), "and the connection is kept");
+        }
     }
 
     static String exprHex(Expr e) {
@@ -686,6 +764,115 @@ class NewRequestsTest {
                 return t.query(BY_KEY);
             })).code());
             assertEquals(List.of(TxnKind.OPTIMISTIC), kinds);
+        }
+    }
+
+    static final Supplier<Codec.Writer> ROWS = () -> rows(false);
+    static final Supplier<Codec.Writer> CONFLICT = () -> error(ErrorCode.CONFLICT);
+
+    /**
+     * A sharded database played by the test. A transaction that is the only
+     * writer is refused as one that came to a second shard: at its second
+     * statement, or with {@code atCommit} at its commit. Any other is
+     * answered its second statement with what {@code statement} gives, and
+     * its commit with what {@code commit} gives.
+     */
+    static Function<Sent, byte[]> sharded(boolean atCommit, Supplier<Codec.Writer> statement, Supplier<Codec.Writer> commit) {
+        TxnKind[] current = {null};
+        return request -> {
+            boolean alone = current[0] == TxnKind.EXCLUSIVE;
+            switch (request.kind()) {
+                case Codec.BEGIN_WITH:
+                    current[0] = begins(request);
+                    return frames(rows(false));
+                case Codec.QUERY:
+                    return frames(!alone ? statement.get() : atCommit ? rows(false) : error(ErrorCode.SEVERAL_SHARDS));
+                case Codec.COMMIT:
+                    return frames(alone ? error(ErrorCode.SEVERAL_SHARDS) : commit.get());
+                default:
+                    return frames(ok());
+            }
+        };
+    }
+
+    @Test
+    void workRefusedASecondShardAsTheOnlyWriterIsRunBesideTheOthersAgain() {
+        List<Sent> sent = new ArrayList<>();
+        List<TxnKind> kinds = new ArrayList<>();
+        Function<Transaction, Rows> work = t -> {
+            kinds.add(t.kind);
+            t.query(BY_KEY);
+            return t.query(BY_KEY);
+        };
+        TxnKind o = TxnKind.OPTIMISTIC;
+        TxnKind e = TxnKind.EXCLUSIVE;
+        Config config = new Config("", 0).withDatabase("shop");
+        Config atOnce = config.withOptimisticRuns(0);
+
+        // Every run beside the others conflicts, at its commit or at a
+        // statement: 24 runs in all, the one as the only writer among them,
+        // and then the last conflict.
+        for (Function<Sent, byte[]> conflicting : List.of(sharded(false, ROWS, CONFLICT), sharded(false, CONFLICT, ConnTest::ok))) {
+            kinds.clear();
+            try (Client db = Client.connect(config, () -> new Recorder(sent, conflicting))) {
+                assertEquals(ErrorCode.CONFLICT, assertThrows(DbException.class, () -> db.transaction(work)).code());
+                List<TxnKind> expected = new ArrayList<>(Collections.nCopies(24, o));
+                expected.set(2, e);
+                assertEquals(expected, kinds);
+                assertEquals(2, db.pool.conflicts.get(), "the first run's conflict is counted, and no other");
+                assertEquals(1, db.pool.idle().size());
+            }
+        }
+        // More runs beside the others than that, asked for and made before
+        // the work proved to be for several shards, leave none to make.
+        kinds.clear();
+        try (Client db = Client.connect(config.withOptimisticRuns(30), () -> new Recorder(sent, sharded(false, ROWS, CONFLICT)))) {
+            assertEquals(ErrorCode.CONFLICT, assertThrows(DbException.class, () -> db.transaction(work)).code());
+            List<TxnKind> expected = new ArrayList<>(Collections.nCopies(30, o));
+            expected.add(e);
+            assertEquals(expected, kinds);
+        }
+
+        // Refused at once, it is run beside the others and commits. The
+        // refusal is no conflict of a first run, and the commit no first
+        // run's either.
+        kinds.clear();
+        sent.clear();
+        try (Client db = Client.connect(atOnce, () -> new Recorder(sent, sharded(false, ROWS, ConnTest::ok)))) {
+            db.pool.noteFirstRun(true, 1);
+            assertEquals(0, db.transaction(work).size());
+            assertEquals(List.of(e, o), kinds);
+            assertEquals(List.of(Codec.BEGIN_WITH, Codec.QUERY, Codec.ROLLBACK, Codec.BEGIN_WITH, Codec.QUERY, Codec.COMMIT),
+                    sent.stream().map(Sent::kind).toList());
+            assertEquals(2, db.pool.conflicts.get());
+
+            // Whatever the work throws for it.
+            kinds.clear();
+            assertEquals(0, db.transaction(t -> {
+                try {
+                    return work.apply(t);
+                } catch (DbException refused) {
+                    throw new IllegalStateException(refused);
+                }
+            }).size());
+            assertEquals(List.of(e, o), kinds);
+
+            // A transaction asked to be the only writer is that or nothing.
+            kinds.clear();
+            assertEquals(ErrorCode.SEVERAL_SHARDS, assertThrows(DbException.class, () -> db.exclusive(work)).code());
+            assertEquals(List.of(e), kinds);
+        }
+        // Refused at its commit, the same.
+        kinds.clear();
+        try (Client db = Client.connect(atOnce, () -> new Recorder(sent, sharded(true, ROWS, ConnTest::ok)))) {
+            assertEquals(0, db.transaction(work).size());
+            assertEquals(List.of(e, o), kinds);
+        }
+        // An error that is not a conflict ends it there, as before the refusal.
+        kinds.clear();
+        try (Client db = Client.connect(atOnce, () -> new Recorder(sent, sharded(false, ROWS, () -> error(ErrorCode.IO))))) {
+            assertEquals(ErrorCode.IO, assertThrows(DbException.class, () -> db.transaction(work)).code());
+            assertEquals(List.of(e, o), kinds);
         }
     }
 

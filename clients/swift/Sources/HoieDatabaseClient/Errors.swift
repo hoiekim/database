@@ -60,6 +60,18 @@ public enum ErrorCode: UInt8, CaseIterable {
     /// A statement of a batch did not affect as many rows as
     /// `Batch.expect` said it must: nothing of the batch took effect.
     case unmet = 24
+    /// A shard of a sharded database was sent a row whose shard key
+    /// another shard holds. Nothing was written. Only a statement sent
+    /// to a shard by the shard's own name is answered so: one sent to
+    /// the database, as this client sends them, is taken to its shard
+    /// by the server.
+    case wrongShard = 25
+    /// A transaction that is its shard's only writer (`begin`,
+    /// `exclusive`) was sent a statement for a second shard of a sharded
+    /// database. The statement was not run: end the transaction, and run
+    /// it as an optimistic one, which may span shards. `transaction`
+    /// does so by itself.
+    case severalShards = 26
 
     /// The code a number on the wire stands for. One this version does not
     /// know reads as `.internal`, as the server's own decoder has it.

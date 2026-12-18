@@ -85,16 +85,20 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, tls: Optional[str] = None, archive: bool = False, socket: bool = False, certificate: str = "server") -> None:
+    def __init__(self, tls: Optional[str] = None, archive: bool = False, socket: bool = False, certificate: str = "server", cluster: bool = False) -> None:
         """With ``tls``, ``"required"`` or ``"optional"``, the server
         serves TLS with the fixtures' certificate named ``certificate``
         (its ``.pem`` and ``.key``), and connections in the clear only
         where TLS is optional. With ``archive``, it keeps its
         log in an archive beside its data (``DATABASE_ARCHIVE``); with
         ``socket``, it listens on a Unix domain socket there as well
-        (``DATABASE_SOCKET``), whose path is then ``self.socket``."""
+        (``DATABASE_SOCKET``), whose path is then ``self.socket``. With
+        ``cluster``, it is the one server of a cluster, whose catalog is
+        beside its data too (``DATABASE_CLUSTER``, and ``DATABASE_NODE``
+        for its own address), and it has the archive a cluster needs."""
         self.tls = tls
-        self.archive = archive
+        self.archive = archive or cluster
+        self.cluster = cluster
         self.certificate = certificate
         path = binary()
         if path is None:
@@ -112,6 +116,8 @@ class Server:
             environment.pop(variable, None)
         if self.archive:
             environment.update(DATABASE_ARCHIVE=os.path.join(self.dir, "archive"))
+        if self.cluster:
+            environment.update(DATABASE_CLUSTER=os.path.join(self.dir, "cluster"), DATABASE_NODE=f"127.0.0.1:{self.port}")
         if self.socket is not None:
             environment.update(DATABASE_SOCKET=self.socket)
         if self.tls:

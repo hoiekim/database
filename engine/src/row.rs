@@ -94,7 +94,7 @@ fn count_at(raw: &[u8], mut pos: usize) -> Option<(usize, usize)> {
 /// not a column, or runs past the row. Every read of a row begins by
 /// finding its columns, so this is done on the bytes where they lie,
 /// with no reader between.
-fn skip(raw: &[u8], pos: usize) -> Option<usize> {
+pub(crate) fn skip(raw: &[u8], pos: usize) -> Option<usize> {
     let after = pos + 1;
     let end = match *raw.get(pos)? {
         codec::TAG_NULL | codec::TAG_FALSE | codec::TAG_TRUE => after,

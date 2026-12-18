@@ -612,6 +612,15 @@ waits, and an administrator who will not wait says so by name
 (`attach --force`). What a synchronous standby buys Postgres here is
 that nobody has to choose.
 
+**The parts of a sharded database are where it is closed.** In a
+cluster of three servers or more, each shard's log is kept on three of
+them, and a commit is answered once it is on the disks of two
+(`OPERATIONS.md`, "Its log on three servers"; `DESIGN.md`, "Copies of
+a log"). There the answer to line 15 is the one a Postgres with a
+synchronous standby gives, with the decision in it made as Postgres
+makes it: a commit waits for a second server for as long as it takes.
+A database that is not sharded is as this section says.
+
 Smaller things this comparison found and did not change:
 
 - **The password file is not checked.** `ACCESS` holds each database's

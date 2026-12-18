@@ -15,7 +15,7 @@ include = ["/src", "/LICENSE"]
 # go from this server with its history left open in the archive. Off
 # unless asked for, so that a server on its own is the code it was.
 [features]
-cluster = []
+cluster = ["database-protocol/cluster"]
 
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.9" }

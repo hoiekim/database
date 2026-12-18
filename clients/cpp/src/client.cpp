@@ -416,10 +416,14 @@ struct Transaction::State {
     /// statement takes the begin along.
     std::optional<rq::Begin> pending;
     std::atomic<bool> conflicted{false};
+    std::atomic<bool> several_shards{false};
 
     void note(const DbError& e) noexcept {
         if (e.code() == ErrorCode::Conflict) {
             conflicted = true;
+        }
+        if (e.code() == ErrorCode::SeveralShards) {
+            several_shards = true;
         }
     }
 };
@@ -528,6 +532,10 @@ bool Transaction::ended() const noexcept {
 
 bool Transaction::conflicted() const noexcept {
     return state_ && state_->conflicted;
+}
+
+bool Transaction::came_to_several_shards() const noexcept {
+    return state_ && state_->several_shards;
 }
 
 void Transaction::commit() {
@@ -639,6 +647,34 @@ void Client::ping() {
 
 void Client::close() {
     pool_->clear();
+}
+
+namespace {
+
+/// Names as a refusal lists them: `["customer", "n"]`.
+std::string listed(const std::vector<std::string>& names) {
+    std::string out = "[";
+    for (const std::string& name : names) {
+        if (out.size() > 1) out += ", ";
+        out += detail::quoted(name);
+    }
+    out += ']';
+    return out;
+}
+
+}  // namespace
+
+void Client::create_sharded_table(const TableDef& table, const std::vector<std::string>& key) {
+    const ast::TableSpec& spec = table.spec();
+    if (key.empty() || key.size() > spec.primary_key.size() || !std::equal(key.begin(), key.end(), spec.primary_key.begin())) {
+        throw DbError(ErrorCode::InvalidRequest, "the shard key of table " + detail::quoted(spec.name) + " is the first columns of its primary key " +
+                                                     listed(spec.primary_key) + ": not " + listed(key));
+    }
+    ok(call(rq::Shard{{spec, static_cast<std::uint32_t>(key.size()), false}}));
+}
+
+void Client::create_reference_table(const TableDef& table) {
+    ok(call(rq::Shard{{table.spec(), 0, false}}));
 }
 
 Transaction Client::begin_kind(TxnKind kind) {
@@ -889,6 +925,14 @@ void Admin::attach(std::string_view name, bool force) {
 
 void Admin::detach(std::string_view name) {
     ok(call({rq::Detach{std::string(name)}}));
+}
+
+void Admin::create_sharded_database(std::string_view name, std::string_view password, std::uint32_t shards) {
+    ok(call({rq::CreateSharded{std::string(name), std::string(password), shards, false}}));
+}
+
+void Admin::create_sharded_database_if_not_exists(std::string_view name, std::string_view password, std::uint32_t shards) {
+    ok(call({rq::CreateSharded{std::string(name), std::string(password), shards, true}}));
 }
 
 // -------------------------------------------------------------------- held

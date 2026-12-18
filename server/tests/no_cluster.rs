@@ -19,7 +19,7 @@ async fn a_server_built_without_cluster_is_not_one_of_several() {
     let shared = TempDir::new();
     let mut config = hoie_database::ServerConfig::new(dir.path(), ADMIN_PASSWORD);
     config.archive = Some(shared.path().join("archive"));
-    config.cluster = Some(hoie_database::ClusterConfig { dir: shared.path().join("cluster"), node: "127.0.0.1:1".into(), idle: Duration::ZERO, warm: 0 });
+    config.cluster = Some(hoie_database::ClusterConfig { idle: Duration::ZERO, warm: 0, ..hoie_database::ClusterConfig::new(shared.path().join("cluster"), "127.0.0.1:1") });
     let refused = hoie_database::Server::start(config).await.err().expect("it does not start").to_string();
     assert!(refused.contains("built without `cluster`") && refused.contains("--features cluster"), "{refused}");
     assert!(!shared.path().join("cluster").exists(), "nothing of a cluster was made");

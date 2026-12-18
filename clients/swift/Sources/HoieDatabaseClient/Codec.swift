@@ -10,7 +10,7 @@
 import Foundation
 
 /// The version of the protocol this client speaks.
-public let protocolVersion: UInt32 = 10
+public let protocolVersion: UInt32 = 11
 /// The largest frame either side accepts.
 public let maxFrame: Int = 256 * 1024 * 1024
 /// How deep expressions, queries, lists and list types may nest.
@@ -1186,6 +1186,7 @@ let kPrepared: UInt8 = 19
 let kBeginWith: UInt8 = 20
 let kBatch: UInt8 = 21
 let kExplain: UInt8 = 22
+let kShard: UInt8 = 23
 
 private func putDdl(_ w: Writer, _ d: DdlRequest) throws {
     switch d {
@@ -1303,6 +1304,22 @@ private func putAdmin(_ w: Writer, _ a: AdminRequest) {
     case .detach(let name):
         w.u8(23)
         w.text(name)
+    case .createSharded(let name, let password, let shards, let ifNotExists):
+        w.u8(24)
+        w.text(name)
+        w.text(password)
+        w.varint(UInt64(shards))
+        w.flag(ifNotExists)
+    }
+}
+
+private func putShard(_ w: Writer, _ s: ShardRequest) throws {
+    switch s {
+    case .createTable(let table, let key, let ifNotExists):
+        w.u8(2)
+        try putTable(w, table)
+        w.varint(UInt64(key))
+        w.flag(ifNotExists)
     }
 }
 
@@ -1421,6 +1438,9 @@ private func putRequest(_ w: Writer, _ request: Request) throws {
     case .explain(let statement):
         w.u8(kExplain)
         try putRequest(w, statement)
+    case .shard(let s):
+        w.u8(kShard)
+        try putShard(w, s)
     }
 }
 

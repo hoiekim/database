@@ -140,7 +140,7 @@ Hello: version u32, database str, password str, client str
 
 - `version` is the protocol version the client speaks: the newest one
   whose messages it implements, both those it sends and those it reads
-  (see "Versions"). A server answers versions 2 to 10.
+  (see "Versions"). A server answers versions 2 to 11.
 - `database` is the database to use. It may be empty, with the
   administrator's password, for a connection that only administers. It
   may name a role of the database after a `/`: `shop/reader` (see
@@ -155,12 +155,16 @@ Hello: version u32, database str, password str, client str
 The server answers with a `Hello` response, and the connection is open:
 
 ```text
-Hello: version u32, server str        the server's own version, 10, whatever the client said;
+Hello: version u32, server str        the server's own version, 11, whatever the client said;
                                       and its name: "database 0.1.0"
 ```
 
+The name ends in ` (sharded)` when the database greeted is a sharded
+one (see "A sharded database"): `database 0.1.0 (sharded)`. A client
+that does nothing with that has the database as any other.
+
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 10
+`ProtocolMismatch` if the client's version is below 2 or above 11
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), or if the greeting came
 in the clear to a server that requires TLS (see "TLS"), `InvalidRequest`
@@ -201,6 +205,7 @@ tag        u8         which request
 | 20 | BeginWith | `kind u8, lock_wait_ms varint, statement Request` | What the statement answers. From version 3; see "Beginning with a statement" |
 | 21 | Batch | `items list(BatchItem)`, where `BatchItem` is `statement Request, expect opt(varint)` | One result per statement, or one `Error`. From version 3; see "Batches" |
 | 22 | Explain | `statement Request` | `Rows`: one row of four ints and, to a client of version 7 or later, a text. From version 4; see "Explain" |
+| 23 | Shard | what a sharded database or one of its shards is asked, below | By what is asked. From version 11, of a server built with its `cluster` feature; see "A sharded database" |
 
 In tags 19 to 22, a field of type `Request` is a request as this table
 gives it, without a `timeout_ms` of its own: its `u8` tag, then its
@@ -514,6 +519,8 @@ errors the name of what was broken and its table.
 | 22 | Conflict | An optimistic transaction was told something that a commit made beside it has since changed. Nothing of it took effect |
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
+| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds: the sender's shard map is older than the shard's. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
 what the Rust decoder does: a newer server's new code is then an error
@@ -1002,6 +1009,7 @@ database's own password is answered `AccessDenied`.
 | 21 | Hold | `name str` | `Ok`. From version 9 (see "Holding a database") |
 | 22 | Attach | `name str, force bool` | `Ok`. From version 9 (see "A cluster") |
 | 23 | Detach | `name str` | `Ok`. From version 9 |
+| 24 | CreateSharded | `name str, password str, shards varint, if_not_exists bool` | `Ok`. From version 11 (see "A cluster") |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1056,6 +1064,23 @@ restarts holds nothing, and its connections are gone too.
   files are removed. `Ok` once the cluster's record says no server
   has it. `NotFound` if the server does not have it. Connections to
   it are answered `Unavailable` from then on.
+
+`CreateSharded` makes a sharded database (`SCALING.md`): `shards`
+shards, a power of two from 1 to 1024, each a database of the cluster
+named `<name>--<n>` for `n` from 0, and the order its transactions
+across shards go through, `<name>--order`, each with the database's
+password. Each is given to a server when it is first asked for, so the
+shards are spread over the servers. Two dashes are no name a client can
+give, so `CreateDatabase` refuses such a name with `InvalidRequest`, and
+`ListDatabases` lists a sharded database once, by its own name. A
+connection to a shard or to the order is one to a database as any
+other. A greeting for the sharded database's own name is answered by
+whichever server it reaches: see "A sharded database". `DropDatabase`
+of it drops every shard and the order, and `SetPassword` gives each the
+password, wherever they are. `AlreadyExists` if the name is taken and
+not `if_not_exists`; `InvalidRequest` for a count of shards that is not
+a power of two from 1 to 1024, and from a server that is not one of a
+cluster.
 
 A cluster needs nothing else of the protocol. A greeting for a
 database that the server asked does not have, and that the cluster's
@@ -1203,6 +1228,298 @@ leaves the server as it was. Connections
 to a database that was replaced are answered `Unavailable` from then
 on, as after a restore of a dump.
 
+## A sharded database
+
+A sharded database (`SCALING.md`) is one database to whoever connects
+to it by its name: every server of its cluster answers for it, the
+router sends a connection for it to any of them, and the requests above
+mean on it what they mean on any database, with the differences listed
+here. All of it is from version 11, of servers built with their
+`cluster` feature.
+
+**What the connection is told.** The server's name in its answer to the
+greeting ends in ` (sharded)`. Nothing else differs, and a client that
+does nothing with it is answered through that server for everything.
+
+**Tables say how they are split.** `Ddl::CreateTable` is refused
+(`InvalidRequest`): a table is made with `Shard::CreateTable`, which
+gives the number of leading columns of its primary key that are its
+**shard key**, or 0 for a **reference table**, copied whole into every
+shard. The other schema changes are the same requests. A table of a
+sharded database is refused (`InvalidRequest`) if it is volatile, if a
+column of its shard key is `auto_increment` or of another type than
+bool, int, text, bytes, uuid, timestamp or date, if it is a reference
+table with an `auto_increment` column, if one of its unique indexes
+does not begin with its shard key, or if one of its foreign keys points
+at a table that is neither a reference table nor split by a key of the
+same types that the foreign key's columns begin with.
+
+**Statements.** A statement that names the shard key of its rows runs
+on their shard: a query, update or delete whose primary-key ranges (or
+ranges of an index that begins with the shard key) each fix every column
+of the shard key to one value, written out or given as a parameter, and
+an insert whose rows each give the shard key so. A query that names no
+shard key is run on every shard and the rows are put together; its
+`order_by`, `distinct`, `limit` and `offset` are then applied to all of
+them. One that is ordered, joins, and does not name the columns it
+selects is refused (`InvalidRequest`). A query with aggregates or
+`group_by` is asked of each shard for its groups and what each
+aggregate came to there, an average as its sum and its count, and
+answered from all of them: counts and sums added, the least and the
+greatest taken, lists joined in the order of the shards, and `having`,
+`order_by`, `offset`, `limit` and the total applied to the groups
+together. An aggregate over `distinct` values is refused
+(`InvalidRequest`) where the query reads several shards. An update or delete that names no shard
+key, an insert whose rows fall in several shards, a batch whose
+statements do, and every write to a reference table happen on all the
+shards they touch or on none.
+
+A query inside a statement (a join, or a query in an expression) reads
+a reference table, or the shard the statement runs on. For a statement
+that runs on several shards, that means a table split by a key of the
+same types, read at the shard key of the statement's own row: a join on
+the shard key. Anything else would read another shard's rows, and is
+refused (`InvalidRequest`).
+
+**Transactions.** `Begin`, `BeginWith`, `Commit`, `Rollback` and the
+three requests about savepoints are answered as on any database. An
+optimistic or reading transaction may come to several shards, and an
+optimistic one commits on all of them or on none; an exclusive one
+(kind 1) is on one shard, and a statement of it for a second is refused
+(`SeveralShards`): a client that fell back to an exclusive transaction
+after conflicts then runs the transaction again as an optimistic one. Inside a transaction each statement names its shard
+key or reads only reference tables: any other is `InvalidRequest`. A
+reading transaction reads each shard as it was when the transaction
+first came to it. `Lock` and `Unlock` are refused (`InvalidRequest`).
+
+**Administration.** `Checkpoint`, `Check` and `Stats` are asked of
+every shard and of the order, and the reports follow one another. The
+requests about roles change the roles on every shard or on none. Every
+other admin request is `InvalidRequest` on such a connection.
+
+### The request `Shard`
+
+Tag 23, then a `u8` that says what is asked:
+
+| Tag | Asked | Fields | Of | Answer |
+|---:|---|---|---|---|
+| 1 | Map | | the database, or a shard | `Text`: the shard map, below. A shard answers with its own line of it |
+| 2 | CreateTable | `def TableDef, key varint, if_not_exists bool` | the database | `Ok`. `key` is the number of leading primary-key columns that are the shard key, 0 for a reference table |
+| 3 | Run | `position varint, prev varint, settled varint, time zigzag, role str, part bytes` | a shard, by a server | `Chunk`: the shard's word, below |
+| 4 | Decide | `position varint, commit bool` | a shard, by a server | `Ok` |
+| 5 | As | `role str, request Request` | a shard, by a server | What `request` answers |
+| 6 | Begin | `at opt(zigzag)` | a shard | `Time`: what `now()` reads in the transaction |
+| 7 | Seal | | a shard, in a transaction begun by 6 | `Chunk`: a ticket of 16 bytes |
+| 8 | Commit | `parts list(shard varint, ticket bytes)` | the database | `Ok`, or the error that kept it from committing; either way the transaction has ended |
+| 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
+
+`opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
+5 and 9 are answered only on a connection that greeted with the
+administrator's password: they are what the servers of a cluster ask one
+another (see "Between the servers of a cluster"). A request asked of
+the wrong one of a database and a shard is `InvalidRequest`.
+
+### The shard map
+
+The answer to `Map` is lines of text, each ended by a line feed:
+
+```text
+map <version>                       one more with each change of the tables' keys or of the shards
+shards <bits>,<bits>,...            one number for each shard, in the order of the shards' numbers
+table <key> <name>                  one line for each table: the number of columns of its shard key
+                                    (0: a reference table), and its name's bytes in hexadecimal
+```
+
+`shop` of four shards with `orders` split by one column and the
+reference table `items`:
+
+```text
+map 3
+shards 2,2,2,2
+table 1 6f7264657273
+table 0 6974656d73
+```
+
+A reader ignores a line whose first word it does not know. Shard `n`
+holds the shard keys whose hash agrees with `n` in its low `bits` bits;
+the shards together hold every hash once.
+
+A connection of a role is given a `table` line for each table the
+role holds a right on, which are the tables `Describe` gives it, and
+for no other: the map does not tell a role the name of a table it may
+do nothing with.
+
+**The hash of a shard key** is worked out alike by the servers and by
+every client that sends statements to shards. The key's values, in the
+order of the key's columns, are written one after another as values are
+written on the wire (see "Values"), each in the type of its column.
+Over those bytes:
+
+```text
+h = 0x811c9dc5
+for each byte b:   h = (h xor b) * 0x01000193          FNV-1a, 32 bits
+h = h xor (h >> 16);  h = h * 0x85ebca6b
+h = h xor (h >> 13);  h = h * 0xc2b2ae35
+h = h xor (h >> 16)                                    all arithmetic modulo 2^32
+```
+
+| Key | Hash |
+|---|---|
+| `Int(1)` | `0xff5386ce` |
+| `Int(2)` | `0x6258b25d` |
+| `Text("ann")` | `0xa23f0cc3` |
+| `Int(1), Text("ann")` | `0x1bbe63a2` |
+| no values | `0xab3e7c0b` |
+
+So of four shards with 2 bits each, the key `Int(1)` is in shard 2
+(`0xce` ends in `10`) and `Int(2)` in shard 1.
+
+### A client that sends statements to the shards
+
+A client may do nothing with any of this. One that wants a statement on
+one shard to cost what it costs on any database reads the map once
+(`Map`, and `Describe` for the tables' columns and indexes) and then:
+
+- connects to shard `n` of `shop` as to the database `shop--<n>`, with
+  the same password, or as the same role;
+- sends a statement that is for one shard by the rule under
+  "Statements" to that shard, a statement that reads only reference
+  tables to any shard, and everything else to the database itself;
+- sends a batch whose statements are all for one shard to that shard;
+- on `WrongShard`, reads the map again and sends the statement to the
+  database itself, which runs it by the map as it is now.
+
+A value given for a column of the shard key counts only if it is of the
+column's own type: `Int(1)` for an int column, never `Float(1.0)` or
+`Text("1")`, which the server may store as the same value and which
+hash otherwise. A statement that gives another is sent to the database
+itself.
+
+**A transaction** is begun on each shard a statement of it comes to:
+
+1. On the first shard: `Shard::Begin` with no `at` for an optimistic
+   transaction, and its answer is the time `now()` reads in it; `Begin`
+   for a reading or an exclusive one.
+2. On each further shard: `Shard::Begin` with `at` set to that time, so
+   that the clock reads the same on every shard; or `Begin`, for a
+   reading one. An exclusive transaction has one shard.
+3. To commit a transaction that came to one shard: `Commit` there.
+4. To commit an optimistic one that came to several: `Shard::Seal` on
+   each, which ends the transaction there without committing it and
+   answers a ticket; then `Shard::Commit` with every shard's number and
+   ticket, to the database itself. Its answer is the transaction's:
+   `Ok`, committed on every shard, or an error (`Conflict` when what it
+   was told has changed since), committed on none.
+5. To roll back: `Rollback` on each shard.
+
+A ticket is kept for 60 seconds. `Shard::Commit` with one that is gone
+is answered `Conflict`.
+
+### Between the servers of a cluster
+
+A write that touches several shards is an **entry** of the database's
+order (`SCALING.md`, section 5): a row of the table `entries` of the
+database `<name>--order`, whose `body` is a `varint` count of parts and
+for each a `u32` shard number and the part as `bytes`. `Run` carries
+one part to its shard with the entry's `position` (its row's number),
+the position `prev` of the entry before it that touched this shard (0:
+none), a position `settled` up to which every entry has its outcome on
+every shard, the entry's `time` in microseconds, and the `role` it runs
+as (empty: the database's owner). A part is a `u8` tag and:
+
+| Tag | Part | Fields |
+|---:|---|---|
+| 1 | Statements | `list(n varint, statement bytes, expect opt(varint), flags u8)`: the statement's place in the client's batch, the statement as a request with `timeout_ms` 0, the rows it must affect, and flags (bit 0: `expect` is met by the rows of all shards together; bit 1: what it makes at random is made from the entry's position, the same on every shard) |
+| 2 | Tables | `ddl bytes, key opt(varint), map varint`: a `Ddl` request, the shard key of a table it makes, and the map's version from then on |
+| 3 | Roles | a `u8` and: 1 `name str, secret bytes, if_not_exists bool`; 2 `name str, if_exists bool`; 3 `name str, secret bytes`; 4 grant and 5 revoke `role str, table opt(str), rights u8` |
+| 4 | Sealed | `ticket bytes`: the requests a transaction left on this shard by `Seal` |
+
+The shard's **word**, the answer to `Run`, is a `u8` tag and:
+
+| Tag | Word | Fields | Meaning |
+|---:|---|---|---|
+| 0 | No | `step varint, error bytes` | The part cannot commit here: the statement at `step` was refused with this `Error` response |
+| 1 | Yes | `list(list(bytes))` | It can, and the shard has set aside what it touched: for each statement, its answers as responses |
+| 2 | Committed | | The entry has committed here already |
+| 3 | Aborted | | It was undone here already |
+| 4 | Behind | `ran varint` | The shard has not run the entry at `prev`: it has run up to `ran` |
+| 5 | Settled | | The entry is at or before a position the shard was told is settled, and it keeps no record of it |
+
+`Decide` gives a shard the outcome of an entry it answered `Yes` to. A
+secret is what a server keeps of a role's password, never the password.
+These bytes are read only by servers, which are all of one release
+while a cluster has sharded databases (`OPERATIONS.md`, "A cluster").
+
+### Copies of a log
+
+A database whose record names followers has its log kept on those
+servers too (`SCALING.md`, section 4; `OPERATIONS.md`, "When a server
+dies"). `Follow` is what the servers ask one another about such a copy:
+of the copy of the log of the database `name`, as it is stored, in the
+history `history`, by a server that is the database's primary in `term`
+or would be. `ask` is a `u8` tag and:
+
+| Tag | Ask | Fields | Asked by | What the server asked does |
+|---:|---|---|---|---|
+| 1 | Lead | | the primary | Notes that the primary is there |
+| 2 | Append | `generation varint, offset varint, bytes bytes` | the primary | Writes `bytes` at `offset` of its copy of log file `generation`, and syncs it, if `offset` is where its copy of that file ends, or is 0: a file sent from its beginning replaces the copy's file of that number and every later one |
+| 3 | Promise | | a server that would be the primary in `term` | Promises to take nothing more from a primary of an earlier term, and keeps the promise on its disk; only if `term` is higher than any it has promised, the log it holds is of `history`, and it has not heard from the primary for half of the time after which a follower asks |
+| 4 | Fetch | `generation varint, offset varint, most varint` | the same | Nothing; it answers with bytes |
+| 5 | Forget | `generation varint` | the primary | Removes its copies of the log files before `generation` |
+
+To 1, 2, 3 and 5 the answer is a `Chunk` that holds where the copy
+stands after the request:
+
+```text
+promised varint       the highest term it has promised, or taken a request of
+history str           the history whose log it holds; empty: none
+generation varint     the newest log file it holds of it, 0: none
+offset varint         how many bytes of that file
+```
+
+A primary reads from it whether its bytes were taken (the copy ends
+where they end) and, from `promised`, whether another server has been
+promised a later term. A copy that has promised a term later than
+`term` does nothing for `Lead`, `Append` or `Forget` but answer. A
+request of `Lead`, `Append` or `Forget` in a history other than the one
+the copy holds removes what the copy holds first: it is from then on a
+copy of that history's log. To `Fetch` the answer is a `Chunk` of up to
+`most` bytes of the copy's file `generation` from `offset` on, none if
+the file ends there, and an `Io` error if it holds no such file; it
+changes nothing and is answered in any term.
+
+A server that is taking the database up answers `Promise` with an
+`Unavailable` error and promises nothing: the database's record gives
+it the database, or is about to, and it is at work on it
+(`SCALING.md`, section 4, "Between step 3 and step 4"). A server that
+would take the database over and is told so asks no further. It
+answers the other four as any copy.
+
+A server that is the database's primary answers `Promise` and `Fetch`
+about its own log, in the history it writes. It promises only a term
+later than its own, and only if no follower has answered it for half
+of the time after which a follower asks: while one does, the database
+is served, and whoever asks has only lost its own way to the primary.
+Having promised, it commits nothing more until the database's record
+gives it a term after the promise. `Fetch` reads its log as far as it
+is synced. Asked in another history, it promises nothing and says
+which history it writes.
+
+```text
+e8 07 17 09                                        Follow
+   07 73 68 6f 70 2d 2d 30                           name: "shop--0"
+   03                                                term 3
+   01 68                                             history: "h"
+   02 07 80 20 03 01 02 03                           Append: file 7, at 4096, three bytes
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 03 01 68 01    Lead
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 04 01 68 03    Promise, of term 4
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 04 01 68 04 07 00 80 80 40
+                                                   Fetch: file 7 from its start, 1,048,576 bytes at most
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 03 01 68 05 09 Forget: the files before 9
+
+03 01 68 07 83 20                                  the answer's bytes: promised 3, "h", file 7, 4099 bytes
+```
+
 ## Broken connections
 
 A connection is **broken** from the moment a request is sent until the
@@ -1264,9 +1581,10 @@ takes nothing away:
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
 | 10 | The index kind `Summary` (2) (see "Definitions") |
+| 11 | The admin request `CreateSharded` (24) and the request `Shard` (23), with what it carries (see "A sharded database") |
 
-**What the server does today.** It speaks versions 2 to 10. It answers a
-`Hello` that names a version in that range with its own, 10, and refuses
+**What the server does today.** It speaks versions 2 to 11. It answers a
+`Hello` that names a version in that range with its own, 11, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
 the client greeted with, with three differences: to a client that greeted
@@ -1285,7 +1603,8 @@ those after it:
   reads `keep_start` at least 5, one that sends the requests about
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
   `Archive` or `Recover` 8, one that sends `Hold`, `Attach` or
-  `Detach` 9, and one that reads a summary index's definition 10.
+  `Detach` 9, one that reads a summary index's definition 10, and one
+  that sends `CreateSharded` or `Shard` 11.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1336,6 +1655,24 @@ and answers each `InvalidRequest`, saying so. What such a client may now
 be told is not new to it: `Unavailable`, which every version has, for a
 write to a database that is being moved.
 
+**Version 10** changes one thing a client reads: an `IndexDef` may be of
+kind 2, `Summary`. A server describes its tables to a client that said
+less than 10 without their summary indexes, so such a client never
+meets the tag; it can still read a summary index by naming it in a
+query, which is a query of version 2. The server takes a summary index
+in `CreateTable` or `CreateIndex` from a client of any version.
+
+**Version 11** adds one admin request, `CreateSharded`, one request,
+`Shard`, and two error codes, `WrongShard` and `SeveralShards`, and
+changes nothing a client of an earlier version sends or reads. Such a
+client reads either code as `Internal`. A server built without its
+`cluster` feature answers both requests `InvalidRequest`. A client of
+any version may connect to a sharded database by its name and has it
+as one database, through whichever server answers; and to a shard or
+to an order by its name, which is a database's like any other. Only a
+client that sends statements to the shards itself is ever told
+`WrongShard`.
+
 **What a client does with what it does not know:**
 
 - an error code: `Internal`, as above;
@@ -1343,13 +1680,6 @@ write to a database that is being moved.
   broken (see "Broken connections"). A server sends a client nothing
   that the client's version does not have, so this is damage, not
   novelty.
-
-**Version 10** changes one thing a client reads: an `IndexDef` may be of
-kind 2, `Summary`. A server describes its tables to a client that said
-less than 10 without their summary indexes, so such a client never
-meets the tag; it can still read a summary index by naming it in a
-query, which is a query of version 2. The server takes a summary index
-in `CreateTable` or `CreateIndex` from a client of any version.
 
 ## The golden vectors
 
@@ -1377,7 +1707,7 @@ be written. The vectors cover every request and response of version 2, every kin
 of value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, every error code, a column's
 `keep_start` (version 5) and summary indexes (version 10), all at
-version 10, the version the clients in `clients/` speak. One greeting,
+version 11, the version the clients in `clients/` speak. One greeting,
 `request.hello.version_2`, is of version 2: every other message of the
 file is the same bytes in that version, but for `keep_start` and summary
 indexes, which a server never describes to such a client. The requests
@@ -1385,7 +1715,8 @@ versions 3 to 9 added, and `Whole`, have no vectors. "Requests of
 versions 3 and 4, byte by byte" below gives an example of each request
 of those versions and of what version 7 added, and "A request of version
 6, byte by byte" one of version 6's. Version 8's three admin requests
-have no example.
+have no example. Version 11's requests have theirs under "Requests of
+version 11, byte by byte" and "Copies of a log".
 
 A client's tests should at least:
 
@@ -1627,4 +1958,74 @@ e8 07                 timeout_ms: 1000
 01 63                     name: "c"
 14 00 00 00 00            Expr Agg: count, not distinct, no argument, no filter
 00                    if_not_exists: false
+```
+
+## Requests of version 11, byte by byte
+
+A database named `shop` of 64 shards, made unless it exists:
+
+```text
+e8 07           timeout_ms: 1000
+12              Admin
+18              CreateSharded
+04 73 68 6f 70  name: "shop"
+02 70 77        password: "pw"
+40              shards: 64
+01              if_not_exists: true
+```
+
+The table `orders`, of two int columns that are its primary key, split
+by the first of them:
+`TableDef::new("orders").column(ColumnDef::new("customer", Type::Int)).column(ColumnDef::new("n", Type::Int)).primary_key(["customer", "n"])`.
+
+```text
+e8 07                          timeout_ms: 1000
+17                             Shard
+02                             CreateTable
+06 6f 72 64 65 72 73             name: "orders"
+02                               columns: two
+08 63 75 73 74 6f 6d 65 72         "customer"
+02 00 00 00                        Int, not nullable, no default, flags 0
+01 6e                              "n"
+02 00 00 00                        Int, not nullable, no default, flags 0
+02                               primary key: two columns
+08 63 75 73 74 6f 6d 65 72         "customer"
+01 6e                              "n"
+00 00 00 00                      no indexes, foreign keys or checks; not volatile
+01                             key: the first column of the primary key
+00                             if_not_exists: false
+```
+
+The reference table `items`, of one int column `id` that is its
+primary key, made unless it exists:
+
+```text
+e8 07 17 02
+05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00    the table
+00                             key: none, a reference table
+01                             if_not_exists: true
+```
+
+The others a client sends:
+
+```text
+e8 07 17 01                                        Map
+e8 07 17 06 00                                     Begin, the transaction's first shard
+e8 07 17 06 01 80 80 f2 81 83 89 85 06             Begin at 1,700,000,000,000,000
+e8 07 17 07                                        Seal
+e8 07 17 08 02                                     Commit, of two parts:
+   00 10 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10     shard 0, its ticket of 16 bytes
+   03 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f 20     shard 3, its ticket
+```
+
+And those a server sends a shard:
+
+```text
+e8 07 17 03                                        Run
+   07 05 03                                          position 7, prev 5, settled 3
+   80 80 f2 81 83 89 85 06                           time
+   06 72 65 61 64 65 72                              role: "reader"
+   03 01 02 03                                       part: three bytes
+e8 07 17 04 07 01                                  Decide: the entry at 7 commits
+e8 07 17 05 06 72 65 61 64 65 72 09 ...            As "reader": a Query follows, as a request without timeout_ms
 ```

@@ -1203,6 +1203,7 @@ const (
 	reqBeginWith
 	reqBatch
 	reqExplain
+	reqShard
 )
 
 // The schema changes, in a DDL request.
@@ -1214,6 +1215,11 @@ const (
 	ddlCreateIndex
 	ddlDropIndex
 )
+
+// What this client asks in a SHARD request: that a sharded database make
+// a table. The others are for a client that sends statements to the
+// shards itself, and for the servers of a cluster.
+const shardCreateTable uint8 = 2
 
 // The administration requests, in an ADMIN request.
 const (
@@ -1240,6 +1246,7 @@ const (
 	adminHold
 	adminAttach
 	adminDetach
+	adminCreateSharded
 )
 
 // The response tags.
@@ -1376,6 +1383,18 @@ func dropIndexRequest(table, index string, ifExists bool) request {
 	})
 }
 
+// shardCreateTableRequest makes a table of a sharded database: key is
+// how many of the first columns of its primary key are its shard key, 0
+// for a reference table.
+func shardCreateTableRequest(t ast.TableSpec, key int, ifNotExists bool) request {
+	return request{tag: reqShard, fields: func(w *writer) {
+		w.u8(shardCreateTable)
+		putTable(w, t)
+		w.count(key)
+		w.flag(ifNotExists)
+	}}
+}
+
 func adminRequest(sub uint8, fields func(w *writer)) request {
 	return request{tag: reqAdmin, fields: func(w *writer) {
 		w.u8(sub)
@@ -1499,6 +1518,15 @@ func attachRequest(name string, force bool) request {
 
 func detachRequest(name string) request {
 	return adminRequest(adminDetach, func(w *writer) { w.text(name) })
+}
+
+func createShardedRequest(name, password string, shards uint32, ifNotExists bool) request {
+	return adminRequest(adminCreateSharded, func(w *writer) {
+		w.text(name)
+		w.text(password)
+		w.varint(uint64(shards))
+		w.flag(ifNotExists)
+	})
 }
 
 // preparedRequest runs a prepared statement with values for its params.

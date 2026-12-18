@@ -41,6 +41,14 @@ pub trait File: Send + Sync {
     fn write_back(&self, _offset: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
+    /// Gives back to the disk the room of the bytes at `offset..offset +
+    /// len`, which then read as zeros; the file keeps its length.
+    /// Nothing, where a file system has no such thing: the bytes then
+    /// stay, and nobody reads them.
+    #[cfg(feature = "cluster")]
+    fn punch(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub trait Vfs: Send + Sync {
@@ -125,6 +133,10 @@ impl File for DiskFile {
     fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
         linux::write_back(&self.0, offset, len)
     }
+    #[cfg(all(target_os = "linux", feature = "cluster"))]
+    fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+        linux::punch(&self.0, offset, len)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -139,6 +151,25 @@ mod linux {
 
     extern "C" {
         fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: c_uint) -> c_int;
+        #[cfg(feature = "cluster")]
+        fn fallocate(fd: c_int, mode: c_int, offset: i64, len: i64) -> c_int;
+    }
+
+    /// Makes a hole of the bytes at `offset..offset + len` and keeps the
+    /// file's length (`FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`). A
+    /// file system that has no holes keeps the bytes, which is no error.
+    #[cfg(feature = "cluster")]
+    pub fn punch(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return Ok(());
+        };
+        // SAFETY: the descriptor is the open file's, held for the call;
+        // the kernel reads and writes none of this process's memory.
+        let done = unsafe { fallocate(file.as_raw_fd(), 0x02 | 0x01, offset, len) };
+        if done == 0 {
+            return Ok(());
+        }
+        or_nothing(Err(io::Error::last_os_error()))
     }
 
     pub fn write_back(file: &std::fs::File, offset: u64, len: u64) -> io::Result<()> {
@@ -1011,6 +1042,16 @@ impl File for MemFile {
         if full {
             return Err(io::Error::new(io::ErrorKind::StorageFull, format!("simulated fault at operation {}: the disk is full", op.index)));
         }
+        Ok(())
+    }
+    // A hole in a file of memory is its bytes made zeros, so that a
+    // test finds out a page read where there is none.
+    #[cfg(feature = "cluster")]
+    fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+        let mut data = self.data.lock().unwrap();
+        let end = ((offset + len) as usize).min(data.current.len());
+        let start = (offset as usize).min(end);
+        data.current[start..end].fill(0);
         Ok(())
     }
     fn sync(&self) -> io::Result<()> {

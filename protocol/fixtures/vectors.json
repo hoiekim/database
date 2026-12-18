@@ -1,6 +1,6 @@
 {
   "about": "Golden vectors of the wire protocol: see docs/PROTOCOL.md. Written by protocol/tests/vectors.rs; do not edit by hand.",
-  "protocol_version": 10,
+  "protocol_version": 11,
   "max_frame": 268435456,
   "rows_frame_target": 4194304,
   "max_nesting": 100,
@@ -85,7 +85,9 @@
       "OutOfRange": 21,
       "Conflict": 22,
       "NotPrepared": 23,
-      "Unmet": 24
+      "Unmet": 24,
+      "WrongShard": 25,
+      "SeveralShards": 26
     },
     "comparisons": {
       "eq": 0,
@@ -121,8 +123,8 @@
     }
   },
   "vectors": [
-    {"name":"request.hello","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"hello","version":10,"database":"shop","password":"pw","client":"test"},"hex":"00010a0000000473686f700270770474657374"},
-    {"name":"request.hello.admin","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"hello","version":10,"database":"","password":"admin-password","client":""},"hex":"00010a000000000e61646d696e2d70617373776f726400"},
+    {"name":"request.hello","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"hello","version":11,"database":"shop","password":"pw","client":"test"},"hex":"00010b0000000473686f700270770474657374"},
+    {"name":"request.hello.admin","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"hello","version":11,"database":"","password":"admin-password","client":""},"hex":"00010b000000000e61646d696e2d70617373776f726400"},
     {"name":"request.hello.version_2","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"hello","version":2,"database":"shop","password":"pw","client":"old"},"hex":"0001020000000473686f70027077036f6c64"},
     {"name":"request.ping","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"ping"},"hex":"0002"},
     {"name":"request.ping.timeout_127","kind":"request","canonical":true,"timeout_ms":"127","message":{"kind":"ping"},"hex":"7f02"},
@@ -189,7 +191,7 @@
     {"name":"request.admin.restore_chunk","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"admin","admin":{"kind":"restore_chunk","hex":"010203"}},"hex":"00120a03010203"},
     {"name":"request.admin.restore_end","kind":"request","canonical":true,"timeout_ms":"0","message":{"kind":"admin","admin":{"kind":"restore_end"}},"hex":"00120b"},
     {"name":"response.ok","kind":"response","canonical":true,"message":{"kind":"ok"},"hex":"01"},
-    {"name":"response.hello","kind":"response","canonical":true,"message":{"kind":"hello","version":10,"server":"database 0.1.0"},"hex":"020a0000000e646174616261736520302e312e30"},
+    {"name":"response.hello","kind":"response","canonical":true,"message":{"kind":"hello","version":11,"server":"database 0.1.0"},"hex":"020b0000000e646174616261736520302e312e30"},
     {"name":"response.rows.every_value","kind":"response","canonical":true,"message":{"kind":"rows","more":true,"columns":["c0","c1","c2","c3"],"affected":"9","total":"100","rows":[[{"kind":"null"},{"kind":"bool","value":true},{"kind":"bool","value":false},{"kind":"int","value":"0"}],[{"kind":"int","value":"1"},{"kind":"int","value":"-1"},{"kind":"int","value":"63"},{"kind":"int","value":"64"}],[{"kind":"int","value":"-64"},{"kind":"int","value":"-65"},{"kind":"int","value":"8191"},{"kind":"int","value":"8192"}],[{"kind":"int","value":"-8193"},{"kind":"int","value":"2147483648"},{"kind":"int","value":"-2147483648"},{"kind":"int","value":"9007199254740991"}],[{"kind":"int","value":"9007199254740992"},{"kind":"int","value":"-9007199254740992"},{"kind":"int","value":"9223372036854775807"},{"kind":"int","value":"-9223372036854775808"}],[{"kind":"float","bits":"0000000000000000"},{"kind":"float","bits":"8000000000000000"},{"kind":"float","bits":"3ff8000000000000"},{"kind":"float","bits":"bfe0000000000000"}],[{"kind":"float","bits":"3fb999999999999a"},{"kind":"float","bits":"7fefffffffffffff"},{"kind":"float","bits":"0010000000000000"},{"kind":"float","bits":"7ff0000000000000"}],[{"kind":"float","bits":"fff0000000000000"},{"kind":"float","bits":"7ff8000000000000"},{"kind":"decimal","mantissa":"0","scale":0},{"kind":"decimal","mantissa":"-1234567","scale":2}],[{"kind":"decimal","mantissa":"1","scale":6},{"kind":"decimal","mantissa":"500","scale":2},{"kind":"decimal","mantissa":"12345678901234567890","scale":2},{"kind":"decimal","mantissa":"170141183460469231731687303715884105727","scale":30}],[{"kind":"decimal","mantissa":"-170141183460469231731687303715884105727","scale":0},{"kind":"text","value":""},{"kind":"text","value":"héllo, wörld: 日本語 🚀"},{"kind":"text","value":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],[{"kind":"bytes","hex":""},{"kind":"bytes","hex":"00ff07"},{"kind":"uuid","hex":"00000000000000000000000000000000"},{"kind":"uuid","hex":"6f9619ff8b86d011b42d00c04fc964ff"}],[{"kind":"timestamp","micros":"0"},{"kind":"timestamp","micros":"-5"},{"kind":"timestamp","micros":"1772706030123456"},{"kind":"timestamp","micros":"9223372036854775807"}],[{"kind":"timestamp","micros":"-9223372036854775808"},{"kind":"date","days":0},{"kind":"date","days":-1},{"kind":"date","days":20517}],[{"kind":"date","days":2147483647},{"kind":"date","days":-2147483648},{"kind":"json","text":"null"},{"kind":"json","text":"true"}],[{"kind":"json","text":"12"},{"kind":"json","text":"-2.5"},{"kind":"json","text":"\"text\""},{"kind":"json","text":"[]"}],[{"kind":"json","text":"{}"},{"kind":"json","text":"{\"a\":[1,2.5,null,{\"b\":\"c\"}],\"é\":\"ü\\n\\\"\\\\\"}"},{"kind":"list","items":[]},{"kind":"list","items":[{"kind":"int","value":"1"},{"kind":"null"},{"kind":"list","items":[{"kind":"text","value":"x"}]}]}]]},"hex":"03010402633002633102633202633309016410000201030003020301037e038001037f03810103fe7f038080010381800103808080801003ffffffff0f03feffffffffffff1f03808080808080802003ffffffffffffff1f03feffffffffffffffff0103ffffffffffffffffff0104000000000000000004000000000000008004000000000000f83f04000000000000e0bf049a9999999999b93f04ffffffffffffef7f04000000000000100004000000000000f07f04000000000000f0ff04000000000000f87f05000000000000000000000000000000000005027929edffffffffffffffffffffffffff0506010000000000000000000000000000000502f40100000000000000000000000000000502d20a1feb8ca954ab0000000000000000051effffffffffffffffffffffffffffff7f0500010000000000000000000000000000800600061e68c3a96c6c6f2c2077c3b6726c643a20e697a5e69cace8aa9e20f09f9a8006c80178787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878780700070300ff070800000000000000000000000000000000086f9619ff8b86d011b42d00c04fc964ff090009090980e7bb938991a60609feffffffffffffffff0109ffffffffffffffffff010a000a010acac0020afeffffff0f0affffffff0f0b046e756c6c0b04747275650b0231320b042d322e350b062274657874220b025b5d0b027b7d0b2c7b2261223a5b312c322e352c6e756c6c2c7b2262223a2263227d5d2c22c3a9223a22c3bc5c6e5c225c5c227d0c000c030302000c01060178"},
     {"name":"response.rows.empty","kind":"response","canonical":true,"message":{"kind":"rows","more":false,"columns":[],"affected":"0","total":null,"rows":[]},"hex":"030000000000"},
     {"name":"response.rows.affected","kind":"response","canonical":true,"message":{"kind":"rows","more":false,"columns":[],"affected":"3","total":null,"rows":[]},"hex":"030000030000"},
@@ -229,6 +231,8 @@
     {"name":"response.error.Conflict","kind":"response","canonical":true,"message":{"kind":"error","code":22,"code_name":"Conflict","message":"an error of kind Conflict","constraint":null,"table":null},"hex":"0a1619616e206572726f72206f66206b696e6420436f6e666c6963740000"},
     {"name":"response.error.NotPrepared","kind":"response","canonical":true,"message":{"kind":"error","code":23,"code_name":"NotPrepared","message":"an error of kind NotPrepared","constraint":null,"table":null},"hex":"0a171c616e206572726f72206f66206b696e64204e6f7450726570617265640000"},
     {"name":"response.error.Unmet","kind":"response","canonical":true,"message":{"kind":"error","code":24,"code_name":"Unmet","message":"an error of kind Unmet","constraint":null,"table":null},"hex":"0a1816616e206572726f72206f66206b696e6420556e6d65740000"},
+    {"name":"response.error.WrongShard","kind":"response","canonical":true,"message":{"kind":"error","code":25,"code_name":"WrongShard","message":"an error of kind WrongShard","constraint":null,"table":null},"hex":"0a191b616e206572726f72206f66206b696e642057726f6e6753686172640000"},
+    {"name":"response.error.SeveralShards","kind":"response","canonical":true,"message":{"kind":"error","code":26,"code_name":"SeveralShards","message":"an error of kind SeveralShards","constraint":null,"table":null},"hex":"0a1a1e616e206572726f72206f66206b696e64205365766572616c5368617264730000"},
     {"name":"response.error.unknown_code","kind":"response","canonical":false,"message":{"kind":"error","code":19,"code_name":"Internal","message":"x","constraint":null,"table":null},"hex":"0ac801780000"},
     {"name":"response.error.code_zero","kind":"response","canonical":false,"message":{"kind":"error","code":19,"code_name":"Internal","message":"","constraint":null,"table":null},"hex":"0a00000000"}
   ]

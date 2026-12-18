@@ -17,6 +17,7 @@ package io.github.hoiekim.database.client;
 public final class Transaction extends Db implements AutoCloseable {
     private Lease lease;
     private volatile boolean conflicted;
+    private volatile boolean severalShards;
     /**
      * How to begin it, while it has not begun on the server: its first
      * statement takes the begin along. Null once it has begun.
@@ -51,6 +52,9 @@ public final class Transaction extends Db implements AutoCloseable {
     private void note(DbException e) {
         if (e.code() == ErrorCode.CONFLICT) {
             conflicted = true;
+        }
+        if (e.code() == ErrorCode.SEVERAL_SHARDS) {
+            severalShards = true;
         }
     }
 
@@ -143,6 +147,15 @@ public final class Transaction extends Db implements AutoCloseable {
      */
     public boolean isConflicted() {
         return conflicted;
+    }
+
+    /**
+     * Whether the server refused it a statement for a second shard of a
+     * sharded database: only a transaction that is its shard's only writer
+     * is refused so, and run beside other writers it may come to both.
+     */
+    boolean cameToSeveralShards() {
+        return severalShards;
     }
 
     /** Makes the transaction's changes permanent and visible. When this returns they are on disk. */

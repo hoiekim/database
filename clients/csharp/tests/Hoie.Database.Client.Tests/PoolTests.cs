@@ -482,6 +482,17 @@ public sealed class PoolTests
 
     private static TxnKind[] Kinds(Scripted conn) => conn.Requests.OfType<Request.BeginWith>().Select(b => b.Txn).ToArray();
 
+    /// <summary>The same of a sharded database, for a work that spans its shards: begun as the only writer, it is refused.</summary>
+    private static Func<Request, Task<byte[]>> AcrossShards(params string[] commit)
+    {
+        Func<Request, Task<byte[]>> beside = Commits(commit);
+        return request => request switch
+        {
+            Request.BeginWith { Txn: TxnKind.Exclusive } => Answering("response.error.SeveralShards"),
+            _ => beside(request),
+        };
+    }
+
     // Each way a run of TransactionAsync can end: committed, conflicted
     // (at its commit or in a statement), failed otherwise.
     [Fact]
@@ -534,6 +545,77 @@ public sealed class PoolTests
             Assert.Equal(1, calls);
             Assert.Equal(atCommit ? ["BeginWith", "Commit"] : ["BeginWith", "Rollback"], opened.Single().Asked);
         }
+    }
+
+    // A work that spans the shards of a sharded database cannot be the only
+    // writer. Refused as one, it is run beside the others again after each
+    // conflict, and after 24 runs in all the conflict is the caller's.
+    [Fact]
+    public async Task ARunAsTheOnlyWriterRefusedForSeveralShardsGoesBackToRunsBesideTheOthers()
+    {
+        Query q = Query.Table("t");
+        const string Conflict = "response.error.Conflict", Ok = "response.ok";
+
+        // Sent straight to the lock and refused there: beside the others
+        // from then on, until a run commits.
+        var opened = new List<Scripted>();
+        DbClient db = Over(opened, AcrossShards(Conflict, Ok), config => config with { OptimisticRuns = 0 });
+        int calls = 0;
+        Assert.Equal(3, await db.TransactionAsync(async tx => { ++calls; await tx.QueryAsync(q); return calls; }));
+        Assert.Equal([TxnKind.Exclusive, TxnKind.Optimistic, TxnKind.Optimistic], Kinds(opened.Single()));
+        Assert.Equal(["BeginWith", "Rollback", "BeginWith", "Commit", "BeginWith", "Commit"], opened.Single().Asked);
+
+        // Conflicting every time: 24 runs, the two before the lock and the
+        // one at it among them, and then the conflict is thrown.
+        opened.Clear();
+        db = Over(opened, AcrossShards(Conflict));
+        calls = 0;
+        await Check.CodeAsync(ErrorCode.Conflict, () => db.TransactionAsync(async tx => { ++calls; await tx.QueryAsync(q); return calls; }));
+        Assert.Equal(24, calls);
+        TxnKind[] kinds = [TxnKind.Optimistic, TxnKind.Optimistic, TxnKind.Exclusive, .. Enumerable.Repeat(TxnKind.Optimistic, 21)];
+        Assert.Equal(kinds, Kinds(opened.Single()));
+
+        // The same where the conflict is a statement's, which the work lets through.
+        opened.Clear();
+        db = Over(opened, request => request switch
+        {
+            Request.BeginWith { Txn: TxnKind.Exclusive } => Answering("response.error.SeveralShards"),
+            Request.BeginWith => Answering(Conflict),
+            _ => Answering(Ok),
+        });
+        calls = 0;
+        await Check.CodeAsync(ErrorCode.Conflict, () => db.TransactionAsync(async tx => { ++calls; await tx.QueryAsync(q); return calls; }));
+        Assert.Equal(24, calls);
+        Assert.Equal(kinds, Kinds(opened.Single()));
+
+        // The same where the work answers the refusal with an exception of
+        // its own: it is the transaction that was refused, whatever the
+        // work makes of it.
+        opened.Clear();
+        db = Over(opened, AcrossShards(Conflict, Ok), config => config with { OptimisticRuns = 0 });
+        calls = 0;
+        Assert.Equal(3, await db.TransactionAsync(async tx =>
+        {
+            ++calls;
+            try
+            {
+                await tx.QueryAsync(q);
+            }
+            catch (DbException e)
+            {
+                throw new InvalidOperationException("the work could not read", e);
+            }
+            return calls;
+        }));
+        Assert.Equal([TxnKind.Exclusive, TxnKind.Optimistic, TxnKind.Optimistic], Kinds(opened.Single()));
+
+        // Refused for anything else, the run as the only writer ends it, as before.
+        opened.Clear();
+        db = Over(opened, request => Answering(request is Request.BeginWith ? "response.error.InvalidRequest" : Ok), config => config with { OptimisticRuns = 0 });
+        calls = 0;
+        await Check.CodeAsync(ErrorCode.InvalidRequest, () => db.TransactionAsync(async tx => { ++calls; await tx.QueryAsync(q); return calls; }));
+        Assert.Equal(1, calls);
+        Assert.Equal([TxnKind.Exclusive], Kinds(opened.Single()));
     }
 
     // optimistic_runs: how many runs a transaction gets beside the others.
@@ -589,5 +671,41 @@ public sealed class PoolTests
             expected.AddRange(n == 0 ? [TxnKind.Optimistic, TxnKind.Exclusive] : [TxnKind.Exclusive]);
         }
         Assert.Equal(expected, Kinds(opened.Single()));
+    }
+
+    // A table of a sharded database is asked for with the number of
+    // columns of its shard key, 0 for a reference table, and the database
+    // itself with its number of shards. A shard key that is not the first
+    // columns of the primary key is refused here, and nothing is sent.
+    [Fact]
+    public async Task TheTablesOfAShardedDatabaseAreAskedForWithTheirShardKey()
+    {
+        TableDef orders = new TableDef("orders").Column(new ColumnDef("customer", ColumnType.Int)).Column(new ColumnDef("n", ColumnType.Int)).PrimaryKey(["customer", "n"]);
+        TableDef items = new TableDef("items").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]);
+        var opened = new List<Scripted>();
+        DbClient db = Over(opened, Ok);
+        await db.CreateShardedTableAsync(orders, ["customer"]);
+        await db.CreateShardedTableAsync(orders, ["customer", "n"]);
+        await db.CreateReferenceTableAsync(items);
+        await db.Admin.CreateShardedDatabaseAsync("shop", "pw", 64);
+        await db.Admin.CreateShardedDatabaseIfNotExistsAsync("shop", "pw", 64);
+        Request[] expected =
+        [
+            new Request.Shard(new ShardRequest.CreateTable(orders.Spec, 1, false)),
+            new Request.Shard(new ShardRequest.CreateTable(orders.Spec, 2, false)),
+            new Request.Shard(new ShardRequest.CreateTable(items.Spec, 0, false)),
+            new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, false)),
+            new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, true)),
+        ];
+        Assert.Equal(expected.Select(r => Describe.Hex(Codec.EncodeRequest(r))), opened.Single().Requests.Select(r => Describe.Hex(Codec.EncodeRequest(r))));
+
+        var none = new List<Scripted>();
+        DbClient unopened = Over(none, _ => throw new InvalidOperationException("nothing is to be sent"));
+        DbException refused = await Check.CodeAsync(ErrorCode.InvalidRequest, () => unopened.CreateShardedTableAsync(orders, ["n"]));
+        Assert.Equal("the shard key of table \"orders\" is the first columns of its primary key [\"customer\", \"n\"]: not [\"n\"]", refused.Message);
+        await Check.CodeAsync(ErrorCode.InvalidRequest, () => unopened.CreateShardedTableAsync(orders, ["customer", "n", "item"]));
+        await Check.CodeAsync(ErrorCode.InvalidRequest, () => unopened.CreateShardedTableAsync(orders, []));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => unopened.Admin.CreateShardedDatabaseAsync("shop", "pw", -1));
+        Assert.Empty(none);
     }
 }

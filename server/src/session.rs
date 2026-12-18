@@ -303,6 +303,14 @@ pub(crate) struct Session {
     /// The database this connection holds for a move, if it holds one.
     #[cfg(feature = "cluster")]
     holding: Option<Holding>,
+    /// Whether the connection is to a sharded database, which this
+    /// server has none of and answers for (`session/across.rs`).
+    #[cfg(feature = "cluster")]
+    sharded: bool,
+    /// The transaction of a connection to a sharded database, if it has
+    /// begun one here.
+    #[cfg(feature = "cluster")]
+    spanning: Option<Box<across::Spanning>>,
 }
 
 /// A database held for a move to another server (`Admin::Hold`), for as
@@ -545,9 +553,14 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         leftover: None,
         #[cfg(feature = "cluster")]
         holding: None,
+        #[cfg(feature = "cluster")]
+        sharded: false,
+        #[cfg(feature = "cluster")]
+        spanning: None,
     };
 
-    let mut admitted: DbResult<()> = Ok(());
+    // Whether the greeting is for a sharded database, in a cluster.
+    let mut admitted: DbResult<bool> = Ok(false);
     // The greeting, within ten seconds.
     let hello = tokio::time::timeout(Duration::from_secs(10), read_frame(&mut reader, GREETING_FRAME)).await;
     let greeted = match hello {
@@ -564,8 +577,10 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
                     // waits: a connection's task keeps room for none of it.
                     admitted = Box::pin(crate::cluster::admit(&session.state, &database, &password)).await;
                 }
-                match std::mem::replace(&mut admitted, Ok(())) {
-                    Ok(()) => session.greet(version, database, &password),
+                match std::mem::replace(&mut admitted, Ok(false)) {
+                    #[cfg(feature = "cluster")]
+                    Ok(true) => session.greet_sharded(version, &database),
+                    Ok(_) => session.greet(version, database, &password),
                     Err(e) => Err(e),
                 }
             }
@@ -575,6 +590,11 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         _ => return,
     };
     let reply = match &greeted {
+        #[cfg(feature = "cluster")]
+        Ok(()) if session.sharded => match welcome() {
+            Response::Hello { version, server } => Response::Hello { version, server: format!("{server}{SHARDED}") },
+            other => other,
+        },
         Ok(()) => welcome(),
         Err(e) => Response::Error(e.clone()),
     };
@@ -637,6 +657,9 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         let _answering = activity.as_ref().map(|activity| {
             activity.requests.fetch_add(1, Ordering::Relaxed);
             activity.busy.fetch_add(1, Ordering::Relaxed);
+            if let Some(order) = &activity.order {
+                order.notify_one();
+            }
             Answering(activity)
         });
         let outcome = match decode_request(&frame) {
@@ -688,9 +711,15 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
     }
 }
 
+#[cfg(feature = "cluster")]
+mod across;
 mod budget;
 mod load;
 mod role;
+#[cfg(feature = "cluster")]
+mod shard;
+#[cfg(feature = "cluster")]
+pub(crate) use shard::KeptSealed;
 
 fn rows(set: RowSet) -> Vec<Response> {
     rows_responses(set)
@@ -897,24 +926,45 @@ fn lone_write(
     statement: &mut Stmt,
     deadline: Option<Instant>,
     wait: Duration,
-) -> (DbResult<Vec<Response>>, u64, Read) {
+) -> Wrote {
     let mut txn = match begin_write(db, wait, false) {
         Ok(txn) => txn,
-        Err(e) => return (Err(e), 0, Read::default()),
+        Err(e) => return (Err(e), 0, Read::default(), Aside::default()),
     };
     let base = txn.base();
     let outcome = run_write(&mut txn, statement, deadline);
     let read = txn.take_read();
     match outcome {
         Ok(responses) => match txn.commit_start() {
-            Ok(committed) => (Ok(responses), committed.map_or(base, |c| c.version()), read),
-            Err(e) => (Err(e.into_db()), base, read),
+            Ok(committed) => (Ok(responses), committed.map_or(base, |c| c.version()), read, Aside::default()),
+            Err(e) => (Err(e.into_db()), base, read, Aside::default()),
         },
         Err(e) => {
+            let aside = aside(&txn);
             drop(txn);
-            (Err(e), base, read)
+            (Err(e), base, read, aside)
         }
     }
+}
+
+/// What a write that is a transaction of its own came to: its answer,
+/// the version that must be on disk before the answer is given, what it
+/// read, and whether it is to be run again (`Aside`).
+type Wrote = (DbResult<Vec<Response>>, u64, Read, Aside);
+
+/// On a shard of a sharded database: the position, in the database's
+/// order, of the transaction across shards that has set aside a row
+/// the write would change. The write did nothing, and is run again once
+/// that one has its outcome (`session/shard.rs`).
+#[cfg(feature = "cluster")]
+type Aside = Option<u64>;
+#[cfg(not(feature = "cluster"))]
+type Aside = ();
+
+#[cfg_attr(not(feature = "cluster"), allow(clippy::unused_unit))]
+fn aside(_txn: &WriteTxn) -> Aside {
+    #[cfg(feature = "cluster")]
+    return _txn.aside();
 }
 
 /// One statement of a batch: see `BatchItem`.
@@ -950,10 +1000,10 @@ fn part_answer(n: usize, part: &Part, answer: DbResult<Vec<Response>>) -> DbResu
 
 /// Runs a batch as a transaction of its own, with the turn held: every
 /// statement, then the commit, or nothing. Returns as `lone_write` does.
-fn batch_write(db: &As, parts: &mut [Part], deadline: Option<Instant>, wait: Duration) -> (DbResult<Vec<Response>>, u64, Read) {
+fn batch_write(db: &As, parts: &mut [Part], deadline: Option<Instant>, wait: Duration) -> Wrote {
     let mut txn = match begin_write(db, wait, false) {
         Ok(txn) => txn,
-        Err(e) => return (Err(e), 0, Read::default()),
+        Err(e) => return (Err(e), 0, Read::default(), Aside::default()),
     };
     let base = txn.base();
     let mut responses = Vec::with_capacity(parts.len());
@@ -962,16 +1012,16 @@ fn batch_write(db: &As, parts: &mut [Part], deadline: Option<Instant>, wait: Dur
         match part_answer(n, part, answer) {
             Ok(answer) => responses.extend(answer),
             Err(e) => {
-                let read = txn.take_read();
+                let (read, aside) = (txn.take_read(), aside(&txn));
                 drop(txn);
-                return (Err(e), base, read);
+                return (Err(e), base, read, aside);
             }
         }
     }
     let read = txn.take_read();
     match txn.commit_start() {
-        Ok(committed) => (Ok(responses), committed.map_or(base, |c| c.version()), read),
-        Err(e) => (Err(e.into_db()), base, read),
+        Ok(committed) => (Ok(responses), committed.map_or(base, |c| c.version()), read, Aside::default()),
+        Err(e) => (Err(e.into_db()), base, read, Aside::default()),
     }
 }
 
@@ -1173,6 +1223,10 @@ async fn durable(db: &As, version: u64) -> DbResult<()> {
         let more = {
             let runtime = tokio::runtime::Handle::current();
             let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
+            // A sync that also waits for another server is longer than
+            // one of the disk: the thread is given up for it.
+            #[cfg(feature = "cluster")]
+            let alone = alone || (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && db.log_is_kept_elsewhere());
             if alone {
                 tokio::task::block_in_place(|| db.sync_waiters(1))
             } else {
@@ -1249,6 +1303,10 @@ impl Session {
             restore: None,
             #[cfg(feature = "cluster")]
             holding: None,
+            #[cfg(feature = "cluster")]
+            sharded: false,
+            #[cfg(feature = "cluster")]
+            spanning: None,
             local: true,
             rests_on: None,
             leftover: None,
@@ -1364,6 +1422,21 @@ impl Session {
         Ok(())
     }
 
+    /// Greets a connection to a sharded database, whose password
+    /// `cluster::admit` has checked against the cluster's record of it.
+    #[cfg(feature = "cluster")]
+    fn greet_sharded(&mut self, version: u32, database: &str) -> DbResult<()> {
+        spoken(version)?;
+        let (name, role) = match database.split_once(ROLE_SEPARATOR) {
+            Some((name, role)) => (name, Some(role)),
+            None => (database, None),
+        };
+        self.name = name.to_string();
+        self.role = role.map(Arc::from);
+        self.sharded = true;
+        Ok(())
+    }
+
     /// The connection's database, as the connection may use it: every
     /// transaction begun through what this returns runs as the
     /// connection's role, if it has one.
@@ -1382,6 +1455,8 @@ impl Session {
     /// Answers a request. `Err` means the connection must close.
     async fn handle<W: AsyncWrite + Unpin>(&mut self, request: Box<Request>, deadline: Option<Instant>, writer: &mut W) -> Result<Vec<Response>, ()> {
         let answer = match *request {
+            #[cfg(feature = "cluster")]
+            _ if self.sharded => Box::pin(self.across(request, deadline)).await,
             Request::Admin(Admin::Dump { databases }) => return self.dump(databases, writer).await,
             _ => self.answer(request, deadline).await,
         };
@@ -1511,6 +1586,19 @@ impl Session {
             }
             // (Behind a pointer, as explaining is.)
             Request::Admin(admin) => Box::pin(self.admin(admin)).await,
+            // What a server asks another about a copy of a log it
+            // keeps: of the server, and of no database it has.
+            #[cfg(feature = "cluster")]
+            Request::Shard(Shard::Follow { name, term, history, ask }) => {
+                if !self.admin {
+                    return Err(admin_only());
+                }
+                let state = self.state.clone();
+                let cluster = state.cluster.as_ref().ok_or_else(|| DbError::invalid("only a server of a cluster keeps a copy of another's log"))?;
+                Ok(vec![in_place(|| cluster.following.answer(&state, &name, term, &history, ask))?])
+            }
+            #[cfg(feature = "cluster")]
+            Request::Shard(shard) => Box::pin(self.shard(shard, deadline)).await,
             _ => {
                 let statement = self.resolve(request)?;
                 self.timed(Instant::now(), statement, deadline).await
@@ -1621,7 +1709,10 @@ impl Session {
         let txn = match kind {
             TxnKind::Read => Txn::Read(db.begin_read()),
             TxnKind::Exclusive => {
+                #[cfg(not(feature = "cluster"))]
                 let turn = self.turn(wait).await?;
+                #[cfg(feature = "cluster")]
+                let turn = Box::pin(self.turn_alone(&db, wait)).await?;
                 // It will show its owner what it reads before it
                 // commits: all of that must be on disk first.
                 durable(&db, db.latest_version()).await?;
@@ -1772,7 +1863,8 @@ impl Session {
                 Request::Query(q) => by_key(q),
                 other => brief(other, part.stmt.bytes),
             });
-        let (result, version, read) = if brief {
+        #[cfg(not(feature = "cluster"))]
+        let (result, version, read, ()) = if brief {
             let db = db.clone();
             // The statements come back with the outcome, to be taken
             // apart here and not while the turn is held.
@@ -1790,6 +1882,35 @@ impl Session {
             drop(turn);
             outcome
         };
+        // On a shard, the same, again for as long as a transaction
+        // across shards holds a row the batch would write.
+        #[cfg(feature = "cluster")]
+        let (result, version, read) = {
+            let started = Instant::now();
+            loop {
+                let ((result, version, read, aside), back) = if brief {
+                    let db = db.clone();
+                    self.in_turn(wait, move || {
+                        let outcome = batch_write(&db, &mut parts, deadline, wait);
+                        (outcome, parts)
+                    })
+                    .await?
+                } else {
+                    let turn = self.turn(wait).await?;
+                    let db = db.clone();
+                    let outcome = in_place(move || {
+                        let outcome = batch_write(&db, &mut parts, deadline, wait);
+                        (outcome, parts)
+                    });
+                    drop(turn);
+                    outcome
+                };
+                let Some(position) = aside else { break (result, version, read) };
+                // (Behind a pointer: it is rare.)
+                Box::pin(self.outcome_of(&db, position, started)).await?;
+                parts = back;
+            }
+        };
         self.read = read;
         durable_commit(&db, version).await?;
         result
@@ -1798,6 +1919,10 @@ impl Session {
     async fn statement(&mut self, mut statement: Stmt, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
         let db = self.database()?;
         self.role_still_stands(&db)?;
+        #[cfg(feature = "cluster")]
+        if matches!(*statement.request, Request::Ddl(_)) {
+            self.not_on_a_shard("its tables")?;
+        }
         match &self.txn {
             Some(Txn::Dead(e)) => {
                 return Err(DbError::new(
@@ -1913,7 +2038,8 @@ impl Session {
         }
         // A write takes its turn, runs, and answers once it is on disk.
         let wait = self.state.config.lock_wait;
-        let (result, version, read) = if brief {
+        #[cfg(not(feature = "cluster"))]
+        let (result, version, read, ()) = if brief {
             let db = db.clone();
             // The request comes back with the outcome, to be taken apart
             // here and not while the turn is held.
@@ -1930,6 +2056,35 @@ impl Session {
             let outcome = in_place(move || lone_write(&db, &mut statement, deadline, wait));
             drop(turn);
             outcome
+        };
+        // On a shard, the same, again for as long as a transaction
+        // across shards holds a row the statement would write.
+        #[cfg(feature = "cluster")]
+        let (result, version, read) = {
+            let started = Instant::now();
+            loop {
+                let ((result, version, read, aside), back) = if brief {
+                    let db = db.clone();
+                    self.in_turn(wait, move || {
+                        let outcome = lone_write(&db, &mut statement, deadline, wait);
+                        (outcome, statement)
+                    })
+                    .await?
+                } else {
+                    let turn = self.turn(wait).await?;
+                    let db = db.clone();
+                    let outcome = in_place(move || {
+                        let outcome = lone_write(&db, &mut statement, deadline, wait);
+                        (outcome, statement)
+                    });
+                    drop(turn);
+                    outcome
+                };
+                let Some(position) = aside else { break (result, version, read) };
+                // (Behind a pointer: it is rare.)
+                Box::pin(self.outcome_of(&db, position, started)).await?;
+                statement = back;
+            }
         };
         self.read = read;
         durable_commit(&db, version).await?;
@@ -1955,6 +2110,12 @@ impl Session {
             // disk: there is nothing to check and nothing to wait for.
             in_place(move || drop(fork));
             return Ok(vec![Response::Ok]);
+        }
+        // On a shard that transactions across shards hold rows of, it
+        // may have to wait for one of them and be run again.
+        #[cfg(feature = "cluster")]
+        if !db.shard().votes.is_empty() {
+            return Box::pin(self.commit_fork_beside(fork, deadline)).await;
         }
         let wait = fork.wait;
         let (result, version, read) = if fork.spent <= BRIEF_FORK {
@@ -1999,7 +2160,10 @@ impl Session {
     ) -> DbResult<(Box<WriteTxn>, Turn)> {
         let db = self.database()?;
         let wait = fork.wait;
+        #[cfg(not(feature = "cluster"))]
         let turn = self.turn(wait).await?;
+        #[cfg(feature = "cluster")]
+        let turn = Box::pin(self.turn_alone(&db, wait)).await?;
         // From here on it shows its owner the newest version, which must
         // be on disk first.
         durable(&db, db.latest_version()).await?;
@@ -2171,6 +2335,10 @@ impl Session {
         if !self.admin && !about_roles && !matches!(request, Admin::Checkpoint | Admin::Check | Admin::Stats) {
             return Err(admin_only());
         }
+        #[cfg(feature = "cluster")]
+        if about_roles && !matches!(request, Admin::ListRoles) {
+            self.not_on_a_shard("its roles")?;
+        }
         match request {
             Admin::CreateRole { name, password, if_not_exists } => {
                 let secret = crate::access::secret(&password).ok_or_else(|| DbError::invalid("a role's password must not be empty"))?;
@@ -2230,9 +2398,15 @@ impl Session {
             Admin::DropDatabase { name, if_exists } => {
                 if state.engine.database(&name).is_err() {
                     // In a cluster, a database that no server has is
-                    // dropped where it is: in the archive.
+                    // dropped where it is: in the archive; and a sharded
+                    // one is dropped shard by shard.
                     #[cfg(feature = "cluster")]
                     if state.cluster.is_some() {
+                        let (work, asked) = (state.clone(), name.clone());
+                        if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
+                            Box::pin(crate::cluster::drop_sharded(&state, &name, &record)).await?;
+                            return Ok(vec![Response::Ok]);
+                        }
                         let found = in_place(move || crate::cluster::drop_elsewhere(&state, &name))?;
                         return if found || if_exists { Ok(vec![Response::Ok]) } else { Err(DbError::not_found("no such database")) };
                     }
@@ -2255,6 +2429,11 @@ impl Session {
                 }
                 #[cfg(feature = "cluster")]
                 if state.cluster.is_some() && state.engine.database(&name).is_err() {
+                    let (work, asked) = (state.clone(), name.clone());
+                    if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
+                        Box::pin(crate::cluster::set_sharded_password(&state, &name, &record, &password)).await?;
+                        return Ok(vec![Response::Ok]);
+                    }
                     in_place(move || crate::cluster::set_password_elsewhere(&state, &name, &password))?;
                     return Ok(vec![Response::Ok]);
                 }
@@ -2272,7 +2451,9 @@ impl Session {
                 #[cfg(feature = "cluster")]
                 if let Some(cluster) = &state.cluster {
                     let all = cluster.catalog.all().map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?;
-                    return Ok(vec![Response::Names(all.into_iter().map(|(name, _)| name).collect())]);
+                    // A shard and an order are a sharded database's, which is
+                    // listed in their place.
+                    return Ok(vec![Response::Names(all.into_iter().map(|(name, _)| name).filter(|name| database_engine::engine::sharded_of(name).is_none()).collect())]);
                 }
                 Ok(vec![Response::Names(state.engine.names())])
             }
@@ -2364,6 +2545,18 @@ impl Session {
                 Box::pin(crate::cluster::detach(&state, &name)).await?;
                 Ok(vec![Response::Ok])
             }
+            #[cfg(feature = "cluster")]
+            Admin::CreateSharded { name, password, shards, if_not_exists } => {
+                if state.cluster.is_none() {
+                    return Err(DbError::invalid("a sharded database is made in a cluster: this server was started without DATABASE_CLUSTER"));
+                }
+                database_engine::engine::check_database_name(&name).map_err(|e| e.into_db())?;
+                let made = in_place(move || crate::cluster::create_sharded(&state, &name, &password, shards))?;
+                if !made && !if_not_exists {
+                    return Err(DbError::new(ErrorCode::AlreadyExists, "a database of that name exists"));
+                }
+                Ok(vec![Response::Ok])
+            }
             #[cfg(not(feature = "cluster"))]
             Admin::Hold { .. } | Admin::Attach { .. } | Admin::Detach { .. } => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p hoie-database --features cluster`")),
             Admin::Base { databases } => {
@@ -2392,6 +2585,12 @@ impl Session {
                 })?;
                 Ok(vec![Response::Text(report)])
             }
+            // What only a build with `cluster` is asked, where the
+            // protocol's crate was built to read it for something else
+            // in the same program: there is none of it otherwise.
+            #[cfg(not(feature = "cluster"))]
+            #[allow(unreachable_patterns)]
+            _ => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p hoie-database --features cluster`")),
         }
     }
 

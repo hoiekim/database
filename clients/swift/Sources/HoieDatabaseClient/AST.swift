@@ -642,6 +642,16 @@ enum AdminRequest: Equatable {
     case hold(String)
     case attach(String, force: Bool)
     case detach(String)
+    case createSharded(String, password: String, shards: UInt32, ifNotExists: Bool)
+}
+
+/// What a sharded database is asked beside what any database is. Of the
+/// requests of that kind, this client sends the one that makes a table.
+enum ShardRequest: Equatable {
+    /// `key` is how many of the first columns of the table's primary key
+    /// are its shard key: 0 for a reference table, which every shard
+    /// holds whole.
+    case createTable(TableSpec, key: UInt32, ifNotExists: Bool)
 }
 
 /// One statement of a batch, and the rows it must affect, if that is
@@ -677,6 +687,7 @@ indirect enum Request: Equatable {
     case beginWith(TxnKind, lockWaitMs: UInt64, statement: Request)
     case batch([BatchItemSpec])
     case explain(Request)
+    case shard(ShardRequest)
 }
 
 /// The rows of one answer, as the wire carries them.

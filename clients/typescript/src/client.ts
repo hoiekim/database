@@ -110,6 +110,11 @@ function ok(response: ast.Response): void {
   if (response.kind !== "ok") throw unexpected("a command");
 }
 
+/** Names as a refusal lists them: `["customer", "n"]`. */
+function listed(names: readonly string[]): string {
+  return `[${names.map((name) => JSON.stringify(name)).join(", ")}]`;
+}
+
 function spec<S>(statement: { spec: S } | S): S {
   return statement instanceof Query ||
     statement instanceof Insert ||
@@ -433,6 +438,7 @@ export class Transaction extends Db {
   private lease: Lease | null;
   private queue: Promise<unknown> = Promise.resolve();
   private didConflict = false;
+  private didSpanShards = false;
   /**
    * How to begin it, while it has not begun on the server: its first
    * statement takes the begin along.
@@ -454,6 +460,15 @@ export class Transaction extends Db {
     return this.didConflict;
   }
 
+  /**
+   * Whether the server has refused the transaction a second shard of a
+   * sharded database, as the only writer of the first: nothing of it
+   * took effect, and it can be run beside the other writers.
+   */
+  get cameToSeveralShards(): boolean {
+    return this.didSpanShards;
+  }
+
   get ended(): boolean {
     return this.lease === null;
   }
@@ -467,6 +482,7 @@ export class Transaction extends Db {
 
   private note(e: unknown): never {
     if (e instanceof DbError && e.code === ErrorCode.Conflict) this.didConflict = true;
+    if (e instanceof DbError && e.code === ErrorCode.SeveralShards) this.didSpanShards = true;
     throw e;
   }
 
@@ -579,6 +595,13 @@ export class LockGuard {
   }
 }
 
+/**
+ * How many runs `Client.transaction` makes in all of a transaction that
+ * spans the shards of a sharded database, where it cannot be the only
+ * writer, before it gives the conflict of the last.
+ */
+const RUNS_ACROSS = 24;
+
 /** A handle on the database. It keeps a small pool of connections and opens them as they are needed. */
 export class Client extends Db {
   private readonly pool: Pool;
@@ -622,6 +645,33 @@ export class Client extends Db {
   }
 
   /**
+   * In a sharded database: creates a table whose rows are split between
+   * the shards by `keyColumns`, the first columns of its primary key.
+   * Rows that agree on them are in one shard, and a statement that names
+   * them runs on that shard alone. Columns that are not the first of the
+   * primary key, or none, are refused before anything is sent.
+   */
+  async createShardedTable(def: TableDef | ast.TableSpec, keyColumns: Iterable<string>): Promise<void> {
+    if (typeof keyColumns === "string") throw new TypeError("expected a list of column names");
+    const table = spec(def);
+    const key = Array.from(keyColumns);
+    if (key.length === 0 || key.some((column, at) => column !== table.primaryKey[at])) {
+      throw new DbError(ErrorCode.InvalidRequest, `the shard key of table ${JSON.stringify(table.name)} is the first columns of its primary key ${listed(table.primaryKey)}: not ${listed(key)}`);
+    }
+    ok(await this.call({ kind: "shard", shard: { kind: "create_table", def: table, key: key.length, ifNotExists: false } }));
+  }
+
+  /**
+   * In a sharded database: creates a reference table, copied whole into
+   * every shard. For small tables read beside the others and seldom
+   * written: every statement finds it on its own shard, and a write to
+   * it is made on all of them at once.
+   */
+  async createReferenceTable(def: TableDef | ast.TableSpec): Promise<void> {
+    ok(await this.call({ kind: "shard", shard: { kind: "create_table", def: spec(def), key: 0, ifNotExists: false } }));
+  }
+
+  /**
    * Closes the idle connections now, and the ones in use as they are
    * released. The client can still be used and will reconnect.
    */
@@ -657,6 +707,8 @@ export class Client extends Db {
    * Starts a transaction that is the database's only writer until it
    * ends. It waits for any other writer to finish, and every other
    * writer then waits for it: keep it short. Its commit cannot conflict.
+   * In a sharded database it is on one shard: a statement of it for a
+   * second is refused with `ErrorCode.SeveralShards`.
    */
   begin(): Promise<Transaction> {
     return this.beginWith("exclusive");
@@ -705,6 +757,12 @@ export class Client extends Db {
    * transaction in eight is then run beside the others at all, which is
    * enough to notice when the conflicts are over.
    *
+   * In a sharded database a transaction that comes to several shards
+   * cannot be the only writer. When that run is refused with
+   * `ErrorCode.SeveralShards`, `work` is run beside the others again for
+   * as long as it conflicts, up to 24 runs in all, and the conflict of
+   * the last is then thrown.
+   *
    * The transaction begins on the server with its first statement, not
    * when `work` is called: the two are sent as one request. What it sees
    * of the database is as of that statement. (For statements that need
@@ -716,8 +774,34 @@ export class Client extends Db {
     // conflicts: a second such run is not made, and of the first runs
     // only enough to notice when that is over.
     const first = this.pool.firstRun();
-    for (let run = 0; run < this.pool.config.optimisticRuns; run++) {
-      if (run === 0 ? first === null : this.pool.contended()) break;
+    // Once the run as the only writer was refused because the
+    // transaction spans shards, every run is beside the others.
+    let across = false;
+    let conflict: unknown;
+    for (let run = 0; !across || run < RUNS_ACROSS; run++) {
+      if (!across && (run >= this.pool.config.optimisticRuns || (run === 0 ? first === null : this.pool.contended()))) {
+        const tx = await this.beginLater("exclusive");
+        let value: T;
+        try {
+          value = await work(tx);
+        } catch (e) {
+          // By what the transaction was told, not by what `work`
+          // throws, which may be an error of its own making.
+          const several = tx.cameToSeveralShards;
+          await tx.abandon();
+          if (!several) throw e;
+          across = true;
+          continue;
+        }
+        try {
+          await tx.commit();
+        } catch (e) {
+          if (!(e instanceof DbError && e.code === ErrorCode.SeveralShards)) throw e;
+          across = true;
+          continue;
+        }
+        return value;
+      }
       const tx = await this.beginLater("optimistic");
       let value: T;
       try {
@@ -727,6 +811,7 @@ export class Client extends Db {
         await tx.abandon();
         if (!conflicted) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        conflict = e;
         continue;
       }
       try {
@@ -734,12 +819,13 @@ export class Client extends Db {
       } catch (e) {
         if (!(e instanceof DbError && e.code === ErrorCode.Conflict)) throw e;
         if (run === 0) this.pool.noteFirstRun(true, 1);
+        conflict = e;
         continue;
       }
       if (run === 0) this.pool.noteFirstRun(false, first ?? 1);
       return value;
     }
-    return this.exclusive(work);
+    throw conflict;
   }
 
   /**
@@ -1125,6 +1211,22 @@ export class Admin {
    */
   async detach(name: string): Promise<void> {
     ok(await this.call({ kind: "detach", name }));
+  }
+
+  /**
+   * Asks a server of a cluster to make a sharded database: one database
+   * to whoever connects to it by its name, split into `shards` shards, a
+   * power of two from 1 to 1024, which the cluster spreads over its
+   * servers. Its tables are made with `Client.createShardedTable` and
+   * `Client.createReferenceTable`.
+   */
+  async createShardedDatabase(name: string, password: string, shards: number): Promise<void> {
+    ok(await this.call({ kind: "create_sharded", name, password, shards, ifNotExists: false }));
+  }
+
+  /** The same, unless a database of that name exists, which is left as it is. */
+  async createShardedDatabaseIfNotExists(name: string, password: string, shards: number): Promise<void> {
+    ok(await this.call({ kind: "create_sharded", name, password, shards, ifNotExists: true }));
   }
 
   /**
