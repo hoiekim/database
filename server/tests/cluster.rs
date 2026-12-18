@@ -843,6 +843,48 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     Ok(())
 }
 
+// R-O23. A database let go by one server is taken up by another without
+// being copied: it answers from the pages it is asked for, and what the
+// first server may still do is nothing to it. Taken back by force, as
+// the archive has it, it is all there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_taken_up_by_another_server_without_being_copied() -> DbResult<()> {
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_database("big", PASSWORD).await?;
+    let db = Client::connect_url(&url(&router, "big")).await?;
+    db.create_table(events()).await?;
+    let body = "x".repeat(1000);
+    for from in (0..4000i64).step_by(500) {
+        let rows = (from..from + 500).fold(Insert::into("events").columns(["id", "body"]), |insert, id| insert.values([Value::Int(id), Value::Text(body.clone())]));
+        db.insert(rows).await?;
+    }
+    let catalog = shared.catalog();
+    let holder = catalog.read("big").unwrap().unwrap().node;
+    let at = |n: usize| format!("127.0.0.1:{}", nodes[n].port);
+    let direct = [nodes[0].admin().await, nodes[1].admin().await];
+    let (first, second) = if at(0) == holder { (0, 1) } else { (1, 0) };
+    direct[first].admin().detach("big").await?;
+    direct[second].admin().attach("big", false).await?;
+    // It is there with a handful of its pages, and answers.
+    let pages = |stats: &str| -> Option<u64> { stats.lines().find(|line| line.starts_with("pages of big:"))?.split_whitespace().nth(3)?.parse().ok() };
+    let there = Client::connect_url(&format!("database://big:{PASSWORD}@{}", at(second))).await?;
+    assert!(there.get("events", [3999]).await?.is_some());
+    let here = pages(&direct[second].admin().stats().await?).expect("the server says how many of its pages it has");
+    assert!(here < 40, "{here} pages of about 600 were read to answer one row");
+    let rows = async |db: &Client| -> DbResult<i64> { Ok(column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0]) };
+    assert_eq!(rows(&there).await?, 4000);
+    there.insert(Insert::into("events").set("id", 4000).set("body", "after")).await?;
+    // By force, the first server takes it as the archive has it: whole.
+    direct[second].admin().checkpoint().await?;
+    direct[first].admin().attach("big", true).await?;
+    let back = Client::connect_url(&format!("database://big:{PASSWORD}@{}", at(first))).await?;
+    assert_eq!(rows(&back).await?, 4001);
+    Ok(())
+}
+
 // R-O21. A sharded database (docs/SCALING.md, section 1): its shards and its
 // order are databases of the cluster under names no client can give, and
 // it is made, listed and dropped as one.
@@ -1409,9 +1451,11 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     let exclusive = shop.begin().await?;
     exclusive.update(Update::table("accounts").key([here]).set("balance", 7)).await?;
     let refused = exclusive.update(Update::table("accounts").key([there]).set("balance", 7)).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(refused.code, ErrorCode::SeveralShards);
     assert!(refused.message.contains("one shard"), "{refused}");
-    exclusive.rollback().await?;
+    // Committed regardless, nothing of it takes effect.
+    assert_eq!(exclusive.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(balance(&shop, here).await?, 95);
     let tx = shop.begin_optimistic().await?;
     let refused = tx.update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0)).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
@@ -1498,9 +1542,13 @@ async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any
     conn.ask(begin(TxnKind::Exclusive), 1).await?;
     conn.ask(add(here, 1), 1).await?;
     let refused = conn.ask(add(there, 1), 1).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(refused.code, ErrorCode::SeveralShards);
     assert!(refused.message.contains("one shard"), "{refused}");
-    conn.ask(Request::Rollback, 1).await?;
+    // Refused so, it can only be ended, and what it did on the first
+    // shard is undone even by a commit.
+    assert_eq!(conn.ask(add(here, 1), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(balance(&shop, here).await?, 91);
     // A reading transaction reads each shard as it was when it came to it.
     conn.ask(begin(TxnKind::Read), 1).await?;
     assert_eq!(seen(conn.ask(read(here), 1).await?), Value::Int(91));

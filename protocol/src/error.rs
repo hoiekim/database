@@ -66,6 +66,11 @@ pub enum ErrorCode {
     /// was run: read the map again and send it to the shard that has
     /// the key.
     WrongShard = 25,
+    /// A transaction that is its shard's only writer was sent a
+    /// statement for a second shard of a sharded database. The statement
+    /// was not run: end the transaction, and run it as an optimistic
+    /// one, which may span shards.
+    SeveralShards = 26,
 }
 
 impl ErrorCode {
@@ -96,6 +101,7 @@ impl ErrorCode {
             23 => NotPrepared,
             24 => Unmet,
             25 => WrongShard,
+            26 => SeveralShards,
             _ => Internal,
         }
     }

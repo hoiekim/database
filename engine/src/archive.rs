@@ -139,7 +139,7 @@ pub fn parse_history(history: &str) -> Option<(&str, [u8; 16])> {
     Some((name, uuid))
 }
 
-fn base_file(generation: u64) -> String {
+pub(crate) fn base_file(generation: u64) -> String {
     format!("base-{generation:010}")
 }
 
@@ -152,6 +152,14 @@ fn log_file(generation: u64) -> String {
 pub struct Listing {
     pub bases: Vec<u64>,
     pub logs: Vec<u64>,
+    /// Its layers, each by the first and the last checkpoint it holds
+    /// the pages of (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub layers: Vec<(u64, u64)>,
+    /// The history it carries on, and the log file of that one it
+    /// begins at, if it was taken up from another's pages.
+    #[cfg(feature = "cluster")]
+    pub from: Option<(u64, String)>,
 }
 
 impl Listing {
@@ -159,7 +167,12 @@ impl Listing {
     /// base that is not there. `None` without a base, since log files
     /// apply to nothing then.
     pub fn next(&self) -> Option<u64> {
+        #[cfg(not(feature = "cluster"))]
         let mut next = *self.bases.last()?;
+        // A history that carries on another's pages begins where it
+        // took them up.
+        #[cfg(feature = "cluster")]
+        let mut next = self.bases.last().copied().or(self.from.as_ref().map(|(generation, _)| *generation))?;
         while self.logs.binary_search(&next).is_ok() {
             next += 1;
         }
@@ -216,7 +229,12 @@ impl Archive {
         &self.dir
     }
 
-    fn history_dir(&self, history: &str) -> PathBuf {
+    #[cfg(feature = "cluster")]
+    pub(crate) fn vfs(&self) -> &dyn Vfs {
+        &*self.vfs
+    }
+
+    pub(crate) fn history_dir(&self, history: &str) -> PathBuf {
         self.dir.join(history)
     }
 
@@ -247,17 +265,26 @@ impl Archive {
                 listing.bases.push(generation);
             } else if let Some(generation) = file.strip_prefix("wal-").and_then(|g| g.parse().ok()) {
                 listing.logs.push(generation);
+            } else {
+                #[cfg(feature = "cluster")]
+                if let Some(layer) = crate::layer::parse_layer(&file) {
+                    listing.layers.push(layer);
+                } else if let Some(from) = crate::layer::parse_from(&file) {
+                    listing.from = Some(from);
+                }
             }
         }
         listing.bases.sort_unstable();
         listing.logs.sort_unstable();
+        #[cfg(feature = "cluster")]
+        listing.layers.sort_unstable();
         Ok(listing)
     }
 
     /// Writes one file of a history, so that it is there whole or not at
     /// all: under another name, synced, then renamed, and the directory
     /// synced.
-    fn put(&self, history: &str, name: &str, write: &mut dyn FnMut(&dyn File) -> Result<()>) -> Result<()> {
+    pub(crate) fn put(&self, history: &str, name: &str, write: &mut dyn FnMut(&dyn File) -> Result<()>) -> Result<()> {
         let dir = self.history_dir(history);
         self.vfs.create_dir_all(&dir)?;
         let writing = dir.join(format!("{name}{WRITING}"));
@@ -380,6 +407,10 @@ impl Archive {
         let dir = self.history_dir(history);
         let bases: Vec<String> = listing.bases.iter().filter(|g| **g < generation).map(|g| base_file(*g)).collect();
         let logs: Vec<String> = listing.logs.iter().filter(|g| **g < generation).map(|g| log_file(*g)).collect();
+        // A layer from before the base holds pages the base has, or
+        // newer ones of them.
+        #[cfg(feature = "cluster")]
+        let logs: Vec<String> = logs.into_iter().chain(listing.layers.iter().filter(|(_, to)| *to <= generation).map(|(from, to)| crate::layer::layer_file(*from, *to))).collect();
         for names in [&bases, &logs] {
             for name in names {
                 self.vfs.remove(&dir.join(name))?;
@@ -434,7 +465,7 @@ impl Archive {
         self.vfs.exists(&self.history_dir(history).join(base_file(generation)))
     }
 
-    fn open(&self, history: &str, name: &str) -> Result<Arc<dyn File>> {
+    pub(crate) fn open(&self, history: &str, name: &str) -> Result<Arc<dyn File>> {
         Ok(self.vfs.open(&self.history_dir(history).join(name), false)?)
     }
 
@@ -638,6 +669,9 @@ pub struct Progress {
     pub chain: Chain,
     pub logs_written: u64,
     pub bases_written: u64,
+    /// The layers written: each a checkpoint's pages (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub layers_written: u64,
     /// Log files a checkpoint has passed that wait in the data directory
     /// to be copied.
     pub kept: usize,
@@ -671,7 +705,21 @@ pub fn horizon(keep: std::time::Duration) -> i64 {
 
 impl Default for Progress {
     fn default() -> Self {
-        Progress { chain: Chain::Unknown, logs_written: 0, bases_written: 0, kept: 0, error: None, known: None, base: None, base_time: 0, removed: 0, unremoved: None, damaged: None }
+        Progress {
+            chain: Chain::Unknown,
+            logs_written: 0,
+            bases_written: 0,
+            #[cfg(feature = "cluster")]
+            layers_written: 0,
+            kept: 0,
+            error: None,
+            known: None,
+            base: None,
+            base_time: 0,
+            removed: 0,
+            unremoved: None,
+            damaged: None,
+        }
     }
 }
 

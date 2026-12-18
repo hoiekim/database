@@ -10,6 +10,8 @@ pub mod archive;
 pub mod blob;
 pub mod btree;
 pub mod cache;
+#[cfg(feature = "cluster")]
+pub mod cached;
 pub mod catalog;
 pub mod db;
 pub mod dump;
@@ -19,6 +21,8 @@ pub mod eval;
 pub mod exec;
 pub mod fts;
 pub mod keys;
+#[cfg(feature = "cluster")]
+pub mod layer;
 mod near;
 pub mod pack;
 pub mod page;

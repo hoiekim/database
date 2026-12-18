@@ -520,7 +520,9 @@ pub(super) struct Spanning {
     /// The savepoints that stand, the oldest first: a shard it comes to
     /// later is given them before anything else.
     savepoints: Vec<String>,
-    /// It began with a statement that was refused: it can only be ended.
+    /// It began with a statement that was refused, or was sent a
+    /// statement it cannot take as the kind it is: it can only be
+    /// ended, and nothing of it takes effect.
     dead: bool,
 }
 
@@ -542,7 +544,7 @@ impl Session {
             return Ok(at);
         }
         if spanning.kind == TxnKind::Exclusive && !spanning.open.is_empty() {
-            return Err(DbError::invalid("a transaction that is its shard's only writer is on one shard: this one has come to a second. Begin an optimistic one, which runs beside other writers and may span shards"));
+            return Err(DbError::new(ErrorCode::SeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. End it, and run it as an optimistic one, which runs beside other writers and may span shards"));
         }
         let (kind, lock_wait_ms, time, savepoints) = (spanning.kind, spanning.lock_wait_ms, spanning.time, spanning.savepoints.clone());
         let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
@@ -566,7 +568,7 @@ impl Session {
     /// Answers a request inside the connection's transaction.
     async fn spanning_request(&mut self, request: Request) -> DbResult<Vec<Response>> {
         if self.spanning.as_ref().is_some_and(|spanning| spanning.dead) {
-            return Err(DbError::new(ErrorCode::TransactionAborted, "the transaction's first statement was refused: it can only be ended"));
+            return Err(DbError::new(ErrorCode::TransactionAborted, "a statement of the transaction was refused in a way that leaves it nothing to do: it can only be ended"));
         }
         match request {
             Request::Savepoint(name) => {
@@ -613,7 +615,18 @@ impl Session {
                     Route::Any => self.spanning.as_ref().unwrap().open.first().map_or(0, |(shard, _)| *shard),
                     route => route.one().ok_or_else(only_one_shard)?,
                 };
-                let at = self.spanning_on(shard).await?;
+                let at = match self.spanning_on(shard).await {
+                    Ok(at) => at,
+                    Err(e) => {
+                        // Its shard's only writer, come to a second
+                        // shard: what it did on the first is not to be
+                        // committed by a client that goes on regardless.
+                        if e.code == ErrorCode::SeveralShards {
+                            self.spanning.as_mut().unwrap().dead = true;
+                        }
+                        return Err(e);
+                    }
+                };
                 let sent = self.as_role(statement);
                 self.spanning.as_mut().unwrap().open[at].1.ask(sent, answers).await
             }
@@ -648,7 +661,7 @@ impl Session {
         };
         if !commit || dead {
             undo(open).await;
-            return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "the transaction's first statement was refused: nothing of it took effect")) } else { Ok(vec![Response::Ok]) };
+            return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "a statement of the transaction was refused in a way that left it nothing to do: nothing of it took effect")) } else { Ok(vec![Response::Ok]) };
         }
         // On one shard, or reading only: each shard ends its own.
         if open.len() < 2 || kind != TxnKind::Optimistic {

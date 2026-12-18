@@ -1,10 +1,10 @@
 # A cluster for big data: the design
 
-**Status: phases 0 to 2 built; the rest proposed.** What is built is
+**Status: phases 0 to 3 built; the rest proposed.** What is built is
 said under "Phases", phase by phase, with what it measured, and is
-described as the code has it in `DESIGN.md` ("A sharded database"),
-`OPERATIONS.md` and `PROTOCOL.md`. Sections 3, 4, 6 and 7 describe
-what is not built yet.
+described as the code has it in `DESIGN.md` ("A sharded database",
+"Pages in the archive"), `OPERATIONS.md` and `PROTOCOL.md`. Sections
+4, 6 and 7 describe what is not built yet.
 
 ## Goals
 
@@ -346,20 +346,41 @@ bounded by the object store, and a server's disk by its budget.
 
 **Taking a shard up costs what its first queries read.** A shard that is
 let go ends with a checkpoint whose layer is written. A server that
-takes it up reads the layer indexes it needs and nothing else before the
-first request: within 500 ms whatever the shard's size (G1).
+takes it up reads the layers' indexes and nothing else before the
+first request: within 500 ms whatever the shard's size (G1). What it
+reads is four bytes for each page changed since the newest base, so
+the bound is on that and not on the shard: a history that has gone
+long without a base, on a shard most of which has changed, takes
+longer, and the remedy is the base.
 
-**New bases are made from layers, away from requests.** As layers pile
-up, any server can make a new base, every page of the shard as of one
-checkpoint, from the last base and the layers after it. The archive
-then lets go of what is older by its own rule (`DATABASE_ARCHIVE_DAYS`).
-Restoring to a moment works as it does now: a base, the layers up to the
-last checkpoint before the moment, then the log.
+**Layers are put together as they pile up.** One layer for each
+checkpoint would be thousands between two bases, and whoever takes the
+shard up reads every index. So sixteen layers of a kind in a row are
+written again as one, which holds each page once, and removed: a
+history then holds a few dozen however long it runs, and each page is
+written to the archive a few times over, not once for every sixteen
+checkpoints. A base is still made by the server that has the shard,
+from its own file, when the newest is as old as the archive keeps
+(`DATABASE_ARCHIVE_DAYS`); making one from the last base and the
+layers after it, in the store and away from any server, as first
+written here, is not built, and a shard whose pages are mostly not on
+its server pays for a base by reading them. Restoring to a moment
+works as it does now: a base, then the log; or, for a history with no
+base yet, the pages it was taken up with.
+
+**A shard taken up is a new history that carries the old one on.**
+First written here as one history that servers hand on. But the rule
+that keeps two servers from writing one history (`DESIGN.md`, "The
+archive": a database restored is a new history, under a new uuid) is
+what a takeover needs too (section 4): what a server that was thought
+dead still writes must land where nobody reads it. So a history names
+the one it carries on and the log file of it that it begins at, and
+its pages are its own layers' and, under them, that one's as of then.
 
 **A layer is never changed once written.** So a query can read a shard
 that no server has, as of its last checkpoint, straight from the store,
 without taking it up (section 6). And a shard can be split without its
-pages being copied (section 7).
+pages being copied (section 7). Neither is built yet.
 
 **What it costs.** One object is written per checkpoint per shard. A
 checkpoint runs when the log passes 8 MiB, after five quiet seconds,

@@ -120,11 +120,28 @@ pub struct Options {
     /// (`plan.rs`). Where not, such a query reads its whole table, as
     /// one that asks for it with `Access::Whole` always does.
     pub plan: bool,
+    /// With an archive: each checkpoint's pages are written there as a
+    /// layer, and the data file keeps on this disk only the pages this
+    /// allows it (`cached.rs`). `None` writes no layers.
+    #[cfg(feature = "cluster")]
+    pub layers: Option<Arc<crate::cached::Budget>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { sync: true, limits: Limits::default(), checkpoint_bytes: 8 * 1024 * 1024, plan: true, archive: None, archive_every: Duration::from_secs(60), archive_keep: Duration::from_secs(7 * 24 * 3600), archive_retry: ARCHIVE_RETRY, damaged_retry: DAMAGED_RETRY }
+        Options {
+            sync: true,
+            limits: Limits::default(),
+            checkpoint_bytes: 8 * 1024 * 1024,
+            plan: true,
+            archive: None,
+            archive_every: Duration::from_secs(60),
+            archive_keep: Duration::from_secs(7 * 24 * 3600),
+            archive_retry: ARCHIVE_RETRY,
+            damaged_retry: DAMAGED_RETRY,
+            #[cfg(feature = "cluster")]
+            layers: None,
+        }
     }
 }
 
@@ -211,6 +228,14 @@ pub struct Database {
     /// When something was last refused the archive, and how long after
     /// that a checkpoint is due for trying again: see `settle_logs`.
     archive_failed: Mutex<Option<(Instant, Duration)>>,
+    /// The data file as a cache of its pages in the archive, where the
+    /// archive is given each checkpoint's pages.
+    #[cfg(feature = "cluster")]
+    cached: std::sync::OnceLock<Arc<crate::cached::Cached>>,
+    /// Whether the archive is next given a base and not a layer: it is
+    /// not known to hold every page of the last checkpoint.
+    #[cfg(feature = "cluster")]
+    base_due: AtomicBool,
 }
 
 pub(crate) fn data_path(dir: &Path, name: &str) -> PathBuf {
@@ -351,6 +376,8 @@ impl Database {
             vfs.remove(&making)?;
         }
         let file = vfs.open(&making, true)?;
+        #[cfg(feature = "cluster")]
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, true)?;
         let store = Arc::new(Store::create(file, cache, store_id, uuid, options.limits)?);
         let mut wal = Wal::create(vfs.clone(), dir, name, uuid, 1, 0, options.sync)?;
         if options.archive.is_some() {
@@ -360,6 +387,8 @@ impl Database {
         vfs.sync_dir(dir)?;
         let catalog = Catalog { next_table_id: 1, ..Catalog::default() };
         let db = Self::assemble(vfs, dir, name, store, wal, 0, catalog, options);
+        #[cfg(feature = "cluster")]
+        db.keep_cached(cached)?;
         // The archive begins with the database: a base of it empty.
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
         db.fatal(db.settle_logs(1, false))?;
@@ -370,6 +399,8 @@ impl Database {
     /// last checkpoint.
     pub fn open(vfs: Arc<dyn Vfs>, dir: &Path, name: &str, cache: Arc<PageCache>, store_id: u32, options: Options) -> Result<Arc<Database>> {
         let file = vfs.open(&data_path(dir, name), false)?;
+        #[cfg(feature = "cluster")]
+        let (file, cached) = Self::cached(&*vfs, dir, name, file, &options, false)?;
         let (store, meta, catalog_bytes, unchecked) = Store::open(file, cache, store_id, options.limits)?;
         let store = Arc::new(store);
         if let Some(copy) = unchecked {
@@ -489,6 +520,15 @@ impl Database {
             wal = wal.stamping(stamped);
         }
         let db = Self::assemble(vfs.clone(), dir, name, store, wal, version, catalog, options);
+        #[cfg(feature = "cluster")]
+        {
+            // A file with every page here, whose last checkpoint the
+            // archive is not known to hold the pages of: it is given
+            // all of them, as a base.
+            let behind = cached.as_ref().is_some_and(|cached| !cached.is_sparse() && cached.layered() != Some(meta.wal_gen));
+            db.base_due.store(behind, Ordering::Relaxed);
+            db.keep_cached(cached)?;
+        }
         db.moment.store(db.wal.moment(), Ordering::Relaxed);
         if changed {
             // Put what was replayed into the data file now, so the log
@@ -499,6 +539,71 @@ impl Database {
         }
         db.settle_logs(next_generation, false)?;
         Ok(db)
+    }
+
+    /// The data file as the store is given it: itself, or where the
+    /// archive is given each checkpoint's pages, a cache of them
+    /// (`cached.rs`). One with pages missing, whose last checkpoint the
+    /// archive is not known to hold, is first emptied and given the log
+    /// files the archive has from its newest pages on: it is then
+    /// opened as of those, and recovery brings it to its last commit.
+    #[cfg(feature = "cluster")]
+    fn cached(vfs: &dyn Vfs, dir: &Path, name: &str, file: Arc<dyn crate::vfs::File>, options: &Options, new: bool) -> Result<(Arc<dyn crate::vfs::File>, Option<Arc<crate::cached::Cached>>)> {
+        use crate::cached::{side_path, Cached};
+        let (Some(archive), Some(budget)) = (&options.archive, &options.layers) else { return Ok((file, None)) };
+        if new && vfs.exists(&side_path(dir, name)) {
+            vfs.remove(&side_path(dir, name))?;
+        }
+        let cached = Cached::open(vfs, dir, name, file, budget.clone())?;
+        if cached.is_sparse() {
+            let history = cached.history().ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and what says where the others are is damaged")))?;
+            let (from, of) = (archive.clone(), history.clone());
+            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, None)));
+            let whole = cached.layered().is_some() && crate::store::Store::peek(&*cached).is_ok_and(|meta| cached.layered() == Some(meta.wal_gen));
+            if !whole {
+                let pages = crate::layer::Pages::open(archive, &history, None)?.ok_or_else(|| Error::corrupt(format!("the data file of database {name:?} keeps only some of its pages, and the archive holds none of {history}")))?;
+                eprintln!("database: {name:?}: the archive does not hold the pages of this server's last checkpoint of it: its pages are read again from {history} as of log file {}, and the log since is applied", pages.generation);
+                cached.forget_all(u64::from(pages.pages))?;
+                // The log from there on: what this server still has of
+                // it, and before that what the archive took.
+                let (_, uuid) = archive::parse_history(&history).ok_or_else(|| Error::corrupt(format!("{history:?} is not a history's name")))?;
+                let local = wal::list_logs(vfs, dir, name)?;
+                let listing = archive.list(&history)?;
+                let mut generation = pages.generation;
+                while !local.contains(&generation) && listing.logs.binary_search(&generation).is_ok() {
+                    let read = archive.read_log(&history, &uuid, generation, &mut |_| Ok(()))?;
+                    let log = vfs.open(&wal::wal_path(dir, name, generation), true)?;
+                    log.set_len(0)?;
+                    archive.copy_log(&history, generation, read.at.max(wal::FIRST_RECORD), &*log)?;
+                    log.sync()?;
+                    generation += 1;
+                }
+                wal::remove_logs(vfs, dir, name, |g| g < pages.generation)?;
+                vfs.sync_dir(dir)?;
+                cached.set_layered(pages.generation)?;
+            }
+        }
+        Ok((cached.clone(), Some(cached)))
+    }
+
+    /// Keeps the cache the data file is, and tells it its history.
+    #[cfg(feature = "cluster")]
+    fn keep_cached(&self, cached: Option<Arc<crate::cached::Cached>>) -> Result<()> {
+        let (Some(cached), Some(archiving)) = (cached, &self.archiving) else { return Ok(()) };
+        if cached.history().as_deref() != Some(archiving.history.as_str()) {
+            cached.set_history(&archiving.history)?;
+        }
+        let (from, of) = (archiving.archive.clone(), archiving.history.clone());
+        cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, None)));
+        let _ = self.cached.set(cached);
+        Ok(())
+    }
+
+    /// The pages of the data file that are on this server's disk, those
+    /// read from the archive and those let go, where it keeps only some.
+    #[cfg(feature = "cluster")]
+    pub fn cached_pages(&self) -> Option<(u64, u64, u64)> {
+        self.cached.get().map(|cached| cached.counts())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -536,6 +641,10 @@ impl Database {
             moment: AtomicI64::new(0),
             first_commit: Mutex::new(Instant::now()),
             archive_failed: Mutex::new(None),
+            #[cfg(feature = "cluster")]
+            cached: std::sync::OnceLock::new(),
+            #[cfg(feature = "cluster")]
+            base_due: AtomicBool::new(false),
         })
     }
 
@@ -1201,6 +1310,13 @@ impl Database {
                     // A base that does not say when it was taken is
                     // taken for an old one: a new one follows it.
                     progress.base_time = progress.base.and_then(|base| archive.base(history, base).ok()).map_or(0, |base| base.time);
+                    // A history that carries on another's pages has no
+                    // base until it is as old as one may be: counted
+                    // from its first layer.
+                    #[cfg(feature = "cluster")]
+                    if progress.base.is_none() && listing.from.is_some() {
+                        progress.base_time = listing.layers.first().and_then(|(from, to)| archive.layer(history, *from, *to).ok()).map_or_else(|| self.moment.load(Ordering::Relaxed), |layer| layer.time);
+                    }
                     progress.chain = listing.next().map_or(Chain::Broken, |next| Chain::Next(progress.known.take().map_or(next, |known| known.min(next))));
                 }
                 Err(e) => return Ok(Some(said(e))),
@@ -1231,7 +1347,25 @@ impl Database {
                 return Err(why.clone());
             }
             let len = u64::from(meta.next_page) * crate::page::PAGE_SIZE as u64;
+            // A page written from here on is not one the base is known
+            // to hold as it is.
+            #[cfg(feature = "cluster")]
+            if let Some(cached) = self.cached.get() {
+                cached.changed();
+            }
             let put = self.store.named().and_then(|named| archive.put_base(history, generation, self.moment.load(Ordering::Relaxed), len, &|buf, at| self.store.read_file(buf, at), &named));
+            #[cfg(feature = "cluster")]
+            if let Some(cached) = self.cached.get() {
+                cached.archived(put.is_ok());
+                if put.is_ok() {
+                    if let Err(e) = cached.set_layered(meta.wal_gen) {
+                        return Err(e.to_string());
+                    }
+                    self.base_due.store(false, Ordering::Relaxed);
+                    // It needs the histories it carried on no more.
+                    archive.end_parents(history, self.moment.load(Ordering::Relaxed));
+                }
+            }
             progress.damaged = None;
             match put {
                 Ok(()) => {
@@ -1315,6 +1449,8 @@ impl Database {
         // lasts, nothing below is let go of for its age meanwhile, and
         // once the file is whole again it gets its base.
         let damaged = progress.damaged.is_some();
+        #[cfg(feature = "cluster")]
+        let damaged = damaged || self.base_due.load(Ordering::Relaxed);
         if continues && (base || aged || damaged) && refused.is_none() {
             // A base that was asked for, or is due. It is written after
             // the log files before it: the archive's newest base is
@@ -1322,6 +1458,21 @@ impl Database {
             // follows, and a server that starts on it knows from the
             // base alone which file the archive lacks next.
             refused = put_base(progress).err();
+        }
+        // Where the archive is given each checkpoint's pages: those
+        // written since it last took any, unless a base just held them.
+        #[cfg(feature = "cluster")]
+        if let Some(cached) = self.cached.get().filter(|cached| refused.is_none() && cached.layered() != Some(meta.wal_gen)) {
+            let pages = cached.changed();
+            let put = archive.put_layer(history, meta.wal_gen, self.moment.load(Ordering::Relaxed), meta.next_page, &pages, &|buf, at| self.store.read_file(buf, at));
+            cached.archived(put.is_ok());
+            refused = put.map_err(Error::from).and_then(|()| Ok(cached.set_layered(meta.wal_gen)?)).err().map(said);
+            if refused.is_none() {
+                progress.layers_written += 1;
+                // Put together as they pile up. What cannot be now is
+                // at the next checkpoint: the layers read as they are.
+                let _ = archive.merge_layers(history);
+            }
         }
         if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {
             // Every log file is in the archive by now. What cannot be
@@ -1425,6 +1576,8 @@ impl Database {
             vfs.remove(&path)?;
             vfs.sync_dir(dir)?;
         }
+        #[cfg(feature = "cluster")]
+        crate::cached::rename_side(vfs, dir, name, None)?;
         wal::remove_all_logs(vfs, dir, name)
     }
 
@@ -1577,6 +1730,13 @@ impl Database {
         };
         // A shard says where it is in its database's order, and how many
         // transactions across shards hold rows of it now.
+        // Where the data file keeps only some of its pages on this
+        // server: how many, and what came and went.
+        #[cfg(feature = "cluster")]
+        let archive = match self.cached.get().filter(|cached| cached.is_sparse()).map(|cached| cached.counts()) {
+            Some((here, brought, gone)) => format!("pages of {}: {here} on this server, {brought} read from the archive and {gone} let go since it was opened\n{archive}", self.name),
+            None => archive,
+        };
         #[cfg(feature = "cluster")]
         let archive = match &*latest.catalog.shard {
             shard if shard.is_empty() => archive,

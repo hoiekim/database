@@ -576,6 +576,14 @@ impl Store {
     /// `archive.rs`). The checkpoint is otherwise as it was, written as
     /// the next one is, to one copy of the header and then the other: a
     /// crash leaves the file with one uuid or the other.
+    /// What the last checkpoint of a data file that nothing has open
+    /// left in its header.
+    #[cfg(feature = "cluster")]
+    pub fn peek(file: &dyn File) -> Result<Meta> {
+        let copies = read_headers(&|buf, at| read_exact_at(file, buf, at))?;
+        Ok(newest(&copies)?.clone())
+    }
+
     pub fn rebrand(file: &dyn File, uuid: [u8; 16]) -> Result<()> {
         let copies = read_headers(&|buf, at| read_exact_at(file, buf, at))?;
         let meta = newest(&copies)?;

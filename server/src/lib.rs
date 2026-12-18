@@ -232,11 +232,16 @@ pub struct ClusterConfig {
     /// shards itself: longer than whoever put it there takes to finish
     /// it when nothing has failed.
     pub settle_after: Duration,
+    /// How many bytes of its databases' pages this server keeps on its
+    /// disk, of those the archive also holds: past that, the pages not
+    /// read lately are let go, and read from the archive when they are
+    /// next asked for. Zero: all of them.
+    pub pages: u64,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10) }
+        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10), pages: 0 }
     }
 }
 
@@ -308,8 +313,15 @@ impl State {
         let cache_pages = config.cache_bytes / database_engine::page::PAGE_SIZE;
         let limits = Limits { max_dirty: (cache_pages / 8).max(64), max_private: (cache_pages / 4).max(128) };
         let options = EngineOptions { cache_bytes: config.cache_bytes, db: Options { sync: config.sync, limits, archive_every: config.archive_every, archive_keep: config.archive_keep, plan: config.plan, ..Options::default() }, archive: config.archive.clone(), ..EngineOptions::default() };
-        #[cfg_attr(not(feature = "objects"), allow(unused_mut))]
+        #[cfg_attr(not(any(feature = "objects", feature = "cluster")), allow(unused_mut))]
         let mut options = options;
+        // A server of a cluster gives the archive each checkpoint's
+        // pages, so that another server takes a database up without
+        // copying it, and none keeps more of one than it may.
+        #[cfg(feature = "cluster")]
+        if let Some(cluster) = &config.cluster {
+            options.db.layers = Some(Arc::new(database_engine::cached::Budget::new(cluster.pages)));
+        }
         if let Some(archive) = &config.archive {
             refuse_objects(archive, "DATABASE_ARCHIVE")?;
             #[cfg(feature = "objects")]

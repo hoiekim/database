@@ -128,6 +128,9 @@ pub(crate) struct Across {
     /// The savepoints that stand, the oldest first: a shard it comes to
     /// later is given them before anything else.
     savepoints: Vec<String>,
+    /// It was refused a second shard, as its first shard's only writer:
+    /// it can only be ended, and nothing of it takes effect.
+    refused: bool,
 }
 
 fn unexpected(what: &str) -> DbError {
@@ -136,7 +139,7 @@ fn unexpected(what: &str) -> DbError {
 
 impl Across {
     pub(crate) fn new(whole: Arc<Pool>, shards: Arc<Shards>, kind: TxnKind, lock_wait_ms: u64) -> Across {
-        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new() }
+        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), refused: false }
     }
 
     /// Whether it has begun on more than one shard.
@@ -165,7 +168,8 @@ impl Across {
             return Ok(&mut self.open[at].1);
         }
         if self.kind == TxnKind::Exclusive && !self.open.is_empty() {
-            return Err(DbError::invalid("a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards"));
+            self.refused = true;
+            return Err(DbError::new(ErrorCode::SeveralShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards"));
         }
         let mut conn = self.shards.pool(&self.whole, shard).acquire().await?;
         match self.kind {
@@ -228,6 +232,9 @@ impl Across {
     /// Commits the transaction, or rolls it back, on every shard it
     /// has begun on.
     pub(crate) async fn finish(mut self, commit: bool) -> DbResult<()> {
+        // Refused a second shard, what it did on the first is undone:
+        // also for whoever goes on to commit regardless.
+        let (commit, refused) = (commit && !self.refused, commit && self.refused);
         let mut open = std::mem::take(&mut self.open);
         let end = async |conn: &mut PooledConn, request: Request| {
             // Whatever the answer, the shard has ended it.
@@ -240,6 +247,9 @@ impl Across {
             for (_, conn) in &mut open {
                 let ended = end(conn, if commit { Request::Commit } else { Request::Rollback }).await;
                 outcome = outcome.and(ended);
+            }
+            if refused {
+                return Err(DbError::new(ErrorCode::TransactionAborted, "the transaction was refused a second shard: nothing of it took effect"));
             }
             return outcome;
         }

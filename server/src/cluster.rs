@@ -725,7 +725,11 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         // had it since, the file is the database: the archive is not read.
         let warm = kept_history(&state, &name).is_some_and(|kept| kept == record.history) && state.engine.resume_database(&name).map_err(|e| e.into_db())?;
         forget_kept(&state, &name);
-        if !warm {
+        // From the archive: its pages as they are asked for, where the
+        // archive has them so and the log holds nothing after them;
+        // otherwise all of it, with the log applied.
+        let carried = !warm && !force && state.engine.take_up(&record.history, &name).map_err(|e| e.into_db())?;
+        if !warm && !carried {
             state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
         }
         state.access.lock().unwrap().set_note(&name, &record.note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
@@ -750,7 +754,9 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         // What it was restored from is carried on under the new history.
         // Taken by force, the old one is another server's still, to be
         // looked at when that server is back.
-        if !force && !warm {
+        // One whose pages the new history still reads is ended when
+        // that one has a base of its own.
+        if !force && !warm && !carried {
             let _ = state.engine.end_history_named(&record.history);
         }
         cluster.activity(&state, &name);

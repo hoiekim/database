@@ -726,6 +726,7 @@ impl Engine {
             // again, the database carries on from it as after a stop in
             // good order, and the archive's copy of its log continues.
             let kept = format!("{name}{ASLEEP}");
+            crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
             for generation in wal::list_logs(vfs, dir, name)? {
                 vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
@@ -751,6 +752,94 @@ impl Engine {
         Database::destroy(&*self.inner.vfs, &self.inner.dir, name)
     }
 
+    /// Has the database of `history` here as `name` without copying it:
+    /// its data file begins with no page, and each is read from the
+    /// archive when it is first asked for (`cached.rs`). It is a new
+    /// history that carries the old one on (`layer.rs`), so that what
+    /// its last server may still write to the old one is none of its.
+    ///
+    /// False, with nothing changed, where that cannot be done and the
+    /// database is restored whole instead (`recover_database`): the
+    /// engine writes no layers, the archive holds none of `history`, or
+    /// its log holds commits after its newest pages, which only a
+    /// replay brings in.
+    #[cfg(feature = "cluster")]
+    pub fn take_up(&self, history: &str, name: &str) -> Result<bool> {
+        use crate::cached::Cached;
+        use crate::layer::Pages;
+        let archive = self.archive()?.clone();
+        let Some(budget) = self.inner.options.db.layers.clone() else { return Ok(false) };
+        check_stored_name(name)?;
+        let Some((_, old)) = archive::parse_history(history) else { return Ok(false) };
+        let _one = self.inner.recovering.lock().unwrap();
+        if self.inner.databases().contains_key(name) {
+            return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
+        }
+        let Some(pages) = Pages::open(&archive, history, None)? else { return Ok(false) };
+        let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        let temp = format!("{name}{RECOVERING}");
+        let sweep = || -> Result<()> {
+            let path = data_path(dir, &temp);
+            if vfs.exists(&path) {
+                vfs.remove(&path)?;
+            }
+            crate::cached::rename_side(vfs, dir, &temp, None)?;
+            wal::remove_all_logs(vfs, dir, &temp)?;
+            Ok(vfs.sync_dir(dir)?)
+        };
+        sweep()?;
+        let built = (|| -> Result<bool> {
+            let file = vfs.open(&data_path(dir, &temp), true)?;
+            let cached = Cached::open(vfs, dir, &temp, file, budget)?;
+            let (from, of) = (archive.clone(), history.to_string());
+            cached.read_from(Box::new(move || Pages::open(&from, &of, None)));
+            cached.forget_all(u64::from(pages.pages))?;
+            // The header is the first of it here. A log that holds a
+            // commit after it is not these pages' alone to carry on.
+            let meta = Store::peek(&*cached)?;
+            let listing = archive.list(history)?;
+            for generation in listing.logs.iter().filter(|generation| **generation >= meta.wal_gen) {
+                let mut commits = 0;
+                archive.read_log(history, &old, *generation, &mut |_| {
+                    commits += 1;
+                    Ok(())
+                })?;
+                if commits > 0 {
+                    return Ok(false);
+                }
+            }
+            let uuid = random_uuid();
+            let child = archive::history_name(name, &uuid);
+            Store::rebrand(&*cached, uuid)?;
+            crate::vfs::File::sync(&*cached)?;
+            // The new history: where it begins, and the one layer that
+            // makes these pages its own, the header under its uuid.
+            archive.put_from(&child, pages.generation, history)?;
+            let changed = cached.changed();
+            let put = archive.put_layer(&child, meta.wal_gen, pages.time, pages.pages, &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at));
+            cached.archived(put.is_ok());
+            put?;
+            cached.set_history(&child)?;
+            cached.set_layered(meta.wal_gen)?;
+            Ok(true)
+        })();
+        match built {
+            Ok(true) => {}
+            other => {
+                let _ = sweep();
+                return other;
+            }
+        }
+        wal::remove_all_logs(vfs, dir, name)?;
+        crate::cached::rename_side(vfs, dir, &temp, Some(name))?;
+        vfs.rename(&data_path(dir, &temp), &data_path(dir, name))?;
+        vfs.sync_dir(dir)?;
+        let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
+        let db = self.inner.adopt(Database::open(self.inner.vfs.clone(), dir, name, self.inner.cache.clone(), id, self.inner.options_for(name))?);
+        self.inner.databases().insert(name.to_string(), db);
+        Ok(true)
+    }
+
     /// Has back a database this server let go of and kept the file of
     /// (`detach_database`), as it was then. The caller knows that no
     /// server has had it since. False if no file was kept.
@@ -770,6 +859,7 @@ impl Engine {
         for generation in wal::list_logs(vfs, dir, &kept)? {
             vfs.rename(&wal::wal_path(dir, &kept, generation), &wal::wal_path(dir, name, generation))?;
         }
+        crate::cached::rename_side(vfs, dir, &kept, Some(name))?;
         vfs.rename(&data_path(dir, &kept), &data_path(dir, name))?;
         vfs.sync_dir(dir)?;
         let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
@@ -787,6 +877,7 @@ impl Engine {
             self.inner.vfs.remove(&path)?;
             self.inner.vfs.sync_dir(&self.inner.dir)?;
         }
+        crate::cached::rename_side(&*self.inner.vfs, &self.inner.dir, &kept, None)?;
         wal::remove_logs(&*self.inner.vfs, &self.inner.dir, &kept, |_| true)
     }
 
@@ -817,7 +908,11 @@ impl Engine {
     /// that is no reason to keep the database.
     fn end_history(&self, db: &Database) {
         if let (Some(archive), Some((history, _))) = (&self.inner.options.db.archive, db.archive_progress()) {
-            let _ = archive.end(&history, database_protocol::time::now_micros());
+            let now = database_protocol::time::now_micros();
+            let _ = archive.end(&history, now);
+            // And those it carried on, which were kept for it alone.
+            #[cfg(feature = "cluster")]
+            archive.end_parents(&history, now);
         }
     }
 
@@ -855,6 +950,8 @@ impl Engine {
             self.end_history(&old);
         }
         crate::wal::remove_all_logs(vfs, dir, name)?;
+        #[cfg(feature = "cluster")]
+        crate::cached::rename_side(vfs, dir, temp, Some(name))?;
         vfs.rename(&dir.join(format!("{temp}.db")), &dir.join(format!("{name}.db")))?;
         crate::wal::remove_all_logs(vfs, dir, temp)?;
         vfs.sync_dir(dir)?;
@@ -965,6 +1062,8 @@ impl Engine {
             if vfs.exists(&path) {
                 vfs.remove(&path)?;
             }
+            #[cfg(feature = "cluster")]
+            crate::cached::rename_side(&**vfs, dir, &temp, None)?;
             wal::remove_all_logs(&**vfs, dir, &temp)?;
             Ok(vfs.sync_dir(dir)?)
         };
@@ -1002,25 +1101,56 @@ impl Engine {
                 break;
             }
         }
-        let Some(base) = chosen else {
-            return Err(refused(match listing.bases.first() {
-                Some(oldest) => format!("its oldest base, {oldest}, was taken after it"),
-                None => "the archive holds no base of it".to_string(),
-            }));
-        };
         let file = vfs.open(&data_path(dir, temp), true)?;
         file.set_len(0)?;
-        archive.copy_base(history, &base, Some(&*file))?;
+        // Where the restore begins: the log file that follows the pages
+        // it starts from, and a time no commit in them was made after.
+        let (began, began_at) = match chosen {
+            Some(base) => {
+                archive.copy_base(history, &base, Some(&*file))?;
+                (base.generation, base.time)
+            }
+            // A history that carries another's pages on and has no base
+            // yet begins with the pages it took up: read here whole,
+            // from wherever they are.
+            #[cfg(feature = "cluster")]
+            None if listing.from.is_some() && !listing.layers.is_empty() => {
+                let first = listing.layers.iter().map(|(_, to)| *to).min().expect("it has a layer");
+                let pages = crate::layer::Pages::open(archive, history, Some(first))?.ok_or_else(|| refused("the archive holds no pages of it".to_string()))?;
+                let before = match to {
+                    Moment::End => true,
+                    Moment::Time(time) => pages.time <= time,
+                    Moment::Position { generation, .. } => pages.generation <= generation,
+                };
+                if !before {
+                    return Err(refused(format!("it carries on {} from log file {first}, and the moment is before that: restore that history", pages.histories.get(1).map_or("another history", String::as_str))));
+                }
+                let mut page = vec![0u8; crate::page::PAGE_SIZE];
+                file.set_len(u64::from(pages.pages) * crate::page::PAGE_SIZE as u64)?;
+                for n in 0..pages.pages {
+                    if pages.read(n, &mut page)? {
+                        file.write_at(&page, u64::from(n) * crate::page::PAGE_SIZE as u64)?;
+                    }
+                }
+                (pages.generation, pages.time)
+            }
+            None => {
+                return Err(refused(match listing.bases.first() {
+                    Some(oldest) => format!("its oldest base, {oldest}, was taken after it"),
+                    None => "the archive holds no base of it".to_string(),
+                }))
+            }
+        };
         file.sync()?;
         drop(file);
 
-        let mut restored = Restored { base: base.generation, commits: 0, last: None };
+        let mut restored = Restored { base: began, commits: 0, last: None };
         // The time up to which the files read so far are known to be
         // all that was committed: the base's, then each file's seal.
-        let mut whole_until = base.time;
+        let mut whole_until = began_at;
         // Where the file before ended, if it held records.
         let mut before: Option<u64> = None;
-        let mut generation = base.generation;
+        let mut generation = began;
         loop {
             if listing.logs.binary_search(&generation).is_err() {
                 // The archive ends here, as far as it is whole.
@@ -1029,7 +1159,7 @@ impl Engine {
                 }
                 let ends = match restored.last {
                     Some((g, end, time)) => format!("the archive ends with the commit at {}, made {}", archive::position_text(g, end), archive::time_text(time.unwrap_or(0))),
-                    None => format!("the archive holds no commit after base {}", base.generation),
+                    None => format!("the archive holds no commit after base {began}"),
                 };
                 match to {
                     Moment::End => break,

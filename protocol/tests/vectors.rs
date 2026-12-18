@@ -48,7 +48,7 @@ const _: () = assert!(PROTOCOL_VERSION >= VECTORS_VERSION);
 
 /// The highest error code of that version. Codes above it belong to later
 /// versions and are not described here.
-const LAST_ERROR_CODE: u8 = 24;
+const LAST_ERROR_CODE: u8 = 26;
 
 // ------------------------------------------------------------ describing
 //
@@ -179,7 +179,7 @@ const FUNCS: [(Func, &str); 52] = [
     (Func::Headline, "headline"),
 ];
 
-const ERROR_CODES: [(ErrorCode, &str); 24] = [
+const ERROR_CODES: [(ErrorCode, &str); 26] = [
     (ErrorCode::UniqueViolation, "UniqueViolation"),
     (ErrorCode::ForeignKeyViolation, "ForeignKeyViolation"),
     (ErrorCode::NotNullViolation, "NotNullViolation"),
@@ -204,6 +204,8 @@ const ERROR_CODES: [(ErrorCode, &str); 24] = [
     (ErrorCode::Conflict, "Conflict"),
     (ErrorCode::NotPrepared, "NotPrepared"),
     (ErrorCode::Unmet, "Unmet"),
+    (ErrorCode::WrongShard, "WrongShard"),
+    (ErrorCode::SeveralShards, "SeveralShards"),
 ];
 
 fn named<T: PartialEq + Copy>(table: &[(T, &'static str)], item: T) -> &'static str {

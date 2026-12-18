@@ -637,6 +637,73 @@ table as it stood at commits made before the kill. `faults.rs` itself
 runs a second time with an archive on the failing disk
 (`faults_archived.rs`).
 
+### Pages in the archive (`layer.rs`, `cached.rs`)
+
+Only in a build with `cluster`, and only for an engine told to
+(`Options::layers`, which a server of a cluster sets). The archive of
+the log restores a database by copying a base and replaying what
+follows, which costs in proportion to the database. For a database to
+move between servers at the cost of what is then read from it, and to
+be larger than the volume of the server that has it, the archive is
+also given the pages themselves.
+
+**A layer is what one checkpoint wrote.** Whatever is written to the
+data file passes through `Cached`, which stands between the store and
+the file and notes the number of each page written. When a checkpoint
+has handed its log files to the archive, the pages noted since the
+last layer are written there as one file: their numbers, ascending and
+under a checksum, then the pages. A base and the layers after it are
+every page as of each of those checkpoints, and a page is read from
+the newest layer that holds it, or from the base (`Pages`). Sixteen
+layers of a kind in a row are written again as one and removed, so a
+history holds a few dozen however long it runs, and whoever opens it
+reads that many indexes: four bytes for each page changed since the
+base, and no page.
+
+**A page noted as changed is one until a layer that holds it is in
+the archive whole.** A page written while a layer is being copied is
+noted again after its write, so that a copy that caught half of it is
+followed by one that has all. A layer that cannot be written leaves
+its pages noted, and the next holds them too. What the archive is
+known to hold is kept beside the data file, in `<name>.pages`, as the
+number of the log file that follows the newest checkpoint whose pages
+are all there.
+
+**The data file is then a cache.** A page that has not changed since
+its layer may be absent from this server's disk: a hole in the file,
+and a bit beside it that says so. `Cached` brings such a page from the
+archive when the store asks for it, and writes it where it belongs.
+When the engine's databases hold more pages than it may keep
+(`Budget`, `DATABASE_PAGES_MB`), pages that are in the archive and
+were not read lately are let go: their bits are cleared and synced,
+and then their holes are made. The order is what makes a bit true: a
+bit that says a page is here is on disk only after the page, and is
+cleared on disk before the page goes. A bit lost in a power cut costs
+one read from the archive. Bits that do not read as they were written
+say nothing of any page, and none is then taken for here.
+
+**A database is taken up as a new history that carries the old one
+on** (`Engine::take_up`). The data file is made with no page; the
+header is brought, given a uuid of its own (`Store::rebrand`), and
+written to the archive as the first layer of the new history, beside
+a file that names the history it carries on and where. Its pages are
+its own layers' and, under them, the old history's as of that point.
+So the invariant of the archive stands, that a database on another
+server is another history: whatever the server that had it may still
+write to the old one is not read. A history that has commits in its
+log after its newest pages is not taken up this way but restored
+whole, as before. A history is given a base of its own when one is
+next due, and the ones it carried on are then marked as ended.
+
+**A server that stops between a checkpoint and its layer** starts
+with a data file whose last checkpoint the archive does not hold.
+With every page here, that costs a base at the next checkpoint. With
+pages missing, the pages that are here cannot be told from the
+archive's older ones by the bits alone, so all are forgotten: the file
+is opened as of the archive's newest pages, the log files from there
+on are had from the archive where this server has let them go, and
+recovery applies them (`Database::cached`).
+
 ## Transactions (`db.rs`, `write.rs`)
 
 A **version** is an immutable catalog: every table's definition, its
@@ -1785,10 +1852,8 @@ that cannot be made undoes the rest. What answers for the database is
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing: that is replication, and with it a
 cluster could let a dead server's databases go to another at once.
-Pages read from the archive as they are needed, which would make
-waking a large database cheap. Load-aware placement. `SCALING.md`
-proposes all of these, for a cluster that holds more than one server
-can.
+Load-aware placement. `SCALING.md` proposes both, for a cluster that
+holds more than one server can.
 
 ## A sharded database (`server/src/order.rs`, `session/across.rs`, `session/shard.rs`, `engine/src/aside.rs`)
 

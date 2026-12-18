@@ -520,6 +520,7 @@ errors the name of what was broken and its table.
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
 | 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds: the sender's shard map is older than the shard's. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
 what the Rust decoder does: a newer server's new code is then an error
@@ -1279,7 +1280,8 @@ three requests about savepoints are answered as on any database. An
 optimistic or reading transaction may come to several shards, and an
 optimistic one commits on all of them or on none; an exclusive one
 (kind 1) is on one shard, and a statement of it for a second is refused
-(`InvalidRequest`). Inside a transaction each statement names its shard
+(`SeveralShards`): a client that fell back to an exclusive transaction
+after conflicts then runs the transaction again as an optimistic one. Inside a transaction each statement names its shard
 key or reads only reference tables: any other is `InvalidRequest`. A
 reading transaction reads each shard as it was when the transaction
 first came to it. `Lock` and `Unlock` are refused (`InvalidRequest`).
@@ -1579,8 +1581,9 @@ query, which is a query of version 2. The server takes a summary index
 in `CreateTable` or `CreateIndex` from a client of any version.
 
 **Version 11** adds one admin request, `CreateSharded`, one request,
-`Shard`, and one error code, `WrongShard`, and changes nothing a client
-of an earlier version sends or reads. A server built without its
+`Shard`, and two error codes, `WrongShard` and `SeveralShards`, and
+changes nothing a client of an earlier version sends or reads. Such a
+client reads either code as `Internal`. A server built without its
 `cluster` feature answers both requests `InvalidRequest`. A client of
 any version may connect to a sharded database by its name and has it
 as one database, through whichever server answers; and to a shard or

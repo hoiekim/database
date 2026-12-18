@@ -59,6 +59,7 @@
 //! | `DATABASE_NODE` | (none) | with a cluster: this server's address as the others reach it, `host:port` |
 //! | `DATABASE_IDLE_SECONDS` | `300` | with a cluster: how long a database may have no request before it is let go to the archive; `0` never |
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
+//! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
@@ -205,7 +206,11 @@ async fn serve() -> Result<(), String> {
             Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_WARM_MB is not a number of megabytes".to_string())?,
             None => 1024,
         };
-        config.cluster = Some(hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, ..hoie_database::ClusterConfig::new(dir, &node) });
+        let pages = match env("DATABASE_PAGES_MB") {
+            Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_PAGES_MB is not a number of megabytes".to_string())?,
+            None => 0,
+        };
+        config.cluster = Some(hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, pages: pages << 20, ..hoie_database::ClusterConfig::new(dir, &node) });
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;

@@ -1092,7 +1092,10 @@ db.create_reference_table(items).await?;                // copied whole into eve
   a `Conflict` to run it again if what it read on any of them has
   changed. Each statement inside one names its shard key, or reads only
   reference tables. `exclusive` and `begin` are on one shard: a
-  statement of theirs for a second shard is refused. A reading
+  statement of theirs for a second shard is refused (`SeveralShards`).
+  Where `transaction` has gone over to an exclusive run after
+  conflicts and is refused so, it runs optimistically again, up to 24
+  runs in all, and then gives the last `Conflict`. A reading
   transaction reads each shard as it was when it first came to it, so
   what it reads on two shards may be of two moments. A savepoint
   stands on every shard the transaction comes to.

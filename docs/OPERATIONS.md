@@ -306,6 +306,7 @@ database detach <name>               let a database go from this server
 | `DATABASE_NODE` | (required) | this server's address as the routers and the other servers reach it, `host:port` |
 | `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
 | `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
+| `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
 not start, and says how it is built with.
@@ -543,6 +544,51 @@ connects to them itself, by the names above, through the same router.
 What is not built yet: counting and grouping over several shards in
 one query; a second copy of each commit on another server; shards that
 move by themselves as servers come and go, or split as they grow.
+
+### A database larger than its server
+
+A server of a cluster writes the pages of each checkpoint to the
+archive as a **layer**, beside the log. From then on a page that has
+not changed since is in two places, and the copy on the server's
+volume is only there to be read fast.
+
+- **A database is taken up without being copied.** A server that is
+  asked for a database another one let go reads the names of its
+  layers and their indexes, and no page. The first request reads the
+  pages on its way from the archive, and every page after that is read
+  once and kept. What that costs is in `PERFORMANCE.md` ("What a
+  cluster costs"): it does not grow with the database. Give
+  `connect_timeout` room for a store that is slow to answer, not for
+  the database's size.
+- **`DATABASE_PAGES_MB` bounds what a server keeps.** With it set, a
+  server whose databases hold more pages than that lets go of the ones
+  it has not read lately, of those the archive holds, and reads them
+  again when they are asked for. So a database may be larger than the
+  volume of the server that has it, and a volume is sized for what is
+  read often, not for all that is stored. Pages changed since the last
+  checkpoint are always kept, so leave room for them above the
+  setting: what one checkpoint writes, which a busy database makes
+  every 8 MiB of log.
+- **A database that moves is a new history.** It names the one it
+  carries on, and reads that one's pages until it has a base of its
+  own, which it writes when a base is next due
+  (`DATABASE_ARCHIVE_DAYS`); the older history is then marked as ended
+  and goes when it is as old as the archive keeps. `database archive`
+  lists each. Removing a history by hand that another still carries on
+  loses that one's pages.
+- **If the archive cannot be written**, checkpoints are made on the
+  server's volume as always and their pages wait ("When the archive
+  cannot be written"). A server that stops while they wait, and has a
+  data file with pages missing, reads its pages again from what the
+  archive does hold and applies its own log since: it says so when it
+  starts, loses nothing, and is slower until its pages are back.
+- **`database stats`** says of each such database how many of its
+  pages are on the server, how many were read from the archive and how
+  many were let go, since it was opened.
+
+A database that was restored from the archive whole (`database
+recover`, `attach --force`, or a history whose server died with
+commits the archive has only in its log) is copied as before.
 
 ### What an application sees
 
@@ -1348,7 +1394,18 @@ costs availability and not commits.
 <data>/<name>.wal-<n>     commits since the last checkpoint
 <data>/<name>.wal-spare   a log file a checkpoint let go of, as zeros, to begin the next with
 <archive>/<name>.<id>/    with DATABASE_ARCHIVE: one history's bases and log files
+<data>/<name>.pages       in a cluster: which pages of the data file are on this server, and
+                          what the archive holds of it
 ```
+
+In a cluster a history also holds `layer-<n>-<m>` files, the pages
+that the checkpoints before log files `n` to `m` wrote, and may hold a
+file `from-<n>-<history>`, which says that it carries on that history's
+pages from its log file `n` ("A database larger than its server"). A
+data file may then be shorter on disk than `ls -l` says: the pages that
+are not on this server are holes in it (`du` shows what it takes). It
+is not a database without its `.pages` file and the archive, so in a
+cluster the data directory alone is not a backup of it: `dump` is.
 
 A copy of the directory taken while the server is **stopped** is a
 complete backup. A copy taken while it runs is not guaranteed to be
