@@ -1,6 +1,7 @@
 // What an administrator does with servers of their own, against servers
 // started for each test: the archive (base, archive, recover), a database
-// held and moved to another server, and a cluster's attach and detach.
+// held and moved to another server, a cluster's attach and detach, and a
+// sharded database.
 
 using System;
 using System.Buffers.Binary;
@@ -51,6 +52,33 @@ public sealed class ServersTests
     }
 
     private static Func<string, Task<Server>> Plain => path => Server.StartAsync(path);
+
+    /// <summary>
+    /// Starts <paramref name="count"/> servers of one cluster, runs
+    /// <paramref name="test"/> on them, and stops them whatever happens. What
+    /// they share, the archive and the record of which server has which
+    /// database, is a directory that is removed afterwards.
+    /// </summary>
+    private static async Task WithClusterAsync(int count, Func<Server[], Task> test)
+    {
+        string shared = Directory.CreateTempSubdirectory("database-csharp-cluster-").FullName;
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(shared, "archive"));
+            Func<string, Task<Server>> node = path => Server.StartAsync(path, at => new Dictionary<string, string>
+            {
+                ["DATABASE_ARCHIVE"] = Path.Combine(shared, "archive"),
+                ["DATABASE_CLUSTER"] = Path.Combine(shared, "cluster"),
+                ["DATABASE_NODE"] = $"127.0.0.1:{at.Port}",
+                ["DATABASE_IDLE_SECONDS"] = "0",
+            });
+            await WithServersAsync(Enumerable.Repeat(node, count), test);
+        }
+        finally
+        {
+            Directory.Delete(shared, recursive: true);
+        }
+    }
 
     // R-O8, R-O9: what the archive holds of a database is listed commit by
     // commit, and the database is restored from it to any of them.
@@ -880,48 +908,129 @@ public sealed class ServersTests
     [Fact]
     public async Task AServerOfAClusterAttachesAndDetachesADatabase()
     {
-        string shared = Directory.CreateTempSubdirectory("database-csharp-cluster-").FullName;
-        try
+        await WithClusterAsync(2, async servers =>
         {
-            Directory.CreateDirectory(Path.Combine(shared, "archive"));
-            Func<string, Task<Server>> node = path => Server.StartAsync(path, at => new Dictionary<string, string>
-            {
-                ["DATABASE_ARCHIVE"] = Path.Combine(shared, "archive"),
-                ["DATABASE_CLUSTER"] = Path.Combine(shared, "cluster"),
-                ["DATABASE_NODE"] = $"127.0.0.1:{at.Port}",
-                ["DATABASE_IDLE_SECONDS"] = "0",
-            });
-            await WithServersAsync([node, node], async servers =>
-            {
-                await using DbClient a = await servers[0].AdminAsync(), b = await servers[1].AdminAsync();
-                await a.Admin.CreateDatabaseAsync("shop", Server.Password);
-                DbClient onA = await DbClient.ConnectAsync(servers[0].Config("shop"));
-                await onA.CreateTableAsync(Events());
-                await onA.InsertAsync(Insert.Into("events").Set("id", 1));
+            await using DbClient a = await servers[0].AdminAsync(), b = await servers[1].AdminAsync();
+            await a.Admin.CreateDatabaseAsync("shop", Server.Password);
+            DbClient onA = await DbClient.ConnectAsync(servers[0].Config("shop"));
+            await onA.CreateTableAsync(Events());
+            await onA.InsertAsync(Insert.Into("events").Set("id", 1));
 
-                // Let go by hand, and asked for by hand on the other server.
-                await CodeAsync(ErrorCode.NotFound, () => b.Admin.DetachAsync("shop"));
-                await a.Admin.DetachAsync("shop");
-                await CodeAsync(ErrorCode.Connection, () => onA.QueryAsync(Query.Table("events")));
-                onA.Close();
-                await b.Admin.AttachAsync("shop");
-                await b.Admin.AttachAsync("shop");
-                await using (DbClient onB = await DbClient.ConnectAsync(servers[1].Config("shop")))
-                {
-                    Assert.Equal(new long[] { 1L }, await IdsAsync(onB));
-                    await onB.InsertAsync(Insert.Into("events").Set("id", 2));
-                }
-                // The server that does not have it takes it only by force.
-                await CodeAsync(ErrorCode.Unavailable, () => a.Admin.AttachAsync("shop"));
-                await b.Admin.CheckpointAsync();
-                await a.Admin.AttachAsync("shop", force: true);
-                await using DbClient forced = await DbClient.ConnectAsync(servers[0].Config("shop"));
-                Assert.Contains(1L, await IdsAsync(forced));
-            });
-        }
-        finally
+            // Let go by hand, and asked for by hand on the other server.
+            await CodeAsync(ErrorCode.NotFound, () => b.Admin.DetachAsync("shop"));
+            await a.Admin.DetachAsync("shop");
+            await CodeAsync(ErrorCode.Connection, () => onA.QueryAsync(Query.Table("events")));
+            onA.Close();
+            await b.Admin.AttachAsync("shop");
+            await b.Admin.AttachAsync("shop");
+            await using (DbClient onB = await DbClient.ConnectAsync(servers[1].Config("shop")))
+            {
+                Assert.Equal(new long[] { 1L }, await IdsAsync(onB));
+                await onB.InsertAsync(Insert.Into("events").Set("id", 2));
+            }
+            // The server that does not have it takes it only by force.
+            await CodeAsync(ErrorCode.Unavailable, () => a.Admin.AttachAsync("shop"));
+            await b.Admin.CheckpointAsync();
+            await a.Admin.AttachAsync("shop", force: true);
+            await using DbClient forced = await DbClient.ConnectAsync(servers[0].Config("shop"));
+            Assert.Contains(1L, await IdsAsync(forced));
+        });
+    }
+
+    private static TableDef Orders() =>
+        new TableDef("orders").Column(new ColumnDef("customer", ColumnType.Int)).Column(new ColumnDef("n", ColumnType.Int)).Column(new ColumnDef("item", ColumnType.Int)).PrimaryKey(["customer", "n"]);
+
+    private static TableDef Items() =>
+        new TableDef("items").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("price", ColumnType.Int)).PrimaryKey(["id"]);
+
+    /// <summary>The first order of a customer, by its primary key: a statement for the one shard that has the customer.</summary>
+    private static Query OrderOf(long customer) => Query.Table("orders").Key([customer, 1]);
+
+    private static Update SetItem(long customer, long item) => Update.Table("orders").Key([customer, 1]).Set("item", item);
+
+    private static async Task<long> ItemAsync(Db db, long customer) => (await db.QueryOneAsync(OrderOf(customer))).Get<long>("item");
+
+    // R-O21, R-O22: a sharded database is one database to its client. Its
+    // tables say how they are split, a query that names no shard key is
+    // answered by every shard, and a transaction that writes on two shards
+    // takes effect on both or on neither, and is never the only writer.
+    [Fact]
+    public async Task AShardedDatabaseIsOneDatabaseToItsClient()
+    {
+        await WithClusterAsync(1, async servers =>
         {
-            Directory.Delete(shared, recursive: true);
-        }
+            await using DbClient admin = await servers[0].AdminAsync();
+            await admin.Admin.CreateShardedDatabaseAsync("shop", Server.Password, 2);
+            await admin.Admin.CreateShardedDatabaseIfNotExistsAsync("shop", Server.Password, 2);
+            await CodeAsync(ErrorCode.AlreadyExists, () => admin.Admin.CreateShardedDatabaseAsync("shop", Server.Password, 2));
+            Assert.Equal(["shop"], await admin.Admin.ListDatabasesAsync());
+
+            // A table is made by saying how it is split, and in no other way.
+            await using DbClient shop = await DbClient.ConnectAsync(servers[0].Config("shop"));
+            await shop.CreateShardedTableAsync(Orders(), ["customer"]);
+            await shop.CreateReferenceTableAsync(Items());
+            await CodeAsync(ErrorCode.InvalidRequest, () => shop.CreateTableAsync(Events()));
+            await CodeAsync(ErrorCode.InvalidRequest, () => shop.CreateShardedTableAsync(Events(), ["body"]));
+
+            await shop.InsertAsync(Insert.Into("items").Set("id", 1).Set("price", 10));
+            await shop.InsertAsync(Insert.Into("items").Set("id", 2).Set("price", 20));
+            for (int customer = 1; customer <= 20; customer++)
+            {
+                await shop.InsertAsync(Insert.Into("orders").Set("customer", customer).Set("n", 1).Set("item", 1));
+            }
+
+            // A query that names no shard key is answered by both shards, and
+            // its order and its limit hold over the rows of both.
+            long[] customers = (await shop.QueryAsync(Query.Table("orders"))).Column("customer").Cast<long>().Order().ToArray();
+            Assert.Equal(Enumerable.Range(1, 20).Select(n => (long)n).ToArray(), customers);
+            long[] last = (await shop.QueryAsync(Query.Table("orders").OrderBy(Col("customer").Desc()).Limit(3))).Column("customer").Cast<long>().ToArray();
+            Assert.Equal(new long[] { 20L, 19L, 18L }, last);
+            // The reference table is in every shard, and is read as one table.
+            Assert.Equal(new long[] { 10L, 20L }, (await shop.QueryAsync(Query.Table("items"))).Column("price").Cast<long>().Order().ToArray());
+
+            // Customers 1 and 2 are in different shards. A transaction that
+            // writes the orders of both commits on both shards.
+            await shop.TransactionAsync(async tx =>
+            {
+                await tx.UpdateAsync(SetItem(1, 2));
+                await tx.UpdateAsync(SetItem(2, 2));
+                Assert.Equal(2, await ItemAsync(tx, 1));
+            });
+            Assert.Equal((2L, 2L), (await ItemAsync(shop, 1), await ItemAsync(shop, 2)));
+
+            // One that ends in an error changes neither.
+            await Assert.ThrowsAsync<InvalidOperationException>(() => shop.TransactionAsync(async tx =>
+            {
+                await tx.UpdateAsync(SetItem(1, 1));
+                await tx.UpdateAsync(SetItem(2, 1));
+                throw new InvalidOperationException("no");
+            }));
+            Assert.Equal((2L, 2L), (await ItemAsync(shop, 1), await ItemAsync(shop, 2)));
+
+            // The only writer is one shard's: a statement of such a
+            // transaction for a second shard is refused, and it changes neither.
+            await CodeAsync(ErrorCode.SeveralShards, () => shop.ExclusiveAsync(async tx =>
+            {
+                await tx.UpdateAsync(SetItem(1, 3));
+                await tx.UpdateAsync(SetItem(2, 3));
+            }));
+            Assert.Equal((2L, 2L), (await ItemAsync(shop, 1), await ItemAsync(shop, 2)));
+
+            // A client that sends its transactions straight to the lock has
+            // this one refused there, and runs it beside the other writers
+            // instead, where it commits on both shards.
+            await using DbClient atOnce = await DbClient.ConnectAsync(servers[0].Config("shop") with { OptimisticRuns = 0 });
+            int runs = 0;
+            await atOnce.TransactionAsync(async tx =>
+            {
+                runs++;
+                await tx.UpdateAsync(SetItem(1, 3));
+                await tx.UpdateAsync(SetItem(2, 3));
+            });
+            Assert.Equal((2, 3L, 3L), (runs, await ItemAsync(shop, 1), await ItemAsync(shop, 2)));
+
+            await admin.Admin.DropDatabaseAsync("shop");
+            Assert.Empty(await admin.Admin.ListDatabasesAsync());
+        });
     }
 }

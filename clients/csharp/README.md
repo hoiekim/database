@@ -102,6 +102,13 @@ usually said in SQL are said here. The bytes on the wire are
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **A sharded database is asked through one server.** The client sends
+  every statement of a sharded database to the server it is connected
+  to, which sends it on to the shard: one round trip more inside the
+  cluster, where the Rust client sends a statement for one shard
+  straight to it. So `ErrorCode.WrongShard`, which only a client that
+  sends statements to the shards itself is told, reaches no caller of
+  this one.
 
 `SerialAsync(work)` begins a serial transaction on a directory held in
 the application's process (below), and is `ExclusiveAsync` over a
@@ -160,7 +167,9 @@ third of a client's transactions conflict on their first run, one that
 conflicts goes straight to the write lock instead of a second run, and
 only one transaction in eight is run beside the others at all, enough
 to notice when the conflicts are over (`docs/CLIENT.md`,
-"Transactions").
+"Transactions"). On a sharded database a `work` that spans shards is
+refused the run as the only writer, and goes back to runs beside the
+others (below, "Administration").
 
 ## What a query read
 
@@ -412,6 +421,39 @@ is its first step by itself: it returns a `Held`, and the database
 takes writes again when that is released or disposed. In a cluster, `AttachAsync(name, force)` and
 `DetachAsync(name)` ask a server to have a database or to let it go.
 
+A cluster can hold a sharded database: one database, at one URL, whose
+tables are split over several servers (`docs/CLIENT.md`, "A sharded
+database"). `CreateShardedDatabaseAsync(name, password, shards)` makes
+one of `shards` shards, a power of two from 1 to 1024, and
+`CreateShardedDatabaseIfNotExistsAsync` makes it unless it exists. A
+client connects to it by its name, as to any database, and makes each
+table by saying how it is split; `CreateTableAsync` is refused there.
+
+```cs
+// admin: a client with the administrator's password. orders, items: each a TableDef.
+await admin.Admin.CreateShardedDatabaseAsync("shop", "<password>", 16);
+await using var shop = await Client.ConnectAsync("database://shop:<password>@router:5454");
+await shop.CreateShardedTableAsync(orders, ["customer"]); // split by the first column of its primary key
+await shop.CreateReferenceTableAsync(items);              // copied whole into every shard
+```
+
+The columns given to `CreateShardedTableAsync` are the table's shard
+key, the first column of its primary key or the first several: rows
+that agree on them are in one shard. Columns that are not the first of
+the primary key, or none, throw a `DbException` of code `InvalidRequest`
+before anything is sent. It and `CreateReferenceTableAsync` are requests
+of a `Client` alone: a `Transaction` has neither. The other requests
+are those of any database. A transaction that runs beside the other
+writers (`TransactionAsync`, `BeginOptimisticAsync`) may write on
+several shards, and commits on all of them or on none. One that is the
+only writer (`ExclusiveAsync`, `BeginAsync`) is on one shard, and a
+statement of it for a second shard is refused with `SeveralShards`.
+Where `TransactionAsync` has gone over to a run as the only writer and
+is refused so, it runs `work` beside the others again, after each
+conflict, up to 24 runs in all, and then throws the last `Conflict`.
+What a table of a sharded database cannot have, and what such a
+database does not do, is in `docs/CLIENT.md`.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -474,14 +516,19 @@ dotnet test
   server, describes it back as sent, and reads its totals after inserts,
   updates and deletes.
 - `ValuesTests.cs`: .NET values, URLs and rows, without a server.
-- `StatementsTests.cs`: the requests of versions 3 to 9 byte for byte
-  as `docs/PROTOCOL.md` writes them, the answer to `explain`, rights,
-  and what the builders refuse before anything is sent.
+- `StatementsTests.cs`: the requests of versions 3 to 9 and of version
+  11 byte for byte as `docs/PROTOCOL.md` writes them, the answer to
+  `explain`, rights, the last error codes this client knows and the
+  number past them, and what the builders refuse before anything is sent.
 - `PoolTests.cs`: what goes over a connection, against a transport that
   answers as the test says: a prepared statement sent whole once and by
   its number after, sent again when the server has let it go, a
   transaction begun with its first statement, a batch answered statement
-  by statement, and each way a run of `TransactionAsync` can end.
+  by statement, each way a run of `TransactionAsync` can end (a run as
+  the only writer refused with `SeveralShards` among them, which goes
+  back to runs beside the others, 24 in all), and what the tables of a
+  sharded database are asked for with, where a shard key that is not the
+  first columns of the primary key sends nothing.
 - `RequestsTests.cs`: the same against a real server, as
   `server/tests/requests.rs` proves it of the Rust client, with
   `explain`, roles, the contention rule read off the server's own
@@ -492,7 +539,10 @@ dotnet test
   archive, recover), a hold and a move between two servers (one of them
   cancelled once the copy is whole, its drop held by a proxy until
   then, and one whose connection to the destination a forwarder cuts
-  during the restore), and a cluster's attach and detach.
+  during the restore), a cluster's attach and detach, and a sharded
+  database on a cluster of one server: its tables, a query answered by
+  both shards, and a transaction that writes on both, beside the other
+  writers and from a client that would run it as the only writer.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls` (an intermediate authority, a certificate

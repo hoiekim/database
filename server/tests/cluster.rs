@@ -742,6 +742,12 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     };
     let warm: u64 = std::env::var("CLUSTER_WARM_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(0);
     println!("servers keep {warm} MB of what they let go");
+    // CLUSTER_PAGES_MB: how much of its databases' pages a server keeps
+    // on its volume (`DATABASE_PAGES_MB`). Unset: all of them.
+    let pages: u64 = std::env::var("CLUSTER_PAGES_MB").ok().and_then(|mb| mb.parse().ok()).unwrap_or(0);
+    if pages > 0 {
+        println!("servers keep {pages} MB of their databases' pages");
+    }
     let shared = Shared::new();
     let node = |port: u16| {
         let (archive, cluster, objects) = (shared.archive(), shared.cluster(), shared.objects());
@@ -750,10 +756,16 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             config.sync = true;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle: Duration::ZERO, warm: warm << 20, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle: Duration::ZERO, warm: warm << 20, pages: pages << 20, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
     };
     let nodes = [node(free_port()).await, node(free_port()).await];
+    // What a data file takes of its server's volume, where some of its
+    // pages are holes: the blocks it has, not its length.
+    let taken = |name: &str| -> f64 {
+        use std::os::unix::fs::MetadataExt;
+        nodes.iter().filter_map(|node| std::fs::metadata(node.dir.path().join(format!("{name}.db"))).ok()).map(|meta| meta.blocks() * 512).max().unwrap_or(0) as f64 / 1_048_576.0
+    };
     let router = shared.router().await;
     let catalog = shared.catalog();
     let administrator = admin(&router).await;
@@ -836,6 +848,24 @@ async fn what_a_cluster_costs() -> DbResult<()> {
         show("  let go", let_go);
         show("  asleep: connected to and a row read", woken);
         show("  awake: connected to and a row read", again);
+        // Rows all over it, by their keys: the first time each brings
+        // its pages from the archive, the second they are here, if the
+        // server may keep them.
+        let db = Client::connect_url(&url(&router, &name)).await?;
+        println!("  on the server's volume after waking: {:.0} MB", taken(&name));
+        for what in ["the first time", "again"] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let from = Instant::now();
+            for _ in 0..2000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                assert!(db.get("events", [1 + (seed >> 33) as i64 % rows]).await?.is_some());
+            }
+            println!("  2,000 rows by their keys, all over it, {what}: {:.2} ms each; on the server's volume: {:.0} MB", ms(from) / 2000.0, taken(&name));
+        }
+        let from = Instant::now();
+        let all = column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0];
+        assert_eq!(all, rows);
+        println!("  every row counted: {:.1} s; on the server's volume: {:.0} MB", from.elapsed().as_secs_f64(), taken(&name));
         if shared.asked().is_some() {
             println!("  requests of the store: {} to let go, {} to wake, {} to connect awake", to_let_go / 5, to_wake / 5, to_connect / 5);
         }
@@ -1539,6 +1569,13 @@ async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any
         conn.ask(Request::Commit, 1).await?;
     }
     assert_eq!(balance(&shop, here).await?, 91);
+    // Its clock is read on the shard it is on, whichever that is.
+    for id in [here, there] {
+        conn.ask(begin(TxnKind::Exclusive), 1).await?;
+        conn.ask(add(id, 0), 1).await?;
+        assert!(matches!(conn.ask(Request::Now, 1).await?.pop(), Some(Response::Time(_))));
+        conn.ask(Request::Rollback, 1).await?;
+    }
     conn.ask(begin(TxnKind::Exclusive), 1).await?;
     conn.ask(add(here, 1), 1).await?;
     let refused = conn.ask(add(there, 1), 1).await.unwrap_err();

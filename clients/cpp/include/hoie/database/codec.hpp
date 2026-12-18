@@ -284,10 +284,32 @@ struct Attach {
 struct Detach {
     std::string name;
 };
+struct CreateSharded {
+    std::string name;
+    std::string password;
+    /// How many shards the database is split into.
+    std::uint32_t shards = 0;
+    bool if_not_exists = false;
+};
 struct Admin {
     std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd,
-                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach>
+                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded>
         action;
+};
+/// What a sharded database is asked that another database is not. Of the
+/// kinds docs/PROTOCOL.md lists under "The request `Shard`", this is the
+/// one the client sends: the others are for a client that sends
+/// statements to the shards itself, and for the servers of a cluster.
+struct Shard {
+    /// Makes a table, and says how its rows are split between the shards.
+    struct CreateTable {
+        ast::TableSpec table;
+        /// How many of the first columns of the primary key are the shard
+        /// key; 0 for a reference table, copied whole into every shard.
+        std::uint32_t key = 0;
+        bool if_not_exists = false;
+    };
+    CreateTable create_table;
 };
 }  // namespace request
 
@@ -331,7 +353,7 @@ struct Explain {
 using Request = std::variant<request::Hello, request::Ping, request::Begin, request::Commit, request::Rollback, request::Savepoint, request::RollbackTo,
                              request::Release, request::Query, request::Insert, request::Update, request::Delete, request::Ddl, request::Describe,
                              request::Lock, request::Unlock, request::Now, request::Admin, request::Prepared, request::BeginWith, request::Batch,
-                             request::Explain>;
+                             request::Explain, request::Shard>;
 
 struct Boxed {
     Request request;

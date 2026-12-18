@@ -7,7 +7,7 @@
 namespace hoie::database {
 
 ErrorCode error_code_from_wire(std::uint8_t number) noexcept {
-    if (number >= 1 && number <= 24) {
+    if (number >= 1 && number <= 26) {
         return static_cast<ErrorCode>(number);
     }
     return ErrorCode::Internal;
@@ -63,6 +63,10 @@ std::string_view name(ErrorCode code) noexcept {
             return "NotPrepared";
         case ErrorCode::Unmet:
             return "Unmet";
+        case ErrorCode::WrongShard:
+            return "WrongShard";
+        case ErrorCode::SeveralShards:
+            return "SeveralShards";
     }
     return "Internal";
 }

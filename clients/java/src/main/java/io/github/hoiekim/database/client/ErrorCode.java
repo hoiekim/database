@@ -62,7 +62,22 @@ public enum ErrorCode {
      * A statement of a batch did not affect as many rows as the batch said
      * it must (see {@link Batch#expect}); nothing of the batch took effect.
      */
-    UNMET(24);
+    UNMET(24),
+    /**
+     * A shard of a sharded database was sent a row whose shard key another
+     * shard holds; nothing was written. This is answered to whoever sends
+     * statements to the shards themselves, which this client does not: it
+     * sends them to the database, and the server it reaches to the shard.
+     */
+    WRONG_SHARD(25),
+    /**
+     * A transaction that is the only writer of its shard of a sharded
+     * database ({@link Client#begin()}, {@link Client#exclusive}) was sent
+     * a statement for a second shard. The statement was not run: end the
+     * transaction, and run it beside other writers, where it may come to
+     * several shards. {@link Client#transaction} does that by itself.
+     */
+    SEVERAL_SHARDS(26);
 
     private final int wire;
 

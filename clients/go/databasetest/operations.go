@@ -1,6 +1,7 @@
 package databasetest
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -437,6 +438,17 @@ func cutting(e *env, onward, after int) int {
 
 // ---------------------------------------------------------------- cluster
 
+// node starts a server of the cluster whose archive and record of who
+// has which database are in dir.
+func (e *env) node(dir string) *Server {
+	e.Helper()
+	return NewServerWith(e, "",
+		"DATABASE_ARCHIVE="+filepath.Join(dir, "archive"),
+		"DATABASE_CLUSTER="+filepath.Join(dir, "cluster"),
+		"DATABASE_NODE=127.0.0.1:{port}",
+		"DATABASE_IDLE_SECONDS=0")
+}
+
 var clusters = []test{
 	// R-O16: a database is let go of by hand, and asked for by hand on
 	// another server of the cluster, which has it from the archive.
@@ -444,14 +456,7 @@ var clusters = []test{
 		shared := e.cluster()
 		dir := e.tempDir()
 		e.must(os.Mkdir(filepath.Join(dir, "archive"), 0o755))
-		node := func() *Server {
-			return NewServerWith(e, "",
-				"DATABASE_ARCHIVE="+filepath.Join(dir, "archive"),
-				"DATABASE_CLUSTER="+filepath.Join(dir, "cluster"),
-				"DATABASE_NODE=127.0.0.1:{port}",
-				"DATABASE_IDLE_SECONDS=0")
-		}
-		nodes := []*Server{node(), node()}
+		nodes := []*Server{e.node(dir), e.node(dir)}
 		direct := []*database.Admin{nodes[0].Admin(e).Admin(), nodes[1].Admin(e).Admin()}
 		e.must(direct[0].CreateDatabase(ctx, "shop", Password))
 		e.code(database.CodeAlreadyExists, direct[1].CreateDatabase(ctx, "shop", Password))
@@ -485,5 +490,125 @@ var clusters = []test{
 		// A server that is not one of a cluster says so.
 		e.code(database.CodeInvalidRequest, shared.Admin(e).Admin().Attach(ctx, "shop", false))
 		e.code(database.CodeInvalidRequest, shared.Admin(e).Admin().Detach(ctx, "shop"))
+	}},
+	// R-O21, R-O22: a sharded database is one database to this client,
+	// which sends every statement to the server it is connected to. A
+	// table says how it is split, a query that names no key is answered
+	// by every shard, and a transaction that writes on two shards takes
+	// effect on both or on neither, beside the other writers: none is
+	// the only writer of both.
+	{"AShardedDatabaseIsOneDatabaseToItsClient", func(e *env) {
+		shared := e.cluster()
+		dir := e.tempDir()
+		e.must(os.Mkdir(filepath.Join(dir, "archive"), 0o755))
+		node := e.node(dir)
+		admin := node.Admin(e).Admin()
+		e.must(admin.CreateShardedDatabase(ctx, "shop", Password, 2))
+		e.code(database.CodeAlreadyExists, admin.CreateShardedDatabase(ctx, "shop", Password, 2))
+		e.must(admin.CreateShardedDatabaseIfNotExists(ctx, "shop", Password, 2))
+		// A server that is not one of a cluster makes none.
+		e.code(database.CodeInvalidRequest, shared.Admin(e).Admin().CreateShardedDatabase(ctx, "shop", Password, 2))
+		shop := e.connect(at(node, "shop"))
+
+		orders := database.NewTable("orders").
+			Column(database.NewColumn("customer", database.TypeInt)).
+			Column(database.NewColumn("n", database.TypeInt)).
+			Column(database.NewColumn("item", database.TypeInt)).
+			PrimaryKey("customer", "n")
+		items := database.NewTable("items").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("price", database.TypeInt)).PrimaryKey("id")
+		e.must(shop.CreateShardedTable(ctx, orders, "customer"))
+		e.must(shop.CreateReferenceTable(ctx, items))
+		e.code(database.CodeAlreadyExists, shop.CreateShardedTable(ctx, orders, "customer"))
+		// A table that does not say how it is split is not made, nor is
+		// one that does in a database that is not sharded.
+		e.contains(e.code(database.CodeInvalidRequest, shop.CreateTable(ctx, events())).Message, "how it is split")
+		e.code(database.CodeInvalidRequest, e.db.CreateShardedTable(ctx, orders, "customer"))
+		e.code(database.CodeInvalidRequest, e.db.CreateReferenceTable(ctx, items))
+
+		e.same(e.rows(shop.Insert(ctx, database.InsertInto("items").Columns("id", "price").Values(1, 5).Values(2, 7))).Affected, uint64(2))
+		var customers []any
+		for customer := 1; customer <= 20; customer++ {
+			e.same(e.rows(shop.Insert(ctx, database.InsertInto("orders").Set("customer", customer).Set("n", 1).Set("item", 1))).Affected, uint64(1))
+			customers = append(customers, int64(customer))
+		}
+		// Each shard is a database of the cluster: it has the reference
+		// table whole, and the orders of its own customers.
+		held := func(shard int) []any {
+			e.Helper()
+			db := e.connect(at(node, fmt.Sprintf("shop--%d", shard)))
+			e.same(e.rows(db.Query(ctx, database.QueryTable("items").OrderBy(database.Col("id")))).Column("price"), ints(5, 7))
+			return e.rows(db.Query(ctx, database.QueryTable("orders"))).Column("customer")
+		}
+		first, second := held(0), held(1)
+		if !slices.Contains(first, any(int64(1))) || !slices.Contains(second, any(int64(2))) || len(first)+len(second) != 20 {
+			e.Fatalf("customer 1 is not in the first shard and customer 2 in the second, each of the 20 in one: %v and %v", first, second)
+		}
+
+		// One query reads the rows of every shard, and what orders and
+		// cuts them holds over all of them.
+		all := e.rows(shop.Query(ctx, database.QueryTable("orders"))).Column("customer")
+		slices.SortFunc(all, func(a, b any) int { return int(a.(int64) - b.(int64)) })
+		e.same(all, customers)
+		last := e.rows(shop.Query(ctx, database.QueryTable("orders").OrderBy(database.Col("customer").Desc()).Limit(3)))
+		e.same(last.Column("customer"), ints(20, 19, 18))
+		e.same(e.rows(shop.Query(ctx, database.QueryTable("items").OrderBy(database.Col("id")))).Column("price"), ints(5, 7))
+
+		// A transaction that writes the orders of customers 1 and 2, who
+		// are in different shards, reads both as it wrote them. Committed,
+		// both are written.
+		items12 := func(db database.Db) []int64 {
+			e.Helper()
+			var read []int64
+			for _, customer := range []int{1, 2} {
+				read = append(read, e.found(db.Get(ctx, "orders", customer, 1)).Get("item").(int64))
+			}
+			return read
+		}
+		var seen []int64
+		setBoth := func(tx *database.Transaction, item int) error {
+			for _, customer := range []int{1, 2} {
+				if err := update(tx, database.UpdateTable("orders").Key(customer, 1).Set("item", item)); err != nil {
+					return err
+				}
+			}
+			seen = items12(tx)
+			return nil
+		}
+		e.must(shop.Transaction(ctx, func(tx *database.Transaction) error { return setBoth(tx, 2) }))
+		e.same(seen, []int64{2, 2})
+		e.same(items12(shop), []int64{2, 2})
+		// Rolled back, neither is.
+		err := shop.Transaction(ctx, func(tx *database.Transaction) error {
+			if err := setBoth(tx, 3); err != nil {
+				return err
+			}
+			return errChangedMyMind
+		})
+		if !errors.Is(err, errChangedMyMind) {
+			e.Fatalf("expected the work's own error, got %v", err)
+		}
+		e.same(seen, []int64{3, 3})
+		e.same(items12(shop), []int64{2, 2})
+		// The only writer of one shard is refused the other. Exclusive
+		// ends there; Transaction, told to run its work so from the
+		// start, then runs it beside the other writers, and commits.
+		e.code(database.CodeSeveralShards, shop.Exclusive(ctx, func(tx *database.Transaction) error { return setBoth(tx, 4) }))
+		e.same(items12(shop), []int64{2, 2})
+		calls := 0
+		e.must(e.connect(at(node, "shop")+"?optimistic_runs=0").Transaction(ctx, func(tx *database.Transaction) error {
+			calls++
+			return setBoth(tx, 5)
+		}))
+		e.same(calls, 2)
+		e.same(items12(shop), []int64{5, 5})
+
+		// It is listed once, by its own name, and dropped as one.
+		listed, err := admin.ListDatabases(ctx)
+		e.must(err)
+		e.same(listed, []string{"shop"})
+		e.must(admin.DropDatabase(ctx, "shop"))
+		listed, err = admin.ListDatabases(ctx)
+		e.must(err)
+		e.same(len(listed), 0)
 	}},
 }

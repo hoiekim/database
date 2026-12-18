@@ -413,12 +413,18 @@ internal static class Describe
                 21 => new AdminRequest.Hold(r.Text()),
                 22 => new AdminRequest.Attach(r.Text(), r.Flag()),
                 23 => new AdminRequest.Detach(r.Text()),
+                24 => new AdminRequest.CreateSharded(r.Text(), r.Text(), checked((uint)r.Varint()), r.Flag()),
                 _ => throw new ProtocolException("unknown administrative request"),
             }),
             19 => new Ast.Request.Prepared(r.Varint(), r.Flag() ? GetRequest(r) : null, r.List(Codec.GetValue)),
             20 => new Ast.Request.BeginWith(r.Choice<TxnKind>("kind of transaction"), r.Varint(), GetRequest(r)),
             21 => new Ast.Request.Batch(r.List(static r => new BatchItem(GetRequest(r), r.Flag() ? r.Varint() : null))),
             22 => new Ast.Request.Explain(GetRequest(r)),
+            23 => new Ast.Request.Shard(r.U8() switch
+            {
+                2 => new ShardRequest.CreateTable(Codec.GetTable(r), checked((uint)r.Varint()), r.Flag()),
+                _ => throw new ProtocolException("unknown request of a sharded database"),
+            }),
             _ => throw new ProtocolException("unknown request"),
         };
     }

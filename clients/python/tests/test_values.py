@@ -479,6 +479,9 @@ class Results(unittest.TestCase):
         self.assertEqual(ErrorCode.from_wire(200), ErrorCode.INTERNAL)
         self.assertEqual(ErrorCode.from_wire(0), ErrorCode.INTERNAL)
         self.assertEqual(ErrorCode.from_wire(22), ErrorCode.CONFLICT)
+        self.assertEqual(ErrorCode.from_wire(25), ErrorCode.WRONG_SHARD)
+        self.assertEqual(ErrorCode.from_wire(26), ErrorCode.SEVERAL_SHARDS)
+        self.assertEqual(ErrorCode.from_wire(27), ErrorCode.INTERNAL)
 
 
 class Syntax(unittest.TestCase):

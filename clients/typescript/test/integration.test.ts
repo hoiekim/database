@@ -2631,3 +2631,90 @@ describe("against the servers of a cluster", { skip: serverAlone }, () => {
     }
   });
 });
+
+describe("against a cluster of one server, a sharded database", { skip: serverAlone }, () => {
+  let shared: string;
+  let server: Server;
+  const opened: Client[] = [];
+
+  before(async () => {
+    shared = mkdtempSync(join(tmpdir(), "database-typescript-sharded-"));
+    server = await Server.start(path!, { archive: join(shared, "archive"), cluster: join(shared, "cluster") });
+    await needsCluster(server);
+  });
+
+  after(async () => {
+    for (const client of opened) client.close();
+    await server?.stop();
+    rmSync(shared, { recursive: true, force: true });
+  });
+
+  test("its tables are split or copied, a query reads every shard, and a transaction commits on all of them or on none", async () => {
+    const admin = await server.admin();
+    opened.push(admin);
+    await admin.admin.createShardedDatabase("shop", PASSWORD, 2);
+    await code(ErrorCode.AlreadyExists, admin.admin.createShardedDatabase("shop", PASSWORD, 2));
+    await admin.admin.createShardedDatabaseIfNotExists("shop", PASSWORD, 2);
+    assert.match((await code(ErrorCode.InvalidRequest, admin.admin.createShardedDatabase("three", PASSWORD, 3))).message, /a power of two/);
+    assert.deepEqual(await admin.admin.listDatabases(), ["shop"]);
+    const db = await Client.connect(server.config("shop"));
+    opened.push(db);
+
+    const split = new TableDef("orders").column(new ColumnDef("customer", Type.Int)).column(new ColumnDef("n", Type.Int)).column(new ColumnDef("item", Type.Int)).primaryKey(["customer", "n"]);
+    await db.createShardedTable(split, ["customer"]);
+    await db.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("price", Type.Int)).primaryKey(["id"]));
+    // A table of a sharded database says how it is split.
+    await code(ErrorCode.InvalidRequest, db.createTable(new TableDef("plain").column(new ColumnDef("id", Type.Int)).primaryKey(["id"])));
+    assert.deepEqual((await db.describe()).map((table) => table.name).sort(), ["items", "orders"]);
+
+    for (const id of [1, 2]) await db.insert(Insert.into("items").set("id", id).set("price", id * 10));
+    const customers = Array.from({ length: 20 }, (_, i) => i + 1);
+    for (const customer of customers) await db.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", 1));
+    // One query, answered by both shards.
+    assert.deepEqual(((await db.query(Query.table("orders"))).column("customer") as number[]).sort((a, b) => a - b), customers);
+    assert.deepEqual((await db.query(Query.table("orders").orderBy(col("customer").desc()).limit(5))).column("customer"), [20, 19, 18, 17, 16]);
+    // Each shard is a database by its own name: the first has customer 1's
+    // rows and the second customer 2's, and each has the items whole.
+    for (const [n, customer] of [1, 2].entries()) {
+      const shard = await Client.connect(server.config(`shop--${n}`));
+      opened.push(shard);
+      const held = (await shard.query(Query.table("orders"))).column("customer");
+      assert.ok(held.includes(customer) && !held.includes(3 - customer), `shard ${n} holds the customers ${String(held)}`);
+      assert.deepEqual((await shard.query(Query.table("items"))).column("id"), [1, 2]);
+    }
+
+    // A transaction on both shards commits on both, or on neither.
+    const bought = async (): Promise<unknown[]> => [(await db.get("orders", [1, 1]))?.get("item"), (await db.get("orders", [2, 1]))?.get("item")];
+    const both = async (tx: Transaction, item: number): Promise<void> => {
+      for (const customer of [1, 2]) assert.equal((await tx.update(Update.table("orders").key([customer, 1]).set("item", item))).affected, 1);
+    };
+    await db.transaction((tx) => both(tx, 2));
+    assert.deepEqual(await bought(), [2, 2]);
+    await assert.rejects(
+      db.transaction(async (tx) => {
+        await both(tx, 1);
+        throw new Error("not after all");
+      }),
+      /not after all/,
+    );
+    assert.deepEqual(await bought(), [2, 2]);
+
+    // A transaction that is the only writer is on one shard. Where
+    // `transaction` begins as one, it is refused at the second shard and
+    // run again beside the others.
+    await code(ErrorCode.SeveralShards, db.exclusive((tx) => both(tx, 3)));
+    assert.deepEqual(await bought(), [2, 2]);
+    const writer = await Client.connect({ ...server.config("shop"), optimisticRuns: 0 });
+    opened.push(writer);
+    let runs = 0;
+    await writer.transaction((tx) => {
+      runs++;
+      return both(tx, 3);
+    });
+    assert.equal(runs, 2);
+    assert.deepEqual(await bought(), [3, 3]);
+
+    await admin.admin.dropDatabase("shop");
+    assert.deepEqual(await admin.admin.listDatabases(), []);
+  });
+});

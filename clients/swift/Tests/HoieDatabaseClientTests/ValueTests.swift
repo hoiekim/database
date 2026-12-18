@@ -467,6 +467,9 @@ final class ResultTests: XCTestCase {
         XCTAssertEqual(ErrorCode.fromWire(200), .internal)
         XCTAssertEqual(ErrorCode.fromWire(0), .internal)
         XCTAssertEqual(ErrorCode.fromWire(22), .conflict)
+        XCTAssertEqual(ErrorCode.fromWire(25), .wrongShard)
+        XCTAssertEqual(ErrorCode.fromWire(26), .severalShards)
+        XCTAssertEqual(ErrorCode.fromWire(27), .internal)
     }
 
     func testAnErrorNamesItsConstraint() {

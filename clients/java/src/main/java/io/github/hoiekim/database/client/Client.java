@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /**
  * A handle on the database, safe to share between threads. It keeps a
@@ -21,6 +22,11 @@ import java.util.function.Function;
 public final class Client extends Db implements AutoCloseable {
     /** How long one wait for a named lock lasts, so a statement timeout cannot cut the wait. */
     private static final long LOCK_SLICE_MS = 5_000;
+    /**
+     * The most runs {@link #transaction} gives, in all, to work that came to
+     * several shards of a sharded database.
+     */
+    private static final int RUNS_ACROSS = 24;
 
     private final Config config;
     final Pool pool;
@@ -93,6 +99,38 @@ public final class Client extends Db implements AutoCloseable {
         ok(call(new Request(Codec.PING)));
     }
 
+    /**
+     * In a sharded database: creates a table whose rows are split between
+     * the shards by {@code keyColumns}, the first columns of its primary
+     * key. Rows that agree on them are in one shard, and a statement that
+     * names them runs on that shard alone. An error if a table of that name
+     * exists. {@link #createTable} is refused on a sharded database.
+     *
+     * @throws DbException with {@link ErrorCode#INVALID_REQUEST}, before
+     *     anything is sent, if {@code keyColumns} is empty or is not the
+     *     first columns of the table's primary key
+     */
+    public void createShardedTable(TableDef table, List<String> keyColumns) {
+        List<String> primaryKey = table.spec().primaryKey();
+        List<String> key = List.copyOf(keyColumns);
+        if (key.isEmpty() || key.size() > primaryKey.size() || !primaryKey.subList(0, key.size()).equals(key)) {
+            throw new DbException(ErrorCode.INVALID_REQUEST, "the shard key of table " + quoted(table.spec().name())
+                    + " is the first columns of its primary key " + quoted(primaryKey) + ": not " + quoted(key));
+        }
+        ok(call(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, table.spec(), (long) key.size(), false)));
+    }
+
+    /**
+     * In a sharded database: creates a reference table, copied whole into
+     * every shard. For small tables read beside the others and seldom
+     * written: every statement finds it on its own shard, and a write to it
+     * is made on all of them or on none. An error if a table of that name
+     * exists.
+     */
+    public void createReferenceTable(TableDef table) {
+        ok(call(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, table.spec(), 0L, false)));
+    }
+
     /** Closes idle connections. The client can still be used and will reconnect. */
     @Override
     public void close() {
@@ -125,7 +163,9 @@ public final class Client extends Db implements AutoCloseable {
     /**
      * Starts a transaction that is the database's only writer until it
      * ends. It waits for any other writer to finish, and every other writer
-     * then waits for it: keep it short. Its commit cannot conflict.
+     * then waits for it: keep it short. Its commit cannot conflict. On a
+     * sharded database it is the only writer of one shard, and a statement
+     * of it for a second is refused with {@link ErrorCode#SEVERAL_SHARDS}.
      */
     public Transaction begin() {
         return begin(TxnKind.EXCLUSIVE);
@@ -174,6 +214,12 @@ public final class Client extends Db implements AutoCloseable {
      * eight is then run beside the others at all, which is enough to notice
      * when the conflicts are over.
      *
+     * <p>On a sharded database the only writer is one shard's, and work that
+     * comes to a second shard is refused that run
+     * ({@link ErrorCode#SEVERAL_SHARDS}). It is then run beside the others
+     * again, and again after each conflict, until it commits or has had 24
+     * runs in all: the last conflict is then thrown.
+     *
      * <p>The transaction begins on the server with its first statement, not
      * when {@code work} is called: the two are sent as one request. What it
      * sees of the database is as of that statement. (For statements that
@@ -185,9 +231,39 @@ public final class Client extends Db implements AutoCloseable {
         // conflicts: a second such run is not made, and of the first runs
         // only enough to notice when that is over.
         int first = pool.firstRun();
-        for (int run = 0; run < config.optimisticRuns(); run++) {
-            if (run == 0 ? first == 0 : pool.contended()) {
-                break;
+        // Whether the run as the only writer was refused because the work
+        // came to a second shard of a sharded database, where the only
+        // writer is one shard's: the work is then run beside the others
+        // again, and never as the only writer.
+        boolean across = false;
+        RuntimeException conflict = null;
+        for (int run = 0; !across || run < RUNS_ACROSS; run++) {
+            if (!across && (run >= config.optimisticRuns() || (run == 0 ? first == 0 : pool.contended()))) {
+                Transaction alone = beginLater(TxnKind.EXCLUSIVE);
+                T value;
+                try {
+                    value = work.apply(alone);
+                } catch (RuntimeException e) {
+                    across = alone.cameToSeveralShards();
+                    alone.close();
+                    if (!across) {
+                        throw e;
+                    }
+                    continue;
+                } catch (Error e) {
+                    alone.close();
+                    throw e;
+                }
+                try {
+                    alone.commit();
+                } catch (DbException e) {
+                    if (e.code() != ErrorCode.SEVERAL_SHARDS) {
+                        throw e;
+                    }
+                    across = true;
+                    continue;
+                }
+                return value;
             }
             Transaction tx = beginLater(TxnKind.OPTIMISTIC);
             T value;
@@ -202,6 +278,7 @@ public final class Client extends Db implements AutoCloseable {
                 if (run == 0) {
                     pool.noteFirstRun(true, 1);
                 }
+                conflict = e;
                 continue;
             } catch (Error e) {
                 tx.close();
@@ -216,6 +293,7 @@ public final class Client extends Db implements AutoCloseable {
                 if (run == 0) {
                     pool.noteFirstRun(true, 1);
                 }
+                conflict = e;
                 continue;
             }
             if (run == 0) {
@@ -223,7 +301,8 @@ public final class Client extends Db implements AutoCloseable {
             }
             return value;
         }
-        return exclusive(work);
+        // Each of its runs beside the others conflicted: the last one's.
+        throw conflict;
     }
 
     /**
@@ -586,5 +665,10 @@ public final class Client extends Db implements AutoCloseable {
             }
         });
         return out.append('"').toString();
+    }
+
+    /** Names as Rust's {@code {:?}} writes a list of them: {@code ["a", "b"]}. */
+    static String quoted(List<String> names) {
+        return names.stream().map(Client::quoted).collect(Collectors.joining(", ", "[", "]"));
     }
 }

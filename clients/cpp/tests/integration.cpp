@@ -1840,6 +1840,105 @@ TEST(servers_of_a_cluster_hand_a_database_on) {
     CHECK(contains(alone.message(), "not one of a cluster"));
 }
 
+TEST(a_sharded_database_is_one_database_to_its_client) {
+    // A binary without `cluster` would not start as one of a cluster.
+    harness::need_cluster(harness::shared_server());
+    harness::Options options;
+    options.archive = harness::temp_dir();
+    options.cluster = harness::temp_dir();
+    harness::Server& own = harness::own_server("sharded", options);
+    Client admin = own.admin();
+    admin.admin().create_sharded_database("shop", PASSWORD, 2);
+    CODE(AlreadyExists, admin.admin().create_sharded_database("shop", PASSWORD, 2));
+    admin.admin().create_sharded_database_if_not_exists("shop", PASSWORD, 2);
+    CHECK_EQ(admin.admin().list_databases(), std::vector<std::string>{"shop"});
+    Client db = Client::connect(own.config("shop"));
+
+    // A table says how it is split when it is made: by the first columns
+    // of its primary key, or not at all, a copy in every shard.
+    TableDef orders = TableDef("orders")
+                          .column(ColumnDef("customer", Type::Int))
+                          .column(ColumnDef("n", Type::Int))
+                          .column(ColumnDef("item", Type::Int))
+                          .primary_key({"customer", "n"});
+    TableDef items = TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("price", Type::Int)).primary_key({"id"});
+    CODE(InvalidRequest, db.create_table(orders));
+    db.create_sharded_table(orders, {"customer"});
+    db.create_reference_table(items);
+    db.insert(Insert::into("items").columns({"id", "price"}).values({1, 10}).values({2, 20}));
+    std::vector<Value> customers;
+    for (std::int64_t customer = 1; customer <= 20; ++customer) {
+        customers.emplace_back(customer);
+        CHECK_EQ(db.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).affected(), std::uint64_t{1});
+    }
+
+    // A query that names no shard key is answered by both shards, and its
+    // order and limit hold over the rows of both.
+    CHECK_EQ(sorted(db.query(Query::table("orders")).column("customer")), customers);
+    CHECK_EQ(db.query(Query::table("orders").order_by(col("customer").desc()).limit(3)).column("customer"), ints({20, 19, 18}));
+    // Each shard is a database of its own, which holds the orders of its
+    // customers and every item. Of two shards, customer 1 is in the first
+    // and customer 2 in the second.
+    Client first = Client::connect(own.config("shop--0"));
+    Client second = Client::connect(own.config("shop--1"));
+    CHECK(first.get("orders", {1, 1}).has_value());
+    CHECK(second.get("orders", {2, 1}).has_value());
+    CHECK_EQ(first.query(Query::table("orders")).size() + second.query(Query::table("orders")).size(), std::size_t{20});
+    CHECK_EQ(first.query(Query::table("items")).size(), std::size_t{2});
+    CHECK_EQ(second.query(Query::table("items")).size(), std::size_t{2});
+    // A shard takes no row that is another's.
+    CODE(WrongShard, second.insert(Insert::into("orders").set("customer", 1).set("n", 2).set("item", 1)));
+
+    // A transaction that writes in both shards takes effect in both or in
+    // neither.
+    const auto item = [&](std::int64_t customer) {
+        std::optional<Row> row = db.get("orders", {customer, 1});
+        if (!row) check::fail("no order of customer " + std::to_string(customer));
+        return (*row)["item"].get<std::int64_t>();
+    };
+    const auto set_item = [](std::int64_t customer, std::int64_t to) { return Update::table("orders").key({customer, 1}).set("item", to); };
+    db.transaction([&](Transaction& tx) {
+        CHECK_EQ(tx.update(set_item(1, 2)).affected(), std::uint64_t{1});
+        CHECK_EQ(tx.update(set_item(2, 2)).affected(), std::uint64_t{1});
+    });
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+    CHECK_THROWS(std::runtime_error, db.transaction([&](Transaction& tx) {
+        tx.update(set_item(1, 1));
+        tx.update(set_item(2, 1));
+        throw std::runtime_error("changed my mind");
+    }));
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+
+    // A transaction that is the only writer is on one shard: its statement
+    // for a second is refused, and nothing of it is kept.
+    CODE(SeveralShards, db.exclusive([&](Transaction& tx) {
+        tx.update(set_item(1, 3));
+        tx.update(set_item(2, 3));
+    }));
+    CHECK_EQ(item(1), std::int64_t{2});
+    CHECK_EQ(item(2), std::int64_t{2});
+    // `transaction`, refused so in its run as the only writer, which a
+    // client of no runs beside the others makes first, runs beside them
+    // after all, and commits in both shards.
+    Config at_once = own.config("shop");
+    at_once.optimistic_runs = 0;
+    Client alone = Client::connect(at_once);
+    int runs = 0;
+    alone.transaction([&](Transaction& tx) {
+        ++runs;
+        tx.update(set_item(1, 3));
+        tx.update(set_item(2, 3));
+    });
+    CHECK_EQ(runs, 2);
+    CHECK_EQ(item(1), std::int64_t{3});
+    CHECK_EQ(item(2), std::int64_t{3});
+
+    admin.admin().drop_database("shop");
+    CHECK(admin.admin().list_databases().empty());
+}
+
 // ---------------------------------------------------------------- restarts
 
 TEST(a_pooled_connection_from_before_a_restart_is_replaced) {

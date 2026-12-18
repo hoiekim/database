@@ -594,7 +594,10 @@ impl Session {
                 if let Some(time) = self.spanning.as_ref().unwrap().time {
                     return Ok(vec![Response::Time(time)]);
                 }
-                let at = self.spanning_on(0).await?;
+                // The clock of a shard it is on already, if it is on
+                // one: its only writer is on no other.
+                let shard = self.spanning.as_ref().unwrap().open.first().map_or(0, |(shard, _)| *shard);
+                let at = self.spanning_on(shard).await?;
                 let role = self.as_role(Request::Now);
                 self.spanning.as_mut().unwrap().open[at].1.ask(role, 1).await
             }

@@ -39,11 +39,13 @@ namespace {
 
 /// One request as the server saw it: its tag, and, for a prepared
 /// statement, alone or inside a `BeginWith`, an `Explain` or a batch of
-/// one, its number and whether its statement came with it.
+/// one, its number and whether its statement came with it; for a
+/// `BeginWith`, the kind of transaction it begins.
 struct Seen {
     std::uint64_t tag = 0;
     std::optional<std::uint64_t> id;
     bool with_statement = false;
+    std::optional<std::uint64_t> begins;
 };
 
 Seen parse(const Bytes& written) {
@@ -53,7 +55,7 @@ Seen parse(const Bytes& written) {
     seen.tag = r.u8();
     std::uint64_t tag = seen.tag;
     if (tag == 20) {
-        r.u8();
+        seen.begins = r.u8();
         r.varint();
         tag = r.u8();
     } else if (tag == 22) {
@@ -449,6 +451,142 @@ TEST(a_transaction_begins_with_its_first_statement_that_left) {
     server.answer = [](const Seen&) { return std::nullopt; };
     db.begin().commit();
     CHECK_EQ(shapes(server.taken()), "3 4");
+}
+
+namespace {
+
+/// A server as it answers a transaction of two statements. Each run
+/// beside the other writers conflicts at its commit until one as the only
+/// writer has been begun, and `more` times after that. `sharded`, it
+/// refuses the run as the only writer with `SeveralShards`, as a sharded
+/// database refuses one that writes on two shards: at its second
+/// statement, or `at_commit`. `runs` gets an `e` for each run begun as
+/// the only writer and an `o` for each begun beside the others.
+struct Conflicting {
+    bool sharded = true;
+    bool at_commit = false;
+    int more = 0;
+    std::string runs;
+
+    std::optional<Bytes> answer(const Seen& s) {
+        constexpr std::uint64_t exclusive = 1, commit = 4, rollback = 5;
+        if (s.begins) {
+            alone_ = *s.begins == exclusive;
+            was_alone_ = was_alone_ || alone_;
+            runs += alone_ ? 'e' : 'o';
+            return std::nullopt;
+        }
+        if (s.tag == rollback) return std::nullopt;
+        if (alone_) {
+            if (sharded && at_commit == (s.tag == commit)) return error(ErrorCode::SeveralShards);
+            return std::nullopt;
+        }
+        if (s.tag != commit) return std::nullopt;
+        if (was_alone_) {
+            if (more == 0) return std::nullopt;
+            --more;
+        }
+        return error(ErrorCode::Conflict);
+    }
+
+    /// The runs of one `db.transaction` of two statements.
+    std::string of(Client& db) {
+        was_alone_ = false;
+        runs.clear();
+        db.transaction(two_statements);
+        return runs;
+    }
+
+    static void two_statements(Transaction& tx) {
+        tx.update(Update::table("t").key({1}).set("a", 0));
+        tx.update(Update::table("t").key({2}).set("a", 0));
+    }
+
+private:
+    bool alone_ = false;
+    bool was_alone_ = false;
+};
+
+}  // namespace
+
+// A transaction on several shards of a sharded database cannot be the
+// only writer of them all. Refused as one, it is run beside the others
+// again for as long as it conflicts, and has 24 runs in all.
+TEST(a_transaction_refused_as_the_only_writer_of_several_shards_is_run_beside_the_others_again) {
+    Played server;
+    Conflicting script;
+    server.answer = [&](const Seen& s) { return script.answer(s); };
+    Config alone_at_once = server.config();
+    alone_at_once.optimistic_runs = 0;
+    // Each part begins with the script as it is made and nothing seen.
+    const auto begin = [&] {
+        script = Conflicting();
+        server.taken();
+    };
+    check::part("refused at a statement", [&] {
+        begin();
+        Client db(alone_at_once);
+        CHECK_EQ(script.of(db), "eo");
+        CHECK_EQ(shapes(server.taken()), "20 11 5 20 11 4");
+    });
+    check::part("refused at the commit", [&] {
+        begin();
+        script.at_commit = true;
+        Client db(alone_at_once);
+        CHECK_EQ(script.of(db), "eo");
+        CHECK_EQ(shapes(server.taken()), "20 11 4 20 11 4");
+    });
+    // The run that was refused, and those after it, are neither conflicts
+    // nor commits to the client's count of them: each first run that
+    // conflicts counts two, as ever, and from eight on the client is
+    // contended, and makes no second run before the one as the only writer.
+    check::part("after its runs beside the others", [&] {
+        begin();
+        Client db(server.config());
+        for (int n = 0; n < 3; ++n) CHECK_EQ(script.of(db), "ooeo");
+        CHECK_EQ(script.of(db), "oeo");
+    });
+    const std::string all = "ooe" + std::string(21, 'o');
+    check::part("committing in its 24th run", [&] {
+        begin();
+        script.more = 20;
+        Client db(server.config());
+        CHECK_EQ(script.of(db), all);
+    });
+    check::part("conflicting in its 24th run", [&] {
+        begin();
+        script.more = 21;
+        Client db(server.config());
+        DbError last = CHECK_THROWS(DbError, script.of(db));
+        CHECK_EQ(last.code(), ErrorCode::Conflict);
+        CHECK_EQ(script.runs, all);
+    });
+    // A database that is not sharded refuses no run as the only writer,
+    // and its transactions have the runs they are set to, however many.
+    check::part("on one database", [&] {
+        begin();
+        script.sharded = false;
+        Config many = server.config();
+        many.optimistic_runs = 30;
+        Client db(many);
+        CHECK_EQ(script.of(db), std::string(30, 'o') + "e");
+    });
+    // Any other error ends it, as it ends a run on one database.
+    check::part("another error", [&] {
+        begin();
+        Client db(alone_at_once);
+        int beside = 0;
+        server.answer = [&](const Seen& s) -> std::optional<Bytes> {
+            if (s.begins && *s.begins == 2) {
+                ++beside;
+                return error(ErrorCode::NotFound);
+            }
+            return script.answer(s);
+        };
+        DbError e = CHECK_THROWS(DbError, db.transaction(Conflicting::two_statements));
+        CHECK_EQ(e.code(), ErrorCode::NotFound);
+        CHECK_EQ(beside, 1);
+    });
 }
 
 CHECK_MAIN

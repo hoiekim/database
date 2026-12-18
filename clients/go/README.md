@@ -79,6 +79,11 @@ query, a table or an expression is on the wire.
   greeting with `CodeProtocolMismatch`, which `Connect` returns; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
+- **Every statement of a sharded database goes to the server the client
+  is connected to,** which sends it on to the shard: one round trip more
+  inside the cluster, where the Rust client sends a statement for one
+  shard straight to it. Nothing else differs (`docs/CLIENT.md`, "A
+  sharded database").
 - `Serial(ctx, work)` begins a serial transaction on a directory held
   in the application's process, and is `Exclusive` over a server
   (`docs/CLIENT.md`).
@@ -371,6 +376,34 @@ database or to let it go. A server built without its `cluster` feature
 refuses all three, and one that is not one of a cluster refuses the
 last two, with `CodeInvalidRequest`.
 
+`Admin().CreateShardedDatabase(ctx, name, password, shards)` asks a
+server of a cluster for a sharded database of `shards` shards, a power
+of two from 1 to 1024, and `CreateShardedDatabaseIfNotExists` for one
+unless the name is taken (`docs/CLIENT.md`, "A sharded database"). A
+client connects to it by its name, as to any database, and makes each
+table saying how it is split:
+
+```go
+err := admin.Admin().CreateShardedDatabase(ctx, "shop", "<password>", 16)
+db, err := database.Connect(ctx, "database://shop:<password>@router:5454")
+err = db.CreateShardedTable(ctx, orders, "customer") // split by the first column of its primary key, or by the first several
+err = db.CreateReferenceTable(ctx, items)            // copied whole into every shard
+```
+
+`CreateTable` is refused there with `CodeInvalidRequest`. So is
+`CreateShardedTable`, before anything is sent, with no column or with
+columns that are not the first of the table's primary key. A database
+that is not sharded refuses `CreateShardedTable` and
+`CreateReferenceTable` with the same code, and a server that is not one
+of a cluster `CreateShardedDatabase`.
+
+On a sharded database `Begin` and `Exclusive` are the only writer of
+one shard, and a statement of theirs for a second is refused with
+`CodeSeveralShards`. `Transaction` may write on several: where it has
+gone over to running `work` as the only writer and is refused so, it
+runs it beside the other writers again, up to 24 runs in all, and then
+returns the last `CodeConflict`.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -438,18 +471,20 @@ go vet ./... && go test ./...
   tests make it on a server, describe it back as sent, and read its
   totals after inserts, updates and deletes.
 - `values_test.go`: Go values, URLs and rows, without a server.
-- `prepared_test.go`: the requests of versions 3 to 9 set beside the
-  bytes `docs/PROTOCOL.md` gives, and what the client does with the
-  answers of a server played by the test: which prepared statements go
-  by their number, what is sent again after `CodeNotPrepared`, how a
-  transaction begins with its first statement, and how the client
-  counts conflicts.
+- `prepared_test.go`: the requests of versions 3 to 9 and of version 11
+  set beside the bytes `docs/PROTOCOL.md` gives, and what the client
+  does with the answers of a server played by the test: which prepared
+  statements go by their number, what is sent again after
+  `CodeNotPrepared`, how a transaction begins with its first statement,
+  how the client counts conflicts, that a shard key it refuses is not
+  sent, and how `Transaction` goes on when its work is refused a second
+  shard.
 - `integration_test.go`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls`, through its Unix domain socket, with an
   archive, and connecting as a role. The tests of holding, moving,
-  attaching and detaching a database are skipped where the server was
-  built without its `cluster` feature. Most of
+  attaching and detaching a database, and of a sharded database, are
+  skipped where the server was built without its `cluster` feature. Most of
   the tests are in the package `databasetest`, which runs them against
   any `Harness`; those here look inside the client at the frames it
   reads. Skipped if no server binary is found; `DATABASE_BIN` names one,
