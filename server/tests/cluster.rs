@@ -23,9 +23,12 @@ use hoie_database::cluster::Catalog;
 use hoie_database::route::{Router, RouterConfig};
 use hoie_database::ClusterConfig;
 
-/// How long these servers leave a transaction across shards to whoever
-/// began it before the one that has the order finishes it: a moment,
-/// where a server's own setting is ten seconds.
+/// How long the servers of a test that waits for it leave a
+/// transaction across shards to whoever began it, before the one that
+/// has the order finishes it: a moment, where a server's own setting
+/// is ten seconds. Every other test has ten: on a machine that runs
+/// these tests all at once, a server is that slow now and then, and a
+/// transaction finished for it has answered nobody its statements.
 const SETTLE_AFTER: Duration = Duration::from_millis(400);
 
 /// What the servers of one cluster share: the archive and the catalog.
@@ -40,6 +43,8 @@ struct Shared {
     /// How long a writer of these servers waits for its turn, where
     /// that is not a server's own setting.
     lock_wait: Option<Duration>,
+    /// See `SETTLE_AFTER`.
+    settle_after: Duration,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -57,6 +62,7 @@ impl Shared {
             dir,
             warm,
             lock_wait: None,
+            settle_after: Duration::from_secs(10),
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -110,13 +116,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects, lock_wait) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait);
+        let (archive, cluster, warm, objects, lock_wait, settle_after) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after);
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after: SETTLE_AFTER, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -1565,6 +1571,7 @@ async fn a_transaction_across_shards_left_in_the_order_is_finished_by_the_server
     // A writer waits this long for its turn, and a server as long for a
     // shard's vote.
     shared.lock_wait = Some(Duration::from_millis(300));
+    shared.settle_after = SETTLE_AFTER;
     let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
     let router = shared.router().await;
     admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
@@ -1666,6 +1673,158 @@ async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -
 
 async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
     Ok(column::<i64>(&db.query(Query::table("accounts").key([id])).await?, "balance")[0])
+}
+
+// R-A2, R-O22. A transaction sealed on a shard is run again there as
+// who sealed it, and for nobody else: the ticket that names it is
+// given by whoever commits, who may give any. One sealed by the
+// database's owner is nothing to a role that commits it, and a
+// database that is no shard seals nothing to be carried to one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_transaction_is_committed_only_by_who_sealed_it_on_the_shard_it_ran_on() -> DbResult<()> {
+    use database_protocol::message::{Request, Response, Shard};
+    use hoie_database::Rights;
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    administrator.admin().create_database("other", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let other = Client::connect_url(&url(&router, "other")).await?;
+    other.create_table(accounts()).await?;
+    for id in 0..8 {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+        other.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    shop.roles().create("reader", "role-password").await?;
+    shop.roles().grant("reader", Rights::READ, "accounts").await?;
+    let reader = Client::connect_url(&format!("database://shop:role-password@{}?role=reader", router.addr())).await?;
+    let balances = async || Ok::<_, DbError>(column::<i64>(&shop.query(Query::table("accounts")).await?, "balance"));
+    let emptied = |id: i64| Request::Update(Update::table("accounts").key([id]).set("balance", 0));
+
+    // What the owner of another database did there, sealed, would be
+    // run again on a shard as its owner: it is not sealed.
+    let mut plain = other.keep().await?;
+    plain.ask(Request::Shard(Shard::Begin { at: None }), 1).await?;
+    plain.ask(emptied(0), 1).await?;
+    let refused = plain.ask(Request::Shard(Shard::Seal), 1).await.unwrap_err();
+    assert!(refused.code == ErrorCode::InvalidRequest && refused.message.starts_with("only a shard"), "{refused:?}");
+    drop(plain);
+
+    // What the database's owner sealed on its shards, a role that may
+    // only read commits to no effect: the shards hold nothing of that
+    // role's under those tickets, and vote no.
+    let mut tickets = Vec::new();
+    for shard in 0..2u32 {
+        let mut conn = Client::connect_url(&url(&router, &format!("shop--{shard}"))).await?.keep().await?;
+        conn.ask(Request::Shard(Shard::Begin { at: None }), 1).await?;
+        for id in (0..8).filter(|id| hoie_database::shard_of(&[hoie_database::Value::Int(*id)], 2) == shard) {
+            conn.ask(emptied(id), 1).await?;
+        }
+        let Some(Response::Chunk(ticket)) = conn.ask(Request::Shard(Shard::Seal), 1).await?.pop() else { panic!("a sealed transaction is answered with its ticket") };
+        conn.settled();
+        tickets.push((shard, ticket));
+    }
+    let commit = || Request::Shard(Shard::Commit { parts: tickets.clone() });
+    assert_eq!(reader.answers(commit(), 1).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(balances().await?, [100; 8]);
+    // Nor is one shard's transaction another's, whoever names it so.
+    let swapped = Request::Shard(Shard::Commit { parts: vec![(0, tickets[1].1.clone()), (1, tickets[0].1.clone())] });
+    assert_eq!(shop.answers(swapped, 1).await.unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(balances().await?, [100; 8]);
+    // And is still the owner's to commit.
+    shop.answers(commit(), 1).await?;
+    assert_eq!(balances().await?, [0; 8]);
+    Ok(())
+}
+
+// R-X1, R-O22. A transaction across shards one of whose statements
+// failed can only be rolled back, as on one database: whether the
+// statement failed on a shard, or was refused before any shard was
+// sent it, which no shard knows. Its commit is refused, nothing of it
+// takes effect, and no shard is left holding its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_shards_with_a_statement_that_failed_commits_nothing() -> DbResult<()> {
+    use database_protocol::message::{Request, TxnKind};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let both = async || Ok::<_, DbError>((balance(&shop, here).await?, balance(&shop, there).await?));
+    let add = |id: i64, by: i64| Update::table("accounts").key([id]).set("balance", col("balance") + by);
+    // A key that is taken: refused by the shard that has it. And an
+    // update that names no shard key: refused before any shard hears
+    // of it.
+    let taken = || Insert::into("accounts").set("id", there).set("balance", 1);
+    let nowhere = || Update::table("accounts").filter(col("balance").gt(0)).set("balance", 7);
+
+    // Through a server, for a client that does not know the shards.
+    let mut conn = shop.keep().await?;
+    for failing in [Request::Insert(taken()), Request::Update(nowhere())] {
+        conn.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+        conn.ask(Request::Update(add(here, -10)), 1).await?;
+        conn.ask(Request::Update(add(there, 10)), 1).await?;
+        conn.ask(Request::Savepoint("before".into()), 1).await?;
+        conn.ask(failing.clone(), 1).await.expect_err("a statement that fails");
+        // Only a rollback is left: not a statement, not a savepoint.
+        assert_eq!(conn.ask(Request::Update(add(here, -1)), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(conn.ask(Request::Savepoint("after".into()), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted, "{failing:?}");
+        assert_eq!(both().await?, (100, 100), "{failing:?}");
+    }
+    // Back at a savepoint made before the failure, it goes on, and
+    // commits what it did before and after.
+    conn.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+    conn.ask(Request::Update(add(here, -10)), 1).await?;
+    conn.ask(Request::Savepoint("before".into()), 1).await?;
+    conn.ask(Request::Update(add(there, 99)), 1).await?;
+    conn.ask(Request::Update(nowhere()), 1).await.expect_err("a statement that fails");
+    conn.ask(Request::RollbackTo("before".into()), 1).await?;
+    conn.ask(Request::Update(add(there, 10)), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!(both().await?, (90, 110));
+    conn.settled();
+
+    // And by the client that knows them, which holds a connection to
+    // each shard.
+    for failing in [0, 1] {
+        let tx = shop.begin_optimistic().await?;
+        tx.update(add(here, -10)).await?;
+        tx.update(add(there, 10)).await?;
+        match failing {
+            0 => tx.insert(taken()).await.map(|_| ()).expect_err("a key that is taken"),
+            _ => tx.update(nowhere()).await.map(|_| ()).expect_err("an update of no shard"),
+        };
+        assert_eq!(tx.update(add(here, -1)).await.unwrap_err().code, ErrorCode::TransactionAborted);
+        assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::TransactionAborted, "{failing}");
+        assert_eq!(both().await?, (90, 110), "{failing}");
+    }
+    // A shard seals no transaction that can only be rolled back, for a
+    // client that speaks to it itself and goes on regardless.
+    let mut shard = Client::connect_url(&url(&router, "shop--1")).await?.keep().await?;
+    shard.ask(Request::Shard(database_protocol::message::Shard::Begin { at: None }), 1).await?;
+    shard.ask(Request::Insert(taken()), 1).await.expect_err("a key that is taken");
+    assert_eq!(shard.ask(Request::Shard(database_protocol::message::Shard::Seal), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    drop(shard);
+    // No shard was left with the rows set aside: the next transaction
+    // on them commits at once.
+    tokio::time::timeout(Duration::from_secs(5), shop.transaction(async |tx| {
+        tx.update(add(here, -10)).await?;
+        tx.update(add(there, 10)).await?;
+        Ok::<_, DbError>(())
+    }))
+    .await
+    .expect("the shards hold nothing of the transactions that failed")?;
+    assert_eq!(both().await?, (80, 120));
+    Ok(())
 }
 
 // R-O22. An optimistic transaction of a sharded database begins on each shard

@@ -17,6 +17,10 @@ const BEHIND: Duration = Duration::from_millis(200);
 /// when the transaction was sealed there until its entry of the order
 /// comes to the shard, to be run again as the shard's part of it.
 pub(crate) struct Sealed {
+    /// The shard it ran on, and as whom: it is run again there, as
+    /// that role, and for nobody else. A ticket names it to whoever
+    /// holds the ticket, which is no proof of either.
+    shard: String,
     role: Option<Arc<str>>,
     /// What `now()` read in the transaction.
     time: i64,
@@ -194,11 +198,17 @@ fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64,
     txn.set_now(time);
     txn.watch().map_err(into_db)?;
     let (word, mut vote) = match run_part(&mut txn, part, sealed, position, time, deadline) {
-        Ok(answers) => {
-            let mut vote = txn.watched().map_err(into_db)?;
-            vote.all = part.changes_all();
-            (Word::Yes(answers), vote)
-        }
+        Ok(answers) => match txn.watched() {
+            Ok(mut vote) => {
+                vote.all = part.changes_all();
+                (Word::Yes(answers), vote)
+            }
+            // Its statements ran as they did for its client, and one of
+            // them failed there too: nothing of it is to take effect.
+            // A shard that only failed here would leave its entry in
+            // the order with no vote, for ever.
+            Err(e) => (Word::No { step: 0, error: into_db(e) }, Vote::default()),
+        },
         Err((step, error)) => match txn.aside() {
             Some(_) => return Ok(Tried::Aside),
             None => (Word::No { step, error }, Vote::default()),
@@ -291,11 +301,20 @@ impl Session {
                         return Err(DbError::invalid("only an optimistic transaction that still runs beside the shard's writers is sealed: this connection has none, or one that has become the shard's writer for what it holds, and so cannot span shards"));
                     }
                 };
+                // As its commit on one database would be refused.
+                if fork.txn.has_failed() {
+                    in_place(move || drop(fork));
+                    return Err(DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back"));
+                }
                 let Fork { txn, steps, bytes, .. } = *fork;
-                let sealed = Sealed { role: self.role.clone(), time: txn.now(), steps, bytes };
+                let sealed = Sealed { shard: self.name.clone(), role: self.role.clone(), time: txn.now(), steps, bytes };
                 // Its pages go back: what it did is in its requests.
                 in_place(move || drop(txn));
-                let cluster = self.state.cluster.as_ref().ok_or_else(|| DbError::invalid("only a shard of a sharded database seals a transaction"))?;
+                let not_a_shard = || DbError::invalid("only a shard of a sharded database seals a transaction");
+                let cluster = self.state.cluster.as_ref().ok_or_else(not_a_shard)?;
+                if !database_engine::engine::sharded_of(&self.name).is_some_and(|database| self.name != database_engine::engine::order_name(database)) {
+                    return Err(not_a_shard());
+                }
                 let ticket = cluster.sealed.lock().unwrap().keep(sealed)?;
                 Ok(vec![Response::Chunk(ticket.to_vec())])
             }
@@ -315,7 +334,13 @@ impl Session {
             Part::Sealed(ticket) => <[u8; 16]>::try_from(ticket.as_slice()).ok(),
             _ => None,
         };
-        let sealed = ticket.and_then(|ticket| cluster.sealed.lock().unwrap().sealed.get(&ticket).cloned());
+        // A ticket of another shard's transaction, or of another
+        // role's, is a ticket of nothing here: whoever commits names
+        // tickets, and may name any.
+        let sealed = ticket.and_then(|ticket| cluster.sealed.lock().unwrap().sealed.get(&ticket).cloned()).filter(|sealed| {
+            let sealed = sealed.lock().unwrap();
+            sealed.shard == self.name && sealed.role == role
+        });
         let turned = cluster.turns_of(&self.name);
         let mut seen = turned.told.subscribe();
         let (started, mut behind) = (Instant::now(), None);
@@ -328,7 +353,7 @@ impl Session {
             drop(turn);
             let left = match tried? {
                 Tried::Voted(word, version) => {
-                    if let Some(ticket) = ticket {
+                    if let (Some(ticket), true) = (ticket, sealed.is_some()) {
                         cluster.sealed.lock().unwrap().forget(&ticket);
                     }
                     // The vote is on disk before any server hears it.

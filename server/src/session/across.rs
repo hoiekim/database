@@ -532,6 +532,15 @@ pub(super) struct Spanning {
     /// statement it cannot take as the kind it is: it can only be
     /// ended, and nothing of it takes effect.
     dead: bool,
+    /// A statement of it failed: it can only be rolled back, to its
+    /// beginning or to a savepoint, as a transaction on one database
+    /// (R-X1). A statement that failed here, before any shard was
+    /// sent it, is known to no shard.
+    failed: bool,
+}
+
+fn failed() -> DbError {
+    DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
 }
 
 fn only_one_shard() -> DbError {
@@ -578,6 +587,22 @@ impl Session {
         if self.spanning.as_ref().is_some_and(|spanning| spanning.dead) {
             return Err(DbError::new(ErrorCode::TransactionAborted, "a statement of the transaction was refused in a way that leaves it nothing to do: it can only be ended"));
         }
+        if self.spanning.as_ref().is_some_and(|spanning| spanning.failed) && !matches!(request, Request::RollbackTo(_)) {
+            return Err(failed());
+        }
+        // A savepoint named that is not there, and a statement to be
+        // sent again whole, leave the transaction as it was, as they
+        // do on one database. Anything else that fails is a statement
+        // of the transaction that failed.
+        let fails = !matches!(request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Describe | Request::Ping);
+        let answer = Box::pin(self.spanning_statement(request)).await;
+        if let (true, Err(e), Some(spanning)) = (fails, &answer, self.spanning.as_mut()) {
+            spanning.failed |= e.code != ErrorCode::NotPrepared;
+        }
+        answer
+    }
+
+    async fn spanning_statement(&mut self, request: Request) -> DbResult<Vec<Response>> {
         match request {
             Request::Savepoint(name) => {
                 self.spanning_all(Request::Savepoint(name.clone())).await?;
@@ -589,6 +614,9 @@ impl Session {
                 let at = spanning.savepoints.iter().rposition(|kept| *kept == name).ok_or_else(|| DbError::not_found(format!("no savepoint {name:?}")))?;
                 spanning.savepoints.truncate(at + 1);
                 self.spanning_all(Request::RollbackTo(name)).await?;
+                // Every savepoint that stands was made before anything
+                // failed: back at one, nothing has.
+                self.spanning.as_mut().unwrap().failed = false;
                 Ok(vec![Response::Ok])
             }
             Request::Release(name) => {
@@ -659,7 +687,7 @@ impl Session {
         let Some(spanning) = self.spanning.take() else {
             return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "no transaction is open")) } else { Ok(vec![Response::Ok]) };
         };
-        let Spanning { kind, mut open, dead, .. } = *spanning;
+        let Spanning { kind, mut open, dead, failed: has_failed, .. } = *spanning;
         let (rollback, commit_one, seal) = (self.as_role(Request::Rollback), self.as_role(Request::Commit), self.as_role(Request::Shard(Shard::Seal)));
         // Undone on every shard: what is not told so is undone when its
         // connection closes.
@@ -670,9 +698,13 @@ impl Session {
                 }
             }
         };
-        if !commit || dead {
+        if !commit || dead || has_failed {
             undo(open).await;
-            return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "a statement of the transaction was refused in a way that left it nothing to do: nothing of it took effect")) } else { Ok(vec![Response::Ok]) };
+            return match (commit, has_failed) {
+                (false, _) => Ok(vec![Response::Ok]),
+                (true, true) => Err(failed()),
+                (true, false) => Err(DbError::new(ErrorCode::TransactionAborted, "a statement of the transaction was refused in a way that left it nothing to do: nothing of it took effect")),
+            };
         }
         // On one shard, or reading only: each shard ends its own.
         if open.len() < 2 || kind != TxnKind::Optimistic {
@@ -719,7 +751,7 @@ impl Session {
                 if self.spanning.is_some() {
                     return Err(already_open());
                 }
-                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false }));
+                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false, failed: false }));
                 Ok(vec![Response::Ok])
             }
             Request::BeginWith { kind, lock_wait_ms, statement } => {
@@ -732,7 +764,7 @@ impl Session {
                     Err(e) if e.code == ErrorCode::NotPrepared => return Err(e),
                     other => other,
                 };
-                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false }));
+                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false, failed: false }));
                 let answer = match statement {
                     Ok(statement) => Box::pin(self.spanning_request(statement)).await,
                     Err(e) => Err(e),

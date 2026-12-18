@@ -131,6 +131,12 @@ pub(crate) struct Across {
     /// It was refused a second shard, as its first shard's only writer:
     /// it can only be ended, and nothing of it takes effect.
     refused: bool,
+    /// A statement of it failed: only a rollback is left.
+    failed: bool,
+}
+
+fn failed() -> DbError {
+    DbError::new(ErrorCode::TransactionAborted, "an earlier statement failed: the transaction can only be rolled back")
 }
 
 fn unexpected(what: &str) -> DbError {
@@ -139,7 +145,7 @@ fn unexpected(what: &str) -> DbError {
 
 impl Across {
     pub(crate) fn new(whole: Arc<Pool>, shards: Arc<Shards>, kind: TxnKind, lock_wait_ms: u64) -> Across {
-        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), refused: false }
+        Across { whole, shards, kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), refused: false, failed: false }
     }
 
     /// Whether it has begun on more than one shard.
@@ -213,9 +219,27 @@ impl Across {
     }
 
     pub(crate) async fn call(&mut self, request: Box<Request>) -> DbResult<Response> {
-        if matches!(*request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_)) {
-            return self.savepoint(*request).await;
+        // After a statement that failed, only a rollback is left, to
+        // the transaction's beginning or to a savepoint: as on one
+        // database, where the server holds to it. Here a statement can
+        // fail before any shard is sent it, and no shard knows.
+        if self.failed && !matches!(*request, Request::RollbackTo(_)) {
+            return Err(failed());
         }
+        if matches!(*request, Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_)) {
+            let back = matches!(*request, Request::RollbackTo(_));
+            let answer = self.savepoint(*request).await;
+            // Every savepoint that stands was made before anything
+            // failed: back at one, nothing has.
+            self.failed &= !(back && answer.is_ok());
+            return answer;
+        }
+        let answer = self.statement(request).await;
+        self.failed |= answer.is_err();
+        answer
+    }
+
+    async fn statement(&mut self, request: Box<Request>) -> DbResult<Response> {
         let shard = self.shard_for(&request)?;
         let (shards, whole) = (self.shards.clone(), self.whole.clone());
         match self.on(shard).await?.conn().call_boxed(request).await {
@@ -234,7 +258,8 @@ impl Across {
     pub(crate) async fn finish(mut self, commit: bool) -> DbResult<()> {
         // Refused a second shard, what it did on the first is undone:
         // also for whoever goes on to commit regardless.
-        let (commit, refused) = (commit && !self.refused, commit && self.refused);
+        let failed_before = commit && self.failed && !self.refused;
+        let (commit, refused) = (commit && !self.refused && !self.failed, commit && self.refused);
         let mut open = std::mem::take(&mut self.open);
         let end = async |conn: &mut PooledConn, request: Request| {
             // Whatever the answer, the shard has ended it.
@@ -250,6 +275,9 @@ impl Across {
             }
             if refused {
                 return Err(DbError::new(ErrorCode::TransactionAborted, "the transaction was refused a second shard: nothing of it took effect"));
+            }
+            if failed_before {
+                return Err(failed());
             }
             return outcome;
         }

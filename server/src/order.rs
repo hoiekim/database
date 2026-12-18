@@ -670,16 +670,29 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
             None => DbError::new(ErrorCode::Conflict, "the transaction across shards did not commit: run it again"),
         }));
     }
+    Ok(Outcome::Committed(answered(words, &parts)?))
+}
+
+/// What the statements of each part of an entry that committed
+/// answered, from what each shard said when it was asked to run its
+/// part.
+fn answered(words: Vec<Word>, parts: &[(u32, Part)]) -> DbResult<Vec<Vec<Vec<Response>>>> {
     let mut answers = Vec::new();
-    for word in words {
-        match word {
-            Word::Yes(answer) => answers.push(answer),
-            // Another server finished the entry before this one had
-            // the shard's answers, which went with its vote.
+    for (word, (_, part)) in words.into_iter().zip(parts) {
+        match (word, part) {
+            (Word::Yes(answer), _) => answers.push(answer),
+            // Another server finished the entry before this one had the
+            // shard's word. A part whose statements answer nothing but
+            // that they were done has lost nothing by it: a change of
+            // tables or roles, and a transaction whose client was
+            // answered each statement as it ran.
+            (Word::Committed, Part::Tables { .. } | Part::Roles(_)) => answers.push(vec![vec![Response::Ok]]),
+            (Word::Committed, Part::Sealed(_)) => answers.push(Vec::new()),
+            // What statements answered went with the shard's vote.
             _ => return Err(DbError::new(ErrorCode::Connection, "the transaction across shards committed, but what a shard answered was lost with the server that carried it")),
         }
     }
-    Ok(Outcome::Committed(answers))
+    Ok(answers)
 }
 
 /// Finishes the entries that have been in the order of `database` for
@@ -752,6 +765,27 @@ pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
 mod tests {
     use super::*;
     use database_protocol::query::Update;
+
+    #[test]
+    fn an_entry_another_server_finished_has_lost_only_what_its_statements_answered() {
+        let statements = || Part::Statements(vec![Step { n: 0, statement: Request::Update(Update::table("t").key([1]).set("a", 1)), expect: None, summed: false, seeded: false }]);
+        let tables = || Part::Tables { ddl: Ddl::DropTable { name: "t".into(), if_exists: false }, key: None, map: 8 };
+        let roles = || Part::Roles(RoleChange::Drop { name: "r".into(), if_exists: true });
+        let sealed = || Part::Sealed(vec![7; 16]);
+        let rows = vec![vec![Response::Ok, Response::Ok]];
+        // Each shard's own word, where this server heard it.
+        assert_eq!(answered(vec![Word::Yes(rows.clone()), Word::Yes(Vec::new())], &[(0, statements()), (1, sealed())]).unwrap(), vec![rows.clone(), Vec::new()]);
+        // A shard that says only that the entry committed there: the
+        // server that has the order finished it first. A change of
+        // tables or roles answers that it was made, a transaction
+        // whose client has its answers answers nothing more.
+        assert_eq!(answered(vec![Word::Committed, Word::Committed, Word::Committed], &[(0, tables()), (1, roles()), (2, sealed())]).unwrap(), vec![vec![vec![Response::Ok]], vec![vec![Response::Ok]], Vec::new()]);
+        // What statements answered is not made up.
+        assert_eq!(answered(vec![Word::Yes(rows), Word::Committed], &[(0, statements()), (1, statements())]).unwrap_err().code, ErrorCode::Connection);
+        // And a shard that has let go of the entry says nothing of how
+        // it ended.
+        assert_eq!(answered(vec![Word::Settled], &[(0, sealed())]).unwrap_err().code, ErrorCode::Connection);
+    }
 
     #[test]
     fn parts_and_answers_are_read_back_as_they_were_written() {
