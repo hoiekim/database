@@ -12,11 +12,13 @@ import unittest
 import uuid
 from decimal import Decimal, getcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, List, Sequence
 from unittest import mock
 
 from hoie_database_client import Config, Date, DbError, ErrorCode, Json, Rows, Timestamp, Tls, ast, codec
 from hoie_database_client import conn as connection
+
+from .server import fixture
 
 
 def encode(value: Any) -> bytes:
@@ -207,6 +209,26 @@ class Urls(unittest.TestCase):
         authority = Config.from_url("database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com")
         self.assertEqual(authority.tls, Tls(ca="/etc/database/ca.pem", name="db.example.com"))
         self.assertEqual(Config.from_url("database://shop:pw@db?tls_name=db.example.com&tls=on").tls, Tls(name="db.example.com"))
+        # Trusting one certificate exactly turns TLS on by itself.
+        exactly = Config.from_url("database://shop:pw@db?tls_cert=%2Fetc%2Fdatabase%2Fserver.pem&tls_name=db")
+        self.assertEqual(exactly.tls, Tls(cert="/etc/database/server.pem", name="db"))
+        self.assertEqual(Config.from_url("database://shop:pw@db?tls=on&tls_cert=server.pem").tls, Tls(cert="server.pem"))
+        self.assertEqual((c.socket, c.optimistic_runs, c.address()), (None, 2, "h:5454"))
+        local = Config.from_url("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1")
+        self.assertEqual((local.socket, local.optimistic_runs, local.address()), ("/run/database/database.sock", 1, "/run/database/database.sock"))
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=0").optimistic_runs, 0)
+        # Whole numbers read as the server's own client reads them: ASCII
+        # digits, a + before them allowed, no more than the setting holds.
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=%2B3").optimistic_runs, 3)
+        self.assertEqual(Config.from_url(f"database://shop:pw@db?optimistic_runs={2**64 - 1}").optimistic_runs, 2**64 - 1)
+        self.assertEqual(Config.from_url("database://shop:pw@db?pool=%2B4").pool_size, 4)
+        self.assertEqual(Config.from_url("database://shop:pw@db:+6000").port, 6000)
+        # However many digits: zeros before them change nothing, and a
+        # number of more digits than the setting holds is too large.
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=%2B" + "0" * 5000 + "1").optimistic_runs, 1)
+        self.assertEqual(Config.from_url("database://shop:pw@db?pool=" + "0" * 5000 + "7").pool_size, 7)
+        self.assertEqual(Config.from_url("database://shop:pw@db:" + "0" * 5000 + "6000").port, 6000)
+        self.assertEqual(Config.from_url("database://shop:pw@db?optimistic_runs=000").optimistic_runs, 0)
         self.assertIsNone(c.role)
         # A role is a setting, and the password before the host is then
         # the role's.
@@ -231,7 +253,28 @@ class Urls(unittest.TestCase):
             "database://a:b@h/d?tls_name=db&tls=off",
             "database://a:b@h/d?tls_ca=",
             "database://a:b@h/d?tls_name=",
-            "database://a:b@h/d?tls_cert=server.pem",
+            "database://a:b@h/d?tls_cert=",
+            "database://a:b@h/d?tls_ca=a&tls_cert=b",
+            "database://a:b@h/d?tls_cert=a&tls_cert=b",
+            "database://a:b@h/d?tls=off&tls_cert=server.pem",
+            "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?tls_cert=server.pem&socket=%2Frun%2Fdb.sock",
+            "database://a:b@h/d?socket=",
+            "database://a:b@h/d?optimistic_runs=two",
+            "database://a:b@h/d?optimistic_runs=-1",
+            "database://a:b@h/d?optimistic_runs=",
+            "database://a:b@h/d?optimistic_runs=%C2%B2",
+            "database://a:b@h/d?optimistic_runs=%D9%A3",
+            "database://a:b@h/d?optimistic_runs=%2B",
+            "database://a:b@h/d?optimistic_runs=%201",
+            f"database://a:b@h/d?optimistic_runs={2**64}",
+            "database://a:b@h/d?pool=%C2%B2",
+            f"database://a:b@h/d?pool={2**64}",
+            "database://a:b@h:²/d",
+            "database://a:b@h:65536/d",
+            "database://a:b@h/d?optimistic_runs=" + "1" * 5000,
+            "database://a:b@h/d?pool=" + "9" * 5000,
+            "database://a:b@h:" + "1" * 5000 + "/d",
             "database://a:b@h/d?role=",
             "database://a:b@h/d?role",
             # A role is a role of a database, and this URL names none.
@@ -240,6 +283,170 @@ class Urls(unittest.TestCase):
             with self.assertRaises(DbError, msg=bad) as caught:
                 Config.from_url(bad)
             self.assertEqual(caught.exception.code, ErrorCode.INVALID_REQUEST)
+
+
+def element(tag: int, content: bytes) -> bytes:
+    """A DER element of ``tag`` holding ``content``, of under 64 KiB."""
+    size = len(content)
+    return (bytes([tag, size]) if size < 0x80 else bytes([tag, 0x82]) + size.to_bytes(2, "big")) + content
+
+
+class Certificates(unittest.TestCase):
+    """How the client tells a certificate that signed itself, which alone
+    may vouch for itself among the authorities of tls_ca."""
+
+    @staticmethod
+    def der(name: str) -> bytes:
+        return connection._certificates(fixture(name))[0]
+
+    def test_a_certificate_is_taken_for_self_signed_when_it_names_itself_its_issuer(self) -> None:
+        for name, own in [("ca.pem", True), ("chain-ca.pem", True), ("server.pem", False), ("intermediate-ca.pem", False), ("intermediate.pem", False)]:
+            with self.subTest(certificate=name):
+                read = connection._Certificate.read(self.der(name))
+                assert read is not None
+                self.assertIs(connection._self_signed(read), own)
+        self.assertIsNone(connection._Certificate.read(self.der("server.pem")[:40]))
+
+    @staticmethod
+    def with_key(der: bytes, key_info: bytes) -> bytes:
+        """``der`` with ``key_info`` in place of its SubjectPublicKeyInfo,
+        its signature as it was: the chain check reads signatures, and
+        OpenSSL verifies them."""
+
+        read = connection._Certificate.read(der)
+        assert read is not None
+        signed_part = connection._element(der, connection._element(der, 0)[1])
+        return element(0x30, element(0x30, der[signed_part[1] : signed_part[2]].replace(read.key_info, key_info, 1)) + der[signed_part[2] :])
+
+    # R-O12: a chain in which any certificate, the authority's included,
+    # has a key the server's own client distrusts (webpki's
+    # DISTRUSTED_SPKIS) is refused. Nobody holds those keys, so the chain
+    # is checked as OpenSSL would have shown it.
+    def test_a_chain_with_a_distrusted_key_is_refused(self) -> None:
+        # One of them (eMudhra's EMDVTLSCAG3B), P-384.
+        distrusted = bytes.fromhex(
+            "3076301006072a8648ce3d020106052b8104002203620004e79ed9c04a9773c4735e51111da85ac2bd5e64ab374b80e12cbc2038ec1e4f0e"
+            "3b812fc9859e1e67afb04e2f8bc97f7485ba65aa911ee8a4e45b62d5cc03d56be678b3c38cb4dc937ca2460e238453c892935d29d44f91e1"
+            "5606b63ccedab468"
+        )
+        chain = [self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")]
+        for der in chain:
+            read = connection._Certificate.read(der)
+            assert read is not None
+            self.assertEqual(self.with_key(der, read.key_info), der)
+        self.assertIsNone(connection._refused(chain, True))
+        for depth in range(len(chain)):
+            with self.subTest(depth=depth):
+                changed = list(chain)
+                changed[depth] = self.with_key(chain[depth], distrusted)
+                self.assertEqual(connection._refused(changed, True), f"the certificate at depth {depth} has a key the server's own client distrusts")
+
+    # R-O12: an RSA key's modulus and exponent are read as ring reads
+    # them, DER INTEGERs that are not negative and start with no needless
+    # zero: the same values written otherwise are refused (the handshake
+    # table shows OpenSSL taking a needless zero in an intermediate's).
+    def test_an_rsa_keys_numbers_are_read_as_ring_reads_them(self) -> None:
+        def key_info(modulus: str, exponent: str) -> bytes:
+            numbers = element(0x30, bytes.fromhex(modulus) + bytes.fromhex(exponent))
+            return element(0x30, bytes.fromhex("300d06092a864886f70d0101010500") + element(0x03, b"\x00" + numbers))
+
+        n = "cd" * 255 + "cb"  # 2048 bits, the top one set
+        chain = [self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")]
+        for case, modulus, exponent, taken in [
+            ("as DER writes them", "0282010100" + n, "0203010001", True),
+            ("the exponent with a needless zero", "0282010100" + n, "020400010001", False),
+            ("the modulus with a needless zero", "028201020000" + n, "0203010001", False),
+            ("the modulus negative, without its zero", "02820100" + n, "0203010001", False),
+            ("an empty exponent", "0282010100" + n, "0200", False),
+            ("the exponent not an INTEGER", "0282010100" + n, "0403010001", False),
+        ]:
+            with self.subTest(case=case):
+                changed = [chain[0], self.with_key(chain[1], key_info(modulus, exponent)), chain[2]]
+                self.assertEqual(connection._refused(changed, True), None if taken else "the certificate at depth 1 has a key the server's own client does not verify with")
+
+    def test_the_servers_own_certificate_among_the_authorities_vouches_only_for_itself(self) -> None:
+        class Shown:
+            """A certificate as Python 3.10 to 3.12 shows one of the chain
+            it verified: ``_ssl.Certificate``, read with ``public_bytes``."""
+
+            def __init__(self, der: bytes) -> None:
+                self.der = der
+
+            def public_bytes(self, encoding: int) -> bytes:
+                assert encoding == 2  # ssl's ENCODING_DER
+                return self.der
+
+        class Inner:
+            def __init__(self, chain: Any) -> None:
+                self.get_verified_chain = lambda: None if chain is None else [Shown(c) for c in chain]
+
+        class Secured:
+            """A socket after the handshake, where Python shows the chain
+            it verified (3.13 on: ``get_verified_chain``; 3.10 to 3.12:
+            only its ``_sslobj``'s) or only the certificate (3.9)."""
+
+            def __init__(self, leaf: bytes, chain: Any, shown: str) -> None:
+                self.leaf = leaf
+                if shown == "public":
+                    self.get_verified_chain = lambda: chain
+                elif shown == "private":
+                    self._sslobj = Inner(chain)
+
+            def getpeercert(self, binary_form: bool) -> bytes:
+                return self.leaf
+
+        def issued(leaf: str, chain: Any, *anchors: str, shown: str = "public", system: Sequence[str] = ()) -> bool:
+            context = connection._Authorities(connection.ssl.PROTOCOL_TLS_CLIENT)
+            # No file: the system's authorities, those of `system` read.
+            for authority in system:
+                context.load_verify_locations(cadata=self.der(authority))
+            context.anchors = [self.der(a) for a in anchors]
+            context.path = "ca.pem" if anchors else ""
+            secured = Secured(self.der(leaf), chain, shown)
+            return connection._issued_by_an_anchor(connection._verified_chain(secured), secured.getpeercert(True), context)  # type: ignore[arg-type]
+
+        server, ca, own = self.der("server.pem"), self.der("ca.pem"), self.der("ca.pem")
+        # The first certificate of intermediate.pem, the intermediate it
+        # sends beside it, and the intermediate's own authority.
+        leaf, intermediate, root = self.der("intermediate.pem"), self.der("intermediate-ca.pem"), self.der("chain-ca.pem")
+        for shown in ("public", "private"):
+            with self.subTest(shown=shown):
+                # The chain verified: the certificate alone, or with its issuer.
+                self.assertFalse(issued("server.pem", [server], "server.pem", shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], "server.pem", "ca.pem", shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], "ca.pem", shown=shown))
+                self.assertTrue(issued("ca.pem", [own], "ca.pem", shown=shown))
+                # OpenSSL finds the server's own certificate among the
+                # authorities and reports what the server sent beside it:
+                # no certificate of the file issued one of the chain.
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], "intermediate.pem", shown=shown))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate, root], "intermediate.pem", "chain-ca.pem", shown=shown))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate], "intermediate-ca.pem", shown=shown))
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], "ca.pem", shown=shown))
+                # A chain that shows nothing proves nothing.
+                nothings: List[Any] = [None, []]
+                for nothing in nothings:
+                    self.assertFalse(issued("ca.pem", nothing, "ca.pem", shown=shown))
+                    self.assertFalse(issued("server.pem", nothing, shown=shown))
+                # The system's authorities: a certificate alone signed
+                # itself, and one beside others was issued by one of them.
+                self.assertFalse(issued("server.pem", [server], shown=shown))
+                self.assertTrue(issued("server.pem", [server, ca], shown=shown, system=["ca.pem"]))
+                self.assertFalse(issued("server.pem", [server, ca], shown=shown, system=["stranger-ca.pem"]))
+                self.assertTrue(issued("ca.pem", [own], shown=shown))
+                # The server's own among them makes nothing it sent
+                # beside it one of them.
+                self.assertFalse(issued("intermediate.pem", [leaf, intermediate], shown=shown, system=["intermediate.pem"]))
+                self.assertTrue(issued("intermediate.pem", [leaf, intermediate], shown=shown, system=["intermediate-ca.pem"]))
+        # No chain shown: the certificate among the authorities is taken
+        # only where it signed itself, since one taken alone cannot be told
+        # from one verified up to its issuer beside it.
+        self.assertFalse(issued("server.pem", None, "server.pem", shown="none"))
+        self.assertFalse(issued("server.pem", None, "server.pem", "stranger-ca.pem", shown="none"))
+        self.assertFalse(issued("server.pem", None, "server.pem", "ca.pem", shown="none"))
+        self.assertTrue(issued("server.pem", None, "ca.pem", shown="none"))
+        self.assertTrue(issued("ca.pem", None, "ca.pem", shown="none"))
+        self.assertTrue(issued("server.pem", None, shown="none"))
 
 
 class Results(unittest.TestCase):

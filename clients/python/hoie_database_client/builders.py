@@ -50,6 +50,7 @@ _NODES = (
     ast.ListOf,
     ast.Agg,
     ast.Subquery,
+    ast.Param,
 )
 
 
@@ -395,6 +396,17 @@ def rank() -> Expr:
     return Expr(ast.Rank())
 
 
+def param(n: int) -> Expr:
+    """In a prepared statement: the ``n``th value it is run with, counting
+    from 0. The statement is then sent once and run many times with
+    different values, as SQL's ``$1`` is."""
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"a parameter is numbered by a whole number, not {n!r}")
+    if not 0 <= n <= 0xFFFF_FFFF:
+        raise ValueError(f"a parameter is numbered from 0 to {0xFFFF_FFFF}, not {n}")
+    return Expr(ast.Param(n))
+
+
 def call(func: Func, args: Iterable[Any] = ()) -> Expr:
     return Expr(ast.Call(func, _nodes(args)))
 
@@ -665,6 +677,13 @@ class Query:
     def index_ranges(self, index: str, ranges: Iterable[Any]) -> "Query":
         """Rows through an index, one range after another: ``IN`` over a key."""
         return self._with(access=ast.Index(index, tuple(_range(r) for r in ranges)))
+
+    def whole(self) -> "Query":
+        """Every row, read from the table itself in primary key order,
+        whatever the filter: the server chooses no other way in. For a
+        query meant to read the whole table, and for comparing a chosen
+        way with it."""
+        return self._with(access=ast.Whole())
 
     def reverse(self) -> "Query":
         """Reads the chosen range from its far end."""

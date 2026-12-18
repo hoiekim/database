@@ -161,6 +161,41 @@ class Settings(unittest.TestCase):
         with hoie_database.open(os.path.join(self.dir, "data"), cache_mb=None) as here:
             self.assertEqual(number_before(here.admin().admin.stats(), "cache:", "pages"), 32 * 2**20 // 8192)
 
+    def test_a_client_runs_its_transactions_beside_other_writers_as_its_optimistic_runs_say(self) -> None:
+        with hoie_database.open(os.path.join(self.dir, "data")) as here:
+            here.database("shop").create_table(accounts())
+            # A writer whose transactions wait a moment for the write lock,
+            # and fail with LOCK_TIMEOUT if another writer holds it.
+            other = here.database("shop", lock_wait=0.05)
+
+            def how(db: Client) -> List[str]:
+                """What became of a write made by another writer while
+                ``db``'s transaction runs, after its first statement: one
+                for each run of the transaction."""
+                outcome: List[str] = []
+
+                def work(tx: Any) -> None:
+                    # A row that the other writer's never is: its write
+                    # does not make this run conflict.
+                    tx.get("accounts", [0])
+                    try:
+                        other.exclusive(lambda mine: mine.insert(Insert.into("accounts").set("id", len(balances(other)) + 1).set("balance", 0)))
+                        outcome.append("beside")
+                    except DbError as e:
+                        self.assertEqual(e.code, ErrorCode.LOCK_TIMEOUT, e)
+                        self.assertIn("waited 50ms for the write lock", e.message)
+                        outcome.append("locked")
+
+                db.transaction(work)
+                return outcome
+
+            # Unless set, a transaction runs beside the other writers and
+            # holds nobody up; with 0 runs it holds the write lock from its
+            # start, and the other writer times out waiting for it.
+            self.assertEqual(how(here.database("shop")), ["beside"])
+            self.assertEqual(how(here.database("shop", optimistic_runs=None)), ["beside"])
+            self.assertEqual(how(here.database("shop", optimistic_runs=0)), ["locked"])
+
     def test_a_directory_logs_its_slow_statements_and_plans_its_queries_as_its_settings_say(self) -> None:
         def read(plan: bool, slow: bool) -> str:
             path = tempfile.mkdtemp(dir=self.dir)

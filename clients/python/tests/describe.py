@@ -288,6 +288,8 @@ def access_from(d: Dict[str, Any]) -> ast.Access:
         )
     if kind == "search":
         return ast.Search(d["index"], exprs_from(d["prefix"]), expr_from(d["query"]), d["match_prefix"])
+    if kind == "whole":
+        return ast.Whole()
     raise ValueError(f"access of kind {kind}")
 
 
@@ -307,6 +309,8 @@ def access_to(a: ast.Access) -> Dict[str, Any]:
             "stop": opt_expr_to(a.stop),
             "max_depth": a.max_depth,
         }
+    if isinstance(a, ast.Whole):
+        return {"kind": "whole"}
     return {"kind": "search", "index": a.index, "prefix": exprs_to(a.prefix), "query": expr_to(a.query), "match_prefix": a.match_prefix}
 
 
