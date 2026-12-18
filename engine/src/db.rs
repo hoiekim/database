@@ -1553,6 +1553,13 @@ impl Database {
                 format!("archive of {}: log position {}, history {history}, {} log files and {} bases written, {} files removed for their age, {stands}{unremoved}\n", self.name, archive::position_text(generation, offset), progress.logs_written, progress.bases_written, progress.removed)
             }
         };
+        // A shard says where it is in its database's order, and how many
+        // transactions across shards hold rows of it now.
+        #[cfg(feature = "cluster")]
+        let archive = match &*latest.catalog.shard {
+            shard if shard.is_empty() => archive,
+            shard => format!("shard {} of {}: version {} of the map, the order run to {}, {} transactions across shards waiting for their outcome\n{archive}", shard.number, self.name, shard.map, shard.ran, shard.votes.len()),
+        };
         format!(
             "database {}: version {}, {} tables, {} pages, {} free, {} dirty, log {} bytes, {} commits, {} syncs of the log, {} disk reads, {} disk writes, {} merges of full-text segments beside the writers and {} dropped\n{archive}",
             self.name,

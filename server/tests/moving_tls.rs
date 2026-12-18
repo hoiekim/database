@@ -77,7 +77,7 @@ async fn node(shared: &std::path::Path) -> TestServer {
         config.listen = ([127, 0, 0, 1], port).into();
         config.tls = Some(TlsConfig { certificate: fixture("cluster.pem"), key: fixture("cluster.key"), plain: false });
         config.archive = Some(shared.join("archive"));
-        config.cluster = Some(hoie_database::ClusterConfig { dir: shared.join("cluster"), node: format!("127.0.0.1:{port}"), idle: std::time::Duration::ZERO, warm: 0 });
+        config.cluster = Some(hoie_database::ClusterConfig { idle: std::time::Duration::ZERO, warm: 0, ..hoie_database::ClusterConfig::new(shared.join("cluster"), &format!("127.0.0.1:{port}")) });
     })
     .await
 }

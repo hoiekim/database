@@ -47,6 +47,8 @@ pub use client::{move_database, Held};
 pub use config::{Config, DEFAULT_PORT};
 pub use local::{Answer, Local, LocalConn};
 pub use row::{FromRow, Row, Rows};
+#[cfg(feature = "cluster")]
+pub use shards::shard_of;
 pub use tls::{Tls, Trust};
 
 pub use database_protocol::decimal::Decimal;

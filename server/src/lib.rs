@@ -205,11 +205,16 @@ pub struct ClusterConfig {
     /// files of, to have them back without reading the archive if it is
     /// the next to be asked for them. Zero: none.
     pub warm: u64,
+    /// How long a transaction across shards may be in its database's
+    /// order before the server that has the order carries it to its
+    /// shards itself: longer than whoever put it there takes to finish
+    /// it when nothing has failed.
+    pub settle_after: Duration,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30 }
+        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10) }
     }
 }
 

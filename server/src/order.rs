@@ -608,7 +608,10 @@ pub(crate) enum Outcome {
 /// returns once every shard has recorded the one outcome.
 pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Part)>) -> DbResult<Outcome> {
     let entry = append(state, database, role, parts.iter().map(|(shard, part)| (*shard, part.encode())).collect()).await?;
-    let Some((commit, words)) = settle(state, database, &entry).await? else {
+    // From here on the transaction is in the order, and is finished by
+    // this server or by another: a failure here is not its outcome.
+    let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
+    let Some((commit, words)) = settle(state, database, &entry).await.map_err(unknown)? else {
         return Err(DbError::new(ErrorCode::Internal, "an entry just put in the order was found settled long since"));
     };
     if !commit {
@@ -641,19 +644,11 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
     Ok(Outcome::Committed(answers))
 }
 
-/// How long an entry may be in the order before the server that has
-/// the order carries it to its shards itself: longer than whoever put
-/// it there takes when nothing has failed.
-const SWEEP_AFTER: Duration = Duration::from_secs(10);
-
-/// How often the server that has an order looks for such entries.
-const SWEEP_EVERY: Duration = Duration::from_secs(2);
-
 /// Finishes the entries that have been in the order of `database` for
 /// a while: whoever put them there died, or could not reach a shard.
 async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("a server in a cluster");
-    let before = database_protocol::time::now_micros() - SWEEP_AFTER.as_micros() as i64;
+    let before = database_protocol::time::now_micros() - cluster.settle_after.as_micros() as i64;
     let old = Query::table("entries").filter(col("at").lt(Value::Timestamp(before))).limit(64).columns(["position"]);
     let old = match cluster.peers.ask(state, &order_name(database), &Request::Query(old), 1).await?.pop() {
         Some(Response::Rows { set, .. }) => set.rows,
@@ -668,14 +663,16 @@ async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
 }
 
 /// For as long as the server runs: looks, every little while, at each
-/// order it has, and carries on with the entries left in it (`sweep`).
+/// order it has, and carries on with the entries that have been in it
+/// longer than `ClusterConfig::settle_after` (`sweep`).
 /// An order that holds an entry is in use, and is not let go for being
 /// idle.
 pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(SWEEP_EVERY).await;
+            let Some(every) = state.upgrade().and_then(|state| Some((state.cluster.as_ref()?.settle_after / 4).clamp(Duration::from_millis(50), Duration::from_secs(2)))) else { return };
+            tokio::time::sleep(every).await;
             let Some(state) = state.upgrade() else { return };
             let Some(cluster) = &state.cluster else { return };
             for name in state.engine.names() {
@@ -686,7 +683,7 @@ pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").limit(1).columns(["at"]), None));
                 let Ok(Some(Value::Timestamp(at))) = oldest.map(|set| set.rows.first().and_then(|row| row.first().cloned())) else { continue };
                 cluster.activity(&state, &name);
-                if at < database_protocol::time::now_micros() - SWEEP_AFTER.as_micros() as i64 {
+                if at < database_protocol::time::now_micros() - cluster.settle_after.as_micros() as i64 {
                     if let Err(e) = sweep(&state, database).await {
                         eprintln!("database: cluster: the transactions across shards left in the order of {database:?} could not be finished, and are tried again: {}", e.message);
                     }

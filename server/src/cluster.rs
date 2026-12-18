@@ -415,6 +415,7 @@ pub(crate) struct Cluster {
     pub node: String,
     idle: Duration,
     warm: u64,
+    pub settle_after: Duration,
     /// One attach or detach of a database at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The use made of each database this server has.
@@ -495,7 +496,7 @@ impl Drop for Turn<'_> {
 
 impl Cluster {
     pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), maps: Mutex::new(HashMap::new()) })
+        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, settle_after: config.settle_after, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), maps: Mutex::new(HashMap::new()) })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept

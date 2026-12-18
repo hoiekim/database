@@ -22,6 +22,11 @@ use hoie_database::cluster::Catalog;
 use hoie_database::route::{Router, RouterConfig};
 use hoie_database::ClusterConfig;
 
+/// How long these servers leave a transaction across shards to whoever
+/// began it before the one that has the order finishes it: a moment,
+/// where a server's own setting is ten seconds.
+const SETTLE_AFTER: Duration = Duration::from_millis(400);
+
 /// What the servers of one cluster share: the archive and the catalog.
 ///
 /// A directory. Built with `objects`, the tests of this file keep both
@@ -31,6 +36,9 @@ struct Shared {
     #[cfg_attr(feature = "objects", allow(dead_code))]
     dir: TempDir,
     warm: u64,
+    /// How long a writer of these servers waits for its turn, where
+    /// that is not a server's own setting.
+    lock_wait: Option<Duration>,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -47,6 +55,7 @@ impl Shared {
         Shared {
             dir,
             warm,
+            lock_wait: None,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -100,12 +109,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects) = (self.archive(), self.cluster(), self.warm, self.objects());
+        let (archive, cluster, warm, objects, lock_wait) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait);
         TestServer::start_with(dir, move |config| {
+            config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle, warm });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after: SETTLE_AFTER, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -739,7 +749,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             config.sync = true;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { dir: cluster, node: format!("127.0.0.1:{port}"), idle: Duration::ZERO, warm: warm << 20 });
+            config.cluster = Some(ClusterConfig { idle: Duration::ZERO, warm: warm << 20, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
     };
     let nodes = [node(free_port()).await, node(free_port()).await];
@@ -1011,6 +1021,186 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     // The order holds nothing once every transaction has its outcome.
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
     assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty());
+    Ok(())
+}
+
+/// A customer whose orders are in shard `n` of `shards`.
+fn customer_in(n: u32, shards: u32) -> i64 {
+    use hoie_database::Value;
+    (1..).find(|customer| hoie_database::shard_of(&[Value::Int(*customer)], shards) == n).unwrap()
+}
+
+/// How many transactions across shards hold rows of a shard now, as
+/// the shard's own report says.
+async fn waiting_on(shard: &Client) -> DbResult<u64> {
+    let stats = shard.admin().stats().await?;
+    let said = stats.lines().find(|line| line.starts_with("shard ")).unwrap_or_else(|| panic!("a shard says where it is in the order: {stats}"));
+    let before = said.split(" transactions across shards waiting").next().unwrap();
+    Ok(before.rsplit(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{said}")))
+}
+
+// While a transaction across shards waits for a shard's vote, the rows
+// it touched on the shards that have voted are set aside: a write of
+// such a shard's own to one of them waits for the outcome and is made
+// after it, and a write to any other row is made at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waits_for_the_row_a_transaction_across_shards_has_set_aside_and_for_no_other() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for (customer, n) in [(here, 1), (here, 2), (there, 1)] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let quantity = async |customer: i64, n: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, n])).await?, "quantity")[0]) };
+
+    // Shard 1 gives its turn to nobody: a transaction across both
+    // shards gets shard 0's vote, and waits for shard 1's.
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let across = {
+        let shop = shop.clone();
+        tokio::spawn(async move {
+            let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+            shop.batch(both).await.map(|_| ())
+        })
+    };
+    for _ in 0..1000 {
+        if waiting_on(&shards[0]).await? == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "shard 0 has voted");
+    // Shard 0 goes on: a row the transaction did not touch is written,
+    // the row it did touch is read as it was, and a write to it waits.
+    shop.update(Update::table("orders").key([here, 2]).set("quantity", 50)).await?;
+    assert_eq!((quantity(here, 2).await?, quantity(here, 1).await?), (50, 1));
+    let write = {
+        let shop = shop.clone();
+        tokio::spawn(async move { shop.update(Update::table("orders").key([here, 1]).set("quantity", 100)).await.map(|rows| rows.affected()) })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!write.is_finished() && !across.is_finished(), "the write waits for the outcome, which waits for shard 1");
+    // Shard 1 gets its turn: the transaction commits on both shards,
+    // and then the write is made, on top of it.
+    held.commit().await?;
+    across.await.unwrap()?;
+    assert_eq!(write.await.unwrap()?, 1);
+    assert_eq!((quantity(here, 1).await?, quantity(there, 1).await?), (100, 2));
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+// A transaction across shards that the server which began it could not
+// see to its end stays in the order, and the server that has the order
+// finishes it: on every shard, or on none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_across_shards_left_in_the_order_is_finished_by_the_server_that_has_the_order() -> DbResult<()> {
+    let mut shared = Shared::new();
+    // A writer waits this long for its turn, and a server as long for a
+    // shard's vote.
+    shared.lock_wait = Some(Duration::from_millis(300));
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for customer in [here, there] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    let quantity = async |customer: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, 1])).await?, "quantity")[0]) };
+
+    // Shard 1 gives its turn to nobody for longer than a server waits:
+    // whoever asked is told that the outcome is not known, which is so.
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+    let unknown = shop.batch(both).await.unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    assert!(unknown.message.contains("not known here"), "{unknown}");
+    assert_eq!(order.query(Query::table("entries")).await?.len(), 1, "it is in the order");
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "and shard 0 has voted on it");
+    // Shard 1 is free again: with nobody asking, the transaction is
+    // carried to it, and commits on both shards.
+    held.commit().await?;
+    for _ in 0..1000 {
+        if order.query(Query::table("entries")).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty(), "the order holds nothing that is finished");
+    assert_eq!((quantity(here).await?, quantity(there).await?), (2, 2));
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
+fn accounts() -> TableDef {
+    TableDef::new("accounts").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"])
+}
+
+// Money moved between accounts in different shards, by many at once, is
+// neither lost nor made: every transfer takes effect on both shards or
+// on neither, whatever else is in flight on them.
+#[tokio::test(flavor = "multi_thread")]
+async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    const ACCOUNTS: i64 = 24;
+    for id in 0..ACCOUNTS {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let mut movers = Vec::new();
+    for mover in 0..8u64 {
+        let shop = shop.clone();
+        movers.push(tokio::spawn(async move {
+            let (mut moved, mut refused) = (0, 0);
+            let mut seed = mover * 7919 + 1;
+            let mut next = |below: i64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as i64).rem_euclid(below)
+            };
+            for _ in 0..40 {
+                let (from, to, amount) = (next(ACCOUNTS), next(ACCOUNTS), 1 + next(60));
+                if from == to {
+                    continue;
+                }
+                // Only from an account that holds as much: or nothing.
+                let transfer = Batch::new().add(Update::table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance") - amount)).expect(1).add(Update::table("accounts").key([to]).set("balance", col("balance") + amount)).expect(1);
+                match shop.batch(transfer).await {
+                    Ok(_) => moved += 1,
+                    Err(e) if e.code == ErrorCode::Unmet => refused += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((moved, refused))
+        }));
+    }
+    let (mut moved, mut refused) = (0, 0);
+    for mover in movers {
+        let (m, r) = mover.await.unwrap()?;
+        moved += m;
+        refused += r;
+    }
+    assert!(moved > 50 && refused > 0, "{moved} transfers were made and {refused} refused: both happen");
+    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    assert_eq!(balances.len() as i64, ACCOUNTS);
+    assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
+    assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
     Ok(())
 }
 

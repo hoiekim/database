@@ -26,6 +26,14 @@ use database_protocol::shard::{Map, Route};
 
 use crate::conn::Pool;
 
+/// The shard that holds the rows with this shard key, in a sharded
+/// database made with `shards` shards and not split since: for whoever
+/// lays data out by shard before it is loaded. A statement finds its
+/// shard by the database's own map, which this does not read.
+pub fn shard_of(key: &[database_protocol::value::Value], shards: u32) -> u32 {
+    database_protocol::shard::hash(key) & shards.saturating_sub(1)
+}
+
 /// What a client keeps of the sharded database it is connected to.
 pub(crate) struct Shards {
     map: Mutex<Arc<Map>>,

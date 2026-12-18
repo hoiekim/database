@@ -205,7 +205,7 @@ async fn serve() -> Result<(), String> {
             Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_WARM_MB is not a number of megabytes".to_string())?,
             None => 1024,
         };
-        config.cluster = Some(hoie_database::ClusterConfig { dir: dir.into(), node, idle: std::time::Duration::from_secs(idle), warm: warm << 20 });
+        config.cluster = Some(hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, ..hoie_database::ClusterConfig::new(dir, &node) });
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
