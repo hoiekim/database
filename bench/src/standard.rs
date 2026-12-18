@@ -80,6 +80,10 @@ async fn start(name: &str, binary: &std::path::Path, cluster_binary: &std::path:
             }
         },
         "cockroach" => start_cockroach().await.map(|(server, pg)| Started { name: COCKROACH, server, more: Vec::new(), target: Target::Pg(Arc::new(pg)), router: None }),
+        "cockroaches" => start_cockroaches().await.map(|(mut servers, pg)| {
+            let server = servers.remove(0);
+            Started { name: COCKROACHES, server, more: servers, target: Target::Pg(Arc::new(pg)), router: None }
+        }),
         _ => None,
     }
 }
@@ -140,14 +144,16 @@ async fn footprint(started: &Started, idle: u64, peaks: Vec<limits::Peak>, binar
         let files = disk_bytes(&server.dir);
         (after, most, cpu, disk) = (after.max(cost.memory), most.max(cost.peak), cpu + cost.cpu, (disk.0 + files.0, disk.1 + files.1));
     }
-    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: std::fs::metadata(started.server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok().map(|m| m.len()), binary }
+    // Each store of CockroachDB sets its own aside.
+    let ballast: u64 = servers.iter().filter_map(|server| std::fs::metadata(server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok()).map(|m| m.len()).sum();
+    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: (ballast > 0).then_some(ballast), binary }
 }
 
 fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<u64> {
     let path: PathBuf = match name {
         "ours" => binary.to_path_buf(),
         "cluster" | "sharded" => cluster_binary.to_path_buf(),
-        "cockroach" => family::find("BENCH_COCKROACH", "cockroach")?,
+        "cockroach" | "cockroaches" => family::find("BENCH_COCKROACH", "cockroach")?,
         _ => return None,
     };
     std::fs::metadata(path).ok().map(|m| m.len())
@@ -157,7 +163,7 @@ fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::P
 pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf, cluster_binary: PathBuf) {
     let connections: usize = std::env::var("BENCH_CONNECTIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(CONNECTIONS);
     let (mut tpccs, mut ycsbs) = (Vec::new(), Vec::new());
-    for name in ["ours", "cluster", "sharded", "postgres", "cockroach"] {
+    for name in ["ours", "cluster", "sharded", "postgres", "cockroach", "cockroaches"] {
         if !wanted(name) {
             continue;
         }
