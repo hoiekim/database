@@ -413,9 +413,12 @@ impl Following {
             Follow::Fetch { generation, offset, most } => {
                 use std::os::unix::fs::FileExt;
                 let file = std::fs::File::open(wal::wal_path(data, &leading.name, generation)).map_err(io)?;
+                // An older file as far as its records go, which this
+                // server may not have looked for yet: it began to send
+                // after the file was written.
                 let end = match state.engine.database(&leading.name).map(|db| db.log_kept().0) {
                     Ok((newest, end)) if newest == generation => end,
-                    _ => leading.sent.lock().unwrap().ends.get(&generation).copied().unwrap_or(0),
+                    _ => self.end_here(state, leading, generation),
                 };
                 let mut bytes = vec![0u8; (end.saturating_sub(offset)).min(u64::from(most)) as usize];
                 file.read_exact_at(&mut bytes, offset).map_err(io)?;
@@ -1068,6 +1071,53 @@ mod tests {
 
     // What a copy keeps: the bytes it is sent, where they belong, of
     // one history, from a primary of no earlier term than it promised.
+    // A server that has a database began to send its log at the file
+    // it was writing then. A file from before, which it still has,
+    // it gives whole to a server that asks for it to take the
+    // database's log up from its beginning.
+    #[test]
+    fn a_primary_gives_a_log_file_from_before_it_began_to_send() {
+        use database_engine::engine::{Engine, EngineOptions};
+        use database_protocol::query::Insert;
+        use database_protocol::message::Ddl;
+        use database_protocol::schema::{ColumnDef, TableDef};
+        use database_protocol::value::Type;
+        let dir = std::env::temp_dir().join(format!("database-follow-fetch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::open(&dir, EngineOptions::default()).unwrap();
+        let db = engine.create_database("shop").unwrap();
+        let mut txn = db.begin_write(Duration::from_secs(5), false).unwrap();
+        txn.ddl(&Ddl::CreateTable { def: TableDef::new("items").column(ColumnDef::new("id", Type::Int)).primary_key(["id"]), if_not_exists: false }, None).unwrap();
+        txn.insert(&Insert::into("items").set("id", 1), None).unwrap();
+        txn.commit().unwrap();
+        // The file it wrote those to, as it is when the next is begun
+        // and the server starts again with both.
+        let (generation, end) = db.log_kept().0;
+        let path = wal::wal_path(&dir, "shop", generation);
+        let file = std::fs::read(&path).unwrap();
+        assert!(end > wal::FIRST_RECORD && file.len() as u64 >= end);
+        db.checkpoint().unwrap();
+        let newest = db.log_kept().0;
+        assert!(newest.0 > generation);
+        std::fs::write(&path, &file).unwrap();
+        let history = database_engine::archive::history_name("shop", &db.store().meta().uuid);
+        let access = crate::access::Access::load(Path::new("/a-directory-that-is-not-there")).unwrap();
+        let state = Arc::new(State::of(engine, access, crate::ServerConfig::new(&dir, "")));
+        let following = Following::new(&dir, Duration::from_millis(200)).unwrap();
+        let mut led = Arc::try_unwrap(leading(2)).ok().unwrap();
+        (led.name, led.history) = ("shop".into(), history.clone());
+        led.sent.lock().unwrap().wanted = newest;
+        let led = Arc::new(led);
+        let fetched = |generation: u64, offset: u64| following.answer_as_primary(&state, &led, 1, &history, Follow::Fetch { generation, offset, most: u32::MAX }).unwrap();
+        assert_eq!(fetched(generation, 0), Response::Chunk(file[..end as usize].to_vec()));
+        assert_eq!(fetched(generation, end - 5), Response::Chunk(file[end as usize - 5..end as usize].to_vec()));
+        // And of the file it writes, as far as it has written.
+        let Response::Chunk(now) = fetched(newest.0, 0) else { panic!("part of a log") };
+        assert_eq!(now.len() as u64, newest.1);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_copy_keeps_what_its_primary_sends_and_no_other() {
         let dir = std::env::temp_dir().join(format!("database-follow-test-{}-{:?}", std::process::id(), std::thread::current().id()));
