@@ -131,7 +131,15 @@ pub async fn load(target: &Target, records: u64) -> Timing {
             for field in fields() {
                 def = def.column(ColumnDef::new(&field, Type::Text));
             }
-            db.create_table(def.primary_key(["ycsb_key"])).await.expect("the table");
+            let def = def.primary_key(["ycsb_key"]);
+            #[cfg(feature = "cluster")]
+            if crate::tpcc::SHARDED.load(std::sync::atomic::Ordering::Relaxed) {
+                db.create_sharded_table(def, ["ycsb_key"]).await.expect("the table, split by its key");
+            } else {
+                db.create_table(def).await.expect("the table");
+            }
+            #[cfg(not(feature = "cluster"))]
+            db.create_table(def).await.expect("the table");
         }
         Target::Pg(_) => {
             let columns: Vec<String> = fields().iter().map(|f| format!("{f} text NOT NULL")).collect();

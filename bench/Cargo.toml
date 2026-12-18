@@ -18,6 +18,9 @@ sqlite = ["dep:rusqlite"]
 # The benchmark's client under TLS (`BENCH_TLS=1`), against a server
 # built with the same feature.
 tls = ["database-client/tls"]
+# The `sharded` target of `--tpcc` and `--ycsb`: a database split into
+# shards over several of this server, built with its `cluster` feature.
+cluster = ["database-client/cluster"]
 
 [dependencies]
 database-client = { package = "hoie-database-client", path = "../clients/rust" }

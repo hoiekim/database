@@ -1134,6 +1134,75 @@ async fn a_write_waits_for_the_row_a_transaction_across_shards_has_set_aside_and
     Ok(())
 }
 
+// A transaction of one shard waits as a lone write does: an optimistic
+// one that would write a row set aside is run again after the outcome,
+// and one that takes the shard for itself begins once no transaction
+// across shards holds rows of it. Neither is told to try again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_of_one_shard_waits_for_the_transactions_across_shards_that_hold_its_rows() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for (customer, n) in [(here, 1), (here, 2), (there, 1)] {
+        shop.insert(Insert::into("orders").set("customer", customer).set("n", n).set("item", 1)).await?;
+    }
+    let shards = [Client::connect_url(&url(&router, "shop--0")).await?, Client::connect_url(&url(&router, "shop--1")).await?];
+    let held = shards[1].begin().await?;
+    held.update(Update::table("orders").key([there, 1]).set("item", 2)).await?;
+    let across = {
+        let shop = shop.clone();
+        tokio::spawn(async move {
+            let both = Batch::new().add(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 1)).expect(1).add(Update::table("orders").key([there, 1]).set("quantity", col("quantity") + 1)).expect(1);
+            shop.batch(both).await.map(|_| ())
+        })
+    };
+    for _ in 0..1000 {
+        if waiting_on(&shards[0]).await? == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(waiting_on(&shards[0]).await?, 1, "shard 0 has voted");
+
+    // An optimistic transaction of shard 0 that writes another row
+    // commits at once.
+    let beside = shards[0].begin_optimistic().await?;
+    beside.update(Update::table("orders").key([here, 2]).set("quantity", 50)).await?;
+    beside.commit().await?;
+    // One that writes the row set aside is held at its commit, and one
+    // that takes the shard for itself at its beginning.
+    let optimistic = {
+        let shard = shards[0].clone();
+        tokio::spawn(async move {
+            let tx = shard.begin_optimistic().await?;
+            let changed = tx.update(Update::table("orders").key([here, 1]).set("quantity", col("quantity") + 10)).await?.affected();
+            tx.commit().await.map(|()| changed)
+        })
+    };
+    let exclusive = {
+        let shard = shards[0].clone();
+        tokio::spawn(async move {
+            let tx = shard.begin().await?;
+            let changed = tx.update(Update::table("orders").key([here, 1]).set("item", 9)).await?.affected();
+            tx.commit().await.map(|()| changed)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!optimistic.is_finished() && !exclusive.is_finished() && !across.is_finished(), "both wait for the outcome, which waits for shard 1");
+    held.commit().await?;
+    across.await.unwrap()?;
+    assert_eq!((optimistic.await.unwrap()?, exclusive.await.unwrap()?), (1, 1));
+    let row = shop.query(Query::table("orders").key([here, 1])).await?;
+    assert_eq!((column::<i64>(&row, "quantity")[0], column::<i64>(&row, "item")[0]), (12, 9), "each was made on top of the transaction across shards");
+    assert_eq!(column::<i64>(&shop.query(Query::table("orders").key([here, 2])).await?, "quantity")[0], 50);
+    assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
+    Ok(())
+}
+
 // A transaction across shards that the server which began it could not
 // see to its end stays in the order, and the server that has the order
 // finishes it: on every shard, or on none.

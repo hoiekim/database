@@ -2,9 +2,13 @@
 //! design is measured by, run on each target in turn, with what each
 //! target took to run them.
 //!
-//! The targets are `ours`, `cluster`, `postgres` and `cockroach`, as
-//! `--only` names them (this server and Postgres unless it does). Each
-//! runs as one node on this machine, its client on the same cores.
+//! The targets are `ours`, `cluster`, `sharded`, `postgres` and
+//! `cockroach`, as `--only` names them (this server and Postgres unless
+//! it does). Each runs as one node on this machine, its client on the
+//! same cores; but `sharded`, in a benchmark built with `cluster`, is
+//! several of this server (`BENCH_SERVERS`), each a process of its own
+//! on this one machine, with a database split into `BENCH_SHARDS`
+//! shards between them.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -18,15 +22,31 @@ use crate::*;
 struct Started {
     name: &'static str,
     server: Server,
+    /// The other servers, of a target that is several.
+    more: Vec<Server>,
     target: Target,
-    _router: Option<Cluster>,
+    router: Option<Cluster>,
+}
+
+impl Started {
+    /// Its servers' processes.
+    fn pids(&self) -> Vec<u32> {
+        std::iter::once(&self.server).chain(&self.more).map(|server| server.pid().expect("a server of its own")).collect()
+    }
+
+    /// The CPU seconds its servers have used, and its router where
+    /// that is part of what answers (a target of several servers).
+    fn cpu(&self) -> Option<f64> {
+        let router = self.router.as_ref().filter(|_| !self.more.is_empty()).map(|cluster| cluster.router.id());
+        self.pids().into_iter().chain(router).map(server_cpu).sum()
+    }
 }
 
 async fn start(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<Started> {
     match name {
         "ours" => {
             let (server, client) = start_ours(binary, 32).await;
-            Some(Started { name: "database", server, target: Target::Ours(client), _router: None })
+            Some(Started { name: "database", server, more: Vec::new(), target: Target::Ours(client), router: None })
         }
         "cluster" if !has_cluster(cluster_binary) => {
             eprintln!("cluster: skipped: {} was built without the cluster feature", cluster_binary.display());
@@ -34,16 +54,32 @@ async fn start(name: &str, binary: &std::path::Path, cluster_binary: &std::path:
         }
         "cluster" => {
             let (server, router, client) = start_cluster(cluster_binary, 32).await;
-            Some(Started { name: CLUSTER, server, target: Target::Ours(client), _router: Some(router) })
+            Some(Started { name: CLUSTER, server, more: Vec::new(), target: Target::Ours(client), router: Some(router) })
+        }
+        #[cfg(feature = "cluster")]
+        "sharded" if !has_cluster(cluster_binary) => {
+            eprintln!("sharded: skipped: {} was built without the cluster feature", cluster_binary.display());
+            None
+        }
+        #[cfg(feature = "cluster")]
+        "sharded" => {
+            let (mut servers, router, client) = start_sharded(cluster_binary, sharded_servers(), sharded_shards(), 32).await;
+            let server = servers.remove(0);
+            Some(Started { name: SHARDED, server, more: servers, target: Target::Ours(client), router: Some(router) })
+        }
+        #[cfg(not(feature = "cluster"))]
+        "sharded" => {
+            eprintln!("sharded: skipped: this benchmark was built without its `cluster` feature");
+            None
         }
         "postgres" => match start_postgres().await {
-            Some((server, pg)) => Some(Started { name: "Postgres 16", server, target: Target::Pg(Arc::new(pg)), _router: None }),
+            Some((server, pg)) => Some(Started { name: "Postgres 16", server, more: Vec::new(), target: Target::Pg(Arc::new(pg)), router: None }),
             None => {
                 eprintln!("Postgres is not installed here, or would not start: skipping it");
                 None
             }
         },
-        "cockroach" => start_cockroach().await.map(|(server, pg)| Started { name: COCKROACH, server, target: Target::Pg(Arc::new(pg)), _router: None }),
+        "cockroach" => start_cockroach().await.map(|(server, pg)| Started { name: COCKROACH, server, more: Vec::new(), target: Target::Pg(Arc::new(pg)), router: None }),
         _ => None,
     }
 }
@@ -58,8 +94,11 @@ async fn written(target: &Target) {
     }
 }
 
-/// What a target took for the whole of its run.
+/// What a target took for the whole of its run. Of a target that is
+/// several servers, the memory is that of the server that held the
+/// most, and the CPU and the disk are of all of them together.
 struct Footprint {
+    servers: usize,
     idle: u64,
     after: u64,
     peak: u64,
@@ -92,16 +131,22 @@ struct Ycsb {
     footprint: Footprint,
 }
 
-async fn footprint(started: &Started, pid: u32, idle: u64, peak: limits::Peak, binary: Option<u64>) -> Footprint {
+async fn footprint(started: &Started, idle: u64, peaks: Vec<limits::Peak>, binary: Option<u64>) -> Footprint {
     written(&started.target).await;
-    let cost = cost(&started.server, pid, peak);
-    Footprint { idle, after: cost.memory, peak: cost.peak, cpu: cost.cpu, disk: disk_bytes(&started.server.dir), ballast: std::fs::metadata(started.server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok().map(|m| m.len()), binary }
+    let servers: Vec<&Server> = std::iter::once(&started.server).chain(&started.more).collect();
+    let (mut after, mut most, mut cpu, mut disk) = (0, 0, 0.0, (0, 0));
+    for (server, peak) in servers.iter().zip(peaks) {
+        let cost = cost(server, server.pid().expect("a server of its own"), peak);
+        let files = disk_bytes(&server.dir);
+        (after, most, cpu, disk) = (after.max(cost.memory), most.max(cost.peak), cpu + cost.cpu, (disk.0 + files.0, disk.1 + files.1));
+    }
+    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: std::fs::metadata(started.server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok().map(|m| m.len()), binary }
 }
 
 fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<u64> {
     let path: PathBuf = match name {
         "ours" => binary.to_path_buf(),
-        "cluster" => cluster_binary.to_path_buf(),
+        "cluster" | "sharded" => cluster_binary.to_path_buf(),
         "cockroach" => family::find("BENCH_COCKROACH", "cockroach")?,
         _ => return None,
     };
@@ -112,15 +157,21 @@ fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::P
 pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf, cluster_binary: PathBuf) {
     let connections: usize = std::env::var("BENCH_CONNECTIONS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(CONNECTIONS);
     let (mut tpccs, mut ycsbs) = (Vec::new(), Vec::new());
-    for name in ["ours", "cluster", "postgres", "cockroach"] {
+    for name in ["ours", "cluster", "sharded", "postgres", "cockroach"] {
         if !wanted(name) {
             continue;
         }
         let Some(started) = start(name, &binary, &cluster_binary).await else { continue };
-        let pid = started.server.pid().expect("a server of its own");
+        tpcc::SHARDED.store(name == "sharded", Ordering::Relaxed);
+        let pids = started.pids();
+        let quiet = async || {
+            for pid in &pids {
+                quiet(*pid).await;
+            }
+        };
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let idle = memory(pid);
-        let peak = limits::Peak::watch(pid);
+        let idle = pids.iter().map(|pid| memory(*pid)).max().unwrap_or(0);
+        let peak: Vec<limits::Peak> = pids.iter().map(|pid| limits::Peak::watch(*pid)).collect();
         let target = started.target.clone();
         let size = binary_of(name, &binary, &cluster_binary);
         let retried = |target: &Target| match target {
@@ -134,11 +185,11 @@ pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf
             tpcc::load(&target, warehouses).await;
             let load = at.elapsed().as_secs_f64();
             written(&target).await;
-            quiet(pid).await;
+            quiet().await;
             eprintln!("{}: the mix, {} s from {connections} terminals", started.name, tpcc::seconds());
-            let before = server_cpu(pid);
+            let before = started.cpu();
             let mix = tpcc::run(&target, connections, warehouses, tpcc::seconds()).await;
-            let cpu = cpu_between(before, server_cpu(pid));
+            let cpu = cpu_between(before, started.cpu());
             if let (Target::Ours(db), Some(_)) = (&target, std::env::var_os("BENCH_DETAILS")) {
                 eprintln!("{}: {}", started.name, db.admin().stats().await.expect("the server's counts").trim_end().replace('\n', "; "));
             }
@@ -147,22 +198,22 @@ pub async fn standard(tpcc: bool, wanted: impl Fn(&str) -> bool, binary: PathBuf
             let retried = retried(&target);
             let name = started.name;
             drop(target);
-            tpccs.push(Tpcc { name, load, mix, cpu, failed, retried, footprint: footprint(&started, pid, idle, peak, size).await });
+            tpccs.push(Tpcc { name, load, mix, cpu, failed, retried, footprint: footprint(&started, idle, peak, size).await });
         } else {
             let records = ycsb::records();
             eprintln!("{}: loading {records} records", started.name);
-            let load = with_cpu(|| server_cpu(pid), ycsb::load(&target, records)).await;
+            let load = with_cpu(|| started.cpu(), ycsb::load(&target, records)).await;
             written(&target).await;
             let mut workloads = Vec::new();
             for (index, (workload, _)) in ycsb::WORKLOADS.iter().enumerate() {
-                quiet(pid).await;
+                quiet().await;
                 eprintln!("{}: {workload}", started.name);
-                workloads.push(with_cpu(|| server_cpu(pid), ycsb::run(&target, index, records, connections)).await);
+                workloads.push(with_cpu(|| started.cpu(), ycsb::run(&target, index, records, connections)).await);
             }
             let retried = retried(&target);
             let name = started.name;
             drop(target);
-            ycsbs.push(Ycsb { name, load, workloads, retried, footprint: footprint(&started, pid, idle, peak, size).await });
+            ycsbs.push(Ycsb { name, load, workloads, retried, footprint: footprint(&started, idle, peak, size).await });
         }
     }
     if tpccs.is_empty() && ycsbs.is_empty() {
@@ -188,6 +239,9 @@ fn header(first: &str, names: &[&str]) {
 fn footprints<'a>(names: &[&str], footprints: impl Iterator<Item = &'a Footprint> + Clone) {
     println!();
     header("Whole run", names);
+    if footprints.clone().any(|f| f.servers > 1) {
+        row(std::iter::once("Servers, each a process on this machine".to_string()).chain(footprints.clone().map(|f| f.servers.to_string())));
+    }
     row(std::iter::once("Memory when idle".to_string()).chain(footprints.clone().map(|f| mb(f.idle))));
     row(std::iter::once("Memory after the run".to_string()).chain(footprints.clone().map(|f| mb(f.after))));
     row(std::iter::once("Most memory held".to_string()).chain(footprints.clone().map(|f| mb(f.peak))));

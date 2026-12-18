@@ -77,6 +77,8 @@ pub struct Split {
     pub key: Vec<(String, Type)>,
     /// Its indexes whose first columns are the shard key's.
     pub leading: Vec<String>,
+    /// The names of all its columns.
+    pub columns: Vec<String>,
 }
 
 /// A sharded database's shard map: its shards, and how each of its
@@ -154,7 +156,7 @@ impl Map {
                         .filter(|index| matches!(index.kind, IndexKind::Ordered) && index.keys.len() >= key && index.keys.iter().zip(&columns).all(|(k, column)| !k.each && matches!(&k.expr, Expr::Column(None, name) if name == *column)))
                         .map(|index| index.name.clone())
                         .collect();
-                    map.tables.insert(name, Split { key: typed, leading });
+                    map.tables.insert(name, Split { key: typed, leading, columns: def.columns.iter().map(|column| column.name.clone()).collect() });
                 }
                 // What a later version says, and this one does not need.
                 _ => {}
@@ -270,14 +272,57 @@ impl Map {
     }
 
     /// `route`, held to the queries inside the statement: each must be
-    /// on a reference table or on the one shard the statement is for.
+    /// on a reference table, on the one shard the statement is for, or
+    /// on the shard of the statement's own row, whichever that is.
     fn with_inner(&self, route: Route, statement: &Request, params: &[Value]) -> Route {
+        let own = match statement {
+            Request::Query(q) => Some(q),
+            Request::Update(u) => Some(&u.rows),
+            Request::Delete(d) => Some(&d.rows),
+            _ => None,
+        };
+        // Every other table the statement reads: a column of the
+        // statement's own table is known for one only if none of these
+        // has a column of its name.
+        let mut others = Vec::new();
+        inner_queries(statement, &mut |q| others.push(q.table.clone()));
         let mut all = route;
         inner_queries(statement, &mut |q| {
-            let inner = self.of_query(q, params);
+            let inner = match self.of_query(q, params) {
+                Route::Every if own.is_some_and(|own| self.follows(q, own, &others)) => Route::Any,
+                inner => inner,
+            };
             all = std::mem::replace(&mut all, Route::Any).with(inner);
         });
         all
+    }
+
+    /// Whether the rows `inner` reads are in the shard of the row of
+    /// `own` it is read for: both tables are split by keys of the same
+    /// types, and `inner` names its shard key by the columns of `own`'s
+    /// shard key, in order. A join on the shard key is this.
+    fn follows(&self, inner: &Query, own: &Query, others: &[String]) -> bool {
+        let (Some(theirs), Some(ours)) = (self.tables.get(&inner.table), self.tables.get(&own.table)) else { return false };
+        if theirs.key.is_empty() || theirs.key.len() != ours.key.len() || theirs.key.iter().zip(&ours.key).any(|(their, our)| their.1 != our.1) {
+            return false;
+        }
+        let ranges = match &inner.access {
+            Access::Primary { ranges, .. } => ranges,
+            Access::Index { index, ranges, .. } if theirs.leading.contains(index) => ranges,
+            _ => return false,
+        };
+        // A column of the statement's own table, and of no other it
+        // reads: the bounds of a query inside it are worked out for
+        // each of its rows, before any row of the query's own is read.
+        let of_own = |expr: &Expr, column: &String| match expr {
+            Expr::Column(table, name) if name == column => match table {
+                Some(table) => table == own.alias.as_ref().unwrap_or(&own.table),
+                None => !others.iter().filter(|other| **other != inner.table).any(|other| self.tables.get(other).is_none_or(|split| split.columns.contains(name))),
+            },
+            _ => false,
+        };
+        let begins = |exprs: &[Expr]| exprs.len() >= ours.key.len() && exprs.iter().zip(&ours.key).all(|(expr, (column, _))| of_own(expr, column));
+        !ranges.is_empty() && ranges.iter().all(|range| matches!((&range.lower, &range.upper), (Bound::Included(lower) | Bound::Excluded(lower), Bound::Included(upper) | Bound::Excluded(upper)) if begins(lower) && begins(upper)))
     }
 }
 
@@ -454,7 +499,13 @@ mod tests {
         let items = TableDef::new("items").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("price", Type::Int)).primary_key(["id"]);
         let text = Map::text(9, &[2, 2, 2, 2], &[("orders".into(), 1), ("items".into(), 0), ("gone".into(), 1)]);
         assert_eq!(text, "map 9\nshards 2,2,2,2\ntable 1 6f7264657273\ntable 0 6974656d73\ntable 1 676f6e65\n");
-        Map::parse(&text, &[orders, items]).unwrap()
+        // And three more: split as the orders are, split by a key of
+        // another type, and a reference table with a column `customer`.
+        let returns = TableDef::new("returns").column(ColumnDef::new("customer", Type::Int)).column(ColumnDef::new("n", Type::Int)).primary_key(["customer", "n"]);
+        let named = TableDef::new("named").column(ColumnDef::new("name", Type::Text)).primary_key(["name"]);
+        let customers = TableDef::new("customers").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("customer", Type::Int)).primary_key(["id"]);
+        let text = format!("{text}{}", Map::text(9, &[2, 2, 2, 2], &[("returns".into(), 1), ("named".into(), 1), ("customers".into(), 0)]).lines().skip(2).map(|line| format!("{line}\n")).collect::<String>());
+        Map::parse(&text, &[orders, items, returns, named, customers]).unwrap()
     }
 
     fn on(map: &Map, customer: i64) -> Route {
@@ -465,8 +516,8 @@ mod tests {
     fn the_map_is_read_as_it_was_written() {
         let map = map();
         assert_eq!((map.version, &map.bits), (9, &vec![2, 2, 2, 2]));
-        assert_eq!(map.tables["orders"], Split { key: vec![("customer".into(), Type::Int)], leading: vec!["orders_by_item".into()] });
-        assert_eq!(map.tables["items"], Split { key: Vec::new(), leading: Vec::new() });
+        assert_eq!(map.tables["orders"], Split { key: vec![("customer".into(), Type::Int)], leading: vec!["orders_by_item".into()], columns: vec!["customer".into(), "n".into(), "item".into()] });
+        assert_eq!(map.tables["items"], Split { key: Vec::new(), leading: Vec::new(), columns: vec!["id".into(), "price".into()] });
         assert!(!map.tables.contains_key("gone"));
         assert!(Map::parse("map 1\n", &[]).is_err());
         assert!(Map::parse("shards 1,x\n", &[]).is_err());
@@ -531,6 +582,25 @@ mod tests {
         ] {
             assert_eq!(route(statement.clone()), on(&map, 7).with(on(&map, other)), "{statement:?}");
         }
+        // A table split by the same key and joined on it is read in
+        // the shard of each row it is joined to: the statement's own.
+        let joined = |inner: Query| Request::Query(Query::table("orders").key([7, 1]).join(inner));
+        assert_eq!(route(joined(Query::table("returns").key([col("customer"), col("n")]))), on(&map, 7));
+        assert_eq!(route(joined(Query::table("returns").range(KeyRange::eq([col("customer")])))), on(&map, 7));
+        assert_eq!(route(Request::Query(Query::table("orders").alias("o").join(Query::table("returns").key([Expr::Column(Some("o".into()), "customer".into()), col("n")])))), Route::Every);
+        assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", scalar(Query::table("returns").key([col("customer"), col("n")]).columns(["n"]))))), on(&map, 7));
+        // Not on the key, on another table's column of its name, or on
+        // a key of another type: wherever the rows may be.
+        for inner in [
+            Query::table("returns").key([col("n"), col("n")]),
+            Query::table("returns").key([Expr::Column(Some("x".into()), "customer".into()), col("n")]),
+            Query::table("returns").filter(col("customer").eq(col("n"))),
+            Query::table("named").key([col("customer")]),
+        ] {
+            assert_eq!(route(joined(inner.clone())), Route::Every, "{inner:?}");
+        }
+        assert_eq!(route(Request::Query(Query::table("orders").key([7, 1]).join(Query::table("items").key([col("item")])).join(Query::table("returns").key([col("customer"), col("n")])))), on(&map, 7));
+        assert_eq!(route(Request::Query(Query::table("orders").key([7, 1]).join(Query::table("customers").key([col("item")])).join(Query::table("returns").key([col("customer"), col("n")])))), Route::Every, "the customers have a column of that name too");
         // A query inside that names no shard: every shard.
         assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", scalar(Query::table("orders").filter(col("n").eq(1)).columns(["item"]))))), Route::Every);
         // A batch runs where its statements do.

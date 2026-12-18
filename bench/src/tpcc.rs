@@ -40,6 +40,11 @@ use database_client::*;
 
 use crate::{PgConn, Target};
 
+/// Whether the target is a sharded database: its tables are then split
+/// by warehouse, the items copied to every shard, and a New-Order with
+/// a line another warehouse supplies is not sent as a batch.
+pub static SHARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// How many warehouses: `BENCH_TPCC_WAREHOUSES`, 4 unless set.
 pub fn warehouses() -> i64 {
     std::env::var("BENCH_TPCC_WAREHOUSES").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(4)
@@ -297,6 +302,16 @@ pub async fn create_ours(db: &Client) -> DbResult<()> {
                 };
             }
             def = def.index(index);
+        }
+        #[cfg(feature = "cluster")]
+        if SHARDED.load(Ordering::Relaxed) {
+            // Split by warehouse, which every table but the items'
+            // begins its key with; the items are every warehouse's.
+            match table.name {
+                "item" => db.create_reference_table(def).await?,
+                _ => db.create_sharded_table(def, [table.key[0]]).await?,
+            }
+            continue;
         }
         db.create_table(def).await?;
     }
@@ -1199,7 +1214,11 @@ async fn one(target: &Target, terminal: usize, rng: &mut Rng, kind: usize, w: i6
             // on each other; the unused item, the largest, stays last.
             lines.sort_by_key(|line| (line.item, line.supply));
             match target {
-                Target::Ours(db) if batch => new_order_batch(db, w, d, c, &lines).await,
+                // A line another warehouse supplies holds text of that
+                // warehouse's stock row, read by the statement that
+                // writes the line: across shards that is a read the
+                // transaction makes itself, between its statements.
+                Target::Ours(db) if batch && !(SHARDED.load(Ordering::Relaxed) && lines.iter().any(|line| line.supply != w)) => new_order_batch(db, w, d, c, &lines).await,
                 Target::Ours(db) => new_order_ours(db, w, d, c, &lines).await,
                 Target::Pg(pg) => new_order_pg(target.pg(terminal), &pg.retried, w, d, c, &lines).await,
             }

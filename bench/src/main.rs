@@ -417,6 +417,104 @@ async fn start_cluster(binary: &Path, cache_mb: u32) -> (Server, Cluster, Client
     panic!("the cluster did not come up: is {} built with the cluster feature?", binary.display());
 }
 
+/// What the `sharded` target is called: a database split into shards
+/// over several servers of a cluster, reached through the cluster's
+/// router.
+#[cfg(feature = "cluster")]
+const SHARDED: &str = "database, sharded";
+
+/// How many servers the `sharded` target runs: `BENCH_SERVERS`, 3 unless
+/// set.
+#[cfg(feature = "cluster")]
+fn sharded_servers() -> usize {
+    std::env::var("BENCH_SERVERS").ok().and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(3)
+}
+
+/// How many shards its database has: `BENCH_SHARDS`, a power of two, 4
+/// unless set.
+#[cfg(feature = "cluster")]
+fn sharded_shards() -> u32 {
+    std::env::var("BENCH_SHARDS").ok().and_then(|n| n.parse().ok()).filter(|n: &u32| n.is_power_of_two()).unwrap_or(4)
+}
+
+/// Starts `servers` of this server as one cluster, each a process of
+/// its own on this machine, with a router in front of them, makes the
+/// database `bench` of `shards` shards, and returns a client that
+/// connects to it through the router. `binary` is a server built with
+/// the `cluster` feature. The archive and the catalog are directories
+/// the servers share.
+#[cfg(feature = "cluster")]
+async fn start_sharded(binary: &Path, servers: usize, shards: u32, cache_mb: u32) -> (Vec<Server>, Cluster, Client) {
+    let shared = bench_dir("sharded-shared");
+    let _ = std::fs::remove_dir_all(&shared);
+    let log = || match std::env::var_os("BENCH_SERVER_LOG") {
+        Some(path) => Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(path).expect("the server's log file")),
+        None => Stdio::null(),
+    };
+    let mut started = Vec::new();
+    let mut first = 0;
+    for n in 0..servers {
+        let dir = bench_dir(&format!("sharded-{n}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = free_port();
+        if n == 0 {
+            first = node;
+        }
+        let cage = limits().cage("sharded");
+        let child = limits()
+            .command(cage.as_ref(), binary)
+            .arg("serve")
+            .env("DATABASE_DATA", &dir)
+            .env("DATABASE_LISTEN", format!("127.0.0.1:{node}"))
+            .env("DATABASE_ADMIN_PASSWORD", "bench-admin")
+            .env("DATABASE_CACHE_MB", cache_mb.to_string())
+            .env("DATABASE_ARCHIVE", shared.join("archive"))
+            .env("DATABASE_CLUSTER", shared.join("cluster"))
+            .env("DATABASE_NODE", format!("127.0.0.1:{node}"))
+            // Nothing is let go but what the benchmark lets go.
+            .env("DATABASE_IDLE_SECONDS", "0")
+            .env_remove("DATABASE_SOCKET")
+            .env_remove("DATABASE_TLS_CERT")
+            .env_remove("DATABASE_TLS_KEY")
+            .stderr(log())
+            .spawn()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}. Build it first: cargo build --release -p hoie-database --features cluster", binary.display()));
+        started.push(Server { child: Some(child), dir, as_postgres: false, cage, name: SHARDED });
+    }
+    let port = free_port();
+    let mut router = None;
+    for _ in 0..800 {
+        // The router is started once every server is in the catalog.
+        let listed = std::fs::read_dir(shared.join("cluster").join("nodes")).map_or(0, |nodes| nodes.count());
+        if router.is_none() && listed >= servers {
+            let child = Command::new(binary)
+                .arg("route")
+                .env("DATABASE_LISTEN", format!("127.0.0.1:{port}"))
+                .env("DATABASE_CLUSTER", shared.join("cluster"))
+                .stdout(Stdio::null())
+                .stderr(log())
+                .spawn()
+                .unwrap_or_else(|e| panic!("cannot run {} route: {e}", binary.display()));
+            router = Some(child);
+        }
+        if router.is_some() {
+            if let Ok(admin) = Client::connect(Config::new("127.0.0.1", port, "", "bench-admin")).await {
+                if admin.admin().create_sharded_database_if_not_exists("bench", "bench", shards).await.is_ok() {
+                    let mut config = Config::new("127.0.0.1", port, "bench", "bench");
+                    config.pool_size = CONNECTIONS;
+                    let cluster = Cluster { router: router.take().unwrap(), node: first, shared };
+                    return (started, cluster, Client::connect(config).await.unwrap());
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    if let Some(mut router) = router {
+        let _ = router.kill();
+    }
+    panic!("the cluster did not come up: is {} built with the cluster feature?", binary.display());
+}
+
 /// Measures `FIRST_REQUEST`: connections made one after another to a
 /// small database of the server `client` is of, each timed from before
 /// it connects until it has read a row. `before` is run ahead of each
@@ -2180,7 +2278,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 }
 
 /// What `--only` may name.
-const TARGETS: [&str; 8] = ["ours", "embedded", "cluster", "postgres", "cockroach", "sqlite", "rqlite", "libsql"];
+const TARGETS: [&str; 9] = ["ours", "embedded", "cluster", "sharded", "postgres", "cockroach", "sqlite", "rqlite", "libsql"];
 
 fn main() {
     // Before any thread is started: the limits may move this process to

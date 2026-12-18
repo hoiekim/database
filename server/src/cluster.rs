@@ -432,15 +432,33 @@ pub(crate) struct Cluster {
     /// This server's connections to the cluster's other databases.
     pub peers: crate::order::Peers,
     /// For each shard this server has that an entry of its database's
-    /// order has touched: told at each of the shard's votes and
-    /// outcomes, for whoever waits for one.
-    pub turned: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    /// order has touched: what its waiters are told by.
+    pub turned: Mutex<HashMap<String, Arc<Turns>>>,
     /// The optimistic transactions sealed on this server's shards, each
     /// waiting for its entry of the order.
     pub sealed: Mutex<crate::session::KeptSealed>,
     /// The shard maps of the sharded databases this server answers
     /// for, as it last read them.
     pub maps: Mutex<HashMap<String, Arc<crate::shards::Sharded>>>,
+}
+
+/// What those who wait on a shard's part in its database's order are
+/// told by.
+#[derive(Default)]
+pub(crate) struct Turns {
+    /// Told at each of the shard's votes and outcomes, and whenever
+    /// `alone` falls.
+    pub told: tokio::sync::watch::Sender<u64>,
+    /// How many writers wait to have the shard with no transaction
+    /// across shards holding rows of it (`Session::turn_alone`). While
+    /// any does, the shard votes on no further entry.
+    pub alone: std::sync::atomic::AtomicUsize,
+}
+
+impl Turns {
+    pub fn tell(&self) {
+        self.told.send_modify(|turns| *turns += 1);
+    }
 }
 
 fn io_error(e: io::Error) -> DbError {
@@ -561,9 +579,9 @@ impl Cluster {
         activity
     }
 
-    /// What is told at each vote and each outcome of the shard `name`.
-    pub fn turns_of(&self, name: &str) -> tokio::sync::watch::Sender<u64> {
-        self.turned.lock().unwrap().entry(name.to_string()).or_insert_with(|| tokio::sync::watch::channel(0).0).clone()
+    /// What the waiters of the shard `name` are told by.
+    pub fn turns_of(&self, name: &str) -> Arc<Turns> {
+        self.turned.lock().unwrap().entry(name.to_string()).or_default().clone()
     }
 
     /// A database has gone from this server: its connections are told.

@@ -162,7 +162,7 @@ fn run_part(txn: &mut WriteTxn, part: &Part, sealed: Option<&std::sync::Mutex<Se
 /// Runs the part of the entry at `position` if it is the shard's next,
 /// and casts the shard's vote on it. The caller has the turn.
 #[allow(clippy::too_many_arguments)]
-fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64, settled: u64, time: i64, part: &Part, sealed: Option<&std::sync::Mutex<Sealed>>, deadline: Option<Instant>, wait: Duration) -> DbResult<Tried> {
+fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64, settled: u64, time: i64, part: &Part, sealed: Option<&std::sync::Mutex<Sealed>>, turns: &crate::cluster::Turns, deadline: Option<Instant>, wait: Duration) -> DbResult<Tried> {
     let shard = db.shard();
     if position <= shard.ran {
         return Ok(match (shard.votes.get(&position), shard.decided.get(&position)) {
@@ -176,8 +176,10 @@ fn vote_on(db: &Arc<Database>, role: Option<Arc<str>>, position: u64, prev: u64,
         return Ok(Tried::Said(Word::Behind(shard.ran)));
     }
     // A change to the tables or the roles waits for every entry in
-    // flight: what those voted on rests on the tables as they are.
-    if part.changes_all() && !shard.votes.is_empty() {
+    // flight: what those voted on rests on the tables as they are. And
+    // every entry waits for a writer that waits to have the shard with
+    // none in flight.
+    if (part.changes_all() && !shard.votes.is_empty()) || turns.alone.load(Ordering::Relaxed) > 0 {
         return Ok(Tried::Aside);
     }
     // A sealed transaction runs as whoever ran it, at its own time.
@@ -311,14 +313,14 @@ impl Session {
         };
         let sealed = ticket.and_then(|ticket| cluster.sealed.lock().unwrap().sealed.get(&ticket).cloned());
         let turned = cluster.turns_of(&self.name);
-        let mut seen = turned.subscribe();
+        let mut seen = turned.told.subscribe();
         let (started, mut behind) = (Instant::now(), None);
         loop {
             // What is told from here on is news to this try.
             seen.borrow_and_update();
             let turn = self.turn(wait).await?;
-            let (trying, part, role, kept) = (db.clone(), part.clone(), role.clone(), sealed.clone());
-            let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), deadline, wait));
+            let (trying, part, role, kept, turns) = (db.clone(), part.clone(), role.clone(), sealed.clone(), turned.clone());
+            let tried = in_place(move || vote_on(&trying, role, position, prev, settled, time, &part, kept.as_deref(), &turns, deadline, wait));
             drop(turn);
             let left = match tried? {
                 Tried::Voted(word, version) => {
@@ -327,7 +329,7 @@ impl Session {
                     }
                     // The vote is on disk before any server hears it.
                     durable_commit(&As::new(db, None), version).await?;
-                    turned.send_modify(|turns| *turns += 1);
+                    turned.tell();
                     return Ok(vec![Response::Chunk(word)]);
                 }
                 Tried::Said(Word::Behind(ran)) => {
@@ -379,13 +381,106 @@ impl Session {
         let (version, changed_all) = recorded?;
         durable_commit(&As::new(db.clone(), None), version).await?;
         let cluster = self.state.cluster.as_ref().expect("a shard is in a cluster");
-        cluster.turns_of(&self.name).send_modify(|turns| *turns += 1);
+        cluster.turns_of(&self.name).tell();
         // The cluster's record of the shard holds its roles too.
         if changed_all {
             let (state, name) = (self.state.clone(), self.name.clone());
             in_place(move || crate::cluster::note(&state, &name))?;
         }
         Ok(vec![Response::Ok])
+    }
+
+    /// The connection's turn to write, taken when no transaction across
+    /// shards holds rows of its shard, and with none let to take any
+    /// until the turn is given up. For a writer that keeps the turn
+    /// across its client's requests: it could not wait for a row such a
+    /// transaction holds, since that one needs the turn for its
+    /// outcome.
+    pub(super) async fn turn_alone(&mut self, db: &As, wait: Duration) -> DbResult<Turn> {
+        let turn = self.turn(wait).await?;
+        let Some(cluster) = self.state.cluster.as_ref().filter(|_| !db.shard().votes.is_empty()) else { return Ok(turn) };
+        drop(turn);
+        /// One who waits to have the shard alone, until dropped.
+        struct Waiting(Arc<crate::cluster::Turns>);
+        impl Drop for Waiting {
+            fn drop(&mut self) {
+                self.0.alone.fetch_sub(1, Ordering::Relaxed);
+                self.0.tell();
+            }
+        }
+        let turns = cluster.turns_of(&self.name);
+        turns.alone.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(turns.clone());
+        let mut seen = turns.told.subscribe();
+        let started = Instant::now();
+        loop {
+            seen.borrow_and_update();
+            let turn = self.turn(wait).await?;
+            if db.shard().votes.is_empty() {
+                return Ok(turn);
+            }
+            drop(turn);
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(lock_timeout(wait));
+            }
+            let _ = tokio::time::timeout(left, seen.changed()).await;
+        }
+    }
+
+    /// Commits a fork of a shard that transactions across shards hold
+    /// rows of: its requests are run again in the turn, and where one
+    /// would write a row such a transaction holds, all of it is undone
+    /// and run again once that one has its outcome.
+    pub(super) async fn commit_fork_beside(&mut self, fork: Fork, deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        let db = self.database()?;
+        let Fork { txn, mut steps, wait, .. } = fork;
+        let now = txn.now();
+        in_place(move || drop(txn));
+        let started = Instant::now();
+        loop {
+            let turn = self.turn(wait).await?;
+            let writing = db.clone();
+            let ((result, version, read, aside), back) = in_place(move || {
+                let mut again = match begin_write(&writing, wait, false) {
+                    Ok(again) => again,
+                    Err(e) => return ((Err(e), 0, Read::default(), None), steps),
+                };
+                again.set_now(now);
+                let base = again.base();
+                let replayed = replay(&mut again, &mut steps, deadline);
+                let read = again.take_read();
+                let outcome = match replayed {
+                    Ok(()) => match again.commit_start() {
+                        Ok(committed) => (Ok(()), committed.map_or(base, |c| c.version()), read, None),
+                        Err(e) => (Err(e.into_db()), base, read, None),
+                    },
+                    Err(e) => {
+                        let aside = again.aside();
+                        drop(again);
+                        (Err(e), base, read, aside)
+                    }
+                };
+                (outcome, steps)
+            });
+            drop(turn);
+            if let Some(position) = aside {
+                Box::pin(self.outcome_of(&db, position, started)).await?;
+                steps = back;
+                continue;
+            }
+            let how = match &result {
+                Ok(()) => Some(RUN_AGAIN),
+                Err(e) if e.code == ErrorCode::Conflict => Some(IN_CONFLICT),
+                _ => None,
+            };
+            if let Some(how) = how {
+                self.state.forks[how].fetch_add(1, Ordering::Relaxed);
+            }
+            self.read = read;
+            durable_commit(&db, version).await?;
+            return result.map(|()| vec![Response::Ok]);
+        }
     }
 
     /// Waits until the entry at `position` of the order has its outcome
@@ -396,7 +491,7 @@ impl Session {
     pub(super) async fn outcome_of(&self, db: &As, position: u64, started: Instant) -> DbResult<()> {
         let wait = self.state.config.lock_wait;
         let Some(cluster) = &self.state.cluster else { return Ok(()) };
-        let mut seen = cluster.turns_of(&self.name).subscribe();
+        let mut seen = cluster.turns_of(&self.name).told.subscribe();
         loop {
             seen.borrow_and_update();
             if !db.shard().votes.contains_key(&position) {

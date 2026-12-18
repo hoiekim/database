@@ -160,6 +160,21 @@ impl Session {
                 self.to_shard(0, Request::Admin(Admin::ListRoles), 1).await
             }
             Request::Admin(admin @ (Admin::CreateRole { .. } | Admin::DropRole { .. } | Admin::SetRolePassword { .. } | Admin::Grant { .. } | Admin::Revoke { .. })) => self.change_roles_across(admin).await,
+            // What is asked of a database's files is asked of each
+            // shard's, and of the order's: by the database's owner.
+            Request::Admin(admin @ (Admin::Checkpoint | Admin::Check | Admin::Stats)) => {
+                self.not_for_a_role_here()?;
+                let known = sharded(&self.state, &self.name, false).await?;
+                let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
+                let parts = (0..known.map.bits.len() as u32).map(|shard| shard_name(&self.name, shard)).chain([database_engine::engine::order_name(&self.name)]);
+                let mut report = String::new();
+                for part in parts {
+                    if let Some(Response::Text(said)) = cluster.peers.ask(&self.state, &part, &Request::Admin(admin.clone()), 1).await?.pop() {
+                        report.push_str(&said);
+                    }
+                }
+                Ok(vec![if matches!(admin, Admin::Checkpoint) { Response::Ok } else { Response::Text(report) }])
+            }
             Request::Admin(_) => Err(DbError::invalid("this is asked of a server, or of a shard: a sharded database is its shards")),
             Request::Batch(items) => self.batch_across(items).await,
             Request::Explain(statement) => {

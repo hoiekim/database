@@ -1592,7 +1592,10 @@ impl Session {
         let txn = match kind {
             TxnKind::Read => Txn::Read(db.begin_read()),
             TxnKind::Exclusive => {
+                #[cfg(not(feature = "cluster"))]
                 let turn = self.turn(wait).await?;
+                #[cfg(feature = "cluster")]
+                let turn = Box::pin(self.turn_alone(&db, wait)).await?;
                 // It will show its owner what it reads before it
                 // commits: all of that must be on disk first.
                 durable(&db, db.latest_version()).await?;
@@ -1991,6 +1994,12 @@ impl Session {
             in_place(move || drop(fork));
             return Ok(vec![Response::Ok]);
         }
+        // On a shard that transactions across shards hold rows of, it
+        // may have to wait for one of them and be run again.
+        #[cfg(feature = "cluster")]
+        if !db.shard().votes.is_empty() {
+            return Box::pin(self.commit_fork_beside(fork, deadline)).await;
+        }
         let wait = fork.wait;
         let (result, version, read) = if fork.spent <= BRIEF_FORK {
             let (db, state) = (db.clone(), self.state.clone());
@@ -2034,7 +2043,10 @@ impl Session {
     ) -> DbResult<(Box<WriteTxn>, Turn)> {
         let db = self.database()?;
         let wait = fork.wait;
+        #[cfg(not(feature = "cluster"))]
         let turn = self.turn(wait).await?;
+        #[cfg(feature = "cluster")]
+        let turn = Box::pin(self.turn_alone(&db, wait)).await?;
         // From here on it shows its owner the newest version, which must
         // be on disk first.
         durable(&db, db.latest_version()).await?;
@@ -2468,6 +2480,12 @@ impl Session {
                 })?;
                 Ok(vec![Response::Text(report)])
             }
+            // What only a build with `cluster` is asked, where the
+            // protocol's crate was built to read it for something else
+            // in the same program: there is none of it otherwise.
+            #[cfg(not(feature = "cluster"))]
+            #[allow(unreachable_patterns)]
+            _ => Err(DbError::invalid("this server was built without `cluster`: build it with `cargo build --release -p hoie-database --features cluster`")),
         }
     }
 
