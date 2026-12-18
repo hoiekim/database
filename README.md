@@ -56,7 +56,7 @@ db.transaction(|tx| async move {
 ## What it does
 
 - **What an ordinary web application asks of Postgres**, written down as
-  102 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
+  103 requirements (`docs/REQUIREMENTS.md`), each covered by tests that
   cite it. Tables with defaults, checks and foreign keys; unique,
   partial, expression and multi-valued indexes; joins, subqueries and
   aggregates; upserts and compare-and-swap; JSON; exact decimals; trees;
@@ -104,6 +104,17 @@ db.transaction(|tx| async move {
   (`docs/OPERATIONS.md`, "A cluster"). It is not a second copy of a
   database in use: a server that is killed keeps its databases until
   it is back.
+- **A database larger or busier than one server, in the same build**:
+  a sharded database is one database to an application, with its
+  tables split by a key over shards that are databases of the cluster,
+  each with a writer of its own; a transaction may touch several, and
+  commits on all of them or on none. A server need not hold all of a
+  database it has: the pages are in the archive, and it keeps as many
+  as it is told to. In a cluster of three servers or more, each
+  shard's log is on three, a commit is answered once two have it, and
+  a killed server's shards are taken over by the others in seconds
+  with nobody acting (`docs/OPERATIONS.md`, "A sharded database";
+  `docs/SCALING.md`).
 - **An object store in place of a shared disk, in a build that asks for
   it** (`--features objects`): the archive, and a cluster's catalog,
   kept in S3 or what speaks as it does, so that a cluster's servers
@@ -121,9 +132,10 @@ db.transaction(|tx| async move {
 
 SQL, a cost-based planner (a query that names no index gets one by
 rule, with no statistics; nothing is reordered), stored functions,
-views, replication, a database spread over several servers (in a
-cluster each database is on one, whole), parallel writers, regular
-expressions, collations. `docs/CLIENT.md` ends with the
+views, replication that answers queries, a database spread over
+several servers outside a build with the `cluster` feature (there a
+sharded database is), parallel writers within a database or a shard,
+regular expressions, collations. `docs/CLIENT.md` ends with the
 full list and what to do instead.
 
 ## Compared with Postgres
@@ -322,7 +334,8 @@ The tests, by what they prove:
 | `server/tests/tls.rs` | TLS on the TCP port: a client verifies the server by an authority or by the certificate itself and never falls back to the clear; a server that requires TLS refuses a greeting in the clear and says why; a renewed certificate is served without a restart |
 | `server/tests/roles.rs` | roles and their rights: for each right, every statement that needs it, sent every way a statement can be sent, is refused a role that lacks only that right, with nothing changed, and answered one that holds it; a revoke binds prepared statements and open transactions; who may grant; roles across a restart and a dump |
 | `server/tests/operations.rs` | dump under load, restore, a damaged dump refused, a restore cut off before its end keeps nothing, passwords, restarts |
-| `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a database not woken by a role without its password, nor by a name no database could have; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole |
+| `server/tests/cluster.rs` | a cluster of real servers and a real router (`--features cluster`): a database let go when it has had no request, though its client is connected, and had back by the next connection, with its rows, indexes, counters and roles, many times over, and not by a connection without its password; one had back from the file its server kept, and from the archive when another server had it since, and never from a file that is no longer the database; databases spread over the servers; one database asked for at two servers at once, and one name created at two at once, each going to one; writers that load a database while the servers that have it stop under them, twice, and find every acknowledged commit and nothing else; a database not woken by a role without its password, nor by a name no database could have; a cluster administered as one server; a server killed with `SIGKILL`, back with every commit, then taken from by force, and back again with its copy set aside whole; a database taken up by another server without being copied, from the pages it is asked for. A sharded database: its shards made as databases and spread over the servers; one database to whoever connects, by any server, with statements sent on to their shards, read over all of them in order, and written across them on all or on none; a row a transaction across shards has set aside waited for, and no other; a transaction across shards that its server abandoned finished by the server that has the order; money moved between shards by many at once neither lost nor made, and transactions that read and write across shards serializable; and the server that has a shard killed with `SIGKILL` while a writer runs, twice, each shard taking writes again on another server within ten seconds with every answered commit |
+| `engine/tests/layers.rs` | a database's pages in the archive (`--features cluster`): taken up by another engine from the pages it is asked for, across the histories that carried it on, and restored to a moment from them; a server that keeps no more pages than it may; a stop before the archive has a checkpoint's pages; layers put together as they pile up; a history carried on from its pages and a copy of its log, by a server that keeps few pages, while the server that had it still writes to the archive and may remove nothing from it; a copy of the log with a gap before it refused |
 | `server/tests/moving.rs` | a database moved between two servers that share nothing: a held database takes no write by any way one comes, and reads go on; a database moves with its rows, counters, roles and password; writers that load a database through its move lose nothing they were told was committed and find nothing they were not; a move that fails leaves both servers as they were; a move whose connection to the destination is lost says what to look at, since the end of the restore may have reached it; a moved database is still in the archive of the server it left |
 | `server/tests/moving_tls.rs` | one certificate for every server and every database's name; `database move` between two servers that require TLS; the router sending a TLS connection on by the name it asks for, without ending it |
 | `server/tests/objects.rs` | an object store in place of a shared directory (`--features objects`), against a stand-in the tests run and can make fail, or a real store the environment names: what is asked of a store, and one writer of many taking a key that is free; a file of the archive an object once it has its name and nothing before, in one part and in several, and read back as written; a store that is busy asked again, one that made a write and lost the answer not taken for another's, and one that knows nothing of conditions refused; a server's archive kept in a store, checked whole, restored to a moment and after a drop. Built with `cluster` as well, `cluster.rs` keeps the archive and the catalog of every one of its clusters in a store |

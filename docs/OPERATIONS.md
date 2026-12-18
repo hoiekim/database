@@ -289,7 +289,9 @@ What a cluster does **not** add is a second copy of a database that is
 in use. Its newest commits are on the disk of the server that has it
 until their log file reaches the archive, at most
 `DATABASE_ARCHIVE_SECONDS` (60) later. "When a server dies", below, says
-what follows from that.
+what follows from that. The parts of a sharded database are the
+exception, in a cluster of three servers or more: their log is kept on
+three ("Its log on three servers").
 
 ```text
 database serve      with DATABASE_CLUSTER: a server of the cluster
@@ -307,6 +309,7 @@ database detach <name>               let a database go from this server
 | `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
 | `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
+| `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
 not start, and says how it is built with.
@@ -332,7 +335,11 @@ not be used.
 Nothing here expires and nothing is locked, so no clock and no timeout
 decides who has a database. A server that dies in the middle of
 anything leaves a record that says what it was doing, and finishes or
-undoes it when it is back.
+undoes it when it is back. Where another server may take a database
+over by itself, as the parts of a sharded database may be ("Its log on
+three servers"), a timeout decides when it asks to, and nothing more:
+it has the database once it has written the next record, and of two
+that try, one does.
 
 ### In an object store
 
@@ -527,10 +534,12 @@ connects to them itself, by the names above, through the same router.
   is answered `Conflict` and run again. A transaction waiting for its
   outcome keeps what it would write in the shard's log and in memory
   until then.
-- **When a server dies**, its shards wait for it as any database does
-  ("When a server dies"). A transaction across shards that touches one
-  of them waits too, and so do writes to the rows it set aside on the
-  other shards; everything else on the other shards goes on.
+- **When a server dies**, its shards are taken over by the servers
+  that keep their log ("Its log on three servers"), or wait for it as
+  any database does where none keeps it ("When a server dies"). Until
+  then a transaction across shards that touches one of them waits too,
+  and so do writes to the rows it set aside on the other shards;
+  everything else on the other shards goes on.
 - **One release.** The servers of a cluster that has a sharded
   database run the same release: what they ask one another about a
   transaction across shards (`PROTOCOL.md`, "Between the servers of a
@@ -542,8 +551,68 @@ connects to them itself, by the names above, through the same router.
   moment: restoring a sharded database as a whole is not built.
 
 What is not built yet: counting and grouping over several shards in
-one query; a second copy of each commit on another server; shards that
-move by themselves as servers come and go, or split as they grow.
+one query; shards that move by themselves as servers come and go, or
+split as they grow.
+
+### Its log on three servers
+
+In a cluster that has three servers or more when a sharded database is
+made, the log of each of its parts, the shards and the order, is kept
+on three of them: the server that has the part, its **primary**, and
+two **followers**. `database where` names them:
+
+```text
+shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
+```
+
+- **A commit is answered once it is on two of the three**: the
+  primary's own disk, and one follower's. So a server that is lost,
+  disk and all, takes no answered commit with it. A commit waits for
+  the slower of its own sync and one trip to a follower and that
+  follower's sync; commits that wait together share the trip as they
+  share the sync. `PERFORMANCE.md`, "What a cluster costs", has what
+  that came to.
+- **A follower keeps the log and nothing else**: under
+  `<data>/followed/<name>/`, the log files since the archive last took
+  the part's pages (a checkpoint's worth, a few megabytes), and no
+  data file. The primary tells it when older files are needed no more.
+  `database where` goes on naming a follower that is down: it has
+  what it had, and is sent the rest when it is back.
+- **When the primary is not heard from** for three seconds, a follower
+  asks the other copies to let it have the part. With the word of one
+  of them it has the longer of the two logs, writes itself into the
+  cluster's record as the part's server, and takes the part up from
+  the archive's pages and that log. No answered commit is missing from
+  it, and nobody has acted. A part took writes again 3.1 to 3.9
+  seconds after its server was killed (`PERFORMANCE.md`, "What a
+  cluster costs"). A client sees its connection to that part fail, or
+  `Unavailable`, and connects again as after any move.
+- **The server that was lost, when it is back**, finds its parts given
+  to others. It serves none of them, hands what it has of each to the
+  archive under the history it had it as, as after a takeover by force
+  ("When a server dies"), and is a follower again of whatever names it
+  one. What that history holds beyond the part as it is now was never
+  answered to anybody.
+- **A primary that is only cut off** from its followers answers no
+  commit while it is: every commit waits for a follower. Once another
+  server has the part, it stops serving it.
+- **With one of the three gone**, commits go on with the two that are
+  left, and wait for both of them. **With two gone**, the part's
+  writes wait until one is back: a single copy is never taken for the
+  whole log. If the two that are gone include the part's primary and
+  they do not come back, `database attach --force` takes the part as
+  the archive has it, as for any database.
+- **Three seconds** is how long a follower waits; it is not a setting.
+  A follower that has only lost its own way to the primary gets no
+  word from the other copy, which still hears the primary, and takes
+  nothing over.
+
+What is not built: a database that is not sharded has no followers,
+and neither has a sharded database made while the cluster had fewer
+than three servers, or by a server told `DATABASE_COPIES=1`. A follower that is gone for good is not replaced by
+another server: the part goes on with two copies. The servers send
+one another the logs as they ask one another anything: as the
+administrator, under TLS where the cluster has a certificate.
 
 ### A database larger than its server
 
@@ -593,15 +662,17 @@ commits the archive has only in its log) is copied as before.
 ### What an application sees
 
 - **A database that was asleep** is woken by its first connection,
-  which waits for it. On the server that let it go and kept its file,
-  that is a few milliseconds whatever its size. On another server it
-  is read from the archive, which takes in proportion to its size:
-  measured here, 14 ms for a megabyte, 0.5 s for a hundred, 3.7 s for
-  a gigabyte (`PERFORMANCE.md`, "What a cluster costs"). The router
-  asks the server that kept it first. Give `connect_timeout` room for
-  the largest database that may wake elsewhere, or set
-  `DATABASE_IDLE_SECONDS` to `0` for a cluster whose databases should
-  never sleep.
+  which waits for it: a few milliseconds whatever its size, on the
+  server that let it go and kept its file and on any other, measured
+  here at 5 to 15 ms from a megabyte to four gigabytes (`PERFORMANCE.md`,
+  "What a cluster costs"). On another server its pages are then read
+  from the archive as they are asked for, so its first requests there
+  are slower than its later ones ("A database larger than its
+  server"). The router asks the server that kept it first. A database
+  whose log holds commits after the archive's newest pages, as a
+  server that was killed leaves it, is still restored whole when it is
+  taken by force, in proportion to its size: give `connect_timeout`
+  room for that where it may happen.
 - **A database that goes to sleep closes its connections.** The three
   clients try a connection that has sat idle before they use it (after
   20 seconds, in each), find it closed and open another, which wakes
@@ -651,8 +722,9 @@ commits the archive has only in its log) is copied as before.
 
 Nothing here should be read as high availability. A database that
 must stay up through the loss of the server that has it needs a second
-copy kept current, which this server does not have (`REQUIREMENTS.md`,
-"What is left out").
+copy kept current, which only the parts of a sharded database have
+("Its log on three servers"): for them, and for them only, none of the
+above is how a killed server is answered.
 
 ### On Kubernetes
 
@@ -1396,6 +1468,8 @@ costs availability and not commits.
 <archive>/<name>.<id>/    with DATABASE_ARCHIVE: one history's bases and log files
 <data>/<name>.pages       in a cluster: which pages of the data file are on this server, and
                           what the archive holds of it
+<data>/followed/<name>/   in a cluster: this server's copy of the log of a database another
+                          server has, and `state`: whose log it is and what it has promised
 ```
 
 In a cluster a history also holds `layer-<n>-<m>` files, the pages

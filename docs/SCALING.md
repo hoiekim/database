@@ -1,10 +1,10 @@
 # A cluster for big data: the design
 
-**Status: phases 0 to 3 built; the rest proposed.** What is built is
+**Status: phases 0 to 4 built; the rest proposed.** What is built is
 said under "Phases", phase by phase, with what it measured, and is
 described as the code has it in `DESIGN.md` ("A sharded database",
-"Pages in the archive"), `OPERATIONS.md` and `PROTOCOL.md`. Sections
-4, 6 and 7 describe what is not built yet.
+"Pages in the archive", "Copies of a log"), `OPERATIONS.md` and
+`PROTOCOL.md`. Sections 6 and 7 describe what is not built yet.
 
 ## Goals
 
@@ -395,15 +395,15 @@ embedded and server modes, which keep their data file as now.
 
 ### 4. A replicated log, and failover
 
-*For G4.*
+*For G4.* Built as this section says, which is not as it was first
+written: see "Why not Raft's log" at its end.
 
 **Every shard's log is kept on three servers.** The shard's primary
-sends each record, as it appends it, to two **followers**, each on
-another server. A follower writes it to its own copy of the log file,
-the same bytes at the same place in a file of the same number, syncs,
-and says how far it has. A commit is published to readers, and
-answered, once it is on a majority: the primary's disk and one
-follower's, counted as "Which records count" below says. Commits share
+sends what it has synced to two **followers**, each on another server.
+A follower writes it to its own copy of the log file, the same bytes
+at the same place in a file of the same number, syncs, and says how
+far it has. A commit is published to readers, and answered, once it is
+on a majority: the primary's disk and one follower's. Commits share
 these waits as they share syncs now, so the rate stays the same, and
 each commit waits one round trip more.
 
@@ -415,90 +415,136 @@ the object store (which keeps copies of its own) and cached by one
 server. A design of whole copies keeps it three times on disk and in
 three caches (G5).
 
+**A history's log has one writer.** A server that takes a shard over
+does not go on writing the log it took. It applies that log to the
+pages the object store holds and begins a history of its own, as a
+server that takes up any database does (section 3), and the log it
+writes from then on is that history's. So every copy of a history's
+log is a beginning of the one log its primary wrote: the longest copy
+holds all the others, and two copies never differ in what they hold at
+a place.
+
 **Terms.** A shard's record in the catalog names its primary, its
 followers and its term. The term is a field of the record, not the
-record's own number, which goes up by one with every record as now: a
-candidate that fails leaves no record, and the next one takes a higher
-term. Every record of the log carries the term it was appended in, and
-every message from a primary carries its term. A copy refuses records
-of a term older than one it has promised.
+record's own number, which goes up by one with every record as now.
+Every message from a primary carries its term, and a copy refuses
+whatever comes in a term older than one it has promised. The log's
+records carry no term: there is nothing in a history's log for one to
+tell apart.
 
-**Taking over.** A follower that hears nothing from the primary for a
-few seconds becomes a candidate:
+**Taking over.** A follower that hears nothing from the primary for
+three seconds becomes a candidate:
 
-1. It takes a term higher than any it has seen, and asks the shard's
-   other copies to promise it and to say where their logs end. A copy
-   promises a term only if it is higher than every term it has promised
-   before, and keeps the promise on its disk. Once it has promised, it
-   refuses records of older terms.
-2. With promises from a majority, itself included, it takes the most
-   advanced log among them: by the term of its last record, then by
-   position, the rule Raft uses ("Sources"). It copies what it lacks
-   from the copy that has it. Without a majority, as when two candidates
-   split the copies between them or a copy does not answer, it waits a
-   while chosen at random and starts again at step 1, with a higher
+1. It takes a term higher than the record's and than any it has
+   promised, keeps it on its disk, and asks the shard's other copies,
+   the primary among them, to promise it and to say where their logs
+   end. A copy promises a term only if it is higher than every term it
+   has promised before, only for the history whose log it holds, and
+   not while it has itself heard from the primary lately; it keeps the
+   promise on its disk. Once it has promised, it refuses what comes in
+   older terms. A primary that promises commits nothing more in its
    term.
+2. With promises from a majority of the servers that hold the log,
+   itself included, it takes the longest log among them, and copies
+   what it lacks from the copy that has it. Without a majority, as
+   when two candidates split the copies between them or a copy does
+   not answer, it waits a while of its own and starts again at step 1,
+   with a higher term.
 3. It writes the shard's next record in the catalog, naming itself
    primary, with its term. The record is made only if no record of that
-   number exists, and only over a record of a lower term: a candidate
-   that finds a higher term there stops. So the catalog names the
-   primary of the newest term.
-4. It sends the other copies what they lack of its log, and each
-   removes whatever of its own differs from it. It then appends a record
-   of its own term that writes nothing.
-5. Once that record is on a majority, it opens the shard from the
-   newest layer, replays the log after it, and serves.
+   number exists, so of two candidates that got this far one writes it
+   and the other stops.
+4. It takes the shard up from the newest layer and the log it holds,
+   as a new history whose first layer holds what that log changed, and
+   writes the record that names the history. From then on it serves,
+   and sends its own log to the other two.
 
-**Which records count.** A record of the primary's own term counts as
-on a majority once a majority has it. A record of an earlier term, which
-a new primary took over in step 2, counts only once a record of the new
-term after it does, which is what step 4's record is for. A record of an
-earlier term that a majority had could otherwise still be replaced: by
-a later candidate whose last record has a higher term, the case of
-Figure 8 in Raft's paper. Commits are answered and published, and
-layers written, only as this rule counts them.
+**A layer waits for the majority.** A log file is ended only once all
+of it is on a majority, and a checkpoint's pages are of commits in
+ended files. Otherwise a primary could store pages that hold a commit
+the next primary does not have.
 
-**A layer waits for the majority.** A checkpoint writes its layer to the
-store only once every commit in it counts as on a majority. Otherwise a
-primary could store pages that hold a commit the next primary does not
-have.
+**Why no answered commit is lost.** Every answered commit is on a
+majority of the three copies of its history's log. Any majority that
+promises a later term includes a copy that has it, and the longest log
+among them has all that any of them has, so step 2 takes a log that
+has it. From the promises on, the old primary can add nothing that
+counts: neither the candidate nor the copy that promised takes its
+records, and with one copy it has no majority. It may lead again only
+by writing the next record itself, in a term past the promise, and
+then the candidate's record in step 3 is not made: the catalog lets
+one of the two through.
 
-Every answered commit counted as on a majority, so any majority that
-promises a later term includes a copy that has it, and the rule of step
-2 then takes a log that has it, as Raft's paper proves. An old primary
-that is alive but cut off cannot answer another commit, because a
-majority has promised a newer term and refuses its records. When it is
-back, it learns the newer term, removes from its log what differs from
-the new primary's, and becomes a follower. None of what it removes was
-answered, or seen by a reader: a commit is published only once it
-counts as on a majority.
+**The old primary**, alive but cut off, cannot answer another commit.
+When it reaches a copy again it learns of the later term, reads the
+catalog, and stops serving the shard. What it holds of the old history
+beyond what the new primary took was never answered, or seen by a
+reader. It hands its files to the archive under the old history when
+it next starts, and becomes a follower of the new one. It removes
+nothing from the old history in the object store once the shard is
+another's: the new history reads the old one's pages as of the moment
+it began, until it has a base of its own (section 3).
+
+**A primary that starts again** after a stop may hold, at the end of
+its log, a commit that no follower has and nobody was answered for.
+It serves once a follower has all its log held, or after three seconds
+without one: a reader is not shown what a takeover would not have.
 
 **No clock decides who has a shard.** A timeout starts a candidate, and
-the random wait of step 2 keeps two candidates from splitting the copies
+the wait of step 2 keeps two candidates from splitting the copies
 again and again; the promises decide, and the catalog records it. A
 candidate that starts too early, against a primary that was only slow,
 takes a term the old primary then cannot write in: the shard moves, and
 no commit is lost or answered twice. This keeps the part of today's
 rule that matters for safety: "no clock and no timeout decides who has
 a database" (`OPERATIONS.md`, "The shared directory"). It gives up the
-part G4 cannot live with: that a dead server's databases wait for it
-(`DESIGN.md`, "A cluster": "The price is that a dead server's databases
-wait for it").
+part G4 cannot live with, for the shards: that a dead server's
+databases wait for it.
 
-**What a takeover costs:** the wait before a candidate starts (a few
-seconds), one round of promises, one record written to a majority, the
-replay of the log since the newest layer (about one checkpoint's worth,
-since a checkpoint runs once the log passes 8 MiB), and reads from the
-object store until the cache is warm. The target is writes again
-within 10 s (G4).
+**What a takeover costs:** the wait before a candidate starts (three
+seconds, and up to half as much again so that two do not start
+together), one round of promises, one record in the catalog, the
+replay of the log since the newest layer (about one checkpoint's
+worth, since a checkpoint runs once the log passes 8 MiB), one layer
+written, and reads from the object store until the cache is warm. The
+target is writes again within 10 s (G4).
 
-**Each shard's three copies are on three servers**, and in three zones
-where servers say their zone (section 7). The stream between them is
-encrypted where the cluster has a certificate, and servers prove
-themselves to each other as `database move` does now: the
+**Each shard's three copies are on three servers.** The stream between
+them is encrypted where the cluster has a certificate, and servers
+prove themselves to each other as `database move` does now: the
 administrator's password, under TLS, to a server that shows exactly the
 certificate the servers share (`OPERATIONS.md`, "Moving a database to
 another server").
+
+**Who has copies.** The parts of a sharded database made in a cluster
+of three servers or more. A database that is not sharded has none, and
+pays nothing for any of this: its commits wait for its own disk, as
+they did (G9, and the figures of `PERFORMANCE.md`, "What a cluster
+costs").
+
+**What is not built.** A follower that is lost for good is not
+replaced by another server, so its shards go on with two copies, and
+wait for both. Followers are chosen when a server takes a shard up,
+from the servers on the list, with no thought for zones (section 7).
+After the loss of two of the three, the copy that is left is not used
+by itself.
+
+**Why not Raft's log.** This section first proposed Raft's rule: each
+record carries the term it was appended in, a candidate takes the log
+whose last record has the highest term, a new primary cuts from the
+other copies whatever differs from its own, and a record of an earlier
+term counts only once a record of the new term follows it (Figure 8
+of Raft's paper). All of that exists because Raft's new leader goes on
+appending to the log it inherited, so logs can fork. Here section 3
+already makes a database on another server a history of its own, with
+its own log, and the object store already holds the pages a log is
+applied to. Taking over as a new history means a history's log never
+forks, and the rules that keep forked logs apart are not needed: a
+copy is a prefix, the longest wins, and what was taken is in the
+object store, under the new history, before the catalog names it.
+What it costs is a layer written at each takeover, and that the old
+primary's unanswered tail is kept in the archive under the old history
+and not cut away.
 
 ### 5. Transactions across shards
 
@@ -994,6 +1040,31 @@ for later phases: counting and grouping over several shards in one
 query (phase 5), and routing in the clients other than the Rust one
 (phase 6).
 
+**Phase 3, as built.** Section 3, as it now reads: a layer for each
+checkpoint, put together sixteen at a time; a data file that is a
+cache of them under `DATABASE_PAGES_MB`; a database taken up by
+another server as a history that carries the old one on, with no page
+copied (`DESIGN.md`, "Pages in the archive"). Measured
+(`PERFORMANCE.md`, "What a cluster costs"): a database woken on a
+server that has none of it answers its first request in 5 to 15 ms
+from a megabyte to 4.3 GB, where it took 3.7 s at a gigabyte; one of
+4.3 GB is served by servers that keep 400 MB of it. G1's terabyte was
+not run, for want of the disk. Compressed pages are phase 5's.
+
+**Phase 4, as built.** Section 4, as it now reads, which is not Raft's
+log: a server that takes a shard over begins a history of its own, so
+a history's log has one writer and its copies never differ (the
+section's last paragraph says why). The parts of a sharded database
+made in a cluster of three servers or more have their log on three;
+`DATABASE_COPIES=1` keeps it on one. Measured on one machine, every
+server a process (`PERFORMANCE.md`, "A sharded database on three
+servers"): TPC-C at 53,104 New-Orders a minute with the log on three
+servers against 65,122 on one, 20,793 for each busy core against
+CockroachDB's 1,358 on three nodes; a killed server's shards taking
+writes again in 3.5 to 4.6 s under load, with every answered commit.
+Not built: a follower that is lost for good is not replaced, and
+followers are chosen without regard to zones.
+
 What the first figures say for the phases after:
 
 - **Across shards**, measured before phase 1 on a model of section 5:
@@ -1026,11 +1097,12 @@ What the first figures say for the phases after:
 
 The order puts sharding first because it raises the write rate on its
 own (G2). Copies come after pages, because a follower that keeps only
-the log needs the pages in the object store. Until phase 4 each shard
-has one copy, so "a majority" in section 5 is the shard's own disk, and
-a server that dies while an entry is in flight with it holds the rows
-that entry's other shards set aside until it is back, as it holds its
-own databases now. Phase 5's scans touch only the engine and can be built
+the log needs the pages in the object store. Where a shard has one
+copy, in a cluster of fewer than three servers or one told to keep
+one, "a majority" in section 5 is the shard's own disk, and a server
+that dies while an entry is in flight with it holds the rows that
+entry's other shards set aside until it is back, as it holds its own
+databases. Phase 5's scans touch only the engine and can be built
 beside the others; its compressed pages need phase 3.
 
 ## What changes in the other documents

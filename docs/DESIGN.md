@@ -667,7 +667,10 @@ followed by one that has all. A layer that cannot be written leaves
 its pages noted, and the next holds them too. What the archive is
 known to hold is kept beside the data file, in `<name>.pages`, as the
 number of the log file that follows the newest checkpoint whose pages
-are all there.
+are all there. While every page of the file is here, that is written
+and not synced: lost in a power cut, it costs the archive a base it
+may already have had. Once a page may be missing it is how the page is
+found again, and is synced before any page goes.
 
 **The data file is then a cache.** A page that has not changed since
 its layer may be absent from this server's disk: a hole in the file,
@@ -692,8 +695,25 @@ So the invariant of the archive stands, that a database on another
 server is another history: whatever the server that had it may still
 write to the old one is not read. A history that has commits in its
 log after its newest pages is not taken up this way but restored
-whole, as before. A history is given a base of its own when one is
-next due, and the ones it carried on are then marked as ended.
+whole, as before; unless the server that takes it up kept a copy of
+that log ("Copies of a log"), which is then applied to the pages as a
+recovery applies a log, and what it changed is the new history's first
+layer (`Engine::take_up_with`). A history is given a base of its own
+when one is next due, and the ones it carried on are then marked as
+ended.
+
+**What carries a history on reads the files it found.** The old
+history's pages are read as of one checkpoint, fixed when the new one
+began, for as long as the new one has no base. The server that had the
+old history may be alive and not know: it may add to it, which is not
+read, but must not remove what is. So a database whose log is kept
+elsewhere removes from the archive only after asking whether the
+cluster still gives it the database (`Database::tidy_archive_if`). It
+asks after it has written what stands in for the files it would
+remove, a merged layer or a base, so whoever takes the history up
+after a yes finds that file and reads it, and not the ones that go. A
+server that finds a database given away while it was down hands its
+files to the archive and removes nothing.
 
 **A server that stops between a checkpoint and its layer** starts
 with a data file whose last checkpoint the archive does not hold.
@@ -1850,10 +1870,9 @@ that cannot be made undoes the rest. What answers for the database is
 "A sharded database", below.
 
 **What is not there.** A second copy of a database in use, and so any
-takeover that loses nothing: that is replication, and with it a
-cluster could let a dead server's databases go to another at once.
-Load-aware placement. `SCALING.md` proposes both, for a cluster that
-holds more than one server can.
+takeover that loses nothing, for a database that is not sharded: the
+parts of a sharded one have it ("Copies of a log"). Load-aware
+placement, which `SCALING.md` proposes.
 
 ## A sharded database (`server/src/order.rs`, `session/across.rs`, `session/shard.rs`, `engine/src/aside.rs`)
 
@@ -1918,9 +1937,12 @@ optimistic transaction is always held to). So it commits on every shard
 it touched as of one place in the order, or on none.
 
 **An entry nobody finishes** is finished by the server that has the
-order: it looks at the order's oldest entries now and then, and carries
-any that is older than ten seconds to its shards as its author would
-have. An entry is removed from the order once every shard has its
+order: while the order holds an entry it looks at the oldest every two
+seconds, and carries any that is older than ten seconds to its shards
+as its author would have. With no entry left it looks no more until
+the order is next asked something, which is how an entry gets there:
+a server with no order, or with orders nothing is written across,
+wakes for none of this. An entry is removed from the order once every shard has its
 outcome; a shard keeps the outcomes it knows until it is told that
 every entry up to a position is settled everywhere.
 
@@ -1931,6 +1953,112 @@ foreign key at rows that may be in another shard. An `auto_increment`
 column of a split table is dealt in strides, each shard its own
 numbers, so that they are unique across the database with no shard
 asking another.
+
+## Copies of a log (`server/src/follow.rs`)
+
+Behind `cluster`, and only for a database whose record names
+**followers**: the parts of a sharded database, in a cluster that had
+three servers when it was made. `SCALING.md`, section 4, gives the
+reasons.
+
+**The engine knows one thing of it.** A log may be told to have each
+sync followed by a call (`Wal::keep_elsewhere`), with the file and how
+far its records go, and the sync is done when the call returns. A
+commit waits for its sync as it always did, and is published after it,
+so nothing here touches the commit path; and a log file is ended only
+once the call has returned for all of it, so a checkpoint's pages,
+which follow the end of a file, are never of a commit the call was not
+answered for. A build without `cluster` has no such field.
+
+**The server that has the database, its primary,** answers that call
+(`Leading::keep`): it notes how far the log is wanted, and waits until
+enough followers have said they have it, one of two. A task for each
+follower sends what the primary's disk has and the follower lacks, a
+megabyte at a time, as `Follow::Append` with the file's number and the
+place in it, and reads from the answer where the follower's copy ends.
+A follower that is not where the primary took it to be says where it
+is, and is sent from there, or from the oldest file the primary still
+has. These tasks run on a runtime of their own, one thread, since the
+threads that answer requests are the ones that wait. It is begun with
+the first log a server keeps or has kept, and what looks at a server's
+copies for a primary that has gone silent runs only while it keeps
+one: a server of a cluster that has no sharded database has no thread
+for any of this, and nothing that wakes.
+
+**A follower** writes the bytes at their place under
+`<data>/followed/<name>/wal-<n>`, syncs, and answers. Beside them is
+`state`: the history the log is of, and the highest term it has
+promised. It takes bytes only where its copy ends, or a file from its
+beginning, which replaces that file and all after it. It holds no page
+and runs nothing.
+
+**A history's log has one writer.** This is what the design rests on,
+and what makes it less than Raft. A server that takes a database over
+does not go on writing the log it took: it applies it, and begins a
+history of its own ("Pages in the archive"). So every copy of a
+history's log is a beginning of the one log its primary wrote, the
+longest copy holds all the others, and there is never a choice between
+two logs that differ: no term in the records, nothing to cut from a
+copy, no record of a new term to wait for before the old ones count.
+
+**Taking over** (`Following::take_over`). A follower that has not
+heard from the primary for three seconds, and somewhat longer by a
+wait of its own so that two do not ask together again and again:
+
+1. reads the database's record, and takes a term above the record's
+   and above any it has promised, which it keeps on its disk: from
+   then on it takes nothing from the primary of the record's term;
+2. asks the primary and the other follower to promise that term
+   (`Follow::Promise`). A copy promises a term above any it has
+   promised, for the history it holds, and not while it has heard from
+   the primary in the last second and a half. The primary, if it is
+   there to be asked, promises too, and commits nothing more in its
+   term;
+3. needs one promise from a server that holds the history's log. With
+   its own that is two of three, and every answered commit is on two
+   of three, so one of the two has it; the longer of their logs has
+   all of the other, so it has it. It copies what it lacks
+   (`Follow::Fetch`);
+4. writes the database's next record, naming itself. The catalog makes
+   a record only if none of that number exists (`Catalog::swap`), so
+   of two servers that got this far one writes it and the other finds
+   it written;
+5. takes the database up as any server takes up one the record gives
+   it (`cluster::attach`), with the copy of the log: a new history,
+   whose first layer is in the archive before the record says the
+   database is loaded.
+
+**Why no answered commit is lost.** A commit is answered after the
+primary's own sync and one follower's. After step 2, neither the
+server that asks nor the one that promised takes more from the
+primary of that term, so the primary has at most itself and, if it
+was the one asked, has stopped: it answers nothing more in that term.
+What it answered before is on two of three and in the log step 3
+takes. It may lead again, in a term past the promise, but only by
+writing the next record itself (`Following::still_mine`), and then
+step 4 fails for the other: the catalog is where the two meet, and it
+lets one through.
+
+**The old primary.** One that is cut off cannot commit, since each
+commit waits for a follower. One whose follower has promised a later
+term reads the record: if the database is still its own, the asking
+came to nothing, and it writes the next record with a term past the
+promise and goes on; if not, it stops serving the database
+(`cluster::deposed`), and its files wait for its next start, which
+hands them to the archive under the history they are of and removes
+nothing there. A primary that starts after a stop serves once a
+follower has what its log held, or after three seconds without one:
+its log may end with a commit nobody was answered for and no follower
+has, and a reader should not be shown what a takeover would not have.
+
+**What is not there.** A follower that is gone is not replaced, so a
+database goes on with two copies until it is back. Followers are
+chosen once, when a server takes the database up, from the servers on
+the list. The three-second wait is a field of the configuration and
+no setting. A database that is not part of a sharded one has no
+followers. After the loss of two of the three, including the primary,
+the one copy left is not used: `attach --force` restores from the
+archive alone.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 

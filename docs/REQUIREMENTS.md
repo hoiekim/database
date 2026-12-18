@@ -36,8 +36,9 @@ another and commit one at a time), explicit isolation levels, cursors,
 outgrows one server is split into shards and stays one database
 (R-O21), and nothing spans two of those. A cluster holds more than one
 server can and lets databases come and go; it does not keep a database
-available when the server that has it is killed, which would take the
-replication that is left out.
+available when the server that has it is killed, except the parts of a
+sharded database, whose log three servers keep (R-O24). Replication as
+a copy that answers queries is left out.
 
 ## A. Values
 
@@ -163,6 +164,7 @@ replication that is left out.
 | R-O21 | One database larger and busier than one server holds: its tables are split by a key over several servers, each part with a writer of its own, and it is one database to its applications, at one address, with any client as it is. A table says the key it is split by, or that every part has it whole; a statement that names the key runs on one part, and one that names none is answered by all of them | A sharded database (`database create --shards`): shards that are databases of the cluster, a shard key that is the first columns of the primary key, reference tables, and every server answering for the whole |
 | R-O22 | A write or a transaction that touches several parts of such a database happens on all of them or on none, whatever server dies when, and transactions across them are serializable: each sees the others' effects as if they had run one after another. One that its server did not see to its end is finished with nobody acting, and holds up only the rows it touched meanwhile | The order: a database of the cluster that such writes are appended to, run by each shard at its place, each shard's vote on disk before the outcome is decided; an optimistic transaction sealed on each shard and run again at one place in the order |
 | R-O23 | A database need not fit on the server that has it, and is not copied to be taken up: a server that is asked for a database another let go answers from the pages it reads, whatever the database's size, and keeps on its own volume no more of its databases' pages than it is told to. What it does not keep is read again when asked for; no acknowledged commit is lost, and no page is taken for one it is not, if a server stops before the archive holds a checkpoint's pages | Layers: each checkpoint's pages written to the archive beside the log; a data file that is a cache of them, with a hole for each page not kept; `DATABASE_PAGES_MB` |
+| R-O24 | A sharded database loses no answered commit with a server, and goes on without a person: in a cluster of three servers or more each part's log is on three of them, a commit is answered once two have it, and when a part's server is killed or lost another that keeps its log takes the part over, with every answered commit, in under ten seconds. A server that is cut off answers no commit meanwhile, two servers that would take a part over do not both get it, and a server that returns serves nothing that was taken from it | Followers: the log sent to two other servers after each sync, and the commit answered after one has it; a takeover by the promise of one other copy, the longer of two logs, and the next record in the catalog; the part taken up from the archive's pages and the log copy as a history of its own |
 
 ## G. Access
 

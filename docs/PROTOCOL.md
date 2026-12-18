@@ -1305,9 +1305,10 @@ Tag 23, then a `u8` that says what is asked:
 | 6 | Begin | `at opt(zigzag)` | a shard | `Time`: what `now()` reads in the transaction |
 | 7 | Seal | | a shard, in a transaction begun by 6 | `Chunk`: a ticket of 16 bytes |
 | 8 | Commit | `parts list(shard varint, ticket bytes)` | the database | `Ok`, or the error that kept it from committing; either way the transaction has ended |
+| 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
 
-`opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4
-and 5 are answered only on a connection that greeted with the
+`opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
+5 and 9 are answered only on a connection that greeted with the
 administrator's password: they are what the servers of a cluster ask one
 another (see "Between the servers of a cluster"). A request asked of
 the wrong one of a database and a shard is `InvalidRequest`.
@@ -1437,6 +1438,65 @@ The shard's **word**, the answer to `Run`, is a `u8` tag and:
 secret is what a server keeps of a role's password, never the password.
 These bytes are read only by servers, which are all of one release
 while a cluster has sharded databases (`OPERATIONS.md`, "A cluster").
+
+### Copies of a log
+
+A database whose record names followers has its log kept on those
+servers too (`SCALING.md`, section 4; `OPERATIONS.md`, "When a server
+dies"). `Follow` is what the servers ask one another about such a copy:
+of the copy of the log of the database `name`, as it is stored, in the
+history `history`, by a server that is the database's primary in `term`
+or would be. `ask` is a `u8` tag and:
+
+| Tag | Ask | Fields | Asked by | What the server asked does |
+|---:|---|---|---|---|
+| 1 | Lead | | the primary | Notes that the primary is there |
+| 2 | Append | `generation varint, offset varint, bytes bytes` | the primary | Writes `bytes` at `offset` of its copy of log file `generation`, and syncs it, if `offset` is where its copy of that file ends, or is 0: a file sent from its beginning replaces the copy's file of that number and every later one |
+| 3 | Promise | | a server that would be the primary in `term` | Promises to take nothing more from a primary of an earlier term, and keeps the promise on its disk; only if `term` is higher than any it has promised, the log it holds is of `history`, and it has not heard from the primary for half of the time after which a follower asks |
+| 4 | Fetch | `generation varint, offset varint, most varint` | the same | Nothing; it answers with bytes |
+| 5 | Forget | `generation varint` | the primary | Removes its copies of the log files before `generation` |
+
+To 1, 2, 3 and 5 the answer is a `Chunk` that holds where the copy
+stands after the request:
+
+```text
+promised varint       the highest term it has promised, or taken a request of
+history str           the history whose log it holds; empty: none
+generation varint     the newest log file it holds of it, 0: none
+offset varint         how many bytes of that file
+```
+
+A primary reads from it whether its bytes were taken (the copy ends
+where they end) and, from `promised`, whether another server has been
+promised a later term. A copy that has promised a term later than
+`term` does nothing for `Lead`, `Append` or `Forget` but answer. A
+request of `Lead`, `Append` or `Forget` in a history other than the one
+the copy holds removes what the copy holds first: it is from then on a
+copy of that history's log. To `Fetch` the answer is a `Chunk` of up to
+`most` bytes of the copy's file `generation` from `offset` on, none if
+the file ends there, and an `Io` error if it holds no such file; it
+changes nothing and is answered in any term.
+
+A server that is the database's primary answers `Promise` and `Fetch`
+about its own log, in the history it writes: having promised, it
+commits nothing more until the database's record gives it a term after
+the promise, and `Fetch` reads its log as far as it is synced. Asked in
+another history, it promises nothing and says which history it writes.
+
+```text
+e8 07 17 09                                        Follow
+   07 73 68 6f 70 2d 2d 30                           name: "shop--0"
+   03                                                term 3
+   01 68                                             history: "h"
+   02 07 80 20 03 01 02 03                           Append: file 7, at 4096, three bytes
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 03 01 68 01    Lead
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 04 01 68 03    Promise, of term 4
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 04 01 68 04 07 00 80 80 40
+                                                   Fetch: file 7 from its start, 1,048,576 bytes at most
+e8 07 17 09 07 73 68 6f 70 2d 2d 30 03 01 68 05 09 Forget: the files before 9
+
+03 01 68 07 83 20                                  the answer's bytes: promised 3, "h", file 7, 4099 bytes
+```
 
 ## Broken connections
 
@@ -1625,7 +1685,7 @@ be written. The vectors cover every request and response of version 2, every kin
 of value at the edges of its range, every expression, operator, function
 and aggregate, every way into a table, every error code, a column's
 `keep_start` (version 5) and summary indexes (version 10), all at
-version 10, the version the clients in `clients/` speak. One greeting,
+version 11, the version the clients in `clients/` speak. One greeting,
 `request.hello.version_2`, is of version 2: every other message of the
 file is the same bytes in that version, but for `keep_start` and summary
 indexes, which a server never describes to such a client. The requests
@@ -1633,7 +1693,8 @@ versions 3 to 9 added, and `Whole`, have no vectors. "Requests of
 versions 3 and 4, byte by byte" below gives an example of each request
 of those versions and of what version 7 added, and "A request of version
 6, byte by byte" one of version 6's. Version 8's three admin requests
-have no example.
+have no example. Version 11's requests have theirs under "Requests of
+version 11, byte by byte" and "Copies of a log".
 
 A client's tests should at least:
 
