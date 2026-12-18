@@ -632,6 +632,8 @@ mod load;
 mod role;
 #[cfg(feature = "cluster")]
 mod shard;
+#[cfg(feature = "cluster")]
+pub(crate) use shard::KeptSealed;
 
 fn rows(set: RowSet) -> Vec<Response> {
     rows_responses(set)

@@ -190,6 +190,20 @@ pub enum Shard {
     /// How a server that answers for the sharded database sends a
     /// shard what one of its own connections asked.
     As { role: String, request: Box<Request> },
+    /// To a shard: begin an optimistic transaction that may come to
+    /// span shards, and answer the time its `now()` reads. `at` is that
+    /// time, where the transaction has begun on another shard already:
+    /// its clock then reads the same on every shard.
+    Begin { at: Option<i64> },
+    /// To a shard, in a transaction begun by `Begin`: end it here
+    /// without committing it, keeping its requests to be run again as
+    /// the shard's part of a transaction across shards, and answer the
+    /// ticket they are kept under.
+    Seal,
+    /// To a sharded database: commit the transaction whose parts the
+    /// shards sealed, each under the ticket given here with its shard's
+    /// number, on all of those shards or on none.
+    Commit { parts: Vec<(u32, Vec<u8>)> },
 }
 
 /// The columns of an `Explain`'s answer, all integers: entries read from
@@ -533,6 +547,25 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.str(role);
                     put_request(w, request);
                 }
+                Shard::Begin { at } => {
+                    w.u8(6);
+                    match at {
+                        Some(at) => {
+                            w.u8(1);
+                            w.zigzag(*at);
+                        }
+                        None => w.u8(0),
+                    }
+                }
+                Shard::Seal => w.u8(7),
+                Shard::Commit { parts } => {
+                    w.u8(8);
+                    w.varint(parts.len() as u64);
+                    for (shard, ticket) in parts {
+                        w.varint(u64::from(*shard));
+                        w.bytes(ticket);
+                    }
+                }
             }
         }
     }
@@ -606,6 +639,17 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             3 => Shard::Run { position: r.varint()?, prev: r.varint()?, settled: r.varint()?, time: r.zigzag()?, role: r.str()?, part: r.bytes()?.to_vec() },
             4 => Shard::Decide { position: r.varint()?, commit: r.bool()? },
             5 => Shard::As { role: r.str()?, request: Box::new(get_request(r, depth + 1)?) },
+            6 => Shard::Begin { at: if r.bool()? { Some(r.zigzag()?) } else { None } },
+            7 => Shard::Seal,
+            8 => {
+                let n = r.count()?;
+                let mut parts = Vec::with_capacity(n.min(RESERVE));
+                for _ in 0..n {
+                    let shard = u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard's number past what a u32 counts"))?;
+                    parts.push((shard, r.bytes()?.to_vec()));
+                }
+                Shard::Commit { parts }
+            }
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
@@ -1154,6 +1198,11 @@ mod tests {
                 Request::Shard(Shard::Decide { position: 7, commit: true }),
                 Request::Shard(Shard::As { role: "reader".into(), request: Box::new(Request::Query(sample_query())) }),
                 Request::Shard(Shard::As { role: String::new(), request: Box::new(Request::Batch(vec![BatchItem { statement: Request::Insert(Insert::into("t").set("a", 1)), expect: Some(1) }])) }),
+                Request::Shard(Shard::Begin { at: None }),
+                Request::Shard(Shard::Begin { at: Some(-5) }),
+                Request::Shard(Shard::Seal),
+                Request::Shard(Shard::Commit { parts: vec![(0, vec![1; 16]), (63, vec![2; 16])] }),
+                Request::Shard(Shard::Commit { parts: Vec::new() }),
             ])
             .collect();
         for request in requests {

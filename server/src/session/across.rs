@@ -140,7 +140,19 @@ impl Session {
             Request::Describe => self.to_shard(0, Request::Describe, 1).await,
             Request::Shard(Shard::Map) => Ok(vec![Response::Text(sharded(&self.state, &self.name, true).await?.text.clone())]),
             Request::Shard(Shard::CreateTable { def, key, if_not_exists }) => self.change_tables(Ddl::CreateTable { def, if_not_exists }, Some(key)).await,
-            Request::Shard(_) => Err(DbError::invalid("this is asked of a shard by a server of its cluster")),
+            Request::Shard(Shard::Commit { parts }) => {
+                let known = sharded(&self.state, &self.name, false).await?;
+                let mut shards = std::collections::BTreeSet::new();
+                if parts.len() < 2 || !parts.iter().all(|(shard, _)| (*shard as usize) < known.map.bits.len() && shards.insert(*shard)) {
+                    return Err(DbError::invalid("a transaction across shards names two shards of the database or more, each once"));
+                }
+                let parts = parts.into_iter().map(|(shard, ticket)| (shard, Part::Sealed(ticket))).collect();
+                match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
+                    Outcome::Committed(_) => Ok(vec![Response::Ok]),
+                    Outcome::Refused(e) => Err(e),
+                }
+            }
+            Request::Shard(_) => Err(DbError::invalid("this is asked of a shard, by a client that has begun a transaction there or by a server of its cluster")),
             Request::Ddl(Ddl::CreateTable { def, .. }) => Err(DbError::invalid(format!("table {:?} of a sharded database says how it is split: its shard key, or that it is a reference table, copied to every shard", def.name))),
             Request::Ddl(ddl) => self.change_tables(ddl, None).await,
             Request::Admin(Admin::ListRoles) => {

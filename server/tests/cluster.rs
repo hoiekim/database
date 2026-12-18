@@ -1229,3 +1229,145 @@ async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -
     Ok(())
 }
 
+async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
+    Ok(column::<i64>(&db.query(Query::table("accounts").key([id])).await?, "balance")[0])
+}
+
+// An optimistic transaction of a sharded database begins on each shard
+// its statements come to, reads one clock on all of them, and commits
+// on all of them or on none: what it read on any shard must still be so
+// at the one place in the order where it commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_reference_table(items()).await?;
+    shop.insert(Insert::into("items").set("id", 1).set("price", 5)).await?;
+    let (here, there, elsewhere) = (customer_in(0, 4), customer_in(1, 4), customer_in(2, 4));
+    for id in [here, there, elsewhere] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+
+    // Read on two shards, written on two shards, committed on both.
+    let moved: i64 = shop
+        .transaction(async |tx| {
+            let (from, to) = (balance(&tx, here).await?, balance(&tx, there).await?);
+            let price = column::<i64>(&tx.query(Query::table("items").key([1])).await?, "price")[0];
+            tx.update(Update::table("accounts").key([here]).set("balance", from - price)).await?;
+            tx.update(Update::table("accounts").key([there]).set("balance", to + price)).await?;
+            // It reads its own writes on each shard, and one clock on both.
+            assert_eq!((balance(&tx, here).await?, balance(&tx, there).await?), (95, 105));
+            let clock = async |id: i64| -> DbResult<Vec<Timestamp>> { Ok(column::<Timestamp>(&tx.query(Query::table("accounts").key([id]).select("at", now())).await?, "at")) };
+            assert_eq!(clock(here).await?, clock(there).await?);
+            Ok::<_, DbError>(price)
+        })
+        .await?;
+    assert_eq!((moved, balance(&shop, here).await?, balance(&shop, there).await?), (5, 95, 105));
+
+    // What it read on one shard is changed by another's commit before
+    // it commits: it conflicts as a whole, and its write on the other
+    // shard is not made.
+    let tx = shop.begin_optimistic().await?;
+    let seen = balance(&tx, there).await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", seen + 1000)).await?;
+    shop.update(Update::table("accounts").key([there]).set("balance", 0)).await?;
+    let conflict = tx.commit().await.unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict, "{conflict}");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (95, 0));
+    // Rolled back, it leaves nothing on any shard.
+    let tx = shop.begin_optimistic().await?;
+    tx.update(Update::table("accounts").key([here]).set("balance", 1)).await?;
+    tx.update(Update::table("accounts").key([there]).set("balance", 1)).await?;
+    tx.rollback().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (95, 0));
+
+    // On one shard it is that shard's transaction, of any kind.
+    shop.transaction(async |tx| tx.update(Update::table("accounts").key([elsewhere]).set("balance", col("balance") + 1)).await).await?;
+    shop.exclusive(async |tx| tx.update(Update::table("accounts").key([elsewhere]).set("balance", col("balance") + 1)).await).await?;
+    assert_eq!(balance(&shop, elsewhere).await?, 102);
+    // The only writer of one shard is not the only writer of two; and a
+    // statement inside a transaction says which shard it is for.
+    let exclusive = shop.begin().await?;
+    exclusive.update(Update::table("accounts").key([here]).set("balance", 7)).await?;
+    let refused = exclusive.update(Update::table("accounts").key([there]).set("balance", 7)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("one shard"), "{refused}");
+    exclusive.rollback().await?;
+    let tx = shop.begin_optimistic().await?;
+    let refused = tx.update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0)).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("names the shard key"), "{refused}");
+    tx.rollback().await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?, balance(&shop, elsewhere).await?), (95, 0, 102));
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
+    Ok(())
+}
+
+// Many clients each read two accounts in different shards and write
+// both by what they read: every such transaction that commits saw both
+// as they were at its commit, so no money is lost or made.
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_that_read_and_write_across_shards_are_serializable() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    const ACCOUNTS: i64 = 12;
+    for id in 0..ACCOUNTS {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let mut movers = Vec::new();
+    for mover in 0..6u64 {
+        let shop = shop.clone();
+        movers.push(tokio::spawn(async move {
+            let (mut moved, mut conflicted) = (0, 0);
+            let mut seed = mover * 104729 + 7;
+            let mut next = |below: i64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as i64).rem_euclid(below)
+            };
+            for _ in 0..30 {
+                let (from, to, amount) = (next(ACCOUNTS), next(ACCOUNTS), 1 + next(40));
+                if from == to {
+                    continue;
+                }
+                let done = shop
+                    .transaction(async |tx| {
+                        let (had, has) = (balance(&tx, from).await?, balance(&tx, to).await?);
+                        if had < amount {
+                            return Ok::<_, DbError>(false);
+                        }
+                        tx.update(Update::table("accounts").key([from]).set("balance", had - amount)).await?;
+                        tx.update(Update::table("accounts").key([to]).set("balance", has + amount)).await?;
+                        Ok(true)
+                    })
+                    .await;
+                match done {
+                    Ok(true) => moved += 1,
+                    Ok(false) => {}
+                    // It conflicted every time it was run: nothing of it took effect.
+                    Err(e) if e.code == ErrorCode::Conflict => conflicted += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok((moved, conflicted))
+        }));
+    }
+    let mut moved = 0;
+    for mover in movers {
+        moved += mover.await.unwrap()?.0;
+    }
+    assert!(moved > 40, "{moved} transfers were made");
+    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
+    assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
+    Ok(())
+}
+

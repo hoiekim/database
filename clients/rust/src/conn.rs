@@ -654,6 +654,12 @@ impl Pool {
         }
     }
 
+    /// Whether a server has said that the database is a sharded one.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn is_sharded(&self) -> bool {
+        self.sharded.load(Ordering::Relaxed)
+    }
+
     /// What the client keeps of the sharded database this pool is
     /// connected to, read from the server the first time it is asked
     /// for: `None` if no server has said that the database is one.

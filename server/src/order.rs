@@ -77,6 +77,10 @@ pub(crate) enum Part {
     Tables { ddl: Ddl, key: Option<u32>, map: u64 },
     /// A change to the roles.
     Roles(RoleChange),
+    /// The requests of an optimistic transaction that ran on the shard,
+    /// which the shard keeps under this ticket (`Shard::Seal`): run
+    /// again, each must answer as it did.
+    Sealed(Vec<u8>),
 }
 
 /// A change to a database's roles, as each shard makes it. A password
@@ -126,6 +130,10 @@ impl Part {
                     None => w.u8(0),
                 }
                 w.varint(*map);
+            }
+            Part::Sealed(ticket) => {
+                w.u8(4);
+                w.bytes(ticket);
             }
             Part::Roles(change) => {
                 w.u8(3);
@@ -199,6 +207,7 @@ impl Part {
                 }
                 _ => return Err(malformed("an unknown change to the roles")),
             }),
+            4 => Part::Sealed(r.bytes()?.to_vec()),
             _ => return Err(malformed("an unknown kind of part")),
         };
         r.finish()?;
@@ -208,7 +217,7 @@ impl Part {
     /// Whether the part changes what every statement rests on: the
     /// tables or the roles. It then runs with nothing else in flight.
     pub fn changes_all(&self) -> bool {
-        !matches!(self, Part::Statements(_))
+        matches!(self, Part::Tables { .. } | Part::Roles(_))
     }
 }
 
@@ -713,7 +722,7 @@ mod tests {
             RoleChange::Grant { role: "reader".into(), table: Some("t".into()), rights: Rights::READ | Rights::INSERT },
             RoleChange::Revoke { role: "reader".into(), table: None, rights: Rights::ALL },
         ];
-        for part in [statements, tables, dropped].into_iter().chain(roles.map(Part::Roles)) {
+        for part in [statements, tables, dropped, Part::Sealed(vec![7; 16])].into_iter().chain(roles.map(Part::Roles)) {
             assert_eq!(Part::decode(&part.encode()).unwrap(), part);
         }
         assert!(Part::decode(&[9]).is_err());

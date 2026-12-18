@@ -472,6 +472,10 @@ impl Client {
     async fn begin_with(&self, kind: TxnKind) -> DbResult<Transaction> {
         let mut conn = self.pool.acquire().await?;
         let lock_wait_ms = self.pool.config.lock_wait.as_millis() as u64;
+        #[cfg(feature = "cluster")]
+        if let Some(shards) = self.pool.shards().await? {
+            return Ok(Transaction::across(crate::shards::Across::new(self.pool.clone(), shards.clone(), kind, lock_wait_ms)));
+        }
         ok(conn.conn().call(Request::Begin { kind, lock_wait_ms }).await?)?;
         conn.held = true;
         Ok(Transaction::on(conn, None))
@@ -483,7 +487,58 @@ impl Client {
     async fn begin_later(&self, kind: TxnKind) -> DbResult<Transaction> {
         let conn = self.pool.acquire().await?;
         let lock_wait_ms = self.pool.config.lock_wait.as_millis() as u64;
+        // In a sharded database a transaction begins on each shard its
+        // statements come to, and on none before.
+        #[cfg(feature = "cluster")]
+        if let Some(shards) = self.pool.shards().await? {
+            return Ok(Transaction::across(crate::shards::Across::new(self.pool.clone(), shards.clone(), kind, lock_wait_ms)));
+        }
         Ok(Transaction::on(conn, Some((kind, lock_wait_ms))))
+    }
+
+    /// `transaction`, in a sharded database. A transaction that came to
+    /// span shards cannot be the only writer of them all, so it is run
+    /// beside the others again for as long as it conflicts, some dozens
+    /// of times, and then fails with `ErrorCode::Conflict`. One that
+    /// stayed on one shard is run there as on any database.
+    #[cfg(feature = "cluster")]
+    async fn transaction_across<T, E, F, Fut>(&self, mut work: F) -> Result<T, E>
+    where
+        F: FnMut(Transaction) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: From<DbError>,
+    {
+        const RUNS_ACROSS: usize = 24;
+        let mut spanned = false;
+        for run in 0..RUNS_ACROSS {
+            if run >= self.pool.config.optimistic_runs && !spanned {
+                break;
+            }
+            if run > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(run.min(10) as u64)).await;
+            }
+            let tx = self.begin_later(TxnKind::Optimistic).await?;
+            let outcome = work(tx.clone()).await;
+            spanned = tx.spanned();
+            match outcome {
+                Ok(value) => match tx.commit().await {
+                    Ok(()) => return Ok(value),
+                    Err(e) if e.code == ErrorCode::Conflict => {}
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) => {
+                    let conflicted = tx.conflicted();
+                    let _ = tx.rollback().await;
+                    if !conflicted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if spanned {
+            return Err(DbError::new(ErrorCode::Conflict, "the transaction across shards conflicted with other commits every time it was run").into());
+        }
+        self.exclusive(work).await
     }
 
     /// Runs `work` in a writing transaction: commits if it returns `Ok`,
@@ -527,6 +582,10 @@ impl Client {
         Fut: Future<Output = Result<T, E>>,
         E: From<DbError>,
     {
+        #[cfg(feature = "cluster")]
+        if self.pool.is_sharded() {
+            return self.transaction_across(work).await;
+        }
         // Where conflicts are the rule, a run beside the others mostly
         // conflicts: a second such run is not made, and of the first
         // runs only enough to notice when that is over.
@@ -812,12 +871,19 @@ struct TxState {
     /// How to begin it, while it has not begun on the server: its first
     /// statement takes the begin along.
     pending: Option<(TxnKind, u64)>,
+    /// In a sharded database: the transaction as it is on each shard
+    /// it has come to, in place of `conn`. `None` once it has ended.
+    #[cfg(feature = "cluster")]
+    across: Option<Box<crate::shards::Across>>,
 }
 
 struct TxInner {
     state: Mutex<TxState>,
     /// Whether the server has said that the transaction conflicted.
     conflicted: AtomicBool,
+    /// Whether it has come to more than one shard of a sharded database.
+    #[cfg(feature = "cluster")]
+    spanned: AtomicBool,
 }
 
 /// An open transaction. Statements run through it see each other's
@@ -837,7 +903,31 @@ fn ended() -> DbError {
 
 impl Transaction {
     fn on(conn: PooledConn, pending: Option<(TxnKind, u64)>) -> Transaction {
-        Transaction { inner: Arc::new(TxInner { state: Mutex::new(TxState { conn: Some(conn), pending }), conflicted: AtomicBool::new(false) }) }
+        Transaction {
+            inner: Arc::new(TxInner {
+                state: Mutex::new(TxState {
+                    conn: Some(conn),
+                    pending,
+                    #[cfg(feature = "cluster")]
+                    across: None,
+                }),
+                conflicted: AtomicBool::new(false),
+                #[cfg(feature = "cluster")]
+                spanned: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// A transaction of a sharded database, which has begun nowhere.
+    #[cfg(feature = "cluster")]
+    fn across(across: crate::shards::Across) -> Transaction {
+        Transaction { inner: Arc::new(TxInner { state: Mutex::new(TxState { conn: None, pending: None, across: Some(Box::new(across)) }), conflicted: AtomicBool::new(false), spanned: AtomicBool::new(false) }) }
+    }
+
+    /// Whether the transaction has come to more than one shard.
+    #[cfg(feature = "cluster")]
+    fn spanned(&self) -> bool {
+        self.inner.spanned.load(Ordering::Relaxed)
     }
 
     /// Makes the transaction's changes permanent and visible. When this
@@ -852,6 +942,11 @@ impl Transaction {
 
     async fn finish(self, request: Request) -> DbResult<()> {
         let mut state = self.inner.state.lock().await;
+        #[cfg(feature = "cluster")]
+        if let Some(across) = state.across.take() {
+            let result = across.finish(matches!(request, Request::Commit)).await;
+            return self.inner.note(result.map(|()| Response::Ok)).map(|_| ());
+        }
         let mut conn = state.conn.take().ok_or_else(ended)?;
         if state.pending.take().is_some() {
             // It ran no statement, so it never began: there is nothing
@@ -868,7 +963,12 @@ impl Transaction {
     /// Whether the transaction was committed or rolled back already,
     /// through this handle or a clone of it.
     async fn has_ended(&self) -> bool {
-        self.inner.state.lock().await.conn.is_none()
+        let state = self.inner.state.lock().await;
+        #[cfg(feature = "cluster")]
+        if state.across.is_some() {
+            return false;
+        }
+        state.conn.is_none()
     }
 
     /// Whether the server has ended the transaction because a commit
@@ -911,7 +1011,15 @@ impl Db for Transaction {
 
     async fn call_boxed(&self, request: Box<Request>) -> DbResult<Response> {
         let mut state = self.inner.state.lock().await;
-        let TxState { conn, pending } = &mut *state;
+        #[cfg(feature = "cluster")]
+        if let Some(across) = &mut state.across {
+            let result = across.call(request).await;
+            if across.spans() {
+                self.inner.spanned.store(true, Ordering::Relaxed);
+            }
+            return self.inner.note(result);
+        }
+        let TxState { conn, pending, .. } = &mut *state;
         let conn = conn.as_mut().ok_or_else(ended)?;
         let begin = pending.take();
         let request = match begin {

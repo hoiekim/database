@@ -227,7 +227,7 @@ const DAMAGED_RETRY: Duration = Duration::from_secs(3600);
 /// Ends the name a data file is made under, before it is whole.
 pub const CREATING: &str = "--creating";
 
-pub(crate) fn random_uuid() -> [u8; 16] {
+pub fn random_uuid() -> [u8; 16] {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let filled = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();

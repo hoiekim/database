@@ -435,6 +435,9 @@ pub(crate) struct Cluster {
     /// order has touched: told at each of the shard's votes and
     /// outcomes, for whoever waits for one.
     pub turned: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    /// The optimistic transactions sealed on this server's shards, each
+    /// waiting for its entry of the order.
+    pub sealed: Mutex<crate::session::KeptSealed>,
     /// The shard maps of the sharded databases this server answers
     /// for, as it last read them.
     pub maps: Mutex<HashMap<String, Arc<crate::shards::Sharded>>>,
@@ -496,7 +499,7 @@ impl Drop for Turn<'_> {
 
 impl Cluster {
     pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, settle_after: config.settle_after, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), maps: Mutex::new(HashMap::new()) })
+        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, settle_after: config.settle_after, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), sealed: Mutex::default(), maps: Mutex::new(HashMap::new()) })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
