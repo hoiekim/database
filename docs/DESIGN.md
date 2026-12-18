@@ -1019,6 +1019,91 @@ for. And a server started with `DATABASE_PLAN=off` chooses for nobody,
 which is also how a client of an older protocol version gets the old
 behaviour.
 
+## Counting and grouping a whole table (`fast.rs`)
+
+*In a build with `cluster`.*
+
+The executor reads a row as values: each column a query needs is made
+a `Value`, each expression worked out into another, and a row's group
+found by a key built of them. That is about 1.2 µs a row, which is
+nothing for a page of rows and nearly all the time there is for a query
+that adds up a table. `fast.rs` reads such a query's rows where they
+lie in their pages, and gives `exec::aggregate` the groups with what
+their aggregates came to, in the order the executor would have made
+them. The executor then finishes the query as it finishes any: so
+`having`, the order, the cut and the total have one implementation,
+and so does a group of no rows.
+
+**It takes only what it is sure to read as the executor does.** One
+table with no join and no `each`, read whole or by runs of its primary
+key in key order: the way in the query names, or the one chosen for it
+(`plan.rs`), which is then noted as chosen. A filter, and filters of
+aggregates, made of `and`, `or`, `not`, `is null`, a column of
+booleans, and comparisons of a column of integers, dates, timestamps or
+booleans with a value or a column of its kind, and of floats, with
+`+ - *` and integers among them, which the executor works out in
+floats too. Groups by columns of integers, text, booleans, dates,
+timestamps and uuids. `count`; `sum` and `avg` of such floats and of a
+column of integers; `min` and `max` of those and of a column of dates
+or timestamps. Everything else is the executor's: a text compared, a
+decimal summed, an aggregate over distinct values, a group by a float
+(whose zero and minus zero are one group and two encodings), a part of
+an entry of the order, which notes what it reads as it reads. So is a
+query in a transaction that was told to choose nothing
+(`Options::plan`), which is how the two are compared. And so is any
+*row* that holds, at or before a column the query reads, what the scan
+does not read: a value kept outside its row, a tag the column's type
+does not write, or nothing, in a row written before the column was
+added. The scan then answers `None` in the middle, having done nothing
+that shows, and the executor runs the query from its beginning.
+
+**The same answer, to the last bit.** A sum of floats depends on the
+order they are added in, so the scan adds each group's values in the
+order the rows are read, as the executor does; a sum begins at minus
+zero, the one float any other can be added to and come out itself; a
+sum of integers that overflows is the executor's own error; a
+comparison with nothing on a side is unknown, and `and`, `or` and `not`
+of unknowns are what they are there. `engine/tests/scan.rs` runs
+generated queries both ways and compares every answer and error as
+text.
+
+**A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
+where each remaining row of the cursor's leaf lies in its page, and
+moves to the next leaf, asking the processor for the one after that:
+a leaf is some hundred lines of memory nothing has touched lately, and
+what is asked for a leaf ahead has arrived when it is read. Leaves are
+read past what a thread keeps at hand for its next lookup
+(`Pages::page_once`; `near.rs`), which a reader of every leaf would
+only fill and empty. The walk along a row, from its first column to
+the last the query reads, is made once for the query as a list of
+steps from the table's columns (`Op`): so many integers stepped over,
+floats side by side kept, a text that is part of the key. Each step is
+taken for every row of the leaf before the next step, so a column is
+read in a loop that does nothing else, by what it is known to be, and
+by what a row holds there only where that is something else. Numbers
+of several bytes are read eight bytes at once, with no loop
+(`number`). A row's end is asked once, after the last step: every
+column takes a byte at least, so a walk along more columns than a row
+has ends past it.
+
+**A thousand rows at a time.** What the steps keep goes into a batch:
+a list of floats or integers for each column read, and a list that
+says which rows have nothing there, written only where that is so.
+Each expression of floats is a register filled from those before it by
+one loop over the batch, and what a query writes twice is one register
+(`price * (1 - discount)` in two of its sums). Each condition is a list
+of false, unknown or true, in that order, so that `and` is the least of
+its parts and `or` the greatest. A row's key is the bytes of its group
+columns as one number of sixteen bytes, with their count, and a key
+longer than that is kept by its bytes; the key of the row before is
+looked at first, then the few groups there are, then a table of them.
+The rows a filter does not keep are given the group that is none,
+which every list of what is kept has a place for, so that no loop asks
+of each row whether it is kept. The sums of floats that take every row
+are added up together, row by row: a sum goes on only when its last
+row of the same group has been added, and five sums in five loops wait
+five times.
+
 ## Full-text indexes (`fts.rs`, `text.rs`)
 
 The one index that is not a tree of entries. An entry per word per row

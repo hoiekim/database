@@ -1,10 +1,12 @@
 # A cluster for big data: the design
 
-**Status: phases 0 to 4 built; the rest proposed.** What is built is
-said under "Phases", phase by phase, with what it measured, and is
-described as the code has it in `DESIGN.md` ("A sharded database",
-"Pages in the archive", "Copies of a log"), `OPERATIONS.md` and
-`PROTOCOL.md`. Sections 6 and 7 describe what is not built yet.
+**Status: phases 0 to 4 built, and of phase 5 its fan-out and its
+scan on one core; the rest proposed.** What is built is said under
+"Phases", phase by phase, with what it measured, and is described as
+the code has it in `DESIGN.md` ("A sharded database", "Pages in the
+archive", "Copies of a log", "Counting and grouping a whole table"),
+`OPERATIONS.md` and `PROTOCOL.md`. Section 6 says of each of its parts
+whether it is built; section 7 describes what is not built yet.
 
 ## Goals
 
@@ -813,13 +815,25 @@ key ranges uses every core of one database as well as data split into
 16 databases does. Built here:
 
 - **A specialized scan** for whole-table and key-range scans whose
-  filter, groups and aggregates read plain columns: expressions compiled
-  to typed closures over the row's bytes where they lie, typed
-  accumulators, and group keys made from the columns' bytes. Anything
-  else falls back to today's executor, decided once per query. Every
-  generated query is run both ways and the answers compared, as
-  `engine/tests/planner.rs` compares the way in the server chooses
-  against reading the whole table now.
+  filter, groups and aggregates read plain columns. Built
+  (`engine/src/fast.rs`; `DESIGN.md`, "Counting and grouping a whole
+  table"), and not as first written here: no closure is compiled for
+  an expression and called for a row. A row's columns are walked by
+  steps made once for the query, each step taken for every row of a
+  leaf before the next, and what they keep is worked out a thousand
+  rows at a time: an expression is a register of floats filled by one
+  loop, a condition a list of true, false or unknown, a row's group
+  the bytes of its group columns as one number. A first version that
+  walked each row by itself, column after column, read 10M rows a
+  second; this reads 19 to 20M.
+  Anything else falls back to the executor: decided once for the
+  query, and again for any row that holds what the scan does not
+  read, when the executor runs the query from its beginning. Every
+  generated query is run both ways and the answers compared
+  (`engine/tests/scan.rs`), as `engine/tests/planner.rs` compares the
+  way in the server chooses against reading the whole table. Sums are
+  added in the order the rows are read, so the two agree to the last
+  bit of a float.
 - **A parallel scan inside one shard:** the key range cut at the
   separators of the tree's upper levels into pieces that threads take
   from a queue, all reading one pinned version. The number of threads
@@ -1064,6 +1078,18 @@ CockroachDB's 1,358 on three nodes; a killed server's shards taking
 writes again in 3.5 to 4.6 s under load, with every answered commit.
 Not built: a follower that is lost for good is not replaced, and
 followers are chosen without regard to zones.
+
+**Phase 5, as built so far.** Two of section 6's parts. A query that
+counts or groups over a sharded database reads every shard and
+answers as one database does (section 6's table of merge rules;
+R-O25). And a query that counts or groups reads its rows where they
+lie (R-O26): TPC-H's first query over six million rows at 18.5 to
+20.3M rows a second on one core, where the executor reads 0.7 to
+0.8M, and its sixth at 20.2 to 22.7M against 2.4 to 2.5M
+(`PERFORMANCE.md`, "A query that reads a whole table"). That is G6's
+figure for one core, at its edge. Not built: the scan on every core,
+shards skipped, shards read where they sleep, compressed pages. Not
+shown: TPC-H's other queries, and any of them against DuckDB.
 
 What the first figures say for the phases after:
 

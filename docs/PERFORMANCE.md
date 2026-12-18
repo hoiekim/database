@@ -3362,6 +3362,57 @@ and 40,160 requests a second with one shard, 40,333 and 43,729 with
 two, 39,894 and 40,846 with four, 33,506 and 41,123 with eight. The
 machine, not the number of writers, sets that rate.
 
+### A query that reads a whole table
+
+What phase 5 of `SCALING.md` has built so far of its scans: a query
+that counts or groups reads its rows where they lie (`DESIGN.md`,
+"Counting and grouping a whole table"), in a build with `cluster`. The
+analytics study measured the executor at 0.8M rows a second on TPC-H's
+first query and a scan written by hand for that query and the sixth at
+20 to 22M, and `SCALING.md` asks 20M of one core (G6).
+
+Measured by `what_a_scan_costs` (`engine/tests/scan.rs`), which says
+how to run it: a table of the shape of TPC-H's `lineitem` at scale
+factor 1, six million rows of 138 bytes with numbers drawn as the
+benchmark draws them and floats where it has decimals, in one engine
+with every page in memory; the first and sixth queries by the scan and
+by the executor, one thread, the least time of seven runs for the scan
+and of two for the executor. On the 4-core machine of "Against rqlite"
+(a 2.3 GHz Xeon), the test run three times:
+
+| | The scan | The executor | |
+|---|---:|---:|---:|
+| Q1: every line to a day, by flag and status, four sums, three averages and a count | 18.5, 18.7, 20.3M rows/s (0.295 to 0.324 s) | 0.7 to 0.8M rows/s (7.96 to 8.44 s) | 26× |
+| Q6: one sum under a filter of five comparisons | 20.2, 21.2, 22.7M rows/s (0.264 to 0.297 s) | 2.4 to 2.5M rows/s (2.40 to 2.55 s) | 9× |
+
+Each pair of answers is the same to the last bit, which the test
+checks. So one core reads the first query at the 20M the design asks
+in one run of three and a little under it in the others; the same
+program timed six more times gave 0.288 to 0.320 s, 18.7 to 20.8M.
+Runs on this machine differ by a tenth, as "The run" says. What it
+has not shown is the rest of G6: every core, every server, and TPC-H's
+other queries against DuckDB's answers.
+
+Where a row's 50 ns go, by the count of instructions it takes (560
+for a row of the first query: 55 to find the rows in their leaf, 380
+to walk them and 125 to work the batch out): a row of sixteen columns
+is walked to its eleventh, four integers stepped over, four floats,
+two texts and a date kept. Finding the rows of the table's 829 MB and
+doing nothing with them takes 29 ns a row, and 20 once each leaf is
+asked for a leaf ahead: memory that the scan's own work then waits
+for less. Left undone, each worth a few parts in a hundred: integers
+stepped over two to a word, and reads that do not ask where the page
+ends.
+
+**An idle server.** The scan and the rest of phases 1 to 5 are 1.4 MB
+of code in a cluster's server that `main`'s does not have, and an idle
+server had most of it mapped though it had run little of it: a
+program's code is mapped sixteen pages around each page run. A
+cluster's server now lets go of its code's pages once it has started
+(`OPERATIONS.md`, "Memory"). What an idle one holds, as the benchmark
+counts it (`Pss`), the same day: 2.5 MB on `main`, 3.6 MB on this
+branch before the scan, 3.8 MB with it, 2.1 MB with the pages let go.
+
 ## One user's account list
 
 The mail application asks for a user's accounts on every account list

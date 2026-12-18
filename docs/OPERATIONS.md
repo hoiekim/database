@@ -55,7 +55,7 @@ database create --shards <n> <name>  a database split into n shards (see "A shar
 | `DATABASE_ARCHIVE` | (none) | a directory to keep the log in beyond its checkpoints (see "Restoring to a moment") |
 | `DATABASE_ARCHIVE_DAYS` | `7` | with an archive: how far back it restores to. What is older is removed from it; `0` keeps everything, for ever |
 | `DATABASE_ARCHIVE_SECONDS` | `60` | with an archive: the longest a commit waits before its log file is copied there; `0` leaves it to the ordinary checkpoints |
-| `DATABASE_PLAN` | `on` | `off`: a query that names no way in reads its whole table, where the server would otherwise choose a range for it (see "Checking") |
+| `DATABASE_PLAN` | `on` | `off`: a query that names no way in reads its whole table, where the server would otherwise choose a range for it, and a query that counts or groups reads its rows one at a time (see "Checking") |
 
 It recovers every database in the data directory, then listens. On
 `SIGTERM` or `SIGINT` it stops taking connections, lets requests in
@@ -1375,6 +1375,12 @@ named by its data file's identity as well as by its database's name.
   the two, and for an application that would rather meet a slow
   statement than have its cost depend on which indexes exist. One
   statement can ask the same for itself with `Query::whole()`.
+  In a build with `cluster` it also has every query that counts or
+  groups read its rows as values, one at a time, where the server
+  would read them where they lie (`DESIGN.md`, "Counting and grouping
+  a whole table"): again no answer differs, to the last bit of a
+  float, and what differs is a query over a whole table taking twenty
+  times as long.
 
 ## When the disk fails
 
@@ -1550,6 +1556,13 @@ again until the next one. With the default cache and one database being loaded, 
 the bound is about 56 MB for pages (32 + 4 + 4 + 8 + 8), about 12 MB for
 large requests, 20 to 30 MB that the C library keeps, and a few
 megabytes of code and thread stacks: about 100 MB.
+
+A server of a cluster lets go, once it has started, of what it has
+mapped of its own code (on Linux): starting runs a small part of the
+code once, and the system maps sixteen pages for each one run. What
+runs afterwards comes back as it is run. Idle, such a server then
+holds about 2.1 MB where it held 3.7 MB. It does nothing of the kind
+while a debugger is attached, whose breakpoints are in those pages.
 
 An idle server with nothing cached holds under 4 MB; one built with
 TLS under 5 MB, and 5.3 MB once it serves it; each open connection adds
