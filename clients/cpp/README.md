@@ -8,7 +8,7 @@ later.
 # An application's CMakeLists.txt: from the release's tag,
 include(FetchContent)
 FetchContent_Declare(hoie_database_client
-    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.8.tar.gz
+    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.9.tar.gz
     SOURCE_SUBDIR clients/cpp)
 FetchContent_MakeAvailable(hoie_database_client)
 # or from a checkout of the repository, add_subdirectory(path/to/database/clients/cpp),

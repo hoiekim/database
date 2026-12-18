@@ -1,6 +1,6 @@
 {
   "name": "@hoie/database-wasm",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "A small database with a typed client and no SQL, held in the application's process, built for WebAssembly: one package for every platform Node runs on, and for browsers",
   "keywords": [
     "database",

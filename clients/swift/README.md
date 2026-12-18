@@ -10,7 +10,7 @@ Network framework, and nothing is needed.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/hoiekim/database", from: "0.1.8"),
+    .package(url: "https://github.com/hoiekim/database", from: "0.1.9"),
 ],
 targets: [
     .target(name: "App", dependencies: [
