@@ -754,9 +754,9 @@ public sealed class Client : Db, IAsyncDisposable
                 Transaction only = await BeginLaterAsync(TxnKind.Exclusive, cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    T value = await work(only).ConfigureAwait(false);
+                    T made = await work(only).ConfigureAwait(false);
                     await only.CommitAsync(cancellationToken).ConfigureAwait(false);
-                    return value;
+                    return made;
                 }
                 // By what the transaction was told, not by what the work
                 // throws, which may be an exception of its own making.
