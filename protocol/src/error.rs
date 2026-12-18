@@ -61,6 +61,11 @@ pub enum ErrorCode {
     /// A statement of a batch did not affect as many rows as the batch
     /// said it must. Nothing of the batch took effect.
     Unmet = 24,
+    /// The request was for a row of a sharded database whose key is
+    /// another shard's, by the map the shard it was sent to has. Nothing
+    /// was run: read the map again and send it to the shard that has
+    /// the key.
+    WrongShard = 25,
 }
 
 impl ErrorCode {
@@ -90,6 +95,7 @@ impl ErrorCode {
             22 => Conflict,
             23 => NotPrepared,
             24 => Unmet,
+            25 => WrongShard,
             _ => Internal,
         }
     }

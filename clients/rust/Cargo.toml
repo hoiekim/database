@@ -19,7 +19,7 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 # What an administrator of several servers asks of them: to hold a
 # database, to move one, to have one attached or let go. Off unless
 # asked for.
-cluster = []
+cluster = ["database-protocol/cluster"]
 
 [dependencies]
 database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.6" }

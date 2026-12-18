@@ -10,5 +10,7 @@ pub mod message;
 pub mod query;
 pub mod rights;
 pub mod schema;
+#[cfg(feature = "cluster")]
+pub mod shard;
 pub mod time;
 pub mod value;

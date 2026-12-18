@@ -167,6 +167,9 @@ pub(crate) struct Wire {
     /// Whether the last call ended without its request having left: it
     /// was refused here, before a byte of it was written.
     unsent: bool,
+    /// Whether the server's welcome said the database is a sharded one.
+    #[cfg(feature = "cluster")]
+    sharded: bool,
 }
 
 impl Wire {
@@ -183,6 +186,8 @@ impl Wire {
             sending: Vec::new(),
             receiving: Vec::new(),
             unsent: false,
+            #[cfg(feature = "cluster")]
+            sharded: false,
         };
         let mut hello = Request::Hello {
             version: PROTOCOL_VERSION,
@@ -191,6 +196,12 @@ impl Wire {
             client: config.name.clone(),
         };
         match tokio::time::timeout(config.connect_timeout, conn.call(&mut hello)).await {
+            #[cfg(feature = "cluster")]
+            Ok(Ok(Response::Hello { server, .. })) => {
+                conn.sharded = server.ends_with(database_protocol::message::SHARDED);
+                Ok(conn)
+            }
+            #[cfg(not(feature = "cluster"))]
             Ok(Ok(Response::Hello { .. })) => Ok(conn),
             Ok(Ok(_)) => Err(lost("unexpected answer to the greeting")),
             Ok(Err(e)) => Err(e),
@@ -523,6 +534,16 @@ impl Conn {
         }
     }
 
+    /// `call_batch` for a request that is only lent: whoever sends it
+    /// may send it again elsewhere.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn call_lent(&mut self, request: &mut Request, answers: usize) -> DbResult<Vec<Response>> {
+        match self {
+            Conn::Wire(wire) => wire.call_batch(request, answers).await,
+            Conn::Near(_) => Err(lost("a database in this process is not sharded")),
+        }
+    }
+
     /// Sends a batch and gives the answer of each of its `statements`.
     pub(crate) async fn call_batch(&mut self, mut request: Request, statements: usize) -> DbResult<Vec<Response>> {
         match self {
@@ -596,6 +617,12 @@ pub(crate) struct Pool {
     /// How often transactions have lately conflicted on their first run:
     /// see `Pool::contended`.
     conflicts: AtomicU32,
+    /// Whether a server has said the database is a sharded one, and
+    /// what the client then keeps of it (`shards.rs`).
+    #[cfg(feature = "cluster")]
+    sharded: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "cluster")]
+    shards: tokio::sync::OnceCell<Arc<crate::shards::Shards>>,
     /// Counts the transactions begun while conflicts were the rule: see
     /// `Pool::first_run`.
     begun_contended: AtomicU32,
@@ -619,8 +646,23 @@ impl Pool {
             tls: OnceLock::new(),
             idle: Mutex::new(Vec::new()), permits,
             conflicts: AtomicU32::new(0),
+            #[cfg(feature = "cluster")]
+            sharded: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "cluster")]
+            shards: tokio::sync::OnceCell::new(),
             begun_contended: AtomicU32::new(0),
         }
+    }
+
+    /// What the client keeps of the sharded database this pool is
+    /// connected to, read from the server the first time it is asked
+    /// for: `None` if no server has said that the database is one.
+    #[cfg(feature = "cluster")]
+    pub(crate) async fn shards(self: &Arc<Pool>) -> DbResult<Option<&Arc<crate::shards::Shards>>> {
+        if !self.sharded.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        Ok(Some(self.shards.get_or_try_init(|| async { Ok::<_, DbError>(Arc::new(crate::shards::Shards::read(self).await?)) }).await?))
     }
 
     /// Notes how a transaction's first run beside other writers ended.
@@ -671,6 +713,10 @@ impl Pool {
             return Ok(PooledConn { conn: Some(Conn::Wire(Box::new(conn))), pool: self.clone(), _permit: Some(permit), held: false });
         }
         let conn = Wire::open(&self.config, self.connector()?).await?;
+        #[cfg(feature = "cluster")]
+        if conn.sharded {
+            self.sharded.store(true, Ordering::Relaxed);
+        }
         Ok(PooledConn { conn: Some(Conn::Wire(Box::new(conn))), pool: self.clone(), _permit: Some(permit), held: false })
     }
 
@@ -715,6 +761,10 @@ impl Pool {
     /// Closes the idle connections. Ones in use close when released.
     pub(crate) fn clear(&self) {
         self.idle.lock().unwrap().clear();
+        #[cfg(feature = "cluster")]
+        if let Some(shards) = self.shards.get() {
+            shards.clear();
+        }
     }
 }
 

@@ -854,21 +854,27 @@ async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<(
     assert_eq!(admin.admin().list_databases().await?, ["shop"], "listed once, its shards not");
 
     // Each shard, and the order, is a database with the database's
-    // password, reached through the router as any is.
+    // password, reached through the router as any is. A shard's tables
+    // are the database's, and are not changed on one shard alone.
     for part in ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"] {
         assert!(catalog.read(part).unwrap().is_some(), "{part} has a record");
         let db = Client::connect_url(&url(&router, part)).await?;
-        db.create_table(events()).await?;
-        db.insert(Insert::into("events").set("id", 1)).await?;
-        assert_eq!(ids(&db).await?, BTreeSet::from([1]), "{part}");
+        db.ping().await?;
+        if part != "shop--order" {
+            let refused = db.create_table(events()).await.unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidRequest, "{part}");
+            assert!(refused.message.contains("through the database"), "{}", refused.message);
+            assert_eq!(db.roles().create("reader", "p").await.unwrap_err().code, ErrorCode::InvalidRequest, "{part}");
+            assert!(db.describe().await?.is_empty());
+        }
         let wrong = Client::connect_url(&format!("database://{part}:wrong@{}", router.addr())).await;
         assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{part} with the wrong password");
     }
-    // Its own name is no database to connect to: what answers it comes
-    // later, and until then the refusal says where its data are.
-    let refused = Client::connect_url(&url(&router, "shop")).await.err().expect("refused");
-    assert_eq!(refused.code, ErrorCode::InvalidRequest);
-    assert!(refused.message.contains("\"shop--0\""), "{}", refused.message);
+    // Its own name is answered by whichever server the connection
+    // reaches, to whoever has its password.
+    Client::connect_url(&url(&router, "shop")).await?.ping().await?;
+    let wrong = Client::connect_url(&format!("database://shop:wrong@{}", router.addr())).await;
+    assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
     // No client makes a database of a shard's name.
     assert_eq!(admin.admin().create_database("other--0", PASSWORD).await.unwrap_err().code, ErrorCode::InvalidRequest);
 
@@ -884,3 +890,127 @@ async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<(
     assert!(shard.describe().await?.is_empty(), "a shard made again holds nothing of before");
     Ok(())
 }
+
+fn orders() -> TableDef {
+    TableDef::new("orders")
+        .column(ColumnDef::new("customer", Type::Int))
+        .column(ColumnDef::new("n", Type::Int))
+        .column(ColumnDef::new("item", Type::Int))
+        .column(ColumnDef::new("quantity", Type::Int).default(1))
+        .primary_key(["customer", "n"])
+}
+
+fn items() -> TableDef {
+    TableDef::new("items").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("price", Type::Int)).column(ColumnDef::new("stock", Type::Int).default(100)).primary_key(["id"])
+}
+
+/// The rows of `orders` each shard holds, by the customers they are of.
+async fn customers_by_shard(router: &Router, shards: u32) -> DbResult<Vec<BTreeSet<i64>>> {
+    let mut held = Vec::new();
+    for n in 0..shards {
+        let shard = Client::connect_url(&url(router, &format!("shop--{n}"))).await?;
+        held.push(column::<i64>(&shard.query(Query::table("orders")).await?, "customer").into_iter().collect());
+    }
+    Ok(held)
+}
+
+// A sharded database answers as one database does: its tables are made
+// on every shard, a row is in the shard its key says, a statement that
+// names a key runs there, one that names none runs on every shard, and
+// a write over several shards is made on all of them or on none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+
+    // A table says how it is split, or it is not made.
+    let refused = shop.create_table(orders()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("how it is split"), "{}", refused.message);
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    shop.create_reference_table(items()).await?;
+    assert_eq!(shop.create_sharded_table(orders(), ["customer"]).await.unwrap_err().code, ErrorCode::AlreadyExists);
+    assert_eq!(shop.create_sharded_table(orders(), ["n"]).await.unwrap_err().code, ErrorCode::InvalidRequest, "a key that is not the primary key's first columns");
+    let mut tables: Vec<String> = shop.describe().await?.into_iter().map(|table| table.name).collect();
+    tables.sort();
+    assert_eq!(tables, ["items", "orders"]);
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(shard.describe().await?.len(), 2, "shard {n} has both tables");
+    }
+
+    // A reference table's rows are on every shard.
+    shop.insert(Insert::into("items").columns(["id", "price"]).values([1, 5]).values([2, 7])).await?;
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(column::<i64>(&shard.query(Query::table("items")).await?, "price"), [5, 7], "shard {n}");
+    }
+    // Rows of a table that is split: one at a time, and forty at once,
+    // which fall on every shard. Each is where its key says, and once.
+    for customer in 1..=20i64 {
+        assert_eq!(shop.insert(Insert::into("orders").set("customer", customer).set("n", 1).set("item", 1)).await?.affected(), 1);
+    }
+    let many = (1..=40i64).fold(Insert::into("orders").columns(["customer", "n", "item"]), |insert, customer| insert.values([customer, 2, 2]));
+    assert_eq!(shop.insert(many).await?.affected(), 40);
+    let held = customers_by_shard(&router, 4).await?;
+    assert!(held.iter().all(|customers| customers.len() > 3), "the rows are spread: {held:?}");
+    assert_eq!(held.iter().map(BTreeSet::len).sum::<usize>(), 40, "each customer is in one shard");
+    assert_eq!(held.iter().flatten().copied().collect::<BTreeSet<i64>>(), (1..=40).collect());
+
+    // By the key: one shard answers. By nothing: every shard does.
+    let seven = shop.query(Query::table("orders").range(KeyRange::eq([7])).columns(["n", "item"])).await?;
+    assert_eq!((column::<i64>(&seven, "n"), column::<i64>(&seven, "item")), (vec![1, 2], vec![1, 2]));
+    assert_eq!(shop.query(Query::table("orders")).await?.len(), 60);
+    let first = shop.query(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).await?;
+    assert_eq!(column::<i64>(&first, "customer"), [39, 38, 37], "ordered over every shard, then cut");
+    let read = shop.query(Query::table("items").key([2]).columns(["price"])).await?;
+    assert_eq!(column::<i64>(&read, "price"), [7]);
+
+    // A write that names no key is made on every shard, at once.
+    let dearer = shop.update(Update::table("orders").filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
+    assert_eq!(dearer.affected(), 40);
+    assert_eq!(shop.delete(Delete::from("orders").filter(col("customer").gt(30))).await?.affected(), 10);
+    assert_eq!(shop.query(Query::table("orders")).await?.len(), 50);
+    // A write to a reference table is the same write on every shard.
+    assert_eq!(shop.update(Update::table("items").key([1]).set("price", 6)).await?.affected(), 1);
+    for n in 0..4 {
+        let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
+        assert_eq!(column::<i64>(&shard.query(Query::table("items").key([1])).await?, "price"), [6], "shard {n}");
+    }
+
+    // A batch over several shards takes effect on all of them, or on
+    // none: here its last statement finds no row where it must find one.
+    let moved = Batch::new()
+        .add(Update::table("orders").key([1, 1]).set("quantity", col("quantity") - 1))
+        .expect(1)
+        .add(Update::table("orders").key([2, 1]).set("quantity", col("quantity") + 1))
+        .expect(1)
+        .add(Query::table("items").key([1]).columns(["price"]));
+    let answers = shop.batch(moved.clone()).await?;
+    assert_eq!((answers[0].affected(), answers[1].affected(), column::<i64>(&answers[2], "price")), (1, 1, vec![6]));
+    let quantity = async |customer: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("orders").key([customer, 1])).await?, "quantity")[0]) };
+    assert_eq!((quantity(1).await?, quantity(2).await?), (0, 2));
+    let unmet = moved.add(Update::table("orders").key([999, 1]).set("quantity", 0)).expect(1);
+    let refused = shop.batch(unmet).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Unmet, "{refused}");
+    assert_eq!((quantity(1).await?, quantity(2).await?), (0, 2), "nothing of it took effect");
+    // What had to be affected over every shard is counted over them.
+    let all = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 9)).expect(20);
+    assert_eq!(shop.batch(all).await?[0].affected(), 20);
+    let short = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 8)).expect(21);
+    assert_eq!(shop.batch(short).await.unwrap_err().code, ErrorCode::Unmet);
+    assert_eq!(quantity(1).await?, 9);
+
+    // A row that is another shard's is refused by a shard asked to take it.
+    let wrong = (0..4u32).find(|n| !held[*n as usize].contains(&3)).unwrap();
+    let shard = Client::connect_url(&url(&router, &format!("shop--{wrong}"))).await?;
+    assert_eq!(shard.insert(Insert::into("orders").set("customer", 3).set("n", 9).set("item", 1)).await.unwrap_err().code, ErrorCode::WrongShard);
+    // The order holds nothing once every transaction has its outcome.
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty());
+    Ok(())
+}
+

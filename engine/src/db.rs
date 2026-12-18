@@ -864,9 +864,17 @@ impl Database {
         let role = role.map(|name| crate::catalog::role_in(&snapshot.catalog, name));
         let cost = Cost::default();
         let recent = Recent { store: &self.store };
-        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref() };
+        let ctx = Ctx { pages: &recent, catalog: &snapshot.catalog, now: now_micros(), deadline, tape: None, params, cost: &cost, plan: self.options.plan, role: role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
         let rows = exec::query(&ctx, q, &Scope::default());
         (rows, cost.take())
+    }
+
+    /// What the database keeps of its sharded database's order, as of
+    /// its newest commit: the last entry it ran, and its votes on those
+    /// not yet decided (`aside.rs`).
+    #[cfg(feature = "cluster")]
+    pub fn shard(&self) -> Arc<crate::aside::Shard> {
+        self.latest.lock().unwrap().catalog.shard.clone()
     }
 
     /// Starts a transaction that may write, waiting up to `wait` for the
@@ -884,7 +892,7 @@ impl Database {
         }
         let mut tx = Tx::new(self.writer(false), (*base.catalog).clone(), now_micros());
         tx.plan = self.options.plan;
-        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None })
+        Ok(WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, #[cfg(feature = "cluster")] aside: None })
     }
 
     /// A transaction's view of the pages, told who merges the full-text
@@ -974,7 +982,7 @@ impl Database {
                     self.merges_dropped.fetch_add(1, Ordering::Relaxed);
                     return Ok(true);
                 }
-                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None };
+                let txn = WriteTxn { db: self.clone(), tx: Some(tx), base: base.version, failed: false, savepoints: Vec::new(), guard: Some(guard), pinned: None, #[cfg(feature = "cluster")] aside: None };
                 let _ = txn.commit_start()?;
                 self.write_out()?;
                 self.merges_beside.fetch_add(1, Ordering::Relaxed);
@@ -1005,6 +1013,8 @@ impl Database {
             savepoints: Vec::new(),
             guard: None,
             pinned: Some(pinned),
+            #[cfg(feature = "cluster")]
+            aside: None,
         })
     }
 
@@ -1434,7 +1444,7 @@ impl Database {
         let mut rows_total = 0u64;
         for table in latest.catalog.tables.values() {
             let cost = Cost::default();
-            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None };
+            let ctx = Ctx { pages, catalog: &latest.catalog, now: 0, deadline: None, tape: None, params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
             // The rows, and the large values they name.
             let mut rows = 0u64;
             let mut blob_bytes: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
@@ -1608,7 +1618,7 @@ impl Pages for Recent<'_> {
 
 impl ReadTxn {
     pub fn ctx(&self, deadline: Option<Instant>) -> Ctx<'_> {
-        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref() }
+        Ctx { pages: &*self.db.store, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params: &[], cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None }
     }
 
     /// What its queries have read since this was last asked: see `Read`.
@@ -1625,7 +1635,7 @@ impl ReadTxn {
         // A version's pages never change, so what the thread has read
         // once it may read again from what it kept.
         let recent = Recent { store: &self.db.store };
-        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref() };
+        let ctx = Ctx { pages: &recent, catalog: &self.snapshot.catalog, now: self.now, deadline, tape: None, params, cost: &self.cost, plan: self.plan, role: self.role.as_deref(), #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
         exec::query(&ctx, q, &Scope::default())
     }
 
@@ -1713,6 +1723,9 @@ pub struct WriteTxn {
     guard: Option<WriteGuard>,
     /// For a fork: the version it holds as a reader would.
     pinned: Option<crate::store::Pin>,
+    /// See `WriteTxn::aside`.
+    #[cfg(feature = "cluster")]
+    aside: Option<u64>,
 }
 
 fn aborted() -> Error {
@@ -1734,6 +1747,10 @@ impl WriteTxn {
         let result = f(tx);
         if result.is_err() {
             self.failed = true;
+        }
+        #[cfg(feature = "cluster")]
+        if let Err(Error::Aside(position)) = &result {
+            self.aside = Some(*position);
         }
         result
     }
@@ -1890,6 +1907,13 @@ impl WriteTxn {
         let guard = self.db.lock_writes(wait)?;
         self.db.check_held()?;
         if self.db.latest.lock().unwrap().version != self.base {
+            return Ok(false);
+        }
+        // A fork's writes were held to nothing an entry of the order has
+        // set aside: while any is, a fork is run again, by a writer
+        // that is held to it.
+        #[cfg(feature = "cluster")]
+        if !self.db.latest.lock().unwrap().catalog.shard.votes.is_empty() {
             return Ok(false);
         }
         self.guard = Some(guard);
@@ -2054,6 +2078,52 @@ impl WriteTxn {
     pub fn rollback(self) {}
 }
 
+/// For a shard's part in the entries of its database's order: see
+/// `aside.rs`.
+#[cfg(feature = "cluster")]
+impl WriteTxn {
+    /// Has the transaction note what it reads and writes from here on,
+    /// to run a part of an entry.
+    pub fn watch(&mut self) -> Result<()> {
+        self.tx()?.watch();
+        Ok(())
+    }
+
+    /// What the transaction did since `watch`, as its shard's vote keeps
+    /// it. The transaction is then to be rolled back.
+    pub fn watched(&mut self) -> Result<crate::aside::Vote> {
+        Ok(self.tx()?.watched())
+    }
+
+    /// The position of the entry that set aside what a statement of
+    /// this transaction tried to write, or to read as a part: the
+    /// statement failed for it, and the transaction is to be run again
+    /// once that entry has its outcome.
+    pub fn aside(&self) -> Option<u64> {
+        self.aside
+    }
+
+    /// Has the random ids its statements draw from here on come from
+    /// `seed`, or with `None` from the system: see `Tape::seed`.
+    pub fn seed(&mut self, seed: Option<u64>) -> Result<()> {
+        self.tx()?.tape.seed(seed);
+        Ok(())
+    }
+
+    /// Records the shard's vote on the entry at `position`: see
+    /// `Tx::vote`.
+    pub fn vote(&mut self, position: u64, settled: u64, vote: crate::aside::Vote) -> Result<()> {
+        self.run(None, |tx| tx.vote(position, settled, vote))
+    }
+
+    /// Records the outcome of the entry at `position` and returns the
+    /// shard's vote on it, making the vote's writes if the entry
+    /// committed.
+    pub fn outcome(&mut self, position: u64, commit: bool) -> Result<Arc<crate::aside::Vote>> {
+        self.run(None, |tx| tx.outcome(position, commit))
+    }
+}
+
 impl Drop for WriteTxn {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
@@ -2068,7 +2138,6 @@ impl Drop for WriteTxn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     use crate::catalog::Table;
     use database_protocol::rights::Rights;
@@ -2076,7 +2145,7 @@ mod tests {
     use database_protocol::value::Type;
 
     fn catalog_with_foreign_keys() -> Catalog {
-        let mut catalog = Catalog { tables: BTreeMap::new(), next_table_id: 5, roles: Arc::default() };
+        let mut catalog = Catalog { next_table_id: 5, ..Catalog::default() };
         let add = |catalog: &mut Catalog, id: u32, def: TableDef| {
             let table = Table::create(&def, id, catalog).unwrap();
             catalog.tables.insert(Arc::from(table.name.as_str()), Arc::new(table));

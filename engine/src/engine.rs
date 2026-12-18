@@ -573,11 +573,20 @@ impl Engine {
     /// Creates a shard of a sharded database, or its order: a database
     /// under a name no client can give (`sharded_of`).
     #[cfg(feature = "cluster")]
-    pub fn create_shard(&self, name: &str) -> Result<Arc<Database>> {
-        if sharded_of(name).is_none() {
+    pub fn create_shard(&self, name: &str, shards: u32) -> Result<Arc<Database>> {
+        let Some(number) = sharded_of(name).map(|database| &name[database.len() + SHARD_SEPARATOR.len()..]) else {
             return Err(Error::Db(DbError::invalid(format!("{name:?} is not the name of a shard or an order"))));
+        };
+        let db = self.create_database_unchecked(name)?;
+        // A shard is told which it is, of how many: it then takes the
+        // rows whose key is its own and no other. The order is told
+        // nothing: it is a database like any.
+        if let Ok(number) = number.parse::<u32>() {
+            let mut txn = db.begin_write(std::time::Duration::from_secs(30), false)?;
+            txn.raw()?.set_shard(number, shards.trailing_zeros() as u8);
+            txn.commit()?;
         }
-        self.create_database_unchecked(name)
+        Ok(db)
     }
 
     /// Creates a database under a name clients cannot use.

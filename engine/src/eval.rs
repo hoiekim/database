@@ -43,6 +43,46 @@ pub struct Ctx<'a> {
     /// way it comes to it, must be one the role may read. `None` for the
     /// database's owner and for the engine's own reading.
     pub role: Option<&'a crate::catalog::Role>,
+    /// For a transaction that runs a part of an entry of the order:
+    /// where what it reads and writes is noted (`aside.rs`).
+    #[cfg(feature = "cluster")]
+    pub watch: Option<&'a crate::aside::Watch>,
+    /// For a writer of a shard that has voted on entries not yet
+    /// decided: what those have set aside, which it may not write.
+    #[cfg(feature = "cluster")]
+    pub held: Option<&'a crate::aside::Shard>,
+}
+
+#[cfg(feature = "cluster")]
+impl Ctx<'_> {
+    /// Told what a statement is about to read. For the part of an entry
+    /// of the order, that is noted, and refused if an earlier entry is
+    /// about to write there; for anyone else it is nothing.
+    pub fn reads(&self, span: impl FnOnce() -> crate::aside::Span) -> Result<()> {
+        let Some(watch) = self.watch else { return Ok(()) };
+        let span = span();
+        if let Some(position) = self.held.and_then(|order| order.writes_within(&span)) {
+            return Err(Error::Aside(position));
+        }
+        watch.read.lock().unwrap().push(span);
+        Ok(())
+    }
+
+    /// Told what a statement is about to write: refused if an entry of
+    /// the order has set it aside, and noted for a part of one.
+    pub fn writes(&self, span: impl FnOnce() -> crate::aside::Span) -> Result<()> {
+        if self.watch.is_none() && self.held.is_none() {
+            return Ok(());
+        }
+        let span = span();
+        if let Some(position) = self.held.and_then(|order| order.sets_aside(&span)) {
+            return Err(Error::Aside(position));
+        }
+        if let Some(watch) = self.watch {
+            watch.wrote.lock().unwrap().push(span);
+        }
+        Ok(())
+    }
 }
 
 /// What statements have read since this was last asked: the figures a
@@ -184,6 +224,10 @@ pub struct Tape {
     /// for it only then.
     giving: AtomicBool,
     given: Mutex<VecDeque<Drawn>>,
+    /// For a statement that runs on every shard of a sharded database
+    /// and must draw the same on each: where its random ids come from.
+    #[cfg(feature = "cluster")]
+    seeded: Mutex<Option<crate::vfs::Rng>>,
 }
 
 impl Tape {
@@ -229,10 +273,36 @@ impl Tape {
     pub fn uuid(&self) -> [u8; 16] {
         let uuid = match self.next_given() {
             Some(Drawn::Uuid(uuid)) => uuid,
-            _ => random_uuid(),
+            _ => self.fresh_uuid(),
         };
         self.keep(Drawn::Uuid(uuid));
         uuid
+    }
+
+    #[cfg(not(feature = "cluster"))]
+    fn fresh_uuid(&self) -> [u8; 16] {
+        random_uuid()
+    }
+
+    #[cfg(feature = "cluster")]
+    fn fresh_uuid(&self) -> [u8; 16] {
+        match self.seeded.lock().unwrap().as_mut() {
+            Some(rng) => {
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&rng.next().to_le_bytes());
+                bytes[8..].copy_from_slice(&rng.next().to_le_bytes());
+                as_random_uuid(bytes)
+            }
+            None => random_uuid(),
+        }
+    }
+
+    /// Has the random ids drawn from here on come from `seed`, the same
+    /// ones wherever the same seed is given; or with `None`, from the
+    /// system again.
+    #[cfg(feature = "cluster")]
+    pub fn seed(&self, seed: Option<u64>) {
+        *self.seeded.lock().unwrap() = seed.map(crate::vfs::Rng::new);
     }
 
     /// A counter's next number: the one given, or else what `fresh`
@@ -948,6 +1018,11 @@ fn random_uuid() -> [u8; 16] {
         bytes[..8].copy_from_slice(&rng.next().to_le_bytes());
         bytes[8..].copy_from_slice(&rng.next().to_le_bytes());
     }
+    as_random_uuid(bytes)
+}
+
+/// Sixteen bytes marked as a random UUID is (version 4).
+fn as_random_uuid(mut bytes: [u8; 16]) -> [u8; 16] {
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     bytes
@@ -1672,7 +1747,7 @@ mod tests {
             let frames = [Frame { alias: "throttle", table: &table, row: Some(&row) }];
             let scope = Scope { frames: &frames, excluded: Some(&excluded_values), ..Scope::default() };
             for now in [0, 60_000_000, 160_000_000] {
-                let ctx = Ctx { pages: &p, catalog: &catalog, now, deadline: None, tape: Some(&tape), params: &[], cost: &cost, plan: false, role: None };
+                let ctx = Ctx { pages: &p, catalog: &catalog, now, deadline: None, tape: Some(&tape), params: &[], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
                 for exprs in &statements {
                     let mut assignments = Assignments::new();
                     let shared: Result<Vec<Value>> = exprs.iter().map(|e| assignments.eval(&ctx, &scope, e)).collect();
@@ -1745,7 +1820,7 @@ mod tests {
             col("body").lower(),
         ];
         let (catalog, cost) = (Catalog::default(), Cost::default());
-        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None };
+        let ctx = Ctx { pages: &p, catalog: &catalog, now: 0, deadline: None, tape: None, params: &[Value::Int(5)], cost: &cost, plan: false, role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held: None };
         let names = ["outside".to_string()];
         let values = [Value::Int(1)];
         let outer = Scope { named: Some((&names, &values)), ..Scope::default() };

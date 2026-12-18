@@ -425,6 +425,18 @@ pub(crate) struct Cluster {
     changed: Arc<tokio::sync::Notify>,
     /// The task that writes it, to be waited for when the server stops.
     saying: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// The task that finishes what is left in the orders this server
+    /// has (`order::sweeping`).
+    sweeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// This server's connections to the cluster's other databases.
+    pub peers: crate::order::Peers,
+    /// For each shard this server has that an entry of its database's
+    /// order has touched: told at each of the shard's votes and
+    /// outcomes, for whoever waits for one.
+    pub turned: Mutex<HashMap<String, tokio::sync::watch::Sender<u64>>>,
+    /// The shard maps of the sharded databases this server answers
+    /// for, as it last read them.
+    pub maps: Mutex<HashMap<String, Arc<crate::shards::Sharded>>>,
 }
 
 fn io_error(e: io::Error) -> DbError {
@@ -483,7 +495,7 @@ impl Drop for Turn<'_> {
 
 impl Cluster {
     pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None) })
+        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), maps: Mutex::new(HashMap::new()) })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
@@ -545,8 +557,14 @@ impl Cluster {
         activity
     }
 
+    /// What is told at each vote and each outcome of the shard `name`.
+    pub fn turns_of(&self, name: &str) -> tokio::sync::watch::Sender<u64> {
+        self.turned.lock().unwrap().entry(name.to_string()).or_insert_with(|| tokio::sync::watch::channel(0).0).clone()
+    }
+
     /// A database has gone from this server: its connections are told.
     fn gone(&self, name: &str) {
+        self.turned.lock().unwrap().remove(name);
         if let Some(activity) = self.uses.lock().unwrap().remove(name) {
             activity.gone.send_replace(true);
             self.changed.notify_one();
@@ -559,7 +577,10 @@ impl Cluster {
 /// cluster's record before anything is restored, so that a database is
 /// not woken by whoever does not hold its password: the database's own,
 /// or a role's, which the record holds as the database does.
-pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<()> {
+///
+/// Returns whether the greeting is for a sharded database, which the
+/// password opens: no server has one, and any answers for it.
+pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) -> DbResult<bool> {
     let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
     let (name, role) = match database.split_once(database_protocol::message::ROLE_SEPARATOR) {
         Some((name, role)) => (name, Some(role)),
@@ -569,13 +590,10 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     // here: the greeting is answered as on any server. Nothing is kept
     // or waited for on the word of a peer that has proved nothing.
     if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || state.engine.database(name).is_ok() {
-        return Ok(());
+        return Ok(false);
     }
     let (catalog, known) = (cluster.catalog.clone(), name.to_string());
-    let Some(record) = blocking(move || catalog.read(&known)).await?.map_err(io_error)? else { return Ok(()) };
-    if record.sharded() {
-        return Err(sharded(name));
-    }
+    let Some(record) = blocking(move || catalog.read(&known)).await?.map_err(io_error)? else { return Ok(false) };
     // Before a turn is taken, a record written or anything read from
     // the archive: the password, against what the record holds of it.
     let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));
@@ -586,13 +604,40 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     if !admin && !proved {
         return Err(denied());
     }
-    attach(state, name, true, false).await
+    // A sharded database has no files to take up.
+    if record.sharded() {
+        return Ok(true);
+    }
+    attach(state, name, true, false).await?;
+    Ok(false)
 }
 
-/// What a connection to a sharded database's own name is told, while no
-/// server answers for one: a client reaches it through its shards.
+/// Brings the roles in the record of the sharded database `name` up to
+/// a change every shard has made: a connection's password is checked
+/// against the record, by a server that has none of the database.
+pub(crate) fn note_roles(state: &Arc<State>, name: &str, change: &crate::order::RoleChange) -> DbResult<()> {
+    use crate::order::RoleChange;
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    for _ in 0..64 {
+        let Some(now) = cluster.catalog.read(name).map_err(io_error)?.filter(Record::sharded) else { return Ok(()) };
+        let mut roles = now.roles.clone();
+        match change {
+            RoleChange::Create { name, secret, .. } if !roles.iter().any(|(role, _)| role == name) => roles.push((name.clone(), secret.clone())),
+            RoleChange::Secret { name, secret } => roles.iter_mut().filter(|(role, _)| role == name).for_each(|(_, kept)| *kept = secret.clone()),
+            RoleChange::Drop { name, .. } => roles.retain(|(role, _)| role != name),
+            _ => {}
+        }
+        if roles == now.roles || cluster.catalog.swap(name, now.epoch, &Record { epoch: 0, roles, ..now.clone() }).map_err(io_error)? {
+            return Ok(());
+        }
+    }
+    Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
+}
+
+/// What whoever asks a server to take up a sharded database's own name
+/// is told: it has no files, and each of its shards is taken up alone.
 fn sharded(name: &str) -> DbError {
-    DbError::invalid(format!("{name:?} is a sharded database, reached through its shards ({:?} and on)", database_engine::engine::shard_name(name, 0)))
+    DbError::invalid(format!("{name:?} is a sharded database: it is its shards ({:?} and on), each of which is taken up and let go of alone", database_engine::engine::shard_name(name, 0)))
 }
 
 fn denied() -> DbError {
@@ -935,7 +980,15 @@ pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, sha
                 return Err(DbError::new(ErrorCode::AlreadyExists, format!("{part:?} is taken: a sharded database of this name was not wholly dropped")));
             }
             made.push(part.clone());
-            state.engine.create_shard(part).map_err(|e| e.into_db())?;
+            let db = state.engine.create_shard(part, shards).map_err(|e| e.into_db())?;
+            // The order is a database with two tables (`order.rs`).
+            if *part == order_name(name) {
+                let mut txn = db.begin_write(state.config.lock_wait, false).map_err(|e| e.into_db())?;
+                for def in crate::order::order_tables() {
+                    txn.ddl(&database_protocol::message::Ddl::CreateTable { def, if_not_exists: false }, None).map_err(|e| e.into_db())?;
+                }
+                txn.commit().map_err(|e| e.into_db())?;
+            }
             state.access.lock().unwrap().set(part, password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
         }
         note_local(state)
@@ -1051,6 +1104,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
     cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len()).map_err(io_error)?;
     // From here on, how many it has is said again whenever that changes:
     // by one task, so that what is written last is what is true last.
+    let held = state.clone();
     let (changed, state) = (cluster.changed.clone(), Arc::downgrade(state));
     let saying = tokio::spawn(async move {
         loop {
@@ -1067,6 +1121,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     });
     *cluster.saying.lock().unwrap() = Some(saying);
+    *cluster.sweeping.lock().unwrap() = Some(crate::order::sweeping(&held));
     Ok(())
 }
 
@@ -1084,6 +1139,12 @@ pub(crate) async fn end(state: &Arc<State>) {
     let saying = cluster.saying.lock().unwrap().take();
     if let Some(saying) = saying {
         let _ = saying.await;
+    }
+    // Nor does it carry on with other servers' transactions.
+    let sweeping = cluster.sweeping.lock().unwrap().take();
+    if let Some(sweeping) = sweeping {
+        sweeping.abort();
+        let _ = sweeping.await;
     }
     let (catalog, node) = (cluster.catalog.clone(), cluster.node.clone());
     let _ = blocking(move || catalog.unregister(&node)).await;

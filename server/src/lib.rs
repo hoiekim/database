@@ -11,7 +11,11 @@ mod access;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 #[cfg(feature = "cluster")]
+mod order;
+#[cfg(feature = "cluster")]
 pub mod route;
+#[cfg(feature = "cluster")]
+mod shards;
 #[cfg(feature = "objects")]
 pub mod objects;
 mod embedded;

@@ -10,6 +10,11 @@ keywords = ["database", "protocol"]
 categories = ["database"]
 include = ["/src", "/LICENSE"]
 
+# What a sharded database is asked, and what the servers of a cluster ask
+# one another: only a build with `cluster` reads or writes them.
+[features]
+cluster = []
+
 [dependencies]
 serde_core.workspace = true
 serde_json.workspace = true

@@ -37,6 +37,8 @@ mod connector;
 pub use connector::authorities;
 mod local;
 mod row;
+#[cfg(feature = "cluster")]
+mod shards;
 mod tls;
 
 pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, RoleRights, Roles, Statement, Transaction};

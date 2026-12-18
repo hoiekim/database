@@ -163,7 +163,7 @@ async fn opening(stream: &mut TcpStream) -> io::Result<Opening> {
 /// one that has the fewest; one that was given to a server in `not`
 /// (it did not answer) and has not been taken up there is given to
 /// another.
-fn placed(catalog: &Catalog, name: &str, not: &[String], recent: &Recent) -> io::Result<Option<String>> {
+pub(crate) fn placed(catalog: &Catalog, name: &str, not: &[String], recent: &Recent) -> io::Result<Option<String>> {
     for _ in 0..16 {
         let Some(now) = catalog.read(name)? else { return Ok(None) };
         // A sharded database is given to no server: any answers for it.
@@ -200,7 +200,7 @@ fn placed(catalog: &Catalog, name: &str, not: &[String], recent: &Recent) -> io:
 /// server says how many databases it has once it has them, and several
 /// placed in a row would otherwise all go to the one that had fewest.
 #[derive(Default)]
-struct Recent(std::sync::Mutex<Vec<(std::time::Instant, String)>>);
+pub(crate) struct Recent(std::sync::Mutex<Vec<(std::time::Instant, String)>>);
 
 impl Recent {
     /// How long a placement is counted for: longer than a server takes

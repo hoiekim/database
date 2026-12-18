@@ -1,5 +1,7 @@
 //! The storage engine.
 
+#[cfg(feature = "cluster")]
+pub mod aside;
 pub mod archive;
 pub mod blob;
 pub mod btree;

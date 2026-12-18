@@ -1275,6 +1275,13 @@ impl Writer {
         writer
     }
 
+    /// Whether this writes beside the database's one writer, and has not
+    /// become it: see `fork`.
+    #[cfg(feature = "cluster")]
+    pub fn is_fork(&self) -> bool {
+        self.fork
+    }
+
     /// Makes a fork the database's writer. The caller holds every other
     /// writer off, and none has committed since the fork began.
     pub fn attach(&mut self) {

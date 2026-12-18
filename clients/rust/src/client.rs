@@ -407,6 +407,38 @@ impl Client {
         ok(self.call(Request::Ping).await?)
     }
 
+    /// In a sharded database: creates a table whose rows are split
+    /// between the shards by `key`, the first columns of its primary
+    /// key. Rows that agree on it are in one shard, and a statement
+    /// that names it runs on that shard alone.
+    #[cfg(feature = "cluster")]
+    pub async fn create_sharded_table<S: AsRef<str>>(&self, def: TableDef, key: impl IntoIterator<Item = S>) -> DbResult<()> {
+        let key: Vec<String> = key.into_iter().map(|column| column.as_ref().to_string()).collect();
+        if key.is_empty() || !def.primary_key.starts_with(&key) {
+            return Err(DbError::invalid(format!("the shard key of table {:?} is the first columns of its primary key {:?}: not {key:?}", def.name, def.primary_key)));
+        }
+        ok(self.call(Request::Shard(database_protocol::message::Shard::CreateTable { def, key: key.len() as u32, if_not_exists: false })).await?)
+    }
+
+    /// In a sharded database: creates a reference table, copied whole
+    /// into every shard. For small tables read beside the others and
+    /// seldom written: every statement finds it on its own shard, and a
+    /// write to it is made on all of them at once.
+    #[cfg(feature = "cluster")]
+    pub async fn create_reference_table(&self, def: TableDef) -> DbResult<()> {
+        ok(self.call(Request::Shard(database_protocol::message::Shard::CreateTable { def, key: 0, if_not_exists: false })).await?)
+    }
+
+    /// Sends a request that is answered in `answers` parts, and gives
+    /// them: what a server of a cluster asks another on behalf of a
+    /// connection of its own, whose every answer it passes on.
+    #[cfg(feature = "cluster")]
+    #[doc(hidden)]
+    pub async fn answers(&self, request: Request, answers: usize) -> DbResult<Vec<Response>> {
+        let mut conn = self.pool.acquire().await?;
+        conn.conn().call_batch(request, answers).await
+    }
+
     /// Closes idle connections. The client can still be used and will
     /// reconnect.
     pub fn close(&self) {
@@ -559,8 +591,14 @@ impl Client {
         if statements == 0 {
             return Ok(Vec::new());
         }
+        let request = Request::Batch(batch.items);
+        #[cfg(feature = "cluster")]
+        let request = match self.on_its_shard(Box::new(request), statements).await {
+            Ok(answers) => return answers?.into_iter().map(rows).collect(),
+            Err(request) => *request,
+        };
         let mut conn = self.pool.acquire().await?;
-        let answers = conn.conn().call_batch(Request::Batch(batch.items), statements).await?;
+        let answers = conn.conn().call_batch(request, statements).await?;
         answers.into_iter().map(rows).collect()
     }
 
@@ -725,8 +763,46 @@ impl Db for Client {
             },
             None => request,
         };
+        #[cfg(feature = "cluster")]
+        let request = match self.on_its_shard(request, 1).await {
+            Ok(answer) => return answer.map(|mut answers| answers.pop().expect("one answer was asked for")),
+            Err(request) => request,
+        };
         let mut conn = self.pool.acquire().await?;
         conn.conn().call_boxed(request).await
+    }
+}
+
+#[cfg(feature = "cluster")]
+impl Client {
+    /// Sends a statement or a batch of a sharded database straight to
+    /// the shard that holds every row it names, and gives its `answers`
+    /// answers. Gives the request back where there is no such shard, or
+    /// the database is not sharded: it then goes to the database itself.
+    async fn on_its_shard(&self, mut request: Box<Request>, answers: usize) -> Result<DbResult<Vec<Response>>, Box<Request>> {
+        if !matches!(*request, Request::Query(_) | Request::Insert(_) | Request::Update(_) | Request::Delete(_) | Request::Prepared { .. } | Request::Batch(_)) {
+            return Err(request);
+        }
+        let shards = match self.pool.shards().await {
+            Ok(Some(shards)) => shards,
+            Ok(None) => return Err(request),
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(shard) = shards.shard_for(&request) else { return Err(request) };
+        let mut conn = match shards.pool(&self.pool, shard).acquire().await {
+            Ok(conn) => conn,
+            Err(e) => return Ok(Err(e)),
+        };
+        match conn.conn().call_lent(&mut request, answers).await {
+            // The map this client keeps is old: it is read again, and
+            // the request, which the shard did not run, goes the long
+            // way this once.
+            Err(e) if e.code == ErrorCode::WrongShard => match shards.read_again(&self.pool).await {
+                Ok(()) => Err(request),
+                Err(e) => Ok(Err(e)),
+            },
+            answer => Ok(answer),
+        }
     }
 }
 

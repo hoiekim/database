@@ -1,0 +1,732 @@
+//! Transactions across the shards of a sharded database: what a server
+//! that answers for the database asks of its shards, and how they come
+//! to one outcome (`docs/SCALING.md`, section 5).
+//!
+//! **The order** of a sharded database `shop` is the database
+//! `shop--order`: a database like any other, on one server of the
+//! cluster. A transaction that touches several shards is first a row of
+//! its table `entries`, whose number is the entry's **position**; the
+//! rows of `ran` say which shards the entry touches and, for each, the
+//! entry before it that touched the same shard.
+//!
+//! **Each shard runs its part at the entry's place** and answers its
+//! **vote** (`Shard::Run`). The part's writes are not made then: they
+//! are kept in the shard's log with the vote, and the rows the part
+//! touched are set aside (`database_engine::aside`). When every shard
+//! of the entry has voted, the outcome is what the votes say, and each
+//! shard is told it (`Shard::Decide`): it makes the writes, or lets
+//! them go.
+//!
+//! **Whoever carries the entry to the shards decides nothing.** A vote
+//! is in its shard's log before it is answered, and the outcome is the
+//! same function of the votes whoever works it out. So a server that
+//! dies between an entry's commit in the order and its last outcome
+//! leaves nothing undone that another cannot finish: the server that
+//! has the order carries on with every entry that is still in it after
+//! a while (`sweep`), and so does whoever brings a later entry to a
+//! shard that has not run an earlier one (`Word::Behind`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use database_client::{Client, Config};
+use database_engine::engine::{order_name, shard_name};
+use database_protocol::codec::{Reader, Writer};
+use database_protocol::error::{DbError, DbResult, ErrorCode};
+use database_protocol::expr::{coalesce, col, scalar, val};
+use database_protocol::message::{decode_request, decode_response, encode_request, encode_response, BatchItem, Ddl, Request, Response, RowSet, Shard};
+use database_protocol::rights::Rights;
+use database_protocol::query::{Bound, Delete, Insert, KeyRange, Query};
+use database_protocol::schema::{ColumnDef, IndexDef, TableDef};
+use database_protocol::value::{Type, Value};
+
+use crate::State;
+
+/// One statement of a part.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Step {
+    /// Which statement of the transaction it is, counted from 0 over
+    /// every part: a statement that runs on several shards has one
+    /// number on all of them.
+    pub n: u32,
+    /// A query, an insert, an update or a delete; with values for its
+    /// parameters, as a `Request::Prepared` that holds the statement.
+    pub statement: Request,
+    /// How many rows it must affect for the entry to commit.
+    pub expect: Option<u64>,
+    /// The statement runs on every shard, and `expect` is of the rows
+    /// they affect together: whoever has every vote checks it, and the
+    /// shard only says how many it affected.
+    pub summed: bool,
+    /// The statement writes a reference table, and must do the same on
+    /// every shard: the random ids it draws come from the entry, the
+    /// same ones on each.
+    pub seeded: bool,
+}
+
+/// What an entry of the order asks of one shard.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Part {
+    /// Statements, run in order as one transaction.
+    Statements(Vec<Step>),
+    /// A change to the tables. `key` is the shard key of a table that
+    /// is made: how many leading columns of its primary key, 0 for a
+    /// reference table. The shard is at version `map` of the database's
+    /// shard map once the change is made.
+    Tables { ddl: Ddl, key: Option<u32>, map: u64 },
+    /// A change to the roles.
+    Roles(RoleChange),
+}
+
+/// A change to a database's roles, as each shard makes it. A password
+/// is here as the database stores it, never as it was given: an entry
+/// stays in the order's log and its archive.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RoleChange {
+    Create { name: String, secret: Vec<u8>, if_not_exists: bool },
+    Drop { name: String, if_exists: bool },
+    Secret { name: String, secret: Vec<u8> },
+    Grant { role: String, table: Option<String>, rights: Rights },
+    Revoke { role: String, table: Option<String>, rights: Rights },
+}
+
+fn malformed(what: &str) -> DbError {
+    DbError::invalid(format!("malformed message between servers: {what}"))
+}
+
+impl Part {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            Part::Statements(steps) => {
+                w.u8(1);
+                w.varint(steps.len() as u64);
+                for step in steps {
+                    w.varint(u64::from(step.n));
+                    w.bytes(&encode_request(&step.statement, 0));
+                    match step.expect {
+                        Some(rows) => {
+                            w.u8(1);
+                            w.varint(rows);
+                        }
+                        None => w.u8(0),
+                    }
+                    w.u8(u8::from(step.summed) | u8::from(step.seeded) << 1);
+                }
+            }
+            Part::Tables { ddl, key, map } => {
+                w.u8(2);
+                w.bytes(&encode_request(&Request::Ddl(ddl.clone()), 0));
+                match key {
+                    Some(key) => {
+                        w.u8(1);
+                        w.varint(u64::from(*key));
+                    }
+                    None => w.u8(0),
+                }
+                w.varint(*map);
+            }
+            Part::Roles(change) => {
+                w.u8(3);
+                match change {
+                    RoleChange::Create { name, secret, if_not_exists } => {
+                        w.u8(1);
+                        w.str(name);
+                        w.bytes(secret);
+                        w.bool(*if_not_exists);
+                    }
+                    RoleChange::Drop { name, if_exists } => {
+                        w.u8(2);
+                        w.str(name);
+                        w.bool(*if_exists);
+                    }
+                    RoleChange::Secret { name, secret } => {
+                        w.u8(3);
+                        w.str(name);
+                        w.bytes(secret);
+                    }
+                    RoleChange::Grant { role, table, rights } | RoleChange::Revoke { role, table, rights } => {
+                        w.u8(if matches!(change, RoleChange::Grant { .. }) { 4 } else { 5 });
+                        w.str(role);
+                        match table {
+                            Some(table) => {
+                                w.u8(1);
+                                w.str(table);
+                            }
+                            None => w.u8(0),
+                        }
+                        w.u8(rights.bits());
+                    }
+                }
+            }
+        }
+        w.buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> DbResult<Part> {
+        let mut r = Reader::new(bytes);
+        let part = match r.u8()? {
+            1 => {
+                let mut steps = Vec::new();
+                for _ in 0..r.count()? {
+                    let n = u32::try_from(r.varint()?).map_err(|_| malformed("a statement's number"))?;
+                    let statement = decode_request(r.bytes()?)?.0;
+                    let expect = if r.bool()? { Some(r.varint()?) } else { None };
+                    let flags = r.u8()?;
+                    steps.push(Step { n, statement, expect, summed: flags & 1 != 0, seeded: flags & 2 != 0 });
+                }
+                Part::Statements(steps)
+            }
+            2 => {
+                let Request::Ddl(ddl) = decode_request(r.bytes()?)?.0 else { return Err(malformed("a change to the tables that is none")) };
+                let key = if r.bool()? { Some(u32::try_from(r.varint()?).map_err(|_| malformed("a shard key of too many columns"))?) } else { None };
+                Part::Tables { ddl, key, map: r.varint()? }
+            }
+            3 => Part::Roles(match r.u8()? {
+                1 => RoleChange::Create { name: r.str()?, secret: r.bytes()?.to_vec(), if_not_exists: r.bool()? },
+                2 => RoleChange::Drop { name: r.str()?, if_exists: r.bool()? },
+                3 => RoleChange::Secret { name: r.str()?, secret: r.bytes()?.to_vec() },
+                tag @ (4 | 5) => {
+                    let role = r.str()?;
+                    let table = if r.bool()? { Some(r.str()?) } else { None };
+                    let rights = Rights::from_bits(r.u8()?)?;
+                    if tag == 4 {
+                        RoleChange::Grant { role, table, rights }
+                    } else {
+                        RoleChange::Revoke { role, table, rights }
+                    }
+                }
+                _ => return Err(malformed("an unknown change to the roles")),
+            }),
+            _ => return Err(malformed("an unknown kind of part")),
+        };
+        r.finish()?;
+        Ok(part)
+    }
+
+    /// Whether the part changes what every statement rests on: the
+    /// tables or the roles. It then runs with nothing else in flight.
+    pub fn changes_all(&self) -> bool {
+        !matches!(self, Part::Statements(_))
+    }
+}
+
+/// What a shard answers when it is asked to run its part of an entry.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Word {
+    /// Its vote is no: this statement of its part failed, so.
+    No { step: u32, error: DbError },
+    /// Its vote is yes, and its statements answered this.
+    Yes(Vec<Vec<Response>>),
+    /// The entry has its outcome here already.
+    Committed,
+    Aborted,
+    /// The entry had its outcome here, and on every shard it touched:
+    /// which, this shard has since let go of.
+    Settled,
+    /// It has not run the entry before this one that touched it: the
+    /// last it ran is at this position.
+    Behind(u64),
+}
+
+impl Word {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        match self {
+            Word::No { step, error } => {
+                w.u8(0);
+                w.varint(u64::from(*step));
+                w.bytes(&encode_response(&Response::Error(error.clone())));
+            }
+            Word::Yes(answers) => {
+                w.u8(1);
+                w.varint(answers.len() as u64);
+                for answer in answers {
+                    w.varint(answer.len() as u64);
+                    for response in answer {
+                        w.bytes(&encode_response(response));
+                    }
+                }
+            }
+            Word::Committed => w.u8(2),
+            Word::Aborted => w.u8(3),
+            Word::Settled => w.u8(5),
+            Word::Behind(ran) => {
+                w.u8(4);
+                w.varint(*ran);
+            }
+        }
+        w.buf
+    }
+
+    pub fn decode(bytes: &[u8]) -> DbResult<Word> {
+        let mut r = Reader::new(bytes);
+        let word = match r.u8()? {
+            0 => {
+                let step = u32::try_from(r.varint()?).map_err(|_| malformed("a statement's number"))?;
+                let Response::Error(error) = decode_response(r.bytes()?)? else { return Err(malformed("a refusal that is none")) };
+                Word::No { step, error }
+            }
+            1 => {
+                let mut answers = Vec::new();
+                for _ in 0..r.count()? {
+                    let mut answer = Vec::new();
+                    for _ in 0..r.count()? {
+                        answer.push(decode_response(r.bytes()?)?);
+                    }
+                    answers.push(answer);
+                }
+                Word::Yes(answers)
+            }
+            2 => Word::Committed,
+            3 => Word::Aborted,
+            4 => Word::Behind(r.varint()?),
+            5 => Word::Settled,
+            _ => return Err(malformed("an unknown answer to an entry")),
+        };
+        r.finish()?;
+        Ok(word)
+    }
+}
+
+/// The tables of an order: `entries`, a row for each transaction across
+/// shards that some shard may not have the outcome of; and `ran`, a row
+/// for each shard an entry touches, with the entry before it that
+/// touched the shard.
+pub(crate) fn order_tables() -> [TableDef; 2] {
+    [
+        TableDef::new("entries")
+            .column(ColumnDef::new("position", Type::Int).auto_increment())
+            .column(ColumnDef::new("at", Type::Timestamp).default_now())
+            .column(ColumnDef::new("role", Type::Text))
+            .column(ColumnDef::new("body", Type::Bytes))
+            .primary_key(["position"]),
+        TableDef::new("ran")
+            .column(ColumnDef::new("shard", Type::Int))
+            .column(ColumnDef::new("position", Type::Int))
+            .column(ColumnDef::new("prev", Type::Int))
+            .primary_key(["shard", "position"])
+            .index(IndexDef::new("ran_position").on(["position"])),
+    ]
+}
+
+/// The connections of this server to the databases of its cluster,
+/// wherever they are: one client for each, as the administrator.
+#[derive(Default)]
+pub(crate) struct Peers {
+    clients: Mutex<HashMap<String, (String, Client)>>,
+    recent: crate::route::Recent,
+}
+
+/// How many times a request to a database of the cluster is sent again
+/// when the database was not where it was looked for, or its server did
+/// not answer: it is looked up again each time.
+const ASKS: usize = 5;
+
+impl Peers {
+    /// A client of `name` at the server that has it, which is given it
+    /// if none has.
+    async fn client(&self, state: &Arc<State>, name: &str) -> DbResult<Client> {
+        if let Some((_, client)) = self.clients.lock().unwrap().get(name) {
+            return Ok(client.clone());
+        }
+        let cluster = state.cluster.as_ref().expect("a server in a cluster");
+        let (catalog, wanted, work) = (cluster.catalog.clone(), name.to_string(), state.clone());
+        let node = tokio::task::spawn_blocking(move || crate::route::placed(&catalog, &wanted, &[], &work.cluster.as_ref().unwrap().peers.recent))
+            .await
+            .map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?
+            .ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("no server of the cluster can take {name:?} now")))?;
+        let (host, port) = node.rsplit_once(':').and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?))).ok_or_else(|| DbError::new(ErrorCode::Internal, format!("a server of the cluster gave {node:?} as its address")))?;
+        let mut config = Config::new(host, port, name, &state.config.admin_password);
+        config.name = format!("server {}", cluster.node);
+        config.connect_timeout = Duration::from_secs(3);
+        #[cfg(feature = "tls")]
+        if let Some(tls) = &state.config.tls {
+            config.tls = Some(database_client::Tls::certificate(&tls.certificate));
+        }
+        let client = Client::lazy(config);
+        let mut clients = self.clients.lock().unwrap();
+        let (_, client) = clients.entry(name.to_string()).or_insert((node, client));
+        Ok(client.clone())
+    }
+
+    fn forget(&self, name: &str) {
+        if let Some((_, client)) = self.clients.lock().unwrap().remove(name) {
+            client.close();
+        }
+    }
+
+    /// Asks a database of the cluster, as the administrator, and gives
+    /// its `answers` answers. A request that the database's server
+    /// refused because the database is not there, or that never reached
+    /// one, is sent again to wherever the catalog now says it is.
+    pub async fn ask(&self, state: &Arc<State>, name: &str, request: &Request, answers: usize) -> DbResult<Vec<Response>> {
+        let mut last = None;
+        for attempt in 0..ASKS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            }
+            let client = self.client(state, name).await?;
+            match client.answers(request.clone(), answers).await {
+                // Not there: `Unavailable` is said before anything is
+                // run. A connection that broke may have carried the
+                // request: every request sent this way may be run twice.
+                Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
+                    self.forget(name);
+                    last = Some(e);
+                }
+                other => return other,
+            }
+        }
+        Err(last.expect("it was asked at least once"))
+    }
+}
+
+fn rows_of(response: &Response) -> DbResult<&RowSet> {
+    match response {
+        Response::Rows { set, .. } => Ok(set),
+        other => Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?} where rows were expected"))),
+    }
+}
+
+fn int(value: Option<&Value>) -> DbResult<i64> {
+    match value {
+        Some(Value::Int(n)) => Ok(*n),
+        Some(Value::Timestamp(t)) => Ok(*t),
+        Some(Value::Null) | None => Ok(0),
+        Some(other) => Err(DbError::new(ErrorCode::Internal, format!("the order holds {other:?} where a number was expected"))),
+    }
+}
+
+/// An entry as whoever carries it to its shards holds it.
+pub(crate) struct Entry {
+    pub position: u64,
+    /// What `now()` reads on every shard as it runs its part.
+    pub time: i64,
+    /// The role its statements run as; empty for the database's owner.
+    pub role: String,
+    /// Every entry up to here has its outcome on every shard it touched.
+    pub settled: u64,
+    /// Each shard it touches: its number, the position of the entry
+    /// before this one that touched it, and its part.
+    pub parts: Vec<(u32, u64, Vec<u8>)>,
+}
+
+fn encode_body(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.varint(parts.len() as u64);
+    for (shard, part) in parts {
+        w.u32(*shard);
+        w.bytes(part);
+    }
+    w.buf
+}
+
+fn decode_body(bytes: &[u8]) -> DbResult<Vec<(u32, Vec<u8>)>> {
+    let mut r = Reader::new(bytes);
+    let mut parts = Vec::new();
+    for _ in 0..r.count()? {
+        parts.push((r.u32()?, r.bytes()?.to_vec()));
+    }
+    r.finish()?;
+    Ok(parts)
+}
+
+/// The oldest entry still in the order, as a query in a batch on it.
+fn oldest() -> Query {
+    Query::table("entries").limit(1).columns(["position"])
+}
+
+/// Gives a transaction across shards its place in the order of
+/// `database`: one commit of the order, which holds the entry and, for
+/// each shard, which entry it follows there.
+async fn append(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Vec<u8>)>) -> DbResult<Entry> {
+    let newest = || scalar(Query::table("entries").reverse().limit(1).columns(["position"]));
+    let mut items = vec![BatchItem { statement: Request::Insert(Insert::into("entries").set("role", role).set("body", Value::Bytes(encode_body(&parts))).returning(["position", "at"])), expect: Some(1) }];
+    for (shard, _) in &parts {
+        let before = scalar(Query::table("ran").range(KeyRange::eq([i64::from(*shard)])).reverse().limit(1).columns(["position"]));
+        items.push(BatchItem { statement: Request::Insert(Insert::into("ran").set("shard", i64::from(*shard)).set("position", newest()).set("prev", coalesce([before, val(0)])).returning(["prev"])), expect: Some(1) });
+    }
+    items.push(BatchItem { statement: Request::Query(oldest()), expect: None });
+    let answers = items.len();
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let answered = cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
+    let first = rows_of(&answered[0])?.rows.first().ok_or_else(|| DbError::new(ErrorCode::Internal, "the order gave an entry no position"))?;
+    let (position, time) = (int(first.first())? as u64, int(first.get(1))?);
+    let mut entry = Entry { position, time, role: role.to_string(), settled: 0, parts: Vec::new() };
+    for (n, (shard, part)) in parts.into_iter().enumerate() {
+        let prev = int(rows_of(&answered[n + 1])?.rows.first().and_then(|row| row.first()))? as u64;
+        entry.parts.push((shard, prev, part));
+    }
+    let oldest = int(rows_of(&answered[answers - 1])?.rows.first().and_then(|row| row.first()))? as u64;
+    entry.settled = oldest.min(position).saturating_sub(1);
+    Ok(entry)
+}
+
+/// Reads the entry at `position` from the order of `database`, if it is
+/// still there: one that is not has its outcome on every shard.
+async fn read(state: &Arc<State>, database: &str, position: u64) -> DbResult<Option<Entry>> {
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let p = position as i64;
+    let items = vec![
+        BatchItem { statement: Request::Query(Query::table("entries").key([p]).columns(["at", "role", "body"])), expect: None },
+        BatchItem { statement: Request::Query(Query::table("ran").index("ran_position", KeyRange::eq([p])).columns(["shard", "prev"])), expect: None },
+        BatchItem { statement: Request::Query(oldest()), expect: None },
+    ];
+    let answered = cluster.peers.ask(state, &order_name(database), &Request::Batch(items), 3).await?;
+    let Some(row) = rows_of(&answered[0])?.rows.first() else { return Ok(None) };
+    let (time, role) = (int(row.first())?, match row.get(1) {
+        Some(Value::Text(role)) => role.clone(),
+        _ => String::new(),
+    });
+    let Some(Value::Bytes(body)) = row.get(2) else { return Err(DbError::new(ErrorCode::Internal, "an entry of the order has no body")) };
+    let prevs: HashMap<u32, u64> = rows_of(&answered[1])?.rows.iter().map(|row| Ok((int(row.first())? as u32, int(row.get(1))? as u64))).collect::<DbResult<_>>()?;
+    let oldest = int(rows_of(&answered[2])?.rows.first().and_then(|row| row.first()))? as u64;
+    let parts = decode_body(body)?.into_iter().map(|(shard, part)| (shard, prevs.get(&shard).copied().unwrap_or(0), part)).collect();
+    Ok(Some(Entry { position, time, role, settled: oldest.min(position).saturating_sub(1), parts }))
+}
+
+/// What `settle` returns: boxed, since it calls itself.
+type Settling<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = DbResult<Option<(bool, Vec<Word>)>>> + Send + 'a>>;
+
+/// Carries an entry to each of its shards, tells each the outcome their
+/// votes come to, and takes the entry out of the order. Returns whether
+/// the entry committed and what each shard answered, in the order of
+/// the entry's parts; or nothing, if the entry had its outcome on every
+/// shard long since. Whatever of this was done before is done again to
+/// no effect: a shard that has voted gives its vote again, and one that
+/// has the outcome says so.
+///
+/// Boxed: an entry that finds a shard behind first settles the entries
+/// that shard has missed, each by this same way.
+pub(crate) fn settle<'a>(state: &'a Arc<State>, database: &'a str, entry: &'a Entry) -> Settling<'a> {
+    Box::pin(async move {
+        let cluster = state.cluster.as_ref().expect("a server in a cluster");
+        let mut asked = tokio::task::JoinSet::new();
+        for (n, (shard, prev, part)) in entry.parts.iter().enumerate() {
+            let (state, database, name) = (state.clone(), database.to_string(), shard_name(database, *shard));
+            let run = Request::Shard(Shard::Run { position: entry.position, prev: *prev, settled: entry.settled, time: entry.time, role: entry.role.clone(), part: part.clone() });
+            let (shard, prev) = (*shard, *prev);
+            asked.spawn(async move {
+                let cluster = state.cluster.as_ref().expect("a server in a cluster");
+                loop {
+                    let word = match cluster.peers.ask(&state, &name, &run, 1).await?.pop() {
+                        Some(Response::Chunk(word)) => Word::decode(&word)?,
+                        other => return Err(DbError::new(ErrorCode::Internal, format!("shard {name:?} answered {other:?} to an entry of the order"))),
+                    };
+                    let Word::Behind(ran) = word else { return Ok((n, word)) };
+                    // The shard missed entries: each is carried to it,
+                    // in order, before this one is asked for again.
+                    let missed = Query::table("ran").range(KeyRange::within([i64::from(shard)], Bound::excluded([ran as i64]), Bound::included([prev as i64]))).columns(["position"]);
+                    let missed = match cluster.peers.ask(&state, &order_name(&database), &Request::Query(missed), 1).await?.pop() {
+                        Some(Response::Rows { set, .. }) => set.rows,
+                        other => return Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?}"))),
+                    };
+                    for row in missed {
+                        let position = int(row.first())? as u64;
+                        if let Some(earlier) = read(&state, &database, position).await? {
+                            settle(&state, &database, &earlier).await?;
+                        }
+                    }
+                }
+            });
+        }
+        let mut words: Vec<Option<Word>> = entry.parts.iter().map(|_| None).collect();
+        while let Some(joined) = asked.join_next().await {
+            let (n, word) = joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
+            words[n] = Some(word);
+        }
+        let words: Vec<Word> = words.into_iter().map(|word| word.expect("every shard was asked")).collect();
+        // A shard lets go of an outcome only once every shard has it:
+        // there is nothing left to tell anyone.
+        let settled = words.contains(&Word::Settled);
+        // The outcome some shard already has is the entry's. Otherwise
+        // it commits if every vote is yes and every count that was to
+        // be checked on the sum is what it had to be.
+        let commit = if words.contains(&Word::Committed) {
+            true
+        } else if words.contains(&Word::Aborted) {
+            false
+        } else {
+            words.iter().all(|word| matches!(word, Word::Yes(_))) && sums_met(entry, &words)?.is_none()
+        };
+        let decide = Request::Shard(Shard::Decide { position: entry.position, commit });
+        let mut told = tokio::task::JoinSet::new();
+        for ((shard, _, _), word) in entry.parts.iter().zip(&words) {
+            if settled || matches!(word, Word::Committed | Word::Aborted) {
+                continue;
+            }
+            let (state, name, decide) = (state.clone(), shard_name(database, *shard), decide.clone());
+            told.spawn(async move { state.cluster.as_ref().expect("a server in a cluster").peers.ask(&state, &name, &decide, 1).await });
+        }
+        while let Some(joined) = told.join_next().await {
+            joined.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
+        }
+        // Every shard has the outcome: the entry leaves the order. An
+        // entry left there by a failure here is taken out by `sweep`.
+        let p = entry.position as i64;
+        let mut items = vec![BatchItem { statement: Request::Delete(Delete::from("entries").key([p])), expect: None }];
+        items.extend(entry.parts.iter().map(|(shard, _, _)| BatchItem { statement: Request::Delete(Delete::from("ran").key([i64::from(*shard), p])), expect: None }));
+        let answers = items.len();
+        cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
+        Ok((!settled).then_some((commit, words)))
+    })
+}
+
+/// The statement whose count over every shard is not what it had to
+/// be, if there is one: its number, the count, and what it had to be.
+fn sums_met(entry: &Entry, words: &[Word]) -> DbResult<Option<(u32, u64, u64)>> {
+    // By the statement's number: what it had to affect, and what it did.
+    let mut sums: std::collections::BTreeMap<u32, (u64, u64)> = std::collections::BTreeMap::new();
+    for ((_, _, part), word) in entry.parts.iter().zip(words) {
+        let (Part::Statements(steps), Word::Yes(answers)) = (Part::decode(part)?, word) else { continue };
+        for (step, answer) in steps.iter().zip(answers) {
+            let (true, Some(expected)) = (step.summed, step.expect) else { continue };
+            let affected = match answer.first() {
+                Some(Response::Rows { set, .. }) => set.affected,
+                _ => 0,
+            };
+            sums.entry(step.n).or_insert((expected, 0)).1 += affected;
+        }
+    }
+    Ok(sums.into_iter().find(|(_, (expected, affected))| expected != affected).map(|(n, (expected, affected))| (n, affected, expected)))
+}
+
+/// What a transaction across shards came to.
+pub(crate) enum Outcome {
+    /// It committed, and each shard's statements answered this, in the
+    /// order of the parts given.
+    Committed(Vec<Vec<Vec<Response>>>),
+    /// It did not, and nothing of it took effect: for this.
+    Refused(DbError),
+}
+
+/// Runs a transaction across the shards of `database` as `role`: gives
+/// it a place in the order, has each shard run its part there, and
+/// returns once every shard has recorded the one outcome.
+pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Part)>) -> DbResult<Outcome> {
+    let entry = append(state, database, role, parts.iter().map(|(shard, part)| (*shard, part.encode())).collect()).await?;
+    let Some((commit, words)) = settle(state, database, &entry).await? else {
+        return Err(DbError::new(ErrorCode::Internal, "an entry just put in the order was found settled long since"));
+    };
+    if !commit {
+        // The statement that failed first, by its number, says why.
+        let refusal = words.iter().filter_map(|word| match word {
+            Word::No { step, error } => Some((*step, error)),
+            _ => None,
+        });
+        if let Some((step, error)) = refusal.min_by_key(|(step, _)| *step) {
+            let mut error = error.clone();
+            error.message = format!("statement {} of the transaction: {}", step + 1, error.message);
+            return Ok(Outcome::Refused(error));
+        }
+        return Ok(Outcome::Refused(match sums_met(&entry, &words)? {
+            Some((n, affected, expected)) => DbError::new(ErrorCode::Unmet, format!("statement {} of the transaction affected {affected} rows over every shard where it had to affect {expected}: nothing of the transaction took effect", n + 1)),
+            // Another server recorded that it did not commit, and what
+            // the shards had answered went with their votes.
+            None => DbError::new(ErrorCode::Conflict, "the transaction across shards did not commit: run it again"),
+        }));
+    }
+    let mut answers = Vec::new();
+    for word in words {
+        match word {
+            Word::Yes(answer) => answers.push(answer),
+            // Another server finished the entry before this one had
+            // the shard's answers, which went with its vote.
+            _ => return Err(DbError::new(ErrorCode::Connection, "the transaction across shards committed, but what a shard answered was lost with the server that carried it")),
+        }
+    }
+    Ok(Outcome::Committed(answers))
+}
+
+/// How long an entry may be in the order before the server that has
+/// the order carries it to its shards itself: longer than whoever put
+/// it there takes when nothing has failed.
+const SWEEP_AFTER: Duration = Duration::from_secs(10);
+
+/// How often the server that has an order looks for such entries.
+const SWEEP_EVERY: Duration = Duration::from_secs(2);
+
+/// Finishes the entries that have been in the order of `database` for
+/// a while: whoever put them there died, or could not reach a shard.
+async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let before = database_protocol::time::now_micros() - SWEEP_AFTER.as_micros() as i64;
+    let old = Query::table("entries").filter(col("at").lt(Value::Timestamp(before))).limit(64).columns(["position"]);
+    let old = match cluster.peers.ask(state, &order_name(database), &Request::Query(old), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => set.rows,
+        other => return Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?}"))),
+    };
+    for row in &old {
+        if let Some(entry) = read(state, database, int(row.first())? as u64).await? {
+            settle(state, database, &entry).await?;
+        }
+    }
+    Ok(())
+}
+
+/// For as long as the server runs: looks, every little while, at each
+/// order it has, and carries on with the entries left in it (`sweep`).
+/// An order that holds an entry is in use, and is not let go for being
+/// idle.
+pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            let Some(state) = state.upgrade() else { return };
+            let Some(cluster) = &state.cluster else { return };
+            for name in state.engine.names() {
+                let Some(database) = database_engine::engine::sharded_of(&name).filter(|database| name == order_name(database)) else { continue };
+                let Ok(order) = state.engine.database(&name) else { continue };
+                // Read here, not asked for: a look that finds nothing
+                // is no use of the order.
+                let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").limit(1).columns(["at"]), None));
+                let Ok(Some(Value::Timestamp(at))) = oldest.map(|set| set.rows.first().and_then(|row| row.first().cloned())) else { continue };
+                cluster.activity(&state, &name);
+                if at < database_protocol::time::now_micros() - SWEEP_AFTER.as_micros() as i64 {
+                    if let Err(e) = sweep(&state, database).await {
+                        eprintln!("database: cluster: the transactions across shards left in the order of {database:?} could not be finished, and are tried again: {}", e.message);
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database_protocol::query::Update;
+
+    #[test]
+    fn parts_and_answers_are_read_back_as_they_were_written() {
+        let statements = Part::Statements(vec![
+            Step { n: 0, statement: Request::Update(Update::table("t").key([1]).set("a", col("a") - 1)), expect: Some(1), summed: false, seeded: true },
+            Step { n: 4, statement: Request::Prepared { id: 0, statement: Some(Arc::new(Request::Query(Query::table("t").key([database_protocol::expr::param(0)])))), params: vec![Value::Int(3)] }, expect: None, summed: true, seeded: false },
+        ]);
+        let tables = Part::Tables { ddl: Ddl::CreateTable { def: order_tables()[0].clone(), if_not_exists: true }, key: Some(1), map: 7 };
+        let dropped = Part::Tables { ddl: Ddl::DropTable { name: "t".into(), if_exists: false }, key: None, map: 8 };
+        let roles = [
+            RoleChange::Create { name: "reader".into(), secret: vec![1, 2], if_not_exists: false },
+            RoleChange::Drop { name: "reader".into(), if_exists: true },
+            RoleChange::Secret { name: "reader".into(), secret: vec![3] },
+            RoleChange::Grant { role: "reader".into(), table: Some("t".into()), rights: Rights::READ | Rights::INSERT },
+            RoleChange::Revoke { role: "reader".into(), table: None, rights: Rights::ALL },
+        ];
+        for part in [statements, tables, dropped].into_iter().chain(roles.map(Part::Roles)) {
+            assert_eq!(Part::decode(&part.encode()).unwrap(), part);
+        }
+        assert!(Part::decode(&[9]).is_err());
+        assert!(Part::decode(&[]).is_err());
+        let rows = Response::Rows { set: RowSet { columns: vec!["a".into()], rows: vec![vec![Value::Int(1)]], affected: 1, total: None }, more: false };
+        for word in [Word::No { step: 2, error: DbError::new(ErrorCode::UniqueViolation, "taken").with_constraint("t", "t_a") }, Word::Yes(vec![vec![rows.clone()], vec![], vec![rows.clone(), rows]]), Word::Committed, Word::Aborted, Word::Settled, Word::Behind(41)] {
+            assert_eq!(Word::decode(&word.encode()).unwrap(), word);
+        }
+        assert!(Word::decode(&[7]).is_err());
+        let body = vec![(3u32, vec![1, 2]), (0, Vec::new())];
+        assert_eq!(decode_body(&encode_body(&body)).unwrap(), body);
+    }
+}

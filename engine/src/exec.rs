@@ -212,6 +212,8 @@ pub fn entry_pk<'k>(key: &'k [u8], value: &[u8]) -> Result<&'k [u8]> {
 }
 
 pub fn fetch(ctx: &Ctx, table: &Table, pk: &[u8]) -> Result<Option<Row>> {
+    #[cfg(feature = "cluster")]
+    ctx.reads(|| crate::aside::Span::key(table.id, 0, pk))?;
     let found = btree::get(ctx.pages, table.root, pk)?;
     if found.is_some() {
         ctx.cost.row();
@@ -253,12 +255,20 @@ impl Spare {
 
 /// Reads the rows an access path names, in its order.
 fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    // What a part of an entry of the order reads is noted: the runs of
+    // primary keys it names, or the whole table for any other way in.
+    #[cfg(feature = "cluster")]
+    if !matches!(access, Access::Primary { .. }) {
+        ctx.reads(|| crate::aside::Span::table(table.id))?;
+    }
     match access {
         Access::Primary { ranges, reverse } => {
             let parts = pk_parts(table);
             let mut spare = Spare::default();
             for range in ranges {
                 let Some((start, end)) = range_bytes(ctx, outer, range, parts)? else { continue };
+                #[cfg(feature = "cluster")]
+                ctx.reads(|| crate::aside::Span { table: table.id, tree: 0, start: start.clone().unwrap_or_default(), end: end.clone() })?;
                 let done = walk_range(ctx, table.root, start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.row();
                     let mut buf = spare.take();
@@ -362,6 +372,8 @@ fn most_gathered(table: &Table) -> u64 {
 /// which it was. The rows come in primary key order, as the whole table
 /// gives them, except from a tree read in the query's own order.
 fn scan_chosen(ctx: &Ctx, table: &Table, choice: Option<Choice>, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
+    #[cfg(feature = "cluster")]
+    ctx.reads(|| crate::aside::Span::table(table.id))?;
     let index_name = |tree: Tree| match tree {
         Tree::Primary => None,
         Tree::Index(i) => Some(table.indexes[i].def.name.clone()),
@@ -688,7 +700,7 @@ fn finish_row(ctx: &Ctx, q: &Query, scope: &Scope, base: &Hit, stopped: &Cell<bo
 
 /// A row's values as bytes that are equal exactly when the rows are the
 /// same, for grouping and for DISTINCT.
-fn row_key(values: &[Value]) -> Vec<u8> {
+pub fn row_key(values: &[Value]) -> Vec<u8> {
     let mut out = Vec::new();
     for value in values {
         // Numbers of different kinds that are equal must agree.
@@ -701,7 +713,7 @@ fn row_key(values: &[Value]) -> Vec<u8> {
     out
 }
 
-fn order_cmp(a: &[Value], b: &[Value], order: &[Order]) -> Ordering {
+pub fn order_cmp(a: &[Value], b: &[Value], order: &[Order]) -> Ordering {
     for ((x, y), o) in a.iter().zip(b).zip(order) {
         let nulls_last = o.nulls_last.unwrap_or(!o.desc);
         let c = match (x.is_null(), y.is_null()) {
