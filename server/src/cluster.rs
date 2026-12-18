@@ -1052,7 +1052,6 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
 fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
     let Some(cluster) = &state.cluster else { return Ok(true) };
     let Ok(db) = state.engine.database(name) else { return Ok(true) };
-    cluster.activity(state, name);
     let history = state.engine.history_of(name).unwrap_or_default();
     let note = state.access.lock().unwrap().note(name);
     let roles = roles_of(&db);
@@ -1075,12 +1074,8 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
         }
         let _ = state.access.lock().unwrap().remove(name);
     };
-    match now {
-        Some(now) if !now.dropped && now.node == cluster.node => {
-            if now.history != history || now.note != note || now.roles != roles || !now.loaded {
-                return cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error);
-            }
-        }
+    let written = match now {
+        Some(now) if !now.dropped && now.node == cluster.node => now.history == history && now.note == note && now.roles == roles && now.loaded || cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?,
         Some(now) if !now.dropped => {
             remove(Some(&now));
             return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}, {}: the one made here was removed", if now.node.is_empty() { "in its archive".to_string() } else { format!("at {}", now.node) })));
@@ -1091,9 +1086,18 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
                 remove(cluster.catalog.read(name).ok().flatten().as_ref());
                 return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}: the one made here was removed")));
             }
+            true
         }
+    };
+    // Watched for whether it is used from here on, and not from when
+    // it was first here: a database is the cluster's once its record
+    // is written, which takes what the catalog's store takes, and one
+    // that is not yet the cluster's is not let go for having had no
+    // request meanwhile.
+    if written {
+        cluster.activity(state, name);
     }
-    Ok(true)
+    Ok(written)
 }
 
 /// The roles of a database and what each one's password is known by,
