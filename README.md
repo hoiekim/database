@@ -297,6 +297,7 @@ docs/       REQUIREMENTS.md   what the database has to do
             PERFORMANCE.md    measurements, their causes, and options
             DURABILITY.md     what a commit survives, beside Postgres, fault by fault
             durability/       the script that makes those faults on both servers
+            incidents/        production incidents, their causes, and the fixes and tests they left behind
             RELEASING.md      publishing the packages: a release, its checks, a new package
 ```
 
