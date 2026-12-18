@@ -991,6 +991,20 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(column::<i64>(&first, "customer"), [39, 38, 37], "ordered over every shard, then cut");
     let read = shop.query(Query::table("items").key([2]).columns(["price"])).await?;
     assert_eq!(column::<i64>(&read, "price"), [7]);
+    // Over every shard a query may join a reference table, or a table
+    // split by the same key on that key: each shard has what it needs.
+    // What would read another shard's rows is refused, not half read.
+    let priced = shop.query(Query::table("orders").join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
+    assert_eq!((column::<i64>(&priced, "customer"), column::<i64>(&priced, "price")), (vec![40, 39, 38], vec![7, 7, 7]));
+    let first = |column: &str| Expr::Column(Some("a".into()), column.into());
+    let twice = shop.query(Query::table("orders").alias("a").filter(first("n").eq(1)).join(Query::table("orders").alias("o").key([first("customer"), val(2)])).select("customer", first("customer"))).await?;
+    assert_eq!(twice.len(), 20, "each first order beside the same customer's second");
+    let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
+    for refused in [shop.query(Query::table("orders").filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidRequest);
+        assert!(refused.message.contains("another shard"), "{refused}");
+    }
 
     // A write that names no key is made on every shard, at once.
     let dearer = shop.update(Update::table("orders").filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;

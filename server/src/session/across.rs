@@ -227,8 +227,12 @@ impl Session {
         match &route {
             Route::Any => return self.to_shard(self.id as u32 % known.map.bits.len() as u32, statement, 1).await,
             Route::Shards(shards) if shards.len() == 1 => return self.to_shard(shards.first().copied().expect("one"), statement, 1).await,
-            _ if route != own => return Err(reads_another_shard()),
             _ => {}
+        }
+        // On several: each runs it on its own rows, and so can read no
+        // other shard's.
+        if route != own || !known.map.apart(&statement, &[]) {
+            return Err(reads_another_shard());
         }
         if let Request::Query(q) = inner {
             return self.fan_out(&known, &route, q, params).await;
@@ -258,7 +262,7 @@ impl Session {
                 anywhere.push(Step { n, statement, expect, summed: false, seeded: false });
                 continue;
             }
-            if route != own && route.one().is_none() {
+            if route.one().is_none() && (route != own || !known.map.apart(&statement, &[])) {
                 return Err(reads_another_shard());
             }
             let shards = Self::shards_of(known, &route);
@@ -368,9 +372,6 @@ impl Session {
         if q.is_aggregate() {
             return Err(DbError::invalid("a query that counts or groups over several shards is not answered yet: give the shard key, or ask each shard"));
         }
-        if !q.joins.is_empty() {
-            return Err(DbError::invalid("a join over several shards is answered only where every table it reads but the first is a reference table: this one is not"));
-        }
         // Each shard gives its first rows, as many as could be asked
         // for, with what they are ordered by; the order is then made
         // over all of them, and the rows asked for are taken.
@@ -378,6 +379,9 @@ impl Session {
         each.offset = 0;
         each.limit = q.limit.map(|limit| limit.saturating_add(q.offset));
         if !q.order_by.is_empty() {
+            if each.select.is_empty() && !q.joins.is_empty() {
+                return Err(DbError::invalid("a join over several shards that is ordered names the columns it selects: the rows of all the shards are put in order by them"));
+            }
             if each.select.is_empty() {
                 let table = known.tables.iter().find(|table| table.name == q.table).ok_or_else(|| DbError::not_found(format!("no table {:?}", q.table)))?;
                 each.select = table.columns.iter().map(|column| Select { name: column.name.clone(), expr: database_protocol::expr::col(&column.name) }).collect();

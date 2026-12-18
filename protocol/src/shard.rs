@@ -297,6 +297,33 @@ impl Map {
         all
     }
 
+    /// Whether each shard can run the statement on its own rows without
+    /// another shard: every query inside it reads a reference table, or
+    /// the shard of the row it is read for. A statement for one shard
+    /// alone needs no more than `route` says.
+    pub fn apart(&self, statement: &Request, params: &[Value]) -> bool {
+        let (statement, params) = match statement {
+            Request::Prepared { statement: Some(statement), params, .. } => (&**statement, &params[..]),
+            other => (other, params),
+        };
+        let own = match statement {
+            Request::Query(q) => Some(q),
+            Request::Update(u) => Some(&u.rows),
+            Request::Delete(d) => Some(&d.rows),
+            _ => None,
+        };
+        let mut others = Vec::new();
+        inner_queries(statement, &mut |q| others.push(q.table.clone()));
+        let mut apart = true;
+        inner_queries(statement, &mut |q| {
+            apart &= match self.of_query(q, params) {
+                Route::Any => true,
+                _ => own.is_some_and(|own| self.follows(q, own, &others)),
+            }
+        });
+        apart
+    }
+
     /// Whether the rows `inner` reads are in the shard of the row of
     /// `own` it is read for: both tables are split by keys of the same
     /// types, and `inner` names its shard key by the columns of `own`'s
@@ -609,5 +636,39 @@ mod tests {
         assert_eq!(route(batch), on(&map, 7));
         assert_eq!(route(Request::Batch(vec![item(Request::Query(Query::table("items").key([3])))])), Route::Any);
         assert_eq!(route(Request::Batch(vec![item(Request::Delete(Delete::from("orders").key([7, 2]))), item(Request::Delete(Delete::from("orders").key([other, 2])))])), on(&map, 7).with(on(&map, other)));
+    }
+
+    // A statement for several shards is run by each on its own rows: it
+    // may read a reference table, or a table split by the same key at
+    // the key of each of its rows, and nothing else of another shard.
+    #[test]
+    fn each_shard_runs_a_statement_for_several_only_if_it_reads_no_other_shard() {
+        let map = map();
+        let all = |inner: Query| Request::Query(Query::table("orders").join(inner));
+        let price = scalar(Query::table("items").key([3]).columns(["price"]));
+        for statement in [
+            Request::Query(Query::table("orders")),
+            all(Query::table("items").key([col("item")])),
+            all(Query::table("returns").key([col("customer"), col("n")])),
+            Request::Query(Query::table("orders").filter(col("item").eq(price.clone()))),
+            Request::Update(Update::table("orders").filter(col("n").eq(1)).set("item", price)),
+            Request::Delete(Delete::from("orders").filter(col("n").eq(1))),
+            Request::Prepared { id: 0, statement: Some(std::sync::Arc::new(all(Query::table("returns").range(KeyRange::eq([col("customer")]))))), params: vec![Value::Int(1)] },
+        ] {
+            assert!(map.apart(&statement, &[]), "{statement:?}");
+        }
+        let another = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
+        let anywhere = scalar(Query::table("orders").filter(col("n").eq(2)).columns(["item"]));
+        for statement in [
+            all(Query::table("returns").key([col("n"), col("n")])),
+            all(Query::table("returns").filter(col("customer").eq(col("n")))),
+            all(Query::table("orders").alias("o").key([7, 1])),
+            Request::Query(Query::table("orders").filter(col("item").eq(another.clone()))),
+            Request::Query(Query::table("orders").filter(col("item").eq(anywhere.clone()))),
+            Request::Update(Update::table("orders").filter(col("n").eq(1)).set("item", another)),
+            Request::Delete(Delete::from("orders").filter(col("item").eq(anywhere))),
+        ] {
+            assert!(!map.apart(&statement, &[]), "{statement:?}");
+        }
     }
 }
