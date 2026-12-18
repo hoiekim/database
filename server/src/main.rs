@@ -460,6 +460,10 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             let mut config = hoie_database::route::RouterConfig::new(cluster);
             config.listen = listen_address()?;
             let router = hoie_database::route::Router::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+            // As a server does, once it has started: what it ran to
+            // start is read from its file again if it is ever wanted.
+            #[cfg(target_os = "linux")]
+            hoie_database::memory::settle();
             eprintln!("database: routing on {}", router.addr());
             let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
             tokio::select! {
