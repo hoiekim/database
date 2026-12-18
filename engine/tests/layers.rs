@@ -239,6 +239,9 @@ fn layers_are_put_together_as_they_pile_up() {
     let layers = archive_of(&vfs).list(&history).unwrap().layers;
     assert!(layers.len() < 24, "70 checkpoints left {} layers: {layers:?}", layers.len());
     assert!(layers.iter().any(|(from, to)| to - from >= 15), "{layers:?}");
+    // From the first of them on: a history with a base of its own
+    // keeps none of its layers apart.
+    assert!(layers.first().is_some_and(|(from, to)| to - from >= 15), "{layers:?}");
     let handed = first.detach_database(&db, false).unwrap();
     drop(db);
     let second = server(&vfs, "/b", 0);
@@ -246,6 +249,67 @@ fn layers_are_put_together_as_they_pile_up() {
     let db = second.database("test").unwrap();
     verify(&db, &model);
     db.check().unwrap();
+}
+
+// R-O9, R-O23. A history that carries another on is restored to any
+// moment of its own, though it has no base: also once its layers have
+// been put together, and whether or not commits of a copy of the
+// other's log were applied as it was taken up.
+#[test]
+fn a_history_carried_on_is_restored_to_its_first_moments_after_its_layers_are_put_together() {
+    use hoie_database_engine::archive::Moment;
+    for with_a_copy_of_the_log in [false, true] {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(29), Model::new());
+        let first = server(&vfs, "/a", 0);
+        let db = create(&first);
+        add(&db, &mut model, &mut rng, 100);
+        db.checkpoint().unwrap();
+        let history = first.history_of("test").unwrap();
+        let second = server(&vfs, "/b", 0);
+        if with_a_copy_of_the_log {
+            add(&db, &mut model, &mut rng, 40);
+            let copy = Path::new("/b/followed/test");
+            vfs.create_dir_all(copy).unwrap();
+            for generation in hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap() {
+                let from = vfs.open(&hoie_database_engine::wal::wal_path(Path::new("/a"), "test", generation), false).unwrap();
+                let mut bytes = vec![0u8; from.len().unwrap() as usize];
+                hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+                let to = vfs.open(&copy.join(format!("wal-{generation}")), true).unwrap();
+                to.write_at(&bytes, 0).unwrap();
+                to.sync().unwrap();
+            }
+            assert!(second.take_up_with(&history, "test", Some(copy)).unwrap());
+        } else {
+            assert_eq!(first.detach_database(&db, false).unwrap(), history);
+            assert!(second.take_up(&history, "test").unwrap());
+        }
+        drop(db);
+        let taken = second.database("test").unwrap();
+        let carried = second.history_of("test").unwrap();
+        // Its first commits, and where each ended in its log.
+        let mut early = Vec::new();
+        for _ in 0..3 {
+            add(&taken, &mut model, &mut rng, 10);
+            early.push((model.clone(), taken.log_kept().0));
+            taken.checkpoint().unwrap();
+        }
+        // And many checkpoints more: its layers are put together.
+        for _ in 0..40 {
+            add(&taken, &mut model, &mut rng, 10);
+            taken.checkpoint().unwrap();
+        }
+        let listing = archive_of(&vfs).list(&carried).unwrap();
+        assert!(listing.bases.is_empty(), "{listing:?}");
+        assert!(listing.layers.iter().any(|(from, to)| to - from >= 15) && listing.layers.len() < 24, "{:?}", listing.layers);
+        for (n, (then, (generation, offset))) in early.iter().enumerate() {
+            let name = format!("then{n}");
+            second.recover_database(&carried, Moment::Position { generation: *generation, offset: *offset }, &name, false).unwrap_or_else(|e| panic!("with a copy of the log: {with_a_copy_of_the_log}: {e}"));
+            verify(&second.database(&name).unwrap(), then);
+        }
+        second.recover_database(&carried, Moment::End, "now", false).unwrap();
+        verify(&second.database("now").unwrap(), &model);
+    }
 }
 
 // A history whose log holds commits after its newest pages, as a server
@@ -320,6 +384,10 @@ fn a_lost_server_s_history_is_carried_on_from_its_pages_and_a_copy_of_its_log() 
     taken.check().unwrap();
     let carried = second.history_of("test").unwrap();
     assert_ne!(carried, history);
+    // Carried on by its layers, the first of which holds what the copy
+    // of the log changed: no copy of the database is written for it,
+    // when it is taken up or at its next checkpoint.
+    assert!(archive.list(&carried).unwrap().bases.is_empty(), "the database was copied to the archive whole as it was taken up");
     // The server that had it is there still, and has not heard: it
     // commits what nobody is answered for, and its next checkpoint's
     // pages go to the archive as the sixteenth layer of its history.
@@ -336,6 +404,8 @@ fn a_lost_server_s_history_is_carried_on_from_its_pages_and_a_copy_of_its_log() 
     add(&taken, &mut model, &mut rng, 30);
     taken.checkpoint().unwrap();
     verify(&taken, &model);
+    let listing = archive.list(&carried).unwrap();
+    assert!(listing.bases.is_empty() && listing.layers.len() > 1, "the database was copied to the archive whole at its checkpoint: {listing:?}");
     let handed = second.detach_database(&taken, false).unwrap();
     assert_eq!(handed, carried);
     drop(taken);

@@ -720,6 +720,18 @@ layer (`Engine::take_up_with`). A history is given a base of its own
 when one is next due, and the ones it carried on are then marked as
 ended.
 
+Until it has that base, the new history is its first layer and what
+follows it. Its log begins at the file after that layer
+(`Listing::next`): the file the pages were taken at, or a later one
+where a copy of the log was applied, whose commits are in the layer and
+in no file of the new history's log. So its checkpoints go on by
+layers from the first, and none writes a base for want of a log file
+the history never had. And the first layer is not put together with
+those after it (`Archive::merge_layers`): over the old history's
+pages it is the database as the new history began, which a restore to
+any moment of it starts from and then applies its log to. Put together
+with fifteen more, it would be the database sixteen checkpoints on.
+
 **What carries a history on reads the files it found.** The old
 history's pages are read as of one checkpoint, fixed when the new one
 began, for as long as the new one has no base. The server that had the

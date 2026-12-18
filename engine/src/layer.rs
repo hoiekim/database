@@ -223,7 +223,14 @@ impl Archive {
         loop {
             let listing = self.list(history)?;
             let since = listing.bases.last().copied().unwrap_or(0);
-            let layers: Vec<(u64, u64)> = widest(listing.layers.iter().copied().filter(|(_, to)| *to > since).collect());
+            // The first layer of a history that carries another on is
+            // left as it is until the history has a base: with the
+            // other's pages under it, it is the pages the history
+            // began with, which a restore to any moment of it starts
+            // from. Put together with the layers after it, it would be
+            // the pages as of the last of them.
+            let began = listing.layers.first().copied().filter(|_| listing.bases.is_empty() && listing.from.is_some());
+            let layers: Vec<(u64, u64)> = widest(listing.layers.iter().copied().filter(|layer| layer.1 > since && Some(*layer) != began).collect());
             let Some(newest) = layers.last() else { return Ok(written) };
             let of = kind(newest, &listing.layers);
             let run: Vec<(u64, u64)> = layers.iter().rev().take_while(|layer| kind(layer, &listing.layers) == of).copied().collect();

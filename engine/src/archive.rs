@@ -169,10 +169,17 @@ impl Listing {
     pub fn next(&self) -> Option<u64> {
         #[cfg(not(feature = "cluster"))]
         let mut next = *self.bases.last()?;
-        // A history that carries on another's pages begins where it
-        // took them up.
+        // A history that carries on another's pages begins with its
+        // first layer, which made them its own: at the log file that
+        // follows it. That is the file it took the pages up at, or a
+        // later one where commits of a copy of the other's log were
+        // applied to them first, and are in that layer.
         #[cfg(feature = "cluster")]
-        let mut next = self.bases.last().copied().or(self.from.as_ref().map(|(generation, _)| *generation))?;
+        let mut next = match (self.bases.last(), &self.from) {
+            (Some(base), _) => *base,
+            (None, Some((taken_at, _))) => self.layers.first().map_or(*taken_at, |(first, _)| *first),
+            (None, None) => return None,
+        };
         while self.logs.binary_search(&next).is_ok() {
             next += 1;
         }
