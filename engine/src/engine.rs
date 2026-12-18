@@ -728,8 +728,18 @@ impl Engine {
             let kept = format!("{name}{ASLEEP}");
             crate::cached::rename_side(vfs, dir, name, Some(&kept))?;
             vfs.rename(&data_path(dir, name), &data_path(dir, &kept))?;
+            let ((newest, end), _) = db.log_kept();
             for generation in wal::list_logs(vfs, dir, name)? {
-                vfs.rename(&wal::wal_path(dir, name, generation), &wal::wal_path(dir, &kept, generation))?;
+                let path = wal::wal_path(dir, name, generation);
+                // The file being written was begun with the room of the
+                // one before it, zeros up to its length. That room is
+                // not kept through the sleep: the server that has the
+                // database back lets this file go at once, which writes
+                // zeros over all of it again (`wal::let_go`).
+                if generation == newest {
+                    vfs.open(&path, false)?.set_len(end)?;
+                }
+                vfs.rename(&path, &wal::wal_path(dir, &kept, generation))?;
             }
             wal::remove_spare(vfs, dir, name)?;
             vfs.sync_dir(dir)?;
@@ -761,10 +771,22 @@ impl Engine {
     /// False, with nothing changed, where that cannot be done and the
     /// database is restored whole instead (`recover_database`): the
     /// engine writes no layers, the archive holds none of `history`, or
-    /// its log holds commits after its newest pages, which only a
-    /// replay brings in.
+    /// its log holds commits after its newest pages.
     #[cfg(feature = "cluster")]
     pub fn take_up(&self, history: &str, name: &str) -> Result<bool> {
+        self.take_up_with(history, name, None)
+    }
+
+    /// `take_up`, with the log that follows the archive's pages: the
+    /// files of `copy`, a directory that holds the history's log files
+    /// from some file on, each under `wal-<its number>` and as far as
+    /// its records go, as a server that kept a copy of the log has them
+    /// (`docs/SCALING.md`, section 4). What they hold is applied, and
+    /// is the new history's from its first layer on. A log file the
+    /// directory lacks is had from the archive; a gap between the two
+    /// is refused, since the commits in it would be lost.
+    #[cfg(feature = "cluster")]
+    pub fn take_up_with(&self, history: &str, name: &str, copy: Option<&Path>) -> Result<bool> {
         use crate::cached::Cached;
         use crate::layer::Pages;
         let archive = self.archive()?.clone();
@@ -790,33 +812,107 @@ impl Engine {
         sweep()?;
         let built = (|| -> Result<bool> {
             let file = vfs.open(&data_path(dir, &temp), true)?;
-            let cached = Cached::open(vfs, dir, &temp, file, budget)?;
-            let (from, of) = (archive.clone(), history.to_string());
-            cached.read_from(Box::new(move || Pages::open(&from, &of, None)));
+            let cached = Cached::open(vfs, dir, &temp, file, budget.clone())?;
+            // As of the checkpoint found above, however often they are
+            // opened: a server that still writes the history, not
+            // knowing it is being carried on, may add to it meanwhile.
+            let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
+            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
             cached.forget_all(u64::from(pages.pages))?;
-            // The header is the first of it here. A log that holds a
-            // commit after it is not these pages' alone to carry on.
-            let meta = Store::peek(&*cached)?;
+            // The header is the first of it here.
+            let mut meta = Store::peek(&*cached)?;
+            // The log from there on, file by file: the archive's, where
+            // it has the file whole, and else the copy's.
             let listing = archive.list(history)?;
-            for generation in listing.logs.iter().filter(|generation| **generation >= meta.wal_gen) {
-                let mut commits = 0;
-                archive.read_log(history, &old, *generation, &mut |_| {
-                    commits += 1;
-                    Ok(())
-                })?;
-                if commits > 0 {
-                    return Ok(false);
+            let (mut generation, mut commits) = (meta.wal_gen, 0u64);
+            loop {
+                let out = wal::wal_path(dir, &temp, generation);
+                let kept = copy.map(|copy| copy.join(format!("wal-{generation}"))).filter(|path| vfs.exists(path));
+                if listing.logs.binary_search(&generation).is_ok() {
+                    let read = archive.read_log(history, &old, generation, &mut |_| {
+                        commits += 1;
+                        Ok(())
+                    })?;
+                    let out = vfs.open(&out, true)?;
+                    out.set_len(0)?;
+                    archive.copy_log(history, generation, read.at.max(wal::FIRST_RECORD), &*out)?;
+                    out.sync()?;
+                } else if let Some(kept) = kept {
+                    let from = vfs.open(&kept, false)?;
+                    let read = wal::replay_file(&*from, &old, generation, &mut |_| {
+                        commits += 1;
+                        Ok(())
+                    })?;
+                    let mut bytes = vec![0u8; read.at.max(wal::FIRST_RECORD).min(from.len()?) as usize];
+                    crate::vfs::read_exact_at(&*from, &mut bytes, 0)?;
+                    let out = vfs.open(&out, true)?;
+                    out.set_len(0)?;
+                    out.write_at(&bytes, 0)?;
+                    out.sync()?;
+                } else {
+                    break;
                 }
+                generation += 1;
             }
+            // A copy that goes on after a file neither has leaves
+            // commits in between that nobody here holds.
+            let later = copy.and_then(|copy| vfs.list(copy).ok()).unwrap_or_default().iter().filter_map(|file| file.strip_prefix("wal-")?.parse::<u64>().ok()).filter(|kept| *kept > generation).min();
+            if let Some(later) = later {
+                return Err(Error::db(ErrorCode::Unavailable, format!("the log of {history} is here from file {later} on and up to file {generation}: the commits between are with the server that had the database, or in an archive that has not been given them")));
+            }
+            // Without a copy of the log, a history whose log holds
+            // commits after its pages is restored whole, as before.
+            if commits > 0 && copy.is_none() {
+                return Ok(false);
+            }
+            let mut changed = Vec::new();
+            if commits > 0 {
+                vfs.sync_dir(dir)?;
+                // Opened as what it is until then: the old history's
+                // pages as of its newest checkpoint, some of them here.
+                cached.set_history(history)?;
+                cached.set_layered(meta.wal_gen)?;
+                drop(cached);
+                // Recovery, as after a crash: the archive's pages are the
+                // checkpoint, the files are its log. What it writes is
+                // noted, and is this history's first layer below.
+                let id = self.inner.next_store.fetch_add(1, Ordering::Relaxed);
+                let mut options = self.inner.options_for(&temp);
+                options.archive = Some(archive.clone());
+                options.archive_read_only = true;
+                let db = Database::open(self.inner.vfs.clone(), dir, &temp, self.inner.cache.clone(), id, options)?;
+                db.checkpoint()?;
+                changed = db.changed_pages();
+                meta = db.checkpointed();
+                db.retire();
+                drop(db);
+                wal::remove_all_logs(vfs, dir, &temp)?;
+            } else {
+                drop(cached);
+                wal::remove_all_logs(vfs, dir, &temp)?;
+            }
+            let file = vfs.open(&data_path(dir, &temp), false)?;
+            let cached = Cached::open(vfs, dir, &temp, file, budget)?;
+            let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
+            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
+            // What the log changed is in no layer yet, and stays here
+            // until it is.
+            cached.keep(&changed);
             let uuid = random_uuid();
             let child = archive::history_name(name, &uuid);
             Store::rebrand(&*cached, uuid)?;
             crate::vfs::File::sync(&*cached)?;
             // The new history: where it begins, and the one layer that
-            // makes these pages its own, the header under its uuid.
+            // makes these pages its own: the header under its uuid, and
+            // what the log changed.
             archive.put_from(&child, pages.generation, history)?;
-            let changed = cached.changed();
-            let put = archive.put_layer(&child, meta.wal_gen, pages.time, pages.pages, &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at));
+            changed.extend(cached.changed());
+            changed.sort_unstable();
+            changed.dedup();
+            // No commit in it was made after now, where the log gave
+            // it any; and else after the pages it was taken up with.
+            let time = if commits > 0 { database_protocol::time::now_micros() } else { pages.time };
+            let put = archive.put_layer(&child, meta.wal_gen, time, meta.next_page.max(pages.pages), &changed, &|buf, at| crate::vfs::read_exact_at(&*cached, buf, at));
             cached.archived(put.is_ok());
             put?;
             cached.set_history(&child)?;

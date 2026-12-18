@@ -16,6 +16,8 @@ mod access;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 #[cfg(feature = "cluster")]
+mod follow;
+#[cfg(feature = "cluster")]
 mod order;
 #[cfg(feature = "cluster")]
 pub mod route;
@@ -237,11 +239,19 @@ pub struct ClusterConfig {
     /// read lately are let go, and read from the archive when they are
     /// next asked for. Zero: all of them.
     pub pages: u64,
+    /// How long a server that keeps a copy of a database's log hears
+    /// nothing from the server that has the database before it asks the
+    /// other copies to let it take the database over.
+    pub lead_after: Duration,
+    /// On how many servers the log of each part of a sharded database
+    /// made by this server is kept, the one that has the part among
+    /// them: 3 where the cluster has that many, or 1 for its own only.
+    pub copies: u8,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10), pages: 0 }
+        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10), pages: 0, lead_after: Duration::from_secs(3), copies: 3 }
     }
 }
 
@@ -353,7 +363,7 @@ impl State {
         #[cfg(feature = "cluster")]
         let cluster = match &config.cluster {
             Some(_) if config.archive.is_none() => return Err(std::io::Error::other("a server of a cluster keeps its databases in the archive the cluster shares: set DATABASE_ARCHIVE")),
-            Some(cluster) => Some(cluster::Cluster::open(cluster, config.objects.as_ref())?),
+            Some(cluster) => Some(cluster::Cluster::open_in(cluster, config.objects.as_ref(), &config.data_dir)?),
             None => None,
         };
         #[cfg_attr(not(any(feature = "tls", feature = "cluster")), allow(unused_mut))]

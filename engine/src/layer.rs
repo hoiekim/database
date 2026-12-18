@@ -202,7 +202,11 @@ impl Archive {
     /// Writes again as one the newest layers of `history` that are of a
     /// kind and sixteen in a row, and removes them; and so on with the
     /// layers that makes. What is left to read is a few dozen.
-    pub fn merge_layers(&self, history: &str) -> Result<usize> {
+    ///
+    /// `may_remove` is asked once a merged layer is written, and
+    /// before the ones it holds are removed: a history that another
+    /// may have carried on since keeps them (`Database::tidy_archive_if`).
+    pub fn merge_layers(&self, history: &str, may_remove: &dyn Fn() -> bool) -> Result<usize> {
         // How many layers of one checkpoint a layer is made of, as its
         // kind: 1, 16, 256.
         let kind = |layer: &(u64, u64), all: &[(u64, u64)]| {
@@ -240,6 +244,9 @@ impl Archive {
                 opened[holders[&page]].read(page, buf)?;
                 Ok(())
             })?;
+            if !may_remove() {
+                return Ok(written + 1);
+            }
             let dir = self.history_dir(history);
             for (from, to) in &run {
                 self.vfs().remove(&dir.join(layer_file(*from, *to)))?;

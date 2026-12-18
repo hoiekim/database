@@ -657,6 +657,9 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         let _answering = activity.as_ref().map(|activity| {
             activity.requests.fetch_add(1, Ordering::Relaxed);
             activity.busy.fetch_add(1, Ordering::Relaxed);
+            if let Some(order) = &activity.order {
+                order.notify_one();
+            }
             Answering(activity)
         });
         let outcome = match decode_request(&frame) {
@@ -1220,6 +1223,10 @@ async fn durable(db: &As, version: u64) -> DbResult<()> {
         let more = {
             let runtime = tokio::runtime::Handle::current();
             let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
+            // A sync that also waits for another server is longer than
+            // one of the disk: the thread is given up for it.
+            #[cfg(feature = "cluster")]
+            let alone = alone || (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && db.log_is_kept_elsewhere());
             if alone {
                 tokio::task::block_in_place(|| db.sync_waiters(1))
             } else {
@@ -1579,6 +1586,17 @@ impl Session {
             }
             // (Behind a pointer, as explaining is.)
             Request::Admin(admin) => Box::pin(self.admin(admin)).await,
+            // What a server asks another about a copy of a log it
+            // keeps: of the server, and of no database it has.
+            #[cfg(feature = "cluster")]
+            Request::Shard(Shard::Follow { name, term, history, ask }) => {
+                if !self.admin {
+                    return Err(admin_only());
+                }
+                let state = self.state.clone();
+                let cluster = state.cluster.as_ref().ok_or_else(|| DbError::invalid("only a server of a cluster keeps a copy of another's log"))?;
+                Ok(vec![in_place(|| cluster.following.answer(&state, &name, term, &history, ask))?])
+            }
             #[cfg(feature = "cluster")]
             Request::Shard(shard) => Box::pin(self.shard(shard, deadline)).await,
             _ => {

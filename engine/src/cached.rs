@@ -286,8 +286,7 @@ impl Cached {
 
     pub fn set_history(&self, history: &str) -> io::Result<()> {
         *self.history.lock().unwrap() = Some(history.to_string());
-        self.side.write_at(&self.head(), 0)?;
-        self.side.sync()
+        self.note()
     }
 
     /// Whether pages of the file may be missing here.
@@ -338,8 +337,20 @@ impl Cached {
     /// log file `generation` follows.
     pub fn set_layered(&self, generation: u64) -> io::Result<()> {
         self.layered.store(generation, Ordering::Relaxed);
+        self.note()
+    }
+
+    /// Writes what the file's first block says: synced where pages of
+    /// the file may be missing, since what is said is then how they
+    /// are found again. With every page here it is written and no
+    /// more: lost in a power cut, it is said again when the file is
+    /// next opened, and the archive is given a base it may have had.
+    fn note(&self) -> io::Result<()> {
         self.side.write_at(&self.head(), 0)?;
-        self.side.sync()
+        if self.sparse.load(Ordering::Relaxed) {
+            self.side.sync()?;
+        }
+        Ok(())
     }
 
     /// The pages written since the archive last took any, ascending:
@@ -349,6 +360,14 @@ impl Cached {
         let taken = std::mem::take(&mut changed.0);
         changed.1.extend(taken);
         changed.1.iter().copied().collect()
+    }
+
+    /// Notes pages as written since the archive last took any, where
+    /// that was through another opening of the file: this one knows
+    /// only what was written through it, and would let the others go
+    /// as pages the archive holds.
+    pub fn keep(&self, pages: &[PageId]) {
+        self.changed.lock().unwrap().0.extend(pages.iter().copied());
     }
 
     /// Told that what was to hold the pages of `changed` is in the

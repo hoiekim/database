@@ -1,6 +1,8 @@
 //! The pages of a database in the archive: a layer for each checkpoint,
 //! and a data file that keeps on its server only the pages it has use
 //! for (`layer.rs`, `cached.rs`; `docs/SCALING.md`, section 3). R-O23.
+//! And a history carried on by a server that kept a copy of its log
+//! (section 4). R-O24.
 //!
 //! Two engines here are two servers of a cluster: each has a data
 //! directory of its own, and they share the archive.
@@ -275,4 +277,98 @@ fn a_history_with_commits_after_its_pages_is_restored_whole() {
         assert!(read_model(&db).len() <= model.len());
         assert!(listing.logs.iter().all(|generation| *generation < newest || archive.read_log(&history, &parse_history(&history).unwrap().1, *generation, &mut |_| Ok(())).unwrap().at <= hoie_database_engine::wal::FIRST_RECORD));
     }
+}
+
+// R-O24: the database of a server that is lost is carried on by one
+// that kept a copy of its log: from the archive's pages and that copy,
+// with every commit the copy holds. If the lost server is only cut
+// off, what it still writes to the archive, and what it would remove
+// from it, takes nothing from the history that carries its own on.
+#[test]
+fn a_lost_server_s_history_is_carried_on_from_its_pages_and_a_copy_of_its_log() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(23), Model::new());
+    let first = server(&vfs, "/a", 0);
+    let db = create(&first);
+    // One layer short of what is put together into one.
+    for _ in 0..15 {
+        add(&db, &mut model, &mut rng, 10);
+        db.checkpoint().unwrap();
+    }
+    let history = first.history_of("test").unwrap();
+    let archive = archive_of(&vfs);
+    let before = archive.list(&history).unwrap().layers;
+    // Committed since, and in no layer: on its own disk, and in the
+    // copy another server keeps of its log.
+    add(&db, &mut model, &mut rng, 40);
+    let copy = Path::new("/b/followed/test");
+    vfs.create_dir_all(copy).unwrap();
+    for generation in hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap() {
+        let from = vfs.open(&hoie_database_engine::wal::wal_path(Path::new("/a"), "test", generation), false).unwrap();
+        let mut bytes = vec![0u8; from.len().unwrap() as usize];
+        hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+        let to = vfs.open(&copy.join(format!("wal-{generation}")), true).unwrap();
+        to.write_at(&bytes, 0).unwrap();
+        to.sync().unwrap();
+    }
+    // By a server that keeps few pages: what the log changes is in no
+    // layer until the new history's first, and is kept until then.
+    let second = server(&vfs, "/b", 4);
+    assert!(second.take_up_with(&history, "test", Some(copy)).unwrap());
+    let taken = second.database("test").unwrap();
+    verify(&taken, &model);
+    taken.check().unwrap();
+    let carried = second.history_of("test").unwrap();
+    assert_ne!(carried, history);
+    // The server that had it is there still, and has not heard: it
+    // commits what nobody is answered for, and its next checkpoint's
+    // pages go to the archive as the sixteenth layer of its history.
+    // It has been told to remove nothing, and removes nothing.
+    db.tidy_archive_if(Arc::new(|| false));
+    let mut unanswered = model.clone();
+    add(&db, &mut unanswered, &mut rng, 30);
+    db.checkpoint().unwrap();
+    let after = archive.list(&history).unwrap().layers;
+    assert!(before.iter().all(|layer| after.contains(layer)), "a layer the new history reads was removed: {before:?} then {after:?}");
+    assert!(after.len() > before.len(), "{after:?}");
+    // The new history goes on with what it took, wherever it is read
+    // next: on this server with few of its pages, and on another.
+    add(&taken, &mut model, &mut rng, 30);
+    taken.checkpoint().unwrap();
+    verify(&taken, &model);
+    let handed = second.detach_database(&taken, false).unwrap();
+    assert_eq!(handed, carried);
+    drop(taken);
+    let third = server(&vfs, "/c", 0);
+    assert!(third.take_up(&handed, "test").unwrap());
+    let db = third.database("test").unwrap();
+    verify(&db, &model);
+    db.check().unwrap();
+}
+
+// A copy of the log that begins after a file the archive lacks is not
+// what a history can be carried on with: the commits between are lost.
+#[test]
+fn a_copy_of_the_log_with_a_gap_before_it_is_refused() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(29), Model::new());
+    let first = server(&vfs, "/a", 0);
+    let db = create(&first);
+    add(&db, &mut model, &mut rng, 20);
+    db.checkpoint().unwrap();
+    let history = first.history_of("test").unwrap();
+    add(&db, &mut model, &mut rng, 20);
+    let newest = *hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap().last().unwrap();
+    let copy = Path::new("/b/followed/test");
+    vfs.create_dir_all(copy).unwrap();
+    let from = vfs.open(&hoie_database_engine::wal::wal_path(Path::new("/a"), "test", newest), false).unwrap();
+    let mut bytes = vec![0u8; from.len().unwrap() as usize];
+    hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+    // Kept under the number of a later file than the log goes on with.
+    let to = vfs.open(&copy.join(format!("wal-{}", newest + 2)), true).unwrap();
+    to.write_at(&bytes, 0).unwrap();
+    let second = server(&vfs, "/b", 0);
+    let refused = second.take_up_with(&history, "test", Some(copy));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(second.database("test").is_err());
 }

@@ -82,6 +82,16 @@ pub struct Record {
     /// For a sharded database, the version of its shard map: one more
     /// with each change of it.
     pub map: u64,
+    /// How many servers keep its log, the one that has it among them
+    /// (`follow.rs`): 3 for a part of a sharded database made in a
+    /// cluster of three servers or more, and else none beside its own.
+    pub copies: u8,
+    /// The servers that keep a copy of its log beside the one that has
+    /// it, chosen when it is taken up.
+    pub followers: Vec<String>,
+    /// The term its server has it in: one that would take it over asks
+    /// the copies to promise a higher one.
+    pub term: u64,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -101,6 +111,12 @@ impl Record {
         if !self.shards.is_empty() {
             let bits: Vec<String> = self.shards.iter().map(u8::to_string).collect();
             text.push_str(&format!("shards {}\nmap {}\n", bits.join(","), self.map));
+        }
+        if self.copies > 0 {
+            text.push_str(&format!("copies {}\nterm {}\n", self.copies, self.term));
+            for follower in &self.followers {
+                text.push_str(&format!("follower {follower}\n"));
+            }
         }
         text
     }
@@ -136,6 +152,18 @@ impl Record {
                 }
                 "map" => {
                     record.map = value.parse().ok()?;
+                    continue;
+                }
+                "copies" => {
+                    record.copies = value.parse().ok()?;
+                    continue;
+                }
+                "term" => {
+                    record.term = value.parse().ok()?;
+                    continue;
+                }
+                "follower" => {
+                    record.followers.push(value.to_string());
                     continue;
                 }
                 // What a later build wrote, and this one does not need.
@@ -416,6 +444,9 @@ pub(crate) struct Cluster {
     idle: Duration,
     warm: u64,
     pub settle_after: Duration,
+    /// On how many servers the log of a part of a sharded database
+    /// made here is kept (`ClusterConfig::copies`).
+    copies: u8,
     /// One attach or detach of a database at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The use made of each database this server has.
@@ -424,6 +455,9 @@ pub(crate) struct Cluster {
     /// Told when this server has one database more or fewer: what it
     /// says of itself in the catalog is then written again (`begin`).
     changed: Arc<tokio::sync::Notify>,
+    /// Told when an order this server has is asked something: what
+    /// wakes the task that finishes the transactions left in orders.
+    pub(crate) orders: Arc<tokio::sync::Notify>,
     /// The task that writes it, to be waited for when the server stops.
     saying: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The task that finishes what is left in the orders this server
@@ -440,6 +474,9 @@ pub(crate) struct Cluster {
     /// The shard maps of the sharded databases this server answers
     /// for, as it last read them.
     pub maps: Mutex<HashMap<String, Arc<crate::shards::Sharded>>>,
+    /// The copies of logs this server keeps for others, and the logs it
+    /// has kept by others (`follow.rs`).
+    pub following: Arc<crate::follow::Following>,
 }
 
 /// What those who wait on a shard's part in its database's order are
@@ -482,6 +519,9 @@ pub(crate) struct Activity {
     /// sit idle), and its file is not kept if one still reads it.
     pub busy: AtomicU64,
     gone: tokio::sync::watch::Sender<bool>,
+    /// For the order of a sharded database: who is told of each
+    /// request to it (`Cluster::orders`).
+    pub order: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Activity {
@@ -516,8 +556,34 @@ impl Drop for Turn<'_> {
 }
 
 impl Cluster {
+    #[cfg(test)]
     pub fn open(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>) -> io::Result<Cluster> {
-        Ok(Cluster { catalog: Catalog::at(&config.dir, objects)?, node: config.node.clone(), idle: config.idle, warm: config.warm, settle_after: config.settle_after, turns: Mutex::new(HashMap::new()), uses: Mutex::new(HashMap::new()), stopping: AtomicBool::new(false), changed: Arc::new(tokio::sync::Notify::new()), saying: Mutex::new(None), sweeping: Mutex::new(None), peers: Default::default(), turned: Mutex::new(HashMap::new()), sealed: Mutex::default(), maps: Mutex::new(HashMap::new()) })
+        Self::open_in(config, objects, &std::env::temp_dir().join(format!("database-cluster-test-{}", std::process::id())))
+    }
+
+    /// A server's part in the cluster of `config`, whose own files are
+    /// in `data`.
+    pub fn open_in(config: &ClusterConfig, objects: Option<&crate::ObjectsConfig>, data: &Path) -> io::Result<Cluster> {
+        Ok(Cluster {
+            catalog: Catalog::at(&config.dir, objects)?,
+            node: config.node.clone(),
+            idle: config.idle,
+            warm: config.warm,
+            settle_after: config.settle_after,
+            copies: config.copies,
+            turns: Mutex::new(HashMap::new()),
+            uses: Mutex::new(HashMap::new()),
+            stopping: AtomicBool::new(false),
+            changed: Arc::new(tokio::sync::Notify::new()),
+            orders: Arc::new(tokio::sync::Notify::new()),
+            saying: Mutex::new(None),
+            sweeping: Mutex::new(None),
+            peers: Default::default(),
+            turned: Mutex::new(HashMap::new()),
+            sealed: Mutex::default(),
+            maps: Mutex::new(HashMap::new()),
+            following: Arc::new(crate::follow::Following::new(data, config.lead_after)?),
+        })
     }
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
@@ -539,7 +605,13 @@ impl Cluster {
             activity.requests.fetch_add(1, Ordering::Relaxed);
             return activity.clone();
         }
-        let activity = Arc::new(Activity { requests: AtomicU64::new(1), busy: AtomicU64::new(0), gone: tokio::sync::watch::channel(false).0 });
+        // An order's requests are also told to whoever finishes the
+        // transactions left in it (`order::sweeping`).
+        let order = database_engine::engine::sharded_of(name).is_some_and(|database| name == database_engine::engine::order_name(database)).then(|| self.orders.clone());
+        if let Some(order) = &order {
+            order.notify_one();
+        }
+        let activity = Arc::new(Activity { requests: AtomicU64::new(1), busy: AtomicU64::new(0), gone: tokio::sync::watch::channel(false).0, order });
         uses.insert(name.to_string(), activity.clone());
         drop(uses);
         self.changed.notify_one();
@@ -728,13 +800,28 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         // From the archive: its pages as they are asked for, where the
         // archive has them so and the log holds nothing after them;
         // otherwise all of it, with the log applied.
-        let carried = !warm && !force && state.engine.take_up(&record.history, &name).map_err(|e| e.into_db())?;
+        // And the log after them, where this server kept a copy of it:
+        // what the server that had the database committed last.
+        let copy = cluster.following.copy_of(&name, &record.history);
+        let carried = !warm && !force && state.engine.take_up_with(&record.history, &name, copy.as_deref()).map_err(|e| e.into_db())?;
         if !warm && !carried {
             state.engine.recover_database(&record.history, Moment::End, &name, false).map_err(|e| e.into_db())?;
         }
         state.access.lock().unwrap().set_note(&name, &record.note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
         let history = state.engine.history_of(&name).unwrap_or_default();
-        let loaded = Record { epoch: record.epoch + 1, loaded: true, history, ..record.clone() };
+        // The servers that keep its log beside this one: those that did,
+        // as far as they are still there, and then any others.
+        let followers = match record.copies {
+            0 | 1 => Vec::new(),
+            copies => {
+                let nodes: Vec<String> = cluster.catalog.nodes().map_err(io_error)?.into_iter().filter(|node| *node != cluster.node).collect();
+                let mut chosen: Vec<String> = record.followers.iter().filter(|node| nodes.contains(node)).cloned().collect();
+                chosen.extend(nodes.into_iter().filter(|node| !record.followers.contains(node)));
+                chosen.truncate(usize::from(copies) - 1);
+                chosen
+            }
+        };
+        let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, ..record.clone() };
         if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
             // Taken away meanwhile, which only force does: the copy made
             // here was written to by nobody. One restored from the
@@ -760,6 +847,8 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             let _ = state.engine.end_history_named(&record.history);
         }
         cluster.activity(&state, &name);
+        // From here on its log is kept on its followers too.
+        cluster.following.lead(&state, &name, &loaded);
         Ok(())
     })
     .await?
@@ -822,12 +911,13 @@ fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<
     let _ = state.access.lock().unwrap().remove(name);
     state.gates.lock().unwrap().remove(name);
     cluster.gone(name);
+    cluster.following.stop(name);
     if !record {
         return Ok(());
     }
     match cluster.catalog.read(name).map_err(io_error)? {
         Some(now) if now.node == cluster.node => {
-            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() }, shards: Vec::new(), map: 0 };
+            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() }, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -923,7 +1013,9 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
     let note = state.access.lock().unwrap().note(name);
     let roles = roles_of(&db);
     let now = cluster.catalog.newest(name).map_err(io_error)?;
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0 };
+    // What the record says of where its log is kept stays as it is.
+    let (copies, followers, term) = now.as_ref().filter(|now| !now.dropped).map_or((0, Vec::new(), 0), |now| (now.copies, now.followers.clone(), now.term));
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term };
     // The one here is not the cluster's: it goes. If it carries on the
     // history the cluster's record names (this server was away while
     // the database was taken from it, and nobody has restored it
@@ -974,7 +1066,12 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     if now.as_ref().is_some_and(|now| !now.dropped) {
         return Ok(false);
     }
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0 };
+    // The log of a part of a sharded database is kept on three servers,
+    // where the cluster has that many when the part is made.
+    // The log of a sharded database's part is kept on three servers,
+    // where there are three and this server was not told otherwise.
+    let copies = if cluster.copies >= 3 && database_engine::engine::sharded_of(name).is_some() && cluster.catalog.nodes().map_err(io_error)?.len() >= 3 { 3 } else { 0 };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0, copies, followers: Vec::new(), term: 0 };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
 }
 
@@ -1174,6 +1271,11 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         };
         if stale {
             let history = state.engine.history_of(&name).unwrap_or_default();
+            // Whoever has the database now may be reading what the
+            // archive held of this history: nothing of it is removed.
+            if let Ok(db) = state.engine.database(&name) {
+                db.tidy_archive_if(Arc::new(|| false));
+            }
             match let_go(state, &name, false, true) {
                 Ok(()) => eprintln!("database: cluster: {name:?} was given to another server while this one was away, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
                 Err(e) => return Err(DbError::new(e.code, format!("{name:?} was given to another server while this one was away, and the copy here could not be handed to the archive: {}", e.message))),
@@ -1202,7 +1304,42 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
     });
     *cluster.saying.lock().unwrap() = Some(saying);
     *cluster.sweeping.lock().unwrap() = Some(crate::order::sweeping(&held));
+    // The databases it has whose log others keep too, and the copies
+    // it keeps for others.
+    let mut led = Vec::new();
+    for name in held.engine.names() {
+        // An order that was here when the server stopped may hold
+        // transactions nobody finished.
+        if database_engine::engine::sharded_of(&name).is_some_and(|database| name == database_engine::engine::order_name(database)) {
+            cluster.orders.notify_one();
+        }
+        if let Some(record) = cluster.catalog.read(&name).map_err(io_error)?.filter(|record| record.node == cluster.node) {
+            cluster.following.lead(&held, &name, &record);
+            led.push(name);
+        }
+    }
+    // What this server's logs held when it stopped may be more than its
+    // followers have: a commit it was never answered for. It serves
+    // once they have it too, so that nobody reads here what a follower
+    // that takes the database over would not have; and after a while
+    // without them, since nothing can be written without them either.
+    let until = std::time::Instant::now() + cluster.following.lead_after();
+    while !led.iter().all(|name| cluster.following.caught_up(name)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cluster.following.watch(&held, tokio::runtime::Handle::current());
     Ok(())
+}
+
+/// Stops serving a database that another server has taken over: its
+/// connections are answered `Unavailable`, and its files stay until
+/// this server next starts, which hands them to the archive.
+pub(crate) fn deposed(state: &Arc<State>, name: &str) {
+    let Some(cluster) = &state.cluster else { return };
+    let _ = state.access.lock().unwrap().remove(name);
+    state.gates.lock().unwrap().remove(name);
+    cluster.gone(name);
+    cluster.following.stop(name);
 }
 
 /// When the server stops: it takes no more databases, and lets go of

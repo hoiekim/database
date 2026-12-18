@@ -268,6 +268,7 @@ impl Session {
                 let keys: Vec<(String, u32)> = tables.tables.values().filter_map(|table| Some((table.name.clone(), *shard.keys.get(&table.id)?))).collect();
                 Ok(vec![Response::Text(database_protocol::shard::Map::text(shard.map, &[shard.bits], &keys))])
             }
+            Shard::Follow { .. } => unreachable!("answered before a database is asked for"),
             Shard::CreateTable { .. } => Err(DbError::invalid("a table that is split is made in a sharded database: connect to the database, not to its shard")),
             Shard::Commit { .. } => Err(DbError::invalid("a transaction across shards is committed by its sharded database: connect to the database, not to its shard")),
             Shard::Begin { at } => {

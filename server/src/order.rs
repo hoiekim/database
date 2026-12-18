@@ -708,11 +708,27 @@ async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
 pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
+        // Whether the last look found a transaction in an order. A
+        // server that starts with an order on its disk is told of it
+        // (`cluster::begin`), and looks.
+        let mut left = false;
         loop {
-            let Some(every) = state.upgrade().and_then(|state| Some((state.cluster.as_ref()?.settle_after / 4).clamp(Duration::from_millis(50), Duration::from_secs(2)))) else { return };
+            let Some((every, told)) = state.upgrade().and_then(|state| {
+                let cluster = state.cluster.as_ref()?;
+                Some(((cluster.settle_after / 4).clamp(Duration::from_millis(50), Duration::from_secs(2)), cluster.orders.clone()))
+            }) else {
+                return;
+            };
+            // With nothing left in any order here, nothing wakes until
+            // an order is asked something: a transaction across shards
+            // begins with a request to its order.
+            if !left {
+                told.notified().await;
+            }
             tokio::time::sleep(every).await;
             let Some(state) = state.upgrade() else { return };
             let Some(cluster) = &state.cluster else { return };
+            left = false;
             for name in state.engine.names() {
                 let Some(database) = database_engine::engine::sharded_of(&name).filter(|database| name == order_name(database)) else { continue };
                 let Ok(order) = state.engine.database(&name) else { continue };
@@ -720,6 +736,7 @@ pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 // is no use of the order.
                 let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").limit(1).columns(["at"]), None));
                 let Ok(Some(Value::Timestamp(at))) = oldest.map(|set| set.rows.first().and_then(|row| row.first().cloned())) else { continue };
+                left = true;
                 cluster.activity(&state, &name);
                 if at < database_protocol::time::now_micros() - cluster.settle_after.as_micros() as i64 {
                     if let Err(e) = sweep(&state, database).await {

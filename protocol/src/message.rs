@@ -217,6 +217,32 @@ pub enum Shard {
     /// shards sealed, each under the ticket given here with its shard's
     /// number, on all of those shards or on none.
     Commit { parts: Vec<(u32, Vec<u8>)> },
+    /// To a server, from a server of its cluster, about the database
+    /// `name` whose log the server asked keeps a copy of: what its
+    /// primary of `term` sends it, and what a server that would take
+    /// the database over asks. `history` is the history whose log is
+    /// meant (`docs/PROTOCOL.md`, "Copies of a log").
+    Follow { name: String, term: u64, history: String, ask: Follow },
+}
+
+/// What a server that keeps a copy of a database's log is asked.
+#[cfg(feature = "cluster")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Follow {
+    /// By the primary: it is that, and nothing more.
+    Lead,
+    /// By the primary: these bytes of log file `generation`, at
+    /// `offset`.
+    Append { generation: u64, offset: u64, bytes: Vec<u8> },
+    /// By a server that would be the primary in `term`: take nothing
+    /// more from a primary of an earlier term.
+    Promise,
+    /// By the same: up to `most` bytes of log file `generation`, from
+    /// `offset`.
+    Fetch { generation: u64, offset: u64, most: u32 },
+    /// By the primary: the log files before `generation` are needed no
+    /// more.
+    Forget { generation: u64 },
 }
 
 /// The columns of an `Explain`'s answer, all integers: entries read from
@@ -579,6 +605,32 @@ fn put_request(w: &mut Writer, request: &Request) {
                         w.bytes(ticket);
                     }
                 }
+                Shard::Follow { name, term, history, ask } => {
+                    w.u8(9);
+                    w.str(name);
+                    w.varint(*term);
+                    w.str(history);
+                    match ask {
+                        Follow::Lead => w.u8(1),
+                        Follow::Append { generation, offset, bytes } => {
+                            w.u8(2);
+                            w.varint(*generation);
+                            w.varint(*offset);
+                            w.bytes(bytes);
+                        }
+                        Follow::Promise => w.u8(3),
+                        Follow::Fetch { generation, offset, most } => {
+                            w.u8(4);
+                            w.varint(*generation);
+                            w.varint(*offset);
+                            w.varint(u64::from(*most));
+                        }
+                        Follow::Forget { generation } => {
+                            w.u8(5);
+                            w.varint(*generation);
+                        }
+                    }
+                }
             }
         }
     }
@@ -663,6 +715,19 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
                 }
                 Shard::Commit { parts }
             }
+            9 => Shard::Follow {
+                name: r.str()?,
+                term: r.varint()?,
+                history: r.str()?,
+                ask: match r.u8()? {
+                    1 => Follow::Lead,
+                    2 => Follow::Append { generation: r.varint()?, offset: r.varint()?, bytes: r.bytes()?.to_vec() },
+                    3 => Follow::Promise,
+                    4 => Follow::Fetch { generation: r.varint()?, offset: r.varint()?, most: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("more bytes than a u32 counts"))? },
+                    5 => Follow::Forget { generation: r.varint()? },
+                    other => return Err(DbError::invalid(format!("no request to a copy of a log is numbered {other}"))),
+                },
+            },
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
@@ -1216,6 +1281,11 @@ mod tests {
                 Request::Shard(Shard::Seal),
                 Request::Shard(Shard::Commit { parts: vec![(0, vec![1; 16]), (63, vec![2; 16])] }),
                 Request::Shard(Shard::Commit { parts: Vec::new() }),
+                Request::Shard(Shard::Follow { name: "shop--0".into(), term: 3, history: "shop--0.00112233445566778899aabbccddeeff".into(), ask: Follow::Lead }),
+                Request::Shard(Shard::Follow { name: "shop--0".into(), term: u64::MAX, history: String::new(), ask: Follow::Append { generation: 7, offset: 4096, bytes: vec![1, 2, 3] } }),
+                Request::Shard(Shard::Follow { name: "shop--order".into(), term: 4, history: "h".into(), ask: Follow::Promise }),
+                Request::Shard(Shard::Follow { name: "a".into(), term: 0, history: "h".into(), ask: Follow::Fetch { generation: 7, offset: 0, most: 1 << 20 } }),
+                Request::Shard(Shard::Follow { name: "a".into(), term: 1, history: "h".into(), ask: Follow::Forget { generation: 9 } }),
             ])
             .collect();
         for request in requests {
@@ -1239,7 +1309,7 @@ mod tests {
     #[cfg(feature = "cluster")]
     #[test]
     fn a_sharded_database_is_asked_for_in_the_bytes_the_specification_gives() {
-        // docs/PROTOCOL.md, "A request of version 10, byte by byte".
+        // docs/PROTOCOL.md, "Requests of version 11, byte by byte".
         let create = Request::Admin(Admin::CreateSharded { name: "shop".into(), password: "pw".into(), shards: 64, if_not_exists: true });
         let bytes = [0xe8, 0x07, 0x12, 0x18, 0x04, b's', b'h', b'o', b'p', 0x02, b'p', b'w', 0x40, 0x01];
         assert_eq!(encode_request(&create, 1000), bytes);
@@ -1247,6 +1317,27 @@ mod tests {
         let mut large = bytes[..12].to_vec();
         large.extend([0xff, 0xff, 0xff, 0xff, 0x7f, 0x01]);
         assert!(decode_request(&large).is_err());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_copy_of_a_log_is_asked_in_the_bytes_the_specification_gives() {
+        // docs/PROTOCOL.md, "Copies of a log".
+        let follow = |term: u64, ask: Follow| Request::Shard(Shard::Follow { name: "shop--0".into(), term, history: "h".into(), ask });
+        let head = |term: u8| [&[0xe8, 0x07, 0x17, 0x09, 0x07][..], b"shop--0", &[term, 0x01, b'h']].concat();
+        let cases = [
+            (follow(3, Follow::Append { generation: 7, offset: 4096, bytes: vec![1, 2, 3] }), [head(3), vec![0x02, 0x07, 0x80, 0x20, 0x03, 0x01, 0x02, 0x03]].concat()),
+            (follow(3, Follow::Lead), [head(3), vec![0x01]].concat()),
+            (follow(4, Follow::Promise), [head(4), vec![0x03]].concat()),
+            (follow(4, Follow::Fetch { generation: 7, offset: 0, most: 1 << 20 }), [head(4), vec![0x04, 0x07, 0x00, 0x80, 0x80, 0x40]].concat()),
+            (follow(3, Follow::Forget { generation: 9 }), [head(3), vec![0x05, 0x09]].concat()),
+        ];
+        for (request, bytes) in cases {
+            assert_eq!(encode_request(&request, 1000), bytes);
+            assert_eq!(decode_request(&bytes).unwrap(), (request, 1000));
+        }
+        // An ask that has no number is refused.
+        assert!(decode_request(&[head(3), vec![0x06]].concat()).is_err());
     }
 
     #[test]

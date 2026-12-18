@@ -164,7 +164,18 @@ pub struct Wal {
     pub sync: bool,
     /// Whether each record says when its commit was made.
     stamp: bool,
+    /// Where the log is kept beside this server's disk, if it is: asked
+    /// after each sync, with the file and how far its records go, and
+    /// answered once they are there too. A record counts as on disk
+    /// only then (`docs/SCALING.md`, section 4). An error is the log's:
+    /// it has then failed, as after a sync that did.
+    #[cfg(feature = "cluster")]
+    kept_elsewhere: std::sync::OnceLock<Kept>,
 }
+
+/// Has the log's records, up to a place in a file, kept elsewhere.
+#[cfg(feature = "cluster")]
+pub type Kept = Arc<dyn Fn(u64, u64) -> std::io::Result<()> + Send + Sync>;
 
 fn failed() -> Error {
     Error::Io(std::io::Error::other("an earlier write to the log failed"))
@@ -215,7 +226,22 @@ impl Wal {
             syncs: AtomicU64::new(0),
             sync,
             stamp: false,
+            #[cfg(feature = "cluster")]
+            kept_elsewhere: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Has every sync from now on followed by `keep`: see
+    /// `kept_elsewhere`. Once, for the log's life.
+    #[cfg(feature = "cluster")]
+    pub fn keep_elsewhere(&self, keep: Kept) {
+        let _ = self.kept_elsewhere.set(keep);
+    }
+
+    /// Whether a sync of the log waits for another server as well.
+    #[cfg(feature = "cluster")]
+    pub fn is_kept_elsewhere(&self) -> bool {
+        self.kept_elsewhere.get().is_some()
     }
 
     /// Has every record from now on say when its commit was made, none
@@ -387,11 +413,24 @@ impl Wal {
             synced.syncing = true;
             drop(synced);
             let syncing = Syncing(self, std::thread::panicking());
+            #[cfg(not(feature = "cluster"))]
             let (file, appended) = {
                 let tail = self.tail();
                 (tail.file.clone(), tail.appended)
             };
+            #[cfg(feature = "cluster")]
+            let (file, appended, at) = {
+                let tail = self.tail();
+                (tail.file.clone(), tail.appended, (tail.generation, tail.offset))
+            };
             let result = if self.sync { file.sync() } else { Ok(()) };
+            // On this disk, and then wherever else it is kept: only
+            // then is it what a commit waits for.
+            #[cfg(feature = "cluster")]
+            let result = match (result, self.kept_elsewhere.get()) {
+                (Ok(()), Some(keep)) => keep(at.0, at.1),
+                (result, _) => result,
+            };
             drop(syncing);
             if self.sync {
                 self.syncs.fetch_add(1, Ordering::Relaxed);
@@ -427,6 +466,12 @@ impl Wal {
         let mut tail = self.tail();
         let result = (|| {
             tail.file.sync()?;
+            // All of the file that ends here is kept wherever the log
+            // is, before the next is begun.
+            #[cfg(feature = "cluster")]
+            if let Some(keep) = self.kept_elsewhere.get() {
+                keep(tail.generation, tail.offset)?;
+            }
             let generation = tail.generation + 1;
             let (file, room) = Self::start_file(&*self.vfs, &self.dir, &self.name, &self.uuid, generation)?;
             Ok::<_, Error>((generation, file, room))
