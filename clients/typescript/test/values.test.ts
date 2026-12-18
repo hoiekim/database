@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { ProtocolError, Reader, Writer, getValue, putValue } from "../src/codec.js";
-import { CalendarDate, DbError, Decimal, ErrorCode, Rows, Timestamp, Uuid, configFromUrl, float, fromWire, json, toWire, type Value } from "../src/index.js";
+import { CalendarDate, DbError, Decimal, ErrorCode, Rows, Timestamp, Uuid, address, configFromUrl, float, fromWire, json, toWire, type Value } from "../src/index.js";
 
 function back(value: Value): unknown {
   const w = new Writer();
@@ -197,6 +197,12 @@ test("reads a URL", () => {
   assert.deepEqual([c.port, c.database], [5454, "blog"]);
   const admin = configFromUrl("database://adminpw@localhost");
   assert.deepEqual([admin.database, admin.password], ["", "adminpw"]);
+  assert.deepEqual([admin.socket, admin.optimisticRuns, address(admin)], [undefined, 2, "localhost:5454"]);
+  const local = configFromUrl("database://shop:pw@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock&optimistic_runs=1");
+  assert.deepEqual([local.socket, local.optimisticRuns, address(local)], ["/run/database/database.sock", 1, "/run/database/database.sock"]);
+  assert.equal(configFromUrl("database://shop:pw@localhost?optimistic_runs=0").optimisticRuns, 0);
+  assert.equal(configFromUrl("database://shop:pw@localhost?optimistic_runs=%2B3").optimisticRuns, 3);
+  assert.equal(configFromUrl("database://shop:pw@localhost?optimistic_runs=18446744073709551615").optimisticRuns, Number.MAX_SAFE_INTEGER);
   c = configFromUrl("database://d:a%3Ab%40c@h?connect_timeout=2&lock_wait=0.25");
   assert.deepEqual([c.password, c.connectTimeout, c.lockWait], ["a:b@c", 2, 0.25]);
   assert.equal(c.tls, undefined);
@@ -204,6 +210,8 @@ test("reads a URL", () => {
   assert.deepEqual(configFromUrl("database://shop:pw@db?tls=on").tls, {});
   assert.deepEqual(configFromUrl("database://shop:pw@10.0.0.5?tls_ca=%2Fetc%2Fdatabase%2Fca.pem&tls_name=db.example.com").tls, { ca: "/etc/database/ca.pem", name: "db.example.com" });
   assert.deepEqual(configFromUrl("database://shop:pw@db?tls_name=db.example.com&tls=on").tls, { name: "db.example.com" });
+  assert.deepEqual(configFromUrl("database://shop:pw@db?tls=on&tls_cert=server.pem").tls, { cert: "server.pem" });
+  assert.deepEqual(configFromUrl("database://shop:pw@db?tls_cert=server.pem&tls_name=db.example.com").tls, { cert: "server.pem", name: "db.example.com" });
   assert.equal(c.role, undefined);
   // A role is a setting, and the password before the host is then the role's.
   const role = configFromUrl("database://shop:rolepw@db?role=reader");
@@ -227,7 +235,18 @@ test("reads a URL", () => {
     "database://a:b@h/d?tls_name=db&tls=off",
     "database://a:b@h/d?tls_ca=",
     "database://a:b@h/d?tls_name=",
-    "database://a:b@h/d?tls_cert=server.pem",
+    "database://a:b@h/d?tls_cert=",
+    "database://a:b@h/d?tls_ca=a&tls_cert=b",
+    "database://a:b@h/d?tls_cert=a&tls_cert=b",
+    "database://a:b@h/d?tls=off&tls_cert=server.pem",
+    "database://a:b@h/d?tls=on&socket=%2Frun%2Fdb.sock",
+    "database://a:b@h/d?socket=%2Frun%2Fdb.sock&tls_cert=server.pem",
+    "database://a:b@h/d?socket=",
+    "database://a:b@h/d?optimistic_runs=two",
+    "database://a:b@h/d?optimistic_runs=-1",
+    "database://a:b@h/d?optimistic_runs=1.5",
+    "database://a:b@h/d?optimistic_runs=",
+    "database://a:b@h/d?optimistic_runs=18446744073709551616",
     "database://a:b@h/d?role=",
     "database://a:b@h/d?role",
     // A role is a role of a database, and this URL names none.

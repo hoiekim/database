@@ -57,12 +57,11 @@ class ErrorCode(IntEnum):
     #: beside it has since changed. Nothing of it took effect: run it again.
     CONFLICT = 22
     #: A prepared statement was named by its number alone on a connection
-    #: that does not keep it. Only in answer to a request this client
-    #: does not send (protocol version 3).
+    #: that does not keep it. The client sends it again whole by itself,
+    #: so this reaches no caller.
     NOT_PREPARED = 23
     #: A statement of a batch did not affect as many rows as the batch
-    #: said it must. Only in answer to a request this client does not
-    #: send (protocol version 3).
+    #: said it must (``Batch.expect``). Nothing of the batch took effect.
     UNMET = 24
 
     @staticmethod

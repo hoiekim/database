@@ -355,7 +355,15 @@ class Subquery:
     kind: SubqueryKind
 
 
-ExprNode = Union[Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery]
+@dataclass(frozen=True)
+class Param:
+    """In a prepared statement: the value given for parameter ``n``,
+    counted from 0."""
+
+    n: int
+
+
+ExprNode = Union[Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery, Param]
 
 
 # ---------------------------------------------------------------- queries
@@ -433,7 +441,13 @@ class Search:
     match_prefix: bool = False
 
 
-Access = Union[Primary, Index, Walk, Search]
+@dataclass(frozen=True)
+class Whole:
+    """Every row, read from the table itself in primary key order,
+    whatever the filter."""
+
+
+Access = Union[Primary, Index, Walk, Search, Whole]
 
 
 @dataclass(frozen=True)

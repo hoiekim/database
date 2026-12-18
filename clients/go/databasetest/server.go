@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -49,7 +50,12 @@ func Repository() string {
 }
 
 // Fixture is a file of protocol/fixtures/tls: the test authority ca.pem,
-// the server's server.pem and server.key signed by it, and a stranger's.
+// the server's server.pem and server.key signed by it, and a stranger's;
+// and chain-ca.pem, the intermediate authority intermediate-ca.pem it
+// issued, and the certificates that one issued, each followed by it:
+// intermediate.pem (for the same names as server.pem), common-name.pem
+// (database.test only as its subject's common name) and
+// partial-wildcard.pem (for d*.example.test).
 func Fixture(name string) string {
 	return filepath.Join(Repository(), "protocol", "fixtures", "tls", name)
 }
@@ -111,16 +117,31 @@ type Server struct {
 	// and connections in the clear only where it is optional.
 	TLS  string
 	Port int
-	path string
-	dir  string
-	log  *os.File
-	cmd  *exec.Cmd
-	exit chan struct{}
+	// certificate and key are the files of the certificate it serves,
+	// where it is not the fixtures' server.pem.
+	certificate, key string
+	// settings are set in the server's environment besides the usual,
+	// each NAME=value.
+	settings []string
+	path     string
+	dir      string
+	log      *os.File
+	cmd      *exec.Cmd
+	exit     chan struct{}
 }
 
 // NewServer starts a server, stopped when the test ends. Without a
 // server binary the test is skipped.
 func NewServer(t testing.TB, tls string) *Server {
+	t.Helper()
+	return NewServerWith(t, tls)
+}
+
+// NewServerWith is NewServer with settings in the server's environment
+// as well, each NAME=value: DATABASE_SOCKET, DATABASE_ARCHIVE and the
+// like, with {port} in a value standing for the server's port. They
+// hold when it restarts too.
+func NewServerWith(t testing.TB, tls string, settings ...string) *Server {
 	t.Helper()
 	path := binary(t)
 	if path == "" {
@@ -138,7 +159,34 @@ func NewServer(t testing.TB, tls string) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{TLS: tls, Port: port, path: path, dir: dir, log: log}
+	s := &Server{TLS: tls, Port: port, settings: settings, path: path, dir: dir, log: log}
+	t.Cleanup(s.Stop)
+	s.start(t)
+	return s
+}
+
+// NewServerServing is NewServer serving only under TLS, with the
+// certificate (and the chain after it) in the PEM file certificate and
+// its key in key. Its Config takes exactly that certificate.
+func NewServerServing(t testing.TB, certificate, key string) *Server {
+	t.Helper()
+	path := binary(t)
+	if path == "" {
+		t.Skip("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
+	}
+	port, err := freePort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("", "database-go-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{TLS: "required", Port: port, certificate: certificate, key: key, path: path, dir: dir, log: log}
 	t.Cleanup(s.Stop)
 	s.start(t)
 	return s
@@ -151,7 +199,14 @@ func (s *Server) environment(extra ...string) []string {
 		"DATABASE_LISTEN=127.0.0.1:"+strconv.Itoa(s.Port),
 	)
 	if s.TLS != "" {
-		env = append(env, "DATABASE_TLS_CERT="+Fixture("server.pem"), "DATABASE_TLS_KEY="+Fixture("server.key"), "DATABASE_TLS="+s.TLS)
+		certificate, key := Fixture("server.pem"), Fixture("server.key")
+		if s.certificate != "" {
+			certificate, key = s.certificate, s.key
+		}
+		env = append(env, "DATABASE_TLS_CERT="+certificate, "DATABASE_TLS_KEY="+key, "DATABASE_TLS="+s.TLS)
+	}
+	for _, setting := range s.settings {
+		env = append(env, strings.ReplaceAll(setting, "{port}", strconv.Itoa(s.Port)))
 	}
 	return append(env, extra...)
 }
@@ -190,6 +245,13 @@ func (s *Server) start(t testing.TB) {
 	}
 }
 
+// HasFiles is whether the server has the files of the named database:
+// in a cluster, whether it is the server that has the database now.
+func (s *Server) HasFiles(database string) bool {
+	_, err := os.Stat(filepath.Join(s.dir, "data", database+".db"))
+	return err == nil
+}
+
 // ReadLog is what the server has written.
 func (s *Server) ReadLog() string {
 	data, _ := os.ReadFile(filepath.Join(s.dir, "server.log"))
@@ -213,6 +275,9 @@ func (s *Server) ConfigWith(name, password string, clear bool) database.Config {
 	config := database.NewConfig("127.0.0.1", s.Port, name, password)
 	if s.TLS != "" && !clear {
 		config.TLS = &database.TLS{CA: Fixture("ca.pem")}
+		if s.certificate != "" {
+			config.TLS = &database.TLS{Cert: s.certificate}
+		}
 	}
 	return config
 }
@@ -253,9 +318,9 @@ func connect(t testing.TB, config database.Config) *database.Client {
 	return client
 }
 
-// Role runs `database role <arguments>` against this server: this
-// client does not send the requests that make a role or grant it
-// anything. password is the new role's, for create.
+// Role runs the server binary's own `database role <arguments>` against
+// this server, as an operator would: the client's Roles does the same
+// over a connection. password is the new role's, for create.
 func (s *Server) Role(t testing.TB, password string, arguments ...string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

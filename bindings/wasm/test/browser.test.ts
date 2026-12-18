@@ -663,3 +663,32 @@ test("the browser's locks are held until let go of, and refused meanwhile", asyn
   await held;
   await fake.request("x", { ifAvailable: true }, async (lock) => assert.notEqual(lock, null));
 });
+
+test("a client's optimisticRuns: a transaction runs beside the other writers, or holds the write lock", async (t) => {
+  const here = await openIn(origin(t), "data");
+  try {
+    const db = await here.database("shop");
+    await db.createTable(accounts());
+    await db.insert(Insert.into("accounts").set("id", 1).set("balance", 10));
+    await db.insert(Insert.into("accounts").set("id", 2).set("balance", 0));
+    const other = await here.database("shop", { lockWait: 0.2 });
+    // Whether another writer gets in while the transaction is open: it
+    // does beside a run that holds no lock, and waits in vain for one
+    // that holds the write lock.
+    const how = (client: Client): Promise<string> =>
+      client.transaction(async (tx) => {
+        await tx.update(Update.table("accounts").key([1]).set("balance", 11));
+        return other.exclusive((o) => o.update(Update.table("accounts").key([2]).set("balance", 1))).then(
+          () => "beside",
+          (e: unknown) => {
+            assert.ok(e instanceof DbError && e.code === ErrorCode.LockTimeout, String(e));
+            return "locked";
+          },
+        );
+      });
+    assert.equal(await how(db), "beside");
+    assert.equal(await how(await here.database("shop", { optimisticRuns: 0 })), "locked");
+  } finally {
+    await here.close();
+  }
+});
