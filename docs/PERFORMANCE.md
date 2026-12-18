@@ -3320,7 +3320,7 @@ taken in turn and the middle one given:
 
 ```sh
 BENCH_SERVERS=1 BENCH_SHARDS=1 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
-BENCH_SERVERS=1 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
+BENCH_SERVERS=1 BENCH_SHARDS=4 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
 ```
 
 | Reads only (workload C) | a database of the cluster | a sharded database of one shard | | a database of the cluster | of four shards |

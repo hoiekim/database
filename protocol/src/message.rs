@@ -165,7 +165,7 @@ pub enum Request {
     Explain(Box<Request>),
     /// A request of a sharded database, or between the servers of a
     /// cluster that hold its shards (`docs/SCALING.md`). From version
-    /// 10, and only in a build with `cluster`.
+    /// 11, and only in a build with `cluster`.
     #[cfg(feature = "cluster")]
     Shard(Shard),
 }
@@ -368,7 +368,7 @@ pub enum Admin {
     /// To a server that is one of a cluster: makes a database split into
     /// `shards` shards, a power of two, each a database of its own with
     /// the database's password, and the order its transactions across
-    /// shards go through (`docs/SCALING.md`). From version 10, and only
+    /// shards go through (`docs/SCALING.md`). From version 11, and only
     /// in a build with `cluster`.
     #[cfg(feature = "cluster")]
     CreateSharded { name: String, password: String, shards: u32, if_not_exists: bool },

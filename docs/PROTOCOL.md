@@ -1420,7 +1420,7 @@ is answered `Conflict`.
 A write that touches several shards is an **entry** of the database's
 order (`SCALING.md`, section 5): a row of the table `entries` of the
 database `<name>--order`, whose `body` is a `varint` count of parts and
-for each a `varint` shard number and the part as `bytes`. `Run` carries
+for each a `u32` shard number and the part as `bytes`. `Run` carries
 one part to its shard with the entry's `position` (its row's number),
 the position `prev` of the entry before it that touched this shard (0:
 none), a position `settled` up to which every entry has its outcome on

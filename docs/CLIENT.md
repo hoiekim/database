@@ -1052,7 +1052,7 @@ below; the other clients have them with no feature to turn on.
 
 ```rust
 admin.admin().create_sharded_database("shop", "password", 16).await?;   // 16 shards: a power of two, from 1 to 1024
-let db = Client::connect_url("db://shop:password@router/shop").await?;
+let db = Client::connect_url("database://shop:password@router/shop").await?;
 db.create_sharded_table(orders, ["customer"]).await?;   // split by the first column of its primary key
 db.create_reference_table(items).await?;                // copied whole into every shard
 ```
