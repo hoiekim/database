@@ -2271,7 +2271,7 @@ impl Session {
                     if state.cluster.is_some() {
                         let (work, asked) = (state.clone(), name.clone());
                         if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
-                            in_place(move || crate::cluster::drop_sharded(&state, &name, &record))?;
+                            Box::pin(crate::cluster::drop_sharded(&state, &name, &record)).await?;
                             return Ok(vec![Response::Ok]);
                         }
                         let found = in_place(move || crate::cluster::drop_elsewhere(&state, &name))?;
@@ -2296,6 +2296,11 @@ impl Session {
                 }
                 #[cfg(feature = "cluster")]
                 if state.cluster.is_some() && state.engine.database(&name).is_err() {
+                    let (work, asked) = (state.clone(), name.clone());
+                    if let Some(record) = in_place(move || crate::cluster::sharded_record(&work, &asked))? {
+                        Box::pin(crate::cluster::set_sharded_password(&state, &name, &record, &password)).await?;
+                        return Ok(vec![Response::Ok]);
+                    }
                     in_place(move || crate::cluster::set_password_elsewhere(&state, &name, &password))?;
                     return Ok(vec![Response::Ok]);
                 }

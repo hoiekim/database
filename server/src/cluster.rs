@@ -751,13 +751,15 @@ pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
     }
     let _turn = cluster.turn(name).await;
     let (work, name) = (state.clone(), name.to_string());
-    blocking(move || let_go(&work, &name, true)).await?
+    blocking(move || let_go(&work, &name, true, true)).await?
 }
 
 /// `detach`, by whoever has the database's turn. With `record` false
 /// the cluster's record is left as it is: for a copy that the record
-/// does not give to this server.
-fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
+/// does not give to this server. With `warm` false its file is not kept
+/// here, and whichever server has the fewest databases is given it
+/// when it is next asked for.
+fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<()> {
     let cluster = state.cluster.as_ref().unwrap();
     let db = state.engine.database(name).map_err(|e| e.into_db())?;
     // No write from here on: what the archive is handed is all of it.
@@ -776,7 +778,7 @@ fn let_go(state: &Arc<State>, name: &str, record: bool) -> DbResult<()> {
         std::thread::sleep(Duration::from_millis(1));
     }
     let read_now = reading();
-    let keep = record && size <= cluster.warm && !read_now;
+    let keep = record && warm && size <= cluster.warm && !read_now;
     // What each role's password is known by, for the record: read now,
     // while the database is here to be read and takes no more changes.
     let roles = roles_of(&db);
@@ -995,7 +997,15 @@ pub(crate) fn create_sharded(state: &Arc<State>, name: &str, password: &str, sha
             }
             state.access.lock().unwrap().set(part, password).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
         }
-        note_local(state)
+        note_local(state)?;
+        // Made here, they are not this server's to keep: each goes to
+        // the archive, and is taken up by whichever server has the
+        // fewest databases when it is first asked for. So the shards of
+        // a database are spread over the servers there are.
+        for part in &parts {
+            let_go(state, part, true, false)?;
+        }
+        Ok(())
     })();
     if let Err(e) = outcome {
         for part in made.iter().rev() {
@@ -1015,27 +1025,69 @@ pub(crate) fn sharded_record(state: &Arc<State>, name: &str) -> DbResult<Option<
     Ok(cluster.catalog.read(name).map_err(io_error)?.filter(Record::sharded))
 }
 
-/// Drops a sharded database: each of its shards and its order where they
-/// are, here or in the archive, then its record. A part another server
-/// has is that server's to drop: the request is refused, and what was
-/// dropped of the parts stays dropped, so that asking again finishes it.
-pub(crate) fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResult<()> {
+/// Drops a sharded database: each of its shards and its order where
+/// they are, on this server, on another or in the archive, then its
+/// record. What was dropped of the parts stays dropped if one cannot
+/// be, so that asking again finishes it.
+pub(crate) async fn drop_sharded(state: &Arc<State>, name: &str, record: &Record) -> DbResult<()> {
     use database_engine::engine::{order_name, shard_name};
-    let parts = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]);
+    use database_protocol::message::{Admin, Request};
+    let cluster = state.cluster.as_ref().unwrap();
+    let parts: Vec<String> = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
     for part in parts {
-        if state.engine.database(&part).is_ok() {
-            state.engine.drop_database(&part).map_err(|e| e.into_db())?;
-            state.access.lock().unwrap().remove(&part).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-            forget(state, &part)?;
-        } else {
-            drop_elsewhere(state, &part)?;
+        let (work, asked) = (state.clone(), part.clone());
+        let at = blocking(move || {
+            let cluster = work.cluster.as_ref().unwrap();
+            if work.engine.database(&asked).is_ok() {
+                work.engine.drop_database(&asked).map_err(|e| e.into_db())?;
+                work.access.lock().unwrap().remove(&asked).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+                forget(&work, &asked)?;
+                return Ok(None);
+            }
+            match cluster.catalog.read(&asked).map_err(io_error)? {
+                Some(now) if !now.node.is_empty() && now.node != cluster.node => Ok(Some(now.node)),
+                _ => drop_elsewhere(&work, &asked).map(|_| None),
+            }
+        })
+        .await??;
+        // Another server has it: that server drops it.
+        if at.is_some() {
+            cluster.peers.ask(state, &part, &Request::Admin(Admin::DropDatabase { name: part.clone(), if_exists: true }), 1).await?;
         }
     }
+    cluster.maps.lock().unwrap().remove(name);
+    let (catalog, name, epoch) = (cluster.catalog.clone(), name.to_string(), record.epoch);
+    blocking(move || match catalog.swap(&name, epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
+        true => Ok(()),
+        false => Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing: try again"))),
+    })
+    .await?
+}
+
+/// Gives a sharded database another password: each of its shards and
+/// its order, wherever they are, then its record, which a connection to
+/// the database itself is checked against.
+pub(crate) async fn set_sharded_password(state: &Arc<State>, name: &str, record: &Record, password: &str) -> DbResult<()> {
+    use database_engine::engine::{order_name, shard_name};
+    use database_protocol::message::{Admin, Request};
     let cluster = state.cluster.as_ref().unwrap();
-    if !cluster.catalog.swap(name, record.epoch, &Record { epoch: 0, dropped: true, ..Record::default() }).map_err(io_error)? {
-        return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} is changing: try again")));
+    let Some(note) = crate::access::secret(password) else { return Err(DbError::invalid("a database's password must not be empty")) };
+    let parts: Vec<String> = (0..record.shards.len() as u32).map(|n| shard_name(name, n)).chain([order_name(name)]).collect();
+    for part in parts {
+        // Whichever server has it sets it, and one is given it if none has.
+        cluster.peers.ask(state, &part, &Request::Admin(Admin::SetPassword { name: part.clone(), password: password.to_string() }), 1).await?;
     }
-    Ok(())
+    let (catalog, name) = (cluster.catalog.clone(), name.to_string());
+    blocking(move || {
+        for _ in 0..64 {
+            let Some(now) = catalog.read(&name).map_err(io_error)?.filter(Record::sharded) else { return Ok(()) };
+            if catalog.swap(&name, now.epoch, &Record { epoch: 0, note: note.clone(), ..now.clone() }).map_err(io_error)? {
+                return Ok(());
+            }
+        }
+        Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")))
+    })
+    .await?
 }
 
 /// Says that a database is no more.
@@ -1098,7 +1150,7 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         };
         if stale {
             let history = state.engine.history_of(&name).unwrap_or_default();
-            match let_go(state, &name, false) {
+            match let_go(state, &name, false, true) {
                 Ok(()) => eprintln!("database: cluster: {name:?} was given to another server while this one was away, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
                 Err(e) => return Err(DbError::new(e.code, format!("{name:?} was given to another server while this one was away, and the copy here could not be handed to the archive: {}", e.message))),
             }

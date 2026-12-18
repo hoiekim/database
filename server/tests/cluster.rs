@@ -885,6 +885,19 @@ async fn a_sharded_database_is_made_of_shards_that_are_databases() -> DbResult<(
     Client::connect_url(&url(&router, "shop")).await?.ping().await?;
     let wrong = Client::connect_url(&format!("database://shop:wrong@{}", router.addr())).await;
     assert_eq!(wrong.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    // The parts are spread over the servers, not kept by the one that
+    // made them: each of the two has some of the five.
+    for node in &_nodes {
+        let has = ["shop--0", "shop--1", "shop--2", "shop--3", "shop--order"].iter().filter(|part| catalog.read(part).unwrap().unwrap().node == at(node)).count();
+        assert!((2..=3).contains(&has), "a server has {has} of the five parts");
+    }
+    // Its password is every part's, and is changed on all of them.
+    admin.admin().set_password("shop", "another-password").await?;
+    for part in ["shop", "shop--0", "shop--3", "shop--order"] {
+        let old = Client::connect_url(&url(&router, part)).await;
+        assert_eq!(old.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "{part} with the password it had");
+        Client::connect_url(&format!("database://{part}:another-password@{}", router.addr())).await?.ping().await?;
+    }
     // No client makes a database of a shard's name.
     assert_eq!(admin.admin().create_database("other--0", PASSWORD).await.unwrap_err().code, ErrorCode::InvalidRequest);
 
