@@ -157,9 +157,10 @@ fn disk_bytes(dir: &Path) -> (u64, u64) {
                     data += d;
                     log += l;
                 }
-            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" || is_pebble_log(&name) {
-                // This server's log, SQLite's, rqlite's Raft log, and
-                // the log of CockroachDB's store.
+            } else if name.contains(".wal-") || name.ends_with("-wal") || name == "raft.db" || is_pebble_log(&name) || (name.starts_with("wal-") && dir.components().any(|part| part.as_os_str() == "followed")) {
+                // This server's log, SQLite's, rqlite's Raft log, the
+                // log of CockroachDB's store, and the copy a server of
+                // a cluster keeps of another's log.
                 log += meta.len();
             } else {
                 data += meta.len();

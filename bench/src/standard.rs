@@ -111,6 +111,9 @@ struct Footprint {
     /// Of the data, the file of nothing CockroachDB sets aside in a new
     /// store, to delete when its disk is full.
     ballast: Option<u64>,
+    /// What a cluster's servers share: its archive, which holds each
+    /// database's pages and log beside the servers' own files.
+    shared: Option<u64>,
     binary: Option<u64>,
 }
 
@@ -146,7 +149,11 @@ async fn footprint(started: &Started, idle: u64, peaks: Vec<limits::Peak>, binar
     }
     // Each store of CockroachDB sets its own aside.
     let ballast: u64 = servers.iter().filter_map(|server| std::fs::metadata(server.dir.join("auxiliary").join("EMERGENCY_BALLAST")).ok()).map(|m| m.len()).sum();
-    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: (ballast > 0).then_some(ballast), binary }
+    let shared = started.router.as_ref().map(|cluster| {
+        let (data, log) = disk_bytes(&cluster.shared);
+        data + log
+    });
+    Footprint { servers: servers.len(), idle, after, peak: most, cpu, disk, ballast: (ballast > 0).then_some(ballast), shared, binary }
 }
 
 fn binary_of(name: &str, binary: &std::path::Path, cluster_binary: &std::path::Path) -> Option<u64> {
@@ -254,6 +261,9 @@ fn footprints<'a>(names: &[&str], footprints: impl Iterator<Item = &'a Footprint
     row(std::iter::once("CPU for the whole run".to_string()).chain(footprints.clone().map(|f| format!("{:.1} s", f.cpu))));
     row(std::iter::once("Data files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.0))));
     row(std::iter::once("Log files on disk".to_string()).chain(footprints.clone().map(|f| mb(f.disk.1))));
+    if footprints.clone().any(|f| f.shared.is_some()) {
+        row(std::iter::once("The archive its servers share".to_string()).chain(footprints.clone().map(|f| f.shared.map_or(String::new(), mb))));
+    }
     row(std::iter::once("Binary".to_string()).chain(footprints.clone().map(|f| f.binary.map_or("".to_string(), |b| format!("{b} B")))));
     for (name, f) in names.iter().zip(footprints) {
         if let Some(ballast) = f.ballast {

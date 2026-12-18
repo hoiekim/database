@@ -2676,36 +2676,63 @@ servers and a router in one process, rows of a kilobyte.
 
 | | |
 |---|---:|
-| A database created, connected to, and its first request answered | 7 ms |
-| A row by its key, to the server itself | 50 µs |
-| The same through the router | 59 µs |
-| A connection to a database that is awake, and a row read | 0.7 ms |
+| A database created, connected to, and its first request answered | 4.4 ms |
+| A row by its key, to the server itself | 46 µs |
+| The same through the router | 53 µs |
+| A connection to a database that is awake, and a row read | 0.6 ms |
 
-The router costs each request **about 9 µs**, a sixth of the
+The router costs each request **about 7 µs**, a seventh of the
 shortest request there is: one more pass through the loopback and one
 copy. Between pods it is one more hop of the cluster's network, which
 this does not measure.
 
 Waking a database, from the connection to the first row:
 
-| Data file | from the file its server kept | from the archive |
+| Data file | from the file its server kept | from the archive, on a server that has none of it |
 |---:|---:|---:|
-| 1 MB | 9 ms | 14 ms |
-| 98 MB | 9 ms | 461 ms |
-| 980 MB | 7 ms | 3,650 ms |
+| 1 MB | 4.9 ms | 6.0 ms |
+| 98 MB | 5.0 ms | 4.9 ms |
+| 980 MB | 5.0 ms | 7.8 ms |
+| 4,335 MB | | 15.2 ms |
 
-And letting one go: 6 to 14 ms where the file is kept, whatever its
-size; where it is not, 4 ms for a megabyte, 59 ms for a hundred, 0.6 s
-for a gigabyte, which is the checkpoint that hands the archive the last
-of its log.
+And letting one go: 3 to 4 ms whatever its size, kept or not; but the
+first time after a load, up to 0.1 s for a hundred megabytes, 0.7 s for
+a gigabyte and 8.7 s for four, which is the checkpoint that hands the
+archive the pages the load wrote last.
 
 From the kept file the cost is three records written to the catalog,
-a rename and the opening of the file: it does not grow with the
-database. From the archive the file is copied and checked page by
-page, at about 250 MB a second here, and then carries on as a history
-of its own whose base is written at its first checkpoint: twice the
-database's size in writes. Both would be saved by reading pages from
-the archive as they are asked for, which the engine does not do.
+a rename and the opening of the file. From the archive it is those,
+and the reading of what says which of the archive's files hold which
+pages: four bytes for each page written since the database's last
+base, and no page (`DESIGN.md`, "Pages in the archive"). Neither grows
+with the database, where G1 of `SCALING.md` asks for half a second
+whatever the size. Before the archive held pages, a database was
+copied from it whole: 14 ms for a megabyte, 461 ms for a hundred and
+3.7 s for a gigabyte, and as much again in writes for the base of the
+history that carried it on.
+
+What is not here when a database wakes is read when it is asked for.
+After waking on a server that had none of it, the four gigabytes:
+
+| | time | on the server's volume afterwards |
+|---|---:|---:|
+| Woken, and one row read | 15 ms | 0 MB |
+| 2,000 rows by their keys, from all over it, the first time | 0.08 ms each | 28 MB |
+| The same rows again | 0.05 ms each | 28 MB |
+| Every row counted | 6.6 s | 4,335 MB |
+
+**A database larger than its server.** The same, on servers told to
+keep 400 MB of their databases' pages (`DATABASE_PAGES_MB=400`), a
+tenth of the database: woken and a row read in 15 ms with nothing on
+the volume; the 2,000 rows at 0.07 ms each the first time and 0.05 ms
+again, with 28 MB on the volume; every row counted in 11.4 s, with 398
+MB on the volume at the end. The count reads every page from the
+archive once and lets go of what it read before, so it takes about
+twice what it takes a server that keeps them all. The archive here is
+a directory on the same disk; in an object store each page not yet
+here is a request ("In an object store"). G1 names a database of a
+terabyte on servers that hold a tenth of it: that was not run here,
+where the disk has 56 GB free.
 
 ### In an object store
 
@@ -3195,6 +3222,94 @@ the memory freed by its last request was handed back: 4.7 MB with none,
 about 57 kB a database. A cluster's server holds a shard as a database,
 so 64 shards awake cost it about 5 MB, against CockroachDB's 398 MB at
 rest.
+
+### A sharded database on three servers
+
+What phases 1 to 4 of `SCALING.md` built, run: TPC-C against a
+database of four shards on three servers, with its log on one server
+and on three, beside three nodes of CockroachDB. **Every server here
+is a process on the one 4-core machine of "Against rqlite"**, with the
+benchmark's client on the same cores and all of them on one disk; the
+cluster's archive and catalog are a local directory. So this is not
+the run on three machines that G3 names: it shows what the servers do
+with the same cores between them, and nothing of a network.
+
+```sh
+BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only sharded --cluster-binary target/release/database-cluster
+DATABASE_COPIES=1 BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only sharded --cluster-binary target/release/database-cluster
+BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only cockroaches
+```
+
+4 warehouses, split by warehouse over the shards, 16 terminals, 30
+seconds, the transactions sent as batches ("TPC-C sent as batches"), by
+a client that sends each to its shard and the 11% that touch two
+warehouses to the database. Three runs of each of the first two, taken
+in turn, the middle one given and the least and most in brackets;
+CockroachDB 26.4.2 as it ships, three nodes and three copies of every
+range, the better of two runs. All twelve consistency conditions held
+after every run.
+
+| | its log on one server | **on three** | CockroachDB, three nodes | on three / CockroachDB |
+|---|---:|---:|---:|---:|
+| New-Orders a minute (tpmC) | 65,122 (54,162–66,434) | **53,104** (44,710–53,963) | 4,666 | **11.4** |
+| Cores the servers kept busy | 2.33 | 2.46 | 3.44 | |
+| tpmC a busy core | 27,939 (24,536–28,170) | **20,793** (18,417–21,959) | 1,358 | **15.3** |
+| New-Order, median and 99th percentile | 3.7 ms, 96.7 ms | 4.8 ms, 108.6 ms | 123.2 ms, 388.4 ms | |
+| Payment | 3.9 ms, 25.1 ms | 5.1 ms, 24.3 ms | 31.3 ms, 219.8 ms | |
+| Order-Status | 2.2 ms, 6.6 ms | 2.8 ms, 7.4 ms | 11.1 ms, 24.6 ms | |
+| Delivery | 4.4 ms, 24.0 ms | 5.6 ms, 19.9 ms | 140.6 ms, 379.4 ms | |
+| Stock-Level | 3.2 ms, 7.4 ms | 3.8 ms, 8.8 ms | 17.4 ms, 207.9 ms | |
+| Memory of a server when idle | 2.5 MB | 2.6 MB | 352.2 MB | 1/135 |
+| Most memory a server held | 98.1 MB | 98.8 MB | 1,766.6 MB | 1/18 |
+| Binary | 4,910,056 B | the same | 355,408,456 B, and libraries | 1/72 |
+
+G3 asks for twice CockroachDB's New-Orders a minute for each busy
+core, on the same machines and number of servers: here it is 15 times,
+with the log on three servers, and 11 times in all. G5 asks for a
+quarter of its memory under load, a tenth idle and a tenth of its
+binary: an 18th, a 135th and a 72nd. The other comparator G3 names,
+TiDB, was not run: the benchmark has no client for MySQL's protocol.
+
+**What three copies cost.** Kept on three servers, the log costs a
+fifth of the New-Orders (0.82) and a quarter of what a busy core does
+(0.74), and each transaction about a millisecond: the trip to a
+follower and its sync, on a machine where the followers sync to the
+disk the primaries sync to and run on the cores they run on. The
+figure with one copy is what it was before pages and copies were
+built: 65,287 New-Orders a minute then, in a run of 15 seconds, and
+65,122 now.
+
+**On disk**, after the load and one run with the log on three servers:
+
+| | this cluster | CockroachDB, three nodes |
+|---|---:|---:|
+| Data files on the servers | 740.0 MB, once | 847.7 MB, three copies, besides 3,072 MB of ballast |
+| Log files on the servers | 87.2 MB, the followers' copies among them | 1,018.4 MB |
+| The archive the servers share | 1,994.4 MB | |
+| All of it | 2,821.6 MB | 1,866.1 MB |
+
+The servers' own disks hold 0.44 of what CockroachDB's hold. The
+archive, which is where the pages and the log of every checkpoint go
+and what a database is restored from to any moment, takes more than
+twice that again, so in all this cluster holds 1.5 times
+CockroachDB's bytes for the same four warehouses, where G5 asks for no
+more than its. CockroachDB compresses its rows; pages here are not
+compressed yet (`SCALING.md`, section 6), and every checkpoint's
+changed pages are kept in the archive until a base stands in for them.
+
+**When a server is killed.** `what_a_takeover_costs` in
+`server/tests/cluster.rs`: three servers, a database of two shards
+with its log on three, eight clients writing rows of a kilobyte to it
+all the while, and eight times over the server that has a shard is
+killed with `SIGKILL` and started again once the shard takes writes on
+another. From the kill to the first write answered by the shard's new
+server: **3.5 s at the least, 3.9 s in the middle, 4.6 s at the
+most**, where G4 asks for under 10. Three seconds of that is how long
+a follower waits before it asks; the rest is the asking, the record,
+and the log applied to the archive's pages. Every row that was
+answered before or during a kill was there afterwards. The same with
+one client and rows of a few bytes, the test that runs with the
+others: 3.1 to 3.9 s over twelve kills.
 
 ## One user's account list
 
