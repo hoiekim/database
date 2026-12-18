@@ -2016,6 +2016,23 @@ it comes to, over a connection the server keeps to that shard. A client
 that knows the shards (the Rust client) does the same itself and saves
 the hop.
 
+**A server knows of the database what the connection's role may.**
+The map and the tables it goes by are read from the first shard as
+the role (`shards::sharded`), and kept for each role apart: the
+tables the role holds a right on, as `Describe` gives them. The
+shards hold the rights and check them; the server holds none, but
+what it does with a statement depends on what it knows of the
+statement's tables, and it would otherwise answer differently for a
+table that is not there and for one the role may not touch, which a
+role is not to be told apart (R-A2). With a view of its own for each
+role the two are the same to it. A statement that names a table
+outside the view, after the view was read again, is not the server's
+to refuse: the first shard is asked it, in a transaction that is
+undone, and says what a database says, that the table is not there
+or, to a role without the right, only that it may not. Inside a
+transaction of the connection the statement is refused as one that
+names no shard, alike for both.
+
 **What is sent on is sent once, unless it only reads.** A shard that
 is not where the server thought says so before it runs anything, and
 the request is sent to where it is now (`Peers::ask`, `ask_once`). A

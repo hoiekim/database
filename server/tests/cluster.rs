@@ -1958,6 +1958,124 @@ async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
     Ok(column::<i64>(&db.query(Query::table("accounts").key([id])).await?, "balance")[0])
 }
 
+// R-A2, R-O21. A role of a sharded database is told nothing of a table
+// it holds no right on: not its name, in the shard map that a server
+// or a shard gives it, and nothing of a statement on it that it would
+// not be told of a table that is not there. Whatever the statement, on
+// its own, in a batch or in a transaction, it is refused in the same
+// words for the one and for the other, and they are the words a
+// database on one server has for it. The owner is told that a table
+// is not there, as by any database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_of_a_sharded_database_is_not_told_of_a_table_it_has_no_right_on() -> DbResult<()> {
+    use database_protocol::message::{BatchItem, Request, Response, Shard, TxnKind};
+    let shared = Shared::new();
+    let nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    shop.create_sharded_table(TableDef::new("secrets").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"]), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for table in ["accounts", "secrets"] {
+        for id in [here, there] {
+            shop.insert(Insert::into(table).set("id", id).set("balance", 100)).await?;
+        }
+    }
+    shop.roles().create("reader", "role-password").await?;
+    shop.roles().grant("reader", Rights::READ, "accounts").await?;
+    let as_reader = |database: &str| format!("database://{database}:role-password@{}?role=reader", router.addr());
+
+    // The tables the map names: to the owner both, to the role its own,
+    // from a server that answers for the database and from a shard.
+    let tables = |mut answer: Vec<Response>| match answer.pop() {
+        Some(Response::Text(map)) => map.lines().filter_map(|line| line.strip_prefix("table ")).map(|table| table.split_once(' ').unwrap().1.to_string()).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    let hex = |name: &str| name.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let mut owner = shop.keep().await?;
+    assert_eq!(tables(owner.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    // Each server has given the owner the map, and keeps it: what it
+    // then gives the role is not that one.
+    for node in &nodes {
+        let mut owner = Client::connect_url(&format!("database://shop:{PASSWORD}@{}", at(node))).await?.keep().await?;
+        assert_eq!(tables(owner.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    }
+    let mut reader = Client::connect_url(&as_reader("shop")).await?.keep().await?;
+    assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts")]);
+    for shard in ["shop--0", "shop--1"] {
+        let mut reader = Client::connect_url(&as_reader(shard)).await?.keep().await?;
+        assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts")], "{shard}");
+        // And for a role the shard has not, as a server may ask for a
+        // connection whose role was dropped since: none.
+        let mut server = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}/{shard}", router.addr())).await?.keep().await?;
+        let for_a_role = |role: &str| Request::Shard(Shard::As { role: role.into(), request: Box::new(Request::Shard(Shard::Map)) });
+        assert_eq!(tables(server.ask(for_a_role("reader"), 1).await?), [hex("accounts")], "{shard}");
+        assert!(tables(server.ask(for_a_role("nobody"), 1).await?).is_empty(), "{shard}");
+    }
+
+    // Statements of every kind a server takes apart itself, on a table
+    // by name.
+    type Statement = Box<dyn Fn(&str) -> Request>;
+    let batch = |statements: Vec<Request>| Request::Batch(statements.into_iter().map(|statement| BatchItem { statement, expect: None }).collect());
+    let statements: Vec<(&str, Statement)> = vec![
+        ("every row", Box::new(|table| Request::Query(Query::table(table)))),
+        ("every row in order", Box::new(|table| Request::Query(Query::table(table).order_by(col("id"))))),
+        ("a row by its key", Box::new(move |table| Request::Query(Query::table(table).key([here])))),
+        ("a count", Box::new(|table| Request::Query(Query::table(table).select("n", count())))),
+        ("its own rows, where the other has one", Box::new(|table| Request::Query(Query::table("accounts").filter(exists(Query::table(table)))))),
+        ("a row inserted", Box::new(move |table| Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1)))),
+        ("rows inserted for two shards", Box::new(move |table| Request::Insert(Insert::into(table).columns(["id", "balance"]).values([here + 1000, 1]).values([there + 1000, 1])))),
+        ("a row inserted without what would be its shard key", Box::new(|table| Request::Insert(Insert::into(table).set("balance", 1)))),
+        ("a row updated by its key", Box::new(move |table| Request::Update(Update::table(table).key([here]).set("balance", 1)))),
+        ("rows updated wherever they are", Box::new(|table| Request::Update(Update::table(table).filter(col("balance").gt(0)).set("balance", 1)))),
+        ("a row deleted by its key", Box::new(move |table| Request::Delete(Delete::from(table).key([there])))),
+        ("a batch that comes to it after a read of its own", Box::new(move |table| batch(vec![Request::Query(Query::table("accounts").key([here])), Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1))]))),
+        ("a batch across shards", Box::new(move |table| batch(vec![Request::Update(Update::table(table).key([here]).set("balance", 1)), Request::Update(Update::table(table).key([there]).set("balance", 1))]))),
+    ];
+    let said = |answer: DbResult<Vec<Response>>, table: &str| {
+        let refused = answer.expect_err("refused");
+        (refused.code, refused.message.replace(table, "<the table>"))
+    };
+    for (what, statement) in &statements {
+        let answers = match statement("secrets") {
+            Request::Batch(items) => items.len(),
+            _ => 1,
+        };
+        let (on_one_it_may_not, on_none) = (said(reader.ask(statement("secrets"), answers).await, "secrets"), said(reader.ask(statement("nothing"), answers).await, "nothing"));
+        assert_eq!(on_one_it_may_not, on_none, "{what}");
+        assert_eq!(on_none.0, ErrorCode::AccessDenied, "{what}: {}", on_none.1);
+        // And inside a transaction.
+        let mut inside = Vec::new();
+        for table in ["secrets", "nothing"] {
+            if answers > 1 {
+                continue;
+            }
+            reader.ask(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }, 1).await?;
+            inside.push(said(reader.ask(statement(table), 1).await, table));
+            reader.ask(Request::Rollback, 1).await?;
+        }
+        assert!(inside.len() < 2 || inside[0] == inside[1], "{what}, in a transaction: {inside:?}");
+        // The owner is told what there is.
+        let to_owner = said(owner.ask(statement("nothing"), answers).await, "nothing");
+        assert_eq!(to_owner.0, ErrorCode::NotFound, "{what}: {}", to_owner.1);
+    }
+    // Nothing of it was done.
+    for table in ["accounts", "secrets"] {
+        assert_eq!(column::<i64>(&shop.query(Query::table(table).order_by(col("id"))).await?, "balance"), [100, 100], "{table}");
+    }
+    // What it may read it reads, and it is granted a table and told of it.
+    let read = match reader.ask(Request::Query(Query::table("accounts").order_by(col("id"))), 1).await?.pop() {
+        Some(Response::Rows { set, .. }) => set.rows,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(read.len(), 2);
+    shop.roles().grant("reader", Rights::READ, "secrets").await?;
+    assert!(reader.ask(Request::Query(Query::table("secrets").order_by(col("id"))), 1).await.is_ok());
+    assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
+    Ok(())
+}
+
 // R-A2, R-O22. A transaction sealed on a shard is run again there as
 // who sealed it, and for nobody else: the ticket that names it is
 // given by whoever commits, who may give any. One sealed by the

@@ -476,8 +476,9 @@ pub(crate) struct Cluster {
     /// waiting for its entry of the order.
     pub sealed: Mutex<crate::session::KeptSealed>,
     /// The shard maps of the sharded databases this server answers
-    /// for, as it last read them.
-    pub maps: Mutex<HashMap<String, Arc<crate::shards::Sharded>>>,
+    /// for, as it last read them: for each database, as its owner
+    /// knows it (under no name) and as each role does.
+    pub maps: Mutex<HashMap<String, HashMap<String, Arc<crate::shards::Sharded>>>>,
     /// The copies of logs this server keeps for others, and the logs it
     /// has kept by others (`follow.rs`).
     pub following: Arc<crate::follow::Following>,

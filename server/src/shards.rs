@@ -29,10 +29,18 @@ pub(crate) struct Sharded {
 
 /// The shard map of the sharded database `name`: the one this server
 /// keeps, or with `fresh` the one the cluster has now.
-pub(crate) async fn sharded(state: &Arc<State>, name: &str, fresh: bool) -> DbResult<Arc<Sharded>> {
+///
+/// As `role` may know it, for a connection of a role: with the tables
+/// the role holds a right on, which are those the database describes
+/// to it, and nothing of any other. A server that answers for the
+/// database goes by that alone for the role's connections, so that it
+/// cannot say of a table the role has no right on anything it would
+/// not say of a table that is not there.
+pub(crate) async fn sharded(state: &Arc<State>, name: &str, role: Option<&str>, fresh: bool) -> DbResult<Arc<Sharded>> {
     let cluster = state.cluster.as_ref().expect("a server in a cluster");
+    let role = role.unwrap_or("");
     if !fresh {
-        if let Some(kept) = cluster.maps.lock().unwrap().get(name) {
+        if let Some(kept) = cluster.maps.lock().unwrap().get(name).and_then(|kept| kept.get(role)) {
             return Ok(kept.clone());
         }
     }
@@ -43,20 +51,25 @@ pub(crate) async fn sharded(state: &Arc<State>, name: &str, fresh: bool) -> DbRe
         .map_err(|e| DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}")))?
         .filter(|record| record.sharded())
         .ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("database {name:?} was dropped or replaced; reconnect")))?;
-    // Every shard has the same tables, split the same way: any says.
+    // Every shard has the same tables, split the same way: any says,
+    // and says to a role what the role may hear.
     let first = shard_name(name, 0);
+    let asked = |request: Request| match role {
+        "" => request,
+        role => Request::Shard(Shard::As { role: role.to_string(), request: Box::new(request) }),
+    };
     let unexpected = |answer: Option<Response>| DbError::new(ErrorCode::Internal, format!("shard {first:?} answered {answer:?}"));
-    let said = match cluster.peers.ask(state, &first, &Request::Shard(Shard::Map), 1).await?.pop() {
+    let said = match cluster.peers.ask(state, &first, &asked(Request::Shard(Shard::Map)), 1).await?.pop() {
         Some(Response::Text(said)) => said,
         other => return Err(unexpected(other)),
     };
-    let tables = match cluster.peers.ask(state, &first, &Request::Describe, 1).await?.pop() {
+    let tables = match cluster.peers.ask(state, &first, &asked(Request::Describe), 1).await?.pop() {
         Some(Response::Tables(tables)) => tables,
         other => return Err(unexpected(other)),
     };
     // The shard says its own bits; the record, every shard's.
     let text: String = said.lines().map(|line| if line.starts_with("shards ") { format!("shards {}\n", record.shards.iter().map(u8::to_string).collect::<Vec<_>>().join(",")) } else { format!("{line}\n") }).collect();
     let sharded = Arc::new(Sharded { map: Map::parse(&text, &tables)?, text, tables });
-    cluster.maps.lock().unwrap().insert(name.to_string(), sharded.clone());
+    cluster.maps.lock().unwrap().entry(name.to_string()).or_default().insert(role.to_string(), sharded.clone());
     Ok(sharded)
 }

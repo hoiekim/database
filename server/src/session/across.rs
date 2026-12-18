@@ -137,6 +137,25 @@ fn bare(statement: &Request) -> (&Request, &[Value]) {
     }
 }
 
+/// Whether a statement names a table that `known` has not: the table
+/// its rows are in, or one that a query inside it reads.
+fn names_unknown(known: &Sharded, statements: &[&Request]) -> bool {
+    let mut unknown = false;
+    for statement in statements {
+        let (statement, _) = bare(statement);
+        let mut look = |table: &str| unknown |= !table.is_empty() && !known.map.tables.contains_key(table);
+        match statement {
+            Request::Query(q) => look(&q.table),
+            Request::Update(u) => look(&u.rows.table),
+            Request::Delete(d) => look(&d.rows.table),
+            Request::Insert(ins) => look(&ins.table),
+            _ => {}
+        }
+        inner_queries(statement, &mut |q| look(&q.table));
+    }
+    unknown
+}
+
 /// Whether a request changes nothing where it is run, so that it may
 /// be run there twice: named one by one, and any other is a write.
 fn only_reads(request: &Request) -> bool {
@@ -187,26 +206,38 @@ impl Session {
         })
     }
 
-    /// The map, read again if the statement names a table it has not.
+    /// The database as this connection may know it: its shards, and
+    /// the tables its role holds a right on (`shards::sharded`).
+    async fn known(&self, fresh: bool) -> DbResult<Arc<Sharded>> {
+        sharded(&self.state, &self.name, self.role.as_deref(), fresh).await
+    }
+
+    /// The map, read again if a statement names a table it has not.
+    /// Where it then still has not, the database is asked what it says
+    /// of such a statement, which is not this server's to say: that
+    /// there is no such table, or to a role only that it may not, as
+    /// of a table it holds no right on. The first shard says it, in a
+    /// transaction that is undone, so that the statement takes no
+    /// effect there whatever comes of it.
     async fn map_for(&self, statements: &[&Request]) -> DbResult<Arc<Sharded>> {
-        let known = sharded(&self.state, &self.name, false).await?;
-        let mut unknown = false;
-        for statement in statements {
-            let (statement, _) = bare(statement);
-            let mut look = |table: &str| unknown |= !table.is_empty() && !known.map.tables.contains_key(table);
-            match statement {
-                Request::Query(q) => look(&q.table),
-                Request::Update(u) => look(&u.rows.table),
-                Request::Delete(d) => look(&d.rows.table),
-                Request::Insert(ins) => look(&ins.table),
-                _ => {}
-            }
-            inner_queries(statement, &mut |q| look(&q.table));
+        let known = self.known(false).await?;
+        if !names_unknown(&known, statements) {
+            return Ok(known);
         }
-        if unknown {
-            return sharded(&self.state, &self.name, true).await;
+        let known = self.known(true).await?;
+        if self.spanning.is_some() || !names_unknown(&known, statements) {
+            return Ok(known);
         }
-        Ok(known)
+        let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
+        let mut shard = cluster.peers.keep(&self.state, &shard_name(&self.name, 0)).await?;
+        shard.ask(self.as_role(Request::Begin { kind: TxnKind::Optimistic, lock_wait_ms: 0 }), 1).await?;
+        for statement in statements.iter().filter(|statement| names_unknown(&known, &[statement])) {
+            shard.ask(self.as_role((*statement).clone()), 1).await?;
+        }
+        shard.ask(self.as_role(Request::Rollback), 1).await?;
+        shard.settled();
+        // It has the table by now: so has the map.
+        self.known(true).await
     }
 
     /// Answers a request to a sharded database.
@@ -217,7 +248,7 @@ impl Session {
         let again = request.clone();
         match self.across_once(request, deadline).await {
             Err(e) if e.code == ErrorCode::WrongShard => {
-                sharded(&self.state, &self.name, true).await?;
+                self.known(true).await?;
                 self.across_once(again, deadline).await
             }
             other => other,
@@ -234,10 +265,10 @@ impl Session {
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Now => Ok(vec![Response::Time(now_micros())]),
             Request::Describe => self.to_shard(0, Request::Describe, 1).await,
-            Request::Shard(Shard::Map) => Ok(vec![Response::Text(sharded(&self.state, &self.name, true).await?.text.clone())]),
+            Request::Shard(Shard::Map) => Ok(vec![Response::Text(self.known(true).await?.text.clone())]),
             Request::Shard(Shard::CreateTable { def, key, if_not_exists }) => self.change_tables(Ddl::CreateTable { def, if_not_exists }, Some(key)).await,
             Request::Shard(Shard::Commit { parts }) => {
-                let known = sharded(&self.state, &self.name, false).await?;
+                let known = self.known(false).await?;
                 let mut shards = std::collections::BTreeSet::new();
                 if parts.len() < 2 || !parts.iter().all(|(shard, _)| (*shard as usize) < known.map.bits.len() && shards.insert(*shard)) {
                     return Err(DbError::invalid("a transaction across shards names two shards of the database or more, each once"));
@@ -260,7 +291,7 @@ impl Session {
             // shard's, and of the order's: by the database's owner.
             Request::Admin(admin @ (Admin::Checkpoint | Admin::Check | Admin::Stats)) => {
                 self.not_for_a_role_here()?;
-                let known = sharded(&self.state, &self.name, false).await?;
+                let known = self.known(false).await?;
                 let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
                 let parts = (0..known.map.bits.len() as u32).map(|shard| shard_name(&self.name, shard)).chain([database_engine::engine::order_name(&self.name)]);
                 let mut report = String::new();
@@ -492,11 +523,11 @@ impl Session {
     /// A change to the tables: the same on every shard, at one place in
     /// the order.
     async fn change_tables(&mut self, ddl: Ddl, key: Option<u32>) -> DbResult<Vec<Response>> {
-        let known = sharded(&self.state, &self.name, false).await?;
+        let known = self.known(false).await?;
         let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Tables { ddl: ddl.clone(), key, map: 0 })).collect();
         let outcome = order::across(&self.state, &self.name, &self.role_name(), parts).await?;
         // Whatever came of it, the map this server keeps may be behind.
-        sharded(&self.state, &self.name, true).await?;
+        self.known(true).await?;
         match outcome {
             Outcome::Committed(_) => Ok(vec![Response::Ok]),
             Outcome::Refused(e) => Err(e),
@@ -517,7 +548,7 @@ impl Session {
             Admin::Revoke { role, table, rights } => RoleChange::Revoke { role, table, rights },
             _ => unreachable!("only a change to the roles comes here"),
         };
-        let known = sharded(&self.state, &self.name, false).await?;
+        let known = self.known(false).await?;
         let parts = (0..known.map.bits.len() as u32).map(|shard| (shard, Part::Roles(change.clone()))).collect();
         match order::across(&self.state, &self.name, "", parts).await? {
             Outcome::Committed(_) => {}

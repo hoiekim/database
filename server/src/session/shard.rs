@@ -261,7 +261,7 @@ impl Session {
                 self.among_servers()?;
                 // A statement or a batch, alone or in a transaction that
                 // the other server holds this connection for.
-                let within = matches!(*request, Request::Begin { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Shard(Shard::Begin { .. } | Shard::Seal));
+                let within = matches!(*request, Request::Begin { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Shard(Shard::Begin { .. } | Shard::Seal | Shard::Map));
                 if !(within || is_statement(&request) || matches!(*request, Request::Batch(_) | Request::Explain(_) | Request::Prepared { .. } | Request::Admin(Admin::ListRoles))) {
                     return Err(DbError::invalid("a server answers another, for one of its connections, a statement, a batch or a transaction of them"));
                 }
@@ -275,7 +275,14 @@ impl Session {
             Shard::Map => {
                 let db = self.database()?.database().clone();
                 let (shard, tables) = (db.shard(), db.begin_read().catalog().clone());
-                let keys: Vec<(String, u32)> = tables.tables.values().filter_map(|table| Some((table.name.clone(), *shard.keys.get(&table.id)?))).collect();
+                // To a role, of the tables it holds a right on, as
+                // `Describe` is: a name is not told to it otherwise.
+                let role = self.role.as_deref().map(|role| tables.roles.get(role));
+                let told = |table: &str| match role {
+                    None => true,
+                    Some(role) => role.is_some_and(|role| !role.rights_on(table).is_empty()),
+                };
+                let keys: Vec<(String, u32)> = tables.tables.values().filter(|table| told(&table.name)).filter_map(|table| Some((table.name.clone(), *shard.keys.get(&table.id)?))).collect();
                 Ok(vec![Response::Text(database_protocol::shard::Map::text(shard.map, &[shard.bits], &keys))])
             }
             Shard::Follow { .. } => unreachable!("answered before a database is asked for"),

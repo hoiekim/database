@@ -1344,6 +1344,11 @@ A reader ignores a line whose first word it does not know. Shard `n`
 holds the shard keys whose hash agrees with `n` in its low `bits` bits;
 the shards together hold every hash once.
 
+A connection of a role is given a `table` line for each table the
+role holds a right on, which are the tables `Describe` gives it, and
+for no other: the map does not tell a role the name of a table it may
+do nothing with.
+
 **The hash of a shard key** is worked out alike by the servers and by
 every client that sends statements to shards. The key's values, in the
 order of the key's columns, are written one after another as values are
