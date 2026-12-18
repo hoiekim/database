@@ -75,6 +75,34 @@ public abstract class Db {
         return rows(call(new Request(Codec.DELETE, delete.spec())));
     }
 
+    /**
+     * Runs a prepared statement with a value for each of its
+     * {@link Expr#param param}s, in order: see {@link Prepared}. The result
+     * is what the statement gives when run as it is: a query's rows, or what
+     * a write returns.
+     */
+    public Rows execute(Prepared prepared, List<?> params) {
+        return rows(call(prepared.run(params)));
+    }
+
+    /**
+     * Runs a query and says what it made the server read, instead of giving
+     * its rows: see {@link Explained}. For finding out why a query is slow,
+     * or whether one will be when the table has grown.
+     */
+    public Explained explain(Query query) {
+        return Explained.of(rows(call(new Request(Codec.EXPLAIN, Prepared.request(query)))));
+    }
+
+    /**
+     * The same for a prepared query run with these values. A prepared
+     * insert, update or delete is refused with
+     * {@link ErrorCode#INVALID_REQUEST}, and nothing runs.
+     */
+    public Explained explainPrepared(Prepared prepared, List<?> params) {
+        return Explained.of(rows(call(new Request(Codec.EXPLAIN, prepared.run(params)))));
+    }
+
     private void ddl(Object... args) {
         ok(call(new Request(Codec.DDL, args)));
     }

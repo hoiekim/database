@@ -1,5 +1,10 @@
 package io.github.hoiekim.database.client;
 
+import java.io.IOException;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
@@ -14,12 +19,6 @@ import java.util.function.Function;
  * }</pre>
  */
 public final class Client extends Db implements AutoCloseable {
-    /**
-     * How many times {@link #transaction} runs its work beside other writers
-     * before it runs it as the only one.
-     */
-    static final int OPTIMISTIC_RUNS = 2;
-
     /** How long one wait for a named lock lasts, so a statement timeout cannot cut the wait. */
     private static final long LOCK_SLICE_MS = 5_000;
 
@@ -104,14 +103,23 @@ public final class Client extends Db implements AutoCloseable {
 
     private Transaction begin(TxnKind kind) {
         Lease lease = pool.acquire();
+        long lockWaitMs = Conn.millis(config.lockWait());
         try {
-            ok(lease.conn().call(new Request(Codec.BEGIN, kind, Conn.millis(config.lockWait()))));
+            ok(lease.conn().call(new Request(Codec.BEGIN, kind, lockWaitMs)));
         } catch (RuntimeException | Error e) {
             lease.release();
             throw e;
         }
-        lease.held = true;
-        return new Transaction(lease);
+        return new Transaction(lease, kind, lockWaitMs, false);
+    }
+
+    /**
+     * A transaction that begins on the server with its first statement: the
+     * two travel as one request. Until then nothing has been sent, and it
+     * reads and holds nothing.
+     */
+    Transaction beginLater(TxnKind kind) {
+        return new Transaction(pool.acquire(), kind, Conn.millis(config.lockWait()), true);
     }
 
     /**
@@ -149,49 +157,83 @@ public final class Client extends Db implements AutoCloseable {
      * written while it ran.
      *
      * <p>{@code work} may be called more than once. It runs first beside
-     * other writers (see {@link #beginOptimistic()}). If another writer's
+     * other writers (see {@link #beginOptimistic()}), so that it holds nobody
+     * up while it waits for its statements' answers. If another writer's
      * commit then proves to have changed something it read, that run is
      * undone whole and {@code work} is called again: once more the same way,
      * and after that as the database's only writer, which cannot fail so.
      * {@code work} should therefore do nothing but talk to the database
      * through the transaction it is given; use {@link #exclusive} for work
      * that must run exactly once.
+     *
+     * <p>How many runs it gets beside the others is
+     * {@link Config#optimisticRuns()}, 2 unless set. While more than a third
+     * of this client's transactions conflict on their first run, a second
+     * such run would mostly conflict again, and a transaction that conflicts
+     * goes straight to the write lock instead; and only one transaction in
+     * eight is then run beside the others at all, which is enough to notice
+     * when the conflicts are over.
+     *
+     * <p>The transaction begins on the server with its first statement, not
+     * when {@code work} is called: the two are sent as one request. What it
+     * sees of the database is as of that statement. (For statements that
+     * need nothing from each other's answers, {@link #batch} sends the whole
+     * transaction as one.)
      */
     public <T> T transaction(Function<Transaction, T> work) {
-        for (int run = 0; run < OPTIMISTIC_RUNS; run++) {
-            Transaction tx = beginOptimistic();
+        // Where conflicts are the rule, a run beside the others mostly
+        // conflicts: a second such run is not made, and of the first runs
+        // only enough to notice when that is over.
+        int first = pool.firstRun();
+        for (int run = 0; run < config.optimisticRuns(); run++) {
+            if (run == 0 ? first == 0 : pool.contended()) {
+                break;
+            }
+            Transaction tx = beginLater(TxnKind.OPTIMISTIC);
             T value;
             try {
                 value = work.apply(tx);
             } catch (RuntimeException e) {
                 boolean conflicted = tx.isConflicted();
                 tx.close();
-                if (conflicted) {
-                    continue;
+                if (!conflicted) {
+                    throw e;
                 }
-                throw e;
+                if (run == 0) {
+                    pool.noteFirstRun(true, 1);
+                }
+                continue;
             } catch (Error e) {
                 tx.close();
                 throw e;
             }
             try {
                 tx.commit();
-                return value;
             } catch (DbException e) {
                 if (e.code() != ErrorCode.CONFLICT) {
                     throw e;
                 }
+                if (run == 0) {
+                    pool.noteFirstRun(true, 1);
+                }
+                continue;
             }
+            if (run == 0) {
+                pool.noteFirstRun(false, first);
+            }
+            return value;
         }
         return exclusive(work);
     }
 
     /**
      * Runs {@code work.apply(tx)}, once, in a transaction that is the
-     * database's only writer while it runs (see {@link #begin()}).
+     * database's only writer while it runs (see {@link #begin()}): commits if
+     * it returns, rolls back if it throws. It becomes the writer with its
+     * first statement, which is when it begins on the server.
      */
     public <T> T exclusive(Function<Transaction, T> work) {
-        Transaction tx = begin();
+        Transaction tx = beginLater(TxnKind.EXCLUSIVE);
         T value;
         try {
             value = work.apply(tx);
@@ -272,11 +314,49 @@ public final class Client extends Db implements AutoCloseable {
         return value;
     }
 
-    /** The same for a transaction that only reads: {@code work} sees one moment of the database. */
+    /**
+     * The same for a transaction that only reads: {@code work} sees one
+     * moment of the database, that of its first statement.
+     */
     public <T> T read(Function<Transaction, T> work) {
-        try (Transaction tx = beginRead()) {
+        try (Transaction tx = beginLater(TxnKind.READ)) {
             return work.apply(tx);
         }
+    }
+
+    /**
+     * Runs the statements of {@code batch} as one transaction, in one
+     * request: all of them take effect or none does, nothing else is
+     * written between them, and they are on disk when this returns. Gives
+     * one result for each statement, in order. A batch of no statements
+     * sends nothing and gives none.
+     *
+     * <p>This is for a transaction whose statements need nothing from each
+     * other's answers. Where {@link #transaction} talks to the server once
+     * per statement and may be run again after a conflict, a batch is one
+     * round trip and runs once, as the database's only writer for the moment
+     * it takes. A statement can still be made a condition of the rest: see
+     * {@link Batch#expect}. A batch of queries alone reads one moment of the
+     * database and holds nobody up.
+     *
+     * @throws DbException with the error of the statement that failed, or
+     *     {@link ErrorCode#UNMET}; nothing of the batch then took effect
+     */
+    public List<Rows> batch(Batch batch) {
+        int statements = batch.size();
+        if (statements == 0) {
+            return List.of();
+        }
+        Request request = batch.request();
+        List<Response> answers;
+        try (Lease lease = pool.acquire()) {
+            answers = lease.conn().callBatch(request, statements);
+        }
+        List<Rows> results = new ArrayList<>(statements);
+        for (Response answer : answers) {
+            results.add(rows(answer));
+        }
+        return List.copyOf(results);
     }
 
     // ------------------------------------------------------------ named locks
@@ -324,5 +404,187 @@ public final class Client extends Db implements AutoCloseable {
     /** Server-wide operations. Most need the administrator's password. */
     public Admin admin() {
         return new Admin(this);
+    }
+
+    /**
+     * The roles of this client's database: who else may connect to it, and
+     * what they may do. For a client that connected with the database's own
+     * password or the administrator's, not as a role.
+     */
+    public Roles roles() {
+        return new Roles(this);
+    }
+
+    /** How much of a dump a move holds between the source and the destination. */
+    private static final int MOVE_BUFFER = 1 << 20;
+
+    /**
+     * Moves a database from one server to another, with everything it holds:
+     * tables, rows, counters, roles and its password. {@code source} and
+     * {@code destination} are clients with each server's administrator's
+     * password; the source's needs a pool of two connections at least, one
+     * to hold the database and one to dump it. Returns the bytes copied.
+     *
+     * <p>The database takes no write from the moment the move begins: a
+     * write is answered {@link ErrorCode#UNAVAILABLE}, and reads go on (see
+     * {@link Admin#hold}). It is then copied as it stands, and dropped from
+     * the source only once the destination holds all of it. So every commit
+     * acknowledged before the move is at the destination after it, and none
+     * was acknowledged during it. A move that fails, or is cut off, before
+     * the destination has been sent the end of the restore leaves the
+     * database on the source, taking writes again, and nothing at the
+     * destination.
+     *
+     * <p>The outcomes that are not one of those two come after that. The
+     * connection to the source lost while it is asked to drop the database:
+     * whether it did is then not known here. The connection to the
+     * destination lost once it has been sent the end of the restore: whether
+     * the destination put the database in place is not known here. Either
+     * error says so and what to look at, and nothing is removed. And a move
+     * cut off once the destination has been sent that end (this process or
+     * the source killed) may leave the database on both; the source's then
+     * takes writes again and is the one to keep.
+     */
+    public static long moveDatabase(Client source, Client destination, String name) {
+        if (destination.admin().listDatabases().contains(name)) {
+            throw new DbException(ErrorCode.ALREADY_EXISTS,
+                    "the destination already has a database " + quoted(name) + ": nothing was moved");
+        }
+        try (Held held = source.admin().hold(name)) {
+            long bytes = copy(source, destination, name);
+            try {
+                held.dropDatabase();
+            } catch (DbException e) {
+                if (e.code() == ErrorCode.CONNECTION) {
+                    throw new DbException(ErrorCode.CONNECTION, "database " + quoted(name) + " was copied to the destination,"
+                            + " and the connection to the source was lost as it was asked to drop it: " + e.message()
+                            + ". Look at the source (`database list`). If it no longer has " + quoted(name)
+                            + ", the move is done. If it has, it takes writes again and is the one to keep: drop the copy at"
+                            + " the destination");
+                }
+                // The source refused, and keeps the database: the copy goes.
+                String copy;
+                try {
+                    destination.admin().dropDatabase(name);
+                    copy = "the copy at the destination was removed";
+                } catch (DbException cleaning) {
+                    copy = "the copy at the destination could not be removed (" + cleaning.message() + "): drop it there";
+                }
+                throw new DbException(e.code(), "database " + quoted(name) + " was not moved: the source would not drop it ("
+                        + e.message() + "); it takes writes again, and " + copy);
+            }
+            return bytes;
+        }
+    }
+
+    /**
+     * The held database's dump, from the source into a restore at the
+     * destination as it is read: the dump on a thread of its own, which waits
+     * whenever the restore is a buffer behind.
+     */
+    private static long copy(Client source, Client destination, String name) {
+        PipedInputStream from = new PipedInputStream(MOVE_BUFFER);
+        PipedOutputStream into;
+        try {
+            into = new PipedOutputStream(from);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+        long[] dumped = new long[1];
+        RuntimeException[] dumpFailed = new RuntimeException[1];
+        Thread dump = new Thread(() -> {
+            try (into) {
+                dumped[0] = source.admin().dump(into, List.of(name));
+            } catch (IOException e) {
+                // The restore stopped reading, and its reason is the one.
+                dumpFailed[0] = new DbException(ErrorCode.IO, "writing the dump: " + e.getMessage());
+            } catch (RuntimeException e) {
+                dumpFailed[0] = e;
+            }
+        }, "database-move-dump");
+        dump.setDaemon(true);
+        dump.start();
+        DbException restoreFailed = null;
+        try (from) {
+            destination.admin().restore(from, false);
+        } catch (DbException e) {
+            restoreFailed = e;
+        } catch (IOException e) {
+            restoreFailed = new DbException(ErrorCode.IO, "reading the dump: " + e.getMessage());
+        }
+        // When the restore ended early, its end of the pipe is closed, and
+        // the dump stops at its next write instead of waiting for a reader.
+        boolean interrupted = false;
+        while (true) {
+            try {
+                dump.join();
+                break;
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        // A restore that failed stopped the dump too: its reason is the one.
+        if (restoreFailed != null && restoreFailed.code() == ErrorCode.CONNECTION) {
+            // Lost on the way, the restore's end may have reached the
+            // destination, which then put the database in place.
+            throw new DbException(restoreFailed.code(), "database " + quoted(name)
+                    + " was not moved: the connection to the destination was lost (" + restoreFailed.message()
+                    + "); it takes writes again here; if the destination now has " + quoted(name)
+                    + " (`database list` there), drop it there");
+        }
+        if (restoreFailed != null) {
+            throw new DbException(restoreFailed.code(), "database " + quoted(name)
+                    + " was not moved: the destination did not take it: " + restoreFailed.message());
+        }
+        if (dumpFailed[0] != null) {
+            // The restore ended on a stream that did: it loaded nothing, or
+            // it would have failed. Nothing is left to chance.
+            try {
+                destination.admin().dropDatabaseIfExists(name);
+            } catch (DbException ignored) {
+                // The move has failed either way; that is what is said.
+            }
+            RuntimeException e = dumpFailed[0];
+            ErrorCode code = e instanceof DbException db ? db.code() : ErrorCode.IO;
+            String why = e instanceof DbException db ? db.message() : String.valueOf(e.getMessage());
+            throw new DbException(code, "database " + quoted(name) + " was not moved: the source did not give it whole: " + why);
+        }
+        return dumped[0];
+    }
+
+    /**
+     * A name as Rust's {@code {:?}} writes it, as the other clients' messages
+     * do: what Rust takes for unprintable, and the combining marks, escaped.
+     * Unlike Rust, the few other characters Unicode counts as extending a
+     * grapheme (such as U+09BE) are written as they are, and so is a
+     * character the two take from different versions of Unicode.
+     */
+    static String quoted(String name) {
+        StringBuilder out = new StringBuilder("\"");
+        name.codePoints().forEach(c -> {
+            switch (c) {
+                case '"', '\\' -> out.append('\\').appendCodePoint(c);
+                case 0 -> out.append("\\0");
+                case '\t' -> out.append("\\t");
+                case '\r' -> out.append("\\r");
+                case '\n' -> out.append("\\n");
+                default -> {
+                    int type = Character.getType(c);
+                    if (type == Character.CONTROL || type == Character.FORMAT || type == Character.UNASSIGNED
+                            || type == Character.SURROGATE || type == Character.PRIVATE_USE
+                            || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR
+                            || (type == Character.SPACE_SEPARATOR && c != ' ')
+                            || type == Character.NON_SPACING_MARK || type == Character.ENCLOSING_MARK) {
+                        out.append("\\u{").append(Integer.toHexString(c)).append('}');
+                    } else {
+                        out.appendCodePoint(c);
+                    }
+                }
+            }
+        });
+        return out.append('"').toString();
     }
 }

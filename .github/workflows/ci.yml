@@ -239,7 +239,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the server and the module
         run: |
-          cargo build -p hoie-database --locked --features tls
+          # The cluster feature for the client's tests of holding and moving databases.
+          cargo build -p hoie-database --locked --features tls,cluster
           cargo build --locked --manifest-path bindings/Cargo.toml -p hoie-database-java
       - uses: actions/setup-java@v4
         with:

@@ -23,7 +23,7 @@ import java.util.Objects;
  * variable can be narrowed twice without the two getting in each other's
  * way.
  */
-public final class Query {
+public final class Query implements Statement {
     /**
      * The name of a table's primary key where an index name is asked for:
      * as an upsert's conflict target, or in a unique violation.
@@ -124,7 +124,17 @@ public final class Query {
         return new Query(spec.withAccess(new Ast.Index(index, specs, false)));
     }
 
-    /** Reads the chosen range from its far end. On a walk or a search, no change. */
+    /**
+     * Every row, read from the table itself in primary key order, whatever
+     * the filter: the server chooses no other way in. For a query meant to
+     * read the whole table, and for comparing a chosen way with it (see
+     * {@link Db#explain}).
+     */
+    public Query whole() {
+        return new Query(spec.withAccess(new Ast.Whole()));
+    }
+
+    /** Reads the chosen range from its far end. On a walk, a search or {@link #whole()}, no change. */
     public Query reverse() {
         Access access = spec.access();
         if (access instanceof Ast.Primary p) {

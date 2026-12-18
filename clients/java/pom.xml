@@ -66,6 +66,10 @@
         </includes>
         <targetPath>META-INF</targetPath>
       </resource>
+      <!-- META-INF/NOTICE: the license of the code ported from rustls-webpki. -->
+      <resource>
+        <directory>src/main/resources</directory>
+      </resource>
     </resources>
     <plugins>
       <plugin>

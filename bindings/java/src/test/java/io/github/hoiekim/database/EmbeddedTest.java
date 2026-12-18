@@ -12,6 +12,7 @@ import io.github.hoiekim.database.client.ErrorCode;
 import io.github.hoiekim.database.client.Expr;
 import io.github.hoiekim.database.client.Insert;
 import io.github.hoiekim.database.client.LockGuard;
+import io.github.hoiekim.database.client.Prepared;
 import io.github.hoiekim.database.client.Query;
 import io.github.hoiekim.database.client.TableDef;
 import io.github.hoiekim.database.client.Transaction;
@@ -28,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
@@ -401,6 +403,47 @@ class EmbeddedTest {
             Client held = here.database("other");
             held.createTable(accounts());
             assertEquals(1L, (long) held.serial(tx -> tx.insert(Insert.into("accounts").set("id", 1).set("balance", 1)).affected()));
+        }
+    }
+
+    @Test
+    void aPreparedStatementIsSentWholeWithEveryRun() throws Exception {
+        try (Embedded here = Embedded.open(path)) {
+            here.database("shop").createTable(accounts());
+            Field field = Embedded.class.getDeclaredField("directory");
+            field.setAccessible(true);
+            NativeDatabase shop = new NativeDatabase(Native.database(field.getLong(here), "shop"));
+            // A client of the directory as Embedded makes one, on a
+            // connection that notes the size of each request it carries.
+            List<Integer> sizes = new ArrayList<>();
+            Client db = Client.connect(new Config("", 0).withDatabase("shop").withPoolSize(1), () -> {
+                NativeConnection connection = shop.connect();
+                return new Transport() {
+                    @Override
+                    public byte[] call(byte[] frame, Duration timeout) throws IOException {
+                        sizes.add(frame.length);
+                        return connection.call(frame, timeout);
+                    }
+
+                    @Override
+                    public void close() {
+                        connection.close();
+                    }
+                };
+            });
+            Prepared byKey = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            db.execute(byKey, List.of(1));
+            int whole = sizes.get(sizes.size() - 1);
+            sizes.clear();
+            int runs = 5;
+            for (int n = 0; n < runs; n++) {
+                db.execute(byKey, List.of(1));
+            }
+            // The process keeps no statement: one call a run, each the
+            // size of the first, which brought the statement.
+            assertEquals(Collections.nCopies(runs, whole), sizes);
+            db.close();
+            shop.release();
         }
     }
 }

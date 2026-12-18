@@ -53,7 +53,8 @@ client's requests go.
 - `here.database(name)` is a client of the database `name`, which is
   created if there is none; `here.database(name, config ->
   config.withPoolSize(2))` changes the client's settings, of which the
-  pool size, the statement timeout and the lock wait are used. The client
+  pool size, the statement timeout, the lock wait and the optimistic runs
+  are used. The client
   is of the database as it is now: if the database is dropped, or
   restored over, the client is told so with `UNAVAILABLE`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and

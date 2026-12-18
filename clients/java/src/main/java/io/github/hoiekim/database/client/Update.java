@@ -13,7 +13,7 @@ import java.util.Objects;
  * its joins only help choose rows and supply values. Immutable: a method
  * returns a new one.
  */
-public final class Update {
+public final class Update implements Statement {
     private final UpdateSpec spec;
 
     /** An update made of its plain data. */
