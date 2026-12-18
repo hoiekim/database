@@ -294,6 +294,10 @@ pub struct Store {
     /// Held while dirty pages are written out to leave memory: one such
     /// writing at a time, as `Mem::writing` is the set of one.
     writing_out: Mutex<()>,
+    /// Serializes a checkpoint's file extension against concurrent page
+    /// writes so `set_len` never truncates a page written past the
+    /// checkpoint's end.
+    extend: RwLock<()>,
     limits: Limits,
     /// Set when a write to the file failed: nothing more is written.
     failed: AtomicBool,
@@ -607,6 +611,7 @@ impl Store {
             slots: (0..PIN_SLOTS).map(|_| PinSlot(AtomicU64::new(0))).collect(),
             uid: next_uid(),
             writing_out: Mutex::new(()),
+            extend: RwLock::new(()),
             limits,
             failed: AtomicBool::new(false),
             serials: Mutex::new(HashMap::new()),
@@ -671,6 +676,7 @@ impl Store {
     fn write_page(&self, id: PageId, page: &[u8]) -> Result<()> {
         self.check_failed()?;
         self.disk_writes.fetch_add(1, Ordering::Relaxed);
+        let _extend = self.extend.read().unwrap();
         self.file.write_at(&sealed(page), u64::from(id) * PAGE_SIZE as u64).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
         Ok(())
     }
@@ -1112,11 +1118,15 @@ impl Store {
         }
         // A tail page allocated and freed before ever reaching the file
         // leaves the file shorter than `meta.next_page` when the free list
-        // chain reuses earlier pages; extend it so a base copy can read up
-        // to `meta.next_page`.
+        // chain reuses earlier pages; extend it under `extend` so a base
+        // copy can read up to `meta.next_page` without racing a concurrent
+        // page write past `end`.
         let end = page(capture.meta.next_page);
         if self.file.len().inspect_err(|_| self.failed.store(true, Ordering::Relaxed))? < end {
-            self.file.set_len(end).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+            let _extend = self.extend.write().unwrap();
+            if self.file.len().inspect_err(|_| self.failed.store(true, Ordering::Relaxed))? < end {
+                self.file.set_len(end).inspect_err(|_| self.failed.store(true, Ordering::Relaxed))?;
+            }
         }
         self.write_back(sent..end)?;
         self.sync()?;
@@ -1979,7 +1989,6 @@ mod tests {
             }
             store.write_checkpoint(store.capture(1, b"", 1).unwrap()).unwrap();
             let after_first = store.file_pages();
-            assert_eq!(file.len().unwrap(), u64::from(after_first) * PAGE_SIZE as u64, "file extended to next_page for free_target={free_target}");
             // Subsequent checkpoints must reuse and stay flat.
             for v in 2..=10u64 {
                 store.write_checkpoint(store.capture(v, b"", v).unwrap()).unwrap();
@@ -1996,5 +2005,91 @@ mod tests {
             }
             assert_eq!(seen.len(), (next_page - FIRST_DATA_PAGE) as usize);
         }
+    }
+
+    #[test]
+    fn a_checkpoint_extends_file_when_tail_page_was_freed_before_writing() {
+        let vfs = MemVfs::new();
+        let file = vfs.open(std::path::Path::new("tail.db"), true).unwrap();
+        let store = Arc::new(Store::create(file.clone(), Arc::new(PageCache::new(1 << 20)), 1, [11; 16], Limits::default()).unwrap());
+        // Seed three unwritten pages with the lowest on top of `alloc.free`
+        // so `capture` reuses page 2 for the freelist chain while tail page 4
+        // has never been written to the file.
+        {
+            let mut alloc = store.alloc.lock().unwrap();
+            alloc.next_page = FIRST_DATA_PAGE + 3;
+            alloc.free.extend([FIRST_DATA_PAGE + 2, FIRST_DATA_PAGE + 1, FIRST_DATA_PAGE]);
+        }
+        let capture = store.capture(1, b"", 1).unwrap();
+        assert_eq!(capture.meta.next_page, FIRST_DATA_PAGE + 3);
+        store.write_checkpoint(capture).unwrap();
+        let expected_len = u64::from(FIRST_DATA_PAGE + 3) * PAGE_SIZE as u64;
+        assert_eq!(file.len().unwrap(), expected_len);
+        let mut buf = vec![0u8; expected_len as usize];
+        store.read_file(&mut buf, 0).unwrap();
+        store.named().unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_extension_does_not_truncate_a_concurrent_page_write() {
+        struct RaceFile {
+            inner: Arc<dyn File>,
+            hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+        impl File for RaceFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+                self.inner.write_at(buf, offset)
+            }
+            fn sync(&self) -> std::io::Result<()> {
+                self.inner.sync()
+            }
+            fn len(&self) -> std::io::Result<u64> {
+                let len = self.inner.len()?;
+                if let Some(hook) = self.hook.lock().unwrap().take() {
+                    hook();
+                }
+                Ok(len)
+            }
+            fn set_len(&self, len: u64) -> std::io::Result<()> {
+                self.inner.set_len(len)
+            }
+        }
+
+        let vfs = MemVfs::new();
+        let inner = vfs.open(std::path::Path::new("race.db"), true).unwrap();
+        let race_file = Arc::new(RaceFile { inner: inner.clone(), hook: Mutex::new(None) });
+        let store = Arc::new(Store::create(race_file.clone(), Arc::new(PageCache::new(1 << 20)), 1, [13; 16], Limits::default()).unwrap());
+        {
+            let mut alloc = store.alloc.lock().unwrap();
+            alloc.next_page = FIRST_DATA_PAGE + 3;
+            alloc.free.extend([FIRST_DATA_PAGE + 2, FIRST_DATA_PAGE + 1, FIRST_DATA_PAGE]);
+        }
+        let capture = store.capture(1, b"", 1).unwrap();
+        let end = u64::from(capture.meta.next_page) * PAGE_SIZE as u64;
+        // Clear `alloc.free` so the concurrent writer allocates past `capture.meta.next_page`.
+        {
+            store.alloc.lock().unwrap().free.clear();
+        }
+        let spilled_id = Arc::new(Mutex::new(None));
+        let spilled_out = spilled_id.clone();
+        let store_for_hook = store.clone();
+        // Inject a concurrent spill right after `write_checkpoint`'s outer
+        // `self.file.len()` returns `< end`, before it re-checks under `extend`.
+        *race_file.hook.lock().unwrap() = Some(Box::new(move || {
+            let mut writer = Writer::new(store_for_hook);
+            let id = writer.alloc(page_of(0xAB)).unwrap();
+            writer.spill_all().unwrap();
+            *spilled_out.lock().unwrap() = Some((writer, id));
+        }));
+
+        store.write_checkpoint(capture).unwrap();
+        let (writer, id) = spilled_id.lock().unwrap().take().expect("concurrent spill ran");
+        assert!(u64::from(id + 1) * PAGE_SIZE as u64 > end);
+        assert_eq!(inner.len().unwrap(), u64::from(id + 1) * PAGE_SIZE as u64);
+        let read_back = writer.page(id).unwrap();
+        assert!(read_back[HEADER..].iter().all(|b| *b == 0xAB));
     }
 }
