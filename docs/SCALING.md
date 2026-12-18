@@ -305,8 +305,8 @@ out.
 **What each of the three clients learns** is the hash, the map, to read
 the map again when refused, and to carry a transaction that touches
 several shards: its time, from the first shard it touches to each of the
-others (section 5), and each shard's sealed part to a coordinator at
-commit. Fan-out, merging and ordering are done by the server, so they
+others (section 5), and each shard's ticket for its sealed part to a
+coordinator at commit. Fan-out, merging and ordering are done by the server, so they
 are written once and not three times. A client that knows none of this
 still has the whole database: it sends everything to a coordinator,
 which sends each statement on, at the price of that hop.
@@ -515,13 +515,28 @@ holds:
   transaction began ("What a reader can count on"), and for a batch, the
   time the order gave the entry;
 - the role its statements run as;
-- each shard's part: a batch's statements for that shard, or an
-  optimistic transaction's requests for that shard with their digests
-  and what they drew, sealed by the shard where they first ran.
+- each shard's part: a batch's statements for that shard, or the
+  ticket under which the shard keeps an optimistic transaction's
+  requests, with their digests and what they drew ("An optimistic
+  transaction's part").
 
 An entry stays in the order until every shard it touches has recorded
 its outcome, and is then taken out: the order holds what is in flight,
 and each shard's log holds what was done.
+
+**An optimistic transaction's part.** The transaction begins on each
+shard its statements come to, as a fork there, and at its commit each
+shard **seals** its part: ends the fork without committing it and keeps
+its requests, each with a digest of its answer and with what it drew,
+under a ticket it gives the client. The client gives the tickets to a
+coordinator, which puts them in one entry. The parts were first written
+here as bytes the shard seals and the client carries, kept by the order,
+so that a new primary could run them. Kept by the shard, nothing a
+client could alter has to be trusted (the role the requests run as, what
+they drew), and the statements cross the network once and not four
+times. The price is that a shard which has lost them, by a restart or
+after a minute, votes no: the entry does not commit, and the client runs
+the transaction again, as it does after any conflict.
 
 **A statement that reads another shard.** A statement may read rows of
 another shard than the one it writes: a New-Order's order line, written
@@ -547,8 +562,11 @@ one first:
 
 1. **Run.** When the shard has run every earlier entry, it takes its
    turn and runs its part. For a batch, it runs the statements in order.
-   For an optimistic transaction, it runs the requests again and
-   compares each answer's digest with the one recorded. The shard's
+   For an optimistic transaction, it runs the requests it kept again and
+   compares each answer's digest with the one recorded: taking the
+   fork's writes as they stood where nothing was committed since, as a
+   server does for a transaction of one database, is not built, since
+   the fork's reads and writes were not noted as a part's are. The shard's
    **vote** is yes if every statement succeeded, every digest matched
    and every `expect` it can check alone was met. A statement sent to
    every shard (below) has its `expect` checked on the sum, so the vote
