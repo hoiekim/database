@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { Client, DbError, ErrorCode, Query, type Transport, config } from "../src/index.js";
+import { Client, DbError, ErrorCode, Query, type Transaction, type Transport, config } from "../src/index.js";
 import { load, unhex } from "./describe.js";
 
 const vectors = new Map(load().vectors.map((v) => [v.name, v]));
@@ -102,7 +102,7 @@ test("serial gives work's error when the rollback after it is answered", async (
 });
 
 test("a transaction refused as the only writer because it spans shards is run beside the others, 24 runs in all", async () => {
-  for (const refusedAt of ["statement", "commit"]) {
+  for (const refusedAt of ["statement", "commit", "statement, which the work answers with an error of its own"]) {
     const begun: string[] = [];
     // Whether the transaction the connection is in is the only writer.
     let only = false;
@@ -113,7 +113,7 @@ test("a transaction refused as the only writer because it spans shards is run be
         if (kind === BEGIN_WITH) {
           only = frame[start(frame) + 1] === EXCLUSIVE;
           begun.push(only ? "only writer" : "beside");
-          return answer(only && refusedAt === "statement" ? "response.error.SeveralShards" : "response.rows.empty");
+          return answer(only && refusedAt !== "commit" ? "response.error.SeveralShards" : "response.rows.empty");
         }
         // One beside the others conflicts every time.
         if (kind === COMMIT) return answer(only ? "response.error.SeveralShards" : "response.error.Conflict");
@@ -123,7 +123,13 @@ test("a transaction refused as the only writer because it spans shards is run be
     };
     const db = await Client.connect({ ...config("", 0, "test", ""), poolSize: 1 }, () => transport);
     try {
-      const failed = await db.transaction((tx) => tx.query(Query.table("t"))).then(
+      const work = (tx: Transaction) =>
+        refusedAt.endsWith("of its own")
+          ? tx.query(Query.table("t")).catch((e: unknown) => {
+              throw new Error("the work could not read", { cause: e });
+            })
+          : tx.query(Query.table("t"));
+      const failed = await db.transaction(work).then(
         () => assert.fail("it did not fail"),
         (e: unknown) => e,
       );

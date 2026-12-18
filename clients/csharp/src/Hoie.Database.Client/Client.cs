@@ -326,6 +326,7 @@ public sealed class Transaction : Db, IAsyncDisposable
     private readonly SemaphoreSlim _turn = new(1, 1);
     private Lease? _lease;
     private volatile bool _conflicted;
+    private volatile bool _cameToSeveralShards;
     /// <summary>How to begin it, while it has not begun on the server: its first statement takes the begin along.</summary>
     private (TxnKind Kind, ulong LockWaitMs)? _pending;
 
@@ -355,6 +356,13 @@ public sealed class Transaction : Db, IAsyncDisposable
     /// </summary>
     public bool Conflicted => _conflicted;
 
+    /// <summary>
+    /// Whether the server has refused the transaction a second shard of a
+    /// sharded database, as the only writer of the first: nothing of it
+    /// took effect, and it can be run beside the other writers.
+    /// </summary>
+    internal bool CameToSeveralShards => _cameToSeveralShards;
+
     public bool Ended => Volatile.Read(ref _lease) is null;
 
     private static DbException EndedAlready() => new(ErrorCode.TransactionAborted, "the transaction has already ended");
@@ -370,6 +378,11 @@ public sealed class Transaction : Db, IAsyncDisposable
         catch (DbException e) when (e.Code == ErrorCode.Conflict)
         {
             _conflicted = true;
+            throw;
+        }
+        catch (DbException e) when (e.Code == ErrorCode.SeveralShards)
+        {
+            _cameToSeveralShards = true;
             throw;
         }
         finally
@@ -738,14 +751,23 @@ public sealed class Client : Db, IAsyncDisposable
         {
             if (!spans && (run >= Config.OptimisticRuns || (run == 0 ? first is null : _pool.Contended)))
             {
+                Transaction only = await BeginLaterAsync(TxnKind.Exclusive, cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    return await ExclusiveAsync(work, cancellationToken).ConfigureAwait(false);
+                    T value = await work(only).ConfigureAwait(false);
+                    await only.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return value;
                 }
-                catch (DbException e) when (e.Code == ErrorCode.SeveralShards)
+                // By what the transaction was told, not by what the work
+                // throws, which may be an exception of its own making.
+                catch when (only.CameToSeveralShards)
                 {
                     spans = true;
                     continue;
+                }
+                finally
+                {
+                    await only.AbandonAsync().ConfigureAwait(false);
                 }
             }
             // The last run such a work is given: its conflict is the caller's.

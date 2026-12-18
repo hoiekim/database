@@ -536,6 +536,21 @@ TEST(a_transaction_refused_as_the_only_writer_of_several_shards_is_run_beside_th
         CHECK_EQ(script.of(db), "eo");
         CHECK_EQ(shapes(server.taken()), "20 11 4 20 11 4");
     });
+    // It is the transaction that was refused, whatever the work makes of
+    // the refusal: an exception of its own is no end to it.
+    check::part("refused at a statement, which the work answers with an exception of its own", [&] {
+        begin();
+        Client db(alone_at_once);
+        db.transaction([](Transaction& tx) {
+            try {
+                Conflicting::two_statements(tx);
+            } catch (const DbError& e) {
+                throw std::runtime_error(std::string("the work could not write: ") + e.what());
+            }
+        });
+        CHECK_EQ(script.runs, "eo");
+        CHECK_EQ(shapes(server.taken()), "20 11 5 20 11 4");
+    });
     // The run that was refused, and those after it, are neither conflicts
     // nor commits to the client's count of them: each first run that
     // conflicts counts two, as ever, and from eight on the client is

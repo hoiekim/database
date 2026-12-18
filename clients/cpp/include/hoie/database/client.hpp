@@ -312,6 +312,10 @@ public:
     /// beside it changed something it had read: it can be run again. Only
     /// an optimistic transaction ever is.
     bool conflicted() const noexcept;
+    /// Whether the server has refused the transaction a second shard of
+    /// a sharded database, as the only writer of the first: nothing of
+    /// it took effect, and it can be run beside the other writers.
+    bool came_to_several_shards() const noexcept;
 
     /// Rolls back if still open, and reports nothing.
     void abandon() noexcept;
@@ -757,10 +761,23 @@ auto Client::transaction(Work&& work) -> std::invoke_result_t<Work&, Transaction
     bool across = false;
     for (std::size_t run = 0;; ++run) {
         if (!across && (run >= runs || (run == 0 ? first == 0 : contended()))) {
+            Transaction only = begin_later(TxnKind::Exclusive);
             try {
-                return exclusive(work);
-            } catch (const DbError& e) {
-                if (e.code() != ErrorCode::SeveralShards) {
+                if constexpr (std::is_void_v<Result>) {
+                    work(only);
+                    only.commit();
+                    return;
+                } else {
+                    Result value = work(only);
+                    only.commit();
+                    return value;
+                }
+            } catch (...) {
+                // By what the transaction was told, not by what the
+                // work throws, which may be an exception of its own.
+                const bool several = only.came_to_several_shards();
+                only.abandon();
+                if (!several) {
                     throw;
                 }
             }

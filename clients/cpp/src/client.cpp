@@ -416,10 +416,14 @@ struct Transaction::State {
     /// statement takes the begin along.
     std::optional<rq::Begin> pending;
     std::atomic<bool> conflicted{false};
+    std::atomic<bool> several_shards{false};
 
     void note(const DbError& e) noexcept {
         if (e.code() == ErrorCode::Conflict) {
             conflicted = true;
+        }
+        if (e.code() == ErrorCode::SeveralShards) {
+            several_shards = true;
         }
     }
 };
@@ -528,6 +532,10 @@ bool Transaction::ended() const noexcept {
 
 bool Transaction::conflicted() const noexcept {
     return state_ && state_->conflicted;
+}
+
+bool Transaction::came_to_several_shards() const noexcept {
+    return state_ && state_->several_shards;
 }
 
 void Transaction::commit() {

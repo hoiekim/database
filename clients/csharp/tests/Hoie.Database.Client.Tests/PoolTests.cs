@@ -588,6 +588,27 @@ public sealed class PoolTests
         Assert.Equal(24, calls);
         Assert.Equal(kinds, Kinds(opened.Single()));
 
+        // The same where the work answers the refusal with an exception of
+        // its own: it is the transaction that was refused, whatever the
+        // work makes of it.
+        opened.Clear();
+        db = Over(opened, AcrossShards(Conflict, Ok), config => config with { OptimisticRuns = 0 });
+        calls = 0;
+        Assert.Equal(3, await db.TransactionAsync(async tx =>
+        {
+            ++calls;
+            try
+            {
+                await tx.QueryAsync(q);
+            }
+            catch (DbException e)
+            {
+                throw new InvalidOperationException("the work could not read", e);
+            }
+            return calls;
+        }));
+        Assert.Equal([TxnKind.Exclusive, TxnKind.Optimistic, TxnKind.Optimistic], Kinds(opened.Single()));
+
         // Refused for anything else, the run as the only writer ends it, as before.
         opened.Clear();
         db = Over(opened, request => Answering(request is Request.BeginWith ? "response.error.InvalidRequest" : Ok), config => config with { OptimisticRuns = 0 });

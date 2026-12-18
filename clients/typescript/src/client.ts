@@ -438,6 +438,7 @@ export class Transaction extends Db {
   private lease: Lease | null;
   private queue: Promise<unknown> = Promise.resolve();
   private didConflict = false;
+  private didSpanShards = false;
   /**
    * How to begin it, while it has not begun on the server: its first
    * statement takes the begin along.
@@ -459,6 +460,15 @@ export class Transaction extends Db {
     return this.didConflict;
   }
 
+  /**
+   * Whether the server has refused the transaction a second shard of a
+   * sharded database, as the only writer of the first: nothing of it
+   * took effect, and it can be run beside the other writers.
+   */
+  get cameToSeveralShards(): boolean {
+    return this.didSpanShards;
+  }
+
   get ended(): boolean {
     return this.lease === null;
   }
@@ -472,6 +482,7 @@ export class Transaction extends Db {
 
   private note(e: unknown): never {
     if (e instanceof DbError && e.code === ErrorCode.Conflict) this.didConflict = true;
+    if (e instanceof DbError && e.code === ErrorCode.SeveralShards) this.didSpanShards = true;
     throw e;
   }
 
@@ -769,13 +780,27 @@ export class Client extends Db {
     let conflict: unknown;
     for (let run = 0; !across || run < RUNS_ACROSS; run++) {
       if (!across && (run >= this.pool.config.optimisticRuns || (run === 0 ? first === null : this.pool.contended()))) {
+        const tx = await this.beginLater("exclusive");
+        let value: T;
         try {
-          return await this.exclusive(work);
+          value = await work(tx);
+        } catch (e) {
+          // By what the transaction was told, not by what `work`
+          // throws, which may be an error of its own making.
+          const several = tx.cameToSeveralShards;
+          await tx.abandon();
+          if (!several) throw e;
+          across = true;
+          continue;
+        }
+        try {
+          await tx.commit();
         } catch (e) {
           if (!(e instanceof DbError && e.code === ErrorCode.SeveralShards)) throw e;
           across = true;
           continue;
         }
+        return value;
       }
       const tx = await this.beginLater("optimistic");
       let value: T;
