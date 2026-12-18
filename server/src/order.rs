@@ -393,6 +393,35 @@ impl Peers {
     }
 }
 
+impl Peers {
+    /// A connection of its own to a database of the cluster, as the
+    /// administrator, for several requests in a row: looked for again
+    /// where the database was not where the catalog had it.
+    pub async fn keep(&self, state: &Arc<State>, name: &str) -> DbResult<database_client::Kept> {
+        let mut last = None;
+        for attempt in 0..ASKS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            }
+            let client = self.client(state, name).await?;
+            let kept = async {
+                let mut kept = client.keep().await?;
+                // Asked something, so that it is known to be there.
+                kept.ask(Request::Ping, 1).await?;
+                Ok::<_, DbError>(kept)
+            };
+            match kept.await {
+                Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
+                    self.forget(name);
+                    last = Some(e);
+                }
+                other => return other,
+            }
+        }
+        Err(last.expect("it was asked at least once"))
+    }
+}
+
 fn rows_of(response: &Response) -> DbResult<&RowSet> {
     match response {
         Response::Rows { set, .. } => Ok(set),

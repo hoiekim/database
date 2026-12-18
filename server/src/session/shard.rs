@@ -249,8 +249,11 @@ impl Session {
             }
             Shard::As { role, request } => {
                 self.among_servers()?;
-                if self.txn.is_some() || !(is_statement(&request) || matches!(*request, Request::Batch(_) | Request::Explain(_) | Request::Prepared { .. } | Request::Admin(Admin::ListRoles))) {
-                    return Err(DbError::invalid("a server answers another, for one of its connections, a statement or a batch"));
+                // A statement or a batch, alone or in a transaction that
+                // the other server holds this connection for.
+                let within = matches!(*request, Request::Begin { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) | Request::Now | Request::Shard(Shard::Begin { .. } | Shard::Seal));
+                if !(within || is_statement(&request) || matches!(*request, Request::Batch(_) | Request::Explain(_) | Request::Prepared { .. } | Request::Admin(Admin::ListRoles))) {
+                    return Err(DbError::invalid("a server answers another, for one of its connections, a statement, a batch or a transaction of them"));
                 }
                 // As the role would be answered on a connection of its
                 // own: with its rights and no other.

@@ -1454,20 +1454,20 @@ impl Tx {
                     #[cfg(feature = "cluster")]
                     let shard = self.catalog.shard.clone();
                     Value::Int(self.tape.serial(table.serials[i], |floor| {
+                        #[cfg(not(feature = "cluster"))]
+                        let number = self.writer.next_serial(table.id, i, floor, own);
                         // A shard deals the numbers of its own stride:
                         // the counter is asked again from the next of
                         // them for as long as it gives another.
                         #[cfg(feature = "cluster")]
-                        let mut floor = shard.dealt_from(floor);
-                        loop {
-                            let number = self.writer.next_serial(table.id, i, floor, own);
-                            #[cfg(feature = "cluster")]
-                            if shard.dealt_from(number) != number {
-                                floor = shard.dealt_from(number);
-                                continue;
+                        let number = {
+                            let mut number = self.writer.next_serial(table.id, i, shard.dealt_from(floor), own);
+                            while shard.dealt_from(number) != number {
+                                number = self.writer.next_serial(table.id, i, shard.dealt_from(number), own);
                             }
-                            break number;
-                        }
+                            number
+                        };
+                        number
                     }))
                 } else if let Some(default) = &col.def.default {
                     Self::fit_column(&table, i, eval(&self.ctx(), &Scope::default(), default)?)?

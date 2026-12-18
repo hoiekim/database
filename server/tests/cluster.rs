@@ -1390,6 +1390,118 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     Ok(())
 }
 
+// A client that knows nothing of shards has transactions on a sharded
+// database all the same: the server it is connected to begins them on
+// each shard its statements come to, and commits them on all or none.
+// Asked here as such a client asks, a request at a time on one
+// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any_server() -> DbResult<()> {
+    use database_protocol::message::{Request, Response, TxnKind};
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let add = |id: i64, by: i64| Request::Update(Update::table("accounts").key([id]).set("balance", col("balance") + by));
+    let read = |id: i64| Request::Query(Query::table("accounts").key([id]));
+    let seen = |mut answers: Vec<Response>| match answers.pop() {
+        Some(Response::Rows { set, .. }) => set.rows[0][1].clone(),
+        other => panic!("{other:?}"),
+    };
+    let begin = |kind| Request::Begin { kind, lock_wait_ms: 0 };
+    let mut conn = shop.keep().await?;
+
+    // Written on two shards and read back inside it; seen by nobody
+    // else until it commits, and then on both.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -10), 1).await?;
+    conn.ask(add(there, 10), 1).await?;
+    assert_eq!((seen(conn.ask(read(here), 1).await?), seen(conn.ask(read(there), 1).await?)), (Value::Int(90), Value::Int(110)));
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (100, 100));
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (90, 110));
+
+    // Rolled back, it leaves nothing; and back to a savepoint, what
+    // came after it on every shard.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -50), 1).await?;
+    conn.ask(add(there, 50), 1).await?;
+    conn.ask(Request::Rollback, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (90, 110));
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, -1), 1).await?;
+    conn.ask(Request::Savepoint("s".into()), 1).await?;
+    conn.ask(add(here, -5), 1).await?;
+    conn.ask(add(there, 5), 1).await?;
+    conn.ask(Request::RollbackTo("s".into()), 1).await?;
+    conn.ask(add(there, 1), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (89, 111));
+
+    // What it read on one shard is changed before it commits: it
+    // conflicts as a whole, and its write on the other is not made.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    assert_eq!(seen(conn.ask(read(there), 1).await?), Value::Int(111));
+    conn.ask(add(here, 1000), 1).await?;
+    shop.update(Update::table("accounts").key([there]).set("balance", 0)).await?;
+    let conflict = conn.ask(Request::Commit, 1).await.unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict, "{conflict}");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (89, 0));
+
+    // On one shard it is that shard's transaction, of any kind; the
+    // only writer of one shard is not the only writer of two.
+    for kind in [TxnKind::Optimistic, TxnKind::Exclusive] {
+        conn.ask(begin(kind), 1).await?;
+        conn.ask(add(here, 1), 1).await?;
+        conn.ask(Request::Commit, 1).await?;
+    }
+    assert_eq!(balance(&shop, here).await?, 91);
+    conn.ask(begin(TxnKind::Exclusive), 1).await?;
+    conn.ask(add(here, 1), 1).await?;
+    let refused = conn.ask(add(there, 1), 1).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("one shard"), "{refused}");
+    conn.ask(Request::Rollback, 1).await?;
+    // A reading transaction reads each shard as it was when it came to it.
+    conn.ask(begin(TxnKind::Read), 1).await?;
+    assert_eq!(seen(conn.ask(read(here), 1).await?), Value::Int(91));
+    shop.update(Update::table("accounts").key([here]).set("balance", 5)).await?;
+    assert_eq!(seen(conn.ask(read(here), 1).await?), Value::Int(91));
+    let refused = conn.ask(add(here, 1), 1).await.unwrap_err();
+    assert_ne!(refused.code, ErrorCode::Internal, "{refused}");
+    conn.ask(Request::Commit, 1).await?;
+
+    // Begun with a statement that is refused, it can only be ended; and
+    // nothing is open after that.
+    let whole = Request::Update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0));
+    let refused = conn.ask(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(whole) }, 1).await.unwrap_err();
+    assert!(refused.message.contains("names the shard key"), "{refused}");
+    assert_eq!(conn.ask(add(here, 1), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    conn.ask(Request::Rollback, 1).await?;
+    assert_eq!(conn.ask(Request::Commit, 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    conn.ask(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(add(there, 7)) }, 1).await?;
+    conn.ask(add(here, 1), 1).await?;
+    conn.ask(Request::Commit, 1).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (6, 7));
+
+    // A connection that ends inside one leaves nothing on any shard.
+    conn.ask(begin(TxnKind::Optimistic), 1).await?;
+    conn.ask(add(here, 100), 1).await?;
+    conn.ask(add(there, 100), 1).await?;
+    drop(conn);
+    shop.update(Update::table("accounts").key([here]).set("balance", col("balance") + 1)).await?;
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (7, 7));
+    let order = Client::connect_url(&url(&router, "shop--order")).await?;
+    assert!(order.query(Query::table("entries")).await?.is_empty());
+    Ok(())
+}
+
 // Many clients each read two accounts in different shards and write
 // both by what they read: every such transaction that commits saw both
 // as they were at its commit, so no money is lost or made.

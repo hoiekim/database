@@ -48,7 +48,7 @@ mod tls;
 
 pub use client::{Admin, Batch, Client, Db, Explained, LockGuard, Prepared, RoleRights, Roles, Statement, Transaction};
 #[cfg(feature = "cluster")]
-pub use client::{move_database, Held};
+pub use client::{move_database, Held, Kept};
 pub use config::{Config, DEFAULT_PORT};
 pub use local::{Answer, Local, LocalConn};
 pub use row::{FromRow, Row, Rows};

@@ -439,6 +439,17 @@ impl Client {
         conn.conn().call_batch(request, answers).await
     }
 
+    /// A connection of its own for several requests in a row: what a
+    /// server of a cluster holds to another for a transaction of one of
+    /// its own connections.
+    #[cfg(feature = "cluster")]
+    #[doc(hidden)]
+    pub async fn keep(&self) -> DbResult<Kept> {
+        let mut conn = self.pool.acquire().await?;
+        conn.held = true;
+        Ok(Kept(std::sync::Mutex::new(conn)))
+    }
+
     /// Closes idle connections. The client can still be used and will
     /// reconnect.
     pub fn close(&self) {
@@ -1077,6 +1088,29 @@ pub struct RoleRights {
     /// on every table, which every role is listed with, held or not.
     pub table: Option<String>,
     pub rights: Rights,
+}
+
+/// A connection kept for several requests in a row (`Client::keep`).
+/// Dropped, it is closed, and its server undoes what it held: unless it
+/// was `settled` after the last of them.
+///
+/// Behind a lock that is never waited for: whoever asks has it to
+/// itself, and the lock is what lets a task that holds one be shared.
+#[cfg(feature = "cluster")]
+#[doc(hidden)]
+pub struct Kept(std::sync::Mutex<crate::conn::PooledConn>);
+
+#[cfg(feature = "cluster")]
+impl Kept {
+    /// Sends a request that is answered in `answers` parts.
+    pub async fn ask(&mut self, request: Request, answers: usize) -> DbResult<Vec<Response>> {
+        self.0.get_mut().unwrap_or_else(|held| held.into_inner()).conn().call_batch(request, answers).await
+    }
+
+    /// The server holds nothing for it any more: it may serve others.
+    pub fn settled(mut self) {
+        self.0.get_mut().unwrap_or_else(|held| held.into_inner()).held = false;
+    }
 }
 
 /// The roles of a database. See `Client::roles`.

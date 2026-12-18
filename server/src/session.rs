@@ -307,6 +307,10 @@ pub(crate) struct Session {
     /// server has none of and answers for (`session/across.rs`).
     #[cfg(feature = "cluster")]
     sharded: bool,
+    /// The transaction of a connection to a sharded database, if it has
+    /// begun one here.
+    #[cfg(feature = "cluster")]
+    spanning: Option<Box<across::Spanning>>,
 }
 
 /// A database held for a move to another server (`Admin::Hold`), for as
@@ -551,6 +555,8 @@ pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<Sta
         holding: None,
         #[cfg(feature = "cluster")]
         sharded: false,
+        #[cfg(feature = "cluster")]
+        spanning: None,
     };
 
     // Whether the greeting is for a sharded database, in a cluster.
@@ -1292,6 +1298,8 @@ impl Session {
             holding: None,
             #[cfg(feature = "cluster")]
             sharded: false,
+            #[cfg(feature = "cluster")]
+            spanning: None,
             local: true,
             rests_on: None,
             leftover: None,

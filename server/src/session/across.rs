@@ -134,6 +134,11 @@ impl Session {
     }
 
     async fn across_once(&mut self, request: Box<Request>, _deadline: Option<Instant>) -> DbResult<Vec<Response>> {
+        // A transaction of the connection's own, or one it begins or
+        // ends here.
+        if self.spanning.is_some() || matches!(*request, Request::Begin { .. } | Request::BeginWith { .. } | Request::Commit | Request::Rollback) {
+            return self.spanning(*request).await;
+        }
         match *request {
             Request::Ping => Ok(vec![Response::Ok]),
             Request::Now => Ok(vec![Response::Time(now_micros())]),
@@ -185,9 +190,8 @@ impl Session {
                     None => Err(DbError::invalid("only a statement that runs on one shard is explained: this one names no shard key")),
                 }
             }
-            Request::Begin { .. } | Request::BeginWith { .. } | Request::Commit | Request::Rollback | Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) => Err(DbError::invalid(
-                "a transaction on a sharded database is begun on its shards, by a client that knows them: this connection takes statements and batches, each a transaction of its own",
-            )),
+            Request::Savepoint(_) | Request::RollbackTo(_) | Request::Release(_) => Err(DbError::new(ErrorCode::TransactionAborted, "no transaction is open")),
+            Request::Begin { .. } | Request::BeginWith { .. } | Request::Commit | Request::Rollback => unreachable!("answered before"),
             Request::Lock { .. } | Request::Unlock { .. } => Err(DbError::invalid("a named lock is held on one database: take it on a database that is not sharded")),
             Request::Hello { .. } => Err(DbError::invalid("already greeted")),
             statement => {
@@ -469,5 +473,227 @@ impl Session {
         let (state, name) = (self.state.clone(), self.name.clone());
         in_place(move || crate::cluster::note_roles(&state, &name, &change))?;
         Ok(vec![Response::Ok])
+    }
+}
+
+/// A transaction of a connection to a sharded database: begun on each
+/// shard a statement of it comes to, over a connection this server
+/// keeps to that shard, and committed on all of them or on none. It is
+/// what a client that knows the shards does itself (`docs/SCALING.md`,
+/// section 5): held here for a client that does not.
+pub(super) struct Spanning {
+    kind: TxnKind,
+    lock_wait_ms: u64,
+    /// What `now()` reads in it, once it has begun somewhere.
+    time: Option<i64>,
+    /// The shards it has begun on, each with the connection kept to it.
+    open: Vec<(u32, database_client::Kept)>,
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    savepoints: Vec<String>,
+    /// It began with a statement that was refused: it can only be ended.
+    dead: bool,
+}
+
+fn only_one_shard() -> DbError {
+    DbError::invalid("inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch")
+}
+
+impl Session {
+    /// A request for a shard, as the connection's role would send it.
+    fn as_role(&self, request: Request) -> Request {
+        Request::Shard(Shard::As { role: self.role_name(), request: Box::new(request) })
+    }
+
+    /// The transaction's connection to a shard, begun there if it has
+    /// not been.
+    async fn spanning_on(&mut self, shard: u32) -> DbResult<usize> {
+        let spanning = self.spanning.as_mut().expect("a transaction is open");
+        if let Some(at) = spanning.open.iter().position(|(open, _)| *open == shard) {
+            return Ok(at);
+        }
+        if spanning.kind == TxnKind::Exclusive && !spanning.open.is_empty() {
+            return Err(DbError::invalid("a transaction that is its shard's only writer is on one shard: this one has come to a second. Begin an optimistic one, which runs beside other writers and may span shards"));
+        }
+        let (kind, lock_wait_ms, time, savepoints) = (spanning.kind, spanning.lock_wait_ms, spanning.time, spanning.savepoints.clone());
+        let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
+        let mut kept = cluster.peers.keep(&self.state, &shard_name(&self.name, shard)).await?;
+        let begin = match kind {
+            TxnKind::Optimistic => Request::Shard(Shard::Begin { at: time }),
+            kind => Request::Begin { kind, lock_wait_ms },
+        };
+        let began = kept.ask(self.as_role(begin), 1).await?.pop();
+        for name in savepoints {
+            kept.ask(self.as_role(Request::Savepoint(name)), 1).await?;
+        }
+        let spanning = self.spanning.as_mut().expect("a transaction is open");
+        if let Some(Response::Time(time)) = began {
+            spanning.time = Some(time);
+        }
+        spanning.open.push((shard, kept));
+        Ok(spanning.open.len() - 1)
+    }
+
+    /// Answers a request inside the connection's transaction.
+    async fn spanning_request(&mut self, request: Request) -> DbResult<Vec<Response>> {
+        if self.spanning.as_ref().is_some_and(|spanning| spanning.dead) {
+            return Err(DbError::new(ErrorCode::TransactionAborted, "the transaction's first statement was refused: it can only be ended"));
+        }
+        match request {
+            Request::Savepoint(name) => {
+                self.spanning_all(Request::Savepoint(name.clone())).await?;
+                self.spanning.as_mut().unwrap().savepoints.push(name);
+                Ok(vec![Response::Ok])
+            }
+            Request::RollbackTo(name) => {
+                let spanning = self.spanning.as_mut().unwrap();
+                let at = spanning.savepoints.iter().rposition(|kept| *kept == name).ok_or_else(|| DbError::not_found(format!("no savepoint {name:?}")))?;
+                spanning.savepoints.truncate(at + 1);
+                self.spanning_all(Request::RollbackTo(name)).await?;
+                Ok(vec![Response::Ok])
+            }
+            Request::Release(name) => {
+                let spanning = self.spanning.as_mut().unwrap();
+                let at = spanning.savepoints.iter().rposition(|kept| *kept == name).ok_or_else(|| DbError::not_found(format!("no savepoint {name:?}")))?;
+                spanning.savepoints.truncate(at);
+                self.spanning_all(Request::Release(name)).await?;
+                Ok(vec![Response::Ok])
+            }
+            Request::Now => {
+                if let Some(time) = self.spanning.as_ref().unwrap().time {
+                    return Ok(vec![Response::Time(time)]);
+                }
+                let at = self.spanning_on(0).await?;
+                let role = self.as_role(Request::Now);
+                self.spanning.as_mut().unwrap().open[at].1.ask(role, 1).await
+            }
+            Request::Describe => self.to_shard(0, Request::Describe, 1).await,
+            Request::Ping => Ok(vec![Response::Ok]),
+            Request::Ddl(_) | Request::Shard(_) | Request::Admin(_) => Err(DbError::invalid("the tables and the roles of a sharded database are changed outside a transaction")),
+            Request::Lock { .. } | Request::Unlock { .. } => Err(DbError::invalid("a named lock is held on one database: take it on a database that is not sharded")),
+            statement => {
+                let statement = self.whole(statement)?;
+                let known = self.map_for(&[&statement]).await?;
+                let answers = match &statement {
+                    Request::Batch(items) => items.len(),
+                    _ => 1,
+                };
+                let shard = match known.map.route(&statement, &[]) {
+                    // What any shard answers alike, a shard it is on
+                    // already does.
+                    Route::Any => self.spanning.as_ref().unwrap().open.first().map_or(0, |(shard, _)| *shard),
+                    route => route.one().ok_or_else(only_one_shard)?,
+                };
+                let at = self.spanning_on(shard).await?;
+                let sent = self.as_role(statement);
+                self.spanning.as_mut().unwrap().open[at].1.ask(sent, answers).await
+            }
+        }
+    }
+
+    /// Sends every shard the transaction has begun on the same request.
+    async fn spanning_all(&mut self, request: Request) -> DbResult<()> {
+        let sent = self.as_role(request);
+        for (_, kept) in &mut self.spanning.as_mut().unwrap().open {
+            kept.ask(sent.clone(), 1).await?;
+        }
+        Ok(())
+    }
+
+    /// Ends the connection's transaction: committed on every shard it
+    /// came to, or on none.
+    async fn spanning_end(&mut self, commit: bool) -> DbResult<Vec<Response>> {
+        let Some(spanning) = self.spanning.take() else {
+            return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "no transaction is open")) } else { Ok(vec![Response::Ok]) };
+        };
+        let Spanning { kind, mut open, dead, .. } = *spanning;
+        let (rollback, commit_one, seal) = (self.as_role(Request::Rollback), self.as_role(Request::Commit), self.as_role(Request::Shard(Shard::Seal)));
+        // Undone on every shard: what is not told so is undone when its
+        // connection closes.
+        let undo = async |open: Vec<(u32, database_client::Kept)>| {
+            for (_, mut kept) in open {
+                if kept.ask(rollback.clone(), 1).await.is_ok() {
+                    kept.settled();
+                }
+            }
+        };
+        if !commit || dead {
+            undo(open).await;
+            return if commit { Err(DbError::new(ErrorCode::TransactionAborted, "the transaction's first statement was refused: nothing of it took effect")) } else { Ok(vec![Response::Ok]) };
+        }
+        // On one shard, or reading only: each shard ends its own.
+        if open.len() < 2 || kind != TxnKind::Optimistic {
+            let mut refused = None;
+            for (_, mut kept) in open {
+                match kept.ask(commit_one.clone(), 1).await {
+                    Ok(_) => kept.settled(),
+                    Err(e) => refused = refused.or(Some(e)),
+                }
+            }
+            return refused.map_or(Ok(vec![Response::Ok]), Err);
+        }
+        // On several: each shard seals its part, and all of them run
+        // the parts again at one place in the order.
+        let mut parts = Vec::new();
+        for at in 0..open.len() {
+            match open[at].1.ask(seal.clone(), 1).await.map(|mut answers| answers.pop()) {
+                Ok(Some(Response::Chunk(ticket))) => parts.push((open[at].0, Part::Sealed(ticket))),
+                Ok(other) => {
+                    undo(open).await;
+                    return Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} where it was to seal its part of a transaction")));
+                }
+                Err(e) => {
+                    undo(open).await;
+                    return Err(e);
+                }
+            }
+        }
+        // Sealed, a connection holds nothing.
+        for (_, kept) in open {
+            kept.settled();
+        }
+        match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
+            Outcome::Committed(_) => Ok(vec![Response::Ok]),
+            Outcome::Refused(e) => Err(e),
+        }
+    }
+
+    /// Answers a request that begins, ends or is inside a transaction
+    /// of a connection to a sharded database.
+    async fn spanning(&mut self, request: Request) -> DbResult<Vec<Response>> {
+        match request {
+            Request::Begin { kind, lock_wait_ms } => {
+                if self.spanning.is_some() {
+                    return Err(already_open());
+                }
+                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false }));
+                Ok(vec![Response::Ok])
+            }
+            Request::BeginWith { kind, lock_wait_ms, statement } => {
+                if self.spanning.is_some() {
+                    return Err(already_open());
+                }
+                // A statement the connection does not keep is said
+                // before anything begins, and sent again whole.
+                let statement = match self.whole(*statement) {
+                    Err(e) if e.code == ErrorCode::NotPrepared => return Err(e),
+                    other => other,
+                };
+                self.spanning = Some(Box::new(Spanning { kind, lock_wait_ms, time: None, open: Vec::new(), savepoints: Vec::new(), dead: false }));
+                let answer = match statement {
+                    Ok(statement) => Box::pin(self.spanning_request(statement)).await,
+                    Err(e) => Err(e),
+                };
+                // Refused, it is a transaction that can only be ended:
+                // the client sends the rest as part of it.
+                if answer.is_err() {
+                    self.spanning.as_mut().unwrap().dead = true;
+                }
+                answer
+            }
+            Request::Commit => self.spanning_end(true).await,
+            Request::Rollback => self.spanning_end(false).await,
+            other => Box::pin(self.spanning_request(other)).await,
+        }
     }
 }
