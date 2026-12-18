@@ -311,6 +311,12 @@ impl Pages {
         Ok(Some(pages))
     }
 
+    /// The pages of a base alone, for a test of what reads them.
+    #[cfg(test)]
+    pub(crate) fn of_base(base: Arc<dyn File>, pages: u32) -> Pages {
+        Pages { layers: Vec::new(), base: Some((base, pages)), generation: 1, time: 0, pages, histories: Vec::new() }
+    }
+
     /// Reads a page. False, with `buf` left as it was, for a page that
     /// none of the files holds: one past the end, or never written.
     pub fn read(&self, page: PageId, buf: &mut [u8]) -> Result<bool> {

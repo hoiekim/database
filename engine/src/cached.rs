@@ -179,6 +179,10 @@ pub struct Cached {
     hand: AtomicU64,
     brought: AtomicU64,
     let_go: AtomicU64,
+    /// What a test has happen between what a write finds and the gate
+    /// it takes: once.
+    #[cfg(test)]
+    meanwhile: Mutex<Option<Box<dyn FnOnce(&Cached) + Send>>>,
 }
 
 fn other(what: impl std::fmt::Display) -> io::Error {
@@ -218,7 +222,18 @@ impl Cached {
                     if damaged || at >= len {
                         continue;
                     }
-                    if at + BLOCK as u64 > len || read_exact_at(&*side, &mut block, at).is_err() || crc32fast::hash(&block[..BLOCK - 4]).to_le_bytes() != block[BLOCK - 4..] {
+                    if at + BLOCK as u64 > len || read_exact_at(&*side, &mut block, at).is_err() {
+                        damaged = true;
+                        continue;
+                    }
+                    // Nor does one that was passed over: only the
+                    // blocks whose bits changed are written, and a
+                    // later one written first leaves this one a hole
+                    // in the file, which reads as zeros.
+                    if block.iter().all(|byte| *byte == 0) {
+                        continue;
+                    }
+                    if crc32fast::hash(&block[..BLOCK - 4]).to_le_bytes() != block[BLOCK - 4..] {
                         damaged = true;
                         continue;
                     }
@@ -264,7 +279,17 @@ impl Cached {
             hand: AtomicU64::new(0),
             brought: AtomicU64::new(0),
             let_go: AtomicU64::new(0),
+            #[cfg(test)]
+            meanwhile: Mutex::new(None),
         }))
+    }
+
+    #[cfg(test)]
+    fn meanwhile(&self) {
+        let then = self.meanwhile.lock().unwrap().take();
+        if let Some(then) = then {
+            then(self);
+        }
     }
 
     /// Says where pages that are not here are read from.
@@ -561,8 +586,14 @@ fn pages_of(offset: u64, len: usize) -> std::ops::RangeInclusive<u64> {
 
 impl File for Cached {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        if !self.sparse.load(Ordering::Relaxed) {
-            return self.local.read_at(buf, offset);
+        {
+            // Under the gate, though every page is here: pages may be
+            // let go from any moment on, and whoever lets them go
+            // waits for a read that began while none had been.
+            let _shared = self.gate.read().unwrap();
+            if !self.sparse.load(Ordering::Relaxed) {
+                return self.local.read_at(buf, offset);
+            }
         }
         let mut brought = false;
         loop {
@@ -604,44 +635,66 @@ impl File for Cached {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let pages = pages_of(offset, buf.len());
-        let sparse = self.sparse.load(Ordering::Relaxed);
-        if sparse {
-            // A page written in part is written over what it held.
-            let ends = [(!offset.is_multiple_of(PAGE_SIZE as u64)).then_some(*pages.start()), (!(offset + buf.len() as u64).is_multiple_of(PAGE_SIZE as u64)).then_some(*pages.end())];
-            for page in ends.into_iter().flatten() {
-                if !self.here.read().unwrap().have.get(page as PageId) && page < self.local.len()?.div_ceil(PAGE_SIZE as u64) {
-                    self.bring(page as PageId)?;
-                }
-            }
-            self.room_for(pages.end() + 1);
-        }
-        {
-            let _shared = self.gate.read().unwrap();
-            let _filling = self.filling.lock().unwrap();
-            let mut changed = self.changed.lock().unwrap();
-            changed.0.extend(pages.clone().map(|page| page as PageId));
-            drop(changed);
+        // A page written in part is written over what it held.
+        let ends = [(!offset.is_multiple_of(PAGE_SIZE as u64)).then_some(*pages.start()), (!(offset + buf.len() as u64).is_multiple_of(PAGE_SIZE as u64)).then_some(*pages.end())];
+        loop {
+            // What is done before the gate is taken, by what takes it
+            // itself: the pages written in part are brought, and the
+            // bits are given room.
             if self.sparse.load(Ordering::Relaxed) {
-                let here = self.here.read().unwrap();
-                let mut new = 0;
-                for page in pages.clone() {
-                    if here.have.set(page as PageId) {
-                        new += 1;
-                        self.stale.lock().unwrap().insert(page as usize / PER_BLOCK);
+                for page in ends.into_iter().flatten() {
+                    if !self.here.read().unwrap().have.get(page as PageId) && page < self.local.len()?.div_ceil(PAGE_SIZE as u64) {
+                        self.bring(page as PageId)?;
                     }
                 }
-                self.mine.fetch_add(new, Ordering::Relaxed);
-                self.budget.used.fetch_add(new, Ordering::Relaxed);
-            } else {
+                self.room_for(pages.end() + 1);
+            }
+            #[cfg(test)]
+            self.meanwhile();
+            // The gate until the bytes are in the file: pages are let
+            // go before this write or after it, and not between what
+            // it found and what it does.
+            let _shared = self.gate.read().unwrap();
+            if !self.sparse.load(Ordering::Relaxed) {
+                self.changed.lock().unwrap().0.extend(pages.clone().map(|page| page as PageId));
+                self.local.write_at(buf, offset)?;
                 // Every page is here: the file's own length counts them.
                 let end = pages.end() + 1;
                 let before = self.mine.fetch_max(end, Ordering::Relaxed);
                 if end > before {
                     self.budget.used.fetch_add(end - before, Ordering::Relaxed);
                 }
+                break;
             }
+            // And the right to fill, until the pages are marked: a
+            // reader that brings one of them from the archive waits,
+            // finds it here, and reads what was written.
+            let _filling = self.filling.lock().unwrap();
+            let here = self.here.read().unwrap();
+            // Pages were let go since, for the first time or again:
+            // what that asks of a write is done, and this is tried
+            // once more.
+            let length = self.local.len()?.div_ceil(PAGE_SIZE as u64);
+            let ready = here.have.words.len() as u64 * 64 > *pages.end() && ends.into_iter().flatten().all(|page| here.have.get(page as PageId) || page >= length);
+            if !ready {
+                continue;
+            }
+            self.changed.lock().unwrap().0.extend(pages.clone().map(|page| page as PageId));
+            // Written, and then marked as here: a page marked first
+            // would be read from the file before it is in it, and
+            // would stay marked if the write failed.
+            self.local.write_at(buf, offset)?;
+            let mut new = 0;
+            for page in pages.clone() {
+                if here.have.set(page as PageId) {
+                    new += 1;
+                    self.stale.lock().unwrap().insert(page as usize / PER_BLOCK);
+                }
+            }
+            self.mine.fetch_add(new, Ordering::Relaxed);
+            self.budget.used.fetch_add(new, Ordering::Relaxed);
+            break;
         }
-        self.local.write_at(buf, offset)?;
         // Again, once it is written: a layer copied while it was being
         // written may hold half of it, and the next holds it whole.
         self.changed.lock().unwrap().0.extend(pages.map(|page| page as PageId));
@@ -667,5 +720,251 @@ impl File for Cached {
 
     fn write_back(&self, offset: u64, len: u64) -> io::Result<()> {
         self.local.write_back(offset, len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::MemVfs;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// The data file, which a test can hold still in the middle of a
+    /// read or a write, or have fail a write.
+    #[derive(Default)]
+    struct Held {
+        file: Option<Arc<dyn File>>,
+        /// The next read, or the next write, tells of itself and waits.
+        hold: Mutex<Option<(bool, mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        fail_write: AtomicBool,
+    }
+
+    impl Held {
+        fn wait(&self, write: bool) {
+            let held = {
+                let mut hold = self.hold.lock().unwrap();
+                if hold.as_ref().is_some_and(|(of_write, ..)| *of_write == write) { hold.take() } else { None }
+            };
+            if let Some((_, here, go)) = held {
+                here.send(()).unwrap();
+                go.recv().unwrap();
+            }
+        }
+
+        /// Holds the next read (or write) still: the first says when it
+        /// has begun, the second lets it go on.
+        fn hold(&self, write: bool) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let ((here, begun), (go, gone)) = (mpsc::channel(), mpsc::channel());
+            *self.hold.lock().unwrap() = Some((write, here, gone));
+            (begun, go)
+        }
+    }
+
+    impl File for Held {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            self.wait(false);
+            self.file.as_ref().unwrap().read_at(buf, offset)
+        }
+        fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+            self.wait(true);
+            if self.fail_write.swap(false, Ordering::Relaxed) {
+                return Err(other("the disk does not take the write"));
+            }
+            self.file.as_ref().unwrap().write_at(buf, offset)
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.file.as_ref().unwrap().sync()
+        }
+        fn len(&self) -> io::Result<u64> {
+            self.file.as_ref().unwrap().len()
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.file.as_ref().unwrap().set_len(len)
+        }
+        fn punch(&self, offset: u64, len: u64) -> io::Result<()> {
+            self.file.as_ref().unwrap().punch(offset, len)
+        }
+    }
+
+    /// What a page holds in the archive, and what a test writes to it.
+    fn archived(page: u64) -> Vec<u8> {
+        vec![(page as u8).wrapping_add(1); PAGE_SIZE]
+    }
+
+    fn written(page: u64) -> Vec<u8> {
+        vec![(page as u8).wrapping_add(101); PAGE_SIZE]
+    }
+
+    /// A data file of `pages` pages that the archive holds as they
+    /// are, every one of them here.
+    fn cached(pages: u64) -> (Arc<Cached>, Arc<Held>) {
+        let vfs = MemVfs::new();
+        let (dir, at) = (Path::new("/data"), |page: u64| page * PAGE_SIZE as u64);
+        let (file, base) = (vfs.open(&dir.join("t.db"), true).unwrap(), vfs.open(&dir.join("base"), true).unwrap());
+        for page in 0..pages {
+            file.write_at(&archived(page), at(page)).unwrap();
+            base.write_at(&archived(page), at(page)).unwrap();
+        }
+        let held = Arc::new(Held { file: Some(file), ..Held::default() });
+        let cached = Cached::open(&vfs, dir, "t", held.clone(), Arc::new(Budget::new(0))).unwrap();
+        cached.read_from(Box::new(move || Ok(Some(Pages::of_base(base.clone(), pages as u32)))));
+        (cached, held)
+    }
+
+    fn page_of(cached: &Cached, page: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; PAGE_SIZE];
+        assert_eq!(cached.read_at(&mut buf, page * PAGE_SIZE as u64).unwrap(), PAGE_SIZE);
+        buf
+    }
+
+    /// Waits for a thread that should be held up by another: until it
+    /// ends, which says it was not, or for a while.
+    fn ended(thread: &std::thread::JoinHandle<impl Send>) -> bool {
+        let began = Instant::now();
+        while !thread.is_finished() && began.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        thread.is_finished()
+    }
+
+    #[test]
+    fn a_page_is_not_let_go_under_a_read_that_began_when_every_page_was_here() {
+        let (cached, held) = cached(4);
+        let (begun, go) = held.hold(false);
+        let reader = {
+            let cached = cached.clone();
+            std::thread::spawn(move || page_of(&cached, 2))
+        };
+        begun.recv().unwrap();
+        // In the middle of the read, pages are let go: all of them may
+        // go, none having been written since the archive took them.
+        let letting = {
+            let cached = cached.clone();
+            std::thread::spawn(move || cached.let_some_go().unwrap())
+        };
+        assert!(!ended(&letting), "pages were let go while one of them was being read");
+        go.send(()).unwrap();
+        assert_eq!(reader.join().unwrap(), archived(2));
+        assert_eq!(letting.join().unwrap(), 4);
+        // And what went is read again from the archive.
+        assert_eq!(page_of(&cached, 2), archived(2));
+    }
+
+    #[test]
+    fn a_write_past_the_end_finds_room_though_pages_were_first_let_go_as_it_began() {
+        let (cached, _) = cached(4);
+        // The write found every page here, and then they are let go:
+        // the bits are as long as the file was.
+        *cached.meanwhile.lock().unwrap() = Some(Box::new(|cached| assert_eq!(cached.let_some_go().unwrap(), 4)));
+        cached.write_at(&written(200), 200 * PAGE_SIZE as u64).unwrap();
+        assert!(cached.is_sparse());
+        assert_eq!(page_of(&cached, 200), written(200));
+        assert_eq!(page_of(&cached, 3), archived(3));
+    }
+
+    #[test]
+    fn a_page_written_in_part_is_written_over_what_it_held_though_it_was_let_go_as_the_write_began() {
+        for sparse_before in [false, true] {
+            let (cached, _) = cached(4);
+            if sparse_before {
+                assert_eq!(cached.let_some_go().unwrap(), 4);
+                // Here again, as a write in part first has it.
+                assert_eq!(page_of(&cached, 1), archived(1));
+            }
+            *cached.meanwhile.lock().unwrap() = Some(Box::new(|cached| {
+                // Passed over once for having been read lately, if it was.
+                while cached.here.read().unwrap().have.get(1) || !cached.is_sparse() {
+                    cached.let_some_go().unwrap();
+                }
+            }));
+            let half = PAGE_SIZE / 2;
+            cached.write_at(&written(1)[..half], PAGE_SIZE as u64).unwrap();
+            let now = page_of(&cached, 1);
+            assert_eq!((&now[..half], &now[half..]), (&written(1)[..half], &archived(1)[half..]), "sparse before: {sparse_before}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_as_it_was_or_as_it_is_written_and_never_as_the_hole_under_it() {
+        let (cached, held) = cached(4);
+        assert_eq!(cached.let_some_go().unwrap(), 4);
+        let (begun, go) = held.hold(true);
+        let writer = {
+            let cached = cached.clone();
+            std::thread::spawn(move || cached.write_at(&written(2), 2 * PAGE_SIZE as u64).unwrap())
+        };
+        begun.recv().unwrap();
+        // The write is on its way to the file, which has a hole there.
+        let reader = {
+            let cached = cached.clone();
+            std::thread::spawn(move || page_of(&cached, 2))
+        };
+        assert!(!ended(&reader), "a page was read from the file before its write was in it");
+        go.send(()).unwrap();
+        writer.join().unwrap();
+        assert_eq!(reader.join().unwrap(), written(2));
+    }
+
+    #[test]
+    fn a_page_whose_write_failed_is_not_taken_for_one_that_is_here() {
+        let (cached, held) = cached(4);
+        assert_eq!(cached.let_some_go().unwrap(), 4);
+        held.fail_write.store(true, Ordering::Relaxed);
+        cached.write_at(&written(2), 2 * PAGE_SIZE as u64).unwrap_err();
+        // Not in the file, so not here: it is the archive's still.
+        assert_eq!(page_of(&cached, 2), archived(2));
+    }
+
+    #[test]
+    fn a_block_of_bits_that_was_never_written_says_that_none_of_its_pages_is_here() {
+        /// A data file of a length, and nothing else.
+        struct Long(u64);
+        impl File for Long {
+            fn read_at(&self, buf: &mut [u8], _: u64) -> io::Result<usize> {
+                buf.fill(0);
+                Ok(buf.len())
+            }
+            fn write_at(&self, _: &[u8], _: u64) -> io::Result<()> {
+                Ok(())
+            }
+            fn sync(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn len(&self) -> io::Result<u64> {
+                Ok(self.0)
+            }
+            fn set_len(&self, _: u64) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // A file of three blocks of bits, of which pages were let go,
+        // and then only pages of the first block and of the third were
+        // written: the second block is a hole in what is kept beside.
+        let vfs = MemVfs::new();
+        let dir = Path::new("/data");
+        let pages = PER_BLOCK as u64 * 2 + 10;
+        let open = || Cached::open(&vfs, dir, "t", Arc::new(Long(pages * PAGE_SIZE as u64)), Arc::new(Budget::new(0))).unwrap();
+        let (first, last) = (7, PER_BLOCK as u64 * 2 + 3);
+        {
+            let cached = open();
+            cached.forget_all(pages).unwrap();
+            cached.layered.store(5, Ordering::Relaxed);
+            for page in [first, last] {
+                cached.write_at(&written(page), page * PAGE_SIZE as u64).unwrap();
+            }
+            cached.sync().unwrap();
+            cached.note().unwrap();
+            let side = vfs.open(&side_path(dir, "t"), false).unwrap();
+            let mut block = vec![1u8; BLOCK];
+            assert_eq!(side.len().unwrap(), 4 * BLOCK as u64);
+            read_exact_at(&*side, &mut block, 2 * BLOCK as u64).unwrap();
+            assert!(block.iter().all(|byte| *byte == 0), "the second block of bits was written");
+        }
+        let cached = open();
+        assert_eq!(cached.layered(), Some(5), "the bits were taken for damaged");
+        let here = cached.here.read().unwrap();
+        assert!(here.have.get(first as PageId) && here.have.get(last as PageId));
+        assert_eq!(here.have.count(), 2);
     }
 }

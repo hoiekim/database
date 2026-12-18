@@ -683,7 +683,25 @@ and then their holes are made. The order is what makes a bit true: a
 bit that says a page is here is on disk only after the page, and is
 cleared on disk before the page goes. A bit lost in a power cut costs
 one read from the archive. Bits that do not read as they were written
-say nothing of any page, and none is then taken for here.
+say nothing of any page, and none is then taken for here. The bits
+are kept in blocks, and only a block whose bits changed is written: a
+block that was passed over, in a file whose later block was written,
+is zeros there, and says that none of its pages is here.
+
+**Pages are let go before a read or a write, or after it, and not
+under it.** Whoever lets pages go holds the file's gate alone;
+every read holds it shared from before it looks whether pages may be
+missing until it has read, also while every page is here, since that
+can end at any moment. A write holds it from before it looks until
+its bytes are in the file, and where pages may be missing it also
+holds the right to fill them (`filling`), which a reader needs to
+bring a page from the archive: so the reader waits, finds the page
+here and reads what was written, and cannot write the archive's page
+over it. The page is marked as here after the write and not before,
+so that it is never read from the file before it is in it, and is not
+taken for here if the write fails. What a write does before the gate
+(bringing a page it writes only part of, making room in the bits) it
+checks again under it, and does again if pages were let go between.
 
 **A database is taken up as a new history that carries the old one
 on** (`Engine::take_up`). The data file is made with no page; the
