@@ -14,6 +14,11 @@
 //! the fewest, which restores it from the archive when the greeting
 //! reaches it: that is how a database nobody was using wakes.
 //!
+//! A sharded database is on no server: its shards are databases, each
+//! routed as any is, and a connection that names the database itself is
+//! sent to whichever server this router has sent the fewest such
+//! connections lately, since any of them answers for it.
+//!
 //! A router keeps nothing that is not in the catalog. Any number run
 //! side by side, and one that dies takes only its connections with it.
 
@@ -231,7 +236,7 @@ async fn refuse(stream: &mut TcpStream, plain: bool, why: &str) {
     }
 }
 
-async fn route(mut client: TcpStream, catalog: Arc<Catalog>, recent: Arc<Recent>, patience: Duration) {
+async fn route(mut client: TcpStream, catalog: Arc<Catalog>, recent: Arc<Recent>, spread: Arc<Recent>, patience: Duration) {
     let Ok(Ok(opening)) = tokio::time::timeout(PATIENCE, opening(&mut client)).await else { return };
     let mut tried: Vec<String> = Vec::new();
     let server = loop {
@@ -252,9 +257,23 @@ async fn route(mut client: TcpStream, catalog: Arc<Catalog>, recent: Arc<Recent>
         let target = match target {
             Some(node) => node,
             None => {
-                let catalog = catalog.clone();
-                let nodes = tokio::task::spawn_blocking(move || catalog.nodes()).await.ok().and_then(Result::ok).unwrap_or_default();
-                match nodes.into_iter().find(|node| !tried.contains(node)) {
+                let (reading, name) = (catalog.clone(), opening.database.clone());
+                // A sharded database is on no server, and any answers
+                // for it: its connections are spread over them.
+                let read = tokio::task::spawn_blocking(move || {
+                    let sharded = name.is_some_and(|name| reading.read(&name).ok().flatten().is_some_and(|record| record.sharded()));
+                    (reading.nodes().unwrap_or_default(), sharded)
+                });
+                let (nodes, sharded) = read.await.unwrap_or_default();
+                let mut nodes = nodes.into_iter().filter(|node| !tried.contains(node));
+                let chosen = if sharded {
+                    let given = spread.given();
+                    let fewest = nodes.min_by_key(|node| given.iter().filter(|to| *to == node).count());
+                    fewest.inspect(|node| spread.give(node))
+                } else {
+                    nodes.next()
+                };
+                match chosen {
                     Some(node) => node,
                     None => return refuse(&mut client, opening.plain, "no server of the cluster answers").await,
                 }
@@ -286,7 +305,9 @@ impl Router {
         let addr = listener.local_addr()?;
         let (stop, mut stopping) = watch::channel(false);
         let patience = config.connect_timeout;
-        let recent = Arc::new(Recent::default());
+        // The databases it has just placed, and the connections for
+        // sharded databases it has just sent on: each by server.
+        let (recent, spread) = (Arc::new(Recent::default()), Arc::new(Recent::default()));
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -298,7 +319,7 @@ impl Router {
                     continue;
                 };
                 let _ = stream.set_nodelay(true);
-                tokio::spawn(route(stream, catalog.clone(), recent.clone(), patience));
+                tokio::spawn(route(stream, catalog.clone(), recent.clone(), spread.clone(), patience));
             }
         });
         Ok(Router { addr, stop, task: Some(task) })

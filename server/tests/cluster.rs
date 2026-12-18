@@ -1014,6 +1014,31 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(shop.batch(short).await.unwrap_err().code, ErrorCode::Unmet);
     assert_eq!(quantity(1).await?, 9);
 
+    // Connections to the database itself are spread over the servers,
+    // any of which answers for it: of nine, each of the three servers
+    // answers some.
+    let answered = async || -> DbResult<Vec<u64>> {
+        let mut counts = Vec::new();
+        for node in &_nodes {
+            let stats = node.admin().await.admin().stats().await?;
+            let line = stats.lines().find_map(|line| line.strip_prefix("requests: ")).unwrap_or_else(|| panic!("{stats}"));
+            counts.push(line.parse().unwrap());
+        }
+        Ok(counts)
+    };
+    let before = answered().await?;
+    let mut others = Vec::new();
+    for _ in 0..9 {
+        let another = Client::connect_url(&url(&router, "shop")).await?;
+        another.describe().await?;
+        others.push(another);
+    }
+    // A server that was sent none has answered its administrator, just
+    // now, and nobody else.
+    let more: Vec<u64> = answered().await?.iter().zip(&before).map(|(after, before)| after - before).collect();
+    assert!(more.iter().all(|more| *more >= 3), "each server answered for the database: {more:?}");
+    drop(others);
+
     // A row that is another shard's is refused by a shard asked to take it.
     let wrong = (0..4u32).find(|n| !held[*n as usize].contains(&3)).unwrap();
     let shard = Client::connect_url(&url(&router, &format!("shop--{wrong}"))).await?;
