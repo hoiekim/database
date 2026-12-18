@@ -85,7 +85,13 @@ usually said in SQL are said here. The bytes on the wire are
   to the caller.
 - **`TransactionAsync(work)` may call `work` more than once,** as in the
   Rust client: twice beside other writers, then as the database's only
-  writer.
+  writer (below, "Transactions").
+- **Where the Rust client has a free function or a feature:**
+  `move_database` is `Admin.MoveDatabaseAsync(source, destination,
+  name)`, there with no feature to turn on. `Rights` is a struct whose
+  values combine with `|` (`Rights.Read | Rights.Insert`), and a
+  `Moment` is `Moment.Latest`, `Moment.At(timestamp)`, `new
+  Moment.Time(micros)` or `new Moment.Position(generation, offset)`.
 - **The type `Client` shares its name with its namespace.** Code in a
   namespace of its own needs nothing, but code inside a namespace that
   begins `Hoie.Database` reads `Client` as the namespace; there,
@@ -96,16 +102,75 @@ usually said in SQL are said here. The bytes on the wire are
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or parameters, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `SerialAsync(work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `ExclusiveAsync` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `KeepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
+
+`SerialAsync(work)` begins a serial transaction on a directory held in
+the application's process (below), and is `ExclusiveAsync` over a
+server (`docs/CLIENT.md`).
+
+## Fewer requests
+
+A statement that runs often is built once, with `Param(n)` where its
+values go, and run with `ExecuteAsync` (`docs/CLIENT.md`, "Prepared
+statements"):
+
+```cs
+// Once, when the application starts.
+static readonly Prepared ByToken = new(
+    Query.Table("sessions").Index("sessions_token_hash_key", KeyRange.Eq([Param(0)])).Select("user_id", Col("user_id")));
+
+// For each request.
+Row? session = (await db.ExecuteAsync(ByToken, [hash])).Opt();
+```
+
+Each connection sends the statement whole once, and its number after
+that; where the server has since let it go, the request is sent again
+whole, which the caller does not see. The database held in the
+application's process (`Hoie.Database`) keeps none, so there each
+request brings the statement whole. A `Prepared` belongs to no
+client or connection; `tx.ExecuteAsync(..)` runs it in a transaction and
+`Batch.AddPrepared(..)` in a batch. Its values are turned into the
+wire's form when it is run, so one the database has no kind for throws
+`ArgumentException` there, and `Param(n)` refuses an `n` below zero or
+past what the wire carries.
+
+A transaction begins on the server with its first statement: the two
+travel as one request, and a work that sends no statement sends
+nothing. For statements that need nothing from each other's answers,
+`BatchAsync` sends a whole transaction as one request:
+
+```cs
+var transfer = new Batch()
+    .Add(Update.Table("accounts").Key([from]).Filter(Col("balance").Ge(amount)).Set("balance", Col("balance").Sub(amount)))
+    .Expect(1) // the statement just added must change one row, or nothing of the batch takes effect (Unmet)
+    .Add(Update.Table("accounts").Key([to]).Set("balance", Col("balance").Add(amount)))
+    .Expect(1);
+IReadOnlyList<Rows> answers = await db.BatchAsync(transfer);
+```
+
+A `Batch` is immutable like the other builders; an empty one sends
+nothing.
+
+## Transactions
+
+`TransactionAsync(work)` runs `work` beside the other writers first, as
+many times as `Config.OptimisticRuns` says (2 unless set; `?optimistic_runs=n`
+in the URL, 0 to go straight to the write lock) and, if every such run
+conflicted, once more as the database's only writer. While more than a
+third of a client's transactions conflict on their first run, one that
+conflicts goes straight to the write lock instead of a second run, and
+only one transaction in eight is run beside the others at all, enough
+to notice when the conflicts are over (`docs/CLIENT.md`,
+"Transactions").
+
+## What a query read
+
+`ExplainAsync(query)` runs a query and answers what it made the server
+read in place of its rows: `IndexEntries`, `RowsRead`, `RowsReturned`,
+`Took`, and `Way`, the way into each table, such as `"mails" by index
+"mails_user_date", chosen` (`docs/CLIENT.md`, "What a query costs").
+`ExplainPreparedAsync(prepared, values)` does the same for a prepared
+query. `Query.Whole()` asks for the whole table to be read, where the
+server would otherwise choose a range of its own.
 
 ## Summary indexes
 
@@ -214,17 +279,57 @@ await Client.ConnectAsync("database://shop:secret@database.example.com?tls=on");
 |---|---|---|
 | `tls=on` | `new Tls()` | TLS, the server verified against the authorities the system trusts |
 | `tls_ca=<file>` | `new Tls(Ca: file)` | verified against the authorities in that PEM file, and no other |
+| `tls_cert=<file>` | `new Tls(Cert: file)` | exactly the certificate in that PEM file, byte for byte, whoever signed it and whatever names and dates it carries |
 | `tls_name=<name>` | `new Tls(Name: name)` | the name or address the certificate must be for, where that is not the host |
 | `tls=off` | `null` | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
+`tls=off` beside any of them is an invalid URL; `tls_ca` and `tls_cert`
+are two ways to trust the server, and a URL or a `Tls` takes one of them.
+With `tls_cert` no name is compared. In every mode the name (`tls_name`,
+or else the host) must be one a certificate could be for, an address or
+a DNS name: an empty one, or any other, is a `Connection` error before
+anything is dialed, as the Rust client has it.
+Files and names are read as the Rust client reads them: only the
+`CERTIFICATE` blocks of a PEM file count (a key beside them is passed
+over); each certificate of `tls_ca` is trusted as the issuer of one in
+the server's chain, so an intermediate authority alone will do, and the
+server's own certificate only if it signed itself with its own key, its
+dates and its extendedKeyUsage still asked; the server's certificate and
+each intermediate, where they say what they are for, must say serverAuth
+itself (Server Gated Cryptography does not count); the authorities'
+nameConstraints are kept; no more than six intermediates stand between
+the server's certificate and its authority; each certificate below the
+authority (and the server's own alone in the file) must be version 3,
+signed with an algorithm the Rust client takes (ECDSA with SHA-256 or
+SHA-384, Ed25519, RSA-PSS or PKCS#1 with SHA-256, SHA-384 or SHA-512) by
+a key it takes (RSA of 2048 to 8192 bits whose exponent is odd, from 3 to
+2^33-1; a P-256 or P-384 point written uncompressed; or Ed25519), say it
+is an authority if and only if it is one, and mark no extension critical
+that webpki does not know; no certificate of the chain, the authority
+included, may have a key webpki distrusts (eMudhra's G3 intermediates);
+and the name is
+looked for among the certificate's subjectAltName names and addresses
+alone, never its common name, without regard to case, with `*` only as
+a whole leftmost label standing for exactly one. Two kinds of certificate are
+refused where the Rust client may take them: the server's own alone in
+`tls_ca` when it carries nameConstraints (webpki holds it to them, the
+system's verifier does not) or is signed with Ed25519 (which .NET cannot
+check). A client that asks for TLS always verifies the
 certificate and the name it is for: there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, throws a
 `DbException` of code `Connection` before the password is sent. Only
-TLS 1.3 is spoken. The Rust client's `tls_cert`, which takes one exact
-certificate for the server's, is not here.
+TLS 1.3 is spoken.
+
+An application on the server's own host can connect through the
+server's Unix domain socket instead: `?socket=/run/database/database.sock`
+(the server's `DATABASE_SOCKET`), or `Config.Socket`. The host and port
+are then not used. A socket is never encrypted, so a URL that asks for
+it and for TLS is invalid, and a `Config` that does is refused with
+`InvalidRequest` before anything is connected to. A path that nothing
+listens on, or that the system cannot take (empty, or longer than it
+allows), throws a `DbException` of code `Connection` that names it.
 
 ## Errors
 
@@ -269,6 +374,44 @@ slow destination holds the server back rather than filling memory. A
 restore reads from a `Stream`, from memory, or from an
 `IAsyncEnumerable<ReadOnlyMemory<byte>>`.
 
+With a server that keeps an archive (`DATABASE_ARCHIVE`,
+`docs/OPERATIONS.md`): `BaseAsync(databases)` writes a base to it,
+`ArchiveAsync(history, commits)` reports what it holds, with a line for
+every commit and its position when asked, and `RecoverAsync(from,
+moment, target, replace, password)` makes a database what a history
+held at a `Moment`.
+
+`Admin.MoveDatabaseAsync(source, destination, name)` moves a database
+between two servers, given a client on each with its administrator's
+password: the database takes no write from the start, its dump is
+passed to the destination one piece at a time, and it is dropped from
+the source only once the destination has all of it. A move that fails,
+or is cut off, before the destination has been sent the end of the
+restore leaves it where it was, taking writes again, and nothing at the
+destination. The outcomes that are not one of those two come after
+that, and each throws a `Connection` error that says so and what to look
+at, with nothing removed: the connection to the source lost as it is
+asked to drop the database (whether it did is not known), and the
+connection to the destination lost once it has been sent the end of the
+restore (whether the destination put the database in place is not
+known; a connection to the destination lost before then is told the
+same way). A move cut off once the destination has been sent that end
+(its process or the source killed) may leave the database on both; the
+source's then takes writes again and is the one to keep. Its `CancellationToken` stops it, as a
+failure does, until the last bytes of the dump and the end of the
+restore are sent to the destination: they are sent only once the source
+has given all of it, and only if the token has not been cancelled by
+then. A server cut off before the end keeps nothing (and a server up to
+0.1.8, which put a whole dump in place when its connection closed, is
+never sent the whole dump before then). From then on the move ends as
+if it had not been cancelled. A restore takes its token the same way:
+one cancelled or cut off before its last bytes and its end are sent
+loads nothing, and from then on it ends as the server answers.
+`HoldAsync(name)`
+is its first step by itself: it returns a `Held`, and the database
+takes writes again when that is released or disposed. In a cluster, `AttachAsync(name, force)` and
+`DetachAsync(name)` ask a server to have a database or to let it go.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -287,10 +430,21 @@ role that is not there are all refused at `ConnectAsync` with
 table: `role "reader" may not read table "orders"`. A revoke binds the
 next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+`db.Roles`, on a client with the database's own password or the
+administrator's, makes and changes them:
+
+```cs
+await db.Roles.CreateAsync("reader", "<role password>");      // or CreateIfNotExistsAsync
+await db.Roles.GrantAsync("reader", Rights.Read, "orders");     // on one table
+await db.Roles.GrantEverywhereAsync("reporting", Rights.Read | Rights.Schema);
+await db.Roles.RevokeAsync("reader", Rights.Read, "orders");    // RevokeEverywhereAsync for every table
+await db.Roles.SetPasswordAsync("reader", "<new password>");
+IReadOnlyList<RoleRights> roles = await db.Roles.ListAsync();  // role, table (null: every table), rights
+await db.Roles.DropAsync("reader");                             // or DropIfExistsAsync
+```
+
+`Rights.Parse("read, insert")` reads rights from their names, with
+`write` for insert, update and delete and `all` for every one.
 
 ## In the application's process
 
@@ -304,7 +458,7 @@ would, and the address in `config` is not used.
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS and holds of it
 cd clients/csharp
 dotnet test
 ```
@@ -320,11 +474,35 @@ dotnet test
   server, describes it back as sent, and reads its totals after inserts,
   updates and deletes.
 - `ValuesTests.cs`: .NET values, URLs and rows, without a server.
+- `StatementsTests.cs`: the requests of versions 3 to 9 byte for byte
+  as `docs/PROTOCOL.md` writes them, the answer to `explain`, rights,
+  and what the builders refuse before anything is sent.
+- `PoolTests.cs`: what goes over a connection, against a transport that
+  answers as the test says: a prepared statement sent whole once and by
+  its number after, sent again when the server has let it go, a
+  transaction begun with its first statement, a batch answered statement
+  by statement, and each way a run of `TransactionAsync` can end.
+- `RequestsTests.cs`: the same against a real server, as
+  `server/tests/requests.rs` proves it of the Rust client, with
+  `explain`, roles, the contention rule read off the server's own
+  counters, and a Unix domain socket. Held in the application's process,
+  a prepared query is run where it is asked and kept by no connection,
+  so there the tests of a statement too large to keep are left out.
+- `ServersTests.cs`: servers of their own for the archive (base,
+  archive, recover), a hold and a move between two servers (one of them
+  cancelled once the copy is whole, its drop held by a proxy until
+  then, and one whose connection to the destination a forwarder cuts
+  during the restore), and a cluster's attach and detach.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role (the roles
-  themselves are made with the server binary's `database role`
-  commands). `Server.cs` starts each server on a port of its own. The
+  `protocol/fixtures/tls` (an intermediate authority, a certificate
+  named only by its common name, a partial wildcard), and connecting as
+  a role. `WebpkiRulesTests.cs`: webpki's rules for a chain (whose
+  certificate is an authority, what each is for, nameConstraints,
+  signatures and keys, basicConstraints, versions, critical extensions,
+  how many intermediates), each against a server serving certificates
+  the test makes (with openssl, for Ed25519 keys).
+  `Server.cs` starts each server on a port of its own. The
   server is `target/debug/database`, or the file `DATABASE_BIN` names;
   without the first these tests are skipped, and they fail if
   `DATABASE_BIN` names a file that is not there. With

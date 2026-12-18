@@ -36,7 +36,7 @@ func sameAs(t *testing.T, vectors map[string]vector, name string, req request) {
 		t.Fatalf("no vector request.%s", name)
 	}
 	want := v.hex
-	encoded, err := encodeRequest(req, u64(v.timeoutMs))
+	encoded, err := encodeRequest(req, u64(v.timeoutMs), nil)
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
@@ -266,7 +266,7 @@ func TestTheOperatorsAndSpansAreTheirMethods(t *testing.T) {
 }
 
 func encodeQuery(q Query) error {
-	_, err := encodeRequest(queryRequest(q.Spec()), 0)
+	_, err := encodeRequest(queryRequest(q.Spec()), 0, nil)
 	return err
 }
 
@@ -296,7 +296,7 @@ func TestANumberPastItsFieldsWidthIsRefused(t *testing.T) {
 func TestAnUpsertMustNameItsIndex(t *testing.T) {
 	spec := InsertInto("t").Set("a", 1).Spec()
 	spec.OnConflict = ast.OnConflictSpec{Kind: ast.ConflictDoUpdate}
-	if _, err := encodeRequest(insertRequest(spec), 0); err == nil || !strings.Contains(err.Error(), "unique index") {
+	if _, err := encodeRequest(insertRequest(spec), 0, nil); err == nil || !strings.Contains(err.Error(), "unique index") {
 		t.Error(err)
 	}
 }

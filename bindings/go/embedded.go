@@ -251,6 +251,12 @@ func StatementTimeout(d time.Duration) Setting {
 // LockWait is how long a statement waits for a lock.
 func LockWait(d time.Duration) Setting { return func(c *database.Config) { c.LockWait = d } }
 
+// OptimisticRuns is how many times a client's Transaction runs its work
+// beside other writers before it runs it as the database's only writer:
+// 2 unless given. With 0 every transaction takes the write lock from
+// its start. See database.Config.OptimisticRuns.
+func OptimisticRuns(n int) Setting { return func(c *database.Config) { c.OptimisticRuns = n } }
+
 // Database is a client of the database name, as its owner: the database
 // is created if there is none of that name. It is a client of the
 // database as it is now: if the database is dropped, or restored over,

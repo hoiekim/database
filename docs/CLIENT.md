@@ -158,15 +158,17 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust, Swift and C++
-clients' alone; the TypeScript, Python, Go, Java and C# clients take the
-first three settings, and with `tls=on` each of them and the C++ client
-trusts what its language does: Node its own list of authorities and
+host and is not encrypted. The Rust, TypeScript, Python, Go, Java, C#,
+Swift and C++ clients take all four settings. With `tls=on` the Go
+client trusts the system's authorities as Go reads them, once for the
+process (on macOS, through the system's own verifier), and the
+TypeScript, Python, Java, C# and C++ clients each trust what their
+language does: Node its own list of authorities and
 `NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities, and the others
-the system's. The Swift client takes all four, through the system's own
-TLS: OpenSSL on Linux (building it needs OpenSSL's headers), where
-`tls=on` trusts the authorities found as above, and Apple's Network
-framework on macOS, where it trusts those the system's keychains do.
+the system's. The Swift client works through the system's own TLS:
+OpenSSL on Linux (building it needs OpenSSL's headers), where `tls=on`
+trusts the authorities found as above, and Apple's Network framework on
+macOS, where it trusts those the system's keychains do.
 
 ## Tables
 
@@ -958,7 +960,8 @@ What to expect:
   administrative request is answered to it.
 
 The TypeScript and Python clients connect as a role in the same way
-(`role` in their configuration, `?role=`); they do not have `roles()`.
+(`role` in their configuration, `?role=`), and both have `roles` too,
+as `db.roles`.
 
 ## Named locks
 
@@ -1018,16 +1021,24 @@ connection, which waits for that: `connect_timeout` should allow for
 it. No query and no transaction reaches two databases, on one server
 or on two.
 
-With the client's `cluster` feature (the Swift client has these
-always, as `moveDatabase` and the rest): `move_database(&source,
+With the client's `cluster` feature: `move_database(&source,
 &destination, name)` moves a database between two servers that share
 nothing, given a client on each with its administrator's password,
 and is what `database move` runs; `admin().hold(name)` is its first
 step by itself; `admin().attach(name, force)` and
 `admin().detach(name)` ask a server of a cluster to have a database
-or to let it go. The C++ client has the same, with no feature to turn
-on: `move_database(source, destination, name)`, and `hold`, `attach`
-and `detach` on its `Admin`; the server is still to be built with its
+or to let it go. The TypeScript, Python, Go, Java, C#, Swift and C++
+clients have the same, with no feature to turn on: `moveDatabase(source,
+destination, name)` in TypeScript, `Client.moveDatabase(source,
+destination, name)` in Java, `Admin.MoveDatabaseAsync(source,
+destination, name)` in C#, `moveDatabase(name, from: source, to:
+destination)` in Swift, `database.MoveDatabase(ctx, source,
+destination, name)` in Go and `move_database(source, destination,
+name)` in Python and C++, and `hold`, `attach` and `detach` on
+`db.admin` (on `db.admin()` in Java, `HoldAsync`, `AttachAsync` and
+`DetachAsync` on `db.Admin` in C#, in Go `Admin().Hold(ctx, name)`,
+`Admin().Attach(ctx, name, force)` and `Admin().Detach(ctx, name)`, and
+on its `Admin` in C++); the server is still to be built with its
 `cluster` feature.
 
 ## Not here

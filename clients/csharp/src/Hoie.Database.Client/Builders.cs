@@ -15,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using Hoie.Database.Client.Ast;
 
 namespace Hoie.Database.Client;
@@ -243,6 +244,15 @@ public sealed class Expr
     /// <summary>In a full-text search: how well the row matches.</summary>
     public static Expr Rank() => new(new ExprNode.Rank());
 
+    /// <summary>
+    /// In a prepared statement: the <paramref name="n"/>th value it is run
+    /// with, counting from 0, as SQL's <c>$1</c> is. A number from 0 to 2^32 - 1.
+    /// </summary>
+    public static Expr Param(long n) =>
+        n is >= 0 and <= uint.MaxValue
+            ? new(new ExprNode.Param((uint)n))
+            : throw new ArgumentOutOfRangeException(nameof(n), $"{n} is not a whole number from 0 to {uint.MaxValue}");
+
     public static Expr Call(Func func, IEnumerable<object?> args) => new(new ExprNode.Call(func, NodesOf(args)));
 
     public static Expr Call(Func func) => new(new ExprNode.Call(func, []));
@@ -468,6 +478,13 @@ public sealed class Query
 
     /// <summary>Rows whose primary key is in the range.</summary>
     public Query Range(KeyRange keyRange) => With(Spec with { Access = new AccessSpec.Primary([keyRange.Spec], false) });
+
+    /// <summary>
+    /// Every row, read from the table itself in primary key order, whatever
+    /// the filter: the server chooses no other way in. For a query meant to
+    /// read the whole table, and for comparing a chosen way with it.
+    /// </summary>
+    public Query Whole() => With(Spec with { Access = new AccessSpec.Whole() });
 
     /// <summary>Rows through an index, in its order.</summary>
     public Query Index(string index, KeyRange keyRange) => With(Spec with { Access = new AccessSpec.Index(index, [keyRange.Spec], false) });
@@ -869,4 +886,123 @@ public sealed class TableDef
 
     /// <summary>A table whose rows need not survive a crash or a restart.</summary>
     public TableDef Volatile() => new(Spec with { Volatile = true });
+}
+
+/// <summary>
+/// A statement to run many times with different values, as a prepared
+/// statement is in SQL. Where the values go it says <c>Param(0)</c>,
+/// <c>Param(1)</c>, and so on; <see cref="Db.ExecuteAsync"/> then runs it
+/// with a value for each.
+/// </summary>
+/// <remarks>
+/// Each connection sends the statement to the server once, which keeps it
+/// as it is decoded; after that only its number and the values travel.
+/// Build each such statement once, when the application starts, and keep
+/// it. It belongs to no client or connection, and may be used with any,
+/// inside a transaction or not.
+/// </remarks>
+public sealed class Prepared
+{
+    private static long _next;
+
+    private Prepared(Request statement)
+    {
+        Id = (ulong)Interlocked.Increment(ref _next);
+        Statement = statement;
+    }
+
+    public Prepared(Query query)
+        : this(new Request.Query((query ?? throw new ArgumentNullException(nameof(query))).Spec))
+    {
+    }
+
+    public Prepared(Insert insert)
+        : this(new Request.Insert((insert ?? throw new ArgumentNullException(nameof(insert))).Spec))
+    {
+    }
+
+    public Prepared(Update update)
+        : this(new Request.Update((update ?? throw new ArgumentNullException(nameof(update))).Spec))
+    {
+    }
+
+    public Prepared(Delete delete)
+        : this(new Request.Delete((delete ?? throw new ArgumentNullException(nameof(delete))).Spec))
+    {
+    }
+
+    /// <summary>What connections know it by: unlike any other's in this process.</summary>
+    public ulong Id { get; }
+
+    /// <summary>The statement itself.</summary>
+    public Request Statement { get; }
+
+    /// <summary>
+    /// The request that runs it with these values, each turned into the
+    /// wire's form here, so that a value that cannot be sent throws now.
+    /// The statement goes along; a connection that has sent it before
+    /// leaves it out.
+    /// </summary>
+    public Request Run(IEnumerable<object?> parameters)
+    {
+        ArgumentNullException.ThrowIfNull(parameters);
+        return new Request.Prepared(Id, Statement, parameters.Select(Values.ToWire).ToArray());
+    }
+}
+
+/// <summary>
+/// Statements to run as one transaction, sent to the server whole: see
+/// <see cref="Client.BatchAsync"/>. Immutable: each method returns a new batch.
+/// </summary>
+public sealed class Batch
+{
+    private readonly BatchItem[] _items;
+
+    public Batch()
+        : this([])
+    {
+    }
+
+    private Batch(BatchItem[] items) => _items = items;
+
+    /// <summary>The statements, in order, as the wire carries them.</summary>
+    public IReadOnlyList<BatchItem> Items => _items;
+
+    public int Count => _items.Length;
+
+    private Batch Adding(Request statement) => new([.. _items, new BatchItem(statement, null)]);
+
+    /// <summary>Adds a statement, to run after those added before it.</summary>
+    public Batch Add(Query query) => Adding(new Request.Query((query ?? throw new ArgumentNullException(nameof(query))).Spec));
+
+    public Batch Add(Insert insert) => Adding(new Request.Insert((insert ?? throw new ArgumentNullException(nameof(insert))).Spec));
+
+    public Batch Add(Update update) => Adding(new Request.Update((update ?? throw new ArgumentNullException(nameof(update))).Spec));
+
+    public Batch Add(Delete delete) => Adding(new Request.Delete((delete ?? throw new ArgumentNullException(nameof(delete))).Spec));
+
+    /// <summary>Adds a prepared statement with the values to run it with.</summary>
+    public Batch AddPrepared(Prepared prepared, IEnumerable<object?> parameters) =>
+        Adding((prepared ?? throw new ArgumentNullException(nameof(prepared))).Run(parameters));
+
+    /// <summary>
+    /// Says how many rows the statement added last must affect (a query:
+    /// return). If it affects any other number the batch stops there with
+    /// <see cref="ErrorCode.Unmet"/>, and nothing of it takes effect. On an
+    /// empty batch it does nothing. A negative number is refused.
+    /// </summary>
+    public Batch Expect(long rows)
+    {
+        if (rows < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(rows), $"{rows} is not a number of rows");
+        }
+        if (_items.Length == 0)
+        {
+            return this;
+        }
+        BatchItem[] items = [.. _items];
+        items[^1] = items[^1] with { Expect = (ulong)rows };
+        return new Batch(items);
+    }
 }

@@ -17,9 +17,31 @@ package io.github.hoiekim.database.client;
 public final class Transaction extends Db implements AutoCloseable {
     private Lease lease;
     private volatile boolean conflicted;
+    /**
+     * How to begin it, while it has not begun on the server: its first
+     * statement takes the begin along. Null once it has begun.
+     */
+    private TxnKind pending;
+    private final long lockWaitMs;
+    /** What kind of transaction it is. */
+    final TxnKind kind;
 
-    Transaction(Lease lease) {
+    /** A transaction already begun on the server, or with {@code later} one that begins with its first statement. */
+    Transaction(Lease lease, TxnKind kind, long lockWaitMs, boolean later) {
         this.lease = lease;
+        this.kind = kind;
+        this.lockWaitMs = lockWaitMs;
+        this.pending = later ? kind : null;
+        lease.held = !later;
+    }
+
+    /**
+     * A transaction already begun on the server that has the database to
+     * itself, as {@link Client#begin()} begins one: its statements go out as
+     * they are, and it cannot conflict.
+     */
+    Transaction(Lease lease) {
+        this(lease, TxnKind.EXCLUSIVE, 0, false);
     }
 
     private static DbException ended() {
@@ -38,12 +60,44 @@ public final class Transaction extends Db implements AutoCloseable {
         if (conn == null) {
             throw ended();
         }
+        TxnKind begin = pending;
+        if (begin != null) {
+            // Its first statement: the server begins the transaction and
+            // runs the statement in it. Whatever it answers, the connection
+            // then carries a transaction that has to be ended.
+            pending = null;
+            lease.held = true;
+            request = new Request(Codec.BEGIN_WITH, begin, lockWaitMs, request);
+        }
         try {
             return conn.call(request);
         } catch (DbException e) {
             note(e);
+            unsent(begin, conn);
+            throw e;
+        } catch (RuntimeException | Error e) {
+            unsent(begin, conn);
             throw e;
         }
+    }
+
+    /**
+     * After a first statement that failed: if it was refused here, before it
+     * was sent (it could not be written, or was too large to send), the
+     * server has begun nothing. The transaction is still to begin, with
+     * whatever statement comes next; were it taken for begun, that statement
+     * would go out alone.
+     */
+    private void unsent(TxnKind begin, Conn conn) {
+        if (begin != null && conn.unsent) {
+            pending = begin;
+            lease.held = false;
+        }
+    }
+
+    /** Whether the transaction has begun on the server: it has run a statement, or was begun at once. */
+    synchronized boolean hasBegun() {
+        return pending == null;
     }
 
     private void finish(int kind) {
@@ -54,6 +108,13 @@ public final class Transaction extends Db implements AutoCloseable {
             Conn conn = ending == null ? null : ending.conn();
             if (conn == null) {
                 throw ended();
+            }
+            if (pending != null) {
+                // It ran no statement, so it never began: there is nothing
+                // on the server to end.
+                pending = null;
+                ending.release();
+                return;
             }
             try {
                 // Whatever the answer, the server has ended the transaction:

@@ -35,6 +35,7 @@ import io.github.hoiekim.database.client.Ast.Not;
 import io.github.hoiekim.database.client.Ast.Old;
 import io.github.hoiekim.database.client.Ast.OnConflictSpec;
 import io.github.hoiekim.database.client.Ast.Or;
+import io.github.hoiekim.database.client.Ast.Param;
 import io.github.hoiekim.database.client.Ast.OrderSpec;
 import io.github.hoiekim.database.client.Ast.Primary;
 import io.github.hoiekim.database.client.Ast.QuerySpec;
@@ -48,6 +49,7 @@ import io.github.hoiekim.database.client.Ast.TextField;
 import io.github.hoiekim.database.client.Ast.Total;
 import io.github.hoiekim.database.client.Ast.UpdateSpec;
 import io.github.hoiekim.database.client.Ast.Walk;
+import io.github.hoiekim.database.client.Ast.Whole;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -105,13 +107,15 @@ final class Codec {
 
     static final int HELLO = 1, PING = 2, BEGIN = 3, COMMIT = 4, ROLLBACK = 5, SAVEPOINT = 6, ROLLBACK_TO = 7,
             RELEASE = 8, QUERY = 9, INSERT = 10, UPDATE = 11, DELETE = 12, DDL = 13, DESCRIBE = 14, LOCK = 15,
-            UNLOCK = 16, NOW = 17, ADMIN = 18;
+            UNLOCK = 16, NOW = 17, ADMIN = 18, PREPARED = 19, BEGIN_WITH = 20, BATCH = 21, EXPLAIN = 22;
 
     static final int CREATE_TABLE = 1, DROP_TABLE = 2, ADD_COLUMN = 3, DROP_COLUMN = 4, CREATE_INDEX = 5,
             DROP_INDEX = 6;
 
     static final int CREATE_DATABASE = 1, DROP_DATABASE = 2, SET_PASSWORD = 3, LIST_DATABASES = 4, CHECKPOINT = 5,
-            CHECK = 6, STATS = 7, DUMP = 8, RESTORE_BEGIN = 9, RESTORE_CHUNK = 10, RESTORE_END = 11;
+            CHECK = 6, STATS = 7, DUMP = 8, RESTORE_BEGIN = 9, RESTORE_CHUNK = 10, RESTORE_END = 11, CREATE_ROLE = 12,
+            DROP_ROLE = 13, SET_ROLE_PASSWORD = 14, GRANT = 15, REVOKE = 16, LIST_ROLES = 17, BASE = 18, ARCHIVE = 19,
+            RECOVER = 20, HOLD = 21, ATTACH = 22, DETACH = 23;
 
     static final int R_OK = 1, R_HELLO = 2, R_ROWS = 3, R_TABLES = 4, R_FLAG = 5, R_TIME = 6, R_NAMES = 7,
             R_TEXT = 8, R_CHUNK = 9, R_ERROR = 10;
@@ -783,6 +787,9 @@ final class Codec {
             w.u8(21);
             w.u8(s.kind().wire());
             putQuery(w, s.query());
+        } else if (e instanceof Param p) {
+            w.u8(22);
+            w.varint(p.n());
         }
     }
 
@@ -858,6 +865,13 @@ final class Codec {
             case 21 -> {
                 SubqueryKind kind = enumOf(SubqueryKind.values(), r.u8(), "subquery kind");
                 e = new Subquery(getQuery(r), kind);
+            }
+            case 22 -> {
+                long n = r.varintBits();
+                if (n < 0 || n > 0xFFFF_FFFFL) {
+                    throw new ProtocolError("a parameter's number does not fit 32 bits");
+                }
+                e = new Param(n);
             }
             default -> throw new ProtocolError("unknown expression tag");
         }
@@ -940,6 +954,8 @@ final class Codec {
             putExprs(w, s.prefix());
             putExpr(w, s.query());
             w.flag(s.matchPrefix());
+        } else if (a instanceof Whole) {
+            w.u8(5);
         }
     }
 
@@ -970,6 +986,8 @@ final class Codec {
                 ExprNode query = getExpr(r);
                 return new Search(index, prefix, query, r.flag());
             }
+            case 5:
+                return new Whole();
             default:
                 throw new ProtocolError("unknown access");
         }
@@ -1335,10 +1353,59 @@ final class Codec {
                 w.text((String) args[2]);
             }
             case LIST_DATABASES, CHECKPOINT, CHECK, STATS, RESTORE_END -> {}
-            case DUMP -> w.texts((List<String>) args[1]);
+            case DUMP, BASE -> w.texts((List<String>) args[1]);
             case RESTORE_BEGIN -> w.flag((Boolean) args[1]);
             case RESTORE_CHUNK -> w.blob((byte[]) args[1]);
+            case CREATE_ROLE -> {
+                w.text((String) args[1]);
+                w.text((String) args[2]);
+                w.flag((Boolean) args[3]);
+            }
+            case DROP_ROLE -> {
+                w.text((String) args[1]);
+                w.flag((Boolean) args[2]);
+            }
+            case SET_ROLE_PASSWORD -> {
+                w.text((String) args[1]);
+                w.text((String) args[2]);
+            }
+            case GRANT, REVOKE -> {
+                w.text((String) args[1]);
+                w.optText((String) args[2]);
+                w.u8(((Rights) args[3]).bits());
+            }
+            case LIST_ROLES -> {}
+            case ARCHIVE -> {
+                w.text((String) args[1]);
+                w.flag((Boolean) args[2]);
+            }
+            case RECOVER -> {
+                w.text((String) args[1]);
+                putMoment(w, (Moment) args[2]);
+                w.text((String) args[3]);
+                w.flag((Boolean) args[4]);
+                w.text((String) args[5]);
+            }
+            case HOLD, DETACH -> w.text((String) args[1]);
+            case ATTACH -> {
+                w.text((String) args[1]);
+                w.flag((Boolean) args[2]);
+            }
             default -> throw new IllegalArgumentException("no admin request has the tag " + sub);
+        }
+    }
+
+    /** A moment of a database's history, as {@code Recover} takes it. */
+    static void putMoment(Writer w, Moment moment) {
+        w.u8(moment.kind());
+        switch (moment.kind()) {
+            case Moment.END -> {}
+            case Moment.TIME -> w.zigzag(moment.micros());
+            case Moment.POSITION -> {
+                w.varint(moment.generation());
+                w.varint(moment.offset());
+            }
+            default -> throw new IllegalArgumentException("no moment has the tag " + moment.kind());
         }
     }
 
@@ -1350,6 +1417,17 @@ final class Codec {
     static byte[] encodeRequest(Request req, long timeoutMs) {
         Writer w = new Writer();
         w.varintBits(timeoutMs);
+        putRequest(w, req);
+        return w.toByteArray();
+    }
+
+    /**
+     * A request without a {@code timeout_ms}: its tag, then its fields. This
+     * is a frame's request after its {@code timeout_ms}, and a request that
+     * stands inside another (tags 19 to 22).
+     */
+    @SuppressWarnings("unchecked")
+    static void putRequest(Writer w, Request req) {
         Object[] args = req.args;
         w.u8(req.kind);
         switch (req.kind) {
@@ -1375,9 +1453,42 @@ final class Codec {
                 w.varint((Long) args[1]);
             }
             case ADMIN -> putAdmin(w, args);
+            case PREPARED -> {
+                w.varint((Long) args[0]);
+                Request statement = (Request) args[1];
+                if (statement == null) {
+                    w.u8(0);
+                } else {
+                    w.u8(1);
+                    putRequest(w, statement);
+                }
+                List<?> params = (List<?>) args[2];
+                w.varint(params.size());
+                for (Object param : params) {
+                    putValue(w, param);
+                }
+            }
+            case BEGIN_WITH -> {
+                w.u8(((TxnKind) args[0]).wire());
+                w.varint((Long) args[1]);
+                putRequest(w, (Request) args[2]);
+            }
+            case BATCH -> {
+                List<Batch.Item> items = (List<Batch.Item>) args[0];
+                w.varint(items.size());
+                for (Batch.Item item : items) {
+                    putRequest(w, item.statement());
+                    if (item.expect() == null) {
+                        w.u8(0);
+                    } else {
+                        w.u8(1);
+                        w.varint(item.expect());
+                    }
+                }
+            }
+            case EXPLAIN -> putRequest(w, (Request) args[0]);
             default -> throw new IllegalArgumentException("no request has the tag " + req.kind);
         }
-        return w.toByteArray();
     }
 
     /** Reads the payload of one frame from the server. */

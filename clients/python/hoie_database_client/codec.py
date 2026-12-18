@@ -482,6 +482,9 @@ def put_expr(w: Writer, e: ast.ExprNode) -> None:
         w.u8(21)
         w.u8(e.kind)
         put_query(w, e.query)
+    elif isinstance(e, ast.Param):
+        w.u8(22)
+        w.varint(_fits(e.n, 0xFFFF_FFFF))
     else:
         raise TypeError(f"not an expression: {e!r}")
 
@@ -551,6 +554,11 @@ def get_expr(r: Reader) -> ast.ExprNode:
     elif tag == 21:
         kind = _enum(ast.SubqueryKind, r.u8(), "subquery kind")
         e = ast.Subquery(get_query(r), kind)
+    elif tag == 22:
+        n = r.varint()
+        if n > 0xFFFF_FFFF:
+            raise ProtocolError("parameter number too large")
+        e = ast.Param(n)
     else:
         raise ProtocolError("unknown expression tag")
     r.leave()
@@ -629,6 +637,8 @@ def put_access(w: Writer, a: ast.Access) -> None:
         put_exprs(w, a.prefix)
         put_expr(w, a.query)
         w.flag(a.match_prefix)
+    elif isinstance(a, ast.Whole):
+        w.u8(5)
     else:
         raise TypeError(f"not a way into a table: {a!r}")
 
@@ -649,6 +659,8 @@ def get_access(r: Reader) -> ast.Access:
         return ast.Walk(start, parent, direction, r.opt_text(), get_opt_expr(r), get_opt_expr(r), r.u32())
     if tag == 4:
         return ast.Search(r.text(), get_exprs(r), get_expr(r), r.flag())
+    if tag == 5:
+        return ast.Whole()
     raise ProtocolError("unknown access")
 
 
@@ -946,11 +958,17 @@ MAX_FRAME = 256 * 1024 * 1024
 
 HELLO, PING, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ROLLBACK_TO, RELEASE, QUERY = 1, 2, 3, 4, 5, 6, 7, 8, 9
 INSERT, UPDATE, DELETE, DDL, DESCRIBE, LOCK, UNLOCK, NOW, ADMIN = 10, 11, 12, 13, 14, 15, 16, 17, 18
+PREPARED, BEGIN_WITH, BATCH, EXPLAIN = 19, 20, 21, 22
 
 CREATE_TABLE, DROP_TABLE, ADD_COLUMN, DROP_COLUMN, CREATE_INDEX, DROP_INDEX = 1, 2, 3, 4, 5, 6
 
 CREATE_DATABASE, DROP_DATABASE, SET_PASSWORD, LIST_DATABASES, CHECKPOINT, CHECK, STATS = 1, 2, 3, 4, 5, 6, 7
 DUMP, RESTORE_BEGIN, RESTORE_CHUNK, RESTORE_END = 8, 9, 10, 11
+CREATE_ROLE, DROP_ROLE, SET_ROLE_PASSWORD, GRANT, REVOKE, LIST_ROLES = 12, 13, 14, 15, 16, 17
+BASE, ARCHIVE, RECOVER, HOLD, ATTACH, DETACH = 18, 19, 20, 21, 22, 23
+
+#: A recovery's moment: the end of the history, a time, or a position.
+MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -1019,8 +1037,62 @@ def _put_admin(w: Writer, sub: int, args: Sequence[Any]) -> None:
     elif sub == RESTORE_CHUNK:
         (chunk,) = args
         w.blob(chunk)
+    elif sub == CREATE_ROLE:
+        name, password, if_not_exists = args
+        w.text(name)
+        w.text(password)
+        w.flag(if_not_exists)
+    elif sub == DROP_ROLE:
+        name, if_exists = args
+        w.text(name)
+        w.flag(if_exists)
+    elif sub == SET_ROLE_PASSWORD:
+        name, password = args
+        w.text(name)
+        w.text(password)
+    elif sub in (GRANT, REVOKE):
+        role, table, rights = args
+        w.text(role)
+        w.opt_text(table)
+        w.u8(_fits(rights, 0xFF))
+    elif sub == LIST_ROLES:
+        pass
+    elif sub == BASE:
+        (databases,) = args
+        w.texts(databases)
+    elif sub == ARCHIVE:
+        history, commits = args
+        w.text(history)
+        w.flag(commits)
+    elif sub == RECOVER:
+        source, moment, target, replace, password = args
+        w.text(source)
+        _put_moment(w, moment)
+        w.text(target)
+        w.flag(replace)
+        w.text(password)
+    elif sub in (HOLD, DETACH):
+        (name,) = args
+        w.text(name)
+    elif sub == ATTACH:
+        name, force = args
+        w.text(name)
+        w.flag(force)
     else:
         raise ValueError(f"no admin request has the tag {sub}")
+
+
+def _put_moment(w: Writer, moment: Tuple[int, ...]) -> None:
+    """``(MOMENT_END,)``, ``(MOMENT_TIME, micros)`` or
+    ``(MOMENT_POSITION, generation, offset)``."""
+    w.u8(moment[0])
+    if moment[0] == MOMENT_TIME:
+        w.zigzag(moment[1])
+    elif moment[0] == MOMENT_POSITION:
+        w.varint(moment[1])
+        w.varint(moment[2])
+    elif moment[0] != MOMENT_END:
+        raise ValueError(f"no moment has the tag {moment[0]}")
 
 
 def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
@@ -1029,6 +1101,13 @@ def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
     then the request."""
     w = Writer()
     w.varint(timeout_ms)
+    put_request(w, req)
+    return bytes(w.buf)
+
+
+def put_request(w: Writer, req: ast.Request) -> None:
+    """A request with no timeout before it: as a whole request carries
+    it after its timeout, and as one request inside another."""
     kind, args = req.kind, req.args
     w.u8(kind)
     if kind == HELLO:
@@ -1062,9 +1141,37 @@ def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
         w.varint(wait_ms)
     elif kind == ADMIN:
         _put_admin(w, args[0], args[1:])
+    elif kind == PREPARED:
+        id_, statement, params = args
+        w.varint(id_)
+        if statement is None:
+            w.u8(0)
+        else:
+            w.u8(1)
+            put_request(w, statement)
+        w.varint(len(params))
+        for value in params:
+            put_value(w, value)
+    elif kind == BEGIN_WITH:
+        txn, lock_wait_ms, statement = args
+        w.u8(txn)
+        w.varint(lock_wait_ms)
+        put_request(w, statement)
+    elif kind == BATCH:
+        (items,) = args
+        w.varint(len(items))
+        for statement, expect in items:
+            put_request(w, statement)
+            if expect is None:
+                w.u8(0)
+            else:
+                w.u8(1)
+                w.varint(expect)
+    elif kind == EXPLAIN:
+        (statement,) = args
+        put_request(w, statement)
     else:
         raise ValueError(f"no request has the tag {kind}")
-    return bytes(w.buf)
 
 
 def decode_response(frame: bytes, exact: bool = False) -> ast.Response:

@@ -3,6 +3,7 @@ package embedded_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -623,4 +624,116 @@ func TestSerialBeginsASerialTransactionOnTheDirectorysConnection(t *testing.T) {
 	}
 	same(t, balances(t, db), []any{int64(70)})
 	same(t, len(begun), 2)
+}
+
+// callsCounted is a connection of the directory that keeps the frames it
+// is called with.
+type callsCounted struct {
+	database.Transport
+	mu     *sync.Mutex
+	frames *[][]byte
+}
+
+func (c callsCounted) Call(ctx context.Context, frame []byte) ([]byte, error) {
+	c.mu.Lock()
+	*c.frames = append(*c.frames, append([]byte(nil), frame...))
+	c.mu.Unlock()
+	return c.Transport.Call(ctx, frame)
+}
+
+// The database held here keeps no prepared statements: each execute of
+// one is one call, carrying the statement whole.
+func TestAPreparedStatementIsHandedWholeToTheDatabaseEachTimeItRuns(t *testing.T) {
+	here := open(t, directory(t))
+	defer func() { must(t, here.Close()) }()
+	setup, err := here.Database(ctx, "shop")
+	must(t, err)
+	must(t, setup.CreateTable(ctx, accounts()))
+	_, err = setup.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 100))
+	must(t, err)
+
+	connect, err := embedded.ConnectorOf(here, "shop")
+	must(t, err)
+	var mu sync.Mutex
+	var frames [][]byte
+	config := database.NewConfig("", 0, "shop", "")
+	config.PoolSize = 1
+	config.Connector = func() (database.Transport, error) {
+		t, err := connect()
+		if err != nil {
+			return nil, err
+		}
+		return callsCounted{t, &mu, &frames}, nil
+	}
+	db, err := database.ConnectConfig(ctx, config)
+	must(t, err)
+	defer db.Close()
+	byID := database.NewPrepared(database.QueryTable("accounts").Key(database.Param(0)))
+	mu.Lock()
+	frames = nil // the greeting
+	mu.Unlock()
+	const n = 10
+	for range n {
+		rows, err := db.Execute(ctx, byID, 1)
+		must(t, err)
+		same(t, rows.Column("balance"), []any{int64(100)})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	same(t, len(frames), n)
+	for i, frame := range frames {
+		// After the frame's length and the timeout: the tag of a
+		// prepared statement (19), its number, and 1 for the statement
+		// whole after it.
+		payload := frame[4:]
+		_, k := binary.Uvarint(payload)
+		payload = payload[k:]
+		if payload[0] != 19 {
+			t.Fatalf("call %d is a request of tag %d", i, payload[0])
+		}
+		_, k = binary.Uvarint(payload[1:])
+		if payload[1+k] != 1 {
+			t.Fatalf("call %d carries the statement by its number alone", i)
+		}
+	}
+}
+
+// OptimisticRuns is carried into the client's configuration: with 0 a
+// transaction holds the write lock from its first statement, so that
+// another writer waiting a short time for it times out.
+func TestATransactionTakesTheWriteLockFromItsStartWithNoOptimisticRuns(t *testing.T) {
+	here := open(t, directory(t))
+	defer func() { must(t, here.Close()) }()
+	other, err := here.Database(ctx, "shop", embedded.LockWait(50*time.Millisecond))
+	must(t, err)
+	must(t, other.CreateTable(ctx, accounts()))
+	_, err = other.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 100))
+	must(t, err)
+	// While a transaction of db has read a row, the other writes
+	// another row in a transaction of its own.
+	beside := func(db *database.Client, id int) error {
+		runs := 0
+		var besideErr error
+		err := db.Transaction(ctx, func(tx *database.Transaction) error {
+			runs++
+			if _, _, err := tx.Get(ctx, "accounts", 1); err != nil {
+				return err
+			}
+			if runs == 1 {
+				besideErr = other.Exclusive(ctx, func(tx *database.Transaction) error {
+					_, err := tx.Insert(ctx, database.InsertInto("accounts").Set("id", id).Set("balance", 0))
+					return err
+				})
+			}
+			return nil
+		})
+		must(t, err)
+		return besideErr
+	}
+	optimistic, err := here.Database(ctx, "shop")
+	must(t, err)
+	must(t, beside(optimistic, 2))
+	locked, err := here.Database(ctx, "shop", embedded.OptimisticRuns(0))
+	must(t, err)
+	code(t, database.CodeLockTimeout, beside(locked, 3))
 }

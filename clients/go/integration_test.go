@@ -2,9 +2,17 @@ package database_test
 
 import (
 	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -145,6 +153,116 @@ func TestAPooledConnectionFromBeforeARestartIsReplaced(t *testing.T) {
 	database.AgeIdle(db, time.Minute)
 	if got := ids(); len(got) != 1 || got[0] != int64(1) {
 		t.Fatalf("read %v", got)
+	}
+}
+
+// R-O12, rule 17(d): with tls=on, a certificate for any use
+// (anyExtendedKeyUsage), or one whose list of uses names none, is not one
+// for a server, an authority vouches only for the names it may, and is
+// asked its key but not its version or signature, as the Rust client
+// reads them. The system's authorities are read once in a process, so
+// the client connects in a process of its own, whose SSL_CERT_FILE is
+// the authority here.
+func TestWithTheSystemsAuthoritiesCertificatesAreReadAsTheRustClientReadsThem(t *testing.T) {
+	if url := os.Getenv("DATABASE_TEST_SYSTEM_TLS_URL"); url != "" {
+		db, err := database.Connect(ctx, url)
+		must(t, err)
+		defer db.Close()
+		must(t, db.Ping(ctx))
+		return
+	}
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" || runtime.GOOS == "windows" {
+		t.Skip("Go reads SSL_CERT_FILE only where it reads the system's authorities from files")
+	}
+	if os.Getenv("DATABASE_TEST_EMBEDDED") != "" {
+		t.Skip("with DATABASE_TEST_EMBEDDED there is no server")
+	}
+	// connect is whether a client of the system's authorities, which
+	// are authority alone, takes a server whose certificate is leaf, and
+	// what it said.
+	connect := func(authority, leaf *databasetest.Issued) (*databasetest.Server, string, error) {
+		t.Helper()
+		s := databasetest.NewServerServing(t, leaf.File, leaf.KeyFile)
+		s.Client(t, "test").Close()
+		child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.v")
+		child.Env = append(os.Environ(),
+			"SSL_CERT_FILE="+authority.File,
+			"SSL_CERT_DIR="+t.TempDir(),
+			"DATABASE_TEST_SYSTEM_TLS_URL="+databasetest.TLSURL(s, "localhost", "tls=on"))
+		output, err := child.CombinedOutput()
+		return s, string(output), err
+	}
+	authority := databasetest.IssueCertificate(t, nil, true)
+	if _, output, err := connect(authority, databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageServerAuth)); err != nil {
+		t.Fatalf("the system's authority was not taken: %v\n%s", err, output)
+	}
+	// A certificate for any use, or one whose list of uses names none.
+	for _, leaf := range []*databasetest.Issued{
+		databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageAny),
+		databasetest.IssueCertificateWith(t, authority, false, databasetest.NoUses),
+	} {
+		s, output, err := connect(authority, leaf)
+		refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*serverAuth", s.Port)
+		if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+			t.Fatalf("a certificate not for a server was taken: %v\n%s", err, output)
+		}
+	}
+	// An authority that may vouch only for names under example.test
+	// does not vouch for localhost.
+	limitNames := func(template *x509.Certificate) {
+		template.PermittedDNSDomains = []string{".example.test"}
+		template.PermittedDNSDomainsCritical = true
+	}
+	constrained := databasetest.IssueCertificateWith(t, nil, true, limitNames)
+	s, output, err := connect(constrained, databasetest.IssueCertificate(t, constrained, false))
+	refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .", s.Port)
+	if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+		t.Fatalf("a name the authority may not vouch for was taken: %v\n%s", err, output)
+	}
+	// The authority is not asked its version, nor how it signed itself.
+	ecdsaSHA256, ecdsaSHA1 := "300a06082a8648ce3d040302", "300906072a8648ce3d0401"
+	for _, unasked := range []*databasetest.Issued{
+		databasetest.Resigned(t, authority, authority, ecdsaSHA256, crypto.SHA256, true),
+		databasetest.Resigned(t, authority, authority, ecdsaSHA1, crypto.SHA1, false),
+	} {
+		if _, output, err := connect(unasked, databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageServerAuth)); err != nil {
+			t.Fatalf("the system's authority was asked what the Rust client does not ask: %v\n%s", err, output)
+		}
+	}
+	// Among the system's authorities, the server's own certificate is
+	// one only where it issued itself, also beside the authority that
+	// issued it (Go looks no further than a certificate the authorities
+	// hold), and then not where it limits the names it may vouch for;
+	// and an authority's key of 1024 bits, or of an even exponent, signs
+	// nothing the Rust client takes.
+	issued := databasetest.IssueCertificate(t, authority, false, x509.ExtKeyUsageServerAuth)
+	bundle := filepath.Join(t.TempDir(), "bundle.pem")
+	own, err := os.ReadFile(issued.File)
+	must(t, err)
+	authorities, err := os.ReadFile(authority.File)
+	must(t, err)
+	must(t, os.WriteFile(bundle, append(own, authorities...), 0o600))
+	selfConstrained := databasetest.IssueCertificateWith(t, nil, false, limitNames, x509.ExtKeyUsageServerAuth)
+	small, err := rsa.GenerateKey(rand.Reader, 1024)
+	must(t, err)
+	smallAuthority := databasetest.IssueCertificateKeyed(t, nil, true, small, nil)
+	evenAuthority := databasetest.IssueCertificateKeyed(t, nil, true, databasetest.RSAKeyOfExponent(t, 2*65537), nil)
+	among := "among the system's authorities, and did not issue itself: remove it from them, or give its authority as tls_ca"
+	for _, refusal := range []struct {
+		authority, leaf *databasetest.Issued
+		why             string
+	}{
+		{issued, issued, among},
+		{&databasetest.Issued{File: bundle}, issued, among},
+		{selfConstrained, selfConstrained, "nameConstraints"},
+		{smallAuthority, databasetest.IssueCertificate(t, smallAuthority, false, x509.ExtKeyUsageServerAuth), "a key that is not taken"},
+		{evenAuthority, databasetest.IssueCertificate(t, evenAuthority, false, x509.ExtKeyUsageServerAuth), "a key that is not taken"},
+	} {
+		s, output, err := connect(refusal.authority, refusal.leaf)
+		refused := fmt.Sprintf("the TLS handshake with the database at localhost:%d failed: .*%s", s.Port, refusal.why)
+		if err == nil || !regexp.MustCompile(refused).MatchString(output) {
+			t.Fatalf("what the Rust client refuses was taken (%s): %v\n%s", refusal.why, err, output)
+		}
 	}
 }
 

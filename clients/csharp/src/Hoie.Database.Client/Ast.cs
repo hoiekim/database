@@ -145,6 +145,134 @@ namespace Hoie.Database.Client
         Optimistic = 2,
     }
 
+    /// <summary>
+    /// What a role may do on a table: <c>Rights.Read | Rights.Insert</c>.
+    /// Each right is one bit of the byte the wire carries; a value with a
+    /// bit that names no right cannot be made.
+    /// </summary>
+    public readonly record struct Rights
+    {
+        private Rights(byte bits) => Bits = bits;
+
+        /// <summary>The rights as the wire carries them.</summary>
+        public byte Bits { get; }
+
+        public static Rights None { get; } = new(0);
+
+        public static Rights Read { get; } = new(1);
+
+        public static Rights Insert { get; } = new(2);
+
+        public static Rights Update { get; } = new(4);
+
+        public static Rights Delete { get; } = new(8);
+
+        /// <summary>To change the table's definition; on every table, also to create tables.</summary>
+        public static Rights Schema { get; } = new(16);
+
+        /// <summary>Insert, update and delete.</summary>
+        public static Rights Write { get; } = new(2 | 4 | 8);
+
+        /// <summary>Every right.</summary>
+        public static Rights All { get; } = new(31);
+
+        private static readonly (Rights Right, string Name)[] Named =
+        [
+            (Read, "read"),
+            (Insert, "insert"),
+            (Update, "update"),
+            (Delete, "delete"),
+            (Schema, "schema"),
+        ];
+
+        /// <summary>The rights whose bits these are. A bit that names no right is refused.</summary>
+        public static Rights FromBits(int bits) =>
+            bits is >= 0 and <= 31
+                ? new Rights((byte)bits)
+                : throw new DbException(ErrorCode.InvalidRequest, $"{bits} names a right that does not exist");
+
+        public bool IsEmpty => Bits == 0;
+
+        public bool Contains(Rights other) => (Bits & other.Bits) == other.Bits;
+
+        public bool Intersects(Rights other) => (Bits & other.Bits) != 0;
+
+        public Rights Without(Rights other) => new((byte)(Bits & ~other.Bits));
+
+        public static Rights operator |(Rights a, Rights b) => new((byte)(a.Bits | b.Bits));
+
+        /// <summary>The names of the rights held: <c>read</c>, <c>insert</c>, <c>update</c>, <c>delete</c>, <c>schema</c>.</summary>
+        public IReadOnlyList<string> Names()
+        {
+            var names = new List<string>();
+            foreach ((Rights right, string name) in Named)
+            {
+                if (Contains(right))
+                {
+                    names.Add(name);
+                }
+            }
+            return names;
+        }
+
+        /// <summary>
+        /// Rights from their names, separated by commas: <c>"read, insert"</c>.
+        /// <c>write</c> stands for the middle three and <c>all</c> for every
+        /// one. Anything else is refused.
+        /// </summary>
+        public static Rights Parse(string text)
+        {
+            ArgumentNullException.ThrowIfNull(text);
+            Rights rights = None;
+            foreach (string part in text.Split(','))
+            {
+                string word = part.Trim();
+                Rights? found = word switch
+                {
+                    "write" => Write,
+                    "all" => All,
+                    _ => null,
+                };
+                foreach ((Rights right, string name) in Named)
+                {
+                    if (name == word)
+                    {
+                        found = right;
+                    }
+                }
+                rights |= found ?? throw new DbException(
+                    ErrorCode.InvalidRequest,
+                    $"\"{word}\" is not a right: the rights are read, insert, update, delete and schema, with write for the middle three and all for every one");
+            }
+            return rights;
+        }
+
+        public override string ToString() => string.Join(", ", Names());
+    }
+
+    /// <summary>A moment of a database's history, as a recovery from the server's archive takes it.</summary>
+    public abstract record Moment
+    {
+        private Moment()
+        {
+        }
+
+        /// <summary>Every commit the archive holds.</summary>
+        public sealed record End : Moment;
+
+        /// <summary>Every commit made at or before this time, in microseconds since the epoch.</summary>
+        public sealed record Time(long Micros) : Moment;
+
+        /// <summary>Every commit up to the one whose record ends at byte <c>Offset</c> of log file <c>Generation</c>, as the archive's report lists them.</summary>
+        public sealed record Position(ulong Generation, ulong Offset) : Moment;
+
+        /// <summary>Every commit the archive holds.</summary>
+        public static Moment Latest { get; } = new End();
+
+        /// <summary>Every commit made at or before <paramref name="at"/>.</summary>
+        public static Moment At(Timestamp at) => new Time(at.Micros);
+    }
+
     /// <summary>The types that take no parameters, by their numbers on the wire.</summary>
     public enum PrimitiveType : byte
     {
@@ -264,6 +392,9 @@ namespace Hoie.Database.Client.Ast
         public sealed record Agg(AggFunc Func, ExprNode? Arg, ExprNode? Filter, bool Distinct) : ExprNode;
 
         public sealed record Subquery(SubqueryKind Kind, QuerySpec Query) : ExprNode;
+
+        /// <summary>In a prepared statement: the <c>N</c>th value it is run with, counting from 0.</summary>
+        public sealed record Param(uint N) : ExprNode;
     }
 
     public sealed record CaseBranch(ExprNode When, ExprNode Then);
@@ -316,6 +447,9 @@ namespace Hoie.Database.Client.Ast
 
         /// <summary>Rows matching a full-text search, through a full-text index.</summary>
         public sealed record Search(string IndexName, IReadOnlyList<ExprNode> Prefix, ExprNode Query, bool MatchPrefix) : AccessSpec;
+
+        /// <summary>Every row, read from the table itself in primary key order: the server chooses no other way in.</summary>
+        public sealed record Whole : AccessSpec;
     }
 
     public sealed record JoinSpec(JoinKind Kind, QuerySpec Query);
@@ -476,6 +610,32 @@ namespace Hoie.Database.Client.Ast
         public sealed record RestoreChunk(ReadOnlyMemory<byte> Bytes) : AdminRequest;
 
         public sealed record RestoreEnd : AdminRequest;
+
+        public sealed record CreateRole(string Name, string Password, bool IfNotExists) : AdminRequest;
+
+        public sealed record DropRole(string Name, bool IfExists) : AdminRequest;
+
+        public sealed record SetRolePassword(string Name, string Password) : AdminRequest;
+
+        /// <summary>Gives a role rights on a table, or on every table when <c>Table</c> is null.</summary>
+        public sealed record Grant(string Role, string? Table, Rights Rights) : AdminRequest;
+
+        /// <summary>Takes rights from a role on a table, or on every table when <c>Table</c> is null.</summary>
+        public sealed record Revoke(string Role, string? Table, Rights Rights) : AdminRequest;
+
+        public sealed record ListRoles : AdminRequest;
+
+        public sealed record Base(IReadOnlyList<string> Databases) : AdminRequest;
+
+        public sealed record Archive(string History, bool Commits) : AdminRequest;
+
+        public sealed record Recover(string From, Moment To, string Target, bool Replace, string Password) : AdminRequest;
+
+        public sealed record Hold(string Name) : AdminRequest;
+
+        public sealed record Attach(string Name, bool Force) : AdminRequest;
+
+        public sealed record Detach(string Name) : AdminRequest;
     }
 
     public abstract record Request
@@ -519,7 +679,26 @@ namespace Hoie.Database.Client.Ast
         public sealed record Now : Request;
 
         public sealed record Admin(AdminRequest Command) : Request;
+
+        /// <summary>
+        /// A prepared statement run with these values, each in the form
+        /// <see cref="Hoie.Database.Client.Values.ToWire"/> gives. <c>Statement</c>
+        /// is sent the first time a connection runs it, and left out after.
+        /// </summary>
+        public sealed record Prepared(ulong Id, Request? Statement, IReadOnlyList<object?> Params) : Request;
+
+        /// <summary>Begins a transaction and runs its first statement in it, as one request.</summary>
+        public sealed record BeginWith(TxnKind Txn, ulong LockWaitMs, Request Statement) : Request;
+
+        /// <summary>Statements run as one transaction, in one request.</summary>
+        public sealed record Batch(IReadOnlyList<BatchItem> Items) : Request;
+
+        /// <summary>Runs a query and answers what it made the server read, in place of its rows.</summary>
+        public sealed record Explain(Request Statement) : Request;
     }
+
+    /// <summary>A statement of a batch, and how many rows it must affect, if that is a condition of the rest.</summary>
+    public sealed record BatchItem(Request Statement, ulong? Expect);
 
     /// <summary>
     /// Rows of a result, each value in the form <see cref="Hoie.Database.Client.Values.ToWire"/>

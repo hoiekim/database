@@ -25,9 +25,14 @@ import io.github.hoiekim.database.client.Ast.TableSpec;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -1074,8 +1079,8 @@ class IntegrationTest {
             db.createTable(users());
             db.createTable(orders());
             db.insert(Insert.into("users").set("name", "ann"));
-            server().role("reader-password", "create", name, "reader");
-            server().role("", "grant", name, "reader", "read", "users");
+            db.roles().create("reader", "reader-password");
+            db.roles().grant("reader", Rights.READ, "users");
         }
 
         Config config(String role, String password) {
@@ -1135,7 +1140,7 @@ class IntegrationTest {
             // The role's password is not the database's.
             code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config(null, "reader-password")));
             // A role that was dropped connects no more.
-            server().role("", "drop", name, "reader");
+            db.roles().drop("reader");
             code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config("reader", "reader-password")));
         }
 
@@ -1143,14 +1148,64 @@ class IntegrationTest {
         void aRevokeBindsTheNextStatementOfARoleAlreadyConnected() {
             Client reader = asRole("reader", "reader-password");
             assertEquals(1, reader.query(Query.table("users")).size());
-            // R-A4: the revoke is answered when the command returns, and the
+            // R-A4: the revoke is answered when the call returns, and the
             // read that begins after it goes over the connection made before it.
-            server().role("", "revoke", name, "reader", "read", "users");
+            db.roles().revoke("reader", Rights.READ, "users");
             DbException refused = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("users")));
             assertTrue(refused.message().contains("role \"reader\""), refused::message);
-            server().role("", "grant", name, "reader", "read");
+            db.roles().grantEverywhere("reader", Rights.READ);
             assertEquals(1, reader.query(Query.table("users")).size());
             assertEquals(0, reader.query(Query.table("orders")).size());
+        }
+
+        @Test
+        void rolesAreMadeChangedListedAndDroppedByTheClient() {
+            io.github.hoiekim.database.client.Roles roles = db.roles();
+            code(ErrorCode.ALREADY_EXISTS, () -> roles.create("reader", "again"));
+            // Left as it is, password and rights.
+            roles.createIfNotExists("reader", "ignored");
+            asRole("reader", "reader-password").close();
+            roles.create("clerk", "clerk-password");
+            roles.grant("clerk", Rights.READ.and(Rights.INSERT), "orders");
+            roles.grant("clerk", Rights.parse("read, update"), "users");
+            roles.grantEverywhere("clerk", Rights.SCHEMA);
+            assertEquals(List.of(
+                    new RoleRights("clerk", null, Rights.SCHEMA),
+                    new RoleRights("clerk", "orders", Rights.READ.and(Rights.INSERT)),
+                    new RoleRights("clerk", "users", Rights.READ.and(Rights.UPDATE)),
+                    new RoleRights("reader", null, Rights.NONE),
+                    new RoleRights("reader", "users", Rights.READ)), roles.list());
+
+            // What the rights say is what the role may do.
+            Client clerk = asRole("clerk", "clerk-password");
+            long ann = (Long) clerk.queryOne(Query.table("users")).get("id");
+            clerk.update(Update.table("users").key(List.of(ann)).set("age", 40));
+            code(ErrorCode.ACCESS_DENIED, () -> clerk.delete(Delete.from("users").key(List.of(ann))));
+            clerk.createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
+
+            // A right held on every table is taken back there, not on one.
+            code(ErrorCode.INVALID_REQUEST, () -> roles.revoke("clerk", Rights.SCHEMA, "users"));
+            roles.revokeEverywhere("clerk", Rights.SCHEMA.and(Rights.UPDATE));
+            code(ErrorCode.ACCESS_DENIED, () -> clerk.update(Update.table("users").key(List.of(ann)).set("age", 41)));
+            assertEquals(List.of(
+                    new RoleRights("clerk", null, Rights.NONE),
+                    new RoleRights("clerk", "orders", Rights.READ.and(Rights.INSERT)),
+                    new RoleRights("clerk", "users", Rights.READ)), roles.list().subList(0, 3));
+
+            // A new password opens new connections; the old one opens none.
+            roles.setPassword("clerk", "new-password");
+            assertEquals(1, clerk.query(Query.table("users")).size(), "a connection already open stays open");
+            code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config("clerk", "clerk-password")));
+            asRole("clerk", "new-password").close();
+
+            roles.drop("clerk");
+            roles.dropIfExists("clerk");
+            code(ErrorCode.NOT_FOUND, () -> roles.drop("clerk"));
+            assertEquals(List.of("reader", "reader"), roles.list().stream().map(RoleRights::role).toList());
+            // A role does not administer roles.
+            Client reader = asRole("reader", "reader-password");
+            code(ErrorCode.ACCESS_DENIED, () -> reader.roles().create("mine", "pw"));
+            code(ErrorCode.ACCESS_DENIED, () -> reader.roles().list());
         }
     }
 
@@ -1351,9 +1406,639 @@ class IntegrationTest {
             }
             DbException unread = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_ca=%2Fnowhere%2Fca.pem"));
             assertTrue(unread.message().matches("TLS cannot be set up: /nowhere/ca\\.pem: .+"), unread::message);
-            DbException empty = refused(ErrorCode.CONNECTION,
-                    url(required, "localhost", "tls_ca=" + quote(TestServer.fixture("server.key"))));
-            assertTrue(empty.message().matches("TLS cannot be set up: .*server\\.key: .+"), empty::message);
+            // A file of no certificate, for either setting.
+            for (String setting : List.of("tls_ca=", "tls_cert=")) {
+                DbException empty = refused(ErrorCode.CONNECTION,
+                        url(required, "localhost", setting + quote(TestServer.fixture("server.key"))));
+                assertEquals("TLS cannot be set up: " + TestServer.fixture("server.key") + " holds no certificate", empty.message());
+            }
+        }
+
+        /**
+         * A server serving one of the fixtures' other certificates, with its
+         * key, where TLS is optional (the helper reaches it in the clear).
+         */
+        TestServer serving(String name) {
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", TestServer.fixture(name + ".pem"),
+                    "DATABASE_TLS_KEY", TestServer.fixture(name + ".key")));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        /** A file of these fixtures' text, one after the other. */
+        String joined(String... fixtures) throws IOException {
+            java.nio.file.Path file = java.nio.file.Files.createTempFile("database-java-tls-", ".pem");
+            later(() -> java.nio.file.Files.deleteIfExists(file));
+            StringBuilder text = new StringBuilder();
+            for (String fixture : fixtures) {
+                text.append(java.nio.file.Files.readString(java.nio.file.Path.of(TestServer.fixture(fixture))));
+            }
+            java.nio.file.Files.writeString(file, text);
+            return file.toString();
+        }
+
+        void assertRefused(TestServer to, String host, String settings) {
+            DbException refused = refused(ErrorCode.CONNECTION, url(to, host, settings));
+            String expected = "the TLS handshake with the database at " + host + ":" + to.port + " failed: ";
+            assertTrue(refused.message().startsWith(expected) && refused.message().length() > expected.length(),
+                    () -> settings + ": " + refused.message());
+        }
+
+        // Rule 17(d): each certificate of tls_ca is taken as the issuer of a
+        // certificate of the server's chain, as the Rust client takes it.
+        @Test
+        void theCertificatesOfAFileAreTakenAsIssuersOfTheServersChain() throws IOException {
+            // The server presents its certificate and the intermediate
+            // authority that signed it; the intermediate alone will do, and
+            // so will the root that signed the intermediate.
+            TestServer chained = serving("intermediate");
+            for (String authority : List.of("intermediate-ca.pem", "chain-ca.pem")) {
+                connect(url(chained, "localhost", "tls_ca=" + quote(TestServer.fixture(authority)))).ping();
+                connect(url(chained, "127.0.0.1", "tls_ca=" + quote(TestServer.fixture(authority)))).ping();
+            }
+            // Another authority will not.
+            assertRefused(chained, "localhost", ca);
+            // A file of only the server's own certificate is no authority,
+            // since that certificate is not its own issuer.
+            DbException own = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_ca=" + quote(TestServer.fixture("server.pem"))));
+            assertTrue(own.message().startsWith("the TLS handshake with the database at localhost:" + required.port + " failed: ")
+                    && own.message().contains("taken only as the issuer"), own::message);
+            // Beside the authority that signed it, it is passed over.
+            connect(url(required, "localhost", "tls_ca=" + quote(joined("server.pem", "ca.pem")))).ping();
+        }
+
+        // Rule 17(d): the name is looked for only among the certificate's
+        // subjectAltName DNS names and addresses, as the Rust client does.
+        @Test
+        void aCertificateIsForTheNamesOfItsSubjectAltNameAlone() {
+            // A certificate whose name is only its common name is for no name.
+            TestServer commonName = serving("common-name");
+            String chain = "tls_ca=" + quote(TestServer.fixture("chain-ca.pem"));
+            assertRefused(commonName, "127.0.0.1", chain + "&tls_name=database.test");
+            assertRefused(commonName, "localhost", chain);
+            // Holding the certificate itself is knowing the server, whatever its name.
+            connect(url(commonName, "127.0.0.1", "tls_cert=" + quote(TestServer.fixture("common-name.pem")) + "&tls_name=database.test"))
+                    .ping();
+            // A wildcard inside a label stands for nothing.
+            TestServer partial = serving("partial-wildcard");
+            for (String name : List.of("db.example.test", "d.example.test")) {
+                assertRefused(partial, "127.0.0.1", chain + "&tls_name=" + name);
+            }
+            // Names are matched without regard to case, and an address only
+            // against the certificate's addresses.
+            connect(url(required, "127.0.0.1", ca + "&tls_name=DataBase.TEST")).ping();
+            assertRefused(required, "127.0.0.1", ca + "&tls_name=127.0.0.2");
+        }
+
+        // Only a PEM file's CERTIFICATE blocks are read: a private key beside
+        // them is passed over, wherever it stands.
+        @Test
+        void aPemFileWithAKeyBesideItsCertificateIsRead() throws IOException {
+            connect(url(required, "localhost", "tls_cert=" + quote(joined("server.pem", "server.key")))).ping();
+            connect(url(required, "localhost", "tls_cert=" + quote(joined("server.key", "server.pem")))).ping();
+            connect(url(required, "localhost", "tls_ca=" + quote(joined("server.key", "ca.pem")))).ping();
+            // The first certificate is the one, after the key.
+            assertRefused(required, "localhost", "tls_cert=" + quote(joined("server.key", "stranger.pem", "server.pem")));
+        }
+
+        // As the Rust client takes a name: one that is neither a DNS name nor
+        // an address is refused before anything is dialed, in every TLS
+        // mode; an empty one would leave the JDK to check a name nobody gave.
+        @Test
+        void aNameNoCertificateCanBeForIsRefusedBeforeDialing() throws IOException {
+            try (java.net.ServerSocket listener = new java.net.ServerSocket(0, 50, java.net.InetAddress.getLoopbackAddress())) {
+                int port = listener.getLocalPort();
+                String serverPem = TestServer.fixture("server.pem");
+                String caPem = TestServer.fixture("ca.pem");
+                String empty = "TLS cannot be set up: \"\" is not a name a certificate can be for";
+                // The host [] is no name: without the brackets, "".
+                for (String settings : List.of("tls=on", "tls_ca=" + quote(caPem), "tls_cert=" + quote(serverPem))) {
+                    DbException refused = refused(ErrorCode.CONNECTION,
+                            "database://test:" + TestServer.PASSWORD + "@[]:" + port + "?" + settings);
+                    assertEquals(empty, refused.message(), settings);
+                }
+                Config local = new Config("127.0.0.1", port).withDatabase("test").withPassword(TestServer.PASSWORD);
+                for (Tls tls : List.of(Tls.authority(caPem).name(""), Tls.certificate(serverPem).name(""))) {
+                    assertEquals(empty, refused(ErrorCode.CONNECTION, local.withTls(tls)).message());
+                }
+                // A name that is neither, quoted as Rust quotes it.
+                assertEquals("TLS cannot be set up: \"no name\\n\" is not a name a certificate can be for",
+                        refused(ErrorCode.CONNECTION, local.withTls(Tls.authority(caPem).name("no name\n"))).message());
+                // Nothing came to the listener.
+                listener.setSoTimeout(200);
+                assertThrows(java.net.SocketTimeoutException.class, listener::accept);
+            }
+        }
+
+        /** A self-signed certificate and its key, each a PEM file, made by the JDK's keytool. */
+        record SelfSigned(String pem, String key) {}
+
+        /**
+         * A self-signed RSA certificate for localhost, 127.0.0.1 and
+         * database.test, made with keytool's {@code options} added (dates,
+         * extendedKeyUsage), with no basicConstraints.
+         */
+        SelfSigned selfSigned(String... options) throws Exception {
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("database-java-self-signed-");
+            later(() -> {
+                try (java.util.stream.Stream<java.nio.file.Path> files = java.nio.file.Files.list(dir)) {
+                    for (java.nio.file.Path file : files.toList()) {
+                        java.nio.file.Files.delete(file);
+                    }
+                }
+                java.nio.file.Files.delete(dir);
+            });
+            java.nio.file.Path store = dir.resolve("self-signed.p12");
+            List<String> command = new ArrayList<>(List.of(
+                    java.nio.file.Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
+                    "-genkeypair", "-alias", "server", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=database.test",
+                    "-ext", "san=dns:localhost,dns:database.test,ip:127.0.0.1",
+                    "-keystore", store.toString(), "-storetype", "PKCS12", "-storepass", "password", "-keypass", "password"));
+            command.addAll(List.of(options));
+            Process keytool = new ProcessBuilder(command).redirectErrorStream(true).start();
+            String said = new String(keytool.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            assertEquals(0, keytool.waitFor(), () -> String.join(" ", command) + ": " + said);
+            java.security.KeyStore keys = java.security.KeyStore.getInstance("PKCS12");
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(store)) {
+                keys.load(in, "password".toCharArray());
+            }
+            java.util.Base64.Encoder base64 = java.util.Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+            java.nio.file.Path pem = dir.resolve("server.pem");
+            java.nio.file.Path key = dir.resolve("server.key");
+            java.nio.file.Files.writeString(pem, "-----BEGIN CERTIFICATE-----\n"
+                    + base64.encodeToString(keys.getCertificate("server").getEncoded()) + "\n-----END CERTIFICATE-----\n");
+            java.nio.file.Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n"
+                    + base64.encodeToString(keys.getKey("server", "password".toCharArray()).getEncoded()) + "\n-----END PRIVATE KEY-----\n");
+            return new SelfSigned(pem.toString(), key.toString());
+        }
+
+        /** A server serving this certificate, where TLS is optional. */
+        TestServer serving(SelfSigned certificate) {
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", certificate.pem(),
+                    "DATABASE_TLS_KEY", certificate.key()));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        // A self-signed certificate given as tls_ca is still asked, as the
+        // Rust client (webpki) asks the server's certificate whatever vouched
+        // for it, to be in its dates and, where it says what it is for, to
+        // be for a TLS server; the JVM would trust it as its own anchor and
+        // ask neither (docs/OPERATIONS.md: no client connects to an
+        // expired certificate).
+        @Test
+        void aSelfSignedCertificateInTheFileIsAskedItsDatesAndItsUse() throws Exception {
+            SelfSigned fine = selfSigned("-ext", "eku=serverAuth,clientAuth");
+            connect(url(serving(fine), "localhost", "tls_ca=" + quote(fine.pem()))).ping();
+            SelfSigned expired = selfSigned("-startdate", "-10d", "-validity", "1");
+            TestServer servingExpired = serving(expired);
+            assertRefused(servingExpired, "localhost", "tls_ca=" + quote(expired.pem()));
+            assertTrue(refused(ErrorCode.CONNECTION, url(servingExpired, "localhost", "tls_ca=" + quote(expired.pem())))
+                    .message().contains("NotAfter"));
+            // tls_cert, which looks at no dates, still takes it.
+            connect(url(servingExpired, "localhost", "tls_cert=" + quote(expired.pem()))).ping();
+            for (String usage : List.of("clientAuth", "anyExtendedKeyUsage")) {
+                SelfSigned other = selfSigned("-ext", "eku=" + usage);
+                DbException refused = refused(ErrorCode.CONNECTION, url(serving(other), "localhost", "tls_ca=" + quote(other.pem())));
+                assertTrue(refused.message().contains("without serverAuth"), () -> usage + ": " + refused.message());
+            }
+        }
+
+        /**
+         * Runs {@code body} with the JVM pointed at a store holding only the
+         * certificates of {@code caPem}, which a client's trust manager reads
+         * when the client is made: the system's authorities of tls=on.
+         */
+        void withSystemAuthority(String caPem, Executable body) throws Throwable {
+            java.nio.file.Path file = java.nio.file.Files.createTempFile("database-java-truststore-", ".jks");
+            later(() -> java.nio.file.Files.deleteIfExists(file));
+            java.security.KeyStore store = java.security.KeyStore.getInstance("JKS");
+            store.load(null, null);
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(java.nio.file.Path.of(caPem))) {
+                int n = 0;
+                for (java.security.cert.Certificate certificate : java.security.cert.CertificateFactory.getInstance("X.509")
+                        .generateCertificates(in)) {
+                    store.setCertificateEntry("ca" + n++, certificate);
+                }
+            }
+            try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(file)) {
+                store.store(out, "password".toCharArray());
+            }
+            Map<String, String> settings = Map.of("javax.net.ssl.trustStore", file.toString(),
+                    "javax.net.ssl.trustStoreType", "JKS", "javax.net.ssl.trustStorePassword", "password");
+            Map<String, String> kept = new java.util.HashMap<>();
+            settings.keySet().forEach(name -> kept.put(name, System.getProperty(name)));
+            try {
+                settings.forEach(System::setProperty);
+                body.execute();
+            } finally {
+                kept.forEach((name, value) -> {
+                    if (value == null) {
+                        System.clearProperty(name);
+                    } else {
+                        System.setProperty(name, value);
+                    }
+                });
+            }
+        }
+
+        // tls=on: the system's authorities vouch, and the name is then
+        // looked for as with tls_ca.
+        @Test
+        void theSystemsAuthoritiesAreAskedForTheNameToo() throws Throwable {
+            withSystemAuthority(TestServer.fixture("ca.pem"), () -> {
+                connect(url(required, "localhost", "tls=on")).ping();
+                connect(url(required, "127.0.0.1", "tls=on&tls_name=database.test")).ping();
+                assertRefused(required, "localhost", "tls=on&tls_name=elsewhere.test");
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls=on&tls_name=elsewhere.test"));
+                assertTrue(refused.message().contains("is not for elsewhere.test"), refused::message);
+            });
+            // Back on the JVM's own authorities, which never signed it.
+            assertRefused(required, "localhost", "tls=on");
+        }
+
+        // No certificate is looked up to be revoked, as the Rust client does
+        // not look, unless this Java is told to look, as it is told for its
+        // own trust manager: the fixtures say nowhere to look, so a client
+        // told to look cannot know and refuses.
+        @Test
+        void revocationIsLookedUpOnlyWhereThisJavaIsToldTo() {
+            String told = System.getProperty("com.sun.net.ssl.checkRevocation");
+            try {
+                System.setProperty("com.sun.net.ssl.checkRevocation", "true");
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", ca));
+                assertTrue(refused.message().contains("revocation"), refused::message);
+            } finally {
+                if (told == null) {
+                    System.clearProperty("com.sun.net.ssl.checkRevocation");
+                } else {
+                    System.setProperty("com.sun.net.ssl.checkRevocation", told);
+                }
+            }
+            connect(url(required, "localhost", ca)).ping();
+        }
+
+        /** A server serving this certificate and the authorities after it, where TLS is optional. */
+        TestServer serving(Pki pki, Pki.Cert certificate, Pki.Cert... chain) throws IOException {
+            Pki.Cert[] all = new Pki.Cert[chain.length + 1];
+            all[0] = certificate;
+            System.arraycopy(chain, 0, all, 1, chain.length);
+            TestServer server = new TestServer("optional", Map.of("DATABASE_TLS_CERT", pki.file(all), "DATABASE_TLS_KEY", certificate.key()));
+            later(server::stop);
+            server.client("test").close();
+            return server;
+        }
+
+        /** tls_ca of a file of these certificates. */
+        String authorities(Pki pki, Pki.Cert... certificates) throws IOException {
+            return "tls_ca=" + quote(pki.file(certificates));
+        }
+
+        /** Asserts the handshake fails, and says {@code why}. */
+        void assertRefused(TestServer to, String host, String settings, String why) {
+            assertRefused(to, host, settings);
+            DbException refused = refused(ErrorCode.CONNECTION, url(to, host, settings));
+            assertTrue(refused.message().contains(why), () -> settings + ": " + refused.message());
+        }
+
+        // As webpki takes tls_ca, and the system's authorities of tls=on:
+        // the server's own certificate, which is not its own issuer, is no
+        // authority, also where the server sends the intermediate that
+        // signed it after it, and also where the file holds it issued again
+        // (same subject and key); beside the root or the intermediate it is
+        // passed over.
+        @Test
+        void theServersOwnCertificateIsNoAuthorityBesideItsChain() throws Throwable {
+            Pki pki = later(new Pki());
+            Pki.Cert root = pki.root("/CN=Root");
+            Pki.Cert intermediate = pki.authority("/CN=Intermediate", root);
+            Pki.Cert leaf = pki.server("/CN=leaf", intermediate);
+            TestServer server = serving(pki, leaf, intermediate);
+            TestServer alone = serving(pki, leaf);
+            assertRefused(server, "localhost", authorities(pki, leaf), "taken only as the issuer");
+            assertRefused(server, "localhost", authorities(pki, pki.again(leaf, "/CN=leaf", intermediate)));
+            for (TestServer to : List.of(server, alone)) {
+                withSystemAuthority(leaf.pem(), () -> assertRefused(to, "localhost", "tls=on", "taken only as the issuer"));
+            }
+            for (Pki.Cert authority : List.of(root, intermediate)) {
+                connect(url(server, "localhost", authorities(pki, leaf, authority))).ping();
+                connect(url(server, "localhost", authorities(pki, authority, leaf))).ping();
+                withSystemAuthority(pki.file(leaf, authority), () -> connect(url(server, "localhost", "tls=on")).ping());
+            }
+        }
+
+        // Its own issuer is a certificate that is named so AND signed by its
+        // own key: one named so but signed by another key is no authority,
+        // whatever key identifiers it carries.
+        @Test
+        void aCertificateNamedItsOwnIssuerButSignedByAnotherKeyIsNoAuthority() throws IOException {
+            Pki pki = later(new Pki());
+            Pki.Cert signer = pki.root("/CN=Self");
+            List<String[]> identifiers = List.of(
+                    new String[] {"subjectKeyIdentifier = none", "authorityKeyIdentifier = none"},
+                    new String[] {"subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid:always"},
+                    // With the signer's name and serial number, not its own.
+                    new String[] {"subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid:always,issuer:always"});
+            for (String[] extensions : identifiers) {
+                Pki.Cert named = pki.server("/CN=Self", signer, extensions);
+                assertEquals(named.certificate().getSubjectX500Principal(), named.certificate().getIssuerX500Principal());
+                TestServer server = serving(pki, named);
+                assertRefused(server, "localhost", authorities(pki, named), "taken only as the issuer");
+                // The key that signed it vouches for it.
+                connect(url(server, "localhost", authorities(pki, named, signer))).ping();
+            }
+        }
+
+        // As webpki asks: every certificate below the authority, not only the
+        // server's own, has an extendedKeyUsage naming serverAuth if it has
+        // one at all; anyExtendedKeyUsage alone, or an empty one, will not
+        // do. The authority itself is not asked.
+        @Test
+        void everyCertificateBelowTheAuthorityIsAskedItsUse() throws Throwable {
+            Pki pki = later(new Pki());
+            Pki.Cert root = pki.root("/CN=Root");
+            for (String usage : List.of("extendedKeyUsage = anyExtendedKeyUsage", "extendedKeyUsage = clientAuth",
+                    "2.5.29.37 = DER:30:00")) {
+                Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, usage);
+                TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+                assertRefused(server, "localhost", authorities(pki, root), "not for a TLS server");
+                withSystemAuthority(root.pem(), () -> assertRefused(server, "localhost", "tls=on", "not for a TLS server"));
+                if (!usage.startsWith("2.5.29.37")) {
+                    connect(url(server, "localhost", authorities(pki, intermediate))).ping();
+                }
+            }
+            // Also where the JVM builds the path itself, from a chain out of order.
+            Pki.Cert any = pki.authority("/CN=Intermediate", root, "extendedKeyUsage = anyExtendedKeyUsage");
+            Pki.Cert stranger = pki.root("/CN=Stranger");
+            assertRefused(serving(pki, pki.server("/CN=leaf", any), stranger, any), "localhost", authorities(pki, root));
+            Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, "extendedKeyUsage = serverAuth,clientAuth");
+            TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+            connect(url(server, "localhost", authorities(pki, root))).ping();
+            connect(url(serving(pki, pki.server("/CN=leaf", intermediate), stranger, intermediate), "localhost", authorities(pki, root)))
+                    .ping();
+            withSystemAuthority(root.pem(), () -> connect(url(server, "localhost", "tls=on")).ping());
+            // The server's own, issued by an authority, is asked the same.
+            for (String usage : List.of("extendedKeyUsage = anyExtendedKeyUsage", "2.5.29.37 = DER:30:00")) {
+                TestServer leaf = serving(pki, pki.server("/CN=leaf", intermediate, usage), intermediate);
+                assertRefused(leaf, "localhost", authorities(pki, root), "not for a TLS server");
+            }
+        }
+
+        // As webpki enforces them: the nameConstraints of the authority (the
+        // tls_ca certificate, or the system's), which the JVM passes over,
+        // and of every certificate below it, hold for the names of every
+        // certificate further down.
+        @Test
+        void theNamesOfTheChainAreWithinItsAuthoritiesNameConstraints() throws Throwable {
+            Pki pki = later(new Pki());
+            String outside = "outside the nameConstraints";
+            Pki.Cert narrow = pki.root("/CN=Narrow", "nameConstraints = critical,permitted;DNS:.example.test");
+            TestServer local = serving(pki, pki.server("/CN=leaf", narrow));
+            for (String host : List.of("localhost", "127.0.0.1")) {
+                assertRefused(local, host, authorities(pki, narrow), outside);
+            }
+            withSystemAuthority(narrow.pem(), () -> assertRefused(local, "localhost", "tls=on", outside));
+            TestServer within = serving(pki, pki.server("/CN=db", narrow, "subjectAltName = DNS:db.example.test"));
+            connect(url(within, "127.0.0.1", authorities(pki, narrow) + "&tls_name=db.example.test")).ping();
+            withSystemAuthority(narrow.pem(), () -> connect(url(within, "127.0.0.1", "tls=on&tls_name=db.example.test")).ping());
+            // A self-signed certificate that is its own authority is held to its own.
+            Pki.Cert self = pki.server("/CN=leaf", null, "nameConstraints = critical,permitted;DNS:.example.test");
+            assertRefused(serving(pki, self), "localhost", authorities(pki, self), outside);
+            // Addresses: a name of another form is not held to them.
+            Pki.Cert loopback = pki.root("/CN=Loopback", "nameConstraints = critical,permitted;IP:127.0.0.0/255.0.0.0");
+            connect(url(serving(pki, pki.server("/CN=leaf", loopback)), "localhost", authorities(pki, loopback))).ping();
+            Pki.Cert notHere = pki.root("/CN=NotHere", "nameConstraints = critical,excluded;IP:127.0.0.1/255.255.255.255");
+            assertRefused(serving(pki, pki.server("/CN=leaf", notHere)), "localhost", authorities(pki, notHere), outside);
+            // webpki reads no directoryName or URI constraint, and so allows
+            // no name of the form, even the one allowed, and excludes every
+            // one, even one not excluded; every certificate has a
+            // directoryName, its subject.
+            for (String[] constraint : List.of(new String[] {"permitted", "CN = leaf"}, new String[] {"excluded", "CN = other"})) {
+                Pki.Cert directory = pki.root("/CN=Directory", "nameConstraints = critical," + constraint[0] + ";dirName:named",
+                        "[named]", constraint[1]);
+                assertRefused(serving(pki, pki.server("/CN=leaf", directory)), "localhost", authorities(pki, directory), outside);
+            }
+            Pki.Cert uri = pki.root("/CN=Uri", "nameConstraints = critical,excluded;URI:.example.test");
+            connect(url(serving(pki, pki.server("/CN=leaf", uri)), "localhost", authorities(pki, uri))).ping();
+            assertRefused(serving(pki, pki.server("/CN=leaf", uri, "subjectAltName = DNS:localhost,URI:https://db.example.test")),
+                    "localhost", authorities(pki, uri), outside);
+            // A name of a form webpki does not read is refused where its form
+            // is constrained, whatever the constraint; the others are not
+            // held to it.
+            Pki.Cert email = pki.root("/CN=Email", "nameConstraints = critical,permitted;email:example.test");
+            connect(url(serving(pki, pki.server("/CN=leaf", email)), "localhost", authorities(pki, email))).ping();
+            assertRefused(serving(pki, pki.server("/CN=leaf", email, "subjectAltName = DNS:localhost,email:db@example.test")),
+                    "localhost", authorities(pki, email), "not read");
+            // An intermediate's constraints hold below it, also where it is
+            // itself the authority.
+            Pki.Cert root = pki.root("/CN=Root");
+            for (String constraint : List.of("permitted;DNS:example.test", "permitted;dirName:allowed")) {
+                Pki.Cert intermediate = pki.authority("/CN=Intermediate", root, "nameConstraints = critical," + constraint,
+                        "[allowed]", "CN = leaf");
+                TestServer server = serving(pki, pki.server("/CN=leaf", intermediate), intermediate);
+                assertRefused(server, "localhost", authorities(pki, root));
+                assertRefused(server, "localhost", authorities(pki, intermediate), outside);
+            }
+        }
+
+        /**
+         * A chain the server serves (its certificate first), the one
+         * authority given (as tls_ca, and as the system's for tls=on; null
+         * for the server's own, self-signed), and what the refusal says,
+         * or null where the Rust client takes it.
+         */
+        record Chain(String what, Pki.Cert authority, List<Pki.Cert> served, String refused) {}
+
+        /** The server's certificate, then the authorities it serves after it. */
+        static List<Pki.Cert> concat(Pki.Cert server, List<Pki.Cert> authorities) {
+            List<Pki.Cert> all = new java.util.ArrayList<>(List.of(server));
+            all.addAll(authorities);
+            return all;
+        }
+
+        // As webpki asks every certificate below the authority, the server's
+        // own included, and a self-signed one that is its own authority
+        // (rustls-webpki 0.103 with rustls's ring provider): each row with
+        // tls_ca and with tls=on. A refusal of "" is the JVM's own.
+        @Test
+        void everyCertificateOfTheChainIsAskedWhatWebpkiAsks() throws Throwable {
+            Pki pki = later(new Pki());
+            Pki rsa = pki.key("RSA", "rsa_keygen_bits:2048");
+            Pki.Cert root = pki.root("/CN=Root");
+            Pki.Cert rsaRoot = rsa.root("/CN=RSA");
+            Pki.Cert p384 = pki.key("EC", "ec_paramgen_curve:P-384").root("/CN=P384");
+            Pki.Cert p521 = pki.key("EC", "ec_paramgen_curve:P-521").root("/CN=P521");
+            Pki.Cert ed25519 = pki.key("ED25519").root("/CN=Ed25519");
+            Pki.Cert rsa1024 = pki.key("RSA", "rsa_keygen_bits:1024").root("/CN=RSA1024");
+            Pki.Cert rsa4096 = pki.key("RSA", "rsa_keygen_bits:4096").root("/CN=RSA4096");
+            Pki.Cert rsa1024Below = pki.key("RSA", "rsa_keygen_bits:1024").authority("/CN=Intermediate", root);
+            String msSgc = "extendedKeyUsage = 1.3.6.1.4.1.311.10.3.3";
+            String nsSgc = "extendedKeyUsage = 2.16.840.1.113730.4.1";
+            Pki.Cert sgcBelow = pki.authority("/CN=Intermediate", root, msSgc);
+            Pki.Cert policiesBelow = pki.authority("/CN=Intermediate", root, "certificatePolicies = critical,1.2.3.4");
+            Pki.Cert noAuthority = pki.server("/CN=Intermediate", root, "keyUsage = critical,keyCertSign");
+            Pki.Cert version1 = pki.version1().authority("/CN=Intermediate", root);
+            // Named as the root, as a root's new key is.
+            Pki.Cert rollover = pki.version1().authority("/CN=Root", root);
+            Pki.Cert noLonger = pki.authority("/CN=PathLen0", root, "basicConstraints = critical,CA:TRUE,pathlen:0");
+            Pki.Cert under = pki.authority("/CN=Intermediate", noLonger);
+            // 11: keys as ring reads them (an RSA key of 8200 bits, made once a run).
+            Pki.Cert compressed = pki.point("compressed").authority("/CN=Intermediate", root);
+            Pki.Cert hybrid = pki.point("hybrid").authority("/CN=Intermediate", root);
+            Pki.Cert exponent3 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:3").root("/CN=Exponent3");
+            Pki.Cert exponent2to33plus1 = pki.key("RSA", "rsa_keygen_bits:2048", "rsa_keygen_pubexp:8589934593").root("/CN=Exponent");
+            Pki.Cert rsa8200 = pki.key("RSA", "rsa_keygen_bits:8200").root("/CN=RSA8200");
+            // 14: an RSA intermediate signed again by the root as it was, and
+            // with its exponent (65537) written with a needless leading 0x00.
+            Pki.Cert rsaBelow = rsa.authority("/CN=Intermediate", root);
+            Pki.Cert resigned = pki.resigned(rsaBelow, rsaBelow.certificate().getPublicKey().getEncoded(), root);
+            Pki.Cert needlessZero = pki.resigned(rsaBelow, Pki.needlessZero(rsaBelow.certificate()), root);
+            // 12: at most six authorities between the trusted one and the server's certificate.
+            List<Pki.Cert> between = new java.util.ArrayList<>();
+            for (Pki.Cert above = root; between.size() < 7;) {
+                above = pki.authority("/CN=Between" + (between.size() + 1), above);
+                between.add(0, above);
+            }
+            List<Pki.Cert> six = between.subList(1, 7);
+            List<Pki.Cert> sixUpward = new java.util.ArrayList<>(six);
+            java.util.Collections.reverse(sixUpward);
+            Pki.Cert belowSix = pki.server("/CN=leaf", six.get(0));
+            Pki.Cert belowSeven = pki.server("/CN=leaf", between.get(0));
+            // Guards: the trusted authority itself is not asked its signature or version.
+            Pki.Cert sha1Root = rsa.signed("-sha1").root("/CN=SHA1");
+            Pki.Cert version1Root = pki.version1().root("/CN=Version1");
+            String pss = "rsa_padding_mode:pss";
+            String unsigned = "is signed with";
+            String unkeyed = "a key the Rust client does not take";
+            String critical = "marks critical";
+            String noServer = "without serverAuth";
+            List<Chain> chains = List.of(
+                    // 6b: a self-signed certificate is held to its own nameConstraints.
+                    new Chain("self-signed, own nameConstraints", null, List.of(pki.server("/CN=leaf", null,
+                            "nameConstraints = critical,permitted;DNS:.example.test")), "outside the nameConstraints"),
+                    // 7: Server Gated Cryptography is not serverAuth.
+                    new Chain("server's msSGC", root, List.of(pki.server("/CN=leaf", root, msSgc)), noServer),
+                    new Chain("server's nsSGC", root, List.of(pki.server("/CN=leaf", root, nsSgc)), noServer),
+                    new Chain("intermediate's msSGC", root, List.of(pki.server("/CN=leaf", sgcBelow), sgcBelow), noServer),
+                    new Chain("self-signed nsSGC", null, List.of(pki.server("/CN=leaf", null, nsSgc)), noServer),
+                    // 8: signatures.
+                    new Chain("sha1WithRSA", rsaRoot, List.of(pki.signed("-sha1").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("sha224WithRSA", rsaRoot, List.of(pki.signed("-sha224").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("md5WithRSA", rsaRoot, List.of(pki.signed("-md5").server("/CN=leaf", rsaRoot)), ""),
+                    new Chain("PSS, 20-byte salt", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:20")
+                            .server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("PSS, MGF1 of another hash", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt",
+                            "rsa_pss_saltlen:digest", "-sigopt", "rsa_mgf1_md:sha384").server("/CN=leaf", rsaRoot)), unsigned),
+                    new Chain("ecdsa-with-SHA1", root, List.of(pki.signed("-sha1").server("/CN=leaf", root)), unsigned),
+                    new Chain("ecdsa-with-SHA224", root, List.of(pki.signed("-sha224").server("/CN=leaf", root)), unsigned),
+                    new Chain("ecdsa-with-SHA512", root, List.of(pki.signed("-sha512").server("/CN=leaf", root)), unsigned),
+                    new Chain("self-signed ecdsa-with-SHA1", null, List.of(pki.signed("-sha1").server("/CN=leaf", null)), unsigned),
+                    new Chain("sha256WithRSA", rsaRoot, List.of(pki.signed("-sha256").server("/CN=leaf", rsaRoot)), null),
+                    new Chain("sha512WithRSA", rsaRoot, List.of(pki.signed("-sha512").server("/CN=leaf", rsaRoot)), null),
+                    new Chain("PSS with SHA-256", rsaRoot, List.of(pki.signed("-sha256", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:digest")
+                            .server("/CN=leaf", rsaRoot)), null),
+                    new Chain("PSS with SHA-512", rsaRoot, List.of(pki.signed("-sha512", "-sigopt", pss, "-sigopt", "rsa_pss_saltlen:digest")
+                            .server("/CN=leaf", rsaRoot)), null),
+                    new Chain("P-256 with SHA-384", root, List.of(pki.signed("-sha384").server("/CN=leaf", root)), null),
+                    new Chain("P-384 with SHA-256", p384, List.of(pki.signed("-sha256").server("/CN=leaf", p384)), null),
+                    new Chain("Ed25519", ed25519, List.of(pki.server("/CN=leaf", ed25519)), null),
+                    // 8: keys, the authority's included.
+                    new Chain("P-521 authority", p521, List.of(pki.signed("-sha256").server("/CN=leaf", p521)), unkeyed),
+                    new Chain("RSA 1024 authority", rsa1024, List.of(pki.signed("-sha256").server("/CN=leaf", rsa1024)), "1024 bits"),
+                    new Chain("RSA 1024 intermediate", root, List.of(pki.signed("-sha256").server("/CN=leaf", rsa1024Below), rsa1024Below),
+                            "1024 bits"),
+                    new Chain("RSA 4096 authority", rsa4096, List.of(pki.signed("-sha256").server("/CN=leaf", rsa4096)), null),
+                    // 11: keys as ring reads them. The JVM reads no EC point
+                    // but an uncompressed one, as ring takes none other.
+                    new Chain("compressed EC point, intermediate", root, List.of(pki.server("/CN=leaf", compressed), compressed), "Invalid EC key"),
+                    new Chain("hybrid EC point, intermediate", root, List.of(pki.server("/CN=leaf", hybrid), hybrid), "Invalid EC key"),
+                    new Chain("RSA exponent 3 authority", exponent3, List.of(pki.signed("-sha256").server("/CN=leaf", exponent3)), null),
+                    new Chain("RSA exponent 2^33+1 authority", exponent2to33plus1, List.of(pki.signed("-sha256")
+                            .server("/CN=leaf", exponent2to33plus1)), "exponent 8589934593"),
+                    new Chain("RSA 8200 authority", rsa8200, List.of(pki.signed("-sha256").server("/CN=leaf", rsa8200)), "8200 bits"),
+                    // 14: integers as ring reads them (the JVM reads this one as 65537).
+                    new Chain("RSA intermediate signed again", root, List.of(pki.signed("-sha256").server("/CN=leaf", resigned), resigned),
+                            null),
+                    new Chain("RSA exponent with a needless 0x00, intermediate", root, List.of(pki.signed("-sha256")
+                            .server("/CN=leaf", needlessZero), needlessZero), "exponent as no DER INTEGER"),
+                    // 12: path length.
+                    new Chain("six intermediates", root, concat(belowSix, six), null),
+                    // Out of order, the JVM builds the path itself, where it would count five at most.
+                    new Chain("six intermediates, out of order", root, concat(belowSix, sixUpward), null),
+                    new Chain("seven intermediates", root, concat(belowSeven, between), "at most 6"),
+                    // Guards: the trusted authority is not asked its signature or version.
+                    new Chain("authority self-signed with SHA-1", sha1Root, List.of(pki.signed("-sha256").server("/CN=leaf", sha1Root)),
+                            null),
+                    new Chain("authority of version 1", version1Root, List.of(pki.server("/CN=leaf", version1Root)), null),
+                    // 9: basicConstraints and version.
+                    new Chain("server's CA:TRUE", root, List.of(pki.server("/CN=leaf", root, "basicConstraints = critical,CA:TRUE")),
+                            "an authority's"),
+                    new Chain("self-signed CA:TRUE", null, List.of(pki.server("/CN=leaf", null, "basicConstraints = critical,CA:TRUE")),
+                            "an authority's"),
+                    new Chain("self-signed CA:FALSE", null, List.of(pki.server("/CN=leaf", null, "basicConstraints = CA:FALSE")), null),
+                    new Chain("intermediate without CA:TRUE", root, List.of(pki.server("/CN=leaf", noAuthority), noAuthority), ""),
+                    new Chain("intermediate of version 1", root, List.of(pki.server("/CN=leaf", version1), version1), ""),
+                    new Chain("self-issued intermediate of version 1", root, List.of(pki.server("/CN=leaf", rollover), rollover),
+                            "of version 1"),
+                    new Chain("below pathlen:0", root, List.of(pki.server("/CN=leaf", under), under, noLonger), ""),
+                    new Chain("pathlen:0 authority", noLonger, List.of(pki.server("/CN=leaf", under), under), null),
+                    // 10: critical extensions. (The server serves no certificate
+                    // of its own of version 1 or with a critical extension
+                    // webpki does not read: it reads its own as webpki does.)
+                    new Chain("intermediate's critical certificatePolicies", root, List.of(pki.server("/CN=leaf", policiesBelow),
+                            policiesBelow), critical),
+                    new Chain("server's critical keyUsage, extendedKeyUsage and subjectAltName", root, List.of(pki.server("/CN=leaf", root,
+                            "keyUsage = critical,digitalSignature", "extendedKeyUsage = critical,serverAuth",
+                            "subjectAltName = critical,DNS:localhost")), null),
+                    new Chain("authority's critical certificatePolicies", policiesBelow, List.of(pki.server("/CN=leaf", policiesBelow)),
+                            null));
+            for (Chain chain : chains) {
+                Pki.Cert authority = chain.authority() != null ? chain.authority() : chain.served().get(0);
+                TestServer server = serving(pki, chain.served().get(0), chain.served().subList(1, chain.served().size())
+                        .toArray(Pki.Cert[]::new));
+                Executable check = () -> {
+                    for (String settings : List.of(authorities(pki, authority), "tls=on")) {
+                        if (chain.refused() == null) {
+                            connect(url(server, "localhost", settings)).ping();
+                        } else {
+                            DbException refused = refused(ErrorCode.CONNECTION, url(server, "localhost", settings));
+                            assertTrue(refused.message().startsWith("the TLS handshake with the database at localhost:")
+                                    && refused.message().contains(chain.refused()), () -> chain.what() + ", " + settings + ": "
+                                            + refused.message());
+                        }
+                    }
+                };
+                withSystemAuthority(authority.pem(), () -> {
+                    try {
+                        check.execute();
+                    } catch (AssertionError | RuntimeException e) {
+                        throw new AssertionError(chain.what() + ": " + e.getMessage(), e);
+                    }
+                });
+            }
+        }
+
+        // tls_cert: the server must present exactly this certificate, whose
+        // name is not looked at; no authority's word is taken for another.
+        @Test
+        void aClientThatTrustsOneCertificateIsServedByTheServerThatHasIt() {
+            String exactly = "tls_cert=" + quote(TestServer.fixture("server.pem"));
+            Client db = connect(url(required, "localhost", exactly));
+            db.ping();
+            assertEquals(Tls.certificate(TestServer.fixture("server.pem")), db.config().tls());
+            connect(url(optional, "127.0.0.1", exactly + "&tls_name=elsewhere.test")).ping();
+            Config byConfig = required.config("test").withTls(Tls.certificate(TestServer.fixture("server.pem")).name("nothing.test"));
+            connect(byConfig).ping();
+            // Not another certificate, nor the authority that signed this one.
+            for (String other : List.of("stranger.pem", "ca.pem")) {
+                DbException refused = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_cert=" + quote(TestServer.fixture(other))));
+                String expected = "the TLS handshake with the database at localhost:" + required.port + " failed: ";
+                assertTrue(refused.message().startsWith(expected), () -> other + ": " + refused.message());
+            }
+            DbException unread = refused(ErrorCode.CONNECTION, url(required, "localhost", "tls_cert=%2Fnowhere%2Fserver.pem"));
+            assertTrue(unread.message().matches("TLS cannot be set up: /nowhere/server\\.pem: .+"), unread::message);
         }
 
         // R-O12: a client told to use TLS never talks in the clear instead.
@@ -1385,6 +2070,695 @@ class IntegrationTest {
                 socket.startHandshake();
                 return socket.getSession().getProtocol();
             }
+        }
+    }
+
+    // ------------------------------------------------ protocol versions 3 to 10
+
+    /** Statements prepared once and run by their number, and statements sent together. */
+    @Nested
+    class PreparedAndBatches extends Case {
+        @BeforeEach
+        void accounts() {
+            db.createTable(new TableDef("accounts").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("balance", Type.INT)).primaryKey(List.of("id")));
+            db.insert(Insert.into("accounts").columns(List.of("id", "balance")).values(List.of(1, 100))
+                    .values(List.of(2, 100)));
+        }
+
+        long balance(int account) {
+            return db.get("accounts", List.of(account)).orElseThrow().getLong("balance");
+        }
+
+        Update move(Object account, Object amount) {
+            return Update.table("accounts").key(List.of(account)).set("balance", col("balance").add(amount));
+        }
+
+        @Test
+        void aPreparedStatementRunsWithTheValuesItIsGiven() {
+            Prepared byKey = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(100L, db.execute(byKey, List.of(1)).get(0).get("balance"));
+            assertEquals(List.of(2L), db.execute(byKey, List.of(2)).column("id"));
+            assertEquals(0, db.execute(byKey, List.of(3)).size());
+
+            Prepared add = new Prepared(Insert.into("accounts").set("id", Expr.param(0)).set("balance", Expr.param(1)));
+            db.execute(add, List.of(3, 7));
+            Prepared credit = new Prepared(move(Expr.param(0), Expr.param(1)));
+            assertEquals(1, db.execute(credit, List.of(3, 5)).affected());
+            assertEquals(12, balance(3));
+            Prepared remove = new Prepared(Delete.from("accounts").filter(col("balance").lt(Expr.param(0))));
+            assertEquals(1, db.execute(remove, List.of(50)).affected());
+
+            // In a transaction, the first statement prepared included, and
+            // from another client, which has not seen the statement yet.
+            db.transaction(tx -> {
+                tx.execute(credit, List.of(1, -10));
+                return tx.execute(credit, List.of(2, 10));
+            });
+            assertEquals(List.of(90L, 110L), db.query(Query.table("accounts")).column("balance"));
+            Client other = later(target.client(name));
+            assertEquals(110L, other.execute(byKey, List.of(2)).get(0).get("balance"));
+
+            // A value of the wrong kind is refused by the statement, which
+            // runs again with the right one.
+            code(ErrorCode.TYPE_MISMATCH, () -> db.execute(credit, List.of(1, "ten")));
+            db.execute(credit, List.of(1, 10));
+            assertEquals(100, balance(1));
+            // A parameter with no value given.
+            code(ErrorCode.INVALID_REQUEST, () -> db.execute(credit, List.of(1)));
+            assertEquals(100, balance(1));
+        }
+
+        @Test
+        void aStatementTheServerLetGoIsSentAgain() {
+            // The server keeps 256 statements a connection; this connection
+            // ran more, so the first is gone there, and the client, which
+            // still takes it for kept, sends it again when told. (The
+            // database held in this process keeps none.)
+            Client one = later(target.client(name, c -> c.withPoolSize(1)));
+            Prepared first = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(1, one.execute(first, List.of(1)).size());
+            for (int n = 0; n < 300; n++) {
+                one.execute(new Prepared(Query.table("accounts").key(List.of(Expr.param(0))).limit(n + 1)), List.of(2));
+            }
+            Conn conn = one.pool.idle().get(0);
+            if (TestServer.EMBEDDED) {
+                // The database held in this process keeps none: each run
+                // brings its statement.
+                assertEquals(0, conn.keptStatements(), "nothing taken for kept in the process");
+            } else {
+                assertTrue(conn.keptStatements() > 256, "the client takes more for kept than the server keeps");
+            }
+            assertEquals(1, one.execute(first, List.of(1)).size());
+            // Once more, by its number alone.
+            assertEquals(1, one.execute(first, List.of(2)).size());
+            assertEquals(1, one.pool.idle().size(), "the connection is kept");
+        }
+
+        @Test
+        void aBatchIsOneTransactionWithAResultForEachStatement() {
+            Prepared byKey = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            Batch transfer = new Batch().add(move(1, -30)).expect(1).add(move(2, 30)).expect(1)
+                    .addPrepared(byKey, List.of(1)).add(Insert.into("accounts").set("id", 3).set("balance", 0));
+            List<Rows> results = db.batch(transfer);
+            assertEquals(4, results.size());
+            assertEquals(List.of(1L, 1L), List.of(results.get(0).affected(), results.get(1).affected()));
+            assertEquals(List.of(70L), results.get(2).column("balance"));
+            assertEquals(1, results.get(3).affected());
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+
+            // A statement that changes other than the rows it expects undoes
+            // the whole batch, and so does one that fails.
+            Batch missing = new Batch().add(move(1, -30)).expect(1).add(move(9, 30)).expect(1);
+            DbException unmet = code(ErrorCode.UNMET, () -> db.batch(missing));
+            assertTrue(unmet.message().startsWith("statement 2 of the batch affected 0 rows where it had to affect 1: "),
+                    unmet::message);
+            code(ErrorCode.UNIQUE_VIOLATION,
+                    () -> db.batch(new Batch().add(move(1, -30)).add(Insert.into("accounts").set("id", 3).set("balance", 1))));
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+            assertEquals(List.of(), db.batch(new Batch()));
+
+            // The same batch, run again on this client and then on another
+            // that has never seen its prepared statement.
+            Batch read = new Batch().addPrepared(byKey, List.of(2)).addPrepared(byKey, List.of(3));
+            assertEquals(List.of(130L), db.batch(read).get(0).column("balance"));
+            assertEquals(List.of(0L), db.batch(read).get(1).column("balance"));
+            Client other = later(target.client(name, c -> c.withPoolSize(1)));
+            assertEquals(List.of(130L), other.batch(read).get(0).column("balance"));
+        }
+
+        @Test
+        void aQueryIsExplainedAndTheWholeTableIsAskedFor() {
+            for (int id = 3; id <= 50; id++) {
+                db.insert(Insert.into("accounts").set("id", id).set("balance", id));
+            }
+            Explained byKey = db.explain(Query.table("accounts").key(List.of(7)));
+            assertEquals(1, byKey.rowsReturned());
+            assertTrue(byKey.rowsRead() <= 1, byKey::toString);
+            assertFalse(byKey.way().isEmpty());
+            assertFalse(byKey.way().contains("whole table"), byKey::way);
+
+            Query all = Query.table("accounts").whole().filter(col("balance").ge(40));
+            Explained whole = db.explain(all);
+            assertEquals(50, whole.rowsRead());
+            // 40 to 50, and the two of 100.
+            assertEquals(13, whole.rowsReturned());
+            assertEquals("\"accounts\" by the whole table", whole.way());
+            assertFalse(whole.took().isNegative());
+            assertEquals(db.query(Query.table("accounts").filter(col("balance").ge(40))), db.query(all));
+            // A whole table has no order to reverse.
+            assertEquals(db.query(Query.table("accounts").whole()), db.query(Query.table("accounts").whole().reverse()));
+            assertEquals(50, db.query(Query.table("accounts").whole()).size());
+
+            Prepared byParam = new Prepared(Query.table("accounts").key(List.of(Expr.param(0))));
+            assertEquals(1, db.explainPrepared(byParam, List.of(9)).rowsReturned());
+            // Only a query is explained.
+            Prepared insert = new Prepared(Insert.into("accounts").set("id", Expr.param(0)));
+            code(ErrorCode.INVALID_REQUEST, () -> db.explainPrepared(insert, List.of(99)));
+            assertTrue(db.get("accounts", List.of(99)).isEmpty());
+        }
+    }
+
+    /** Transactions that begin with their first statement, and the retry loop. */
+    @Nested
+    class Beginnings extends Case {
+        @BeforeEach
+        void accounts() {
+            db.createTable(new TableDef("accounts").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("balance", Type.INT)).primaryKey(List.of("id")));
+            db.insert(Insert.into("accounts").set("id", 1).set("balance", 0));
+        }
+
+        Update bump() {
+            return Update.table("accounts").key(List.of(1)).set("balance", col("balance").add(1));
+        }
+
+        long balance() {
+            return db.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+        }
+
+        @Test
+        void aTransactionSeesWhatWasCommittedBeforeItsFirstStatement() {
+            Client other = later(target.client(name));
+            long seen = db.read(tx -> {
+                // Begun on the server only now, after the other's commit.
+                other.update(bump());
+                return tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+            });
+            assertEquals(1, seen);
+            // A transaction begun at once sees what was there when it began.
+            try (Transaction tx = db.beginRead()) {
+                other.update(bump());
+                assertEquals(1, tx.get("accounts", List.of(1)).orElseThrow().getLong("balance"));
+            }
+        }
+
+        @Test
+        void anExclusiveTransactionWaitsForTheLockOnlyWhenItRunsAStatement() {
+            Client other = later(target.client(name, c -> c.withLockWait(Duration.ofMillis(200))));
+            try (Transaction holder = db.begin()) {
+                holder.update(bump());
+                // Nothing run, nothing waited for.
+                assertEquals("nothing", other.exclusive(tx -> "nothing"));
+                code(ErrorCode.LOCK_TIMEOUT, () -> other.exclusive(tx -> tx.query(Query.table("accounts"))));
+                holder.commit();
+            }
+            assertEquals(1L, other.<Long>exclusive(tx -> tx.update(bump()).affected()));
+            assertEquals(2, balance());
+            // A transaction whose first statement could not be written
+            // begins with the next one.
+            // (The builders refuse a value the database has none for; a
+            // request made here without them reaches the encoding with it.)
+            Prepared set = new Prepared(Update.table("accounts").key(List.of(1)).set("balance", Expr.param(0)));
+            Request unwritable = new Request(Codec.PREPARED, set.id(), Prepared.request(set.statement()), List.of(new Object()));
+            assertEquals(3L, db.<Long>exclusive(tx -> {
+                assertThrows(IllegalArgumentException.class, () -> tx.call(unwritable));
+                tx.update(bump());
+                return tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+            }));
+            // And one whose work throws after it is rolled back.
+            assertThrows(IllegalStateException.class, () -> db.exclusive(tx -> {
+                tx.update(bump());
+                throw new IllegalStateException("no");
+            }));
+            assertEquals(3, balance());
+            // A savepoint first begins it too.
+            db.exclusive(tx -> {
+                tx.savepoint("a");
+                tx.update(bump());
+                tx.rollbackTo("a");
+                return null;
+            });
+            assertEquals(3, balance());
+        }
+
+        /** Runs a transaction that conflicts in each run made beside the others, and says which kinds ran. */
+        List<TxnKind> conflicting(Client client, Client other, boolean conflict) {
+            List<TxnKind> kinds = new ArrayList<>();
+            client.transaction(tx -> {
+                kinds.add(tx.kind);
+                // What it is told, a commit beside it then changes.
+                long seen = tx.get("accounts", List.of(1)).orElseThrow().getLong("balance");
+                if (conflict && tx.kind == TxnKind.OPTIMISTIC) {
+                    other.update(bump());
+                }
+                tx.update(Update.table("accounts").key(List.of(1)).set("balance", seen + 1));
+                return null;
+            });
+            return kinds;
+        }
+
+        @Test
+        void theRetryLoopRunsBesideTheOthersAsOftenAsItIsToldAndThenTakesTheLock() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            Client two = later(target.client(name));
+            assertEquals(List.of(o, o, e), conflicting(two, other, true));
+            assertEquals(List.of(o), conflicting(two, other, false));
+            long before = balance();
+            conflicting(two, other, false);
+            assertEquals(before + 1, balance());
+        }
+
+        @Test
+        void theRunsBesideTheOthersAreSetByTheConfiguration() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            Client one = later(target.client(name, c -> c.withOptimisticRuns(1)));
+            assertEquals(List.of(o, e), conflicting(one, other, true));
+            Client none = later(target.client(name, c -> c.withOptimisticRuns(0)));
+            assertEquals(List.of(e), conflicting(none, other, true));
+            assertEquals(List.of(e), conflicting(none, other, false));
+            // With none, a transaction holds the write lock from its first
+            // statement: another writer that waits briefly for it gives up.
+            Client brief = later(target.client(name, c -> c.withLockWait(Duration.ofMillis(200))));
+            long before = balance();
+            none.transaction(tx -> {
+                tx.get("accounts", List.of(1));
+                code(ErrorCode.LOCK_TIMEOUT, () -> brief.exclusive(t -> t.update(bump())));
+                return null;
+            });
+            assertEquals(before, balance());
+        }
+
+        // The URL is a server's.
+        @Test
+        @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+        void theRunsBesideTheOthersAreSetByTheUrl() {
+            Client other = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            Client three = later(Client.connect("database://" + name + ":" + TestServer.PASSWORD + "@127.0.0.1:"
+                    + server().port + "?optimistic_runs=3"));
+            assertEquals(List.of(o, o, o, e), conflicting(three, other, true));
+            Client none = later(Client.connect("database://" + name + ":" + TestServer.PASSWORD + "@127.0.0.1:"
+                    + server().port + "?optimistic_runs=0"));
+            assertEquals(List.of(e), conflicting(none, other, true));
+            assertEquals(List.of(e), conflicting(none, other, false));
+        }
+
+        @Test
+        void whileConflictsAreTheRuleOnlyOneTransactionInEightRunsBesideTheOthers() {
+            Client other = later(target.client(name));
+            Client db = later(target.client(name));
+            TxnKind o = TxnKind.OPTIMISTIC;
+            TxnKind e = TxnKind.EXCLUSIVE;
+            List<List<TxnKind>> runs = new ArrayList<>();
+            for (int n = 0; n < 12; n++) {
+                runs.add(conflicting(db, other, true));
+            }
+            List<List<TxnKind>> expected = new ArrayList<>();
+            // Three first runs that conflict are not yet the rule.
+            for (int n = 0; n < 3; n++) {
+                expected.add(List.of(o, o, e));
+            }
+            // The fourth makes it so: no second run beside the others.
+            expected.add(List.of(o, e));
+            // Then one in eight probes, and the others take the lock at once.
+            expected.add(List.of(o, e));
+            for (int n = 0; n < 7; n++) {
+                expected.add(List.of(e));
+            }
+            assertEquals(expected, runs);
+            // The probe that commits shows the conflicts are over.
+            assertEquals(List.of(o), conflicting(db, other, false));
+            assertEquals(List.of(o), conflicting(db, other, false));
+            assertEquals(List.of(o, o, e), conflicting(db, other, true));
+        }
+    }
+
+    /** A server's own Unix domain socket, beside its TCP port. */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class OverASocket {
+        @Test
+        void aClientConnectsOverTheServersSocketAndDoesEverythingThere() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_SOCKET", "{dir}/database.sock"));
+            later(own::stop);
+            String socket = own.dir.resolve("database.sock").toString();
+            later(own.client("shop")).createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("body", Type.TEXT)).primaryKey(List.of("id")));
+            // The host and port are not used: there is nothing there.
+            Config config = new Config("nowhere.invalid", 1).withSocket(socket).withDatabase("shop")
+                    .withPassword(TestServer.PASSWORD);
+            Client db = later(Client.connect(config));
+            // A result of several frames, and requests far larger than a
+            // socket's buffer.
+            String body = "z".repeat(400_000);
+            for (int n = 0; n < 12; n++) {
+                db.insert(Insert.into("notes").set("id", n).set("body", n + ":" + body));
+            }
+            Rows rows = db.query(Query.table("notes"));
+            assertEquals(12, rows.size());
+            for (Row row : rows) {
+                assertEquals(row.get("id") + ":" + body, row.get("body"));
+            }
+            assertEquals(1L, db.<Long>transaction(tx -> tx.update(Update.table("notes").key(List.of(3)).set("body", "short")).affected()));
+            Prepared byKey = new Prepared(Query.table("notes").key(List.of(Expr.param(0))));
+            assertEquals("short", db.execute(byKey, List.of(3)).get(0).get("body"));
+
+            // By URL, the path percent-encoded.
+            Client byUrl = later(Client.connect("database://shop:" + TestServer.PASSWORD + "@localhost?socket="
+                    + OverTls.quote(socket)));
+            assertEquals(12, byUrl.query(Query.table("notes").columns(List.of("id"))).size());
+            // The administrator too.
+            Client admin = later(Client.connect("database://" + TestServer.ADMIN_PASSWORD + "@localhost?socket="
+                    + OverTls.quote(socket)));
+            assertTrue(admin.admin().listDatabases().contains("shop"));
+            // The password is checked there as over TCP.
+            code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config.withPassword("not-the-password")));
+
+            String missing = own.dir.resolve("nothing.sock").toString();
+            DbException absent = code(ErrorCode.CONNECTION, () -> Client.connect(config.withSocket(missing)));
+            assertTrue(absent.message().startsWith("cannot reach the database at " + missing + ": "), absent::message);
+        }
+    }
+
+    /** A server with an archive: its bases, its listing, and what it restores. */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class Archive {
+        @Test
+        void aDatabaseIsRestoredFromTheArchiveToAMomentOfItsHistory() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_ARCHIVE", "{dir}/archive", "DATABASE_ARCHIVE_SECONDS", "1"));
+            later(own::stop);
+            Client db = later(own.client("shop"));
+            Admin admin = later(own.admin()).admin();
+            db.createTable(new TableDef("orders").column(new ColumnDef("id", Type.INT)).column(new ColumnDef("item", Type.TEXT))
+                    .primaryKey(List.of("id")));
+            for (int id = 0; id < 10; id++) {
+                db.insert(Insert.into("orders").set("id", id).set("item", "tea"));
+            }
+            Instant afterTen = db.now();
+            admin.checkpoint();
+            db.delete(Delete.from("orders").filter(col("id").ge(5)));
+            admin.checkpoint();
+
+            // Each commit is listed with its position: the moment before the
+            // rows are deleted is the commit before the delete.
+            String listed = admin.archive("shop", true);
+            List<String> positions = listed.lines().filter(line -> line.contains(" bytes") && !line.contains("base"))
+                    .map(line -> line.trim().split("\\s+")[0]).toList();
+            assertEquals(12, positions.size(), () -> "the table, ten rows and the delete: " + listed);
+            String[] at = positions.get(10).split(":");
+            Moment before = Moment.position(Long.parseLong(at[0]), Long.parseLong(at[1]));
+            assertTrue(admin.archive("shop", false).contains("whole"), "without the commits, the files and whether they are whole");
+
+            // Only the administrator restores, and not over a database unasked.
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().recover("shop", before, "shop", true, ""));
+            code(ErrorCode.ALREADY_EXISTS, () -> admin.recover("shop", before, "shop", false, ""));
+            DbException noPassword = code(ErrorCode.INVALID_REQUEST, () -> admin.recover("shop", before, "copy", false, ""));
+            assertTrue(noPassword.message().contains("no password yet"), noPassword::message);
+            code(ErrorCode.NOT_FOUND, () -> admin.recover("none", before, "copy", false, TestServer.PASSWORD));
+
+            String report = admin.recover("shop", before, "copy", false, TestServer.PASSWORD);
+            assertTrue(report.contains("restored from shop."), report);
+            assertEquals(10, later(Client.connect(own.config("copy"))).query(Query.table("orders")).size());
+            admin.recover("shop", Moment.time(afterTen), "then", false, TestServer.PASSWORD);
+            assertEquals(10, later(Client.connect(own.config("then"))).query(Query.table("orders")).size());
+            admin.recover("shop", Moment.LATEST, "now", false, TestServer.PASSWORD);
+            assertEquals(5, later(Client.connect(own.config("now"))).query(Query.table("orders")).size());
+            // Over the database itself: its connections are told.
+            admin.recover("shop", before, "shop", true, "");
+            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("orders")));
+            assertEquals(10, db.query(Query.table("orders")).size());
+
+            // A base, of one database and of all.
+            assertFalse(admin.base(List.of("shop")).isEmpty());
+            assertFalse(admin.base().isEmpty());
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().base());
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().archive("shop", false));
+
+            // A server without an archive says so.
+            DbException plain = code(ErrorCode.INVALID_REQUEST, () -> later(server().admin()).admin().base());
+            assertTrue(plain.message().contains("DATABASE_ARCHIVE"), plain::message);
+        }
+    }
+
+    /**
+     * Holding a database for a move, moving it, and the servers of a
+     * cluster letting it go and asking for it. The server must be built with
+     * the cluster feature.
+     */
+    @Nested
+    @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
+    class Moves {
+        TestServer own(Map<String, String> settings) {
+            TestServer own = new TestServer(null, settings);
+            later(own::stop);
+            return own;
+        }
+
+        Admin admin(TestServer server) {
+            return later(server.admin()).admin();
+        }
+
+        Held hold(Admin admin, String name) {
+            try {
+                return admin.hold(name);
+            } catch (DbException e) {
+                if (e.code() == ErrorCode.INVALID_REQUEST) {
+                    throw new AssertionError("the server does not hold databases: build it with the cluster feature "
+                            + "(cargo build -p hoie-database --features tls,cluster): " + e.message(), e);
+                }
+                throw e;
+            }
+        }
+
+        TableDef events() {
+            return new TableDef("events").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id"));
+        }
+
+        List<Object> ids(Client db) {
+            return db.query(Query.table("events")).column("id");
+        }
+
+        /** Waits until {@code check} passes, which it does once the server has noticed what the test did. */
+        void until(Runnable check) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (true) {
+                try {
+                    check.run();
+                    return;
+                } catch (DbException | AssertionError e) {
+                    if (System.nanoTime() > deadline) {
+                        throw e;
+                    }
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+
+        @Test
+        void aHeldDatabaseTakesNoWritesUntilItIsLetGo() {
+            TestServer server = own(Map.of());
+            Client db = later(server.client("shop"));
+            db.createTable(events());
+            db.insert(Insert.into("events").set("id", 1));
+            Held held = hold(admin(server), "shop");
+            assertEquals("shop", held.name());
+            DbException write = code(ErrorCode.UNAVAILABLE, () -> db.insert(Insert.into("events").set("id", 2)));
+            assertFalse(write.message().isEmpty());
+            assertEquals(List.of(1L), ids(db), "reads go on");
+            // Held once at a time, by the administrator, and only what is there.
+            Admin other = admin(server);
+            code(ErrorCode.UNAVAILABLE, () -> other.hold("shop"));
+            code(ErrorCode.ACCESS_DENIED, () -> db.admin().hold("shop"));
+            code(ErrorCode.NOT_FOUND, () -> other.hold("nothing"));
+
+            held.release();
+            until(() -> db.insert(Insert.into("events").set("id", 2)));
+            assertEquals(List.of(1L, 2L), ids(db));
+            code(ErrorCode.INVALID_REQUEST, held::dropDatabase);
+
+            // Dropped on the connection that holds it.
+            try (Held again = hold(other, "shop")) {
+                again.dropDatabase();
+            }
+            assertFalse(other.listDatabases().contains("shop"));
+        }
+
+        @Test
+        void aDatabaseIsMovedToAnotherServerWithEverythingItHolds() {
+            TestServer from = own(Map.of());
+            TestServer to = own(Map.of());
+            Client db = later(from.client("shop"));
+            db.createTable(events());
+            for (int id = 1; id <= 3; id++) {
+                db.insert(Insert.into("events").set("id", id));
+            }
+            db.roles().create("reader", "reader-password");
+            db.roles().grant("reader", Rights.READ, "events");
+            Client source = later(Client.connect(from.config("").withPoolSize(2)));
+            Client destination = later(to.admin());
+
+            long bytes = Client.moveDatabase(source, destination, "shop");
+            assertTrue(bytes > 0);
+            assertFalse(source.admin().listDatabases().contains("shop"));
+            assertTrue(destination.admin().listDatabases().contains("shop"));
+            Client moved = later(Client.connect(to.config("shop")));
+            assertEquals(List.of(1L, 2L, 3L), ids(moved));
+            moved.insert(Insert.into("events").set("id", 4));
+            Client reader = later(Client.connect(to.config("shop", "reader-password").withRole("reader")));
+            assertEquals(4, reader.query(Query.table("events")).size());
+
+            // Not over a database of the same name, nor one that is not there:
+            // the source's stays as it was, and takes writes.
+            Client again = later(from.client("shop"));
+            again.createTable(events());
+            DbException there = code(ErrorCode.ALREADY_EXISTS, () -> Client.moveDatabase(source, destination, "shop"));
+            assertTrue(there.message().contains("nothing was moved"), there::message);
+            again.insert(Insert.into("events").set("id", 9));
+            code(ErrorCode.NOT_FOUND, () -> Client.moveDatabase(source, destination, "nothing"));
+            assertEquals(List.of(1L, 2L, 3L, 4L), ids(moved));
+        }
+
+        /**
+         * A connection to the destination lost during the restore. The move
+         * cannot tell from here whether the restore's end reached the
+         * destination, which then put the database in place, so it says what
+         * to look at; this one is cut before the end, and the destination has
+         * none.
+         */
+        @Test
+        void aMoveWhoseConnectionToTheDestinationIsLostSaysWhatToLookAt() throws IOException {
+            TestServer from = own(Map.of());
+            TestServer to = own(Map.of());
+            Client shop = later(from.client("shop"));
+            shop.createTable(events().column(new ColumnDef("body", Type.TEXT).defaultValue("")));
+            String body = "x".repeat(4000);
+            Insert insert = Insert.into("events").columns(List.of("id", "body"));
+            for (int id = 0; id < 100; id++) {
+                insert = insert.values(List.of(id, body));
+            }
+            shop.insert(insert);
+
+            // The destination reached through a forwarder that cuts a
+            // connection once it has carried 64 KiB to the server: part way
+            // through the dump of 400 KB, and long after the greeting.
+            ServerSocket listener = later(new ServerSocket(0, 50, InetAddress.getLoopbackAddress()));
+            Thread accepting = new Thread(() -> {
+                while (true) {
+                    Socket client;
+                    try {
+                        client = listener.accept();
+                    } catch (IOException e) {
+                        return; // Closed with the test.
+                    }
+                    Thread forwarding = new Thread(() -> forwardCutting(client, to.port, 64 << 10), "forwarder");
+                    forwarding.setDaemon(true);
+                    forwarding.start();
+                }
+            }, "forwarder-accept");
+            accepting.setDaemon(true);
+            accepting.start();
+            Client source = later(Client.connect(from.config("").withPoolSize(2)));
+            Client destination = later(Client.connect(to.config("").withPort(listener.getLocalPort())));
+
+            DbException lost = code(ErrorCode.CONNECTION, () -> Client.moveDatabase(source, destination, "shop"));
+            assertTrue(lost.message().startsWith("database \"shop\" was not moved: the connection to the destination was lost ("),
+                    lost::message);
+            assertTrue(lost.message().endsWith("); it takes writes again here; if the destination now has \"shop\" "
+                    + "(`database list` there), drop it there"), lost::message);
+            // It is here, taking writes once the source has seen the holding
+            // connection close; and cut before its end, the restore kept
+            // nothing there.
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (true) {
+                try {
+                    shop.insert(Insert.into("events").set("id", 100));
+                    break;
+                } catch (DbException e) {
+                    assertTrue(e.code() == ErrorCode.UNAVAILABLE && System.nanoTime() < deadline, e::toString);
+                }
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+            assertEquals(101, ids(shop).size());
+            assertTrue(admin(to).listDatabases().isEmpty(), () -> admin(to).listDatabases().toString());
+        }
+
+        /**
+         * Carries {@code client}'s bytes to the server on {@code port} until
+         * it has carried {@code limit} of them, and the server's back all
+         * the while; then closes both ways, as a network cut leaves them.
+         */
+        void forwardCutting(Socket client, int port, int limit) {
+            try (client; Socket server = new Socket(InetAddress.getLoopbackAddress(), port)) {
+                Thread back = new Thread(() -> {
+                    try {
+                        server.getInputStream().transferTo(client.getOutputStream());
+                    } catch (IOException e) {
+                        // Cut, as the test means it to be.
+                    }
+                }, "forwarder-back");
+                back.setDaemon(true);
+                back.start();
+                InputStream in = client.getInputStream();
+                OutputStream out = server.getOutputStream();
+                byte[] buf = new byte[8192];
+                int carried = 0;
+                while (carried < limit) {
+                    int n = in.read(buf);
+                    if (n < 0) {
+                        break;
+                    }
+                    out.write(buf, 0, n);
+                    carried += n;
+                }
+            } catch (IOException e) {
+                // Either side gone: the connection ends here.
+            }
+        }
+
+        @Test
+        void aServerOfAClusterLetsADatabaseGoAndAnotherAsksForIt() throws IOException {
+            java.nio.file.Path shared = java.nio.file.Files.createTempDirectory("database-java-cluster-");
+            later(() -> TestServer.remove(shared));
+            Map<String, String> cluster = Map.of("DATABASE_CLUSTER", shared.resolve("cluster").toString(),
+                    "DATABASE_ARCHIVE", shared.resolve("archive").toString(), "DATABASE_NODE", "127.0.0.1:{port}",
+                    "DATABASE_IDLE_SECONDS", "0");
+            TestServer first = own(cluster);
+            TestServer second = own(cluster);
+            Admin one = admin(first);
+            Admin two = admin(second);
+            one.createDatabase("shop", TestServer.PASSWORD);
+            Client onFirst = later(Client.connect(first.config("shop")));
+            onFirst.createTable(events());
+            for (int id = 1; id <= 3; id++) {
+                onFirst.insert(Insert.into("events").set("id", id));
+            }
+
+            // Let go by the one that has it, and asked for by the other.
+            code(ErrorCode.NOT_FOUND, () -> two.detach("shop"));
+            one.detach("shop");
+            code(ErrorCode.CONNECTION, () -> onFirst.query(Query.table("events")));
+            two.attach("shop", false);
+            two.attach("shop", false);
+            code(ErrorCode.UNAVAILABLE, () -> one.attach("shop", false));
+            Client onSecond = later(Client.connect(second.config("shop")));
+            assertEquals(List.of(1L, 2L, 3L), ids(onSecond));
+            onSecond.insert(Insert.into("events").set("id", 4));
+            two.checkpoint();
+            onSecond.insert(Insert.into("events").set("id", 5));
+
+            // The server that has it is gone: taken by force, from what the
+            // archive has of it.
+            second.kill();
+            code(ErrorCode.UNAVAILABLE, () -> one.attach("shop", false));
+            one.attach("shop", true);
+            assertEquals(List.of(1L, 2L, 3L, 4L), ids(later(Client.connect(first.config("shop")))));
         }
     }
 }
