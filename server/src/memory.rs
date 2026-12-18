@@ -86,6 +86,30 @@ pub fn configure() {
 /// program's.
 #[cfg(all(target_os = "linux", feature = "cluster"))]
 pub fn settle() {
+    SERVER.store(true, std::sync::atomic::Ordering::Relaxed);
+    let_go_of_code();
+}
+
+/// Whether this program is the server and nothing else: it has called
+/// `settle`.
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+static SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `settle` again, after something a server of a cluster does seldom
+/// and runs much code for that it runs at no other time: a database
+/// made, taken up, or let go. Nothing in a program that has not
+/// settled itself once, which is one that only has the server in it,
+/// and nothing on a system `settle` is not for.
+#[cfg(feature = "cluster")]
+pub fn settle_again() {
+    #[cfg(target_os = "linux")]
+    if SERVER.load(std::sync::atomic::Ordering::Relaxed) {
+        let_go_of_code();
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+fn let_go_of_code() {
     use std::ffi::{c_int, c_void};
     extern "C" {
         // Where the program's file is mapped from, and where its code

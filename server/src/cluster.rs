@@ -865,6 +865,8 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         cluster.activity(&state, &name);
         // From here on its log is kept on its followers too.
         cluster.following.lead(&state, &name, &loaded);
+        // What taking it up ran is run again when the next is.
+        crate::memory::settle_again();
         Ok(())
     })
     .await?
@@ -880,7 +882,13 @@ pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
     }
     let _turn = cluster.turn(name).await;
     let (work, name) = (state.clone(), name.to_string());
-    blocking(move || let_go(&work, &name, true, true)).await?
+    blocking(move || {
+        let gone = let_go(&work, &name, true, true);
+        // What letting it go ran is run again when the next goes.
+        crate::memory::settle_again();
+        gone
+    })
+    .await?
 }
 
 /// `detach`, by whoever has the database's turn. With `record` false
@@ -1030,6 +1038,9 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     // read before this one's change: the record ends as the database is.
     for _ in 0..64 {
         if noted(state, name)? {
+            // A database was made, or what the cluster knows of one
+            // changed: what that ran is run again at the next.
+            crate::memory::settle_again();
             return Ok(());
         }
     }

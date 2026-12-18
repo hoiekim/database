@@ -1571,12 +1571,16 @@ megabytes of code and thread stacks: about 100 MB.
 A server of a cluster lets go, once it has started, of what it has
 mapped of its own code (on Linux), and so does its router: starting
 runs a small part of the code once, and the system maps sixteen pages
-for each one run. What runs afterwards comes back as it is run. Idle,
-such a server then holds about 2.1 MB where it held 3.7 MB, and a
-server and a router together about 3.1 MB, which is what they held
-before a cluster's server had the code for sharded databases. Neither
-does anything of the kind while a debugger is attached, whose
-breakpoints are in those pages.
+for each one run. What runs afterwards comes back as it is run. A
+server does the same after what it does seldom and runs much code for
+only then: a database made, taken up or let go. The next requests
+bring back the code they run, which is some dozens of pages read from
+the system's copy of the file, once. Idle, such a server then holds
+about 2.1 MB where it held 3.7 MB, and about 3.1 MB with a database
+made and a client connected, where it held 3.4 MB (the benchmark's
+measure, `PERFORMANCE.md`). Neither it nor the router does anything of
+the kind while a debugger is attached, whose breakpoints are in those
+pages.
 
 An idle server with nothing cached holds under 4 MB; one built with
 TLS under 5 MB, and 5.3 MB once it serves it; each open connection adds
