@@ -1261,9 +1261,15 @@ of the shard key to one value, written out or given as a parameter, and
 an insert whose rows each give the shard key so. A query that names no
 shard key is run on every shard and the rows are put together; its
 `order_by`, `distinct`, `limit` and `offset` are then applied to all of
-them. Such a query with aggregates or `group_by` is refused
-(`InvalidRequest`), and so is one that is ordered, joins, and does not
-name the columns it selects. An update or delete that names no shard
+them. One that is ordered, joins, and does not name the columns it
+selects is refused (`InvalidRequest`). A query with aggregates or
+`group_by` is asked of each shard for its groups and what each
+aggregate came to there, an average as its sum and its count, and
+answered from all of them: counts and sums added, the least and the
+greatest taken, lists joined in the order of the shards, and `having`,
+`order_by`, `offset`, `limit` and the total applied to the groups
+together. An aggregate over `distinct` values is refused
+(`InvalidRequest`) where the query reads several shards. An update or delete that names no shard
 key, an insert whose rows fall in several shards, a batch whose
 statements do, and every write to a reference table happen on all the
 shards they touch or on none.

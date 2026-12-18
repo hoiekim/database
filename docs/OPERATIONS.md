@@ -550,9 +550,8 @@ connects to them itself, by the names above, through the same router.
   not promised to agree on a transaction that was across them at that
   moment: restoring a sharded database as a whole is not built.
 
-What is not built yet: counting and grouping over several shards in
-one query; shards that move by themselves as servers come and go, or
-split as they grow.
+What is not built yet: shards that move by themselves as servers come
+and go, or split as they grow.
 
 ### Its log on three servers
 

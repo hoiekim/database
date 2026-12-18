@@ -826,7 +826,8 @@ key ranges uses every core of one database as well as data split into
   one query takes shrinks while other requests run, so a scan does not
   starve point lookups.
 - **Fan-out across shards,** by the coordinator (section 2), with
-  these merge rules:
+  these merge rules. Built, but for the join's refusal, which is
+  wider than the table says (`PROTOCOL.md`, "A sharded database"):
 
   | In the query | Each shard runs | The coordinator |
   |---|---|---|
@@ -1036,8 +1037,7 @@ place in the order, as any batch across shards runs: each shard votes
 on what it read, which section 5 hoped to spare a query (a snapshot at
 the entry's place, with no turn and no vote) and which is not built. A
 reading transaction reads each shard as of when it came to it. Left
-for later phases: counting and grouping over several shards in one
-query (phase 5), and routing in the clients other than the Rust one
+for a later phase: routing in the clients other than the Rust one
 (phase 6).
 
 **Phase 3, as built.** Section 3, as it now reads: a layer for each

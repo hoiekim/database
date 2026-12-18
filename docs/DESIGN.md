@@ -1901,6 +1901,21 @@ it comes to, over a connection the server keeps to that shard. A client
 that knows the shards (the Rust client) does the same itself and saves
 the hop.
 
+**A query that counts or groups** is not sent to the shards as it is.
+Each is asked for its groups, with the group's keys, the parts of the
+query that hold no aggregate, and what each aggregate came to on that
+shard, an average as its sum and its count
+(`exec::asked_of_each_shard`). The server that was asked puts the
+groups of all the shards together by their keys, adding, taking the
+least or the greatest, joining lists, and then finishes the query with
+the code that finishes it on one database (`exec::of_shards`, which
+ends in the same `groups_out`): `having`, the order, the cut and the
+total are worked out once, over all the groups, by the one
+implementation of each. What a group selects outside its aggregates is
+taken from the first shard that had rows of it. An aggregate over
+distinct values is refused, since a value on two shards would be
+counted by both.
+
 **A write on several shards is an entry of the order**
 (`server/src/order.rs`). The order is a database like any other,
 `<name>--order`, with a table of entries numbered by `auto_increment`:

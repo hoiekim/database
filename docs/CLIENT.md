@@ -1080,8 +1080,17 @@ db.create_reference_table(items).await?;                // copied whole into eve
 - **A query that names no shard key is answered by every shard**, and
   its `order_by`, `distinct`, `limit` and `offset` hold over all of
   them. It may join a reference table, or a table split by the same key
-  on that key. It may not count or group yet (`InvalidRequest`), nor
-  read rows of another shard in a query inside it.
+  on that key, and not read rows of another shard in a query inside it.
+- **Counting and grouping are over all the shards too.** `count`,
+  `sum`, `min`, `max`, `avg`, `collect` and the two that say whether
+  any or all are true give what they would give of one database with
+  all the rows; `group_by`, `having`, `order_by`, `limit` and
+  `with_total` apply to the groups of all the shards together. A list
+  made by `collect` holds every shard's values, one shard's after
+  another's. One aggregate is refused (`InvalidRequest`): one over
+  `distinct` values, since a value two shards hold would be counted by
+  both. Group by the value and count the groups instead, or give the
+  shard key.
 - **Writes on several shards happen on all of them or on none**: an
   update or delete that names no shard key, an insert whose rows fall
   in several shards, a batch, and every write to a reference table. A
