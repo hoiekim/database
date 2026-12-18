@@ -447,6 +447,13 @@ public func rank() -> Expr {
     return Expr(.rank)
 }
 
+/// In a prepared statement: the `n`th value it is run with, counting from
+/// 0. The statement is then sent once and run many times with different
+/// values, as SQL's `$1` is. See `Prepared`.
+public func param(_ n: UInt32) -> Expr {
+    return Expr(.param(n))
+}
+
 public func call(_ fn: Func, _ args: [any Expressible] = []) -> Expr {
     return Expr(.call(fn, nodes(args)))
 }
@@ -723,6 +730,14 @@ public struct Query: Equatable {
     /// Rows whose primary key is in the range.
     public func range(_ keyRange: KeyRange) -> Query {
         return with { $0.access = .primary(ranges: [keyRange.spec], reverse: false) }
+    }
+
+    /// Every row, read from the table itself in primary key order,
+    /// whatever the filter: the server chooses no other way in. For a
+    /// query meant to read the whole table, and for comparing a chosen
+    /// way with it.
+    public func whole() -> Query {
+        return with { $0.access = .whole }
     }
 
     /// Rows through an index, in its order.

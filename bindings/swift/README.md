@@ -6,7 +6,10 @@ SQLite. The client is the one of `HoieDatabaseClient`
 (`clients/swift`), which connects to the database's server; here it is
 given a data directory the application holds itself, and nothing else
 changes: the same statements, transactions and answers, and a commit on
-disk before it is answered. Swift 5.9 or later, on Linux and macOS.
+disk before it is answered. Swift 5.9 or later, on Linux and macOS. On
+Linux, building it needs OpenSSL's headers (the package `libssl-dev`, or
+`openssl-devel`), with which `HoieDatabaseClient` makes TLS, though a
+directory held here is reached by none; on macOS nothing is needed.
 
 ```swift
 // Package.swift
@@ -45,7 +48,9 @@ requests go.
 
 The database itself is the C library of `bindings/c`,
 `libhoie_database_embedded`, which is Rust and built with Cargo; this
-package links it, and the linker must be told where it is:
+package links it, and the linker must be told where it is. On Linux,
+OpenSSL's headers must be there as well (`sudo apt-get install
+libssl-dev`, or `sudo dnf install openssl-devel`):
 
 ```sh
 cargo build --release --manifest-path bindings/Cargo.toml -p hoie-database-c
@@ -89,13 +94,16 @@ The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
   seconds and kept 7 days (at most `Embedded.longestArchiveKeep`; zero
   for ever). Times are in seconds. A setting that cannot be is a
   `DbError` with the code `.invalidRequest`, and nothing is opened.
-- `here.database(name, poolSize:, statementTimeout:, lockWait:)` is a
-  client of the database `name`, which is created if there is none; the
-  settings are a `Config`'s, each optional. The client is of the
+- `here.database(name, poolSize:, statementTimeout:, lockWait:,
+  optimisticRuns:)` is a client of the database `name`, which is created
+  if there is none; the settings are a `Config`'s, each optional and its
+  `Config` default where it is nil. The client is of the
   database as it is now: if the database is dropped, or restored over,
   the client is told so with `.unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A prepared statement is sent with each run here: the directory keeps
+  none for a connection, unlike a server, so the client holds none back.
 - A client's `serial(work)` here begins a serial transaction: an
   exclusive one that does not first wait for the commits before it to
   reach the disk, and whose outcome is given only once they and its own
@@ -132,7 +140,8 @@ well: a query on its own is answered on the thread that asked.
 
 ## Tests
 
-From the repository's root, where `Package.swift` is:
+From the repository's root, where `Package.swift` is, with OpenSSL's
+headers there on Linux as above:
 
 ```sh
 cargo build --release --manifest-path bindings/Cargo.toml -p hoie-database-c

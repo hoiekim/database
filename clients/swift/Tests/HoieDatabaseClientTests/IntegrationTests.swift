@@ -1126,8 +1126,8 @@ final class RestartTests: XCTestCase {
     }
 }
 
-/// Servers that serve TLS. This client has none (see the README), so what
-/// is tested is how such servers treat a client in the clear.
+/// How servers that serve TLS treat a client in the clear. A client under
+/// TLS is in `ServerFeatureTests.swift`.
 final class TlsServerTests: XCTestCase {
     private func own(tls: String) throws -> Server {
         if embeddedRun {

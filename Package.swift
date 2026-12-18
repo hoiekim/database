@@ -6,10 +6,13 @@
 // repository's URL.
 //
 // `HoieDatabaseClient` connects to a server and needs nothing but
-// Foundation. `HoieDatabase` links the library of `bindings/c`
-// (`libhoie_database_embedded`), which is built with Cargo and found by
-// the linker: `swift build -Xlinker -L<directory of the library>`, or the
-// directory in `LIBRARY_PATH`. `bindings/swift/README.md` has the steps.
+// Foundation, and for TLS the system's own: Apple's Network framework on
+// macOS, OpenSSL on Linux (`CHoieOpenSSL`, whose headers the package
+// `libssl-dev` or `openssl-devel` installs). `HoieDatabase` links the
+// library of `bindings/c` (`libhoie_database_embedded`), which is built
+// with Cargo and found by the linker: `swift build -Xlinker -L<directory
+// of the library>`, or the directory in `LIBRARY_PATH`.
+// `bindings/swift/README.md` has the steps.
 //
 // The client's tests run against a server. With `DATABASE_TEST_EMBEDDED`
 // set when the package is built, they also depend on `HoieDatabase` and
@@ -31,8 +34,15 @@ if embedded {
 }
 
 var targets: [Target] = [
+    .systemLibrary(
+        name: "CHoieOpenSSL",
+        path: "clients/swift/Sources/CHoieOpenSSL",
+        pkgConfig: "openssl",
+        providers: [.apt(["libssl-dev"]), .yum(["openssl-devel"])]
+    ),
     .target(
         name: "HoieDatabaseClient",
+        dependencies: [.target(name: "CHoieOpenSSL", condition: .when(platforms: [.linux]))],
         path: "clients/swift/Sources/HoieDatabaseClient"
     ),
     .testTarget(

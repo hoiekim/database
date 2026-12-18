@@ -568,6 +568,9 @@ func putExpr(_ w: Writer, _ e: ExprNode) throws {
         w.u8(21)
         w.u8(kind.rawValue)
         try putQuery(w, query)
+    case .param(let n):
+        w.u8(22)
+        w.varint(UInt64(n))
     }
 }
 
@@ -659,6 +662,12 @@ func getExpr(_ r: Reader) throws -> ExprNode {
             throw malformed("unknown subquery kind")
         }
         e = .subquery(kind, try getQuery(r))
+    case 22:
+        let n = try r.varint()
+        guard n <= UInt64(UInt32.max) else {
+            throw malformed("a parameter number past 32 bits")
+        }
+        e = .param(UInt32(n))
     default:
         throw malformed("unknown expression tag")
     }
@@ -759,6 +768,8 @@ func putAccess(_ w: Writer, _ a: Access) throws {
         try putExprs(w, search.prefix)
         try putExpr(w, search.query)
         w.flag(search.matchPrefix)
+    case .whole:
+        w.u8(5)
     }
 }
 
@@ -787,6 +798,8 @@ func getAccess(_ r: Reader) throws -> Access {
         let prefix = try getExprs(r)
         let query = try getExpr(r)
         return .search(SearchSpec(index: index, prefix: prefix, query: query, matchPrefix: try r.flag()))
+    case 5:
+        return .whole
     default:
         throw malformed("unknown access")
     }
@@ -1169,6 +1182,10 @@ let kLock: UInt8 = 15
 let kUnlock: UInt8 = 16
 let kNow: UInt8 = 17
 let kAdmin: UInt8 = 18
+let kPrepared: UInt8 = 19
+let kBeginWith: UInt8 = 20
+let kBatch: UInt8 = 21
+let kExplain: UInt8 = 22
 
 private func putDdl(_ w: Writer, _ d: DdlRequest) throws {
     switch d {
@@ -1237,6 +1254,69 @@ private func putAdmin(_ w: Writer, _ a: AdminRequest) {
         w.blob(chunk)
     case .restoreEnd:
         w.u8(11)
+    case .createRole(let name, let password, let ifNotExists):
+        w.u8(12)
+        w.text(name)
+        w.text(password)
+        w.flag(ifNotExists)
+    case .dropRole(let name, let ifExists):
+        w.u8(13)
+        w.text(name)
+        w.flag(ifExists)
+    case .setRolePassword(let name, let password):
+        w.u8(14)
+        w.text(name)
+        w.text(password)
+    case .grant(let role, let table, let rights):
+        w.u8(15)
+        w.text(role)
+        w.optText(table)
+        w.u8(rights)
+    case .revoke(let role, let table, let rights):
+        w.u8(16)
+        w.text(role)
+        w.optText(table)
+        w.u8(rights)
+    case .listRoles:
+        w.u8(17)
+    case .base(let databases):
+        w.u8(18)
+        w.texts(databases)
+    case .archive(let history, let commits):
+        w.u8(19)
+        w.text(history)
+        w.flag(commits)
+    case .recover(let from, let to, let target, let replace, let password):
+        w.u8(20)
+        w.text(from)
+        putMoment(w, to)
+        w.text(target)
+        w.flag(replace)
+        w.text(password)
+    case .hold(let name):
+        w.u8(21)
+        w.text(name)
+    case .attach(let name, let force):
+        w.u8(22)
+        w.text(name)
+        w.flag(force)
+    case .detach(let name):
+        w.u8(23)
+        w.text(name)
+    }
+}
+
+private func putMoment(_ w: Writer, _ moment: Moment) {
+    switch moment {
+    case .end:
+        w.u8(0)
+    case .time(let at):
+        w.u8(1)
+        w.zigzag(at.micros)
+    case .position(let generation, let offset):
+        w.u8(2)
+        w.varint(generation)
+        w.varint(offset)
     }
 }
 
@@ -1246,6 +1326,13 @@ private func putAdmin(_ w: Writer, _ a: AdminRequest) {
 func encodeRequest(_ request: Request, timeoutMs: UInt64) throws -> [UInt8] {
     let w = Writer()
     w.varint(timeoutMs)
+    try putRequest(w, request)
+    return w.buf
+}
+
+/// A request without its `timeout_ms`: its tag and its fields, as one
+/// stands inside another.
+private func putRequest(_ w: Writer, _ request: Request) throws {
     switch request {
     case .hello(let version, let database, let password, let client):
         w.u8(kHello)
@@ -1301,8 +1388,40 @@ func encodeRequest(_ request: Request, timeoutMs: UInt64) throws -> [UInt8] {
     case .admin(let a):
         w.u8(kAdmin)
         putAdmin(w, a)
+    case .prepared(let id, let statement, let params):
+        w.u8(kPrepared)
+        w.varint(id)
+        if let statement = statement {
+            w.u8(1)
+            try putRequest(w, statement)
+        } else {
+            w.u8(0)
+        }
+        w.count(params.count)
+        for value in params {
+            try putValue(w, value)
+        }
+    case .beginWith(let txn, let lockWaitMs, let statement):
+        w.u8(kBeginWith)
+        w.u8(txn.rawValue)
+        w.varint(lockWaitMs)
+        try putRequest(w, statement)
+    case .batch(let items):
+        w.u8(kBatch)
+        w.count(items.count)
+        for item in items {
+            try putRequest(w, item.statement)
+            if let expect = item.expect {
+                w.u8(1)
+                w.varint(expect)
+            } else {
+                w.u8(0)
+            }
+        }
+    case .explain(let statement):
+        w.u8(kExplain)
+        try putRequest(w, statement)
     }
-    return w.buf
 }
 
 let rOk: UInt8 = 1

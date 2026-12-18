@@ -7,6 +7,7 @@
 import Foundation
 import XCTest
 @testable import HoieDatabase
+@testable import HoieDatabaseClient
 
 private func accounts() -> TableDef {
     return TableDef("accounts").column(ColumnDef("id", .int)).column(ColumnDef("balance", .int)).primaryKey(["id"])
@@ -254,6 +255,9 @@ final class EmbeddedTests: XCTestCase {
             { try Embedded.open(self.path, lockWait: -1) },
             { try Embedded.open(self.path, slowStatement: -0.001) },
             { try Embedded.open(self.path, archiveEvery: Double.nan) },
+            { try Embedded.open(self.path, lockWait: .infinity) },
+            { try Embedded.open(self.path, slowStatement: .infinity) },
+            { try Embedded.open(self.path, archiveEvery: 18_446_744_073_709_551_616.0) },
             { try Embedded.open(self.path, archive: "") },
             { try Embedded.open(self.path, archiveKeep: Embedded.longestArchiveKeep + 1) },
         ]
@@ -275,7 +279,7 @@ final class EmbeddedTests: XCTestCase {
         // A client of the directory as Embedded makes one, on connections
         // that count the serial transactions they begin.
         let shop = try here.handle("shop")
-        let begun = Begun()
+        let begun = Seen()
         var config = Config(host: "", port: 0, database: "shop")
         config.lockWait = 7
         let db = try Client.connect(config, connector: { Counting(shop.connect(), begun) })
@@ -305,24 +309,88 @@ final class EmbeddedTests: XCTestCase {
         }
         XCTAssertEqual(try balances(held), [.int(5)])
     }
+
+    /// A connection of the directory keeps no prepared statement, as a
+    /// server's does: each run sends its statement, in one call.
+    func testAPreparedStatementIsSentWholeEachTime() throws {
+        let here = try Embedded.open(path)
+        defer {
+            try? here.close()
+        }
+        let shop = try here.handle("shop")
+        let seen = Seen()
+        var config = Config(host: "", port: 0, database: "shop")
+        config.poolSize = 1
+        let db = try Client.connect(config, connector: { Counting(shop.connect(), seen) })
+        try db.createTable(accounts())
+        _ = try db.insert(Insert.into("accounts").set("id", 1).set("balance", 100))
+        let byId = Prepared(Query.table("accounts").key([param(0)]))
+        let before = seen.frames.count
+        for _ in 0..<5 {
+            XCTAssertEqual(try db.execute(byId, [1]).column("balance"), [.int(100)])
+        }
+        let runs = try seen.frames[before...].map { try carriesItsStatement($0) }
+        XCTAssertEqual(runs, [Bool?](repeating: true, count: 5))
+        db.close()
+        shop.release()
+    }
+
+    /// A database asked for with settings takes each into its client's
+    /// `Config`, the runs a transaction makes beside other writers too.
+    func testADatabaseAskedForWithSettingsTakesThemAll() throws {
+        let here = try Embedded.open(path, lockWait: 0.2)
+        defer {
+            try? here.close()
+        }
+        let db = try here.database("shop", optimisticRuns: 0)
+        try db.createTable(accounts())
+        _ = try db.insert(Insert.into("accounts").set("id", 1).set("balance", 100))
+        let other = try here.database("shop")
+        // With no runs beside the others, a transaction holds the write
+        // lock from its first statement: another writer waits for it as
+        // long as the directory says, and gives up.
+        try db.transaction { tx -> Void in
+            _ = try tx.get("accounts", [1])
+            let waited = code(.lockTimeout) { try other.insert(Insert.into("accounts").set("id", 2).set("balance", 0)) }
+            XCTAssertTrue(waited?.message.contains("waited 200ms for the write lock") ?? false, "\(String(describing: waited))")
+        }
+        XCTAssertEqual(try balances(db), [.int(100)])
+        XCTAssertThrowsError(try here.database("shop", optimisticRuns: -1))
+    }
 }
 
-/// The lock waits of the serial transactions that `Counting` connections began.
-private final class Begun {
+/// What `Counting` connections were asked: the frames of their calls,
+/// and the lock waits of the serial transactions they began.
+private final class Seen {
+    var frames: [[UInt8]] = []
     var lockWaits: [Double] = []
 }
 
-/// A connection of the directory that counts the serial transactions it begins.
+/// Whether `frame`, as the client hands it to a connection, runs a
+/// prepared statement with the statement itself; nil if it runs none.
+private func carriesItsStatement(_ frame: [UInt8]) throws -> Bool? {
+    let r = Reader(Array(frame[4...]))
+    _ = try r.varint()
+    guard try r.u8() == kPrepared else {
+        return nil
+    }
+    _ = try r.varint()
+    return try r.u8() == 1
+}
+
+/// A connection of the directory that counts its calls and the serial
+/// transactions it begins.
 private final class Counting: Transport {
     private let inner: any Transport
-    private let begun: Begun
+    private let seen: Seen
 
-    init(_ inner: any Transport, _ begun: Begun) {
+    init(_ inner: any Transport, _ seen: Seen) {
         self.inner = inner
-        self.begun = begun
+        self.seen = seen
     }
 
     func call(_ frame: [UInt8], timeout: Double?) throws -> [UInt8] {
+        seen.frames.append(frame)
         return try inner.call(frame, timeout: timeout)
     }
 
@@ -330,7 +398,7 @@ private final class Counting: Transport {
         // Nil: the connection has none, and the client falls back to an exclusive one.
         let answer = try inner.beginSerial(lockWait: lockWait, timeout: timeout)
         if answer != nil {
-            begun.lockWaits.append(lockWait)
+            seen.lockWaits.append(lockWait)
         }
         return answer
     }
