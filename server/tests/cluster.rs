@@ -167,6 +167,24 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     panic!("waited six seconds for {what}");
 }
 
+/// Asks again while the database is being let go, or has just been,
+/// as an application does that is told so. These servers let a
+/// database go a third of a second after its last request: one that
+/// was woken a moment ago may be on its way out again before the
+/// first request of whoever woke it, when the machine is busy. A
+/// write is asked again only where it was refused before anything of
+/// it was done (`Unavailable`); a read also where its connection went
+/// with the database.
+async fn again<T, F: std::future::Future<Output = DbResult<T>>>(reads: bool, mut ask: impl FnMut() -> F) -> DbResult<T> {
+    let began = std::time::Instant::now();
+    loop {
+        match ask().await {
+            Err(e) if (e.code == ErrorCode::Unavailable || (reads && e.code == ErrorCode::Connection)) && began.elapsed() < Duration::from_secs(6) => tokio::time::sleep(Duration::from_millis(10)).await,
+            other => return other,
+        }
+    }
+}
+
 // R-O17, R-O18: a database nobody uses is on no server, and the first
 // connection to it has it restored on one, with everything it held.
 #[tokio::test(flavor = "multi_thread")]
@@ -237,7 +255,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     }
     // A role with its password wakes it, as the database's own does.
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    assert_eq!(again(true, || reporting.query(Query::table("events"))).await?.len(), 50);
     drop(reporting);
     let holder = catalog.read("shop").unwrap().unwrap().node;
     Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach("shop").await?;
@@ -245,7 +263,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
 
     // Asked for by its owner, it is back: rows, index, counters, roles.
     let shop = Client::connect_url(&url(&router, "shop")).await?;
-    assert_eq!(ids(&shop).await?, (1..=50).collect());
+    assert_eq!(again(true, || ids(&shop)).await?, (1..=50).collect());
     assert_eq!(column::<i64>(&shop.query(Query::table("events").index("events_body", KeyRange::eq(["b7"]))).await?, "id"), [7]);
     let back = catalog.read("shop").unwrap().unwrap();
     assert!(back.loaded && back.history != away.history, "it carries on as a history of its own");
@@ -253,13 +271,13 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
     assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
     assert_eq!(reporting.insert(Insert::into("events").set("id", 99)).await.unwrap_err().code, ErrorCode::AccessDenied);
-    shop.insert(Insert::into("events").set("id", 51)).await?;
+    again(false, || shop.insert(Insert::into("events").set("id", 51))).await?;
     // Many times over, it is the same database.
     drop(reporting);
     for round in 0..3 {
         shop.close();
         until("the idle database to be let go", || catalog.read("shop").unwrap().is_some_and(|now| now.node.is_empty())).await;
-        shop.insert(Insert::into("events").set("id", 100 + round)).await?;
+        again(false, || shop.insert(Insert::into("events").set("id", 100 + round))).await?;
     }
     assert_eq!(ids(&shop).await?.len(), 54);
     admin(&router).await.admin().check().await?;
