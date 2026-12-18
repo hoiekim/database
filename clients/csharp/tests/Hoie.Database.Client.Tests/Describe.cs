@@ -351,11 +351,10 @@ internal static class Describe
     /// (the ones the server's answers need) and a few more for the
     /// requests a client never reads.
     /// </summary>
-    public static Request DecodeRequest(byte[] payload, out ulong timeoutMs)
+    /// <summary>One request, without a timeout of its own: the whole of one, or one inside another.</summary>
+    public static Request GetRequest(Reader r)
     {
-        var r = new Reader(payload);
-        timeoutMs = r.Varint();
-        Request request = r.U8() switch
+        return r.U8() switch
         {
             1 => new Ast.Request.Hello(r.U32(), r.Text(), r.Text(), r.Text()),
             2 => new Ast.Request.Ping(),
@@ -396,10 +395,39 @@ internal static class Describe
                 9 => new AdminRequest.RestoreBegin(r.Flag()),
                 10 => new AdminRequest.RestoreChunk(r.Blob()),
                 11 => new AdminRequest.RestoreEnd(),
+                12 => new AdminRequest.CreateRole(r.Text(), r.Text(), r.Flag()),
+                13 => new AdminRequest.DropRole(r.Text(), r.Flag()),
+                14 => new AdminRequest.SetRolePassword(r.Text(), r.Text()),
+                15 => new AdminRequest.Grant(r.Text(), r.OptText(), Rights.FromBits(r.U8())),
+                16 => new AdminRequest.Revoke(r.Text(), r.OptText(), Rights.FromBits(r.U8())),
+                17 => new AdminRequest.ListRoles(),
+                18 => new AdminRequest.Base(r.Texts()),
+                19 => new AdminRequest.Archive(r.Text(), r.Flag()),
+                20 => new AdminRequest.Recover(r.Text(), r.U8() switch
+                {
+                    0 => new Moment.End(),
+                    1 => new Moment.Time(r.Zigzag()),
+                    2 => new Moment.Position(r.Varint(), r.Varint()),
+                    _ => throw new ProtocolException("unknown moment"),
+                }, r.Text(), r.Flag(), r.Text()),
+                21 => new AdminRequest.Hold(r.Text()),
+                22 => new AdminRequest.Attach(r.Text(), r.Flag()),
+                23 => new AdminRequest.Detach(r.Text()),
                 _ => throw new ProtocolException("unknown administrative request"),
             }),
+            19 => new Ast.Request.Prepared(r.Varint(), r.Flag() ? GetRequest(r) : null, r.List(Codec.GetValue)),
+            20 => new Ast.Request.BeginWith(r.Choice<TxnKind>("kind of transaction"), r.Varint(), GetRequest(r)),
+            21 => new Ast.Request.Batch(r.List(static r => new BatchItem(GetRequest(r), r.Flag() ? r.Varint() : null))),
+            22 => new Ast.Request.Explain(GetRequest(r)),
             _ => throw new ProtocolException("unknown request"),
         };
+    }
+
+    public static Request DecodeRequest(byte[] payload, out ulong timeoutMs)
+    {
+        var r = new Reader(payload);
+        timeoutMs = r.Varint();
+        Request request = GetRequest(r);
         r.Finish();
         return request;
     }

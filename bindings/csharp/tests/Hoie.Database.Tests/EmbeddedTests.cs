@@ -108,6 +108,70 @@ public sealed class EmbeddedTests : IDisposable
         Assert.Equal([11L], await BalancesAsync(small));
     }
 
+    // optimistic_runs reaches the client: with none, a transaction holds the
+    // write lock from its first statement, and another writer that waits
+    // for it no longer than a moment gives up.
+    [Fact]
+    public async Task HowOftenATransactionRunsBesideTheOthersIsTheApplicationsToSay()
+    {
+        await using Embedded here = await Embedded.OpenAsync(Data);
+        DbClient db = await here.DatabaseAsync("shop");
+        await db.CreateTableAsync(Accounts());
+        await db.CreateTableAsync(new TableDef("events").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]));
+        await db.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 10));
+        DbClient impatient = await here.DatabaseAsync("shop", new Settings { LockWait = TimeSpan.FromMilliseconds(100) });
+
+        DbClient locking = await here.DatabaseAsync("shop", new Settings { OptimisticRuns = 0 });
+        Assert.Equal(0, locking.Config.OptimisticRuns);
+        await locking.TransactionAsync(async tx =>
+        {
+            await tx.QueryAsync(Query.Table("accounts"));
+            await CodeAsync(ErrorCode.LockTimeout, () => impatient.ExclusiveAsync(other => other.InsertAsync(Insert.Into("events").Set("id", 1))));
+        });
+
+        // Left as it is, a transaction's first run holds nobody up.
+        Assert.Equal(2, db.Config.OptimisticRuns);
+        int runs = 0;
+        await db.TransactionAsync(async tx =>
+        {
+            runs++;
+            await tx.QueryAsync(Query.Table("accounts"));
+            if (runs == 1)
+            {
+                await impatient.ExclusiveAsync(other => other.InsertAsync(Insert.Into("events").Set("id", 2)));
+            }
+        });
+        Assert.Equal(1, runs);
+        Assert.Equal([2L], (await db.QueryAsync(Query.Table("events"))).Column("id"));
+
+        // A number of runs that cannot be is refused before anything is had.
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => here.DatabaseAsync("other", new Settings { OptimisticRuns = -1 }));
+        Assert.Equal(["shop"], await (await here.AdminAsync()).Admin.ListDatabasesAsync());
+    }
+
+    // A connection of the directory keeps no prepared statements: each
+    // request that names one brings it whole, and is answered at once, with
+    // no request refused for want of it and sent again.
+    [Fact]
+    public async Task APreparedStatementIsOneRequestEachTimeItRuns()
+    {
+        await using Embedded here = await Embedded.OpenAsync(Data);
+        DbClient db = await here.DatabaseAsync("shop", new Settings { PoolSize = 1 });
+        await db.CreateTableAsync(Accounts());
+        await db.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 10));
+        DbClient admin = await here.AdminAsync();
+        static long Requests(string report) => long.Parse(report.Split('\n').First(line => line.StartsWith("requests: ", StringComparison.Ordinal))["requests: ".Length..], System.Globalization.CultureInfo.InvariantCulture);
+
+        var byId = new Prepared(Query.Table("accounts").Key([Expr.Param(0)]));
+        long before = Requests(await admin.Admin.StatsAsync());
+        for (int n = 0; n < 5; n++)
+        {
+            Assert.Equal([10L], (await db.ExecuteAsync(byId, [1])).Column("balance"));
+        }
+        // The five, and the report that counts them.
+        Assert.Equal(before + 6, Requests(await admin.Admin.StatsAsync()));
+    }
+
     [Fact]
     public async Task WhatWasCommittedIsThereWhenTheDirectoryIsOpenedAgain()
     {

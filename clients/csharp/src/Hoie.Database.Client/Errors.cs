@@ -56,14 +56,13 @@ public enum ErrorCode : byte
     Conflict = 22,
     /// <summary>
     /// A prepared statement was named by its number alone on a connection
-    /// that does not keep it. Only in answer to a request this client does
-    /// not send (protocol version 3).
+    /// that does not keep it. The client sends the statement again by
+    /// itself, so this reaches nobody.
     /// </summary>
     NotPrepared = 23,
     /// <summary>
     /// A statement of a batch did not affect as many rows as the batch said
-    /// it must. Only in answer to a request this client does not send
-    /// (protocol version 3).
+    /// it must (<see cref="Batch.Expect"/>). Nothing of the batch took effect.
     /// </summary>
     Unmet = 24,
 }
