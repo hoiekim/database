@@ -514,6 +514,11 @@ router spreads its connections over them, and a server sends each
 statement on to the shard it is for. A client that knows the shards
 connects to them itself, by the names above, through the same router.
 
+- **A write is run once.** If the connection between the server that
+  was asked and a shard's server breaks while a write is on it, the
+  write is not sent again: the client is answered `Connection`, which
+  says that the outcome is not known, as when its own connection
+  breaks. A query is sent again and answered.
 - **A write on several shards goes through the order.** The server
   that was asked appends it to `shop--order`, carries it to each shard
   it touches, and tells each the outcome once all have answered. If

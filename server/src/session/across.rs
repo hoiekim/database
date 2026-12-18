@@ -137,6 +137,16 @@ fn bare(statement: &Request) -> (&Request, &[Value]) {
     }
 }
 
+/// Whether a request changes nothing where it is run, so that it may
+/// be run there twice: named one by one, and any other is a write.
+fn only_reads(request: &Request) -> bool {
+    match bare(request).0 {
+        Request::Query(_) | Request::Describe | Request::Explain(_) | Request::Admin(Admin::ListRoles) => true,
+        Request::Batch(items) => items.iter().all(|item| only_reads(&item.statement)),
+        _ => false,
+    }
+}
+
 /// The same request with another statement in the place of its own.
 fn with_statement(whole: &Request, statement: Request) -> Request {
     match whole {
@@ -155,11 +165,17 @@ impl Session {
     }
 
     /// Sends a shard what this connection asked, to be answered as the
-    /// connection's role would be.
+    /// connection's role would be. What only reads is sent again if
+    /// its connection breaks, and nothing else is: a write is run once
+    /// or its outcome is not known, as for a client of the shard.
     async fn to_shard(&self, shard: u32, request: Request, answers: usize) -> DbResult<Vec<Response>> {
         let cluster = self.state.cluster.as_ref().expect("a sharded database is in a cluster");
-        let request = Request::Shard(Shard::As { role: self.role_name(), request: Box::new(request) });
-        cluster.peers.ask(&self.state, &shard_name(&self.name, shard), &request, answers).await
+        let twice = only_reads(&request);
+        let (name, request) = (shard_name(&self.name, shard), Request::Shard(Shard::As { role: self.role_name(), request: Box::new(request) }));
+        match twice {
+            true => cluster.peers.ask(&self.state, &name, &request, answers).await,
+            false => cluster.peers.ask_once(&self.state, &name, &request, answers).await,
+        }
     }
 
     /// A statement as it is sent on: whole, with its values.
@@ -780,6 +796,32 @@ impl Session {
             Request::Commit => self.spanning_end(true).await,
             Request::Rollback => self.spanning_end(false).await,
             other => Box::pin(self.spanning_request(other)).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database_protocol::query::{Delete, Query, Update};
+
+    #[test]
+    fn only_what_reads_is_sent_to_a_shard_a_second_time() {
+        let prepared = |statement: Request| Request::Prepared { id: 0, statement: Some(Arc::new(statement)), params: Vec::new() };
+        let batch = |statements: Vec<Request>| Request::Batch(statements.into_iter().map(|statement| BatchItem { statement, expect: None }).collect());
+        let read = || Request::Query(Query::table("t"));
+        let writes = || [Request::Insert(Insert::into("t").set("id", 1)), Request::Update(Update::table("t").key([1]).set("n", 2)), Request::Delete(Delete::from("t").key([1]))];
+        for reads in [read(), prepared(read()), batch(vec![read(), prepared(read())]), Request::Describe, Request::Explain(Box::new(read())), Request::Admin(Admin::ListRoles)] {
+            assert!(only_reads(&reads), "{reads:?}");
+        }
+        for write in writes() {
+            assert!(!only_reads(&write), "{write:?}");
+            assert!(!only_reads(&prepared(write.clone())), "prepared: {write:?}");
+            assert!(!only_reads(&batch(vec![read(), write.clone()])), "in a batch, after a read: {write:?}");
+            assert!(!only_reads(&batch(vec![prepared(write.clone()), read()])), "prepared in a batch: {write:?}");
+        }
+        for other in [Request::Commit, Request::Now, Request::Ping, Request::Admin(Admin::Checkpoint)] {
+            assert!(!only_reads(&other), "{other:?}");
         }
     }
 }

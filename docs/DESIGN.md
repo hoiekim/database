@@ -1986,6 +1986,24 @@ it comes to, over a connection the server keeps to that shard. A client
 that knows the shards (the Rust client) does the same itself and saves
 the hop.
 
+**What is sent on is sent once, unless it only reads.** A shard that
+is not where the server thought says so before it runs anything, and
+the request is sent to where it is now (`Peers::ask`, `ask_once`). A
+connection to a shard that breaks under a request leaves it unknown
+whether the request was run. One that only reads is sent again
+(`across::only_reads`: a query, an explain, a describe, a batch of
+those). Anything else is not: whoever asked is answered `Connection`,
+as a client of the shard would be, and a write is never run twice. The
+same holds for the entry a transaction across shards is given in the
+order, which is one insert: sent again, it would be a second entry and
+the transaction would be run for each. If its answer is lost the
+client is told the outcome is not known, and the entry, if it was
+made, is finished by the server that has the order. What the servers
+send each other about an entry is sent again freely, since each of
+those requests leaves things as they are when it was run before: a
+shard runs an entry once whoever brings it, an outcome told twice is
+the same outcome, and a row deleted by its key is gone either way.
+
 **A query that counts or groups** is not sent to the shards as it is.
 Each is asked for its groups, with the group's keys, the parts of the
 query that hold no aggregate, and what each aggregate came to on that

@@ -1708,6 +1708,143 @@ async fn a_transaction_of_one_shard_waits_for_the_transactions_across_shards_tha
     Ok(())
 }
 
+/// Stands between the servers of a cluster and one of them, which
+/// names this as its address: carries what they send each other, and
+/// can be told to lose one answer, with its connection, once the
+/// server has given it.
+struct Between {
+    port: u16,
+    /// The database whose connection is to be broken, and what the
+    /// request holds whose answer is lost.
+    lose: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl Between {
+    async fn start(server: u16) -> Between {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lose: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let losing = lose.clone();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let lose = losing.clone();
+                tokio::spawn(async move {
+                    let Ok(mut far) = tokio::net::TcpStream::connect(("127.0.0.1", server)).await else { return };
+                    let holds = |all: &[u8], part: &str| all.windows(part.len()).any(|window| window == part.as_bytes());
+                    let (mut asked, mut lost) = (Vec::new(), false);
+                    let (mut out, mut back) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+                    loop {
+                        tokio::select! {
+                            read = near.read(&mut out) => {
+                                let Ok(n @ 1..) = read else { return };
+                                asked.extend_from_slice(&out[..n]);
+                                {
+                                    let mut lose = lose.lock().unwrap();
+                                    if lose.as_ref().is_some_and(|(database, mark)| holds(&asked, database) && holds(&asked, mark)) {
+                                        (*lose, lost) = (None, true);
+                                    }
+                                }
+                                if far.write_all(&out[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            read = far.read(&mut back) => {
+                                let Ok(n @ 1..) = read else { return };
+                                // Answered, so run: and the answer goes
+                                // no further, nor the connection.
+                                if lost || near.write_all(&back[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Between { port, lose }
+    }
+
+    fn lose(&self, database: &str, mark: &str) {
+        *self.lose.lock().unwrap() = Some((database.to_string(), mark.to_string()));
+    }
+
+    fn lost(&self) -> bool {
+        self.lose.lock().unwrap().is_none()
+    }
+}
+
+// R-O21, R-O22. A write that one server sends on to another is run
+// once: when the connection between them breaks after the write was
+// run and before its answer came back, it is not sent again, and
+// whoever asked is told that its outcome is not known, as a client is
+// whose own connection breaks. So is a transaction across shards whose
+// place in the order was taken and not heard of: it has one place, and
+// is finished from there. What only reads is sent again, and answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_sent_on_to_another_server_is_run_once_though_its_answer_is_lost() -> DbResult<()> {
+    use database_protocol::message::Request;
+    let mut shared = Shared::new();
+    shared.settle_after = SETTLE_AFTER;
+    // One server, which is told to be reached through what stands
+    // between: every server reaches a shard at the address its server
+    // gave, itself too.
+    let listen = free_port();
+    let between = Between::start(listen).await;
+    let (archive, cluster, objects, settle_after) = (shared.archive(), shared.cluster(), shared.objects(), shared.settle_after);
+    let _node = TestServer::start_with(TempDir::new(), move |config| {
+        config.objects = objects;
+        config.listen = ([127, 0, 0, 1], listen).into();
+        config.archive = Some(archive);
+        config.cluster = Some(ClusterConfig { idle: Duration::ZERO, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{}", between.port)) });
+    })
+    .await;
+    let direct = |database: &str| format!("database://{database}:{PASSWORD}@127.0.0.1:{listen}");
+    Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{listen}")).await?.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&direct("shop")).await?;
+    let tallies = TableDef::new("tallies").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("n", Type::Int)).column(ColumnDef::new("note", Type::Text).default("")).primary_key(["id"]);
+    shop.create_sharded_table(tallies, ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("tallies").set("id", id).set("n", 0)).await?;
+    }
+    let counted = async |id: i64| -> DbResult<i64> { Ok(column::<i64>(&shop.query(Query::table("tallies").key([id])).await?, "n")[0]) };
+    let count = |id: i64, note: &str| Update::table("tallies").key([id]).set("n", col("n") + 1).set("note", note);
+    // As a client that leaves the shards to the server it asks.
+    let mut conn = shop.keep().await?;
+
+    // A read is asked again of the shard, and answered.
+    between.lose("shop--0", "read me twice");
+    let read = conn.ask(Request::Query(Query::table("tallies").key([here]).filter(col("note").ne("read me twice"))), 1).await;
+    assert!(between.lost(), "the answer to the read was lost on the way");
+    assert!(read.is_ok(), "{read:?}");
+
+    // A write on one shard: run there, and its answer lost.
+    between.lose("shop--0", "counted once");
+    let unknown = conn.ask(Request::Update(count(here, "counted once")), 1).await.unwrap_err();
+    assert!(between.lost(), "the answer to the write was lost on the way");
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    assert_eq!(counted(here).await?, 1, "the write was run, and once");
+
+    // A write on both: its place in the order is taken, and the answer
+    // that says which is lost. It is finished from the order, once.
+    between.lose("shop--order", "counted across");
+    let both = Batch::new().add(count(here, "counted across")).expect(1).add(count(there, "counted across")).expect(1);
+    let unknown = shop.batch(both).await.unwrap_err();
+    assert!(between.lost(), "the answer of the order was lost on the way");
+    assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
+    let order = Client::connect_url(&direct("shop--order")).await?;
+    for _ in 0..1000 {
+        if order.query(Query::table("entries")).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries")).await?.is_empty(), "the order holds what nobody finishes");
+    assert_eq!((counted(here).await?, counted(there).await?), (2, 1), "the write across shards was run, and once");
+    Ok(())
+}
+
 // R-O22. A transaction across shards that the server which began it could not
 // see to its end stays in the order, and the server that has the order
 // finishes it: on every shard, or on none.

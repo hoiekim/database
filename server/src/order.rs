@@ -371,6 +371,10 @@ impl Peers {
     /// its `answers` answers. A request that the database's server
     /// refused because the database is not there, or that never reached
     /// one, is sent again to wherever the catalog now says it is.
+    ///
+    /// For a request that may be run twice: one that only reads, or
+    /// that leaves things as they are when it has been run already.
+    /// Any other is asked with `ask_once`.
     pub async fn ask(&self, state: &Arc<State>, name: &str, request: &Request, answers: usize) -> DbResult<Vec<Response>> {
         let mut last = None;
         for attempt in 0..ASKS {
@@ -381,12 +385,56 @@ impl Peers {
             match client.answers(request.clone(), answers).await {
                 // Not there: `Unavailable` is said before anything is
                 // run. A connection that broke may have carried the
-                // request: every request sent this way may be run twice.
+                // request, which is then run a second time.
                 Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
                     self.forget(name);
                     last = Some(e);
                 }
                 other => return other,
+            }
+        }
+        Err(last.expect("it was asked at least once"))
+    }
+
+    /// `ask`, for a request that must not be run twice: a write. It is
+    /// sent again where it is known not to have been run, the database
+    /// not being there or no connection to its server being made. Once
+    /// it is on a connection that then breaks, whether it was run is
+    /// not known: that is the answer, as it is a client's whose own
+    /// connection breaks.
+    pub async fn ask_once(&self, state: &Arc<State>, name: &str, request: &Request, answers: usize) -> DbResult<Vec<Response>> {
+        let mut last = None;
+        for attempt in 0..ASKS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            }
+            let client = self.client(state, name).await?;
+            // The connection first: nothing has been sent on one that
+            // could not be had.
+            let mut kept = match client.keep().await {
+                Ok(kept) => kept,
+                Err(e) if matches!(e.code, ErrorCode::Unavailable | ErrorCode::Connection) => {
+                    self.forget(name);
+                    last = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match kept.ask(request.clone(), answers).await {
+                Err(e) if e.code == ErrorCode::Unavailable => {
+                    self.forget(name);
+                    last = Some(e);
+                }
+                Err(e) => {
+                    if e.code == ErrorCode::Connection {
+                        self.forget(name);
+                    }
+                    return Err(e);
+                }
+                Ok(answered) => {
+                    kept.settled();
+                    return Ok(answered);
+                }
             }
         }
         Err(last.expect("it was asked at least once"))
@@ -490,7 +538,9 @@ async fn append(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32,
     items.push(BatchItem { statement: Request::Query(oldest()), expect: None });
     let answers = items.len();
     let cluster = state.cluster.as_ref().expect("a server in a cluster");
-    let answered = cluster.peers.ask(state, &order_name(database), &Request::Batch(items), answers).await?;
+    // Once: sent again after it was run, it would be a second entry,
+    // and the transaction would be run for each.
+    let answered = cluster.peers.ask_once(state, &order_name(database), &Request::Batch(items), answers).await?;
     let first = rows_of(&answered[0])?.rows.first().ok_or_else(|| DbError::new(ErrorCode::Internal, "the order gave an entry no position"))?;
     let (position, time) = (int(first.first())? as u64, int(first.get(1))?);
     let mut entry = Entry { position, time, role: role.to_string(), settled: 0, parts: Vec::new() };
