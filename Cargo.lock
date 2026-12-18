@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "database-bench"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hoie-database",
  "hoie-database-client",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "hoie-database"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hoie-database-client",
  "hoie-database-engine",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "hoie-database-client"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hoie-database-protocol",
  "rustls",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "hoie-database-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "crc32fast",
  "hoie-database-protocol",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "hoie-database-protocol"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde_json",
  "zmij",

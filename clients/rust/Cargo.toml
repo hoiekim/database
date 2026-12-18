@@ -26,7 +26,7 @@ cluster = ["database-protocol/cluster"]
 serde_json = ["database-protocol/serde_json"]
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.8" }
+database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.9" }
 tokio = { workspace = true, features = ["io-util", "sync", "time", "rt"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }

@@ -175,9 +175,9 @@ platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and
 `darwin-x64`.
 
 ```sh
-curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.8/hoie-database-embedded-0.1.8-linux-x64-gnu.tar.gz | tar -xz
-cc -I hoie-database-embedded-0.1.8-linux-x64-gnu/include app.c \
-    hoie-database-embedded-0.1.8-linux-x64-gnu/lib/libhoie_database_embedded.a -lpthread -ldl -lm -lrt -lutil
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.9/hoie-database-embedded-0.1.9-linux-x64-gnu.tar.gz | tar -xz
+cc -I hoie-database-embedded-0.1.9-linux-x64-gnu/include app.c \
+    hoie-database-embedded-0.1.9-linux-x64-gnu/lib/libhoie_database_embedded.a -lpthread -ldl -lm -lrt -lutil
 ```
 
 ## Tests
