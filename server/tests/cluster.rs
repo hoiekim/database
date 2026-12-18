@@ -1083,6 +1083,7 @@ async fn silent_for_a_while(committing: bool) -> DbResult<()> {
         Err(e) => Err(e),
     };
     let handed = Instant::now();
+    let mut silent_one = Some(silent_one);
     loop {
         for answer in [balance(&held, id).await, seen(Client::connect_url(&direct).await).await, seen(Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}/shop--0?connect_timeout=2", ports[silent])).await).await] {
             assert!(!matches!(answer, Ok(100 | 55)), "what the server that was silent has of the part: {answer:?}");
@@ -1094,9 +1095,19 @@ async fn silent_for_a_while(committing: bool) -> DbResult<()> {
         match (here, stops) {
             (false, false) => break,
             (false, true) => panic!("a copy that stopped in the middle of a commit was handed over as it was"),
-            (true, false) => assert!(handed.elapsed() < Duration::from_secs(30), "the copy that was taken over is still on the server that had it"),
+            // Still here a quarter of a minute on. That is as it
+            // should be only if the server found the copy stopped: a
+            // commit of its own making, or a checkpoint, was on its
+            // way to the log when it went silent, which nothing here
+            // can keep from happening. It says so; anything else it
+            // says is a copy it failed to hand over.
+            (true, false) if handed.elapsed() > Duration::from_secs(15) => {
+                let said = silent_one.take().unwrap().stop();
+                assert!(said.contains("it had stopped when it was taken over") || said.contains("in the middle of a commit"), "the copy that was taken over is still on the server that had it, which said:\n{said}");
+                break;
+            }
             (true, true) if handed.elapsed() > Duration::from_secs(3) => break,
-            (true, true) => tokio::time::sleep(Duration::from_millis(20)).await,
+            (true, _) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
     if stops {

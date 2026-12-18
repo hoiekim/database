@@ -1405,30 +1405,35 @@ pub(crate) fn deposed(state: &Arc<State>, name: &str) {
         let Some(cluster) = &state.cluster else { return };
         // A writer may have its turn for a while yet: tried again. Not
         // one that was committing, whose commit is not made and stops
-        // the database: that is handed over as a stopped one is, by
-        // the server when it next starts.
-        let mut why = String::new();
+        // the database, nor a checkpoint that was on its way to the
+        // log: such a copy is handed over as a stopped one is, by the
+        // server when it next starts. Why it was not handed over says
+        // which: stopped before anything was tried here, or by what.
+        let (mut why, mut tried) = (String::new(), false);
         for _ in 0..20 {
             let turn = cluster.turn(&name).await;
             let (work, named) = (state.clone(), name.clone());
             let handed = blocking(move || match work.engine.database(&named) {
-                Ok(db) if db.has_failed() => Ok(Some("it stopped in the middle of a commit".to_string())),
-                Ok(_) => let_go(&work, &named, false, false).map(|()| None),
-                Err(_) => Ok(None),
+                Ok(db) if db.has_failed() => Ok(false),
+                Ok(_) => let_go(&work, &named, false, false).map(|()| true),
+                Err(_) => Ok(true),
             })
             .await;
             drop(turn);
             match handed {
-                Ok(Ok(None)) => {
+                Ok(Ok(true)) => {
                     cluster.deposed.lock().unwrap().remove(&name);
                     eprintln!("database: cluster: what this server had of {name:?} is in the archive, with every commit it made");
                     return;
                 }
-                Ok(Ok(Some(stopped))) => {
-                    why = stopped;
+                Ok(Ok(false)) => {
+                    why = match tried {
+                        false => "it had stopped when it was taken over, in the middle of a commit or of a checkpoint".to_string(),
+                        true => format!("it stopped as it was being handed over: {why}"),
+                    };
                     break;
                 }
-                Ok(Err(e)) | Err(e) => why = e.message,
+                Ok(Err(e)) | Err(e) => (why, tried) = (e.message, true),
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
