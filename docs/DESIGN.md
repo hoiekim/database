@@ -1769,28 +1769,103 @@ server that had fewest when the first was.
 
 **A sharded database is databases, and a record that names them.**
 `SCALING.md` splits a database over several servers into shards, each a
-database with one writer. The first of it built is the shape: a record
-in the catalog for the sharded database, with no files and no server of
-its own, holding its shard map (how many low bits of a key's hash each
-shard holds, and a version); and for each shard, and for the order its
-transactions across shards will go through, a database of the cluster
-under a name no client can give (`<name>--<n>`, `<name>--order`: two
-dashes, which `check_database_name` refuses and `check_stored_name`
-lets the engine keep in a cluster build). So a shard is placed, woken,
-let go, archived and moved as any database is, with no code of its own
-for any of it. The record is made first, so that of two servers asked
-for the same name one makes it, and a part that cannot be made undoes
-the rest. Nothing yet answers for the sharded database as a whole: a
-greeting for its name is refused, and the router gives it to no server.
+database with one writer. In the catalog it is a record with no files
+and no server of its own, holding how many low bits of a key's hash
+each shard holds and the version of its shard map; and for each shard,
+and for the order its transactions across shards go through, a
+database of the cluster under a name no client can give (`<name>--<n>`,
+`<name>--order`: two dashes, which `check_database_name` refuses and
+`check_stored_name` lets the engine keep in a cluster build). So a
+shard is placed, woken, let go, archived and moved as any database is,
+with no code of its own for any of it. The record is made first, so
+that of two servers asked for the same name one makes it, and a part
+that cannot be made undoes the rest. What answers for the database is
+"A sharded database", below.
 
 **What is not there.** A second copy of a database in use, and so any
 takeover that loses nothing: that is replication, and with it a
 cluster could let a dead server's databases go to another at once.
 Pages read from the archive as they are needed, which would make
-waking a large database cheap. Load-aware placement. Tables split by
-key over a sharded database's shards, and transactions across them.
-`SCALING.md` proposes all of these, for a cluster that holds more than
-one server can; of them, only the sharded database's shape is built.
+waking a large database cheap. Load-aware placement. `SCALING.md`
+proposes all of these, for a cluster that holds more than one server
+can.
+
+## A sharded database (`server/src/order.rs`, `session/across.rs`, `session/shard.rs`, `engine/src/aside.rs`)
+
+All of it is behind the `cluster` feature, in the protocol, the engine,
+the server and the Rust client: a build without it has none of this
+code. `SCALING.md` gives the reasons; this is what is built.
+
+**Which shard a row is in** is the hash of its shard key, the leading
+columns of its primary key, as their values are written on the wire
+(`protocol/src/shard.rs`, and `PROTOCOL.md` for the function). The
+server, the shards and the clients work it out alike. Each shard's
+catalog keeps its number, how many bits of a hash are its own, the
+version of the map and, for each table, the columns of its shard key
+(`aside::Shard`, stored with the catalog in a form of its own, so a
+database that is no shard is stored as it always was). A shard refuses
+a row whose key is another's (`WrongShard`), which is how a client or a
+server with an old map finds out.
+
+**Any server answers for the database** (`session/across.rs`). A
+connection that greets with its name is held by a server that has none
+of its files. It reads the map from the shards, and sends each
+statement to the shard it is for, as the connection's role
+(`Shard::As`); a query that names no shard to all of them, and puts the
+rows together. A transaction of the connection is begun on each shard
+it comes to, over a connection the server keeps to that shard. A client
+that knows the shards (the Rust client) does the same itself and saves
+the hop.
+
+**A write on several shards is an entry of the order**
+(`server/src/order.rs`). The order is a database like any other,
+`<name>--order`, with a table of entries numbered by `auto_increment`:
+appending one is a commit to it, and its number is the entry's
+**position**. Whoever appended it carries each shard its part
+(`Shard::Run`). A shard runs its part in its turn, once: what the part
+would write is kept in a record of the shard's log (the vote) and
+undone, the rows it read and wrote are **set aside**, and the shard
+answers yes or no. With every answer in, the outcome is told to each
+shard (`Shard::Decide`), which then writes what it kept, or drops it,
+in another turn. No shard waits for another while it holds its turn,
+and no shard asks another anything. A shard runs the entries that
+touch it in the order of their positions: each part names the entry
+before it for that shard, and a shard that has not run that one says
+so and is brought it first.
+
+**What is set aside** (`engine/src/aside.rs`) is spans of keys: the
+rows a part wrote, and the ranges it read. Until the outcome, readers
+see those rows as they were. A write that would change one, or put a
+row into a range that was read, is refused inside the engine
+(`Error::Aside`) and waits outside the turn for that entry's outcome,
+then runs again. An optimistic transaction of the shard's own is run
+again in its turn at commit, as always, and waits the same way where
+that run meets a row set aside; a writer that keeps the turn across
+requests (an exclusive transaction) takes it only once nothing is set
+aside, and no further entry is voted on while it waits.
+
+**An optimistic transaction across shards** begins on each shard with
+one clock. At commit each shard **seals** its part: ends it without
+committing, and keeps its requests under a ticket. The entry appended
+to the order names the tickets, and each shard runs its requests again
+at the entry's place, where each must answer as it did (the digests an
+optimistic transaction is always held to). So it commits on every shard
+it touched as of one place in the order, or on none.
+
+**An entry nobody finishes** is finished by the server that has the
+order: it looks at the order's oldest entries now and then, and carries
+any that is older than ten seconds to its shards as its author would
+have. An entry is removed from the order once every shard has its
+outcome; a shard keeps the outcomes it knows until it is told that
+every entry up to a position is settled everywhere.
+
+**What a shard's tables may not be** is checked by the shard, at the
+entry that makes or changes them (`Tx::check_shard_tables`): volatile,
+unique on columns that do not begin with the shard key, pointing by a
+foreign key at rows that may be in another shard. An `auto_increment`
+column of a split table is dealt in strides, each shard its own
+numbers, so that they are unique across the database with no shard
+asking another.
 
 ## What servers share, in an object store (`server/src/objects.rs`)
 

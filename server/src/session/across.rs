@@ -21,21 +21,25 @@ use crate::order::{self, Outcome, Part, RoleChange, Step};
 use crate::shards::{sharded, Sharded};
 
 /// How the answers of several shards to one statement become one.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Merge {
     /// Each shard did the same to the same rows: any one's answer.
     Same,
-    /// Each shard has rows of its own: theirs together.
+    /// Each shard wrote rows of its own: theirs together.
     Together,
+    /// Each shard read rows of its own for this query, asked of it as
+    /// `asked_of_each` makes it: theirs, as the query orders and cuts
+    /// them.
+    Read(Box<Query>),
 }
 
-fn merged(answers: Vec<Vec<Response>>, merge: Merge) -> DbResult<Vec<Response>> {
+fn merged(answers: Vec<Vec<Response>>, merge: &Merge) -> DbResult<Vec<Response>> {
     let mut sets = answers.into_iter().flatten().map(|response| match response {
         Response::Rows { set, .. } => Ok(set),
         other => Err(DbError::new(ErrorCode::Internal, format!("a shard answered {other:?} where rows were expected"))),
     });
     let mut all = sets.next().ok_or_else(|| DbError::new(ErrorCode::Internal, "no shard answered a statement"))??;
-    if merge == Merge::Together {
+    if *merge != Merge::Same {
         for set in sets {
             let set = set?;
             all.rows.extend(set.rows);
@@ -46,7 +50,55 @@ fn merged(answers: Vec<Vec<Response>>, merge: Merge) -> DbResult<Vec<Response>> 
             };
         }
     }
+    if let Merge::Read(q) = merge {
+        put_in_order(q, &mut all);
+    }
     Ok(rows(all))
+}
+
+/// A query for several shards as each of them is asked it: its first
+/// rows, as many as could be asked for of all, with what they are
+/// ordered by after their columns.
+fn asked_of_each(known: &Sharded, q: &Query) -> DbResult<Query> {
+    if q.is_aggregate() {
+        return Err(DbError::invalid("a query that counts or groups over several shards is not answered yet: give the shard key, or ask each shard"));
+    }
+    let mut each = q.clone();
+    each.offset = 0;
+    each.limit = q.limit.map(|limit| limit.saturating_add(q.offset));
+    if !q.order_by.is_empty() {
+        if each.select.is_empty() && !q.joins.is_empty() {
+            return Err(DbError::invalid("a join over several shards that is ordered names the columns it selects: the rows of all the shards are put in order by them"));
+        }
+        if each.select.is_empty() {
+            let table = known.tables.iter().find(|table| table.name == q.table).ok_or_else(|| DbError::not_found(format!("no table {:?}", q.table)))?;
+            each.select = table.columns.iter().map(|column| Select { name: column.name.clone(), expr: database_protocol::expr::col(&column.name) }).collect();
+        }
+        each.select.extend(q.order_by.iter().enumerate().map(|(n, order)| Select { name: format!("order by {n}"), expr: order.expr.clone() }));
+    }
+    Ok(each)
+}
+
+/// The rows every shard gave for `asked_of_each(q)`, made the answer
+/// to `q`: in its order, each once if it asks so, and its rows alone.
+fn put_in_order(q: &Query, all: &mut RowSet) {
+    let keys = q.order_by.len();
+    if keys > 0 {
+        let at = all.columns.len() - keys;
+        all.rows.sort_by(|a, b| database_engine::exec::order_cmp(&a[at..], &b[at..], &q.order_by));
+        all.columns.truncate(at);
+        all.rows.iter_mut().for_each(|row| row.truncate(at));
+    }
+    if q.distinct {
+        let mut seen = std::collections::HashSet::new();
+        all.rows.retain(|row| seen.insert(database_engine::exec::row_key(row)));
+    }
+    let from = (q.offset as usize).min(all.rows.len());
+    all.rows.drain(..from);
+    if let Some(limit) = q.limit {
+        all.rows.truncate(limit as usize);
+    }
+    all.affected = all.rows.len() as u64;
 }
 
 /// A transaction across shards, placed: each shard's part, and how the
@@ -240,7 +292,7 @@ impl Session {
         // A write on several shards: one entry of the order.
         let (parts, merges) = Self::parts(&known, vec![(statement, None)])?;
         match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
-            Outcome::Committed(answers) => merged(answers.into_iter().flatten().collect(), merges[0]),
+            Outcome::Committed(answers) => merged(answers.into_iter().flatten().collect(), &merges[0]),
             Outcome::Refused(e) => Err(e),
         }
     }
@@ -289,10 +341,17 @@ impl Session {
             // each the rows that shard has.
             let reference = matches!(inner, Request::Insert(_) | Request::Update(_) | Request::Delete(_)) && own == Route::Every && Self::written_table(inner).is_some_and(|table| known.map.tables.get(table).is_some_and(|split| split.key.is_empty()));
             let summed = !reference && shards.len() > 1 && expect.is_some();
+            // A query for several shards is asked of each for what the
+            // whole needs of it, and its rows are put in order after.
+            let (statement, merge) = match inner {
+                Request::Query(q) if shards.len() > 1 => (with_statement(&statement, Request::Query(asked_of_each(known, q)?)), Merge::Read(Box::new(q.clone()))),
+                _ if reference || shards.len() == 1 => (statement, Merge::Same),
+                _ => (statement, Merge::Together),
+            };
             for shard in &shards {
                 steps.entry(*shard).or_default().push(Step { n, statement: statement.clone(), expect, summed, seeded: reference });
             }
-            merges.push(if reference || shards.len() == 1 { Merge::Same } else { Merge::Together });
+            merges.push(merge);
         }
         let first = steps.keys().next().copied().unwrap_or(0);
         steps.entry(first).or_default().extend(anywhere);
@@ -361,7 +420,7 @@ impl Session {
         }
         let mut responses = Vec::with_capacity(count);
         for (answers, merge) in by_statement.into_iter().zip(merges) {
-            responses.extend(merged(answers, merge)?);
+            responses.extend(merged(answers, &merge)?);
         }
         Ok(responses)
     }
@@ -369,25 +428,7 @@ impl Session {
     /// A query that names no one shard: each shard answers for the rows
     /// it has, and the answers are put together.
     async fn fan_out(&self, known: &Sharded, route: &Route, q: &Query, params: &[Value]) -> DbResult<Vec<Response>> {
-        if q.is_aggregate() {
-            return Err(DbError::invalid("a query that counts or groups over several shards is not answered yet: give the shard key, or ask each shard"));
-        }
-        // Each shard gives its first rows, as many as could be asked
-        // for, with what they are ordered by; the order is then made
-        // over all of them, and the rows asked for are taken.
-        let mut each = q.clone();
-        each.offset = 0;
-        each.limit = q.limit.map(|limit| limit.saturating_add(q.offset));
-        if !q.order_by.is_empty() {
-            if each.select.is_empty() && !q.joins.is_empty() {
-                return Err(DbError::invalid("a join over several shards that is ordered names the columns it selects: the rows of all the shards are put in order by them"));
-            }
-            if each.select.is_empty() {
-                let table = known.tables.iter().find(|table| table.name == q.table).ok_or_else(|| DbError::not_found(format!("no table {:?}", q.table)))?;
-                each.select = table.columns.iter().map(|column| Select { name: column.name.clone(), expr: database_protocol::expr::col(&column.name) }).collect();
-            }
-            each.select.extend(q.order_by.iter().enumerate().map(|(n, order)| Select { name: format!("order by {n}"), expr: order.expr.clone() }));
-        }
+        let each = asked_of_each(known, q)?;
         let each = if params.is_empty() { Request::Query(each) } else { Request::Prepared { id: 0, statement: Some(Arc::new(Request::Query(each))), params: params.to_vec() } };
         let mut asked = tokio::task::JoinSet::new();
         for shard in Self::shards_of(known, route) {
@@ -420,23 +461,7 @@ impl Session {
             }
         }
         let mut all = all.ok_or_else(|| DbError::new(ErrorCode::Internal, "a sharded database of no shards"))?;
-        let keys = q.order_by.len();
-        if keys > 0 {
-            let at = all.columns.len() - keys;
-            all.rows.sort_by(|a, b| database_engine::exec::order_cmp(&a[at..], &b[at..], &q.order_by));
-            all.columns.truncate(at);
-            all.rows.iter_mut().for_each(|row| row.truncate(at));
-        }
-        if q.distinct {
-            let mut seen = std::collections::HashSet::new();
-            all.rows.retain(|row| seen.insert(database_engine::exec::row_key(row)));
-        }
-        let from = (q.offset as usize).min(all.rows.len());
-        all.rows.drain(..from);
-        if let Some(limit) = q.limit {
-            all.rows.truncate(limit as usize);
-        }
-        all.affected = all.rows.len() as u64;
+        put_in_order(q, &mut all);
         Ok(rows(all))
     }
 

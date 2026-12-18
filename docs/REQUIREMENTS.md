@@ -32,12 +32,12 @@ auto-incrementing ids, triggers and stored functions (each is an
 expression the application can build, see R-Q20 and R-Q17), views,
 replication, parallel commits (optimistic transactions run beside one
 another and commit one at a time), explicit isolation levels, cursors,
-`COPY`. And a database spread over several servers: in a cluster
-(R-O16) each database is on one server, whole, and no query or
-transaction spans two. A cluster holds more databases than one server
-and lets them come and go; it does not keep a database available when
-the server that has it is killed, which would take the replication
-that is left out.
+`COPY`. A query or a transaction over two databases: a database that
+outgrows one server is split into shards and stays one database
+(R-O21), and nothing spans two of those. A cluster holds more than one
+server can and lets databases come and go; it does not keep a database
+available when the server that has it is killed, which would take the
+replication that is left out.
 
 ## A. Values
 
@@ -160,6 +160,8 @@ that is left out.
 | R-O18 | A database is on a server when it is asked for: the first connection to one that no server has waits while one restores it, and is served; a connection without its password wakes nothing. Servers are added and taken away while applications run: one that stops hands over all it has, clients carry on by themselves, and no acknowledged commit is lost on the way | The server given a database has it back when its greeting arrives, after checking the password against the catalog: from the file it kept, if no server has had the database since, and else from the archive; a server that stops lets go of everything; a client lets go of a connection that was answered `Unavailable` |
 | R-O19 | A server that is killed loses nothing it acknowledged and has its databases when it is back; meanwhile no other server takes them, since their last commits are on its disk alone. An administrator can give them to another server, knowingly, as the archive has them; what the first server had is then kept whole beside, and never served as the database | A record names its server until that server or `attach --force` says otherwise; a server that starts hands to the archive, as a history of its own, any copy the catalog gives to another |
 | R-O20 | What a cluster's servers share need not be a file system: kept in an object store, the archive restores what it restores from a directory, and no two servers are given one database, also when the store is busy, loses an answer after doing what was asked, or cannot keep the one promise the catalog needs, in which case no server starts on it | The `objects` feature: `DATABASE_ARCHIVE` and `DATABASE_CLUSTER` as `s3://<bucket>/<prefix>`. A file of the archive is an upload completed under its name; a record of the catalog is a write made only if its key is free, which the store is seen to refuse before it is trusted |
+| R-O21 | One database larger and busier than one server holds: its tables are split by a key over several servers, each part with a writer of its own, and it is one database to its applications, at one address, with any client as it is. A table says the key it is split by, or that every part has it whole; a statement that names the key runs on one part, and one that names none is answered by all of them | A sharded database (`database create --shards`): shards that are databases of the cluster, a shard key that is the first columns of the primary key, reference tables, and every server answering for the whole |
+| R-O22 | A write or a transaction that touches several parts of such a database happens on all of them or on none, whatever server dies when, and transactions across them are serializable: each sees the others' effects as if they had run one after another. One that its server did not see to its end is finished with nobody acting, and holds up only the rows it touched meanwhile | The order: a database of the cluster that such writes are appended to, run by each shard at its place, each shard's vote on disk before the outcome is decided; an optimistic transaction sealed on each shard and run again at one place in the order |
 
 ## G. Access
 

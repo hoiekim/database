@@ -1,10 +1,10 @@
 # A cluster for big data: the design
 
-**Status: phase 0 built; the rest proposed.** Beyond the benchmark of
-phase 0, nothing in this document describes what the code does today:
-`DESIGN.md` and `OPERATIONS.md` do. Each phase below is built in pull
-requests of its own, measured, and brings those documents up to date
-as it lands ("What changes in the other documents").
+**Status: phases 0 to 2 built; the rest proposed.** What is built is
+said under "Phases", phase by phase, with what it measured, and is
+described as the code has it in `DESIGN.md` ("A sharded database"),
+`OPERATIONS.md` and `PROTOCOL.md`. Sections 3, 4, 6 and 7 describe
+what is not built yet.
 
 ## Goals
 
@@ -302,14 +302,18 @@ which version of the map it has. The client reads the map again and
 sends the request again. A request refused this way was not carried
 out.
 
-**What each of the three clients learns** is the hash, the map, to read
-the map again when refused, and to carry a transaction that touches
-several shards: its time, from the first shard it touches to each of the
-others (section 5), and each shard's ticket for its sealed part to a
-coordinator at commit. Fan-out, merging and ordering are done by the server, so they
-are written once and not three times. A client that knows none of this
-still has the whole database: it sends everything to a coordinator,
-which sends each statement on, at the price of that hop.
+**What a client learns** is the hash, the map, to read the map again
+when refused, and to carry a transaction that touches several shards:
+its time, from the first shard it touches to each of the others
+(section 5), and each shard's ticket for its sealed part to a
+coordinator at commit. Fan-out, merging and ordering are done by the
+server, so they are written once and not in every client. A client that
+knows none of this still has the whole database: it sends everything
+to a coordinator, which sends each statement on and carries the
+client's transactions as a client would, on connections of its own to
+the shards, at the price of that hop. The Rust client learns it; the
+clients in the other seven languages do not yet, and work through a
+coordinator.
 
 ### 3. Pages in the object store
 
@@ -932,12 +936,12 @@ without those after it.
 | Phase | Builds | Done when |
 |---|---|---|
 | 0 | **Measuring where it stands.** TPC-C and YCSB targets in `bench/`, run against CockroachDB and TiDB on three servers, with today's cluster holding each database whole | The figures are in `PERFORMANCE.md` |
-| 1 | **Shards** (sections 1 and 2): sharded databases, the shard map, routing in the Rust client, fan-out of reads, and the order for batches: batches across shards, writes that do not name their shard, reference tables, and changes of schema and roles | G2 met, G8 in the Rust client, G9 holds |
+| 1 | **Shards** (sections 1 and 2): sharded databases, the shard map, routing in the Rust client, fan-out of reads, and the order for batches: batches across shards, writes that do not name their shard, reference tables, and changes of schema and roles | G2 met, G8 in the Rust client and through a coordinator in the others, G9 holds |
 | 2 | **Transactions** (section 5): optimistic transactions across shards, and reads at one moment | TPC-C runs and its consistency conditions hold; G3 measured at one copy |
 | 3 | **Pages in the object store** (section 3): layers, the data file as a cache, cheap moves and reading shards that sleep | G1 met |
 | 4 | **Copies** (section 4): the replicated log and failover | G4 met; G3 and G5 measured at three copies |
 | 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, compressed pages | G6 met; G5's disk |
-| 6 | **Placement and growth** (section 7) and the TypeScript and Python clients | G7 met; G8 in all three clients |
+| 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8's cost of a read on one shard in every client |
 
 **Phase 0, as built.** `bench --tpcc` runs TPC-C at its standard mix
 and checks its twelve consistency conditions after the run; `bench
@@ -948,6 +952,26 @@ machine, are in `PERFORMANCE.md` ("TPC-C and YCSB, one node each").
 What is left is the run the table names: three servers against
 CockroachDB and TiDB. TiDB speaks MySQL's protocol, for which the
 benchmark has no client; one is added with that run.
+
+**Phases 1 and 2, as built.** A sharded database is made by `database
+create --shards`, its tables by `create_sharded_table` and
+`create_reference_table`, and it answers as one database through every
+server and every client (`DESIGN.md`, "A sharded database";
+`PROTOCOL.md`, "A sharded database"). What differs from the first
+writing of this design is said where it differs, in sections 1, 2 and
+5: the order is a database of the cluster and not a log of its own;
+whoever brings an entry gathers the votes and tells the outcome, so no
+shard asks another; a shard runs its part once, keeps what it would
+write with its vote, and sets the rows aside rather than hold its
+turn; a transaction's part stays sealed on its shard and travels as a
+ticket. Queries sent as one batch read every shard they touch at one
+place in the order, as any batch across shards runs: each shard votes
+on what it read, which section 5 hoped to spare a query (a snapshot at
+the entry's place, with no turn and no vote) and which is not built. A
+reading transaction reads each shard as of when it came to it. Left
+for later phases: counting and grouping over several shards in one
+query (phase 5), and routing in the clients other than the Rust one
+(phase 6).
 
 What the first figures say for the phases after:
 

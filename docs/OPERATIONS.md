@@ -478,28 +478,71 @@ one is moved off a busy server by hand.
 
 ### A sharded database
 
-`SCALING.md` designs a database split over several servers, and its
-first part is built: a database can be made of shards.
+A database larger or busier than one server holds is made of shards
+(`SCALING.md`): its tables are split by a key over several databases
+of the cluster, each with a writer of its own, on whichever servers
+have them.
 
 ```sh
 database create --shards 4 shop   # shop--0 to shop--3, and shop--order
 ```
 
 The number is a power of two, from 1 to 1024. Each shard, and the order
-its transactions across shards are to go through, is a database of the
-cluster under a name no client can give, `<name>--<n>` and
-`<name>--order`, with the database's password; all are made on the
-server asked, and from there each goes and comes as any database does
-(`detach` moves one). `database where` shows the sharded database with
-its count of shards and the version of its shard map, and each part
-where it is; `database list` shows the sharded database once. `database
-drop shop` drops every part, each where it is: one that another server
-has is refused as for any database, and the drop is asked again there.
+its transactions across shards go through, is a database of the cluster
+under a name no client can give, `<name>--<n>` and `<name>--order`,
+with the database's password. Each is given to a server when it is
+first asked for, by the rule that places any database, so the shards
+are spread over the servers; from there each goes and comes as any
+database does (`detach` moves one). `database where` shows the sharded
+database with its count of shards and the version of its shard map, and
+each part where it is; `database list` shows the sharded database once.
+`database drop shop` drops every part and `database password shop`
+gives each the password, wherever they are.
 
-What is not built yet: a table split by key over the shards, and
-anything that answers for the database as a whole. A connection to
-`shop` itself is refused, naming its first shard; a client reaches each
-shard by its own name, as a database.
+An application connects to `shop` through the router, as to any
+database, and makes its tables saying how each is split
+(`CLIENT.md`, "A sharded database"). Every server answers for it: the
+router spreads its connections over them, and a server sends each
+statement on to the shard it is for. A client that knows the shards
+connects to them itself, by the names above, through the same router.
+
+- **A write on several shards goes through the order.** The server
+  that was asked appends it to `shop--order`, carries it to each shard
+  it touches, and tells each the outcome once all have answered. If
+  that server dies on the way, the server that has the order finishes
+  what is left in it: ten seconds after it was appended, on every shard
+  or on none. While one waits for its outcome, the rows it read or
+  wrote on a shard are set aside: reads see them as they were, and a
+  write to one of them waits for the outcome, up to the time a writer
+  waits for its turn, and is then refused with `LockTimeout`.
+- **`database stats`** has a line for each shard the server has, before
+  what it says of the shard as a database: `shard 2 of shop--2: version
+  3 of the map, the order run to 5120, 0 transactions across shards
+  waiting for their outcome`. A count that stays above zero while
+  nothing is written is a shard, or the order, that cannot be reached.
+- **What it keeps in memory.** A transaction across shards that a
+  client has sealed and not yet committed is kept by its shard's
+  server for a minute, 64 MiB of them at most; past either, the commit
+  is answered `Conflict` and run again. A transaction waiting for its
+  outcome keeps what it would write in the shard's log and in memory
+  until then.
+- **When a server dies**, its shards wait for it as any database does
+  ("When a server dies"). A transaction across shards that touches one
+  of them waits too, and so do writes to the rows it set aside on the
+  other shards; everything else on the other shards goes on.
+- **One release.** The servers of a cluster that has a sharded
+  database run the same release: what they ask one another about a
+  transaction across shards (`PROTOCOL.md`, "Between the servers of a
+  cluster") is read only by servers and is not held to older ones.
+  Upgrade them together, or detach the sharded databases' parts first.
+- **Backup.** Each part is dumped, archived and restored as a database
+  (`database dump shop--0`). Parts restored to a moment one by one are
+  not promised to agree on a transaction that was across them at that
+  moment: restoring a sharded database as a whole is not built.
+
+What is not built yet: counting and grouping over several shards in
+one query; a second copy of each commit on another server; shards that
+move by themselves as servers come and go, or split as they grow.
 
 ### What an application sees
 

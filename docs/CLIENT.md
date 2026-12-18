@@ -1085,7 +1085,8 @@ db.create_reference_table(items).await?;                // copied whole into eve
 - **Writes on several shards happen on all of them or on none**: an
   update or delete that names no shard key, an insert whose rows fall
   in several shards, a batch, and every write to a reference table. A
-  batch's `expect` counts the rows of all shards together.
+  batch's `expect` counts the rows of all shards together, and the
+  queries of one batch read every shard as of one moment.
 - **Transactions are the same requests.** `transaction` may read and
   write on several shards, and commits on all of them or on none, with
   a `Conflict` to run it again if what it read on any of them has

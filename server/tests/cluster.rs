@@ -1,7 +1,8 @@
 //! A cluster: several servers that share an archive and a catalog, and
 //! a router in front of them. A database is on one server at a time or
 //! on none, comes to a server when a connection asks for it, and leaves
-//! when nobody uses it. R-O16 to R-O19.
+//! when nobody uses it. R-O16 to R-O19. And a database split over them
+//! into shards, with transactions across all of it: R-O21 and R-O22.
 //!
 //! Real servers, a real router, and a directory they share.
 //!
@@ -842,7 +843,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     Ok(())
 }
 
-// A sharded database (docs/SCALING.md, section 1): its shards and its
+// R-O21. A sharded database (docs/SCALING.md, section 1): its shards and its
 // order are databases of the cluster under names no client can give, and
 // it is made, listed and dropped as one.
 #[tokio::test(flavor = "multi_thread")]
@@ -937,7 +938,7 @@ async fn customers_by_shard(router: &Router, shards: u32) -> DbResult<Vec<BTreeS
     Ok(held)
 }
 
-// A sharded database answers as one database does: its tables are made
+// R-O21. A sharded database answers as one database does: its tables are made
 // on every shard, a row is in the shard its key says, a statement that
 // names a key runs there, one that names none runs on every shard, and
 // a write over several shards is made on all of them or on none.
@@ -999,6 +1000,13 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     let first = |column: &str| Expr::Column(Some("a".into()), column.into());
     let twice = shop.query(Query::table("orders").alias("a").filter(first("n").eq(1)).join(Query::table("orders").alias("o").key([first("customer"), val(2)])).select("customer", first("customer"))).await?;
     assert_eq!(twice.len(), 20, "each first order beside the same customer's second");
+    // Queries in one batch read every shard at one place in the order:
+    // each is ordered and cut over all the shards, as when sent alone.
+    let read = shop.batch(Batch::new().add(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).add(Query::table("orders").filter(col("n").eq(1)).columns(["customer"])).add(Query::table("items").order_by(col("id")))).await?;
+    assert_eq!(column::<i64>(&read[0], "customer"), [39, 38, 37]);
+    assert_eq!((read[0].columns().len(), read[1].len(), column::<i64>(&read[2], "price")), (1, 20, vec![5, 7]));
+    let counted = shop.batch(Batch::new().add(Query::table("orders").select("n", count())).add(Query::table("orders").key([7, 1]))).await.unwrap_err();
+    assert!(counted.message.contains("counts or groups"), "{counted}");
     let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
     for refused in [shop.query(Query::table("orders").filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
         let refused = refused.unwrap_err();
@@ -1091,7 +1099,7 @@ async fn waiting_on(shard: &Client) -> DbResult<u64> {
     Ok(before.rsplit(' ').next().unwrap().parse().unwrap_or_else(|_| panic!("{said}")))
 }
 
-// While a transaction across shards waits for a shard's vote, the rows
+// R-O22. While a transaction across shards waits for a shard's vote, the rows
 // it touched on the shards that have voted are set aside: a write of
 // such a shard's own to one of them waits for the outcome and is made
 // after it, and a write to any other row is made at once.
@@ -1148,7 +1156,7 @@ async fn a_write_waits_for_the_row_a_transaction_across_shards_has_set_aside_and
     Ok(())
 }
 
-// A transaction of one shard waits as a lone write does: an optimistic
+// R-O22. A transaction of one shard waits as a lone write does: an optimistic
 // one that would write a row set aside is run again after the outcome,
 // and one that takes the shard for itself begins once no transaction
 // across shards holds rows of it. Neither is told to try again.
@@ -1217,7 +1225,7 @@ async fn a_transaction_of_one_shard_waits_for_the_transactions_across_shards_tha
     Ok(())
 }
 
-// A transaction across shards that the server which began it could not
+// R-O22. A transaction across shards that the server which began it could not
 // see to its end stays in the order, and the server that has the order
 // finishes it: on every shard, or on none.
 #[tokio::test(flavor = "multi_thread")]
@@ -1268,7 +1276,7 @@ fn accounts() -> TableDef {
     TableDef::new("accounts").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("balance", Type::Int)).primary_key(["id"])
 }
 
-// Money moved between accounts in different shards, by many at once, is
+// R-O22. Money moved between accounts in different shards, by many at once, is
 // neither lost nor made: every transfer takes effect on both shards or
 // on neither, whatever else is in flight on them.
 #[tokio::test(flavor = "multi_thread")]
@@ -1329,7 +1337,7 @@ async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
     Ok(column::<i64>(&db.query(Query::table("accounts").key([id])).await?, "balance")[0])
 }
 
-// An optimistic transaction of a sharded database begins on each shard
+// R-O22. An optimistic transaction of a sharded database begins on each shard
 // its statements come to, reads one clock on all of them, and commits
 // on all of them or on none: what it read on any shard must still be so
 // at the one place in the order where it commits.
@@ -1415,7 +1423,7 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     Ok(())
 }
 
-// A client that knows nothing of shards has transactions on a sharded
+// R-O21, R-O22. A client that knows nothing of shards has transactions on a sharded
 // database all the same: the server it is connected to begins them on
 // each shard its statements come to, and commits them on all or none.
 // Asked here as such a client asks, a request at a time on one
@@ -1527,7 +1535,7 @@ async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any
     Ok(())
 }
 
-// Many clients each read two accounts in different shards and write
+// R-O22. Many clients each read two accounts in different shards and write
 // both by what they read: every such transaction that commits saw both
 // as they were at its commit, so no money is lost or made.
 #[tokio::test(flavor = "multi_thread")]
