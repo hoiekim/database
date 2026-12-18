@@ -479,13 +479,20 @@ one of the two through.
 
 **The old primary**, alive but cut off, cannot answer another commit.
 When it reaches a copy again it learns of the later term, reads the
-catalog, and stops serving the shard. What it holds of the old history
-beyond what the new primary took was never answered, or seen by a
-reader. It hands its files to the archive under the old history when
-it next starts, and becomes a follower of the new one. It removes
-nothing from the old history in the object store once the shard is
-another's: the new history reads the old one's pages as of the moment
-it began, until it has a base of its own (section 3).
+catalog, and stops serving the shard: from then it answers nobody from
+what it has, on a connection it had or on a new one, whoever asks.
+Until then a read it answers is of the shard as it was when it was cut
+off, since nothing here expires with time ("Leases for failover",
+under what was rejected). What it holds of the old history beyond what
+the new primary took was never answered, or seen by a reader. It hands
+its files to the archive under the old history at once, and becomes a
+follower of the new one. If it was in the middle of a commit, that
+commit is not made and the shard has stopped there, as after a disk
+error: its files are handed over when the server next starts, and
+nobody is answered from them meanwhile. It removes nothing from the
+old history in the object store once the shard is another's: the new
+history reads the old one's pages as of the moment it began, until it
+has a base of its own (section 3).
 
 **A primary that starts again** after a stop may hold, at the end of
 its log, a commit that no follower has and nobody was answered for.

@@ -629,6 +629,12 @@ impl Process {
         self.child.wait().unwrap();
     }
 
+    /// Holds it still (`STOP`), or lets it go on (`CONT`): a server
+    /// that is not dead, and for a while does nothing.
+    fn signal(&self, signal: &str) {
+        Command::new("kill").args([format!("-{signal}"), self.child.id().to_string()]).status().unwrap();
+    }
+
     /// Where what it logs is written, for whoever looks into a test.
     fn log_of(port: u16) -> Stdio {
         match std::env::var_os("CLUSTER_SERVER_LOGS") {
@@ -951,6 +957,146 @@ async fn a_database_is_taken_up_by_another_server_without_being_copied() -> DbRe
 async fn the_parts_of_a_killed_server_are_taken_over_with_every_answered_commit() -> DbResult<()> {
     let took = takeovers(1, 0, 2).await?;
     assert!(took.iter().all(|back| *back < Duration::from_secs(10)), "{took:?}");
+    Ok(())
+}
+
+// R-O24. A server that was not dead, only silent for a while, finds a
+// part of a sharded database taken over when it goes on. It answers
+// nobody from the copy it has, which is what the part was when it was
+// taken: not a connection it had, not a new one, not another server.
+// It hands the copy to the archive and has it no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_was_only_silent_serves_nothing_of_what_was_taken_over() -> DbResult<()> {
+    silent_for_a_while(false).await
+}
+
+// R-O24. The same of a server that went silent in the middle of a
+// commit, which waited for the servers that keep the part's log. The
+// commit is not made, and its client is told so. The copy is one that
+// stopped, which the server hands over when it next starts: until
+// then it has the copy, and answers nobody from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_silent_in_the_middle_of_a_commit_serves_nothing_of_what_was_taken_over() -> DbResult<()> {
+    silent_for_a_while(true).await
+}
+
+async fn silent_for_a_while(committing: bool) -> DbResult<()> {
+    use std::time::Instant;
+    let shared = Shared::new();
+    let dirs = [TempDir::new(), TempDir::new(), TempDir::new()];
+    let ports = [free_port(), free_port(), free_port()];
+    let mut servers = Vec::new();
+    for n in 0..3 {
+        servers.push(Some(Process::start(&shared, dirs[n].path(), ports[n]).await));
+    }
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop"))).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let id = customer_in(0, 2);
+    shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    let before = catalog.read("shop--0").unwrap().unwrap();
+    let silent = ports.iter().position(|port| before.node == format!("127.0.0.1:{port}")).expect("one of the three has it");
+    // A connection to the part itself, on the server that has it.
+    let direct = format!("database://shop--0:{PASSWORD}@127.0.0.1:{}?connect_timeout=2", ports[silent]);
+    let held = Client::connect_url(&direct).await?;
+    assert_eq!(balance(&held, id).await?, 100);
+
+    // A commit that waits for the others, which are gone: killed, as
+    // one that was only silent would be sent the commit when it goes
+    // on, and would keep it.
+    let others = (0..3).filter(|n| *n != silent);
+    let mut committing = match committing {
+        true => {
+            others.clone().for_each(|n| servers[n].take().unwrap().kill());
+            let writer = Client::connect_url(&direct).await?;
+            let commit = tokio::spawn(async move { writer.update(Update::table("accounts").key([id]).set("balance", 55)).await });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!commit.is_finished(), "a commit was made that no other server keeps");
+            Some(commit)
+        }
+        false => None,
+    };
+    let silent_one = servers[silent].take().unwrap();
+    silent_one.signal("STOP");
+    for n in others {
+        if servers[n].is_none() {
+            servers[n] = Some(Process::start(&shared, dirs[n].path(), ports[n]).await);
+        }
+    }
+    let stopped = Instant::now();
+    until("the part to be taken over", || catalog.read("shop--0").unwrap().is_some_and(|now| now.node != before.node && !now.node.is_empty())).await;
+    // Written to where it is now: asked of the part itself, which the
+    // router sends to the server its record names. (The database is
+    // answered for by any server, and one that is silent without being
+    // dead still takes connections.)
+    loop {
+        let written = match Client::connect_url(&format!("{}?connect_timeout=2", url(&router, "shop--0"))).await {
+            Ok(part) => part.update(Update::table("accounts").key([id]).set("balance", 7)).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(()) => break,
+            Err(e) if stopped.elapsed() > Duration::from_secs(30) => panic!("the part takes no write half a minute after its server went silent: {e}"),
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
+    silent_one.signal("CONT");
+
+    // It learns of it when it next reaches a server that keeps the
+    // part's log: until then it answers what it has, a read of an
+    // earlier moment. The connection it had is told then.
+    let learned = Instant::now();
+    while balance(&held, id).await.is_ok() {
+        assert!(learned.elapsed() < Duration::from_secs(10), "the server that was silent still answers for the part ten seconds on");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stops = committing.is_some();
+    if let Some(commit) = committing.take() {
+        let made = tokio::time::timeout(Duration::from_secs(10), commit).await.expect("the commit is answered").unwrap();
+        assert!(made.is_err(), "a commit that no other server kept was answered as made");
+    }
+    // From here on it says to nobody what it has: it answers that the
+    // part is not here, or what the part holds now, once it has been
+    // given it again or sends on to who has it.
+    let seen = async |client: DbResult<Client>| match client {
+        Ok(client) => balance(&client, id).await,
+        Err(e) => Err(e),
+    };
+    let handed = Instant::now();
+    loop {
+        for answer in [balance(&held, id).await, seen(Client::connect_url(&direct).await).await, seen(Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}/shop--0?connect_timeout=2", ports[silent])).await).await] {
+            assert!(!matches!(answer, Ok(100 | 55)), "what the server that was silent has of the part: {answer:?}");
+        }
+        // Its copy goes to the archive, and the files are here no more:
+        // but for one that stopped, which is here until the server
+        // starts again, and is looked at for a while.
+        let here = dirs[silent].path().join("shop--0.db").exists();
+        match (here, stops) {
+            (false, false) => break,
+            (false, true) => panic!("a copy that stopped in the middle of a commit was handed over as it was"),
+            (true, false) => assert!(handed.elapsed() < Duration::from_secs(30), "the copy that was taken over is still on the server that had it"),
+            (true, true) if handed.elapsed() > Duration::from_secs(3) => break,
+            (true, true) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    if stops {
+        // Nor does the server have the part again by being told to,
+        // with the copy it has, which would then be the part.
+        let told = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}?connect_timeout=2", ports[silent])).await?.admin().attach("shop--0", false).await;
+        assert_eq!(told.err().map(|e| e.code), Some(ErrorCode::Unavailable), "a copy that was taken over was attached as the part");
+    }
+    // And the database is what was written to it since: a connection
+    // that went through the server while it was silent is made anew.
+    let now = loop {
+        match balance(&shop, id).await {
+            Ok(now) => break now,
+            Err(e) if e.code == ErrorCode::Connection || e.code == ErrorCode::Unavailable => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => return Err(e),
+        }
+    };
+    assert_eq!(now, 7);
     Ok(())
 }
 
@@ -1807,6 +1953,13 @@ async fn a_transaction_across_shards_with_a_statement_that_failed_commits_nothin
         assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::TransactionAborted, "{failing}");
         assert_eq!(both().await?, (90, 110), "{failing}");
     }
+    // One that only reads has nothing to commit: a statement of it
+    // that is refused leaves it reading, as on one database.
+    let tx = shop.begin_read().await?;
+    assert_eq!(balance(&tx, here).await?, 90);
+    tx.update(add(here, -1)).await.expect_err("a write in a transaction that reads");
+    assert_eq!(balance(&tx, there).await?, 110);
+    tx.commit().await?;
     // A shard seals no transaction that can only be rolled back, for a
     // client that speaks to it itself and goes on regardless.
     let mut shard = Client::connect_url(&url(&router, "shop--1")).await?.keep().await?;

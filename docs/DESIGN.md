@@ -2149,9 +2149,17 @@ commit waits for a follower. One whose follower has promised a later
 term reads the record: if the database is still its own, the asking
 came to nothing, and it writes the next record with a term past the
 promise and goes on; if not, it stops serving the database
-(`cluster::deposed`), and its files wait for its next start, which
-hands them to the archive under the history they are of and removes
-nothing there. A primary that starts after a stop serves once a
+(`cluster::deposed`). The name is marked, and until the mark is gone
+no greeting is answered for it and it is not attached, so that
+nobody reads the copy, which is the database of an earlier moment.
+The copy is held, and handed to the archive under the history it is
+of, which removes nothing there: its log is synced without its
+followers for that (`Leading::handed`), and only when every commit
+it holds is on disk already, so that no commit is answered by that
+sync which the followers never had. A commit that was waiting for
+them fails instead, and stops the database as a disk error does:
+that copy is handed over when the server next starts, and the mark
+stays until then. A primary that starts after a stop serves once a
 follower has what its log held, or after three seconds without one:
 its log may end with a commit nobody was answered for and no follower
 has, and a reader should not be shown what a takeover would not have.

@@ -449,6 +449,10 @@ pub(crate) struct Cluster {
     copies: u8,
     /// One attach or detach of a database at a time.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The databases here that another server has taken over, until
+    /// this one has handed its copy to the archive: nobody is
+    /// answered from one, whoever asks.
+    deposed: Mutex<std::collections::HashSet<String>>,
     /// The use made of each database this server has.
     uses: Mutex<HashMap<String, Arc<Activity>>>,
     stopping: AtomicBool,
@@ -572,6 +576,7 @@ impl Cluster {
             settle_after: config.settle_after,
             copies: config.copies,
             turns: Mutex::new(HashMap::new()),
+            deposed: Mutex::default(),
             uses: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
@@ -680,6 +685,11 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
         Some((name, role)) => (name, Some(role)),
         None => (database, None),
     };
+    // One that is here and is another server's now: what this server
+    // has of it is what it was when it was taken over.
+    if cluster.deposed.lock().unwrap().contains(name) {
+        return Err(taken_over());
+    }
     // A name that could be no database's, or the name of one that is
     // here: the greeting is answered as on any server. Nothing is kept
     // or waited for on the word of a peer that has proved nothing.
@@ -749,6 +759,11 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         return Err(DbError::not_found(format!("no database {name:?}")));
     }
     let _turn = cluster.turn(name).await;
+    // Still here, though taken over: its copy could not be handed to
+    // the archive, and is not what the database is.
+    if cluster.deposed.lock().unwrap().contains(name) {
+        return Err(taken_over());
+    }
     if state.engine.database(name).is_ok() {
         return Ok(());
     }
@@ -877,6 +892,19 @@ fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<
     let db = state.engine.database(name).map_err(|e| e.into_db())?;
     // No write from here on: what the archive is handed is all of it.
     let version = db.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
+    // One that another server took over is handed over as it is,
+    // without the servers that kept its log, which keep another's now.
+    // Not with a commit on its way to them, though: its client would
+    // be answered that it is made, in a database that never had it.
+    // That commit fails, and stops the database (`deposed`).
+    let handing = cluster.deposed.lock().unwrap().contains(name);
+    if handing {
+        if !db.is_settled(version) {
+            db.release();
+            return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} was taken over in the middle of a commit")));
+        }
+        cluster.following.hand_over(name, true);
+    }
     let size = std::fs::metadata(state.config.data_dir.join(format!("{name}.db"))).map_or(u64::MAX, |file| file.len());
     // Kept, if it is this server's to keep, not more than it keeps, and
     // read by nobody now: a file that is kept may be opened and written
@@ -899,6 +927,10 @@ fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<
     let history = match gone {
         Ok(history) => history,
         Err(e) => {
+            // Written to again, a commit waits for its followers again.
+            if handing {
+                cluster.following.hand_over(name, false);
+            }
             db.release();
             return Err(e.into_db());
         }
@@ -1331,15 +1363,61 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
     Ok(())
 }
 
-/// Stops serving a database that another server has taken over: its
-/// connections are answered `Unavailable`, and its files stay until
-/// this server next starts, which hands them to the archive.
+fn taken_over() -> DbError {
+    DbError::new(ErrorCode::Unavailable, "another server of the cluster has taken this database over; reconnect")
+}
+
+/// Stops serving a database that another server has taken over. Its
+/// connections are answered `Unavailable`, nobody new is answered from
+/// it, and what this server has of it is handed to the archive as the
+/// history it was, as a server that starts hands over one given away
+/// while it was away: then it is here no more, and this server may be
+/// given the database again like any other.
 pub(crate) fn deposed(state: &Arc<State>, name: &str) {
     let Some(cluster) = &state.cluster else { return };
+    cluster.deposed.lock().unwrap().insert(name.to_string());
     let _ = state.access.lock().unwrap().remove(name);
     state.gates.lock().unwrap().remove(name);
     cluster.gone(name);
-    cluster.following.stop(name);
+    // Whoever has the database now may be reading what the archive
+    // held of this history: nothing of it is removed.
+    if let Ok(db) = state.engine.database(name) {
+        db.tidy_archive_if(Arc::new(|| false));
+    }
+    let (state, name) = (state.clone(), name.to_string());
+    tokio::spawn(async move {
+        let Some(cluster) = &state.cluster else { return };
+        // A writer may have its turn for a while yet: tried again. Not
+        // one that was committing, whose commit is not made and stops
+        // the database: that is handed over as a stopped one is, by
+        // the server when it next starts.
+        let mut why = String::new();
+        for _ in 0..20 {
+            let turn = cluster.turn(&name).await;
+            let (work, named) = (state.clone(), name.clone());
+            let handed = blocking(move || match work.engine.database(&named) {
+                Ok(db) if db.has_failed() => Ok(Some("it stopped in the middle of a commit".to_string())),
+                Ok(_) => let_go(&work, &named, false, false).map(|()| None),
+                Err(_) => Ok(None),
+            })
+            .await;
+            drop(turn);
+            match handed {
+                Ok(Ok(None)) => {
+                    cluster.deposed.lock().unwrap().remove(&name);
+                    eprintln!("database: cluster: what this server had of {name:?} is in the archive, with every commit it made");
+                    return;
+                }
+                Ok(Ok(Some(stopped))) => {
+                    why = stopped;
+                    break;
+                }
+                Ok(Err(e)) | Err(e) => why = e.message,
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        eprintln!("database: cluster: what this server has of {name:?} could not be handed to the archive ({why}): it is not served, and is handed over when the server next starts");
+    });
 }
 
 /// When the server stops: it takes no more databases, and lets go of

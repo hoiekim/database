@@ -593,8 +593,14 @@ shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
   one. What that history holds beyond the part as it is now was never
   answered to anybody.
 - **A primary that is only cut off** from its followers answers no
-  commit while it is: every commit waits for a follower. Once another
-  server has the part, it stops serving it.
+  commit while it is: every commit waits for a follower. A read it
+  answers meanwhile is of the part as it was when it was cut off. When
+  it reaches a follower again and another server has the part, it
+  stops serving it, to every connection, and hands what it has to the
+  archive as a server that was lost does when it is back. If a commit
+  was waiting there, the commit is answered as failed, and the log
+  says that the copy is handed over when the server next starts: until
+  then the server has the files, and answers nobody from them.
 - **With one of the three gone**, commits go on with the two that are
   left, and wait for both of them. **With two gone**, the part's
   writes wait until one is back: a single copy is never taken for the

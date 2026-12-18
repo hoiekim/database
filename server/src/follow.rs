@@ -127,6 +127,8 @@ pub(crate) struct Leading {
     more: tokio::sync::Notify,
     /// Another server has taken the database over.
     deposed: AtomicBool,
+    /// Deposed, and being handed to the archive: `hand_over`.
+    handed: AtomicBool,
     stopped: AtomicBool,
     /// Where its log ended when it began to lead.
     began: (u64, u64),
@@ -152,6 +154,11 @@ impl Leading {
         sent.wanted = sent.wanted.max((generation, offset));
         self.more.notify_waiters();
         loop {
+            // What it has is being handed to the archive, with nobody
+            // writing: what is synced now is no commit's.
+            if self.handed.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if self.deposed.load(Ordering::Relaxed) {
                 return Err(std::io::Error::other("another server has taken the database over: nothing more is committed to it here"));
             }
@@ -484,6 +491,7 @@ impl Following {
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
             deposed: AtomicBool::new(false),
+            handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             promised: AtomicU64::new(0),
         });
@@ -517,6 +525,17 @@ impl Following {
     /// it asks to take over.
     pub fn lead_after(&self) -> Duration {
         self.lead_after
+    }
+
+    /// For a database that another server has taken over, and that is
+    /// held with every commit it made on disk, so that no commit waits
+    /// for an answer or will: while `handing`, its log is synced
+    /// without its followers, to be handed to the archive.
+    pub fn hand_over(&self, name: &str, handing: bool) {
+        if let Some(leading) = self.leading.lock().unwrap().get(name) {
+            leading.handed.store(handing, Ordering::Relaxed);
+            leading.acked.notify_all();
+        }
     }
 
     /// Stops keeping a database's log elsewhere: it is let go of here,
@@ -704,7 +723,7 @@ impl Following {
                 leading.deposed.store(true, Ordering::Relaxed);
                 leading.acked.notify_all();
                 crate::cluster::deposed(state, &leading.name);
-                eprintln!("database: cluster: {:?} was taken over by another server: this one serves it no more, and its files here are handed to the archive when it next starts", leading.name);
+                eprintln!("database: cluster: {:?} was taken over by another server: this one serves it no more, and hands what it has of it to the archive", leading.name);
                 false
             }
         }
@@ -946,6 +965,7 @@ mod tests {
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
             deposed: AtomicBool::new(false),
+            handed: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             promised: AtomicU64::new(0),
         })

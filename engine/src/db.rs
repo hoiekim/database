@@ -828,6 +828,13 @@ impl Database {
         Ok(())
     }
 
+    /// Whether everything committed up to `version` is durable already:
+    /// for a holder that may not wait for it (`settle`).
+    #[cfg(feature = "cluster")]
+    pub fn is_settled(&self, version: u64) -> bool {
+        self.wal.synced_version() >= version
+    }
+
     /// Whether the database was dropped or replaced: its name is then
     /// nobody's, or another database's. (One that stopped after a disk
     /// error has failed, and is still the database of its name.)
