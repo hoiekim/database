@@ -116,9 +116,9 @@ later) and macOS (arm64 and x86-64): the GitHub release
 
 ```sh
 go get github.com/hoiekim/database/bindings/go
-curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.9/hoie-database-embedded-0.1.9-linux-x64-gnu.tar.gz | tar -xz
-export CGO_CFLAGS=-I$PWD/hoie-database-embedded-0.1.9-linux-x64-gnu/include
-export CGO_LDFLAGS=-L$PWD/hoie-database-embedded-0.1.9-linux-x64-gnu/lib
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.10/hoie-database-embedded-0.1.10-linux-x64-gnu.tar.gz | tar -xz
+export CGO_CFLAGS=-I$PWD/hoie-database-embedded-0.1.10-linux-x64-gnu/include
+export CGO_LDFLAGS=-L$PWD/hoie-database-embedded-0.1.10-linux-x64-gnu/lib
 go build
 ```
 

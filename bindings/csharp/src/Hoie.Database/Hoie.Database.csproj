@@ -12,7 +12,7 @@
     <RootNamespace>Hoie.Database</RootNamespace>
 
     <PackageId>Hoie.Database</PackageId>
-    <Version>0.1.9</Version>
+    <Version>0.1.10</Version>
     <Authors>hoiekim</Authors>
     <Description>The database held in the application's own process, through the C# client</Description>
     <PackageTags>database;embedded</PackageTags>
