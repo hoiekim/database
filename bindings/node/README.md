@@ -33,16 +33,28 @@ vocabulary; this package changes only where the client's requests go.
 
 ## The directory
 
-- `open(path)` opens the databases in the directory, creating it if it
-  is not there and recovering each database as a server does when it
-  starts.
+- `open(path, settings?)` opens the databases in the directory, creating
+  it if it is not there and recovering each database as a server does
+  when it starts. `settings` are a server's (`docs/OPERATIONS.md`),
+  each its default where it is left out: `cacheMb` (32), `sync` (`true`),
+  `lockWait` (30 seconds; a write that is not in a transaction),
+  `slowStatement` (none; statements this slow are written to standard
+  error with what they read), `plan` (`true`), `archive` (none; a
+  directory to keep the log in, for restoring to a moment),
+  `archiveEvery` (60 seconds) and `archiveKeep` (7 days, at most 36500;
+  0 for ever). Times are in seconds. A setting that cannot be is a
+  `DbError` of `InvalidRequest`, and nothing is opened.
 - `here.database(name, settings?)` is a client of the database `name`,
   which is created if there is none. `settings` may set `poolSize`,
-  `statementTimeout` and `lockWait`, as in a `Config`. The client is of
+  `statementTimeout`, `lockWait` and `optimisticRuns`, as in a `Config`. The client is of
   the database as it is now: if the database is dropped, or restored
   over, the client is told so with `Unavailable`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A client's `serial(work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `exclusive`.
 - `here.close()` writes a checkpoint of every database and closes the
   clients made from it. Not calling it loses nothing: what was committed
   is in the log, and the next opening replays it, as after a crash.

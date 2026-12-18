@@ -64,6 +64,7 @@ from .builders import (
     now,
     null,
     old,
+    param,
     rank,
     scalar,
     seconds,
@@ -71,19 +72,20 @@ from .builders import (
     val,
     when,
 )
-from .client import Admin, Client, Db, LockGuard, Row, Rows, Transaction
+from .client import Admin, Batch, Client, Db, Explained, Held, LockGuard, Moment, Prepared, Rights, RoleRights, Roles, Row, Rows, Sink, Source, Statement, Transaction, move_database
 from .codec import MAX_FRAME, PROTOCOL_VERSION
 from .conn import DEFAULT_PORT, Config, Connector, Tls, Transport
 from .errors import DbError, ErrorCode
 from .values import Date, Json, Timestamp
 
-__version__ = "0.1.6"
+__version__ = "0.1.8"
 
 __all__ = [
     "ALL",
     "Admin",
     "AggFunc",
     "ArithOp",
+    "Batch",
     "Bound",
     "Client",
     "CmpOp",
@@ -97,8 +99,10 @@ __all__ = [
     "Delete",
     "Direction",
     "ErrorCode",
+    "Explained",
     "Expr",
     "Func",
+    "Held",
     "IndexDef",
     "Insert",
     "JoinKind",
@@ -106,13 +110,21 @@ __all__ = [
     "KeyRange",
     "LockGuard",
     "MAX_FRAME",
+    "Moment",
     "OnDelete",
     "Order",
     "PRIMARY",
     "PROTOCOL_VERSION",
+    "Prepared",
     "Query",
+    "Rights",
+    "RoleRights",
+    "Roles",
     "Row",
     "Rows",
+    "Sink",
+    "Source",
+    "Statement",
     "SubqueryKind",
     "TableDef",
     "TextConfig",
@@ -147,9 +159,11 @@ __all__ = [
     "max_",
     "min_",
     "minutes",
+    "move_database",
     "now",
     "null",
     "old",
+    "param",
     "rank",
     "scalar",
     "seconds",

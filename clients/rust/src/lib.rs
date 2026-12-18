@@ -27,6 +27,11 @@
 //! same either way. See `docs/CLIENT.md` in the repository for the
 //! common patterns.
 
+// Built for WebAssembly, which has no sockets, the parts for a server's
+// network address are unused: the database is held in the process there
+// (bindings/wasm).
+#![cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+
 mod client;
 mod config;
 mod conn;
@@ -58,4 +63,5 @@ pub use database_protocol::message::Moment;
 pub use database_protocol::rights::Rights;
 pub use database_protocol::query::{Access, Assign, Bound, Delete, Direction, Insert, InsertSource, Join, JoinKind, KeyRange, OnConflict, Order, Query, Select, Update, ALL};
 pub use database_protocol::schema::{Check, ColumnDef, ForeignKey, IndexDef, IndexKey, IndexKind, OnDelete, TableDef, TextConfig, TextField, PRIMARY};
-pub use database_protocol::value::{Date, FromValue, Json, Timestamp, Type, Uuid, Value};
+pub use database_protocol::json;
+pub use database_protocol::value::{Date, FromValue, Json, JsonMap, JsonNumber, Timestamp, Type, Uuid, Value};

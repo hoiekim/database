@@ -233,4 +233,19 @@ mod tests {
         assert!(rows.clone().one().is_err());
         assert_eq!(rows.opt().unwrap().get::<i64>("id").unwrap(), 1);
     }
+
+    #[cfg(feature = "serde_json")]
+    #[test]
+    fn serde_json_goes_in_and_comes_out() {
+        use database_protocol::query::Insert;
+        use database_protocol::value::Json;
+
+        let sv = serde_json::json!({"b": [1, -2, 0.5], "a": null});
+        let ours = Json::from(sv.clone());
+        assert_eq!(Insert::into("t").set("meta", sv.clone()), Insert::into("t").set("meta", ours.clone()));
+
+        let rows = Rows::new(RowSet { columns: vec!["meta".into()], rows: vec![vec![Value::Json(ours)], vec![Value::Null]], affected: 0, total: None });
+        assert_eq!(rows.first().unwrap().get::<serde_json::Value>("meta").unwrap(), sv);
+        assert_eq!(rows.rows[1].get::<Option<serde_json::Value>>("meta").unwrap(), None);
+    }
 }

@@ -7,7 +7,7 @@ use crate::decimal::Decimal;
 use crate::error::{DbError, DbResult, ErrorCode};
 use crate::time;
 
-pub type Json = serde_json::Value;
+pub use crate::json::{Json, Map as JsonMap, Number as JsonNumber};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -323,7 +323,7 @@ fn json_rank(v: &Json) -> u8 {
 
 /// Orders JSON by structure, not by text: objects compare equal whatever
 /// order their keys were written in.
-pub fn compare_json(a: &Json, b: &Json) -> Ordering {
+pub fn compare_json<'a>(a: &'a Json, b: &'a Json) -> Ordering {
     match (a, b) {
         (Json::Bool(x), Json::Bool(y)) => x.cmp(y),
         (Json::Number(x), Json::Number(y)) => match (x.as_i64(), y.as_i64()) {
@@ -341,10 +341,13 @@ pub fn compare_json(a: &Json, b: &Json) -> Ordering {
             x.len().cmp(&y.len())
         }
         (Json::Object(x), Json::Object(y)) => {
-            let mut xs: Vec<_> = x.iter().collect();
-            let mut ys: Vec<_> = y.iter().collect();
-            xs.sort_by(|p, q| p.0.cmp(q.0));
-            ys.sort_by(|p, q| p.0.cmp(q.0));
+            // One sort for both objects, compiled once.
+            let by_key = |map: &'a JsonMap| {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by(|p, q| p.0.cmp(q.0));
+                entries
+            };
+            let (xs, ys) = (by_key(x), by_key(y));
             for ((k1, v1), (k2, v2)) in xs.iter().zip(&ys) {
                 let o = k1.cmp(k2).then_with(|| compare_json(v1, v2));
                 if o != Ordering::Equal {
@@ -355,17 +358,6 @@ pub fn compare_json(a: &Json, b: &Json) -> Ordering {
         }
         _ => json_rank(a).cmp(&json_rank(b)),
     }
-}
-
-/// The order object keys are stored in: by length, then by bytes.
-fn stored_order(a: &str, b: &str) -> Ordering {
-    a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
-}
-
-/// Whether keys are in stored order, none of them twice: a key given
-/// twice is not strictly after itself.
-fn in_stored_order<'a>(keys: impl Iterator<Item = &'a String> + Clone) -> bool {
-    keys.clone().zip(keys.skip(1)).all(|(a, b)| stored_order(a, b) == Ordering::Less)
 }
 
 /// Puts JSON, where it lies, in the form it is stored in: object keys
@@ -385,10 +377,10 @@ pub fn store_json(v: &mut Json) -> DbResult<()> {
             Json::Array(_) | Json::Object(_) if levels == 0 => Err(()),
             Json::Array(items) => items.iter_mut().try_for_each(|item| walk(item, levels - 1)),
             Json::Object(map) => {
-                if !in_stored_order(map.keys()) {
-                    let mut entries: Vec<(String, Json)> = std::mem::take(map).into_iter().collect();
-                    entries.sort_by(|a, b| stored_order(&a.0, &b.0));
-                    *map = entries.into_iter().collect();
+                if !map.in_stored_order() {
+                    let mut entries = map.take_entries();
+                    crate::json::sort_entries(&mut entries);
+                    *map = JsonMap::from_stored(entries);
                 }
                 map.values_mut().try_for_each(|item| walk(item, levels - 1))
             }
@@ -401,128 +393,45 @@ pub fn store_json(v: &mut Json) -> DbResult<()> {
 /// Parses JSON text into the form `store_json` puts it in, and refuses
 /// what nests too deep as it does, on the one walk of the text: each
 /// object's entries are put in order before its map is made, and not
-/// made into a map in the order written and then made again. Parsed
-/// and then put in order, a hundred documents of 8 kB took 5.5 ms to
-/// parse; this way they take 3.9. Of a key written twice, the last
-/// value is kept, as `serde_json` keeps it.
+/// made into a map in the order written and then made again. Of a key
+/// written twice, the last value is kept.
 pub(crate) fn parse_stored_json(text: &[u8]) -> DbResult<Json> {
-    use serde_core::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-
-    /// A value at most `levels` arrays and objects deep; one deeper is
-    /// refused, and said to be in `too_deep`.
-    #[derive(Clone, Copy)]
-    struct Stored<'a> {
-        levels: usize,
-        too_deep: &'a std::cell::Cell<bool>,
-    }
-
-    impl Stored<'_> {
-        /// What an array or object at this depth may hold, or an error
-        /// if none may be here at all, empty or not.
-        fn inner<E: Error>(self) -> Result<Self, E> {
-            if self.levels == 0 {
-                self.too_deep.set(true);
-                return Err(E::custom("nested too deep"));
-            }
-            Ok(Stored { levels: self.levels - 1, too_deep: self.too_deep })
-        }
-    }
-
-    impl<'de> DeserializeSeed<'de> for Stored<'_> {
-        type Value = Json;
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
-            d.deserialize_any(self)
-        }
-    }
-
-    impl<'de> Visitor<'de> for Stored<'_> {
-        type Value = Json;
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            f.write_str("any JSON value")
-        }
-        fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
-            Ok(Json::Bool(v))
-        }
-        fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
-            Ok(Json::Number(v.into()))
-        }
-        fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
-            Ok(Json::Number(v.into()))
-        }
-        fn visit_f64<E>(self, v: f64) -> Result<Json, E> {
-            Ok(serde_json::Number::from_f64(v).map_or(Json::Null, Json::Number))
-        }
-        fn visit_str<E>(self, v: &str) -> Result<Json, E> {
-            Ok(Json::String(v.to_owned()))
-        }
-        fn visit_string<E>(self, v: String) -> Result<Json, E> {
-            Ok(Json::String(v))
-        }
-        fn visit_unit<E>(self) -> Result<Json, E> {
-            Ok(Json::Null)
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
-            let inner = self.inner()?;
-            let mut items = Vec::new();
-            while let Some(item) = seq.next_element_seed(inner)? {
-                items.push(item);
-            }
-            Ok(Json::Array(items))
-        }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-            let inner = self.inner()?;
-            let mut entries: Vec<(String, Json)> = Vec::new();
-            while let Some(key) = map.next_key()? {
-                entries.push((key, map.next_value_seed(inner)?));
-            }
-            // Sorted stably: of a key written twice, the map made of the
-            // entries keeps the value written last.
-            if !in_stored_order(entries.iter().map(|(key, _)| key)) {
-                entries.sort_by(|a, b| stored_order(&a.0, &b.0));
-            }
-            Ok(Json::Object(entries.into_iter().collect()))
-        }
-    }
-
-    let too_deep_seen = std::cell::Cell::new(false);
-    let mut parser = serde_json::Deserializer::from_slice(text);
-    let parsed = Stored { levels: MAX_JSON_DEPTH, too_deep: &too_deep_seen }.deserialize(&mut parser).and_then(|json| parser.end().map(|()| json));
-    parsed.map_err(|e| if too_deep_seen.get() { too_deep() } else { DbError::new(ErrorCode::InvalidRequest, format!("invalid JSON: {e}")) })
+    crate::json::parse_stored(text, MAX_JSON_DEPTH, too_deep)
 }
 
 /// JSON as text the way Postgres prints `jsonb`: a space after each comma
 /// and colon. Filters that match against a JSON value's text see this.
 pub fn json_text(v: &Json) -> String {
-    fn write(v: &Json, out: &mut String) {
+    fn write(v: &Json, out: &mut Vec<u8>) {
         match v {
             Json::Array(items) => {
-                out.push('[');
+                out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.extend_from_slice(b", ");
                     }
                     write(item, out);
                 }
-                out.push(']');
+                out.push(b']');
             }
             Json::Object(map) => {
-                out.push('{');
+                out.push(b'{');
                 for (i, (k, item)) in map.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(", ");
+                        out.extend_from_slice(b", ");
                     }
-                    out.push_str(&Json::String(k.clone()).to_string());
-                    out.push_str(": ");
+                    crate::json::write_string(k, out);
+                    out.extend_from_slice(b": ");
                     write(item, out);
                 }
-                out.push('}');
+                out.push(b'}');
             }
-            other => out.push_str(&other.to_string()),
+            other => crate::json::write_json(other, out),
         }
     }
-    let mut out = String::new();
+    let mut out = Vec::new();
     write(v, &mut out);
-    out
+    String::from_utf8(out).expect("JSON text is UTF-8")
 }
 
 pub fn parse_uuid(s: &str) -> Option<[u8; 16]> {
@@ -917,7 +826,7 @@ impl<T: FromValue> FromValue for Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::json;
 
     #[test]
     fn zero_and_minus_zero_are_equal_and_nan_sorts_last() {
@@ -984,7 +893,7 @@ mod tests {
         for _ in 0..2_000 {
             let text = random_json_text(&mut next, 0);
             let parsed = crate::codec::parse_json(text.as_bytes()).unwrap();
-            assert_eq!(parsed.to_string(), stored(serde_json::from_str(&text).unwrap()).to_string(), "{text}");
+            assert_eq!(parsed.to_string(), stored(crate::json::from_serde(serde_json::from_str(&text).unwrap())).to_string(), "{text}");
         }
         let parse = |text: &str| crate::codec::parse_json(text.as_bytes()).map(|json| json.to_string());
         assert_eq!(parse(r#"{"b":1,"a":2,"b":3}"#).unwrap(), r#"{"a":2,"b":3}"#);

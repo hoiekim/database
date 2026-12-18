@@ -11,7 +11,7 @@ async fn people(db: &Client) -> DbResult<()> {
             .column(ColumnDef::new("id", Type::Int).auto_increment())
             .column(ColumnDef::new("name", Type::Text))
             .column(ColumnDef::new("team", Type::Text).nullable())
-            .column(ColumnDef::new("emails", Type::Json).default(serde_json::json!([])))
+            .column(ColumnDef::new("emails", Type::Json).default(hoie_database::json!([])))
             .column(ColumnDef::new("joined", Type::Timestamp).default_now())
             .primary_key(["id"])
             .unique("people_name", ["name"])
@@ -75,7 +75,7 @@ async fn a_write_can_return_the_whole_row() -> DbResult<()> {
     let inserted = db.insert(Insert::into("people").set("name", "fay").returning_all()).await?;
     assert_eq!(inserted.columns(), names);
     let row = inserted.one()?;
-    assert_eq!((row.get::<i64>("id")?, row.get::<String>("name")?, row.is_null("team")?, row.get::<Json>("emails")?), (6, "fay".to_string(), true, serde_json::json!([])));
+    assert_eq!((row.get::<i64>("id")?, row.get::<String>("name")?, row.is_null("team")?, row.get::<Json>("emails")?), (6, "fay".to_string(), true, hoie_database::json!([])));
 
     // An upsert that updates returns the row as it now is.
     let upserted = db.insert(Insert::into("people").set("name", "fay").set("team", "blue").on_conflict_update("people_name").update_excluded(["team"]).returning_all()).await?;
@@ -151,8 +151,8 @@ async fn a_missing_value_given_as_a_key_finds_nothing() -> DbResult<()> {
 async fn a_json_array_reads_as_a_list_of_text() -> DbResult<()> {
     let (_server, db) = fresh().await;
     people(&db).await?;
-    db.update(Update::table("people").key([1]).set("emails", serde_json::json!(["a@x.io", "b@x.io", 7, null, {"k": [1, 2]}, true]))).await?;
-    db.update(Update::table("people").key([2]).set("emails", serde_json::json!({"not": "an array"}))).await?;
+    db.update(Update::table("people").key([1]).set("emails", hoie_database::json!(["a@x.io", "b@x.io", 7, null, {"k": [1, 2]}, true]))).await?;
+    db.update(Update::table("people").key([2]).set("emails", hoie_database::json!({"not": "an array"}))).await?;
     let rows = db.query(Query::table("people").range(KeyRange::new(Bound::Unbounded, Bound::included([3]))).select("list", col("emails").json_texts())).await?;
     assert_eq!(
         column::<Vec<Option<String>>>(&rows, "list"),

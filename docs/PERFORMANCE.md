@@ -82,20 +82,26 @@ been, about 9 MB with the default checkpoint size and 64 MB at most
 
 The bulk insert of JSON documents keeps its log for restoring to a
 moment, on servers of its own, and was measured apart: three runs of
-each, on a 4-core Linux machine, in rows a second ("Bulk inserts of
-large JSON documents", below):
+each in rows a second, since JSON became the protocol's own
+("Footprint", "JSON of its own, and generic code compiled once"), on
+four cores of a 2.1 GHz Xeon in a cloud container, which is not the
+machine of the table above ("Bulk inserts of large JSON documents",
+below):
 
 | Workload | this, rows a second | median | Postgres 16, rows a second | median | this ÷ Postgres, of medians |
 |---|---:|---:|---:|---:|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 9,378-10,056 (3) | 9,415 | 7,634-8,172 (3) | 7,941 | 1.19× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 13,316-13,762 (3) | 13,670 | 8,647-8,808 (3) | 8,801 | 1.55× |
 
-Its 99th percentile was 86.9 ms here and 89.0 ms on Postgres (0.98×),
-for 19.9 ms of the server's CPU a statement against 26.4 (0.75×). On
+Its 99th percentile was 59.6 ms here and 74.7 ms on Postgres (0.80×),
+for 14.7 ms of the server's CPU a statement against 28.2 (0.52×); the
+medians of three runs. Before JSON was the protocol's own, on another
+4-core machine, it was 1.19× Postgres's rate, its 99th percentile
+0.98×. On
 the continuous build's machine the guard's two runs since a checkpoint
 keeps a spare log file measured 1.50× and 1.91× the rate, with the
 99th percentile 0.82× and 0.19× Postgres's (53.5 ms against 64.9, and
-62.1 against 327.3); with this machine's disk held to 100 MB of writes
-a second, 1.24× and 0.48× ("On a slower disk", below).
+62.1 against 327.3); with the other 4-core machine's disk held to 100
+MB of writes a second, 1.24× and 0.48× ("On a slower disk", below).
 
 One CPU and 256 MB:
 
@@ -1056,20 +1062,25 @@ each, with this database's log archived ("Bulk inserts of large JSON
 documents", below), and the two held in the process each in a
 benchmark of its own, as the guard runs them: run one after the other
 in one process, SQLite ran after this database and a fifth slower
-than on its own. In statements of a hundred documents a second:
+than on its own. These runs are since JSON became the protocol's own
+("Footprint"), on four cores of a 2.1 GHz Xeon in a cloud container,
+not the machine of the tables above. In statements of a hundred
+documents a second:
 
 | Workload | this, server | this, embedded | | SQLite, one write connection | | embedded ÷ SQLite |
 |---|---:|---:|---|---:|---|---:|
-| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 94.2 | 190.4 | 185.5-192.3 | 141.0 | 139.9-155.4 | 1.35× |
+| bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections) | 136.7 | 311.6 | 304.6-315.7 | 194.6 | 183.7-204.8 | 1.60× |
 
-This database is ahead here, by a third. At the 99th percentile a
-statement took 51.1 ms here and 49.2 ms in SQLite (1.04×), at the
-median 19.0 and 28.2 ms. On the continuous build's machine the guard's
+This database is ahead here, by three fifths. At the 99th percentile a
+statement took 24.0 ms here and 35.2 ms in SQLite (0.68×), at the
+median 11.9 and 20.1 ms. Before JSON was the protocol's own, on
+another 4-core machine, it was 1.35× SQLite's rate, its 99th
+percentile 1.04×. On the continuous build's machine the guard's
 two runs since a checkpoint keeps a spare log file measured 1.43× and
 1.70× SQLite's rate, with the 99th percentile 0.64× and 0.85×
 SQLite's, after 2.07× in the run before them ("A log file let go of,
 on a disk that discards", under "Bulk inserts of large JSON documents"
-below). With this machine's
+below). With the other 4-core machine's
 disk held to 100 MB of writes a second, the 99th percentile is 0.97×
 SQLite's, at 1.47× its rate.
 
@@ -1229,7 +1240,7 @@ How each figure was taken:
 |---|---:|---:|---:|---:|
 | What is installed | one binary, 3.2 MB | nothing | nothing | 48 MB, the server's binary 10.5 of them |
 | What it adds to a program that keeps one table | 0.4 MB, and the server | 2.4 MB | 2.0 MB | |
-| As a library by itself | | 3.0 MB for Node, 2.9 MB for Python | 1.5 MB, this system's `libsqlite3` | |
+| As a library by itself | | 3.1 MB for Node, 3.0 MB for Python | 1.5 MB, this system's `libsqlite3` | |
 | The smallest database on disk | 32 kB | 32 kB | 8 kB | 40 MB, an empty cluster |
 | Threads when idle | 7 | 2, beside the application's | none | 6 processes |
 | Context switches a second when idle | 0 | 0 | 0 | 9 to 10 |
@@ -1254,8 +1265,9 @@ How to read the rows:
   either, and says nothing of the engine it calls.
 - **As a library by itself**: the native module that `@hoie/database`
   and `hoie-database` carry for Node and for Python is this database
-  with its runtime, 3.0 and 2.9 MB (they were 3.5 and 3.4 before they
-  were built as the server is). SQLite as this system installs it is a
+  with its runtime, 3.1 and 3.0 MB (they were 3.5 and 3.4 before they
+  were built as the server is, and 3.2 and 3.1 before JSON was the
+  protocol's own). SQLite as this system installs it is a
   shared library of 1.5 MB; as `rusqlite` bundles it, with full-text
   search, JSON and R-trees compiled in, it is the 2.0 MB above.
 - **Memory when idle** for the two embedded columns is the
@@ -1519,6 +1531,304 @@ above what it was (88.6 MB and 88.1) and a wider range. And the files'
 size is the bulk load's free pages, which differ run by run ("The bulk
 load").
 
+### JSON of its own, and generic code compiled once
+
+Three changes, measured against the tree before them (`main` at
+d30adb3; the sizes at 59a3d04, which added the clients in other
+languages and the C and Java libraries), each built as the server is built (`cargo build --release -p
+hoie-database --bin database`) on the same machine: four cores of an
+Intel Xeon at 2.1 GHz and 15 GB of memory, a container in a cloud.
+
+**JSON is the protocol's own** (`protocol/src/json.rs`). Of
+`serde_json` the database used a value for the `json` column, compact
+text, and a parser that put each object's keys in stored order through
+the traits `serde_json` is built on (`serde_core`). The library brought
+the rest with it: those traits, written to turn any Rust type into any
+format, its own map, and its own ways of writing and reading numbers.
+The value, the text and the parser are now in the protocol's crate, in
+1,469 lines with their tests. A float's shortest digits come from
+`zmij`, the library `serde_json` wrote them with, which does that and
+nothing else. The text is the same byte for byte: the tests hold the
+writer and the parser to `serde_json`'s on 200,000 random floats,
+20,000 random strings and a list of texts at the edges, and the
+protocol's vectors are unchanged. An object is its entries in a vector,
+found by a scan up to sixteen of them and by a binary search past
+sixteen when they are in stored order, as every stored object is, and
+past sixteen out of that order, as an object being built or merged can
+be, by a table of hashes of its keys beside the vector, which is what
+`serde_json`'s map kept for every object. `serde_json`
+stays for the tests and the benchmark, and for the Rust client's
+`serde_json` feature, which converts to and from its value for an
+application that keeps its JSON there; it is in no build of the server
+or the bindings, and in a client's only when the feature is asked for.
+
+**A sort of rows is compiled once** (`exec::sort_rows`), and so is the
+sort of an object's keys when two objects are compared
+(`value::compare_json`). Each was a closure written twice, compiled
+twice: about 15 kB.
+
+**Serving a connection is compiled once** (`session::serve`). It was
+generic over the two halves of a connection, and compiled for each kind
+of connection a build has (a TCP stream, a Unix socket, the embedded
+database's pipe, and with TLS its stream and what it lets through
+plain): 18 kB of the default build. The halves now come behind
+pointers, so reading and writing are calls to functions not known
+ahead; each is beside a call into the kernel, or the copy of a
+request.
+
+| The `database` binary, bytes | before | now | |
+|---|---:|---:|---:|
+| default | 3,382,472 | 3,241,104 | -141,368 (-4.2%) |
+| `--features tls` | 5,144,768 | 4,949,760 | -195,008 (-3.8%) |
+| `--features tls,cluster,objects` | 5,696,280 | 5,497,752 | -198,528 (-3.5%) |
+| The native module for Node | 3,204,280 | 3,078,312 | -125,968 (-3.9%) |
+| The native module for Python | 3,116,464 | 2,990,256 | -126,208 (-4.0%) |
+| The C library (`libhoie_database_embedded.so`) | 3,013,072 | 2,886,608 | -126,464 (-4.2%) |
+| The native library for Java | 3,178,552 | 3,053,112 | -125,440 (-3.9%) |
+
+Of the default build's 141 kB, JSON is about 103 kB, the sorts 15 and
+serving 18. A build with TLS drops more; what the rest is was not
+taken apart.
+
+JSON's own costs, one thread, the best of 200 rounds in each of five
+runs of each tree, alternated, in microseconds: the median of the five
+and their range. The documents are a hundred of 8 kB, 826 kB in all,
+shaped as the benchmark's (blocks of text, ids, counts, floats, flags,
+nested objects); the floats are an array of 100,000.
+
+| | before | | now | | |
+|---|---:|---|---:|---|---:|
+| Parse a hundred documents into stored order | 5,704 | 5,691-5,757 | 5,180 | 5,088-5,260 | 0.91× |
+| Write them into a frame | 3,427 | 3,408-3,457 | 2,154 | 2,145-2,177 | 0.63× |
+| Copy them | 2,292 | 2,270-2,315 | 1,098 | 1,092-1,108 | 0.48× |
+| Make their text (`json_text`) | 3,420 | 3,406-3,447 | 1,250 | 1,241-1,264 | 0.37× |
+| Put them in stored order (`store_json`) | 2,466 | 2,439-2,504 | 1,232 | 1,228-1,239 | 0.50× |
+| Compare each with the next | 19 | 19-21 | 17 | 17-20 | 0.90× |
+| Read four keys deep in each | 12 | 11-13 | 3 | 2-3 | 0.21× |
+| Write 100,000 floats into a frame | 5,118 | 5,110-5,154 | 4,497 | 4,484-4,523 | 0.88× |
+| Parse them | 3,192 | 3,128-3,198 | 2,976 | 2,960-3,010 | 0.93× |
+
+An object built a key at a time out of stored order, and two such
+objects merged, are the case the table of hashes is for. Two objects of
+40,000 keys each, inserted in reverse, and the second then inserted into
+a copy of the first, five runs of each tree, in milliseconds:
+
+| | before | | now | | |
+|---|---:|---|---:|---|---:|
+| Build the two | 10.7 | 10.2-14.0 | 12.5 | 11.1-14.2 | 1.17× |
+| Merge them | 7.5 | 6.8-8.9 | 5.4 | 4.9-6.1 | 0.72× |
+
+Building them is slower by a sixth, merging faster by a quarter; why
+the building is slower was not taken apart. A stored object, whose keys
+are in order, has no table, and its costs are the first table's.
+
+A number that is not a whole one is read with the exact fast path for
+the common case (at most nineteen digits, read as an integer no larger
+than 2^53, and a power of ten up to 22), and otherwise by the standard library's
+parser; both give the nearest float, as `serde_json` with
+`float_roundtrip` did.
+
+What a server and a request cost, before and now:
+
+| | before | now |
+|---|---:|---:|
+| Server memory when idle, nothing connected (`Pss`, seven starts of each, alternated) | 2,027-2,142 kB, median 2,078 | 2,047-2,132 kB, median 2,078 |
+| As the benchmark reads it, its client connected (three runs) | 3.48-3.65 MB | 3.49-3.56 MB |
+| The embedded database's, with the benchmark's own (three runs) | 7.07-7.12 MB | 6.76-7.08 MB |
+| Instructions for a session lookup through the server | 28,722-28,771 | 27,850-28,005 |
+| for a durable insert through the server | 46,136-46,342 | 42,981-44,037 |
+| for an embedded session lookup | 22,702-22,719 | 22,106 |
+| for an embedded durable insert | 43,910-44,007 | 41,160-41,582 |
+
+The instructions are counted under `valgrind --tool=callgrind` from one
+connection (`BENCH_CONNECTIONS=1`), as the difference between the
+workload run once and three times over, divided by the requests
+between; the server's are of the server's process alone, the embedded
+ones of the whole benchmark. Two runs of each. Neither workload carries
+JSON; where its fewer instructions come from was not taken apart.
+
+The benchmark, `--only ours` and then `--only embedded`, three runs of
+each tree, alternated, at the workloads' usual length: operations a
+second (rows for the bulk insert), the median and the range. It was run
+before an object of more than sixteen keys out of stored order kept a
+table of hashes; the objects the workloads store are in stored order
+and keep none, and the bulk insert, run again after it, is in the
+headline tables above and in "Beside embedded SQLite".
+
+| Workload | server, before | | now | | | embedded, before | | now | | |
+|---|---:|---|---:|---|---:|---:|---|---:|---|---:|
+| bulk load, statements | 21.5 | 21.5-21.7 | 22.0 | 21.1-22.4 | 1.02× | 23.2 | 22.0-23.5 | 23.5 | 23.0-23.6 | 1.01× |
+| bulk insert of JSON documents, rows | 9,670 | 9,544-10,116 | 12,252 | 11,607-12,381 | 1.27× | 21,718 | 20,812-22,803 | 27,924 | 26,348-28,649 | 1.29× |
+| session lookup with user (1 connection) | 61,964 | 61,226-63,704 | 63,460 | 38,120-68,260 | 1.02× | 263,840 | 247,897-272,380 | 283,594 | 263,861-284,501 | 1.07× |
+| session lookup with user (16 connections) | 96,639 | 93,762-100,399 | 101,573 | 71,453-105,358 | 1.05× | 805,079 | 731,786-903,318 | 891,451 | 782,355-930,242 | 1.11× |
+| durable insert (1 connection) | 16,921 | 10,181-17,981 | 16,678 | 11,615-18,066 | 0.99× | 20,105 | 11,044-21,598 | 21,223 | 20,370-24,772 | 1.06× |
+| durable insert (16 connections) | 43,473 | 37,612-46,264 | 46,868 | 32,144-46,979 | 1.08× | 51,398 | 51,293-52,812 | 51,525 | 44,480-55,488 | 1.00× |
+| rate-limit upsert, durable (8 connections) | 31,700 | 31,397-32,228 | 33,114 | 28,124-34,176 | 1.04× | 43,130 | 41,633-43,783 | 45,391 | 43,422-47,162 | 1.05× |
+| rate-limit upsert, unlogged (8 connections) | 57,960 | 57,284-59,993 | 59,093 | 52,826-60,587 | 1.02× | 93,622 | 84,715-97,820 | 95,722 | 93,481-99,067 | 1.02× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 16,091 | 15,000-16,719 | 16,275 | 15,948-16,343 | 1.01× | 49,103 | 48,100-50,953 | 41,726 | 40,709-42,986 | 0.85× |
+| flag update by key (4 connections) | 18,468 | 17,802-19,262 | 17,637 | 16,510-18,306 | 0.96× | 21,160 | 20,773-21,897 | 22,901 | 22,206-25,843 | 1.08× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 10,523 | 10,516-10,756 | 10,866 | 8,368-11,456 | 1.03× | 20,394 | 15,276-21,521 | 20,104 | 17,851-20,326 | 0.99× |
+| count unread of a user's 5,000 mails (4 connections) | 498 | 493-498 | 502 | 487-505 | 1.01× | 638 | 623-643 | 619 | 614-634 | 0.97× |
+| full-text search, top 20 (4 connections) | 6,605 | 6,135-7,162 | 7,173 | 6,846-7,336 | 1.09× | 4,858 | 4,699-4,937 | 5,140 | 4,621-5,471 | 1.06× |
+| transfer transaction, all into one account (8 connections) | 3,193 | 2,687-3,234 | 3,070 | 2,889-3,359 | 0.96× | 6,804 | 6,604-7,256 | 7,917 | 7,723-9,696 | 1.16× |
+| transfer sent whole, as one request (8 connections) | 23,342 | 22,178-24,738 | 23,957 | 23,123-25,066 | 1.03× | 25,015 | 17,716-29,021 | 22,837 | 17,404-28,408 | 0.91× |
+| transfer sent whole, all into one account (8 connections) | 23,354 | 22,421-24,361 | 23,150 | 21,704-24,462 | 0.99× | 27,440 | 25,845-32,060 | 29,511 | 27,287-31,204 | 1.08× |
+| transfer in a serial transaction, all into one account (8 connections) | 3,406 | 3,398-3,527 | 3,433 | 3,427-3,640 | 1.01× | 16,160 | 15,902-17,626 | 14,792 | 14,431-17,867 | 0.92× |
+
+The bulk insert of 8 kB JSON documents is the one workload that is
+mostly JSON, and it is faster by a quarter on both sides, for less CPU
+a statement (19.2 ms to 15.6 through the server, 15.4 to 11.3 held in
+the process). The CPU for a whole run of the server was 53.9-54.3 s
+before and 52.1-56.1 now, and the most memory it held 95.3-98.7 MB and
+98.3-99.4.
+
+Nine medians are under what they were, each but one with its range
+overlapping the one before it. The one is the embedded mailbox page,
+0.85×. It runs while the full-text index of the bulk load is still
+being merged beside it ("Nothing became slower", above), and the bulk
+insert before it now ends sooner, so that it meets the merging at
+another point: an inference, which was not taken apart. Run alone after the load, three runs of each
+tree at five times its length, it made 53,111-54,514 pages a second
+against 54,424-55,042 (0.98×); and on a tenth of the mails, merged,
+six runs of each at twenty times its length, 57,372-65,166 against
+64,485-66,948, medians 64,249 and 65,068 (0.99×). The page reads no
+JSON, and a build without the change to the sort of rows made
+51,715-64,344 there, median 63,390, so the sort is not it either.
+
+### Sorts that need not keep ties
+
+Measured against the tree before it (`main` at 9dc6504), built and run
+as in the section above, on the same machine.
+
+A stable sort (`sort`, `sort_by`, `sort_by_key`) keeps the elements
+that compare equal in the order they came in, and the standard library
+compiles one for each type of element and each way of comparing; an
+unstable one (`sort_unstable` and its kin) is smaller. Fifteen sorts
+are now unstable, each of elements no two of which compare equal
+unless they are equal throughout: names from a directory, in the VFS,
+the archive and the engine; the keys of the rows that refer to a row
+(`write.rs`); a plan's ranges; the rows of a full-text index as it is
+built, by their leading keys and then their place; a summary's groups;
+the pages of a checkpoint, by their id; a JSON object's keys when two
+objects are compared (`value.rs`); the cluster's databases, loads and
+kept files; and the query and headers of a request to an object store,
+as it is signed. A sort whose ties are part of the answer stays stable:
+the rows of a query's `order_by` (`exec::sort_rows`), a summary's
+changes, of which the older of two is kept, a full-text search's
+results, and a JSON object's entries (`json::sort_entries`).
+
+Two sorts were not needed. Dropping a table that another refers to
+names one such table, and a role is told of one it holds a right on if
+there is one: that is now the first such found, not the first after a
+sort. Removing a history removes the note that it ended last: the note
+is now moved to the end.
+
+An update's or a delete's `order_by` sorted the rows it found once for
+each kind of row the statement hands on (`targets` is generic over
+it). They are now sorted by their places (`order_of`), once; a place
+breaks a tie, so that rows that tie keep the order they were found in,
+as the stable sort kept them. A test holds it to that on seventy rows
+of four days (`rows_that_tie_in_an_ordered_write_keep_the_order_they_were_found_in`,
+in `engine/tests/planner.rs`), and fails when the tie is left to the
+sort.
+
+| The `database` binary, bytes | before | now | |
+|---|---:|---:|---:|
+| default | 3,241,104 | 3,203,952 | -37,152 (-1.1%) |
+| `--features tls` | 4,949,760 | 4,912,544 | -37,216 (-0.8%) |
+| `--features tls,cluster,objects` | 5,497,752 | 5,454,840 | -42,912 (-0.8%) |
+| The native module for Node | 3,078,312 | 3,040,808 | -37,504 (-1.2%) |
+| The native module for Python | 2,990,208 | 2,952,848 | -37,360 (-1.2%) |
+| The C library (`libhoie_database_embedded.so`) | 2,886,608 | 2,849,136 | -37,472 (-1.3%) |
+| The native library for Java | 3,053,048 | 3,015,640 | -37,408 (-1.2%) |
+
+The libraries lose the same 37 kB; with the cluster and object stores,
+their five sorts add 6 kB more.
+
+What a request costs, before and now, in instructions, counted as in
+the section above (the workload run once and three times over under
+`valgrind --tool=callgrind` from one connection, the difference
+divided by the requests between), two runs of each:
+
+| | before | now |
+|---|---:|---:|
+| A session lookup through the server | 27,870-28,048 | 27,917-28,003 |
+| A durable insert through the server | 43,797-43,798 | 43,986-45,051 |
+| An embedded session lookup | 22,090-22,096 | 22,100-22,134 |
+| An embedded durable insert | 41,462-41,495 | 41,517-41,546 |
+
+The embedded rows are up by two tenths of a percent at most (under
+90 instructions a request). The server's durable inserts vary from run to run by
+more than that: six runs of the tree before, and six of it with both
+this change and the one below, ranged over 43,389-44,728 and
+43,143-45,072.
+
+The benchmark, `--only ours` and then `--only embedded`, six runs of
+each tree, taken in turn with a third tree (the change below) in each
+of the six orders of the three: operations a second (rows for the bulk
+insert), the median and the range. Every binary was copied afresh just
+before (`cat old > new`), for a reason given below.
+
+| Workload | server, before | | now | | | embedded, before | | now | | |
+|---|---:|---|---:|---|---:|---:|---|---:|---|---:|
+| bulk load, statements | 27.6 | 26.2-28.8 | 28.3 | 27.3-28.9 | 1.03× | 31.2 | 29.6-31.6 | 29.6 | 28.8-31.7 | 0.95× |
+| bulk insert of JSON documents, rows | 15,468 | 13,668-17,082 | 15,933 | 13,122-16,785 | 1.03× | 32,781 | 30,300-39,743 | 33,608 | 30,495-35,042 | 1.03× |
+| session lookup with user (1 connection) | 93,216 | 87,526-94,579 | 92,481 | 88,061-97,588 | 0.99× | 328,265 | 307,763-386,253 | 360,503 | 287,542-392,149 | 1.10× |
+| session lookup with user (16 connections) | 108,488 | 93,972-117,130 | 109,039 | 101,892-114,324 | 1.01× | 932,867 | 595,462-1,111,909 | 799,022 | 719,771-1,117,872 | 0.86× |
+| durable insert (1 connection) | 18,122 | 16,806-18,595 | 18,242 | 17,565-18,464 | 1.01× | 16,993 | 16,015-27,918 | 17,836 | 16,670-26,202 | 1.05× |
+| durable insert (16 connections) | 44,737 | 32,258-53,149 | 44,774 | 32,777-53,224 | 1.00× | 49,534 | 40,686-67,350 | 45,388 | 41,104-64,893 | 0.92× |
+| rate-limit upsert, durable (8 connections) | 33,846 | 25,105-37,495 | 33,267 | 27,366-37,288 | 0.98× | 40,740 | 33,461-55,344 | 42,255 | 36,407-55,023 | 1.04× |
+| rate-limit upsert, unlogged (8 connections) | 65,078 | 54,171-71,404 | 62,897 | 57,804-70,898 | 0.97× | 84,200 | 74,501-113,764 | 84,769 | 76,345-108,353 | 1.01× |
+| mailbox page: newest 50 of 5,000 (4 connections) | 18,798 | 15,581-20,010 | 17,678 | 17,184-20,532 | 0.94× | 46,449 | 36,742-70,825 | 46,764 | 44,044-68,127 | 1.01× |
+| flag update by key (4 connections) | 19,185 | 14,341-22,242 | 17,940 | 17,308-21,691 | 0.94× | 23,216 | 20,709-27,189 | 23,535 | 20,263-27,674 | 1.01× |
+| transfer transaction: 2 reads, 3 writes (8 connections) | 11,186 | 9,220-12,138 | 11,037 | 9,919-12,903 | 0.99× | 18,011 | 16,032-25,969 | 17,295 | 15,995-19,046 | 0.96× |
+| count unread of a user's 5,000 mails (4 connections) | 588 | 493-622 | 571 | 526-616 | 0.97× | 643 | 608-829 | 675 | 574-818 | 1.05× |
+| full-text search, top 20 (4 connections) | 7,488 | 6,442-8,026 | 7,478 | 6,101-8,449 | 1.00× | 4,330 | 3,823-5,839 | 4,904 | 3,799-5,369 | 1.13× |
+| transfer transaction, all into one account (8 connections) | 3,473 | 3,099-3,789 | 3,555 | 3,322-3,925 | 1.02× | 9,997 | 9,362-10,737 | 11,114 | 10,735-11,848 | 1.11× |
+| transfer sent whole, as one request (8 connections) | 24,195 | 19,302-29,647 | 25,893 | 21,167-27,116 | 1.07× | 28,185 | 22,812-39,299 | 28,283 | 27,293-34,806 | 1.00× |
+| transfer sent whole, all into one account (8 connections) | 21,799 | 18,887-30,130 | 20,021 | 14,035-26,916 | 0.92× | 20,755 | 18,160-26,412 | 20,656 | 18,570-29,704 | 1.00× |
+| transfer in a serial transaction, all into one account (8 connections) | 3,631 | 3,550-4,460 | 3,827 | 3,692-4,170 | 1.05× | 20,748 | 11,684-26,221 | 21,457 | 16,458-25,604 | 1.03× |
+
+Every range overlaps the one before it, and the medians fall on both
+sides of it: nine of the seventeen server workloads and five of the
+seventeen embedded ones are under it. The server's memory when idle,
+as the benchmark reads it, was 3.77-3.88 MB before and 3.69-3.84 MB
+now; the most it held in a run, 98.2-102.9 MB and 97.4-101.1 MB; its
+CPU for a whole run, 42.1-47.9 s and 42.6-45.5 s. The embedded runs'
+CPU, the benchmark's own included, was 38.1-42.2 s and 37.6-43.6 s.
+
+**A binary written a moment ago is not one written earlier.** A server
+started from a binary just written, by the linker or by a copy, held
+up to about 1 MB more when idle than one started from a file written
+hours before: four starts of each, `Pss` 1,429-2,496 kB from the tree
+before, built hours earlier, and 2,527-2,609 kB from this one, just
+built; and 2,378-2,571 kB against 2,435-2,582 kB once both were copied
+afresh. The page cache holds a
+file just written otherwise than one read back, which is an
+inference that was not taken further. Two trees compared, one built a
+moment ago and the other an hour before, differ by it in memory, and
+in the runs above it seemed in speed too: before every binary was
+copied afresh, the tree built last came out lower in most of the
+embedded workloads, by a tenth or so, though it ran the same
+instructions. So the binaries compared are copied afresh together.
+
+**Left out: every task of one type.** The runtime compiles a task, for
+each of its two kinds of scheduler, once for each type of work it is
+given, and its pool once for each closure given to `spawn_blocking`.
+Boxing them all, the work of every task (`Pin<Box<dyn Future>>`) and
+every closure for the pool, took 39 kB more off the default build
+(3,165,288 bytes with the sorts), 65 kB off a build with TLS and 150 kB
+off one with TLS, the cluster and object stores, and 22 kB off each
+library, for the same instructions a request. In the runs above, as
+the third tree, its server came out under the tree before in fifteen
+of seventeen workloads, its durable writes the most (16 connections,
+0.87×; the durable upsert, 0.86×), and its embedded database over it
+in thirteen of seventeen; earlier sets, before the binaries were
+copied afresh, said otherwise in both. A box adds an allocation to
+every task started and a call through a pointer to every poll of one,
+and the connection's own task is polled for every request. It was
+left out until it can be shown to cost nothing.
+
 ### What is left
 
 | What is left | What it takes now | What it would give | Cost |
@@ -1527,6 +1837,8 @@ load").
 | **The 8 KiB a connection reads into** is most of the 11.6 kB an open one costs | 8 MB for a thousand idle connections | Half of it, with 4 KiB | A request between 4 and 8 KiB would take two reads from its socket: it was sized so that a small request is one |
 | **Allocations in a statement's way.** 24 for an embedded lookup and 130 for a transfer of five statements, a quarter of the transfer's instructions | Counted above | Perhaps a tenth of a transfer's CPU | The answer's rows and names are built as owned values at three levels; it is a change to what the engine hands the session |
 | **The reader of debugging information for backtraces** | 0.14 MB of the binary | That much | Not on a stable toolchain: it comes with the standard library as built |
+| **Functions of the same code folded into one** by the linker (`-C link-arg=-Wl,--icf=all` to `rust-lld`) | 37 kB of the binary that are second copies of identical machine code (4 kB with `--icf=safe`) | That much | Set for one linker: a build with another, or with the toolchain the crates' `rust-version` names, which links with the system's, would refuse it; and two functions folded into one share an address, which code that compares function pointers would notice |
+| **Every task of one type**: the server's tasks and its blocking work boxed ("Left out: every task of one type", above) | 39 kB of the default binary, 150 kB with TLS, the cluster and object stores | That much | Its server's durable writes came out a seventh lower in one set of runs and not in others: to be shown to cost nothing first |
 | **A runtime thread for each core, up to four**, with the engine's two | Seven threads when idle, each asleep; a thread's stack is address space until it is touched | Nothing measurable in memory | None worth its risk |
 
 ## At the small end, and the large
@@ -2051,9 +2363,9 @@ is level with the other on this machine, where the 99th percentiles
 of three runs of one target differ by more than a tenth (SQLite's
 here, 41.7 to 54.1 ms), and ahead of it on the continuous build's.
 
-What it cost: `serde_core`, the traits `serde_json` is built on, is
+What it cost: `serde_core`, the traits `serde_json` is built on, was
 named as a dependency of the protocol's crate, and was in every build
-already. The `database` binary is 31,688 bytes larger than before
+already (JSON has since become the protocol's own: "Footprint"). The `database` binary is 31,688 bytes larger than before
 (1.0%; each built the same way), and an idle server holds 4.69 MB
 against 4.58 MB, the medians of five starts of each, which differ from
 start to start by more than that (4.46 to 4.78 MB).
@@ -2884,6 +3196,142 @@ about 57 kB a database. A cluster's server holds a shard as a database,
 so 64 shards awake cost it about 5 MB, against CockroachDB's 398 MB at
 rest.
 
+## One user's account list
+
+The mail application asks for a user's accounts on every account list
+and every IMAP `LIST` or `SELECT`: the mail that is neither expunged, a
+draft nor spam, counted once under each address it was sent to, kept
+to the addresses on the user's domains, with for each the mails, the
+unread, the saved and the newest date, newest first. Over the rows
+that is a range of `mails_user_date`, an `each` over four JSON columns,
+and a `group_by`. On the host it runs on (one vCPU shared with the
+applications) the server's slow log gave it a median of 1.0 s for a
+user of 14,914 mails (p90 1.5 s), where Postgres had been much faster
+before the move.
+
+`./target/release/bench --accounts` makes that user (150 addresses of
+the user's own on three domains, 2,000 outside ones, 8% sent, 5% spam,
+1% expunged, bodies of 2 to 60 kB, 1 GB on disk) and runs the
+statement three ways: over the rows as the application sends it, from
+a summary index that keeps the same totals (`CLIENT.md`, "Summary
+indexes"), and on Postgres 16 over its rows; twenty times each after one
+run not counted, the summary two hundred times. The two answers of this
+server are compared and must be the same. Beside the time the client
+sees is the server's own time for the statement, which `explain` and
+the slow log give, and the server's CPU per statement. A 4-vCPU Xeon at
+2.1 GHz, 32 MB of cache, three runs (each figure is the range of the
+three):
+
+| the account list | median | p90 | server's own time | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 101.6-104.4 ms | 104.2-115.3 ms | 102.5-104.0 ms | 95.5-102.5 ms |
+| this server, from the summary index | 6.5-7.0 ms | 7.0-9.5 ms | 6.0-6.2 ms | 6.1-7.0 ms |
+| Postgres 16, over the rows | 72.7-84.4 ms | 83.7-89.5 ms | - | 74.5-82.5 ms |
+
+With each server on one CPU and the benchmark on the others
+(`BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256`), two runs:
+
+| the account list, one CPU | median | p90 | server's own time | server CPU each |
+|---|---:|---:|---:|---:|
+| this server, over the rows | 91.8-104.0 ms | 118.4-123.2 ms | 101.8-104.1 ms | 92.0-104.0 ms |
+| this server, from the summary index | 6.3-6.5 ms | 6.8-7.0 ms | 5.8-6.0 ms | 6.0 ms |
+| Postgres 16, over the rows | 84.9-85.5 ms | 87.1-87.2 ms | - | 81.5-83.0 ms |
+
+Over the rows the statement read 14,914 entries and 14,914 rows; from
+the summary, 1,876 entries (the user's groups: its own 150 addresses
+and the outside ones its sent mail went to) and no row. A statement on
+one connection uses one CPU either way, so pinning changes little here:
+what one CPU of the production host gives is a slower CPU shared with
+other work, which the benchmark cannot make. The production figure is
+the slow log's, the server's own time; against the server's own time
+here, about 103 ms, that host is about 9.7 times slower, and by the same
+factor the summary's 6 ms would be about 60 ms there. That is an
+estimate from the ratio, not a measurement on that host.
+
+Where the time over the rows went, taken apart on the same data, the
+statement made shorter a step at a time and timed in the process that
+holds the database (`Embedded`), so with no network in the figures:
+
+| what the statement does | ms |
+|---|---:|
+| reads the entries and the rows, counts them | 15 |
+| and tests three flags | 20 |
+| and makes the address lists out of four JSON columns | 69 |
+| and groups by address | 78 |
+| and counts and finds the newest date, sorted | 93 |
+| and keeps the user's domains (`ilike`) | 105 |
+
+With a page cache of 2 MB in place of 32 the first line was 31 ms and
+the last 127: the work is done per row, half of it parsing JSON, and
+not in reading pages. That is why the summary keeps the totals rather
+than the columns: an index that carried the columns would take away the
+first and third lines and leave a third of the time, still growing
+with the user's mail.
+
+Of what is left, most is the filter on the user's domains, six `ilike`
+and `lower` comparisons for each address, most of them outside ones:
+taken apart in the process as above, on a first version that kept the
+newest date in the group's entry, reading and decoding the 1,313 groups
+of that data took about 1 ms and the filter about 2.7 ms more. (Each
+group now also seeks its newest date's member.) `like` and `ilike` build their
+pattern (`text::Like::new`, in `eval.rs`) again for each value, even
+where it is a constant: that is what to look at next, for every query
+that uses them.
+
+What keeping it costs a write: durable writes one at a time on one
+connection, after a checkpoint (so that what the load or the index's
+build left to write out is not counted to them), with the client's time
+and the server's CPU per write:
+
+| a durable write, three runs | without the summary index | with it |
+|---|---:|---:|
+| insert a mail (500) | 683-738 µs, CPU 480-520 µs | 741-818 µs, CPU 540-560 µs |
+| change its read flag (2,000) | 125-133 µs, CPU 60 µs | 169-172 µs, CPU 80-95 µs |
+| the same, one CPU (two runs): insert | 677-742 µs, CPU 380-420 µs | 769-885 µs, CPU 480 µs |
+| the same, one CPU: change the read flag | 150-152 µs, CPU 65-70 µs | 171-182 µs, CPU 90-100 µs |
+
+A change of a flag the summary counts leaves the mail in its groups
+(no column of the keys or the filter changed): its totals are worked
+out again from the new row, and each group's entry is read and written
+once. In the process, with syncs off, a flip of the read flag took 15.4 to
+18.6 µs with the summary against 7.0 to 7.7 without (three rounds),
+having taken 20.6 to 22.1 before the summary's keys and filter were
+worked out once per row image rather than twice. An earlier version of the benchmark built the index
+just before the writes it timed, and counted the checkpoint of that
+build to them: flag changes then seemed to cost 145 µs more. Building
+the index over the 14,914 mails already there took 158 to 179 ms.
+
+### What it costs a server that has none
+
+The kind is in every build. Against `main` before it, on the same
+machine:
+
+- **The binary**: 3,382,760 bytes against 3,261,112, 121,648 bytes
+  (3.7%) more, the release build of each on this machine.
+- **Memory when idle**: 4.74 to 4.82 MB held, three starts, against
+  4.68 to 4.72 MB.
+- **Requests**: the benchmark's workloads that read through indexes and
+  write rows of a table with indexes, on a server with no summary index,
+  three runs of each build interleaved, each server driven by its own
+  build of the benchmark (operations a second; server CPU per
+  operation):
+
+| workload | before | with the kind |
+|---|---:|---:|
+| session lookup, 1 connection | 76,572-77,627/s; 8.0-8.5 µs | 82,033-102,216/s; 5.5-7.5 µs |
+| durable insert, 1 connection | 16,314-17,728/s; 35 µs | 6,388-15,915/s; 35-50 µs |
+| mailbox page, 4 connections | 14,870-15,998/s; 112-118 µs | 15,177-15,561/s; 110-111 µs |
+| flag update by key, 4 connections | 13,337-14,489/s; 102-113 µs | 14,909-16,224/s; 95-105 µs |
+| count unread of 5,000, 4 connections | 453-487/s; 6.4-7.0 ms | 459-482/s; 6.5-6.9 ms |
+
+Every figure is within what the same build varies by from run to run.
+The one that stands out, a run of durable inserts at 6,388 a second,
+waited on the disk: its CPU per insert was 50 µs and its p99 830 µs
+where the others' were 115 to 181 µs. What the kind adds to a request
+that meets no summary index is a test of each index's kind as a row is
+written and as a ranged index is read, and a look for the named index's
+view when a query names one.
+
 ## Running it
 
 ```sh
@@ -2903,6 +3351,7 @@ BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this 
 ./target/release/bench --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
 BENCH_TPCC_BATCH=1 ./target/release/bench --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
 ./target/release/bench --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/order.rs
+./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB
 ```
@@ -2937,8 +3386,8 @@ line saying so, as Postgres is.
 For automated checks, `--json <path>` writes the run's figures as JSON
 alongside the Markdown table, and repeatable `--workload <exact name>`
 selects workloads without comma ambiguity. `bench/guard.py` runs the
-embedded-vs-SQLite and server-vs-Postgres comparisons against
-`bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, ratios of the
+embedded-vs-SQLite, server-vs-Postgres, router-vs-server and
+router-vs-rqlite comparisons against `bench/thresholds.json` (ops/s ratios, CPU µs/op ratios, ratios of the
 99th percentile where a workload's tail is held, and memory/disk
 ceilings), running two targeted confirmation passes on any breach and
 judging by the median of all three runs so neither a single VM blip nor a
@@ -2970,8 +3419,9 @@ to 0.69 of Postgres's; so each lookup on one connection is held in CPU
 too. A seventh run on one CPU is not among
 them: on its machine two limits that one CPU does not touch failed as
 well (the tail of the bulk insert against SQLite, and rqlite's CPU on
-sixteen connections), so the guard fails there whatever these are.
-There the server took 1.09 of Postgres's rate on one connection and
+sixteen connections), so the guard failed there whatever these were;
+it now puts such a breach down to the runner where the same figure
+passes against the base (below). There the server took 1.09 of Postgres's rate on one connection and
 0.89 of its CPU, and the router 1.35 of rqlite's rate. Three are left wider: Postgres's
 full-text search, whose own rate went from 84 to 2,090 searches a
 second from one run to another; the bulk insert of JSON documents,
@@ -2991,25 +3441,72 @@ machine moves far less: in two runs of the comparison below on the
 continuous build's machine, each of a build against itself, each
 workload it holds stayed within 0.82 and 1.20 of itself, and within
 0.89 and 1.07 in one of them. So the guard also measures the
-embedded engine and the server against themselves as an earlier commit
-built them (`--base-binary` and `--base-bench`), each run by its own
-build's benchmark: the pull request of a release against the release
+embedded engine, the server and the cluster's router against themselves
+as an earlier commit built them (`--base-binary`, `--base-bench`, and
+`--base-cluster-binary` for the router), each run by its own build's
+benchmark: the pull request of a release against the release
 before it, any other pull request against the branch it is for, and
-the night's run against `main` as it was a day before, which a night
-after a day of no merges does not repeat (`bench/base_commit.sh`). The
+the night's run against `main` as it was a day before, and a night
+after a day of no merges against the last release, the newest
+`rust-v<version>` tag `main` holds, so that it too has a base to tell the
+runner by, and measures what has come in since that release
+(`bench/base_commit.sh`; before any release, or on the release itself,
+there is none). The
 two run in turn, three rounds, which goes first alternating from round
 to round so that a machine that slows or speeds over the run favours
 neither, and each workload is judged by the median of its rounds'
 ratios, this build's over the base's, against the `against_base` floor
 on the rate and ceiling on the CPU an operation in
 `bench/thresholds.json`; one that breaches runs two rounds more, and is
-judged by the median of the five. A limit that cannot be told from the
+judged by the median of the five. A rate there is judged otherwise:
+by the more favourable of that median and of each build's fastest
+round over the other's. A stall of the continuous build's disk slows
+the rounds it falls in and never speeds one, so the fastest round of
+each build is what it does unstalled on that runner. A round in which
+the base is lucky (a full-text search that finds its index merged) is
+outvoted by the median; one in which this build is lucky is not, and
+carries it. A change that slows every round lowers both, and fails: an
+extra sync, or a wait, on every commit. One that slows only some of its
+rounds passes on the rate, by however much it slows them, and the tail
+shows it only where the tail is held, which of the rates held against
+the base is the bulk insert's alone. Put on the rounds of 731 rates of
+builds of the same code, a slowdown of 30% in two rounds of three
+passed 96% of them this way and 12% by the median alone; one of 20% in
+every round 62% and 50%; one of 25% in every round 9% and 8%. Judged by the median alone, builds of the same code failed
+the rate floor on runners whose disk stalled under one of them for a
+round or two: the server's transfer sent whole, all into one account
+at 0.65 of itself, the router's durable insert on sixteen connections
+at 0.76, the server's bulk load at 0.75; by their fastest rounds they
+were 0.99, 0.97 and 1.02. Where even that fails while the base's own
+rounds of the workload were more than five times apart
+(`unsteady_base_spread`), the runner's disk could not measure that
+rate at all, and the breach is put down to the runner: of 606 rates
+against the base in the guard's runs, the base's rounds were at most
+3.8 times apart, but in one 26 times (the server's transfer sent whole,
+as one request, from 25,801 a second to 992), where this build's
+fastest round was 0.55 of the base's. This build's own rounds must be as
+far apart too: a change that is steadily slower, whose writes the disk
+flushes during the base's next rounds, is not excused by the stalls it
+leaves them; and this build's unsteadiness alone excuses nothing. The router is measured on every
+workload the cluster's and rqlite's suites hold. The bulk insert of
+JSON documents is held on its 99th percentile too (1.43, a quarter past
+the most of 22 comparisons on the continuous build's machine, 1.14),
+and each target's CPU over the whole run, the median of the three full
+rounds, against a ceiling of its own (`max_total_cpu_ratio`, 1.25). A limit that cannot be told from the
 noise is null there: the CPU of the embedded engine's lookup and
 insert on one connection, which is two to five of the 10 ms ticks the
-kernel counts CPU in, and both limits of the server's durable insert on
-one connection, which ran at about 13,500 a second on the continuous
-build's disk or about 5,000, from one run to the next, whichever build
-it was. The server's session lookup on one connection, which ran with
+kernel counts CPU in, and so the CPU of the durable insert on one
+connection, of the embedded engine, the server and the router alike: it
+is counted in steps of about 5 µs an insert against 15 to 80, and
+builds of the same code put it at up to 1.5 of itself. Its rate is
+held, on all three: the server's ran at about 13,500 a second on the
+continuous build's disk or about 5,000, from one run to the next,
+whichever build it was, which judged by the median of its rounds alone
+could not be held; by each build's fastest round too, builds of the
+same code have measured 0.90 to 1.41 of each other on the server, and
+0.96 to 1.65 on the router, in every run since the benchmark took one
+CPU for a workload on one connection, while a wait of 200 µs added to
+each sync of the log brings them to 0.36 and 0.40. The server's session lookup on one connection, which ran with
 its middle request at 13 to 15 µs or 31 to 37 µs as the benchmark and
 the server landed on the CPUs, is held now that both run on one (see
 "The run"): measured twice in each of four runs of the guard, once
@@ -3020,10 +3517,60 @@ build: the full-text search (0.5 and 2.0), which fell
 to 0.60 to 0.69 of the other build's rate in three of eleven rounds, as
 it finds its index merged or not, and the CPU of the transfer all into
 one account (1.6), which rose to 1.33 to 1.46 of the other's in three.
-A workload the base's thresholds do not name is new, and is not
-measured against it. A change to what a
+A first connection to a cluster has no limit there: it reports no CPU, and its rate was 0.66 of itself in the first
+run of the comparison, which was of a build against itself. A workload the base's thresholds do not
+name is new, and is not measured against it. A change to what a
 workload does is measured as a change in how fast it is done: one that
 means to change it renames it.
+
+The base also says whose a breach of a rival's limit is. A ratio to a
+rival moves with the machine the run is given as well as with the
+build; a ratio to the base, measured on that machine in the same run,
+moves with the build alone. Limits against a rival come from runs the
+guard passed, so a kind of runner slower than any of those never widens
+them, and on such a runner the guard failed builds that `main` failed
+too: on one, the server took 14.0 µs a lookup whichever of the two
+builds it was, and 0.90 of Postgres's CPU against a ceiling of 0.87.
+So a rival's limit that breaches while the same figure of the same
+workload, against the base, is within the runner's band is put down to
+the runner: the summary lists it under "Breached by the runner, not by
+this build" and marks it `RUNNER`, each with the figure against the base
+and the band, the job's log warns of it, and the run passes. The band
+(`runner_band` in `against_base`) is what identical builds differ by on
+the continuous build's machine, and no more: 0.90 on the rate and 1.10 on
+the CPU an operation (the rate by the estimate above, the CPU by the
+median of its rounds), where builds of
+the same code measured 0.89 to 1.05 and 0.97 to 1.07 when the
+comparison was first run (above); 1.10 on the total CPU, which was 0.99
+to 1.01; and, on the bulk insert's 99th percentile, 1.35 for the
+embedded engine and 1.43 for the server, the most the same code reached
+in a comparison with itself. That tail moves far more than the rate or
+the CPU: most such comparisons kept it within 1.14, but one put the
+embedded engine at 1.35 and another the server at 1.43, its ceiling, so
+a band that covers what the same code does is barely narrower than the
+ceiling there. The full-text search
+and the contended transfer, wider against the base, need no wider band:
+the same code kept the search's rate at 0.96 or more and the transfer's
+CPU at 1.07 or less. A suite's total CPU ratio to
+its rival is put down to the runner only by the CPU of that suite's own
+workloads against the base, taken from the same full rounds, and only
+while the target's CPU over the whole run is within the band too:
+the router's whole run is of the cluster's and rqlite's workloads
+together, and a cost confined to one suite's would move it by half as
+much; and the embedded engine's suite's workloads include the bulk
+insert of documents, on a database of its own that neither side's whole
+run counts, which is most of their CPU. Where one of the suite's workloads reports no CPU, or is not run
+against the base, there is no such figure and nothing to excuse it; so
+the cluster suite's total CPU ceiling, which a first connection reports
+no CPU of its own beside, is never excused. Nothing else is: a breach fails where the figure
+against the base is outside the band, though within the base's own
+limits (listed under "Breached, and not by the runner alone"), where it
+breached, where the base held no such figure or has no band for it (a
+run with no base, a workload new to it, a limit of null there), and
+always for idle and peak memory and disk, which are this build's own
+and no ratio to anything. What that gives up is a drift of no more than
+the band each release, wearing down the lead over a rival: that is
+reported and not failed, and the night's runs show it.
 
 A third comparison is of this server with itself: as the one server of a
 cluster, reached through the cluster's router (`--only cluster`, with

@@ -1,0 +1,56 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>12</LangVersion>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Hoie.Database</RootNamespace>
+
+    <PackageId>Hoie.Database</PackageId>
+    <Version>0.1.8</Version>
+    <Authors>hoiekim</Authors>
+    <Description>The database held in the application's own process, through the C# client</Description>
+    <PackageTags>database;embedded</PackageTags>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/hoiekim/database/tree/main/bindings/csharp#readme</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/hoiekim/database.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <!--
+    The native library of bindings/c, built for this machine with
+    `cargo build -r -p hoie-database-c` in bindings/: copied next to
+    what is built here, where it is looked for first. Not packed: a package
+    carries the libraries put under runtimes/<rid>/native/ before packing.
+  -->
+  <PropertyGroup>
+    <LocalLibraryDirectory>$(MSBuildThisFileDirectory)../../../target/release/</LocalLibraryDirectory>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(LocalLibraryDirectory)libhoie_database_embedded.so" Condition="Exists('$(LocalLibraryDirectory)libhoie_database_embedded.so')" Link="libhoie_database_embedded.so" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="$(LocalLibraryDirectory)libhoie_database_embedded.dylib" Condition="Exists('$(LocalLibraryDirectory)libhoie_database_embedded.dylib')" Link="libhoie_database_embedded.dylib" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="$(LocalLibraryDirectory)hoie_database_embedded.dll" Condition="Exists('$(LocalLibraryDirectory)hoie_database_embedded.dll')" Link="hoie_database_embedded.dll" CopyToOutputDirectory="PreserveNewest" Pack="false" />
+    <None Include="runtimes/**/native/*" Pack="true" PackagePath="runtimes/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hoie.Database.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../../../clients/csharp/src/Hoie.Database.Client/Hoie.Database.Client.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="../../../../LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+</Project>

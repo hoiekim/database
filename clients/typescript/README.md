@@ -67,16 +67,128 @@ usually said in SQL are said here. The bytes on the wire are
   theirs whatever `work` does; `db.begin()`, `db.beginOptimistic()` and
   `db.beginRead()` hand the transaction to the caller, who calls
   `commit()` or `rollback()`. The same goes for a `LockGuard` and
-  `unlock()`.
+  `unlock()`, and for the `Held` of `db.admin.hold(name)` and
+  `release()` or `dropDatabase()`.
 - **`db.transaction(work)` may call `work` more than once,** as in the
-  Rust client: twice beside other writers, then as the database's only
-  writer.
-- **It greets the server with protocol version 2** (`PROTOCOL_VERSION`),
-  so it has none of what later versions added: no prepared statements
-  or `param(n)`, no transaction that begins with its first statement in
-  one request, no batches, and no `explain`. It cannot set `keep_start`
-  on a column, and a table that uses `keep_start` is described to it
-  without the setting.
+  Rust client: see "Transactions".
+- **Times are seconds,** in a `number`, where the Rust client has a
+  `Duration`: the settings `statementTimeout`, `lockWait` and
+  `connectTimeout`, and the `took` of `db.explain(..)`.
+- **`Prepared` and `Batch` take builders:** a `Query`, `Insert`,
+  `Update` or `Delete`, as the Rust client's `Statement` does. A
+  builder's `.spec` alone does not say which of the four it is, and is
+  refused.
+- **It greets the server with protocol version 11** (`PROTOCOL_VERSION`),
+  so it needs a server that speaks it: one released with sharded databases
+  (`docs/CLIENT.md`, "A sharded database") or since. An older server refuses the
+  greeting with `ProtocolMismatch`, which `connect` rejects with; the
+  client does not fall back to an older version. Upgrade the server
+  first: a server answers every older client as before.
+- `serial(work)` begins a serial transaction on a directory held in
+  the application's process, and is `exclusive` over a server
+  (`docs/CLIENT.md`).
+
+## Prepared statements
+
+A statement run often is prepared once, with `param(n)` where its
+values go, and run with a value for each:
+
+```ts
+import { Batch, KeyRange, Prepared, Query, Update, col, param } from "@hoie/database-client";
+
+const byToken = new Prepared(Query.table("sessions").index("sessions_token", KeyRange.eq([param(0)])));
+const session = (await db.execute(byToken, [tokenHash])).opt();
+```
+
+Each connection sends the statement once, and after that its number
+and the values alone. It belongs to no client or connection: build it
+once, when the application starts, and use it with any client, in a
+transaction or not. A connection whose server has let go of it (the
+server keeps 256 a connection) is told so and sends it again, without
+the caller seeing. The values are a list, `[value]` for one; `param(n)`
+takes a number from 0 to 2^32 - 1.
+
+## Transactions
+
+`db.transaction(work)`, `db.exclusive(work)` and `db.read(work)` begin
+the transaction on the server with its first statement, in the same
+request: until then it has sent nothing and holds nothing, and one that
+runs no statement sends nothing at all. What it sees of the database is
+as of that statement. `db.begin()`, `db.beginOptimistic()` and
+`db.beginRead()` begin theirs at once.
+
+`db.transaction(work)` runs `work` first beside other writers, and runs
+it again when another writer's commit changed what it read: as many
+runs beside the others as `optimisticRuns` says (`?optimistic_runs=n`,
+2 unless set), then as the database's only writer, which cannot
+conflict. While more than a third of the client's transactions conflict
+on their first run, one that conflicts goes straight to the write lock,
+and only one transaction in eight is run beside the others at all, to
+notice when the conflicts are over. `optimisticRuns: 0` runs every
+transaction as the only writer. `work` should do nothing but talk to the
+database through the transaction it is given; `exclusive` runs once.
+
+## Batches
+
+Statements that need nothing from each other's answers run as one
+transaction in one request:
+
+```ts
+const [debit, credit] = await db.batch(
+  new Batch()
+    .add(Update.table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance").sub(amount)))
+    .expect(1)
+    .add(Update.table("accounts").key([to]).set("balance", col("balance").add(amount)))
+    .expect(1)
+    .addPrepared(record, [from, to, amount]),
+);
+```
+
+All take effect or none does, and they are on disk when it resolves;
+the result is each statement's `Rows`. `expect(n)` says how many rows
+the statement before it must affect (a query: return): any other number
+stops the batch with `ErrorCode.Unmet`, and nothing of it takes effect.
+A `Batch`, like a builder, is not changed by what is built from it.
+
+## Explain
+
+`db.explain(query)`, or `db.explainPrepared(prepared, values)`, runs a
+query and says what it made the server read instead of giving its rows:
+`indexEntries`, `rowsRead`, `rowsReturned`, `took` (seconds) and `way`,
+the way into each table, such as `"mails" by index "mails_user_date",
+chosen`. `Query.table(t).whole()` asks for the whole table in key order
+as the way in, where the server would otherwise choose one from the
+filter.
+
+## Summary indexes
+
+A summary index keeps totals per group as rows change, so a grouped
+aggregate costs its groups, not its rows (`docs/CLIENT.md`, "Summary
+indexes"). It is made as the Rust client makes it: `on`, `onEach` and
+`filter`, then `summary(names, totals)`, each total a `[name, aggregate]`
+of `count()`, `count().filter(..)`, `sum(x)`, `min(x)` or `max(x)`:
+
+```ts
+import { IndexDef, KeyRange, Query, col, count, max, sum } from "@hoie/database-client";
+
+const byCustomer = new IndexDef("orders_by_customer")
+  .on(["customer"])
+  .onEach(col("tags"))
+  .filter(col("amount").ge(0))
+  .summary(["customer", "tag"], [
+    ["count", count()],
+    ["unpaid", count().filter(col("paid").eq(false))],
+    ["total", sum(col("amount"))],
+    ["latest", max(col("placed"))],
+  ]);
+await db.createIndex("orders", byCustomer);      // or in the table: new TableDef("orders")...index(byCustomer)
+
+// One row per group: customer, tag, count, unpaid, total, latest.
+const groups = await db.query(Query.table("orders").index("orders_by_customer", KeyRange.eq(["ann"])));
+```
+
+`describe()` gives a summary index with `index.kind === "summary"`, its
+`names` and its `totals`.
 
 ## Values
 
@@ -148,17 +260,67 @@ await Client.connect("database://shop:secret@database.example.com?tls=on");
 |---|---|---|
 | `tls=on` | `{}` | TLS, the server verified against the authorities Node trusts: its own list, with what `NODE_EXTRA_CA_CERTS` adds |
 | `tls_ca=<file>` | `{ ca }` | verified against the authorities in that PEM file, and no other |
+| `tls_cert=<file>` | `{ cert }` | the server is whoever presents exactly the first certificate in that PEM file and holds its key: no authority, name or date is asked. For a server with a certificate of its own making |
 | `tls_name=<name>` | `{ name }` | the name or address the certificate must be for, where that is not the host |
 | `tls=off` | absent | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
-certificate and the name it is for: there is no setting that encrypts
-without verifying, and no falling back to a connection in the clear. A
-server that cannot be verified, or that serves no TLS, rejects with a
-`DbError` of code `Connection` before the password is sent. Only
-TLS 1.3 is spoken. The Rust client's `tls_cert`, which takes one exact
-certificate for the server's, is not here.
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves, and
+`tls=off` beside any of them is an invalid URL; so are `tls_ca` and
+`tls_cert` together. A client that asks for TLS always verifies the
+server: there is no setting that encrypts without verifying, and no
+falling back to a connection in the clear. A server that cannot be
+verified, or that serves no TLS, rejects with a `DbError` of code
+`Connection` before the password is sent. Only TLS 1.3 is spoken.
+
+Certificates are read as the Rust client reads them. Each certificate in
+the `tls_ca` file is an authority by itself, as the issuer of one in the
+server's chain: an intermediate alone is enough, but the server's own
+certificate is none unless it signed itself (its issuer is its subject,
+and its own key made its signature), and even then it is asked what
+follows. An intermediate alone as `tls_ca` needs Node 20.18 or 22.9 and
+later; an older Node refuses it. With `tls_ca` and with `tls=on` alike,
+each certificate below the authority (and the server's own, where it is
+its own authority) is of version 3 and within its dates; where it names
+the uses of its key, serving itself is one of them (any use is not, nor
+is Server Gated Cryptography); it is signed with RSA and SHA-256, -384
+or -512 (RSA-PSS too), ECDSA and SHA-256 or SHA-384, or Ed25519; it
+marks no extension critical but keyUsage, subjectAltName,
+basicConstraints, nameConstraints, cRLDistributionPoints and
+extendedKeyUsage; the server's own is no authority's by its
+basicConstraints, whatever the uses of its key, and every one above it
+is one, within the path length it allows, and at most six of them stand
+between the server's own and the authority. The authority itself is
+asked only its key: every key of the chain, the authority's included,
+is RSA of 2048 to 8192 bits with an odd exponent of 3 to 2^33-1, both
+written as DER writes them (no needless leading zero), EC on P-256 or
+P-384 with its point uncompressed, or Ed25519, and none is one of the
+eMudhra keys webpki distrusts.
+The names an authority or an intermediate is constrained to are kept;
+the server's own certificate that is its own authority and constrains
+names is refused, since Node would not hold it to them. The name
+(`tls_name`, or the host) must be one of the certificate's
+subjectAltName names or addresses, never its common name, and a `*`
+matches one whole leftmost label (`*.example.com`, never
+`d*.example.com`). Only the CERTIFICATE blocks of a `tls_ca` or
+`tls_cert` file are read, so it may hold the key too. With no name at
+all (no host, a host of `[]`, or `tls: { name: "" }`), TLS cannot be set
+up: that is a `Connection` error before anything is dialed, after the
+files are read, as in the Rust client.
+
+## A Unix domain socket
+
+A client on the server's own host can connect through the socket the
+server listens on (its `DATABASE_SOCKET`), which spares each request
+the trip through the network stack:
+
+```ts
+await Client.connect("database://shop:secret@localhost?socket=%2Frun%2Fdatabase%2Fdatabase.sock");
+// or { ...config("localhost", 5454, "shop", "secret"), socket: "/run/database/database.sock" }
+```
+
+The host and port are then not used. A socket is not encrypted, and
+TLS beside it is refused with `InvalidRequest`. Windows has none: there
+a socket is refused with `Connection`.
 
 ## Errors
 
@@ -191,6 +353,26 @@ cluster").
 dump of the connection's own database need the administrator's password
 (`Client.connect("database://<admin password>@host")`).
 
+With an archive (the server's `DATABASE_ARCHIVE`):
+`base(databases)` writes a base of the named databases, or of all of
+them; `archive(history, commits)` reports what the archive holds of a
+history, with every commit's position and time when `commits`; and
+`recover(from, moment, target, replace, password)` makes `target` what
+`from` held at a moment: `Moment.End`, `Moment.time(timestamp or date)`
+or `Moment.position(generation, offset)` as `archive` lists them.
+
+Between servers built with `cluster`: `hold(name)` holds a database for
+a move, so that it takes no write until the `Held` it gives is released
+or drops the database; `moveDatabase(source, destination, name)` moves
+a database with everything it holds from one server to another, the two
+clients having each server's administrator's password, and leaves it on
+the source, and nothing at the destination, if anything fails before the
+destination has been sent the end of the restore. After that, a lost
+connection to either server is reported as not known, with what to look
+at, and a move cut off may leave it on both, the source's then taking
+writes again and being the one to keep. In a cluster, `attach(name, force)` and
+`detach(name)` ask a server to take a database or to let it go.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -209,10 +391,24 @@ of the same code, whose message names the role and the table: `role
 "reader" may not read table "orders"`. A revoke binds the next statement
 of a client that is already connected.
 
-This client cannot make a role or grant it anything: those requests are
-of a later protocol version than it greets with. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+A client with the database's own password makes and grants the roles,
+through `db.roles`:
+
+```ts
+import { Rights } from "@hoie/database-client";
+
+await db.roles.create("reader", "<role password>");      // or createIfNotExists
+await db.roles.grant("reader", Rights.READ, "orders");
+await db.roles.grantEverywhere("reporting", Rights.READ); // every table, those made later too
+await db.roles.revoke("reader", Rights.READ, "orders");   // revokeEverywhere for every table
+await db.roles.setPassword("reader", "<new password>");
+await db.roles.drop("reader");                           // or dropIfExists
+const listed = await db.roles.list();                    // [{ role, table, rights }], table null for every table
+```
+
+`Rights` are bits combined with `|`: `READ`, `INSERT`, `UPDATE`,
+`DELETE`, `SCHEMA`, with `WRITE` the middle three and `ALL` every one; a
+bit that is no right throws `RangeError` before anything is sent.
 
 ## In the application's process
 
@@ -221,12 +417,21 @@ and gives this client of it (`bindings/node` in the repository). It
 does so with `Client.connect(config, connector)`: the connector opens a
 `Transport` for each of the client's connections, which answers the
 frames the client writes as a server would, and the address in
-`config` is not used.
+`config` is not used. `@hoie/database-wasm` does the same, under Node or
+in a browser's page.
+
+In a browser the client loads with no Node module (a bundler takes it
+by the `browser` condition of its `#socket` import), and connects only
+by a connector: a page has no sockets, and a connection to a server is
+refused. That is the platform's limit, and so are two settings, which
+are refused there with `Connection`: `socket`, since a page has no Unix
+domain sockets either, and `tls_cert`, since a page reads no file by its
+path.
 
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database: TLS, a hold, a move and a cluster
 cd clients/typescript
 npm ci
 npm test
@@ -237,12 +442,26 @@ npm test
   crate's own tests) encodes to the same bytes here, and every response
   in it decodes to what it describes.
 - `test/builders.test.ts`: the builders say what the Rust builders say.
+  Among them the summary index of `test/summary.ts`, which is the golden
+  vector `request.ddl.create_index.summary`: `integration.test.ts` makes
+  it on a server, describes it back as sent, and reads its totals after
+  inserts, updates and deletes.
+- `test/requests.test.ts`: the requests the golden vectors do not hold
+  (prepared statements, a transaction's first statement, batches,
+  explain, roles, the archive, a move), byte by byte: against the
+  example `docs/PROTOCOL.md` gives where it gives one, and otherwise
+  against bytes written out from the layout its tables give; what the
+  builders refuse, and what a browser refuses.
 - `test/values.test.ts`: JavaScript values, URLs and rows, without a server.
 - `test/integration.test.ts`: every kind of request against a real
-  server, in the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role (the roles themselves
-  are made with the server binary's `database role` commands). Skipped if
+  server, in the clear, under TLS with the certificates of
+  `protocol/fixtures/tls`, and through a Unix domain socket; roles made
+  and connected as; a server with an archive, a database held and moved
+  between two servers, and a cluster of two. Skipped if
   no server binary is found; `DATABASE_BIN` names one. With
   `DATABASE_TEST_EMBEDDED=1` the same tests run against a directory held
   in the test's process by the package `@hoie/database`, built in `bindings/node`,
-  but for those about what only a server has.
+  but for those about what only a server has; with `=wasm` by
+  `@hoie/database-wasm` under Node's WASI, and with `=wasm-browser` by the
+  same as a browser's page runs it, in a worker on its own WASI, run
+  under Node.

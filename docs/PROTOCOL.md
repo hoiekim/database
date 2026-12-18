@@ -7,8 +7,8 @@ differ, the code is right and this file has a bug.
 
 Three things keep them from differing:
 
-- `protocol/fixtures/vectors.json` holds 105 named messages of
-  version 2, each described in JSON and given as the bytes the Rust
+- `protocol/fixtures/vectors.json` holds 110 named messages of
+  version 10, each described in JSON and given as the bytes the Rust
   crate encodes it to. A test of that crate (`protocol/tests/vectors.rs`)
   fails when the file is no longer what the crate encodes, and another
   checks the limits this document states.
@@ -21,10 +21,10 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **8**. What a version after 2
+This document describes protocol version **10**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
-it all in one place. The golden vectors are of version 2, and the
-clients in `clients/` greet with version 2.
+it all in one place. The golden vectors are of version 10, and the
+clients in `clients/` greet with version 10.
 
 ## The connection
 
@@ -160,7 +160,7 @@ Hello: version u32, server str        the server's own version, 10, whatever the
 ```
 
 or with an `Error` response, after which it closes the connection:
-`ProtocolMismatch` if the client's version is below 2 or above 9
+`ProtocolMismatch` if the client's version is below 2 or above 10
 (see "Versions"), `AccessDenied` if the database or the role does not exist or the
 password is wrong (none of these is told from another), or if the greeting came
 in the clear to a server that requires TLS (see "TLS"), `InvalidRequest`
@@ -836,9 +836,11 @@ IndexDef:
   filter   opt(Expr)                  only rows for which this is true are in the index
   kind     u8 tag:  0 Ordered
                     1 FullText: config u8 (0 simple, 1 english), fields list(TextField)
+                    2 Summary: names list(str), totals list(Total)      from version 10
 
 IndexKey:    expr Expr, desc bool, each bool
 TextField:   expr Expr, weight f64
+Total:       name str, expr Expr      an Agg: count, sum, min or max, not distinct
 ForeignKey:  name str, columns list(str), ref_table str, ref_columns list(str), on_delete u8
 Check:       name str, expr Expr
 ```
@@ -846,6 +848,17 @@ Check:       name str, expr Expr
 - An index key is a column (an `Expr` of tag 2) or any expression over
   the row. With `each`, the expression gives a list and the row is
   indexed once under each distinct item.
+- A summary index (kind 2, from version 10) keeps one entry per
+  distinct value of its keys, with `totals` over the rows under it that
+  pass its `filter` (`CLIENT.md`, "Summary indexes"). `names` names each
+  key, one per key; a query that names the index reads one row per
+  group, whose columns are the keys under those names and then each
+  total under its own. A total is an `Agg` of count (0), sum (1), min
+  (2) or max (3), with or without an argument and a filter, never
+  `distinct`. A summary index cannot be unique, and a name may not repeat
+  among its keys and totals: either is `InvalidRequest`. A server
+  describes a table's summary indexes only to a client that greeted with
+  version 10 or more (see "Versions"); reading one needs nothing new.
 - A column's `flags` byte is, from version 5, what was the bool
   `auto_increment` in versions 2 to 4. A column without `keep_start` has
   `flags` 0 or 1, the same byte in every version. A decoder refuses a
@@ -1268,16 +1281,18 @@ takes nothing away:
 | 7 | The access `Whole` (5); the fifth column of an `Explain`'s answer, `way` |
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
-| 10 | The admin request `CreateSharded` (24) |
+| 10 | The index kind `Summary` (2) (see "Definitions") |
+| 11 | The admin request `CreateSharded` (24) and the request `Shard` (23), with what it carries (see "A sharded database") |
 
 **What the server does today.** It speaks versions 2 to 10. It answers a
 `Hello` that names a version in that range with its own, 10, and refuses
 any other with `ProtocolMismatch`, then closes the connection. It
 answers every request it can decode in the same way whatever version
-the client greeted with, with two differences: to a client that greeted
-with less than 5, it describes its tables without `keep_start`; and to
-one that greeted with less than 7, it answers an `Explain` with four
-columns, without `way`.
+the client greeted with, with three differences: to a client that greeted
+with less than 5, it describes its tables without `keep_start`; to one
+that greeted with less than 7, it answers an `Explain` with four
+columns, without `way`; and to one that greeted with less than 10, it
+describes its tables without their summary indexes.
 
 **The rule a client is written to.** It holds for this server and for
 those after it:
@@ -1289,7 +1304,8 @@ those after it:
   reads `keep_start` at least 5, one that sends the requests about
   roles 6, one that sends `Whole` or reads `way` 7, one that sends `Base`,
   `Archive` or `Recover` 8, one that sends `Hold`, `Attach` or
-  `Detach` 9, and one that sends `CreateSharded` 10.
+  `Detach` 9, one that reads a summary index's definition 10, and one
+  that sends `CreateSharded` or `Shard` 11.
 - A server answers `ProtocolMismatch` to a version it does not speak,
   in its answer to `Hello`, and to nothing later. A server may speak
   several versions; a client must not assume which, and must be ready
@@ -1318,8 +1334,7 @@ an earlier version sends or reads. Naming a role in the greeting is not
 of this version or of any: it is the `database` field, which a server
 from before roles answers with `AccessDenied`, as it does any database
 it does not have. A client that does not send the six requests need not
-say 6 to connect as a role, and the clients in `clients/`, which greet
-with 2, do.
+say 6 to connect as a role.
 
 **Version 7** adds one thing a client sends, the access `Whole`, and
 one thing a client reads, the column `way` of an `Explain`'s answer,
@@ -1355,13 +1370,20 @@ order by its name, which is a database's like any other.
   that the client's version does not have, so this is damage, not
   novelty.
 
+**Version 10** changes one thing a client reads: an `IndexDef` may be of
+kind 2, `Summary`. A server describes its tables to a client that said
+less than 10 without their summary indexes, so such a client never
+meets the tag; it can still read a summary index by naming it in a
+query, which is a query of version 2. The server takes a summary index
+in `CreateTable` or `CreateIndex` from a client of any version.
+
 ## The golden vectors
 
 `protocol/fixtures/vectors.json` is this document in a form a program
 can check:
 
 ```text
-protocol_version                                the version the vectors are of: 2
+protocol_version                                the version the vectors are of: 10
 max_frame, max_nesting, ...                     the limits above
 tables                                          names and numbers: functions, error_codes,
                                                 comparisons, arithmetic, aggregates, subqueries
@@ -1377,10 +1399,15 @@ vectors                                         one per line:
 In a description every choice between kinds is an object with a `kind`;
 64-bit integers are strings; bytes are hex; a float is the 16 hex digits
 of its bits, most significant first, so that NaN and the infinities can
-be written. The vectors cover every request and response, every kind of
-value at the edges of its range, every expression, operator, function
-and aggregate, every way into a table, and every error code, all of
-version 2. What versions 3 to 8 added has no vectors. "Requests of
+be written. The vectors cover every request and response of version 2, every kind
+of value at the edges of its range, every expression, operator, function
+and aggregate, every way into a table, every error code, a column's
+`keep_start` (version 5) and summary indexes (version 10), all at
+version 10, the version the clients in `clients/` speak. One greeting,
+`request.hello.version_2`, is of version 2: every other message of the
+file is the same bytes in that version, but for `keep_start` and summary
+indexes, which a server never describes to such a client. The requests
+versions 3 to 9 added, and `Whole`, have no vectors. "Requests of
 versions 3 and 4, byte by byte" below gives an example of each request
 of those versions and of what version 7 added, and "A request of version
 6, byte by byte" one of version 6's. Version 8's three admin requests
@@ -1394,8 +1421,9 @@ A client's tests should at least:
 3. compare the client's own tables of names and numbers with `tables`.
 
 The vectors are of one version, and stay so when the crate moves to a
-later one: a later server must still read and write every message of
-this version as the file has it. To change what a version's messages
+later one, until the clients in `clients/` move with it: a later server
+must still read and write every message of this version as the file has
+it. To change what a version's messages
 are (which a released version never should): change `protocol/`, run
 `PROTOCOL_VECTORS=write cargo test -p hoie-database-protocol --test vectors`,
 and update this document and the clients until every test passes again.
@@ -1604,6 +1632,30 @@ e8 07                 timeout_ms: 1000
 ```
 
 ## A request of version 10, byte by byte
+
+A summary index `n` on table `t`, keeping the count of rows per value
+of `k`: `IndexDef::new("n").on(["k"]).summary(["k"], [("c", count())])`.
+
+```text
+e8 07                 timeout_ms: 1000
+0d                    Ddl
+05                    CreateIndex
+01 74                 table: "t"
+01 6e                 name: "n"
+01                    keys: one
+02 00 01 6b             Expr Column, no table, "k"
+00 00                   desc false, each false
+00                    unique: false
+00                    filter: none
+02                    kind: Summary
+01 01 6b                names: ["k"]
+01                      totals: one
+01 63                     name: "c"
+14 00 00 00 00            Expr Agg: count, not distinct, no argument, no filter
+00                    if_not_exists: false
+```
+
+## Requests of version 11, byte by byte
 
 A database named `shop` of 64 shards, made unless it exists:
 

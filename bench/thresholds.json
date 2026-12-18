@@ -176,17 +176,36 @@
   "against_base": {
     "min_ops_ratio": 0.80,
     "max_cpu_ratio": 1.25,
+    "max_total_cpu_ratio": 1.25,
+    "unsteady_base_spread": 5.0,
+    "runner_band": {
+      "min_ops_ratio": 0.90,
+      "max_cpu_ratio": 1.10,
+      "max_total_cpu_ratio": 1.10,
+      "sqlite": {
+        "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+          "max_p99_ratio": 1.35
+        }
+      },
+      "postgres": {
+        "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+          "max_p99_ratio": 1.43
+        }
+      }
+    },
     "sqlite": {
       "session lookup with user (1 connection)": {
         "max_cpu_ratio": null
       },
       "durable insert (1 connection)": {
         "max_cpu_ratio": null
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "max_p99_ratio": 1.43
       }
     },
     "postgres": {
       "durable insert (1 connection)": {
-        "min_ops_ratio": null,
         "max_cpu_ratio": null
       },
       "full-text search, top 20 (4 connections)": {
@@ -195,6 +214,18 @@
       },
       "transfer transaction, all into one account (8 connections)": {
         "max_cpu_ratio": 1.60
+      },
+      "bulk insert: 250 statements of 100 JSON documents of 8 kB, a foreign key, on conflict do nothing, the log archived (4 connections)": {
+        "max_p99_ratio": 1.43
+      }
+    },
+    "cluster": {
+      "durable insert (1 connection)": {
+        "max_cpu_ratio": null
+      },
+      "connect and read a row; in a cluster, of a database asleep in the file its server kept": {
+        "min_ops_ratio": null,
+        "max_cpu_ratio": null
       }
     }
   }

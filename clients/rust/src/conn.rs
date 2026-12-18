@@ -12,7 +12,12 @@ use std::time::{Duration, Instant};
 use database_protocol::error::{DbError, DbResult, ErrorCode};
 use database_protocol::message::*;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+#[cfg(not(target_family = "wasm"))]
 use tokio::net::TcpStream;
+/// WebAssembly has no sockets: built for it, a connection is only ever to
+/// the database held in the process (`Local`), and no `Stream` is made.
+#[cfg(target_family = "wasm")]
+type TcpStream = tokio::io::Empty;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Config;
@@ -31,6 +36,7 @@ fn lost(what: impl std::fmt::Display) -> DbError {
 
 /// What carries a connection: TCP, in the clear or under TLS, or a Unix
 /// domain socket to a server on the same host.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 enum Stream {
     Tcp(TcpStream),
     /// In a box: the TLS state is some kilobytes, which the other kinds
@@ -85,6 +91,12 @@ impl AsyncWrite for Stream {
     }
 }
 
+#[cfg(target_family = "wasm")]
+async fn connect(_: &Config, _: Option<&Connector>) -> DbResult<Stream> {
+    Err(DbError::new(ErrorCode::Connection, "WebAssembly has no sockets: hold the database in the process instead"))
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn connect(config: &Config, tls: Option<&Connector>) -> DbResult<Stream> {
     let unreachable = |e: std::io::Error| DbError::new(ErrorCode::Connection, format!("cannot reach the database at {}: {e}", config.address()));
     let timed_out = || DbError::new(ErrorCode::Connection, format!("timed out connecting to the database at {}", config.address()));

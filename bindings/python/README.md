@@ -33,16 +33,33 @@ requests go.
 
 ## The directory
 
-- `hoie_database.open(path)` opens the databases in the directory, creating it
+- `hoie_database.open(path, *, cache_mb=None, sync=None, lock_wait=None,
+  slow_statement=None, plan=None, archive=None, archive_every=None,
+  archive_keep=None)` opens the databases in the directory, creating it
   if it is not there and recovering each database as a server does when
-  it starts.
+  it starts. The keywords are a server's settings (`docs/OPERATIONS.md`),
+  each its default where it is `None`: a 32 MB page cache, every commit
+  synced, 30 seconds' wait for the write lock (a write that is not in a
+  transaction), no statement logged as slow (one this slow is written to
+  standard error with what it read), queries planned, and no archive (a
+  directory to keep the log in, for restoring to a moment), copied to
+  within 60 seconds and kept 7 days (at most 36500; 0 for ever). Times
+  are in seconds. A setting that cannot be is a `DbError` of
+  `INVALID_REQUEST`, and nothing is opened.
 - `here.database(name, *, pool_size=None, statement_timeout=None,
-  lock_wait=None)` is a client of the database `name`, which is created
-  if there is none; the settings are a `Config`'s. The client is of the
+  lock_wait=None, optimistic_runs=None)` is a client of the database
+  `name`, which is created if there is none; the settings are a
+  `Config`'s, each its default where it is `None` (`optimistic_runs` is
+  how many times `transaction` runs its work beside other writers before
+  it takes the write lock, 2 unless set). The client is of the
   database as it is now: if the database is dropped, or restored over,
   the client is told so with `UNAVAILABLE`; ask again.
 - `here.admin()` is a client on no database, for creating, dropping and
   listing databases and restoring.
+- A client's `serial(work)` here begins a serial transaction: an
+  exclusive one that does not first wait for the commits before it to
+  reach the disk, and whose outcome is given only once they and its own
+  have (`docs/CLIENT.md`). Over a server it is `exclusive`.
 - `here.close()` writes a checkpoint of every database and closes the
   clients made from it; so does the end of a `with` block. Not calling it
   loses nothing: what was committed is in the log, and the next opening

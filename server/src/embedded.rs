@@ -122,7 +122,7 @@ impl Embedded {
             Err(_) => {
                 let (state, name) = (self.state.clone(), name.to_string());
                 // Creating one writes and syncs files.
-                tokio::task::spawn_blocking(move || match state.engine.create_database(&name) {
+                crate::spawn_blocking(move || match state.engine.create_database(&name) {
                     Ok(database) => Ok(database),
                     // Another caller made it meanwhile.
                     Err(e) => state.engine.database(&name).map_err(|_| e.into_db()),
@@ -140,6 +140,15 @@ impl Embedded {
         Arc::new(Here::new(self.state.clone(), "", None))
     }
 
+    /// Makes the checkpoints that are due, and the merges of full-text
+    /// segments, in the caller's thread: built for WebAssembly there is
+    /// no thread to make them on, and whoever holds this calls it between
+    /// requests, as `bindings/wasm` does after each.
+    #[cfg(target_family = "wasm")]
+    pub fn tend(&self) {
+        self.state.engine.tend();
+    }
+
     /// The names of the databases in the directory.
     pub fn databases(&self) -> Vec<String> {
         self.state.engine.names()
@@ -155,7 +164,7 @@ impl Embedded {
         let _ = self.stop.send(true);
         let _ = (&mut self.tidy).await;
         let state = self.state.clone();
-        tokio::task::spawn_blocking(move || state.engine.checkpoint_all().map_err(|e| e.into_db())).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?
+        crate::spawn_blocking(move || state.engine.checkpoint_all().map_err(|e| e.into_db())).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?
     }
 }
 

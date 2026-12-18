@@ -40,6 +40,7 @@ use database_engine::eval::{Chosen, Drawn, Read};
 use database_protocol::error::{DbError, DbResult, ErrorCode};
 use database_protocol::message::*;
 use database_protocol::query::{Access, Bound, InsertSource, Query};
+use database_protocol::schema::IndexKind;
 use database_protocol::time::now_micros;
 use database_protocol::value::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -190,6 +191,65 @@ enum Txn {
 
 type RestoreTask = tokio::task::JoinHandle<DbResult<Vec<(String, Vec<u8>)>>>;
 
+/// Reads a restore from what the connection sends, on a thread of its
+/// own: the chunks come in on `incoming` as `Some`, and the databases are
+/// put in place when `None`, its end, comes, which `RestoreEnd` alone
+/// sends. A way that closes with no end keeps nothing.
+#[cfg(not(target_family = "wasm"))]
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Option<Vec<u8>>>) -> RestoreTask {
+    crate::spawn_blocking(move || {
+        let mut restore = Restore::new(&state.engine, replace);
+        loop {
+            match incoming.blocking_recv() {
+                Some(Some(chunk)) => restore.feed(&chunk).map_err(|e| e.into_db())?,
+                Some(None) => break,
+                None => return Err(cut_off()),
+            }
+        }
+        restored(&state, restore)
+    })
+}
+
+/// The same built for WebAssembly, which has no thread to read it on: a
+/// task of the module's runtime, which takes each chunk as it comes, while
+/// the request that sent it is being answered.
+#[cfg(target_family = "wasm")]
+fn restore(state: Arc<State>, replace: bool, mut incoming: mpsc::Receiver<Option<Vec<u8>>>) -> RestoreTask {
+    tokio::spawn(async move {
+        let mut restore = Restore::new(&state.engine, replace);
+        loop {
+            match incoming.recv().await {
+                Some(Some(chunk)) => restore.feed(&chunk).map_err(|e| e.into_db())?,
+                Some(None) => break,
+                None => return Err(cut_off()),
+            }
+        }
+        restored(&state, restore)
+    })
+}
+
+/// Why a restore whose connection ended without asking for its end keeps
+/// nothing: what was built is removed as the `Restore` is dropped,
+/// however whole the dump was.
+fn cut_off() -> DbError {
+    DbError::invalid("the restore was cut off before its end was asked for: nothing of it is kept")
+}
+
+/// Puts a restore read whole in place, with its databases' passwords.
+fn restored(state: &Arc<State>, restore: Restore<'_>) -> DbResult<Vec<(String, Vec<u8>)>> {
+    let restored = restore.finish().map_err(|e| e.into_db())?;
+    // The passwords come back with the databases.
+    {
+        let mut access = state.access.lock().unwrap();
+        for (name, note) in &restored {
+            access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
+        }
+    }
+    #[cfg(feature = "cluster")]
+    crate::cluster::note_local(state)?;
+    Ok(restored)
+}
+
 pub(crate) struct Session {
     id: u64,
     state: Arc<State>,
@@ -223,7 +283,10 @@ pub(crate) struct Session {
     read: Read,
     /// The named locks this connection holds.
     held: Vec<String>,
-    restore: Option<(mpsc::Sender<Vec<u8>>, RestoreTask)>,
+    /// A restore under way: the way to its loader, which is sent the
+    /// dump's bytes and then `None`, its end, by `RestoreEnd` alone. A
+    /// loader whose way closes with no end keeps nothing.
+    restore: Option<(mpsc::Sender<Option<Vec<u8>>>, RestoreTask)>,
     /// Whether the connection is one the application made in its own
     /// process (`embedded.rs`): its requests come as values, never as
     /// bytes, and it is the owner of what it holds.
@@ -302,6 +365,7 @@ pub(crate) fn in_place<T>(f: impl FnOnce() -> T) -> T {
 
 fn run_in_place(run: &mut dyn FnMut()) {
     match tokio::runtime::Handle::try_current() {
+        #[cfg(not(target_family = "wasm"))]
         Ok(runtime) if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(run),
         _ => run(),
     }
@@ -425,26 +489,39 @@ fn welcome() -> Response {
 /// the bytes such a client has always read, and it loses nothing it could
 /// use, the setting changing where values are stored and not what a
 /// query answers.
+///
+/// A client older than `SUMMARY_VERSION` is described its tables without
+/// their summary indexes, whose kind it could not decode. It can still
+/// read one by naming it.
 fn as_spoken_by(response: &mut Response, version: u32) {
-    if version >= COLUMN_FLAGS_VERSION {
-        return;
+    let Response::Tables(tables) = response else { return };
+    if version < SUMMARY_VERSION {
+        for table in tables.iter_mut() {
+            table.indexes.retain(|index| !matches!(index.kind, IndexKind::Summary { .. }));
+        }
     }
-    if let Response::Tables(tables) = response {
+    if version < COLUMN_FLAGS_VERSION {
         for column in tables.iter_mut().flat_map(|t| t.columns.iter_mut()) {
             column.keep_start = 0;
         }
     }
 }
 
+/// The half of a connection a session reads from, whatever carries it.
+pub(crate) type Incoming = Box<dyn AsyncRead + Unpin + Send>;
+/// The half of a connection a session writes to.
+pub(crate) type Outgoing = Box<dyn AsyncWrite + Unpin + Send>;
+
 /// Serves one connection, over whatever carries it: the two halves of a
 /// TCP stream, of a TLS session over one, or of a Unix domain socket's.
 /// With a `refusal`, the connection is one the server does not serve as
 /// it came: its greeting is read and answered with that, and it is closed.
-pub(crate) async fn serve<R, W>(reader: R, mut writer: W, state: Arc<State>, id: u64, mut stopping: watch::Receiver<bool>, refusal: Option<DbError>)
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
+///
+/// The halves come behind pointers, so that serving a session is compiled
+/// once and not once for each way a connection is carried, which in a
+/// default build is 18 kB of the binary. Reading and writing through a pointer is a call
+/// to a function not known ahead, against a call into the kernel.
+pub(crate) async fn serve(reader: Incoming, mut writer: Outgoing, state: Arc<State>, id: u64, mut stopping: watch::Receiver<bool>, refusal: Option<DbError>) {
     // A small request arrives whole: its length and its body are then
     // one read from the socket, not two.
     let mut reader = BufReader::with_capacity(READ_BUFFER, reader);
@@ -1133,12 +1210,22 @@ async fn durable(db: &As, version: u64) -> DbResult<()> {
         // are first moved to another, or they would wait for every sync
         // and each commit would take a sync of its own. The move is made
         // while the sync runs, when the CPU would otherwise be idle.
-        let runtime = tokio::runtime::Handle::current();
-        let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
-        let more = if alone { tokio::task::block_in_place(|| db.sync_waiters(1)) } else { db.sync_waiters(1) };
+        #[cfg(not(target_family = "wasm"))]
+        let more = {
+            let runtime = tokio::runtime::Handle::current();
+            let alone = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread && runtime.metrics().num_workers() == 1;
+            if alone {
+                tokio::task::block_in_place(|| db.sync_waiters(1))
+            } else {
+                db.sync_waiters(1)
+            }
+        };
+        // One thread, which no connection can be moved off.
+        #[cfg(target_family = "wasm")]
+        let more = db.sync_waiters(1);
         if more {
             let db = db.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::spawn_blocking(move || {
                 db.sync_waiters(usize::MAX);
             });
         }
@@ -1499,7 +1586,11 @@ impl Session {
         // The way in as the query names it, noted before the query is
         // run and given away: none where the server is to choose.
         let named = match &*statement.request {
-            Request::Query(q) if !q.table.is_empty() => named_way(q, plan).map(|way| format!("{:?} by {way}", q.table)),
+            Request::Query(q) if !q.table.is_empty() => named_way(q, plan).map(|way| match &q.access {
+                // A summary index's rows are its groups.
+                Access::Index { index, .. } if self.database().is_ok_and(|db| db.is_summary_index(&q.table, index)) => format!("{:?} by summary index {index:?}", q.table),
+                _ => format!("{:?} by {way}", q.table),
+            }),
             _ => None,
         };
         let answer = self.timed(started, statement, deadline).await?;
@@ -2178,10 +2269,14 @@ impl Session {
         // connection of the application's own may be dropped where there
         // is none.)
         if let Some(txn) = self.txn.take() {
+            #[cfg(not(target_family = "wasm"))]
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => drop(runtime.spawn_blocking(move || drop(txn))),
                 Err(_) => drop(txn),
             }
+            // There is no thread to give it but this one.
+            #[cfg(target_family = "wasm")]
+            drop(txn);
         }
         if self.held.is_empty() {
             return;
@@ -2363,30 +2458,13 @@ impl Session {
                 if self.restore.is_some() {
                     return Err(DbError::invalid("a restore is already under way on this connection"));
                 }
-                let (chunks, mut incoming) = mpsc::channel::<Vec<u8>>(4);
-                let task = tokio::task::spawn_blocking(move || {
-                    let mut restore = Restore::new(&state.engine, replace);
-                    while let Some(chunk) = incoming.blocking_recv() {
-                        restore.feed(&chunk).map_err(|e| e.into_db())?;
-                    }
-                    let restored = restore.finish().map_err(|e| e.into_db())?;
-                    // The passwords come back with the databases.
-                    {
-                        let mut access = state.access.lock().unwrap();
-                        for (name, note) in &restored {
-                            access.set_note(name, note).map_err(|e| DbError::new(ErrorCode::Io, e.to_string()))?;
-                        }
-                    }
-                    #[cfg(feature = "cluster")]
-                    crate::cluster::note_local(&state)?;
-                    Ok(restored)
-                });
-                self.restore = Some((chunks, task));
+                let (chunks, incoming) = mpsc::channel::<Option<Vec<u8>>>(4);
+                self.restore = Some((chunks, restore(state, replace, incoming)));
                 Ok(vec![Response::Ok])
             }
             Admin::RestoreChunk(bytes) => {
                 let Some((chunks, _)) = &self.restore else { return Err(DbError::invalid("no restore is under way")) };
-                if chunks.send(bytes).await.is_err() {
+                if chunks.send(Some(bytes)).await.is_err() {
                     // The loader stopped: it has the reason.
                     let (_, task) = self.restore.take().unwrap();
                     return Err(task.await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.err().unwrap_or_else(|| DbError::new(ErrorCode::Internal, "the restore stopped early")));
@@ -2395,7 +2473,8 @@ impl Session {
             }
             Admin::RestoreEnd => {
                 let Some((chunks, task)) = self.restore.take() else { return Err(DbError::invalid("no restore is under way")) };
-                drop(chunks);
+                // A loader that stopped took no end, and has the reason.
+                let _ = chunks.send(None).await;
                 task.await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))??;
                 Ok(vec![Response::Ok])
             }
@@ -2541,7 +2620,7 @@ impl Session {
         }
         let state = self.state.clone();
         let (out, mut chunks) = mpsc::channel::<Vec<u8>>(4);
-        let task = tokio::task::spawn_blocking(move || {
+        let task = crate::spawn_blocking(move || {
             let mut sink = ChunkWriter { out, buffer: Vec::new() };
             let note = |name: &str| state.access.lock().unwrap().note(name);
             dump::dump(&state.engine, &names, &note, &mut sink).map_err(|e| e.into_db())?;
@@ -2642,7 +2721,7 @@ mod tests {
         let state = Arc::new(State::of(engine, access, crate::ServerConfig::new("/data", "")));
         let (reader, writer) = tokio::io::duplex(64);
         let (_stop, stopping) = watch::channel(false);
-        let task = serve(reader, writer, state.clone(), 1, stopping, None);
+        let task = serve(Box::new(reader), Box::new(writer), state.clone(), 1, stopping, None);
         let mut session = Session::local(state, String::new(), None);
         let call = session.local_call(Box::new(Request::Ping), Duration::ZERO);
         let (task, call) = (std::mem::size_of_val(&task), std::mem::size_of_val(&call));
@@ -2786,7 +2865,7 @@ mod tests {
         let mut session = Session::local(state, "test".to_string(), Some(db.clone()));
         let mut insert = Insert::into("documents").columns(["id", "doc"]);
         for n in 0..100 {
-            insert = insert.values([Value::Int(n), Value::Json(serde_json::json!({ "n": n, "text": "words ".repeat(200) }))]);
+            insert = insert.values([Value::Int(n), Value::Json(database_protocol::json!({ "n": n, "text": "words ".repeat(200) }))]);
         }
         let answer = session.local_call(Box::new(Request::Insert(insert)), Duration::ZERO).await.unwrap();
         assert!(!answer.iter().any(|r| matches!(r, Response::Error(_))), "{answer:?}");

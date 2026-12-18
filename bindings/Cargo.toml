@@ -1,13 +1,15 @@
-# The database held in an application's process, for applications in Node
-# and in Python: a native module for each, around `hoie_database::Embedded`. A
-# workspace of their own, so that what they are built with (Node-API and
-# PyO3 bindings) is in neither the server's lock file nor its image.
+# The database held in an application's process, for applications in
+# Node, Python and Java (a native module for each, around
+# `hoie_database::Embedded`), and in C and every language that calls C,
+# Go, C#, Swift and C++ among them (one library, `c`). A workspace of their
+# own, so that what they are built with (Node-API, PyO3 and JNI bindings)
+# is in neither the server's lock file nor its image.
 [workspace]
 resolver = "2"
-members = ["frames", "node", "python"]
+members = ["c", "frames", "java", "node", "python", "wasm"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"

@@ -23,9 +23,22 @@ use crate::value::Value;
 /// `COLUMN_FLAGS_VERSION`; version 6: the requests about roles, see
 /// `ROLES_VERSION`; version 7: see `CHOSEN_WAY_VERSION`; version 8: `Admin::Base`,
 /// `Admin::Archive`, `Admin::Recover`; version 9: `Admin::Hold`,
-/// `Admin::Attach`, `Admin::Detach`; version 10: `Admin::CreateSharded`
-/// and `Request::Shard`, which only a build with `cluster` has).
-pub const PROTOCOL_VERSION: u32 = 10;
+/// `Admin::Attach`, `Admin::Detach`; version 10: see `SUMMARY_VERSION`;
+/// version 11: see `SHARDED_VERSION`).
+pub const PROTOCOL_VERSION: u32 = 11;
+
+/// From this version an index may be a summary index
+/// (`IndexKind::Summary`, kind 2 in `codec::put_index`). A server
+/// describes its tables to an older client without their summary
+/// indexes, which it could not decode. Any client can read one, by
+/// naming it as a query's index: that needs nothing new on the wire.
+pub const SUMMARY_VERSION: u32 = 10;
+
+/// From this version a client may ask for a sharded database
+/// (`Admin::CreateSharded`) and send what one is asked (`Request::Shard`).
+/// Only a build with `cluster` has either; a client of any version
+/// connects to a sharded database by its name, as to any other.
+pub const SHARDED_VERSION: u32 = 11;
 
 /// From this version a client may send the requests that make, change
 /// and list roles (`Admin::CreateRole` to `Admin::ListRoles`). Greeting
@@ -1021,9 +1034,9 @@ fn approx_size(v: &Value) -> usize {
         Value::Text(s) => s.len() + 4,
         Value::Bytes(b) => b.len() + 4,
         Value::Json(j) => match j {
-            serde_json::Value::String(s) => s.len() + 4,
-            serde_json::Value::Array(a) => 16 * a.len() + 16,
-            serde_json::Value::Object(o) => 32 * o.len() + 16,
+            crate::value::Json::String(s) => s.len() + 4,
+            crate::value::Json::Array(a) => 16 * a.len() + 16,
+            crate::value::Json::Object(o) => 32 * o.len() + 16,
             _ => 9,
         },
         Value::List(items) => items.iter().map(approx_size).sum::<usize>() + 4,
@@ -1038,7 +1051,7 @@ mod tests {
     use crate::query::*;
     use crate::schema::*;
     use crate::value::Type;
-    use serde_json::json;
+    use crate::json;
 
     fn sample_values() -> Vec<Value> {
         vec![

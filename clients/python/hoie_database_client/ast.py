@@ -355,7 +355,15 @@ class Subquery:
     kind: SubqueryKind
 
 
-ExprNode = Union[Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery]
+@dataclass(frozen=True)
+class Param:
+    """In a prepared statement: the value given for parameter ``n``,
+    counted from 0."""
+
+    n: int
+
+
+ExprNode = Union[Lit, Column, Excluded, Old, Depth, Rank, Not, And, Or, Cmp, IsNull, In, Like, Arith, Neg, Call, Case, Cast, ListOf, Agg, Subquery, Param]
 
 
 # ---------------------------------------------------------------- queries
@@ -433,7 +441,13 @@ class Search:
     match_prefix: bool = False
 
 
-Access = Union[Primary, Index, Walk, Search]
+@dataclass(frozen=True)
+class Whole:
+    """Every row, read from the table itself in primary key order,
+    whatever the filter."""
+
+
+Access = Union[Primary, Index, Walk, Search, Whole]
 
 
 @dataclass(frozen=True)
@@ -516,6 +530,10 @@ class ColumnSpec:
     nullable: bool = False
     default: Optional[ExprNode] = None
     auto_increment: bool = False
+    #: How many bytes of the start of a large text or bytes value the row
+    #: keeps, so that a read of its start needs no second lookup: 0 for
+    #: none, at most 1,024.
+    keep_start: int = 0
 
 
 @dataclass(frozen=True)
@@ -535,6 +553,16 @@ class TextField:
 
 
 @dataclass(frozen=True)
+class Total:
+    """A total a summary index keeps for each group: an aggregate,
+    ``count()``, ``count(x)``, ``sum(x)``, ``min(x)`` or ``max(x)``, with
+    or without a filter."""
+
+    name: str
+    expr: ExprNode
+
+
+@dataclass(frozen=True)
 class IndexSpec:
     name: str
     keys: Tuple[IndexKey, ...] = ()
@@ -544,6 +572,12 @@ class IndexSpec:
     #: for an ordinary, ordered index.
     text_config: Optional[TextConfig] = None
     text_fields: Tuple[TextField, ...] = ()
+    #: For a summary index: the name of each key, as a query that names
+    #: the index reads it. ``None`` for any other index; a summary with no
+    #: keys has ``()``.
+    summary_names: Optional[Tuple[str, ...]] = None
+    #: For a summary index: the totals it keeps for each group.
+    summary_totals: Tuple[Total, ...] = ()
 
 
 @dataclass(frozen=True)

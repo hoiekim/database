@@ -3,7 +3,8 @@
 //! same answers and the same promises, on a runtime of several threads
 //! or of one; what it commits is there when the directory is opened
 //! again, by the application or by a server; one process has the
-//! directory at a time; and a client in another language, handed its
+//! directory at a time; a restore let go of before its end keeps
+//! nothing; and a client in another language, handed its
 //! connections in place of sockets, is answered as a server answers it.
 
 mod common;
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use database_protocol::message::{Admin, Request, Response, CHOSEN_WAY_VERSION, COLUMN_FLAGS_VERSION, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION, SUMMARY_VERSION};
 use hoie_database::{Embedded, Server, ServerConfig};
 
 /// The directory opened as a test opens it: commits do not wait for the
@@ -361,6 +362,34 @@ async fn one_process_has_the_directory_at_a_time_and_a_server_serves_what_was_wr
     Ok(())
 }
 
+// R-O1: a restore the application lets go of before asking for its end
+// keeps nothing, though the whole dump was handed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_let_go_of_before_its_end_keeps_nothing() -> DbResult<()> {
+    // A dump is made by a server: there is no other way to one.
+    let served = TempDir::new();
+    let server = Server::start(ServerConfig { sync: false, ..ServerConfig::new(served.path(), ADMIN_PASSWORD) }).await.expect("the server starts");
+    let source = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{}", server.addr().port())).await?;
+    source.admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&format!("database://shop:{PASSWORD}@127.0.0.1:{}", server.addr().port())).await?;
+    shop.create_table(accounts()).await?;
+    shop.insert(Insert::into("accounts").set("id", 1).set("balance", 10)).await?;
+    let mut dump = Vec::new();
+    source.admin().dump(&["shop"], &mut dump).await?;
+    server.stop().await;
+
+    let dir = TempDir::new();
+    let here = open(&dir, false).await;
+    let admin = here.admin();
+    restore_cut_off_before_its_end(&admin, &dump, dir.path(), &["shop"]).await;
+    assert!(admin.admin().list_databases().await?.is_empty(), "a restore let go of was kept");
+
+    // The same dump, with its end asked for, is restored whole.
+    admin.admin().restore(&mut dump.as_slice(), false).await?;
+    assert_eq!(balance(&here.database("shop").await?, 1).await?, 10);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_that_was_dropped_is_gone_for_those_who_held_it() -> DbResult<()> {
     let dir = TempDir::new();
@@ -408,7 +437,7 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
     let dir = TempDir::new();
     let here = open(&dir, false).await;
     let db = here.database("shop").await?;
-    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text).keep_start(64)).primary_key(["id"])).await?;
+    db.create_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text).keep_start(64)).primary_key(["id"]).index(IndexDef::new("notes_totals").summary(Vec::<&str>::new(), [("n", count())]))).await?;
     let local = here.local("shop").await?;
     for version in OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION {
         let mut conn = local.connect()?;
@@ -417,6 +446,11 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
         let described = conn.call(Box::new(Request::Describe), Duration::ZERO).await?;
         let [Response::Tables(tables)] = &described[..] else { panic!("{described:?}") };
         assert_eq!(tables[0].columns[1].keep_start, if version >= COLUMN_FLAGS_VERSION { 64 } else { 0 }, "version {version}");
+        // A summary index is a kind of version 10; an older client is
+        // described the table without it, and can still read it by name.
+        assert_eq!(tables[0].indexes.len(), usize::from(version >= SUMMARY_VERSION), "version {version}");
+        let counted = conn.call(Box::new(Request::Query(Query::table("notes").index("notes_totals", KeyRange::all()))), Duration::ZERO).await?;
+        assert!(matches!(&counted[..], [Response::Rows { set, .. }] if set.rows.is_empty() && set.columns == ["n"]), "version {version}: {counted:?}");
         // `Explain` is a request of version 4 on.
         if version >= 4 {
             let explained = conn.call(Box::new(Request::Explain(Box::new(Request::Query(Query::table("notes"))))), Duration::ZERO).await?;

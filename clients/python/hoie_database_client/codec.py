@@ -482,6 +482,9 @@ def put_expr(w: Writer, e: ast.ExprNode) -> None:
         w.u8(21)
         w.u8(e.kind)
         put_query(w, e.query)
+    elif isinstance(e, ast.Param):
+        w.u8(22)
+        w.varint(_fits(e.n, 0xFFFF_FFFF))
     else:
         raise TypeError(f"not an expression: {e!r}")
 
@@ -551,6 +554,11 @@ def get_expr(r: Reader) -> ast.ExprNode:
     elif tag == 21:
         kind = _enum(ast.SubqueryKind, r.u8(), "subquery kind")
         e = ast.Subquery(get_query(r), kind)
+    elif tag == 22:
+        n = r.varint()
+        if n > 0xFFFF_FFFF:
+            raise ProtocolError("parameter number too large")
+        e = ast.Param(n)
     else:
         raise ProtocolError("unknown expression tag")
     r.leave()
@@ -629,6 +637,8 @@ def put_access(w: Writer, a: ast.Access) -> None:
         put_exprs(w, a.prefix)
         put_expr(w, a.query)
         w.flag(a.match_prefix)
+    elif isinstance(a, ast.Whole):
+        w.u8(5)
     else:
         raise TypeError(f"not a way into a table: {a!r}")
 
@@ -649,6 +659,8 @@ def get_access(r: Reader) -> ast.Access:
         return ast.Walk(start, parent, direction, r.opt_text(), get_opt_expr(r), get_opt_expr(r), r.u32())
     if tag == 4:
         return ast.Search(r.text(), get_exprs(r), get_expr(r), r.flag())
+    if tag == 5:
+        return ast.Whole()
     raise ProtocolError("unknown access")
 
 
@@ -804,16 +816,39 @@ def get_delete(r: Reader) -> ast.DeleteSpec:
 # ----------------------------------------------------------------- schema
 
 
+#: In a column's last byte: it numbers rows.
+_COLUMN_AUTO_INCREMENT = 1
+#: In a column's last byte: a ``keep_start`` follows.
+_COLUMN_KEEP_START = 2
+
+
 def put_column(w: Writer, c: ast.ColumnSpec) -> None:
+    """A column ends in a byte of flags (from version 5): bit 0 is
+    ``auto_increment``, bit 1 a ``keep_start`` that follows as a varint. A
+    column without ``keep_start`` is the byte it was in version 2, 0 or 1."""
     w.text(c.name)
     put_type(w, c.type)
     w.flag(c.nullable)
     put_opt_expr(w, c.default)
-    w.flag(c.auto_increment)
+    keep_start = c.keep_start
+    if isinstance(keep_start, bool) or not isinstance(keep_start, int) or not 0 <= keep_start <= 0xFFFFFFFF:
+        raise ValueError(f"keep_start must be a whole number of bytes: {keep_start!r}")
+    w.u8((_COLUMN_AUTO_INCREMENT if c.auto_increment else 0) | (_COLUMN_KEEP_START if keep_start else 0))
+    if keep_start:
+        w.varint(keep_start)
 
 
 def get_column(r: Reader) -> ast.ColumnSpec:
-    return ast.ColumnSpec(r.text(), get_type(r), r.flag(), get_opt_expr(r), r.flag())
+    name, type_, nullable, default = r.text(), get_type(r), r.flag(), get_opt_expr(r)
+    flags = r.u8()
+    if flags & ~(_COLUMN_AUTO_INCREMENT | _COLUMN_KEEP_START):
+        raise ProtocolError("a column has a setting this version does not know")
+    keep_start = 0
+    if flags & _COLUMN_KEEP_START:
+        keep_start = r.varint()
+        if not 0 < keep_start <= 0xFFFFFFFF:
+            raise ProtocolError("a column keeps a start of no length, or of too great a one")
+    return ast.ColumnSpec(name, type_, nullable, default, bool(flags & _COLUMN_AUTO_INCREMENT), keep_start)
 
 
 def _put_index_key(w: Writer, key: ast.IndexKey) -> None:
@@ -832,12 +867,21 @@ def put_index(w: Writer, i: ast.IndexSpec) -> None:
     _put_list(w, i.keys, _put_index_key)
     w.flag(i.unique)
     put_opt_expr(w, i.filter)
-    if i.text_config is None:
+    if i.summary_names is not None:
+        w.u8(2)
+        w.texts(i.summary_names)
+        _put_list(w, i.summary_totals, _put_total)
+    elif i.text_config is None:
         w.u8(0)
     else:
         w.u8(1)
         w.u8(i.text_config)
         _put_list(w, i.text_fields, _put_text_field)
+
+
+def _put_total(w: Writer, t: ast.Total) -> None:
+    w.text(t.name)
+    put_expr(w, t.expr)
 
 
 def get_index(r: Reader) -> ast.IndexSpec:
@@ -852,6 +896,10 @@ def get_index(r: Reader) -> ast.IndexSpec:
         config = _enum(ast.TextConfig, r.u8(), "text config")
         fields = _get_list(r, lambda r: ast.TextField(get_expr(r), struct.unpack("<d", r.take(8))[0]))
         return ast.IndexSpec(name, keys, unique, where, config, fields)
+    if kind == 2:
+        names = r.texts()
+        totals = _get_list(r, lambda r: ast.Total(r.text(), get_expr(r)))
+        return ast.IndexSpec(name, keys, unique, where, summary_names=names, summary_totals=totals)
     raise ProtocolError("unknown index kind")
 
 
@@ -904,17 +952,23 @@ def get_error(r: Reader) -> DbError:
 # --------------------------------------------------------------- messages
 
 #: The version of the protocol this client speaks.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 11
 #: The largest frame either side accepts.
 MAX_FRAME = 256 * 1024 * 1024
 
 HELLO, PING, BEGIN, COMMIT, ROLLBACK, SAVEPOINT, ROLLBACK_TO, RELEASE, QUERY = 1, 2, 3, 4, 5, 6, 7, 8, 9
 INSERT, UPDATE, DELETE, DDL, DESCRIBE, LOCK, UNLOCK, NOW, ADMIN = 10, 11, 12, 13, 14, 15, 16, 17, 18
+PREPARED, BEGIN_WITH, BATCH, EXPLAIN = 19, 20, 21, 22
 
 CREATE_TABLE, DROP_TABLE, ADD_COLUMN, DROP_COLUMN, CREATE_INDEX, DROP_INDEX = 1, 2, 3, 4, 5, 6
 
 CREATE_DATABASE, DROP_DATABASE, SET_PASSWORD, LIST_DATABASES, CHECKPOINT, CHECK, STATS = 1, 2, 3, 4, 5, 6, 7
 DUMP, RESTORE_BEGIN, RESTORE_CHUNK, RESTORE_END = 8, 9, 10, 11
+CREATE_ROLE, DROP_ROLE, SET_ROLE_PASSWORD, GRANT, REVOKE, LIST_ROLES = 12, 13, 14, 15, 16, 17
+BASE, ARCHIVE, RECOVER, HOLD, ATTACH, DETACH = 18, 19, 20, 21, 22, 23
+
+#: A recovery's moment: the end of the history, a time, or a position.
+MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -983,8 +1037,62 @@ def _put_admin(w: Writer, sub: int, args: Sequence[Any]) -> None:
     elif sub == RESTORE_CHUNK:
         (chunk,) = args
         w.blob(chunk)
+    elif sub == CREATE_ROLE:
+        name, password, if_not_exists = args
+        w.text(name)
+        w.text(password)
+        w.flag(if_not_exists)
+    elif sub == DROP_ROLE:
+        name, if_exists = args
+        w.text(name)
+        w.flag(if_exists)
+    elif sub == SET_ROLE_PASSWORD:
+        name, password = args
+        w.text(name)
+        w.text(password)
+    elif sub in (GRANT, REVOKE):
+        role, table, rights = args
+        w.text(role)
+        w.opt_text(table)
+        w.u8(_fits(rights, 0xFF))
+    elif sub == LIST_ROLES:
+        pass
+    elif sub == BASE:
+        (databases,) = args
+        w.texts(databases)
+    elif sub == ARCHIVE:
+        history, commits = args
+        w.text(history)
+        w.flag(commits)
+    elif sub == RECOVER:
+        source, moment, target, replace, password = args
+        w.text(source)
+        _put_moment(w, moment)
+        w.text(target)
+        w.flag(replace)
+        w.text(password)
+    elif sub in (HOLD, DETACH):
+        (name,) = args
+        w.text(name)
+    elif sub == ATTACH:
+        name, force = args
+        w.text(name)
+        w.flag(force)
     else:
         raise ValueError(f"no admin request has the tag {sub}")
+
+
+def _put_moment(w: Writer, moment: Tuple[int, ...]) -> None:
+    """``(MOMENT_END,)``, ``(MOMENT_TIME, micros)`` or
+    ``(MOMENT_POSITION, generation, offset)``."""
+    w.u8(moment[0])
+    if moment[0] == MOMENT_TIME:
+        w.zigzag(moment[1])
+    elif moment[0] == MOMENT_POSITION:
+        w.varint(moment[1])
+        w.varint(moment[2])
+    elif moment[0] != MOMENT_END:
+        raise ValueError(f"no moment has the tag {moment[0]}")
 
 
 def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
@@ -993,6 +1101,13 @@ def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
     then the request."""
     w = Writer()
     w.varint(timeout_ms)
+    put_request(w, req)
+    return bytes(w.buf)
+
+
+def put_request(w: Writer, req: ast.Request) -> None:
+    """A request with no timeout before it: as a whole request carries
+    it after its timeout, and as one request inside another."""
     kind, args = req.kind, req.args
     w.u8(kind)
     if kind == HELLO:
@@ -1026,9 +1141,37 @@ def encode_request(req: ast.Request, timeout_ms: int = 0) -> bytes:
         w.varint(wait_ms)
     elif kind == ADMIN:
         _put_admin(w, args[0], args[1:])
+    elif kind == PREPARED:
+        id_, statement, params = args
+        w.varint(id_)
+        if statement is None:
+            w.u8(0)
+        else:
+            w.u8(1)
+            put_request(w, statement)
+        w.varint(len(params))
+        for value in params:
+            put_value(w, value)
+    elif kind == BEGIN_WITH:
+        txn, lock_wait_ms, statement = args
+        w.u8(txn)
+        w.varint(lock_wait_ms)
+        put_request(w, statement)
+    elif kind == BATCH:
+        (items,) = args
+        w.varint(len(items))
+        for statement, expect in items:
+            put_request(w, statement)
+            if expect is None:
+                w.u8(0)
+            else:
+                w.u8(1)
+                w.varint(expect)
+    elif kind == EXPLAIN:
+        (statement,) = args
+        put_request(w, statement)
     else:
         raise ValueError(f"no request has the tag {kind}")
-    return bytes(w.buf)
 
 
 def decode_response(frame: bytes, exact: bool = False) -> ast.Response:

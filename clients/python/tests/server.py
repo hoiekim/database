@@ -85,24 +85,37 @@ def free_port() -> int:
 
 
 class Server:
-    def __init__(self, tls: Optional[str] = None) -> None:
+    def __init__(self, tls: Optional[str] = None, archive: bool = False, socket: bool = False, certificate: str = "server") -> None:
         """With ``tls``, ``"required"`` or ``"optional"``, the server
-        serves TLS with the fixtures' certificate, and connections in the
-        clear only where TLS is optional."""
+        serves TLS with the fixtures' certificate named ``certificate``
+        (its ``.pem`` and ``.key``), and connections in the clear only
+        where TLS is optional. With ``archive``, it keeps its
+        log in an archive beside its data (``DATABASE_ARCHIVE``); with
+        ``socket``, it listens on a Unix domain socket there as well
+        (``DATABASE_SOCKET``), whose path is then ``self.socket``."""
         self.tls = tls
+        self.archive = archive
+        self.certificate = certificate
         path = binary()
         if path is None:
             raise unittest.SkipTest("no server binary: run `cargo build -p hoie-database`, or set DATABASE_BIN")
         self.path = path
         self.dir = tempfile.mkdtemp(prefix="database-python-test-")
+        self.socket = os.path.join(self.dir, "database.sock") if socket else None
         self.port = free_port()
         self.log = open(os.path.join(self.dir, "server.log"), "ab")
         self._start()
 
     def _environment(self) -> Dict[str, str]:
         environment = dict(os.environ, DATABASE_ADMIN_PASSWORD=ADMIN_PASSWORD, DATABASE_DATA=os.path.join(self.dir, "data"), DATABASE_LISTEN=f"127.0.0.1:{self.port}")
+        for variable in ("DATABASE_ARCHIVE", "DATABASE_SOCKET", "DATABASE_CLUSTER"):
+            environment.pop(variable, None)
+        if self.archive:
+            environment.update(DATABASE_ARCHIVE=os.path.join(self.dir, "archive"))
+        if self.socket is not None:
+            environment.update(DATABASE_SOCKET=self.socket)
         if self.tls:
-            environment.update(DATABASE_TLS_CERT=fixture("server.pem"), DATABASE_TLS_KEY=fixture("server.key"), DATABASE_TLS=self.tls)
+            environment.update(DATABASE_TLS_CERT=fixture(f"{self.certificate}.pem"), DATABASE_TLS_KEY=fixture(f"{self.certificate}.key"), DATABASE_TLS=self.tls)
         return environment
 
     def _start(self) -> None:
@@ -126,9 +139,11 @@ class Server:
             return ""
 
     def config(self, database: str = "", password: str = PASSWORD, clear: bool = False) -> Config:
-        """Over TLS, verified against the fixtures' authority, if the
-        server serves it and ``clear`` does not say otherwise."""
-        tls = Tls(ca=fixture("ca.pem")) if self.tls and not clear else None
+        """Over TLS, verified against the fixtures' authority (or, for
+        another certificate than ``server``, trusting exactly that one), if
+        the server serves it and ``clear`` does not say otherwise."""
+        trust = Tls(ca=fixture("ca.pem")) if self.certificate == "server" else Tls(cert=fixture(f"{self.certificate}.pem"))
+        tls = trust if self.tls and not clear else None
         return Config("127.0.0.1", self.port, database, password if database else ADMIN_PASSWORD, tls=tls)
 
     def admin(self) -> Client:
@@ -145,15 +160,6 @@ class Server:
         for name, value in settings.items():
             setattr(config, name, value)
         return Client.connect(config)
-
-    def role(self, *arguments: str, password: str = "") -> None:
-        """Runs ``database role <arguments>`` against this server: this
-        client greets with a protocol version that has no request to make
-        a role or grant it anything. ``password`` is the new role's, for
-        ``create``."""
-        done = subprocess.run([str(self.path), "role", *arguments], env=dict(self._environment(), DATABASE_PASSWORD=password), capture_output=True, text=True, timeout=60)
-        if done.returncode != 0:
-            raise RuntimeError(f"database role {' '.join(arguments)} failed: {done.stderr.strip()}")
 
     def _stop_process(self) -> None:
         if self.process.poll() is None:
@@ -176,7 +182,7 @@ class Server:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-class Held:
+class InProcess:
     """No server: the directory of one, held in this process by the
     package ``hoie-database``."""
 

@@ -1,0 +1,5 @@
+module CHoieDatabase [system] {
+    header "shim.h"
+    link "hoie_database_embedded"
+    export *
+}

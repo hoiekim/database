@@ -343,7 +343,7 @@ impl Catalog {
                 all.push((name, record));
             }
         }
-        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(all)
     }
 
@@ -399,7 +399,7 @@ impl Catalog {
                 Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0)))
             })
             .collect();
-        loads.sort();
+        loads.sort_unstable();
         Ok(loads)
     }
 
@@ -864,7 +864,7 @@ fn make_room(state: &Arc<State>, spare: &str) {
             Some((file.modified().ok()?, file.len(), name))
         })
         .collect();
-    kept.sort();
+    kept.sort_unstable();
     let mut total: u64 = kept.iter().map(|(_, size, _)| size).sum();
     for (_, size, name) in kept {
         if total <= cluster.warm {

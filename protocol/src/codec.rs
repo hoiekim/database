@@ -270,7 +270,7 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             // which is known only once it is written. As text made by
             // `Display` and copied in, a document took about twice as long.
             let at = w.buf.len();
-            serde_json::to_writer(&mut w.buf, j).expect("JSON is written to memory without fail");
+            crate::json::write_json(j, &mut w.buf);
             let mut length = Writer::new();
             length.varint((w.buf.len() - at) as u64);
             w.buf.splice(at..at, length.buf);
@@ -330,7 +330,7 @@ pub fn get_value_tagged(r: &mut Reader, tag: u8) -> DbResult<Value> {
 /// refusing what nests deeper than `MAX_JSON_DEPTH`: the same limit every
 /// other way of making a JSON value keeps, so that what can be stored can
 /// always be read back.
-pub fn parse_json(text: &[u8]) -> DbResult<serde_json::Value> {
+pub fn parse_json(text: &[u8]) -> DbResult<crate::value::Json> {
     crate::value::parse_stored_json(text)
 }
 
@@ -958,6 +958,15 @@ pub fn put_index(w: &mut Writer, i: &IndexDef) {
                 w.u64(field.weight.to_bits());
             }
         }
+        IndexKind::Summary { names, totals } => {
+            w.u8(2);
+            w.strs(names);
+            w.varint(totals.len() as u64);
+            for total in totals {
+                w.str(&total.name);
+                put_expr(w, &total.expr);
+            }
+        }
     }
 }
 
@@ -974,6 +983,12 @@ pub fn get_index(r: &mut Reader) -> DbResult<IndexDef> {
             let n = r.count()?;
             let fields = (0..n).map(|_| Ok(TextField { expr: get_expr(r)?, weight: f64::from_bits(r.u64()?) })).collect::<DbResult<_>>()?;
             IndexKind::FullText { config, fields }
+        }
+        2 => {
+            let names = r.strs()?;
+            let n = r.count()?;
+            let totals = (0..n).map(|_| Ok(Total { name: r.str()?, expr: get_expr(r)? })).collect::<DbResult<_>>()?;
+            IndexKind::Summary { names, totals }
         }
         _ => return Err(malformed("unknown index kind")),
     };
@@ -1074,6 +1089,27 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_index_is_written_after_the_kinds_before_it_and_read_back_whole() {
+        let def = IndexDef::new("accounts")
+            .on(["user_id"])
+            .on_each(crate::expr::col("to").json_pluck("address"))
+            .filter(crate::expr::col("expunged").eq(false))
+            .summary(["user_id", "address"], [("count", crate::expr::count()), ("latest", crate::expr::max(crate::expr::col("date")).filter(crate::expr::col("read").eq(false)))]);
+        let mut w = Writer::new();
+        put_index(&mut w, &def);
+        let mut r = Reader::new(&w.buf);
+        assert_eq!(get_index(&mut r).unwrap(), def);
+        r.finish().unwrap();
+        // The kind is the byte after the filter: 2, after ordered (0) and
+        // full text (1); an ordered index is the bytes it always was.
+        let ordered = IndexDef { kind: IndexKind::Ordered, ..def.clone() };
+        let mut o = Writer::new();
+        put_index(&mut o, &ordered);
+        assert_eq!(w.buf[..o.buf.len() - 1], o.buf[..o.buf.len() - 1]);
+        assert_eq!((o.buf[o.buf.len() - 1], w.buf[o.buf.len() - 1]), (0, 2));
+    }
+
+    #[test]
     fn a_column_without_newer_settings_is_stored_as_it_always_was() {
         // Catalogs in checkpoints, log records and dumps hold columns in
         // this form: what is there must read as it did, and what is
@@ -1123,7 +1159,7 @@ mod tests {
         // `{"t":""}` is 8 bytes: these lengths cross from one byte of
         // length to two, and from two to three.
         for long in [0, 119, 120, 121, 16_375, 16_376, 16_377, 70_000] {
-            let doc = serde_json::json!({ "t": "é".repeat(long / 2) + &"x".repeat(long % 2) });
+            let doc = crate::json!({ "t": "é".repeat(long / 2) + &"x".repeat(long % 2) });
             let mut w = Writer::new();
             w.u8(TAG_TRUE);
             put_value(&mut w, &Value::Json(doc.clone()));

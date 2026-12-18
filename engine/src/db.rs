@@ -737,6 +737,13 @@ impl Database {
         self.store.too_many_dirty()
     }
 
+    /// Whether `index` of `table` is, in the newest version, a summary
+    /// index: for `Explain` to say so.
+    pub fn is_summary_index(&self, table: &str, index: &str) -> bool {
+        let latest = self.latest.lock().unwrap().clone();
+        latest.catalog.tables.get(table).and_then(|t| t.index(index).ok().map(|i| matches!(t.indexes[i].def.kind, database_protocol::schema::IndexKind::Summary { .. }))).unwrap_or(false)
+    }
+
     /// The newest committed version, durable or not.
     pub fn latest_version(&self) -> u64 {
         self.latest.lock().unwrap().version
@@ -1487,6 +1494,21 @@ impl Database {
             for (i, index) in table.indexes.iter().enumerate() {
                 if matches!(index.def.kind, database_protocol::schema::IndexKind::FullText { .. }) {
                     crate::fts::verify(&ctx, table, i, &mut |id| claim(id, &index.def.name))?;
+                    continue;
+                }
+                if matches!(index.def.kind, database_protocol::schema::IndexKind::Summary { .. }) {
+                    // Counted in again from the rows, by the same steps
+                    // the writes take: the groups kept to be compared,
+                    // each member looked up in the tree as it is made.
+                    let specs = crate::summary::specs(table, i)?;
+                    let mut checking = crate::summary::Checking::new(&index.def.name, pages, table.index_roots[i]);
+                    for pk in &keys {
+                        let row = exec::fetch(&ctx, table, pk)?.ok_or_else(|| Error::corrupt("a row vanished during the check"))?;
+                        if let Some(part) = crate::summary::part_of(&ctx, table, i, &specs, &row)? {
+                            crate::summary::change(&mut checking, &index.def.name, &specs, None, Some(&part), pk)?;
+                        }
+                    }
+                    checking.compare(&specs, &mut |found| btree::walk(pages, table.index_roots[i], &mut |id| claim(id, &index.def.name), found))?;
                     continue;
                 }
                 let mut entries = 0u64;
@@ -2402,7 +2424,7 @@ mod tests {
         use database_protocol::expr::{col, excluded, val, Expr};
         use database_protocol::query::InsertSource;
         use database_protocol::schema::PRIMARY;
-        use serde_json::json;
+        use database_protocol::json;
 
         let db = Database::create(Arc::new(crate::vfs::MemVfs::new()), Path::new("/data"), "test", Arc::new(PageCache::new(1 << 20)), 1, Options::default()).unwrap();
         let wait = Duration::from_secs(10);

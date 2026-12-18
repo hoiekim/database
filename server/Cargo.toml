@@ -40,12 +40,18 @@ cluster = ["database-engine/cluster", "database-client/cluster"]
 objects = []
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.6" }
-database-engine = { package = "hoie-database-engine", path = "../engine", version = "0.1.6" }
-database-client = { package = "hoie-database-client", path = "../clients/rust", version = "0.1.6" }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "signal"] }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.8" }
+database-engine = { package = "hoie-database-engine", path = "../engine", version = "0.1.8" }
+database-client = { package = "hoie-database-client", path = "../clients/rust", version = "0.1.8" }
+tokio = { workspace = true, features = ["rt", "io-util", "sync", "time", "macros"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
+
+# WebAssembly has no sockets, signals or threads to give a runtime:
+# built for it, the library is the database held in the process, on a
+# runtime of one thread, and serves nothing (`bindings/wasm`).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-std", "signal"] }
 
 [dev-dependencies]
 serde_json.workspace = true

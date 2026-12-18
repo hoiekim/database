@@ -35,6 +35,7 @@ use crate::pack;
 use crate::page::{put_varint, PageId, NO_PAGE};
 use crate::row::{self, Row};
 use crate::store::Writer;
+use crate::summary;
 
 const OP_INSERT: u8 = 1;
 const OP_UPDATE: u8 = 2;
@@ -150,9 +151,23 @@ fn is_full_text(table: &Table, i: usize) -> bool {
     matches!(table.indexes[i].def.kind, IndexKind::FullText { .. })
 }
 
+fn is_summary(table: &Table, i: usize) -> bool {
+    matches!(table.indexes[i].def.kind, IndexKind::Summary { .. })
+}
+
+/// What `row` adds to summary index `i` of `table`.
+fn summary_part(ctx: &Ctx, table: &Table, i: usize, row: &Row) -> Result<Option<summary::Part>> {
+    summary::part_of(ctx, table, i, &summary::specs(table, i)?, row)
+}
+
 /// The entries `row` has in index `i` of `table`.
 fn index_entries(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> Result<Vec<Entry>> {
     let def = &table.indexes[i].def;
+    // A summary index has no entry of a row's own (`summary`): its keys
+    // and filter are worked out there, once.
+    if is_summary(table, i) {
+        return Ok(Vec::new());
+    }
     let frame = [Frame { alias: &table.name, table, row: Some(row) }];
     let scope = row_scope(&frame);
     if let Some(filter) = &def.filter {
@@ -207,8 +222,9 @@ fn index_entries(ctx: &Ctx, table: &Table, i: usize, row: &Row, pk: &[u8]) -> Re
                 out.push(Entry { key, value, unique: (def.unique && !has_null).then_some(offset) });
             }
         }
-        // A full-text index is not a tree of entries: see `fts`.
-        IndexKind::FullText { .. } => {}
+        // A full-text index is not a tree of entries: see `fts`. Nor is
+        // a summary index one of a row's own: see `summary`.
+        IndexKind::FullText { .. } | IndexKind::Summary { .. } => {}
     }
     Ok(out)
 }
@@ -340,6 +356,24 @@ impl Given<'_> {
             Given::Queried(_) => None,
         }
     }
+}
+
+/// The places of rows, each given by its sort keys, in the order an
+/// update's or a delete's `order_by` puts them: rows that tie keep the
+/// order they were found in.
+fn order_of(keys: &[&[Value]], order_by: &[Order]) -> Vec<usize> {
+    let mut at: Vec<usize> = (0..keys.len()).collect();
+    at.sort_unstable_by(|&a, &b| {
+        for ((x, y), o) in keys[a].iter().zip(keys[b]).zip(order_by) {
+            let c = x.sort_cmp(y);
+            let c = if o.desc { c.reverse() } else { c };
+            if c != std::cmp::Ordering::Equal {
+                return c;
+            }
+        }
+        a.cmp(&b)
+    });
+    at
 }
 
 fn pk_of(table: &Table, values: &[Value]) -> Result<Vec<u8>> {
@@ -679,6 +713,15 @@ impl Tx {
 
     // ------------------------------------------------------ row changes
 
+    /// Takes a row's part out of summary index `i`, whose tree is at
+    /// `root`, and counts its new part in: returns where the tree is now.
+    fn count_in_summary(&mut self, table: &Table, i: usize, root: PageId, was: Option<&summary::Part>, now: Option<&summary::Part>, pk: &[u8]) -> Result<PageId> {
+        let specs = summary::specs(table, i)?;
+        let mut space = summary::InTree { pages: &mut self.writer, root };
+        summary::change(&mut space, &table.indexes[i].def.name, &specs, was, now, pk)?;
+        Ok(space.root)
+    }
+
     /// Stores a new row. `values` holds one value per stored column, of
     /// the column's type, and breaks no constraint.
     pub fn apply_insert(&mut self, name: &str, values: &[Value]) -> Result<Vec<u8>> {
@@ -708,7 +751,7 @@ impl Tx {
             self.own(&table, values)?;
             self.sets(table.id, 0, &pk)?;
         }
-        let (entries, words) = {
+        let (entries, words, parts) = {
             let ctx = self.ctx();
             let entries: Vec<Vec<Entry>> = (0..table.indexes.len()).map(|i| index_entries(&ctx, &table, i, stored, &pk)).collect::<Result<_>>()?;
             let mut words = Vec::new();
@@ -717,7 +760,13 @@ impl Tx {
                     words.push((i, w));
                 }
             }
-            (entries, words)
+            let mut parts = Vec::new();
+            for i in (0..table.indexes.len()).filter(|i| is_summary(&table, *i)) {
+                if let Some(part) = summary_part(&ctx, &table, i, stored)? {
+                    parts.push((i, part));
+                }
+            }
+            (entries, words, parts)
         };
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
         let moved = row::fitted(&mut self.writer, stored, btree::max_value(pk.len()), &mut blobs, &mut next_blob, &|i| table.keep_start(i), ready)?;
@@ -730,6 +779,9 @@ impl Tx {
             for entry in entries {
                 index_roots[i] = btree::put(&mut self.writer, index_roots[i], &entry.key, &entry.value)?.0;
             }
+        }
+        for (i, part) in &parts {
+            index_roots[*i] = self.count_in_summary(&table, *i, index_roots[*i], None, Some(part), &pk)?;
         }
         let merging = self.merging();
         for (i, words) in &words {
@@ -820,14 +872,37 @@ impl Tx {
         self.sets(table.id, 0, pk)?;
         // Only the indexes that read a changed column can change.
         let touched: Vec<usize> = (0..table.indexes.len()).filter(|i| table.indexes[*i].reads.iter().any(|c| changes.iter().any(|(ch, _)| ch == c))).collect();
-        let (before, after, reworded) = {
+        let (before, after, reworded, recounted) = {
             let ctx = self.ctx();
             let mut before = Vec::new();
             let mut after = Vec::new();
             let mut reworded = Vec::new();
+            let mut recounted = Vec::new();
             for i in &touched {
                 before.push(index_entries(&ctx, &table, *i, old, pk)?);
                 after.push(index_entries(&ctx, &table, *i, new, pk)?);
+                if is_summary(&table, *i) {
+                    // A row that adds the same to the same groups as it
+                    // did leaves the index as it is.
+                    let was = summary_part(&ctx, &table, *i, old)?;
+                    // Where no column its keys or filter read changed, the
+                    // row is in the groups it was in: only what it gives
+                    // the totals is made again.
+                    let regrouped = table.indexes[*i].group_reads.iter().any(|c| changes.iter().any(|(ch, _)| ch == c));
+                    let now = match &was {
+                        Some(part) if !regrouped => Some(summary::Part { groups: part.groups.clone(), values: summary::values_of(&ctx, &table, *i, &summary::specs(&table, *i)?, new)? }),
+                        None if !regrouped => None,
+                        _ => summary_part(&ctx, &table, *i, new)?,
+                    };
+                    let same = match (&was, &now) {
+                        (Some(a), Some(b)) => a.same_as(b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same {
+                        recounted.push((*i, was, now));
+                    }
+                }
                 if is_full_text(&table, *i) {
                     // Written again with the words it had, a row stays
                     // as it is in the index.
@@ -838,7 +913,7 @@ impl Tx {
                     }
                 }
             }
-            (before, after, reworded)
+            (before, after, reworded, recounted)
         };
         let (mut blobs, mut next_blob) = (table.blobs, table.next_blob);
         for (i, _) in changes {
@@ -860,6 +935,9 @@ impl Tx {
                     index_roots[*i] = btree::put(&mut self.writer, index_roots[*i], &entry.key, &entry.value)?.0;
                 }
             }
+        }
+        for (i, was, now) in &recounted {
+            index_roots[*i] = self.count_in_summary(&table, *i, index_roots[*i], was.as_ref(), now.as_ref(), pk)?;
         }
         let merging = self.merging();
         for (i, words) in &reworded {
@@ -907,11 +985,21 @@ impl Tx {
         #[cfg(feature = "cluster")]
         self.sets(table.id, 0, pk)?;
         let old = fetch(&self.ctx(), &table, pk)?.ok_or_else(|| Error::corrupt(format!("a row of table {name:?} vanished before its delete")))?;
-        let entries: Vec<Vec<Entry>> = {
+        let (entries, parts) = {
             let ctx = self.ctx();
-            (0..table.indexes.len()).map(|i| index_entries(&ctx, &table, i, &old, pk)).collect::<Result<_>>()?
+            let entries: Vec<Vec<Entry>> = (0..table.indexes.len()).map(|i| index_entries(&ctx, &table, i, &old, pk)).collect::<Result<_>>()?;
+            let mut parts = Vec::new();
+            for i in (0..table.indexes.len()).filter(|i| is_summary(&table, *i)) {
+                if let Some(part) = summary_part(&ctx, &table, i, &old)? {
+                    parts.push((i, part));
+                }
+            }
+            (entries, parts)
         };
         let mut index_roots = table.index_roots.clone();
+        for (i, part) in &parts {
+            index_roots[*i] = self.count_in_summary(&table, *i, index_roots[*i], Some(part), None, pk)?;
+        }
         for (i, entries) in entries.iter().enumerate() {
             for entry in entries {
                 index_roots[i] = btree::delete(&mut self.writer, index_roots[i], &entry.key)?.0;
@@ -1271,7 +1359,7 @@ impl Tx {
                 cursor.next()?;
             }
         }
-        found.sort();
+        found.sort_unstable();
         found.dedup();
         Ok(found)
     }
@@ -1524,6 +1612,12 @@ impl Tx {
         if q.is_aggregate() || q.unnest.is_some() || q.distinct {
             return Err(invalid("the rows of an update or delete cannot be grouped or repeated"));
         }
+        if let Access::Index { index, .. } = &q.access {
+            let table = self.table(&q.table)?;
+            if table.index(index).is_ok_and(|i| is_summary(&table, i)) {
+                return Err(invalid(format!("index {index:?} is a summary index: its rows are groups, and an update or delete finds rows")));
+            }
+        }
         let ctx = self.ctx();
         let wanted = q.limit.map(|l| q.offset.saturating_add(l));
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
@@ -1537,19 +1631,15 @@ impl Tx {
             found.push((keys, hit.pk.to_vec(), per_row(&ctx, scope, hit)?));
             Ok(!q.order_by.is_empty() || wanted.is_none_or(|w| (found.len() as u64) < w))
         })?;
-        if !q.order_by.is_empty() {
-            found.sort_by(|a, b| {
-                for ((x, y), o) in a.0.iter().zip(&b.0).zip(&q.order_by) {
-                    let c = x.sort_cmp(y);
-                    let c = if o.desc { c.reverse() } else { c };
-                    if c != std::cmp::Ordering::Equal {
-                        return c;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
+        let (offset, limit) = (q.offset as usize, q.limit.unwrap_or(u64::MAX) as usize);
+        if q.order_by.is_empty() {
+            return Ok(found.into_iter().skip(offset).take(limit).map(|(_, pk, t)| (pk, t)).collect());
         }
-        Ok(found.into_iter().skip(q.offset as usize).take(q.limit.unwrap_or(u64::MAX) as usize).map(|(_, pk, t)| (pk, t)).collect())
+        // Sorted by place, so that the sort is compiled once and not once
+        // for each kind of `T`.
+        let order = order_of(&found.iter().map(|f| &f.0[..]).collect::<Vec<_>>(), &q.order_by);
+        let mut found: Vec<_> = found.into_iter().map(Some).collect();
+        Ok(order.into_iter().skip(offset).take(limit).filter_map(|i| found[i].take()).map(|(_, pk, t)| (pk, t)).collect())
     }
 
     pub fn update(&mut self, upd: &Update) -> Result<RowSet> {
@@ -1796,14 +1886,15 @@ impl Tx {
         let Some(table) = self.catalog.tables.get(name).cloned() else {
             return if if_exists { Ok(()) } else { Err(Error::Db(DbError::not_found(format!("no table {name:?}")))) };
         };
-        let mut children: Vec<_> = self.catalog.children_of(name).into_iter().filter(|(child, _)| child.name != name).collect();
+        let children: Vec<_> = self.catalog.children_of(name).into_iter().filter(|(child, _)| child.name != name).collect();
         // A role is not told the name of a table it holds no right on,
         // here or anywhere: it is told of one it does hold a right on,
         // if there is one.
-        if let Some(role) = &self.role {
-            children.sort_by_key(|(child, _)| role.rights_on(&child.name).is_empty());
-        }
-        if let Some((child, _)) = children.first() {
+        let shown = match &self.role {
+            Some(role) => children.iter().find(|(child, _)| !role.rights_on(&child.name).is_empty()).or(children.first()),
+            None => children.first(),
+        };
+        if let Some((child, _)) = shown {
             if self.role.as_ref().is_some_and(|role| role.rights_on(&child.name).is_empty()) {
                 return Err(Error::db(ErrorCode::ForeignKeyViolation, format!("table {name:?} is pointed at by another table: that one is dropped first")));
             }
@@ -1950,12 +2041,16 @@ impl Tx {
             if n % 256 == 255 {
                 self.ctx().check_deadline()?;
             }
-            let (entries, words) = {
+            let (entries, words, part) = {
                 let ctx = self.ctx();
                 let stored = fetch(&ctx, &table, &pk)?.ok_or_else(|| Error::corrupt("a row vanished while its table was indexed"))?;
                 let words = if is_full_text(&table, i) { fts::words_of(&ctx, &table, i, &stored)? } else { None };
-                (index_entries(&ctx, &table, i, &stored, &pk)?, words)
+                let part = if is_summary(&table, i) { summary_part(&ctx, &table, i, &stored)? } else { None };
+                (index_entries(&ctx, &table, i, &stored, &pk)?, words, part)
             };
+            if let Some(part) = part {
+                root = self.count_in_summary(&table, i, root, None, Some(&part), &pk)?;
+            }
             if let Some(words) = words {
                 root = fts::add(&mut self.writer, root, &pk, &words)?;
             }

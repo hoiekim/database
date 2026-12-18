@@ -288,6 +288,8 @@ def access_from(d: Dict[str, Any]) -> ast.Access:
         )
     if kind == "search":
         return ast.Search(d["index"], exprs_from(d["prefix"]), expr_from(d["query"]), d["match_prefix"])
+    if kind == "whole":
+        return ast.Whole()
     raise ValueError(f"access of kind {kind}")
 
 
@@ -307,6 +309,8 @@ def access_to(a: ast.Access) -> Dict[str, Any]:
             "stop": opt_expr_to(a.stop),
             "max_depth": a.max_depth,
         }
+    if isinstance(a, ast.Whole):
+        return {"kind": "whole"}
     return {"kind": "search", "index": a.index, "prefix": exprs_to(a.prefix), "query": expr_to(a.query), "match_prefix": a.match_prefix}
 
 
@@ -380,16 +384,17 @@ def delete_from(d: Dict[str, Any]) -> ast.DeleteSpec:
 
 
 def column_from(d: Dict[str, Any]) -> ast.ColumnSpec:
-    return ast.ColumnSpec(d["name"], type_from(d["type"]), d["nullable"], opt_expr_from(d["default"]), d["auto_increment"])
+    return ast.ColumnSpec(d["name"], type_from(d["type"]), d["nullable"], opt_expr_from(d["default"]), d["auto_increment"], d["keep_start"])
 
 
 def column_to(c: ast.ColumnSpec) -> Dict[str, Any]:
-    return {"name": c.name, "type": type_to(c.type), "nullable": c.nullable, "default": opt_expr_to(c.default), "auto_increment": c.auto_increment}
+    return {"name": c.name, "type": type_to(c.type), "nullable": c.nullable, "default": opt_expr_to(c.default), "auto_increment": c.auto_increment, "keep_start": c.keep_start}
 
 
 def index_from(d: Dict[str, Any]) -> ast.IndexSpec:
     kind = d["index"]
     full_text = kind["kind"] == "full_text"
+    summary = kind["kind"] == "summary"
     return ast.IndexSpec(
         name=d["name"],
         keys=tuple(ast.IndexKey(expr_from(k["expr"]), k["desc"], k["each"]) for k in d["keys"]),
@@ -397,6 +402,8 @@ def index_from(d: Dict[str, Any]) -> ast.IndexSpec:
         filter=opt_expr_from(d["filter"]),
         text_config=ast.TextConfig[kind["config"].upper()] if full_text else None,
         text_fields=tuple(ast.TextField(expr_from(f["expr"]), float_from(f["weight_bits"])) for f in kind["fields"]) if full_text else (),
+        summary_names=tuple(kind["names"]) if summary else None,
+        summary_totals=tuple(ast.Total(t["name"], expr_from(t["expr"])) for t in kind["totals"]) if summary else (),
     )
 
 
@@ -407,6 +414,12 @@ def index_to(i: ast.IndexSpec) -> Dict[str, Any]:
             "kind": "full_text",
             "config": _name(i.text_config),
             "fields": [{"expr": expr_to(f.expr), "weight_bits": float_to(f.weight)} for f in i.text_fields],
+        }
+    if i.summary_names is not None:
+        kind = {
+            "kind": "summary",
+            "names": list(i.summary_names),
+            "totals": [{"name": t.name, "expr": expr_to(t.expr)} for t in i.summary_totals],
         }
     return {
         "name": i.name,

@@ -46,7 +46,7 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     pairs(&db).await?;
     db.create_table(TableDef::new("docs").column(ColumnDef::new("id", Type::Int).auto_increment()).column(ColumnDef::new("body", Type::Text)).column(ColumnDef::new("meta", Type::Json).nullable()).primary_key(["id"])).await?;
     let long = "A long body, with ünïcödé, repeated. ".repeat(60_000);
-    db.insert(Insert::into("docs").set("body", long.as_str()).set("meta", serde_json::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
+    db.insert(Insert::into("docs").set("body", long.as_str()).set("meta", hoie_database::json!({"zz": 1, "a": [1, 2, {"k": null}]}))).await?;
     db.insert(Insert::into("docs").set("body", "short")).await?;
     let other = server.client("second").await;
     other.create_table(TableDef::new("left").column(ColumnDef::new("id", Type::Text)).primary_key(["id"])).await?;
@@ -145,6 +145,27 @@ async fn a_restore_replaces_only_when_asked_and_only_from_a_whole_dump() -> DbRe
     let db = Client::connect_url(&server.url("test")).await?;
     assert_eq!(db.query(Query::table("left")).await?.len(), 200);
     assert_paired(&db).await?;
+    Ok(())
+}
+
+// R-O1, R-O15: a restore is kept only when its end is asked for. One
+// cut off before then keeps nothing, though the whole dump reached the
+// server: a move cut off there leaves nothing at its destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_cut_off_before_its_end_keeps_nothing_though_the_whole_dump_came() -> DbResult<()> {
+    let (server, db) = fresh().await;
+    pairs(&db).await?;
+    let mut dump = Vec::new();
+    server.admin().await.admin().dump(&["test"], &mut dump).await?;
+
+    let other = TestServer::start().await;
+    let admin = other.admin().await;
+    restore_cut_off_before_its_end(&admin, &dump, other.dir.path(), &["test"]).await;
+    assert!(admin.admin().list_databases().await?.is_empty(), "a restore cut off was kept");
+
+    // The same dump, with its end asked for, is restored whole.
+    admin.admin().restore(&mut dump.as_slice(), false).await?;
+    assert_paired(&Client::connect_url(&other.url("test")).await?).await?;
     Ok(())
 }
 

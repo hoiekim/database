@@ -6,13 +6,15 @@ application builds, and the server carries them out as written. This
 file is the contract: what each piece means, and how the things usually
 said in SQL are said here.
 
-The examples are Rust. The clients for TypeScript (`clients/typescript`)
-and Python (`clients/python`) have the same vocabulary under the same
-names, in each language's spelling, and everything this file says of
-what a request means holds for them: it is the server that gives a
-request its meaning. Each client's README lists where it differs (how a
-64-bit integer or a timestamp is held, which names the language had
-taken). The bytes all three send are `PROTOCOL.md`.
+The examples are Rust. The clients for TypeScript (`clients/typescript`),
+Python (`clients/python`), Go (`clients/go`), Java (`clients/java`), C#
+(`clients/csharp`), C++ (`clients/cpp`) and Swift (`clients/swift`) have
+the same vocabulary under the same names, in each language's spelling,
+and everything this file says of what a request means holds for them:
+it is the server that gives a request its meaning. Each client's README
+lists where it differs (how a 64-bit integer or a timestamp is held,
+which names the language had taken). The bytes they all send are
+`PROTOCOL.md`.
 
 ```rust
 use hoie_database_client::*;
@@ -102,8 +104,24 @@ db = here.database("shop")                 # a `Client` of hoie_database_client
 ```
 
 `here.admin()` and `here.close()` are as in Rust; `close` also closes
-the clients made from the directory. `bindings/node` and
-`bindings/python` have the rest.
+the clients made from the directory. `open` takes a server's settings
+as well (`OPERATIONS.md`, "The server": the page cache, sync, the lock
+wait, the slow-statement log, the planner and the archive), and the
+clients made from the directory have serial transactions (`serial`,
+below). `bindings/node` and `bindings/python` have the rest.
+
+The other languages hold it the same way, each around its own client:
+Java with its own native module (`bindings/java`), and Go, C#, C++ and
+Swift with one C library (`bindings/c`) that answers the frames as the
+native modules do (`bindings/go`, `bindings/csharp`, `bindings/cpp`,
+`bindings/swift`). For Node on a platform `@hoie/database` has no module
+for, `@hoie/database-wasm` is the same built for WebAssembly
+(`bindings/wasm`): it runs on the application's own thread, and does not
+lock the directory against another process or thread. In a browser's
+page, the same package holds a directory in a worker, kept in the site's
+origin private file system and held against the site's other pages;
+it opens with the same settings but an archive, which it has no
+directory for, and restores a dump as a server does.
 
 An application on another host connects under TLS, to a server that
 was given a certificate (`OPERATIONS.md`, "TLS"). The settings say how
@@ -140,10 +158,17 @@ first that exists of the places Debian, Fedora, openSUSE, Alpine, macOS
 and FreeBSD keep theirs. The authorities are read when the client opens
 its first connection; a client made later reads them again. TLS and
 `socket=` together are refused: a Unix domain socket never leaves the
-host and is not encrypted. `tls_cert` is the Rust client's alone; the
-other two take the first three settings, and with `tls=on` each trusts
-what its language does: Node its own list of authorities and
-`NODE_EXTRA_CA_CERTS`, Python the system's.
+host and is not encrypted. The Rust, TypeScript, Python, Go, Java, C#,
+Swift and C++ clients take all four settings. With `tls=on` the Go
+client trusts the system's authorities as Go reads them, once for the
+process (on macOS, through the system's own verifier), and the
+TypeScript, Python, Java, C# and C++ clients each trust what their
+language does: Node its own list of authorities and
+`NODE_EXTRA_CA_CERTS`, the JVM its trusted authorities, and the others
+the system's. The Swift client works through the system's own TLS:
+OpenSSL on Linux (building it needs OpenSSL's headers), where `tls=on`
+trusts the authorities found as above, and Apple's Network framework on
+macOS, where it trusts those the system's keychains do.
 
 ## Tables
 
@@ -187,12 +212,19 @@ db.create_table_if_not_exists(
   row once under each distinct item of the list. `.unique()` forbids two
   rows with the same keys; rows where a key is NULL are exempt, as in SQL.
   `.filter(expr)` indexes only the rows where the expression is true.
+  `.summary(names, totals)` makes the index keep totals per group in
+  place of an entry per row: see "Summary indexes" below.
 - A text written to a `Uuid`, `Timestamp`, `Date` or decimal column is
   parsed, and refused with `TypeMismatch` if it is not one. Any other
   wrong type is refused the same way. A decimal is rounded to the
   column's scale; one too large is `OutOfRange`.
 - JSON is stored whole. Object keys come back ordered by length, then by
-  bytes, as Postgres' `jsonb` returns them.
+  bytes, as Postgres' `jsonb` returns them. In the Rust client a JSON
+  value is `Json`, the protocol's own and not `serde_json::Value`: built
+  with `json!`, read with the same methods (`get`, `as_str`, `as_i64`,
+  `as_object` and so on). With the client's `serde_json` feature a
+  `serde_json::Value` is taken where a value is, a JSON column can be read
+  as one, and each kind converts to the other with `From`.
 - `volatile()` marks a table whose rows need not survive a restart
   (Postgres' `UNLOGGED`): its writes are cheaper, and it is empty after
   the server starts.
@@ -377,7 +409,9 @@ let cost = db.explain(Query::table("mails").index("mails_user_date", KeyRange::e
   table, and `explain` then shows the entries read before it was.
 - `rows_read` counts every row read from a table: in key order, through
   an index, and by joins and subqueries. `index_entries` counts the
-  entries read from indexes, and a search's hits.
+  entries read from indexes, and a search's hits. A query that names a
+  summary index reads a group for each entry and no rows, and its way
+  says `by summary index "name"` (see "Summary indexes").
 - A query is healthy when what it reads is close to what it returns (or,
   for an aggregate, to what it has to count). `rows_read` near the size
   of the table means a filter doing an index's work; `index_entries` far
@@ -464,6 +498,106 @@ rows.
 `each("address", list_expr)` repeats a row once per distinct item of a
 list computed from it, with the item as the column `address`: group by it
 to count rows per item.
+
+### Summary indexes
+
+A grouped aggregate over a range reads every row of the range, every
+time. Where an application asks for the same totals often (a user's
+mail counted per address, on every account list), the database can
+keep them instead, as rows change, in a **summary index**:
+
+```rust
+let recipients = col("to_address").json_pluck("address").list_concat(col("cc_address").json_pluck("address"));
+db.create_index("mails", IndexDef::new("mails_accounts")
+    .on(["user_id"])
+    .on_each(recipients)
+    .filter(col("expunged").eq(false).and(col("is_spam").eq(false)))
+    .summary(["user_id", "address"], [
+        ("count", count()),
+        ("unread", count().filter(col("read").eq(false))),
+        ("latest", max(col("date"))),
+    ])).await?;
+
+// One row per address of the user's: user_id, address, count, unread, latest.
+let accounts = db.query(Query::table("mails")
+    .index("mails_accounts", KeyRange::eq([user]))
+    .filter(col("address").like("%@example.com"))
+    .order_by(col("latest").desc())).await?;
+```
+
+- The index keeps one entry per **group**, a distinct value of its keys,
+  holding what this query would give for it:
+  `Query::table(t).whole().filter(<the index's filter>).each(..).group_by(<its keys>)`
+  with the totals selected. An `on_each` key counts a row once under
+  each distinct item of its list, as `each` does. Every write keeps it,
+  in the transaction that changes the rows, so a read sees exactly the
+  rows of its own moment, whichever server or process wrote them.
+- A query reads it by naming it with `index`, as any index, with a
+  range of its keys' leading values. It gives **one row per group**, in
+  the order of the keys, and the columns are the keys under `names`,
+  then each total under its own name. `filter`, `order_by`, `limit`,
+  `select`, joins and even `group_by` apply to those rows as to any
+  table's. With no keys there is one group, of every row, while the
+  table has any: a summary of an empty table has no rows, where a
+  grouped query with no keys gives one.
+- **A read costs its groups, not their rows**: `explain` counts an
+  entry per group and no rows, and names the way as
+  `"mails" by summary index "mails_accounts"`. The account list of a
+  user with 14,914 mails read 1,876 groups in 6 ms of the server's
+  time, where the same totals over the rows read 14,914 entries and
+  14,914 rows in about 103 ms (`PERFORMANCE.md`, "One user's account
+  list"). A minimum or a maximum is read from the first of its group's
+  members, a seek each, and from that member's row where the value is
+  longer than 64 bytes: `explain` counts those rows.
+- **Totals** are `count()`, `count(x)` (built as an `Agg` with an
+  argument), `sum(x)`, `min(x)` and `max(x)`, each with an optional
+  `.filter(..)`. A sum takes integers and decimals: a float in a sum is
+  refused at the write with `TypeMismatch`, because a sum of floats
+  depends on the order it is added in, and the index could not stay
+  exact as rows come and go. A minimum or a maximum takes values of one
+  kind (numbers that are exact count as one), not JSON, lists or NaN.
+  `avg` is a sum and a count, divided; `distinct` is not kept.
+- What a summary index reads (its keys, filter and totals) is held to
+  what any index may read: the row's own columns, no clock, no
+  subquery. An expression that fails on a row (a sum of a float, a
+  JSON function on the wrong kind) fails the write that makes that row.
+- Groups are told apart as an index's keys are: a key that is a column
+  has the column's type, and an expression key that gives an integer
+  for one row and an equal decimal for another makes two groups, where
+  `group_by` would make one. Values that are one key (a decimal 1.50
+  and 1.5, a float -0.0 and 0.0) are one group, which shows the value of
+  the first row counted in it, even after that row has gone.
+- Ties: two groups whose sort keys are equal come in the summary's key
+  order, where over rows they come in the order the rows were met. Name
+  a second sort key where the order matters.
+- **Sizes**: whether a group fits is decided once, by its keys and the
+  index's totals, at the write that would make the group: one that
+  would not fit is refused then with `KeyTooLong`, and once made no
+  write to it is refused for its size, however many rows or scales
+  come. A summary with no keys always fits. For a lone text key of n
+  bytes (128 or more), a group fits while n <= (2,020 - T) / 2, where T
+  is 10 for each count, 37 for each sum and 11 for each minimum or
+  maximum: about 1,000 bytes, less 5 for each count, minimum or maximum
+  and 19 for each sum (989 for three counts and a maximum). Each other
+  key takes about its own length from that, being held twice too: a
+  uuid 17 bytes, an integer 5 to 10. The account list above, keyed by a
+  uuid user and an address with two counts and a maximum, takes
+  addresses of up to 977 bytes; the benchmark's (`bench/src/accounts.rs`),
+  with a third count, up to 972. A member, which holds its group's keys, its value and the
+  row's primary key, is held to the 1,900 bytes of any key, and a write
+  that brings a longer one is refused with `KeyTooLong` too.
+- What it costs is on the write: each row written changes the entries
+  of the groups it counts in, and keeps a member per minimum or maximum.
+  A durable change of a mail's read flag, with the account summary,
+  took 169 to 172 µs where it took 125 to 133 µs without, 20 to 35 µs
+  more of the server's CPU; an insert, mostly its sync, 40 to 60 µs
+  more CPU.
+- Nothing chooses a summary index for a query that names no index, and
+  an `update` or `delete` cannot find its rows through one: its rows are
+  groups. A unique summary index is refused.
+- A summary index is new in protocol version 10. A client of an older
+  version is described the table without it, and can still read it by
+  name; a server from before it refuses a database that has one.
 
 ### Trees
 
@@ -826,7 +960,8 @@ What to expect:
   administrative request is answered to it.
 
 The TypeScript and Python clients connect as a role in the same way
-(`role` in their configuration, `?role=`); they do not have `roles()`.
+(`role` in their configuration, `?role=`), and both have `roles` too,
+as `db.roles`.
 
 ## Named locks
 
@@ -892,7 +1027,19 @@ nothing, given a client on each with its administrator's password,
 and is what `database move` runs; `admin().hold(name)` is its first
 step by itself; `admin().attach(name, force)` and
 `admin().detach(name)` ask a server of a cluster to have a database
-or to let it go.
+or to let it go. The TypeScript, Python, Go, Java, C#, Swift and C++
+clients have the same, with no feature to turn on: `moveDatabase(source,
+destination, name)` in TypeScript, `Client.moveDatabase(source,
+destination, name)` in Java, `Admin.MoveDatabaseAsync(source,
+destination, name)` in C#, `moveDatabase(name, from: source, to:
+destination)` in Swift, `database.MoveDatabase(ctx, source,
+destination, name)` in Go and `move_database(source, destination,
+name)` in Python and C++, and `hold`, `attach` and `detach` on
+`db.admin` (on `db.admin()` in Java, `HoldAsync`, `AttachAsync` and
+`DetachAsync` on `db.Admin` in C#, in Go `Admin().Hold(ctx, name)`,
+`Admin().Attach(ctx, name, force)` and `Admin().Detach(ctx, name)`, and
+on its `Admin` in C++); the server is still to be built with its
+`cluster` feature.
 
 ## Not here
 

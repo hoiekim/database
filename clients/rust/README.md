@@ -1,7 +1,8 @@
 # The Rust client
 
 A typed async client for the database server, on tokio. Without the
-`tls` feature it depends on tokio and serde_json alone.
+`tls` feature it depends on tokio and `zmij`, which gives a float's
+shortest digits for JSON's text.
 
 ```toml
 [dependencies]
@@ -29,6 +30,30 @@ let page = db.query(
     Query::table("mails").index("mails_user", KeyRange::eq([user_id])).limit(50),
 ).await?;
 ```
+
+A JSON column's value is `Json` (`JsonMap`, `JsonNumber`), with the
+`json!` macro to build one: the protocol's own JSON, not
+`serde_json::Value`, though it has the same shape and most of the same
+methods. An object's keys are in the order the database stores them,
+by length and then by bytes, and `"…".parse::<Json>()` fails with a
+`DbError`.
+
+An application that keeps its JSON in `serde_json` asks for the
+`serde_json` feature:
+
+```toml
+hoie-database-client = { version = "0.2", features = ["serde_json"] }
+```
+
+A `serde_json::Value` can then be written where a value is
+(`.set("meta", serde_json::json!({"a": 1}))`), a JSON column read as one
+(`row.get::<serde_json::Value>("meta")`), and either kind turned into the
+other with `From` and `.into()`. Each conversion copies the value once.
+A value read as a `serde_json::Value` has its keys in `serde_json`'s
+order, which is sorted unless its `preserve_order` feature is on. Where
+`serde_json`'s `arbitrary_precision` feature is on, an integer outside
+`i64` and `u64` is written as the nearest `f64`, and a number too large
+for an `f64` as `null`.
 
 `docs/CLIENT.md` in the repository describes what each piece means and
 how the things usually said in SQL are said here. The bytes on the wire

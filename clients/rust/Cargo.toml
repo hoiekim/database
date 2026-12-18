@@ -20,13 +20,22 @@ tls = ["dep:rustls", "dep:tokio-rustls"]
 # database, to move one, to have one attached or let go. Off unless
 # asked for.
 cluster = ["database-protocol/cluster"]
+# JSON passed in and read out as `serde_json::Value`, as well as this
+# crate's own `Json`: conversions both ways, for an application that
+# keeps its JSON in `serde_json`. Off unless asked for.
+serde_json = ["database-protocol/serde_json"]
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.6" }
-tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt"] }
-serde_json.workspace = true
+database-protocol = { package = "hoie-database-protocol", path = "../../protocol", version = "0.1.8" }
+tokio = { workspace = true, features = ["io-util", "sync", "time", "rt"] }
 rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 
+# WebAssembly has no sockets: built for it, the client has the database
+# held in the same process and nothing else (`bindings/wasm`).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["net"] }
+
 [dev-dependencies]
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

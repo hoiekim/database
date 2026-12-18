@@ -7,7 +7,7 @@
 // `.spec` (`.node` for an expression) is the plain data the wire carries.
 
 import type * as ast from "./ast.js";
-import { toWire, type Value } from "./values.js";
+import { Timestamp, toWire, type Value } from "./values.js";
 
 /**
  * The name of a table's primary key where an index name is asked for: as
@@ -311,6 +311,16 @@ export function rank(): Expr {
   return new Expr({ kind: "rank" });
 }
 
+/**
+ * In a prepared statement: the `n`th value it is run with, counting from
+ * 0. The statement is then sent once and run many times with different
+ * values, as SQL's `$1` is. `n` is a whole number below 2^32.
+ */
+export function param(n: number): Expr {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) throw new RangeError(`${n} is not a parameter's number: a whole number from 0 to ${0xffff_ffff}`);
+  return new Expr({ kind: "param", n });
+}
+
 export function call(func: ast.Func, args: Iterable<Arg> = []): Expr {
   return new Expr({ kind: "call", func, args: nodes(args) });
 }
@@ -610,6 +620,15 @@ export class Query {
   /** Rows whose primary key is in the range. */
   range(keyRange: KeyRange | ast.KeyRangeSpec): Query {
     return this.with({ access: { kind: "primary", ranges: [range(keyRange)], reverse: false } });
+  }
+
+  /**
+   * Every row, read from the table itself in primary key order, whatever
+   * the filter: the server chooses no other way in. For a query meant to
+   * read the whole table, and for comparing a chosen way with it.
+   */
+  whole(): Query {
+    return this.with({ access: { kind: "whole" } });
   }
 
   /** Rows through an index, in its order. */
@@ -925,7 +944,7 @@ export class ColumnDef {
   constructor(name: string, type: ast.Type);
   constructor(spec: ast.ColumnSpec);
   constructor(name: string | ast.ColumnSpec, type?: ast.Type) {
-    this.spec = typeof name === "string" ? { name, type: type!, nullable: false, default: null, autoIncrement: false } : name;
+    this.spec = typeof name === "string" ? { name, type: type!, nullable: false, default: null, autoIncrement: false, keepStart: 0 } : name;
   }
 
   private with(changes: Partial<ast.ColumnSpec>): ColumnDef {
@@ -952,6 +971,17 @@ export class ColumnDef {
   /** An integer column that numbers rows. */
   autoIncrement(): ColumnDef {
     return this.with({ autoIncrement: true });
+  }
+
+  /**
+   * Keeps the first `bytes` bytes of a large value in its row, for a text
+   * or bytes column (at most 1,024): `left`, and `substr` or
+   * `substrBytes` from the start, are then answered from the row when
+   * what they ask for lies within those bytes. Given when the column is
+   * created; the row grows by as much.
+   */
+  keepStart(bytes: number): ColumnDef {
+    return this.with({ keepStart: bytes });
   }
 }
 
@@ -1006,6 +1036,25 @@ export class IndexDef {
    */
   fullText(config: ast.TextConfig, fields: Iterable<readonly [Arg, number]>): IndexDef {
     return this.with({ index: { kind: "full_text", config, fields: Array.from(fields, ([expr, weight]) => ({ expr: node(expr), weight })) } });
+  }
+
+  /**
+   * Makes this a summary index: one entry per distinct value of its keys
+   * (a group), holding `totals` of the rows under it that pass its
+   * filter, kept by every write. A query that names it reads one row per
+   * group, whose columns are the keys under `names`, then each total
+   * under its own name. A total is `count()`, `count(x)`, `sum(x)`,
+   * `min(x)` or `max(x)`, each with an optional `.filter(..)`.
+   *
+   * ```ts
+   * new IndexDef("orders_by_customer")
+   *   .on(["customer"])
+   *   .summary(["customer"], [["count", count()], ["unpaid", count().filter(col("paid").eq(false))], ["total", sum(col("amount"))]])
+   * ```
+   */
+  summary(names: Iterable<string>, totals: Iterable<readonly [string, Arg]>): IndexDef {
+    if (typeof names === "string") throw new TypeError("expected a list of names");
+    return this.with({ index: { kind: "summary", names: Array.from(names), totals: Array.from(totals, ([name, expr]) => ({ name, expr: node(expr) })) } });
   }
 }
 
@@ -1063,4 +1112,61 @@ export class TableDef {
   volatile(): TableDef {
     return this.with({ volatile: true });
   }
+}
+
+// ------------------------------------------------------------ the archive
+
+const U64_MAX = (1n << 64n) - 1n;
+
+/** A whole number from 0 to 2^64-1, as a `bigint`: a `number` only if it is exact. */
+function unsigned(value: number | bigint, what: string): bigint {
+  const n = typeof value === "bigint" ? value : Number.isSafeInteger(value) ? BigInt(value) : -1n;
+  if (n < 0n || n > U64_MAX) throw new RangeError(`${String(value)} is not ${what}: a whole number from 0 to 2^64-1`);
+  return n;
+}
+
+/**
+ * A moment of a database's history, what `Admin.recover` restores to:
+ * `Moment.End`, every commit the archive holds; `Moment.time(at)`, every
+ * commit made at or before a time; `Moment.position(generation, offset)`,
+ * every commit up to the one whose record ends at that position of the
+ * log, as `Admin.archive` lists them.
+ */
+export const Moment = Object.freeze({
+  End: Object.freeze({ kind: "end" }) as ast.MomentSpec,
+  time(at: Timestamp | Date): ast.MomentSpec {
+    if (at instanceof Date) return { kind: "time", micros: Timestamp.fromDate(at).micros };
+    if (at instanceof Timestamp) return { kind: "time", micros: at.micros };
+    throw new TypeError("a moment's time is a Timestamp or a Date");
+  },
+  position(generation: number | bigint, offset: number | bigint): ast.MomentSpec {
+    return { kind: "position", generation: unsigned(generation, "a log file's generation"), offset: unsigned(offset, "an offset in a log file") };
+  },
+} as const);
+
+// ------------------------------------------------------------------ roles
+
+/**
+ * What a role may do to a table: a byte of bits, combined with `|`.
+ * `Rights.READ`: be told what its rows hold. `Rights.INSERT`: add rows.
+ * `Rights.UPDATE`: change rows. `Rights.DELETE`: remove rows.
+ * `Rights.SCHEMA`: add and drop its columns and indexes, and drop it.
+ * `Rights.WRITE` is the middle three, `Rights.ALL` every one.
+ */
+export const Rights = Object.freeze({ NONE: 0, READ: 1, INSERT: 2, UPDATE: 4, DELETE: 8, SCHEMA: 16, WRITE: 2 | 4 | 8, ALL: 31 } as const);
+export type Rights = number;
+
+/** Each right with its name, in the order of their bits: how `Roles.list` reads them. */
+export const RIGHT_NAMES: readonly (readonly [number, string])[] = [
+  [Rights.READ, "read"],
+  [Rights.INSERT, "insert"],
+  [Rights.UPDATE, "update"],
+  [Rights.DELETE, "delete"],
+  [Rights.SCHEMA, "schema"],
+];
+
+/** The rights as the wire's byte. A bit that is no right is refused: it may be one a later version gives a meaning to. */
+export function rightsBits(rights: Rights): number {
+  if (!Number.isInteger(rights) || rights < 0 || rights > Rights.ALL) throw new RangeError(`${rights} names a right that does not exist`);
+  return rights;
 }

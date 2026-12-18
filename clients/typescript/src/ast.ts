@@ -144,7 +144,9 @@ export type ExprNode =
   /** A list of the items' values. */
   | { kind: "list"; items: ExprNode[] }
   | { kind: "agg"; func: AggFunc; arg: ExprNode | null; filter: ExprNode | null; distinct: boolean }
-  | { kind: "subquery"; subquery: SubqueryKind; query: QuerySpec };
+  | { kind: "subquery"; subquery: SubqueryKind; query: QuerySpec }
+  /** In a prepared statement: the `n`th value it is run with, counting from 0. */
+  | { kind: "param"; n: number };
 
 // ---------------------------------------------------------------- queries
 
@@ -187,7 +189,9 @@ export type AccessSpec =
       maxDepth: number;
     }
   /** Rows matching a full-text search, through a full-text index. */
-  | { kind: "search"; index: string; prefix: ExprNode[]; query: ExprNode; matchPrefix: boolean };
+  | { kind: "search"; index: string; prefix: ExprNode[]; query: ExprNode; matchPrefix: boolean }
+  /** Every row, read from the table itself in primary key order: the server chooses no other way in. */
+  | { kind: "whole" };
 
 export interface JoinSpec {
   kind: JoinKind;
@@ -253,6 +257,12 @@ export interface ColumnSpec {
   nullable: boolean;
   default: ExprNode | null;
   autoIncrement: boolean;
+  /**
+   * How many bytes of the start of a large text or bytes value the row
+   * keeps, so that a read of its start needs no second lookup: 0 for
+   * none, at most 1,024. Left out, it is 0.
+   */
+  keepStart?: number;
 }
 
 export interface IndexKeySpec {
@@ -267,7 +277,19 @@ export interface IndexSpec {
   keys: IndexKeySpec[];
   unique: boolean;
   filter: ExprNode | null;
-  index: { kind: "ordered" } | { kind: "full_text"; config: TextConfig; fields: { expr: ExprNode; weight: number }[] };
+  index:
+    | { kind: "ordered" }
+    | { kind: "full_text"; config: TextConfig; fields: { expr: ExprNode; weight: number }[] }
+    | { kind: "summary"; names: string[]; totals: TotalSpec[] };
+}
+
+/**
+ * A total a summary index keeps for each group: an aggregate, `count()`,
+ * `count(x)`, `sum(x)`, `min(x)` or `max(x)`, with or without a filter.
+ */
+export interface TotalSpec {
+  name: string;
+  expr: ExprNode;
 }
 
 export interface ForeignKeySpec {
@@ -315,7 +337,35 @@ export type AdminRequest =
   | { kind: "dump"; databases: string[] }
   | { kind: "restore_begin"; replace: boolean }
   | { kind: "restore_chunk"; bytes: Uint8Array }
-  | { kind: "restore_end" };
+  | { kind: "restore_end" }
+  | { kind: "create_role"; name: string; password: string; ifNotExists: boolean }
+  | { kind: "drop_role"; name: string; ifExists: boolean }
+  | { kind: "set_role_password"; name: string; password: string }
+  /** `table` `null` for every table of the database. `rights` is a byte of bits: see `Rights`. */
+  | { kind: "grant"; role: string; table: string | null; rights: number }
+  | { kind: "revoke"; role: string; table: string | null; rights: number }
+  | { kind: "list_roles" }
+  | { kind: "base"; databases: string[] }
+  | { kind: "archive"; history: string; commits: boolean }
+  | { kind: "recover"; from: string; to: MomentSpec; target: string; replace: boolean; password: string }
+  | { kind: "hold"; name: string }
+  | { kind: "attach"; name: string; force: boolean }
+  | { kind: "detach"; name: string };
+
+/** A moment of a database's history: what a recovery restores to. */
+export type MomentSpec =
+  /** Every commit the archive holds. */
+  | { kind: "end" }
+  /** Every commit made at or before this many microseconds since the epoch. */
+  | { kind: "time"; micros: bigint }
+  /** Every commit up to the one whose record ends at byte `offset` of log file `generation`, as an archive's report lists them. */
+  | { kind: "position"; generation: bigint; offset: bigint };
+
+/** One statement of a batch, and how many rows it must affect for the batch to go on. */
+export interface BatchItemSpec {
+  statement: Request;
+  expect: bigint | null;
+}
 
 export type Request =
   | { kind: "hello"; version: number; database: string; password: string; client: string }
@@ -335,7 +385,18 @@ export type Request =
   | { kind: "lock"; name: string; waitMs: bigint }
   | { kind: "unlock"; name: string }
   | { kind: "now" }
-  | { kind: "admin"; admin: AdminRequest };
+  | { kind: "admin"; admin: AdminRequest }
+  /**
+   * A statement kept by the connection under `id`, sent with it
+   * (`statement`) or named by the number alone (`null`), run with `params`.
+   */
+  | { kind: "prepared"; id: bigint; statement: Request | null; params: WireValue[] }
+  /** A `begin` and the transaction's first statement in one request. */
+  | { kind: "begin_with"; txn: TxnKind; lockWaitMs: bigint; statement: Request }
+  /** Statements run as one transaction, sent whole. */
+  | { kind: "batch"; items: BatchItemSpec[] }
+  /** A query run for what it read, in place of its rows. */
+  | { kind: "explain"; statement: Request };
 
 export interface RowSet {
   columns: string[];

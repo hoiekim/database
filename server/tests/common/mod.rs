@@ -196,3 +196,72 @@ pub fn uuid(n: u128) -> Uuid {
 pub fn ts(text: &str) -> Timestamp {
     Timestamp::parse(text).expect("valid timestamp")
 }
+
+/// Restores `dump`, the dump of the databases `names`, through `admin`,
+/// and cuts the restore off after the last of the dump has been sent and
+/// taken, before its end is asked for: the client lets go of the restore
+/// and its connection, as one that is cancelled or cut off does. Waits
+/// until the restore's loader has ended, which it shows by the
+/// half-built database under its temporary name, in `dir`, being gone:
+/// put in place or removed. Then asserts that it was removed: no data
+/// file of `names` is in `dir`. A restore put in place renames its data
+/// file to the database's name before it removes the rest of the
+/// temporary one, so one that was kept has that file by then, though it
+/// may not yet be in the server's list of databases.
+pub async fn restore_cut_off_before_its_end(admin: &Client, dump: &[u8], dir: &Path, names: &[&str]) {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    /// The dump, then nothing ever again: no end of the stream. Says so
+    /// when it is asked for more after the dump, which the client does
+    /// only once the server has taken every piece of it.
+    struct ThenNothing<'a> {
+        dump: &'a [u8],
+        all_sent: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl AsyncRead for ThenNothing<'_> {
+        fn poll_read(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+            if !self.dump.is_empty() {
+                let n = self.dump.len().min(buf.remaining());
+                buf.put_slice(&self.dump[..n]);
+                self.dump = &self.dump[n..];
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(all_sent) = self.all_sent.take() {
+                let _ = all_sent.send(());
+            }
+            Poll::Pending
+        }
+    }
+
+    let restoring = || std::fs::read_dir(dir).unwrap().any(|file| file.unwrap().file_name().to_string_lossy().contains("--restoring"));
+    // Waits, within a bound, for the loader to have done what is asked.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    let (all_sent, sent) = tokio::sync::oneshot::channel();
+    let mut input = ThenNothing { dump, all_sent: Some(all_sent) };
+    let admin = admin.admin();
+    // On the heap, so that dropping it lets go of the restore itself.
+    let mut restore = Box::pin(admin.restore(&mut input, false));
+    tokio::select! {
+        ended = &mut restore => panic!("the restore ended though its end was never asked for: {ended:?}"),
+        _ = sent => {}
+    }
+    until("the restore never began its database", &restoring).await;
+    // Cut off.
+    drop(restore);
+    // The half-built database is put in place or removed: either way it
+    // is no longer under its temporary name.
+    until("the restore's loader never ended", || !restoring()).await;
+    for name in names {
+        assert!(!dir.join(format!("{name}.db")).exists(), "a restore cut off was kept: {name}.db is in {}", dir.display());
+    }
+}

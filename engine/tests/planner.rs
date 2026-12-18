@@ -66,7 +66,7 @@ fn value(rng: &mut Rng, ty: &Type) -> Value {
         }
         Type::Timestamp => Value::Timestamp(if rng.chance(4) { rng.below(500) as i64 } else { [0, 1, -5, 86_400_000_000, 1_700_000_000_000_000, i64::MAX][pick(rng, 6)] }),
         Type::Date => Value::Date([0, 1, -1, 19_700, 20_000][pick(rng, 5)]),
-        Type::Json => Value::Json([serde_json::json!({"a": 1}), serde_json::json!([1, 2]), serde_json::json!("x"), serde_json::json!(7), serde_json::json!({"b": [true]})][pick(rng, 5)].clone()),
+        Type::Json => Value::Json([database_protocol::json!({"a": 1}), database_protocol::json!([1, 2]), database_protocol::json!("x"), database_protocol::json!(7), database_protocol::json!({"b": [true]})][pick(rng, 5)].clone()),
         Type::List(_) => Value::List((0..rng.below(4)).map(|_| Value::Text(["x", "y", "z"][pick(rng, 3)].to_string())).collect()),
     }
 }
@@ -1257,6 +1257,28 @@ fn an_update_and_a_delete_find_their_rows_as_a_query_does() {
     let read = write_both_ways(&db, &Write::Update(lease), &[]);
     assert_eq!(read.chosen, vec![Chosen { table: "notes".into(), way: Way::Index("notes_owner_day".into()) }]);
     assert_eq!(read.entries, 50);
+}
+
+#[test]
+fn rows_that_tie_in_an_ordered_write_keep_the_order_they_were_found_in() {
+    // R-W14
+    let (_engine, db) = notes();
+    // Twenty notes share each day, and the update takes three days and
+    // half of a fourth: past the few rows a sort puts in order one by
+    // one, so a sort that did not keep ties in place would show here.
+    let ids = |write: Write| {
+        let mut tx = db.begin_write(WAIT, false).unwrap();
+        let answer = match &write {
+            Write::Update(update) => tx.update(update, None),
+            Write::Delete(delete) => tx.delete(delete, None),
+        };
+        answer.unwrap().rows.iter().map(|row| if let Value::Int(id) = row[0] { id } else { panic!() }).collect::<Vec<i64>>()
+    };
+    let expected: Vec<i64> = (180..200).chain(160..180).chain(140..160).chain(120..130).collect();
+    let update = Update::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).set("title", "seen").returning(["id"]);
+    assert_eq!(ids(Write::Update(update)), expected);
+    let delete = Delete::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).returning(["id"]);
+    assert_eq!(ids(Write::Delete(delete)), expected);
 }
 
 #[test]

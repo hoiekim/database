@@ -47,7 +47,10 @@
 //! benchmark with its own: `BENCH_SERVERS` servers, 3 unless set, hold
 //! one database of `BENCH_SHARDS` shards, 4 unless set) and
 //! `cockroaches` (three nodes of CockroachDB as one cluster).
+//! `--accounts` measures what one user's account list costs over the
+//! rows and from a summary index (`accounts.rs`).
 
+mod accounts;
 mod connections;
 mod documents;
 mod family;
@@ -2298,6 +2301,9 @@ struct CliArgs {
     /// `--order`: the model of transfers across shards (`order.rs`).
     order: bool,
     ycsb: bool,
+    /// `--accounts`: one user's account list, over the rows and from a
+    /// summary index (`accounts.rs`).
+    accounts: bool,
     json: Option<PathBuf>,
     workloads: Vec<String>,
 }
@@ -2308,6 +2314,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut cluster_binary = None;
     let mut connections = false;
     let (mut tpcc, mut ycsb, mut order) = (false, false, false);
+    let mut accounts = false;
     let mut json = None;
     let mut workloads = Vec::new();
     let mut i = 0;
@@ -2348,6 +2355,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 order = true;
                 i += 1;
             }
+            "--accounts" => {
+                accounts = true;
+                i += 1;
+            }
             "--json" => {
                 let value = args.get(i + 1).filter(|v| !v.is_empty()).ok_or_else(|| "--json expects a file path".to_string())?;
                 json = Some(PathBuf::from(value));
@@ -2367,7 +2378,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     if tpcc && ycsb {
         return Err("--tpcc and --ycsb are run one at a time".to_string());
     }
-    Ok(CliArgs { only, binary, cluster_binary, connections, tpcc, order, ycsb, json, workloads })
+    Ok(CliArgs { only, binary, cluster_binary, connections, accounts, tpcc, order, ycsb, json, workloads })
 }
 
 /// What `--only` may name.
@@ -2402,6 +2413,9 @@ async fn bench() {
     };
     if cli.connections {
         return connections::connections(&cli.binary).await;
+    }
+    if cli.accounts {
+        return accounts::accounts(&cli.binary).await;
     }
     if cli.order {
         return tokio::task::spawn_blocking(order::order_bench).await.unwrap();

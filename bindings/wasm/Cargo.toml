@@ -1,0 +1,21 @@
+[package]
+name = "hoie-database-wasm"
+description = "The WebAssembly module of the npm package @hoie/database-wasm: the database held in the application's process, built for WASI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Built for `wasm32-wasip1` (`npm run wasm`): a module with no `main`,
+# whose functions the package's JavaScript calls, under Node's WASI.
+[lib]
+name = "hoie_database_wasm"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+hoie-database-frames.workspace = true
+# One thread: WebAssembly has no others.
+tokio = { workspace = true, features = ["rt", "time"] }
