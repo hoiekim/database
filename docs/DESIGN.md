@@ -1087,15 +1087,49 @@ does not write, or nothing, in a row written before the column was
 added. The scan then answers `None` in the middle, having done nothing
 that shows, and the executor runs the query from its beginning.
 
-**The same answer, to the last bit.** A sum of floats depends on the
-order they are added in, so the scan adds each group's values in the
-order the rows are read, as the executor does; a sum begins at minus
-zero, the one float any other can be added to and come out itself; a
-sum of integers that overflows is the executor's own error; a
-comparison with nothing on a side is unknown, and `and`, `or` and `not`
-of unknowns are what they are there. `engine/tests/scan.rs` runs
-generated queries both ways and compares every answer and error as
-text.
+**The same answer.** A sum of floats depends on the order they are
+added in, so the scan adds each group's values in the order the rows
+are read, as the executor does; a sum begins at minus zero, the one
+float any other can be added to and come out itself; a sum of integers
+that overflows is the executor's own error; a comparison with nothing
+on a side is unknown, and `and`, `or` and `not` of unknowns are what
+they are there. `engine/tests/scan.rs` runs generated queries both ways
+and compares every answer and error as text. Of a table that is one
+run (below) the two are the same to the last bit. Of a table read in
+runs they are the same but for the rounding of a sum of floats, which
+is then the sum of the runs' sums.
+
+**On every core.** A table whose tree is three levels deep or more is
+cut into runs where its upper branches divide (`btree::cuts`): at most
+64, each whole subtrees. The thread that answers the query and as many
+more as the machine has other cores each take the next run nobody has,
+read it into groups of their own (`fast::read_runs`), and the runs'
+groups are put together in the runs' order (`Groups::add`): a group is
+found by its key or added after those there are, so the groups stand
+in the order of their first rows as the executor has them; counts are
+added, the better of two least or greatest kept, sums added. The
+threads that help are made for the query and end with it, at a lower
+priority than the threads that answer requests (on Linux), and read
+the pages of the version the query holds (`Pages::shared`): a
+transaction that writes, whose pages are its own, reads its tables on
+its own thread.
+
+The runs are a matter of the tree's shape and of nothing else: not of
+how many threads there are, which only decides who reads which. So a
+query's answer is the same on a machine of one core and of sixty-four,
+and from one time to the next. What it is not, for a table large
+enough to be cut, is the rows' sum of floats added one by one to the
+last bit, which is what the executor gives and what `DATABASE_PLAN=off`
+still does.
+
+A sum of integers has one more thing to keep. Added row by row it
+fails when it passes the greatest integer on its way, though what
+follows would bring it back; the runs' sums added together could pass
+it where the rows did not, or not pass it where they did. Each sum
+therefore also adds up the sizes of its values (`Sofar::SumI::far`): if
+those come to no more than the greatest integer, no order of adding
+could have passed it, and the runs' sums are the answer. If they come
+to more, the scan answers nothing and the executor adds the rows.
 
 **A leaf at a time, a column at a time.** `Scan::rest_of_leaf` gives
 where each remaining row of the cursor's leaf lies in its page, and

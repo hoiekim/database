@@ -3375,23 +3375,37 @@ Measured by `what_a_scan_costs` (`engine/tests/scan.rs`), which says
 how to run it: a table of the shape of TPC-H's `lineitem` at scale
 factor 1, six million rows of 138 bytes with numbers drawn as the
 benchmark draws them and floats where it has decimals, in one engine
-with every page in memory; the first and sixth queries by the scan and
-by the executor, one thread, the least time of seven runs for the scan
-and of two for the executor. On the 4-core machine of "Against rqlite"
-(a 2.3 GHz Xeon), the test run three times:
+with every page in memory; the first and sixth queries by the scan on
+one thread, by the scan on every core, and by the executor, the least
+time of seven runs for the scan and of two for the executor. On the
+4-core machine of "Against rqlite" (a 2.3 GHz Xeon), the test run four
+times:
 
-| | The scan | The executor | |
+| | The scan, one thread | The scan, four threads | The executor |
 |---|---:|---:|---:|
-| Q1: every line to a day, by flag and status, four sums, three averages and a count | 18.5, 18.7, 20.3M rows/s (0.295 to 0.324 s) | 0.7 to 0.8M rows/s (7.96 to 8.44 s) | 26× |
-| Q6: one sum under a filter of five comparisons | 20.2, 21.2, 22.7M rows/s (0.264 to 0.297 s) | 2.4 to 2.5M rows/s (2.40 to 2.55 s) | 9× |
+| Q1: every line to a day, by flag and status, four sums, three averages and a count | 18.6, 20.0, 20.4, 21.0M rows/s (0.285 to 0.322 s) | 68.2, 68.4, 72.6, 78.6M rows/s (0.076 to 0.088 s) | 0.7 to 0.8M rows/s (7.96 to 8.32 s) |
+| Q6: one sum under a filter of five comparisons | 20.0, 21.6, 22.1, 22.4M rows/s (0.268 to 0.300 s) | 76.5, 78.1, 79.8, 81.4M rows/s (0.074 to 0.078 s) | 2.4 to 2.5M rows/s (2.41 to 2.50 s) |
 
-Each pair of answers is the same to the last bit, which the test
-checks. So one core reads the first query at the 20M the design asks
-in one run of three and a little under it in the others; the same
-program timed six more times gave 0.288 to 0.320 s, 18.7 to 20.8M.
-Runs on this machine differ by a tenth, as "The run" says. What it
-has not shown is the rest of G6: every core, every server, and TPC-H's
-other queries against DuckDB's answers.
+So one core reads the first query at about the 20M rows a second the
+design asks of a core, and four read it at 17 to 20M each, 3.4 to 3.9
+times what one does; the executor is a hundredth of that. Runs on this
+machine differ by a tenth, as "The run" says, and here the benchmark's
+own thread is one of the four.
+
+The answers: the scan's is the same by one thread and by four, to the
+last bit, and from one run to the next, which the test checks. The
+table is cut into 64 runs where its tree divides, whoever reads them,
+and the runs' sums are added in the runs' order. The executor's
+answer is that but for the rounding of its sums of floats, which it
+adds row by row: the two agree to nine digits and better, and to the
+last bit in every count, least and greatest. (A table small enough to
+be one run is added row by row by the scan too, and the two are then
+the same to the last bit: `DESIGN.md`, "Counting and grouping a whole
+table".)
+
+What this has not shown is the rest of G6: the total over the servers
+of a sharded database, and TPC-H's other queries against DuckDB's
+answers.
 
 Where a row's 50 ns go, by the count of instructions it takes (560
 for a row of the first query: 55 to find the rows in their leaf, 380

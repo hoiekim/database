@@ -1,7 +1,7 @@
 # A cluster for big data: the design
 
 **Status: phases 0 to 4 built, and of phase 5 its fan-out and its
-scan on one core; the rest proposed.** What is built is said under
+scan, on every core of a server; the rest proposed.** What is built is said under
 "Phases", phase by phase, with what it measured, and is described as
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
 archive", "Copies of a log", "Counting and grouping a whole table"),
@@ -876,12 +876,41 @@ key ranges uses every core of one database as well as data split into
   (`engine/tests/scan.rs`), as `engine/tests/planner.rs` compares the
   way in the server chooses against reading the whole table. Sums are
   added in the order the rows are read, so the two agree to the last
-  bit of a float.
+  bit of a float, for a table read as one run (next).
 - **A parallel scan inside one shard:** the key range cut at the
-  separators of the tree's upper levels into pieces that threads take
-  from a queue, all reading one pinned version. The number of threads
-  one query takes shrinks while other requests run, so a scan does not
-  starve point lookups.
+  separators of the tree's upper levels into runs that threads take
+  from a queue, all reading one pinned version. Built (`fast.rs`,
+  `btree::cuts`; `DESIGN.md`, "Counting and grouping a whole table"),
+  with two things settled that this did not say.
+
+  *What the runs come to.* Each thread adds up its runs by themselves
+  and the runs' groups are put together at the end, so a sum of floats
+  is the sum of the runs' sums, and not the rows added one by one: the
+  two differ in the last bits. What was kept is that the answer is one
+  answer: the runs are cut by the tree's shape alone, at most 64 of
+  them, never by how many threads there are, and are put together in
+  their order, so a query answers the same on any machine, by any
+  number of threads, every time. R-O26 says so now, where it said that
+  the scan's answer was the executor's to the last bit. That could
+  have been kept by having one thread do all the adding, in the rows'
+  order, while the others read: but the adding and the finding of each
+  row's group are 125 of a row's 560 instructions, so one thread doing
+  them for all would hold the query to four or five cores' worth
+  however many there were. (That is a count of instructions, not a
+  measurement of such a scan, which was not built.) A sum of integers
+  is exact either way, and where it could have passed the greatest
+  integer on its way, in whatever order, the scan leaves the query to
+  the executor, which says so.
+
+  *Who gives way.* This said the number of threads a query takes
+  would shrink while other requests run. Nothing here counts the
+  requests that run, and a count kept for this would be written by
+  every request of every server (G9). The threads that help are
+  instead made for the query, one for each other core, and run at a
+  lower priority than the threads that answer requests, so the
+  system's scheduler gives those the cores first. On Linux; elsewhere
+  they run as any thread. Not measured: what a point lookup waits
+  while a scan runs.
 - **Fan-out across shards,** by the coordinator (section 2), with
   these merge rules. Built, but for the join's refusal, which is
   wider than the table says (`PROTOCOL.md`, "A sharded database"):
@@ -1126,13 +1155,14 @@ followers are chosen without regard to zones.
 counts or groups over a sharded database reads every shard and
 answers as one database does (section 6's table of merge rules;
 R-O25). And a query that counts or groups reads its rows where they
-lie (R-O26): TPC-H's first query over six million rows at 18.5 to
-20.3M rows a second on one core, where the executor reads 0.7 to
-0.8M, and its sixth at 20.2 to 22.7M against 2.4 to 2.5M
-(`PERFORMANCE.md`, "A query that reads a whole table"). That is G6's
-figure for one core, at its edge. Not built: the scan on every core,
-shards skipped, shards read where they sleep, compressed pages. Not
-shown: TPC-H's other queries, and any of them against DuckDB.
+lie, on every core of its server (R-O26): TPC-H's first query over six
+million rows at 18.6 to 21.0M rows a second on one core and 68 to 79M
+on four, where the executor reads 0.7 to 0.8M, and its sixth at 20.0
+to 22.4M and 77 to 81M against 2.4 to 2.5M (`PERFORMANCE.md`, "A query
+that reads a whole table"). That is G6's figure for a core, at its
+edge, on each core of one server. Not built: shards skipped, shards
+read where they sleep, compressed pages. Not shown: the total over
+servers, TPC-H's other queries, and any of them against DuckDB.
 
 What the first figures say for the phases after:
 

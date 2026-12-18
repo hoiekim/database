@@ -16,7 +16,16 @@
 //! have made them, and the executor finishes the query as it finishes
 //! any: so `having`, the order and the cut have one implementation.
 //! Sums are added in the order the rows are read, as the executor adds
-//! them, so the two give the same floats to the last bit.
+//! them: of a table read as one run the two give the same floats to
+//! the last bit.
+//!
+//! A table whose tree is deep enough is cut into runs where its upper
+//! branches divide, and the runs are read on as many threads as the
+//! machine has cores (`read_runs`), each into groups of its own that
+//! are put together in the runs' order. The runs are the tree's, not
+//! the threads': the answer is the same by however many threads read
+//! them. A sum of floats is then the sum of the runs' sums, which is
+//! not to the last bit what the rows added one by one come to.
 //!
 //! It takes only what it is sure to read as the executor does. A
 //! query, or a row, with anything else in it is the executor's: this
@@ -36,16 +45,20 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::Instant;
 
 use database_protocol::codec::{self, Reader};
+use database_protocol::error::ErrorCode;
 use database_protocol::expr::{AggFunc, ArithOp, CmpOp, Expr};
 use database_protocol::query::{Access, Query};
 use database_protocol::value::{Type, Value};
 
-use crate::btree::Cursor;
+use crate::btree::{self, Cursor, Pages};
 use crate::catalog::Table;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::page::PageId;
 use crate::eval::{self, AggValues, Ctx, Scope, Way};
 use crate::exec::{self, Acc, Group};
 use crate::plan::{Choice, Tree};
@@ -54,6 +67,10 @@ use crate::plan::{Choice, Tree};
 /// test that compares it with the executor reads this, to know that it
 /// was this it compared.
 pub static ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// How many of them it answered from a table cut into runs: for a
+/// test of that, to know that it was that it tested.
+pub static ANSWERED_IN_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// How many rows are read before anything is worked out of them.
 const BATCH: usize = 1024;
@@ -1004,7 +1021,9 @@ enum Sofar {
     Count { left: Vec<u64> },
     SumF { sums: Vec<f64>, left: Vec<u64> },
     BestF(Vec<f64>, Vec<bool>),
-    SumI { sums: Vec<i64>, left: Vec<u64> },
+    /// `far`: how far from nothing the sum could have been on its way
+    /// here, the values' sizes added up. See `Groups::add`.
+    SumI { sums: Vec<i64>, left: Vec<u64>, far: Vec<u64> },
     BestI(Vec<i64>, Vec<bool>),
 }
 
@@ -1016,15 +1035,41 @@ struct Groups {
     few: Vec<(u128, u32)>,
     /// Used once there are more than a `FEW`.
     index: HashMap<Box<[u8]>, u32>,
-    known: Vec<AggValues>,
     rows: Vec<u64>,
     sofar: Vec<Sofar>,
+    /// Whether these are the groups of one run of several the table
+    /// was cut into, to be added to those of the runs before it.
+    part: bool,
 }
 
 impl Groups {
+    /// No group yet, of a query's rows or of one run of them.
+    fn new(plan: &Plan, part: bool) -> Groups {
+        let mut groups = Groups {
+            keys: Vec::new(),
+            few: Vec::new(),
+            index: HashMap::new(),
+            rows: Vec::new(),
+            sofar: plan
+                .fed
+                .iter()
+                .map(|(feed, _)| match feed {
+                    Feed::Count(_) => Sofar::Count { left: Vec::new() },
+                    Feed::SumF(_) => Sofar::SumF { sums: Vec::new(), left: Vec::new() },
+                    Feed::BestF(..) => Sofar::BestF(Vec::new(), Vec::new()),
+                    Feed::SumI(_) => Sofar::SumI { sums: Vec::new(), left: Vec::new(), far: Vec::new() },
+                    Feed::BestI(..) => Sofar::BestI(Vec::new(), Vec::new()),
+                })
+                .collect(),
+            part,
+        };
+        groups.room();
+        groups
+    }
+
     /// The group of the row with this key, as a batch has it: one met
     /// before, or a new one of no rows yet.
-    fn of(&mut self, ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], key: (u128, u32), long: &[u8]) -> Result<usize> {
+    fn of(&mut self, key: (u128, u32), long: &[u8]) -> usize {
         let word = key.0.to_le_bytes();
         let bytes = if key.1 == LONG { &long[key.0 as u64 as usize..(key.0 >> 64) as usize] } else { &word[..key.1 as usize] };
         let found = if self.keys.len() > FEW {
@@ -1034,32 +1079,83 @@ impl Groups {
         } else {
             self.few.iter().position(|known| *known == key)
         };
-        if let Some(g) = found {
-            return Ok(g);
+        match found {
+            Some(g) => g,
+            None => self.begin(bytes, (key.1 != LONG).then_some(key)),
         }
-        let mut reader = Reader::new(bytes);
-        let values = (0..plan.keys).map(|_| Ok(codec::get_value(&mut reader)?)).collect::<Result<Vec<Value>>>()?;
-        let mut known = AggValues::new();
-        for (e, part) in plain.iter().zip(&plan.plain) {
-            let value = match part {
-                Plain::Key(k) => values[*k].clone(),
-                Plain::Given => eval::eval(ctx, outer, e)?,
-            };
-            known.insert(*e as *const Expr, value);
-        }
-        self.known.push(known);
+    }
+
+    /// A new group, of no rows yet: by its key's bytes, and as a batch
+    /// has the key if it has it so.
+    fn begin(&mut self, bytes: &[u8], key: Option<(u128, u32)>) -> usize {
         self.rows.push(0);
         self.room();
         self.keys.push(bytes.into());
         let g = self.keys.len() - 1;
         if g < FEW {
-            self.few.push(if key.1 == LONG { (0, LONG) } else { key });
+            self.few.push(key.unwrap_or((0, LONG)));
         } else if g == FEW {
             self.index = self.keys.iter().enumerate().map(|(g, key)| (key.clone(), g as u32)).collect();
         } else {
             self.index.insert(bytes.into(), g as u32);
         }
-        Ok(g)
+        g
+    }
+
+    /// Adds the groups of the run that follows these: each to the group
+    /// of its key, or after them all as a new one, so that the groups
+    /// stay in the order their first rows are in. A count is two
+    /// counts added, a least or a greatest the better of two, and a sum
+    /// two sums added: of floats that is the sum of the runs' sums,
+    /// which may differ in its last bits from the rows added one by
+    /// one, and is the same however many threads read the runs.
+    fn add(&mut self, plan: &Plan, next: Groups) {
+        for (theirs, key) in next.keys.iter().enumerate() {
+            let found = if self.keys.len() > FEW { self.index.get(&**key).map(|g| *g as usize) } else { self.keys.iter().position(|known| known == key) };
+            // No row is looked up among these again: a key is kept by
+            // its bytes alone.
+            let mine = found.unwrap_or_else(|| self.begin(key, None));
+            self.rows[mine] += next.rows[theirs];
+            // What is kept for a group is one place on from its own.
+            let (to, from) = (mine + 1, theirs + 1);
+            for (((feed, _), sofar), more) in plan.fed.iter().zip(&mut self.sofar).zip(&next.sofar) {
+                match (feed, sofar, more) {
+                    (_, Sofar::Count { left }, Sofar::Count { left: more }) => left[to] += more[from],
+                    (_, Sofar::SumF { sums, left }, Sofar::SumF { sums: more, left: more_left }) => {
+                        sums[to] += more[from];
+                        left[to] += more_left[from];
+                    }
+                    (_, Sofar::SumI { sums, left, far }, Sofar::SumI { sums: more, left: more_left, far: more_far }) => {
+                        sums[to] = sums[to].wrapping_add(more[from]);
+                        left[to] += more_left[from];
+                        far[to] = far[to].saturating_add(more_far[from]);
+                    }
+                    (Feed::BestF(greatest, _), Sofar::BestF(best, has), Sofar::BestF(more, more_has)) => {
+                        let better = if *greatest { Ordering::Greater } else { Ordering::Less };
+                        if more_has[from] && (!has[to] || floats(more[from], best[to]) == better) {
+                            (best[to], has[to]) = (more[from], true);
+                        }
+                    }
+                    (Feed::BestI(greatest, _), Sofar::BestI(best, has), Sofar::BestI(more, more_has)) => {
+                        let better = if *greatest { Ordering::Greater } else { Ordering::Less };
+                        if more_has[from] && (!has[to] || more[from].cmp(&best[to]) == better) {
+                            (best[to], has[to]) = (more[from], true);
+                        }
+                    }
+                    _ => unreachable!("the runs of one query keep the same"),
+                }
+            }
+        }
+    }
+
+    /// Whether no sum of integers here could have passed the greatest
+    /// on its way, in whatever order its values were added: their
+    /// sizes add up to no more than it. Adding the rows one by one
+    /// says so when a sum passes it, with an error, though what
+    /// follows would bring it back; runs added together could pass it
+    /// where the rows did not, or not where they did.
+    fn within(&self) -> bool {
+        self.sofar.iter().all(|sofar| !matches!(sofar, Sofar::SumI { far, .. } if far.iter().skip(1).any(|far| *far > i64::MAX as u64)))
     }
 
     /// A place more in each list of what is kept.
@@ -1077,9 +1173,10 @@ impl Groups {
                     best.push(0.0);
                     has.push(false);
                 }
-                Sofar::SumI { sums, left } => {
+                Sofar::SumI { sums, left, far } => {
                     sums.push(0);
                     left.push(0);
+                    far.push(0);
                 }
                 Sofar::BestI(best, has) => {
                     best.push(0);
@@ -1097,7 +1194,7 @@ fn run<T>(list: &[T], at: usize, n: usize) -> &[T] {
 }
 
 /// Works the rows of a batch out into the groups, and empties it.
-fn take(ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], batch: &mut Batch, groups: &mut Groups) -> Result<()> {
+fn take(plan: &Plan, batch: &mut Batch, groups: &mut Groups) -> Result<()> {
     let n = std::mem::take(&mut batch.n);
     if n == 0 {
         return Ok(());
@@ -1194,7 +1291,7 @@ fn take(ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], batch: &mut Batc
                 if last != usize::MAX {
                     groups.rows[last] += std::mem::take(&mut rows);
                 }
-                last = groups.of(ctx, outer, plan, plain, key, &batch.long)?;
+                last = groups.of(key, &batch.long);
                 last_key = key;
             }
             rows += 1;
@@ -1242,12 +1339,13 @@ fn take(ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], batch: &mut Batc
                 };
                 feed(n, held, missing(plan.regs[*reg].0), take, |_| {});
             }
-            (Feed::SumI(slot), Sofar::SumI { sums, left }) => {
-                let (values, sums, left) = (run(&batch.ints, *slot, n), &mut sums[..], &mut left[..]);
+            (Feed::SumI(slot), Sofar::SumI { sums, left, far }) => {
+                let (values, sums, left, far) = (run(&batch.ints, *slot, n), &mut sums[..], &mut left[..], &mut far[..]);
                 let take = |i: usize| {
                     let g = gid[i] as usize;
                     let (sum, over) = sums[g].overflowing_add(values[i]);
                     sums[g] = sum;
+                    far[g] = far[g].saturating_add(values[i].unsigned_abs());
                     // What is read of the rows of no group is not a sum.
                     overflowed |= over & (g != 0);
                 };
@@ -1289,9 +1387,10 @@ fn take(ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], batch: &mut Batc
             batch.nulls[null * BATCH..][..n].fill(false);
         }
     }
-    if overflowed {
-        // The executor's own error, for a sum of integers past the
-        // greatest.
+    // The executor's own error, for a sum of integers past the
+    // greatest. Not of one run of several: whether the sum of them all
+    // passed it is known when they are put together (`Groups::add`).
+    if overflowed && !groups.part {
         eval::arith(ArithOp::Add, &Value::Int(i64::MAX), &Value::Int(1))?;
     }
     Ok(())
@@ -1300,6 +1399,144 @@ fn take(ctx: &Ctx, outer: &Scope, plan: &Plan, plain: &[&Expr], batch: &mut Batc
 /// A run of primary keys: the first to read and the first not to, or
 /// the table's own ends.
 type Run = (Option<Vec<u8>>, Option<Vec<u8>>);
+
+/// How many runs a table is cut into at the most. Not by how many
+/// threads there are to read them: what the runs come to together
+/// would then be another sum on another machine.
+const RUNS: usize = 64;
+
+/// Set by a test, to have a table of a few leaves cut as a large one
+/// is.
+pub static CUT_SMALL: AtomicBool = AtomicBool::new(false);
+
+/// How many threads read a query's runs: as many as the machine has
+/// cores, unless a test or a measurement sets another number here.
+pub static THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// The runs a query reads, each cut at the keys in `cut` that fall
+/// inside it.
+fn runs_of(spans: Vec<Run>, cut: &[Vec<u8>]) -> Vec<Run> {
+    let mut runs = Vec::new();
+    for (start, end) in spans {
+        let mut from = start;
+        for key in cut {
+            let after = from.as_ref().is_none_or(|from| key > from);
+            let before = end.as_ref().is_none_or(|end| key < end);
+            if after && before {
+                runs.push((from, Some(key.clone())));
+                from = Some(key.clone());
+            }
+        }
+        runs.push((from, end));
+    }
+    runs
+}
+
+/// Reads the rows of one run into `batch`, and works each full batch
+/// out into `groups`. False if it came to a row this scan does not
+/// read as the executor would.
+#[allow(clippy::too_many_arguments)]
+fn read_run<P: Pages + ?Sized>(pages: &P, root: PageId, plan: &Plan, run: &Run, batch: &mut Batch, groups: &mut Groups, rows: &mut u64, deadline: Option<Instant>) -> Result<bool> {
+    let mut leaf = Vec::new();
+    let mut cursor = Cursor::new(pages, root);
+    match &run.0 {
+        Some(start) => cursor.seek(start)?,
+        None => cursor.first()?,
+    }
+    while let Some(page) = cursor.rest_of_leaf(run.1.as_deref(), &mut leaf)? {
+        // A leaf's rows, as many at a time as there is room for.
+        let mut left = &leaf[..];
+        while !left.is_empty() {
+            let (now, later) = left.split_at(left.len().min(BATCH - batch.n));
+            if !batch.read(&page, now, plan) {
+                return Ok(false);
+            }
+            *rows += now.len() as u64;
+            if batch.n == BATCH {
+                take(plan, batch, groups)?;
+                if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                    return Err(Error::db(ErrorCode::Timeout, "the statement ran past its deadline"));
+                }
+            }
+            left = later;
+        }
+    }
+    Ok(true)
+}
+
+/// Reads the runs a table was cut into on `threads` threads, this one
+/// among them, each taking the next run nobody has, and puts their
+/// groups together in the runs' order. `None` if a run came to a row
+/// this scan does not read, or the runs to a sum of integers that may
+/// have passed the greatest: the executor then says which.
+fn read_runs(pages: &(dyn Pages + Sync), root: PageId, plan: &Plan, runs: &[Run], threads: usize, deadline: Option<Instant>) -> Result<Option<(Groups, u64)>> {
+    type Read = Result<Option<(Groups, u64)>>;
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let done: Vec<Mutex<Option<Read>>> = runs.iter().map(|_| Mutex::new(None)).collect();
+    let work = |helper: bool| {
+        // The threads that help give way to whoever answers requests.
+        if helper {
+            lower();
+        }
+        let mut batch = Batch::new(plan);
+        loop {
+            let n = next.fetch_add(1, Relaxed);
+            if n >= runs.len() || stop.load(Relaxed) {
+                return;
+            }
+            let (mut groups, mut rows) = (Groups::new(plan, true), 0);
+            let read = read_run(pages, root, plan, &runs[n], &mut batch, &mut groups, &mut rows, deadline).and_then(|whole| {
+                take(plan, &mut batch, &mut groups)?;
+                Ok(whole.then_some((groups, rows)))
+            });
+            // Nothing more is read once a run has come to nothing.
+            if !matches!(read, Ok(Some(_))) {
+                stop.store(true, Relaxed);
+                batch.n = 0;
+            }
+            *done[n].lock().unwrap() = Some(read);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(|| work(true));
+        }
+        work(false);
+    });
+    let mut all: Option<(Groups, u64)> = None;
+    for read in done {
+        // A run nobody read: one before it ended the reading, and its
+        // word is come to first.
+        let Some(read) = read.into_inner().unwrap() else { return Ok(None) };
+        let Some((groups, rows)) = read? else { return Ok(None) };
+        match &mut all {
+            None => all = Some((groups, rows)),
+            Some((so_far, read)) => {
+                so_far.add(plan, groups);
+                *read += rows;
+            }
+        }
+    }
+    let (mut groups, rows) = all.expect("a table is cut into two runs or more");
+    groups.part = false;
+    Ok(groups.within().then_some((groups, rows)))
+}
+
+/// Has this thread wait behind the others where they would run: on
+/// Linux, where that is a thread's own to ask.
+fn lower() {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn setpriority(which: std::ffi::c_int, who: std::ffi::c_uint, priority: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // SAFETY: no memory is given to the call. 0 and 0 name the
+        // thread that asks, which on Linux has a priority of its own.
+        unsafe {
+            setpriority(0, 0, 10);
+        }
+    }
+}
 
 /// The groups of `q`, a query that counts or groups, each with what
 /// its aggregates came to: what `exec::aggregate` makes by reading
@@ -1342,58 +1579,66 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
     };
     let Some(plan) = plan_of(table, alias, ctx.params, q, plain, agg_nodes) else { return Ok(None) };
 
-    let mut batch = Batch::new(&plan);
-    let mut groups = Groups {
-        keys: Vec::new(),
-        few: Vec::new(),
-        index: HashMap::new(),
-        known: Vec::new(),
-        rows: Vec::new(),
-        sofar: plan
-            .fed
-            .iter()
-            .map(|(feed, _)| match feed {
-                Feed::Count(_) => Sofar::Count { left: Vec::new() },
-                Feed::SumF(_) => Sofar::SumF { sums: Vec::new(), left: Vec::new() },
-                Feed::BestF(..) => Sofar::BestF(Vec::new(), Vec::new()),
-                Feed::SumI(_) => Sofar::SumI { sums: Vec::new(), left: Vec::new() },
-                Feed::BestI(..) => Sofar::BestI(Vec::new(), Vec::new()),
-            })
-            .collect(),
+    // A table of any size is cut into runs where its tree divides,
+    // and each run is read by whichever thread is free: this one, and
+    // as many more as the machine has other cores. The runs' groups
+    // are then put together in the runs' order.
+    let cut = match ctx.pages.shared() {
+        Some(_) => btree::cuts(ctx.pages, table.root, RUNS, CUT_SMALL.load(Relaxed))?,
+        None => Vec::new(),
     };
-    groups.room();
-    let (mut rows, mut leaf) = (0u64, Vec::new());
-    for (start, end) in &spans {
-        let mut cursor = Cursor::new(ctx.pages, table.root);
-        match start {
-            Some(start) => cursor.seek(start)?,
-            None => cursor.first()?,
+    let runs = runs_of(spans, &cut);
+    let (groups, rows) = match ctx.pages.shared() {
+        Some(pages) if runs.len() > 1 => {
+            let threads = match THREADS.load(Relaxed) {
+                0 => std::thread::available_parallelism().map_or(1, usize::from),
+                set => set,
+            };
+            let Some(read) = read_runs(pages, table.root, &plan, &runs, threads.min(runs.len()), ctx.deadline)? else { return Ok(None) };
+            ANSWERED_IN_RUNS.fetch_add(1, Relaxed);
+            read
         }
-        while let Some(page) = cursor.rest_of_leaf(end.as_deref(), &mut leaf)? {
-            // A leaf's rows, as many at a time as there is room for.
-            let mut left = &leaf[..];
-            while !left.is_empty() {
-                let (now, later) = left.split_at(left.len().min(BATCH - batch.n));
-                if !batch.read(&page, now, &plan) {
+        // As the executor reads them, a row after another: one batch
+        // and one list of groups, through every run.
+        _ => {
+            let (mut batch, mut groups, mut rows) = (Batch::new(&plan), Groups::new(&plan, false), 0);
+            for run in &runs {
+                if !read_run(ctx.pages, table.root, &plan, run, &mut batch, &mut groups, &mut rows, ctx.deadline)? {
                     return Ok(None);
                 }
-                rows += now.len() as u64;
-                if batch.n == BATCH {
-                    take(ctx, outer, &plan, plain, &mut batch, &mut groups)?;
-                    ctx.check_deadline()?;
-                }
-                left = later;
             }
+            take(&plan, &mut batch, &mut groups)?;
+            (groups, rows)
         }
+    };
+    // What each group selects beside its aggregates: of its key, or
+    // given with the query. The executor works the latter out as it
+    // comes to a group's first row, and says what is wrong with one
+    // then.
+    let mut known = Vec::with_capacity(groups.keys.len());
+    for key in &groups.keys {
+        let mut reader = Reader::new(key);
+        let values = (0..plan.keys).map(|_| Ok(codec::get_value(&mut reader)?)).collect::<Result<Vec<Value>>>()?;
+        let mut of_group = AggValues::new();
+        for (e, part) in plain.iter().zip(&plan.plain) {
+            let value = match part {
+                Plain::Key(k) => values[*k].clone(),
+                Plain::Given => match eval::eval(ctx, outer, e) {
+                    Ok(value) => value,
+                    Err(_) => return Ok(None),
+                },
+            };
+            of_group.insert(*e as *const Expr, value);
+        }
+        known.push(of_group);
     }
-    take(ctx, outer, &plan, plain, &mut batch, &mut groups)?;
     ANSWERED.fetch_add(1, Relaxed);
     ctx.cost.rows(rows);
     if let Some(way) = way {
         ctx.cost.chose(&table.name, way);
     }
 
-    let Groups { known, rows, sofar, .. } = groups;
+    let Groups { rows, sofar, .. } = groups;
     Ok(Some(
         known
             .into_iter()
@@ -1415,12 +1660,12 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
                         },
                         Out::Sum(fed) => Acc::Sum(match &sofar[*fed] {
                             Sofar::SumF { sums, left } => float(sums, rows[g] - left[at]),
-                            Sofar::SumI { sums, left } => int(sums, rows[g] - left[at]),
+                            Sofar::SumI { sums, left, .. } => int(sums, rows[g] - left[at]),
                             _ => unreachable!(),
                         }),
                         Out::Avg(fed) => match &sofar[*fed] {
                             Sofar::SumF { sums, left } => Acc::Avg(float(sums, rows[g] - left[at]), rows[g] - left[at]),
-                            Sofar::SumI { sums, left } => Acc::Avg(int(sums, rows[g] - left[at]), rows[g] - left[at]),
+                            Sofar::SumI { sums, left, .. } => Acc::Avg(int(sums, rows[g] - left[at]), rows[g] - left[at]),
                             _ => unreachable!(),
                         },
                         Out::Best(fed, of) => Acc::Best(match &sofar[*fed] {
@@ -1554,6 +1799,23 @@ mod tests {
         // A row written before the column was added ends before it.
         assert!(read(&[vec![Value::Text("a".into())]], &plan).is_none());
         assert!(read(&[vec![Value::Text("a".into())], vec![Value::Null, Value::Int(1)]], &plan).is_none());
+    }
+
+    #[test]
+    fn a_query_s_runs_are_cut_at_the_keys_inside_them() {
+        let key = |n: u8| vec![n];
+        let run = |from: Option<u8>, to: Option<u8>| (from.map(key), to.map(key));
+        let cut = [key(10), key(20), key(30)];
+        // The whole table: a run to each cut, and one after the last.
+        assert_eq!(runs_of(vec![run(None, None)], &cut), [run(None, Some(10)), run(Some(10), Some(20)), run(Some(20), Some(30)), run(Some(30), None)]);
+        // A run is cut at what lies inside it, not at its own ends,
+        // which would make a run of nothing.
+        assert_eq!(runs_of(vec![run(Some(10), Some(30))], &cut), [run(Some(10), Some(20)), run(Some(20), Some(30))]);
+        assert_eq!(runs_of(vec![run(Some(11), Some(19))], &cut), [run(Some(11), Some(19))]);
+        // Each run of several, in their order.
+        assert_eq!(runs_of(vec![run(None, Some(15)), run(Some(25), None)], &cut), [run(None, Some(10)), run(Some(10), Some(15)), run(Some(25), Some(30)), run(Some(30), None)]);
+        assert_eq!(runs_of(vec![run(Some(5), Some(6))], &[]), [run(Some(5), Some(6))]);
+        assert!(runs_of(Vec::new(), &cut).is_empty());
     }
 
     #[test]

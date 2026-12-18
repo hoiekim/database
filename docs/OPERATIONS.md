@@ -1391,11 +1391,21 @@ named by its data file's identity as well as by its database's name.
   statement than have its cost depend on which indexes exist. One
   statement can ask the same for itself with `Query::whole()`.
   In a build with `cluster` it also has every query that counts or
-  groups read its rows as values, one at a time, where the server
-  would read them where they lie (`DESIGN.md`, "Counting and grouping
-  a whole table"): again no answer differs, to the last bit of a
-  float, and what differs is a query over a whole table taking twenty
-  times as long.
+  groups read its rows as values, one at a time and on one core, where
+  the server would read them where they lie, on every core
+  (`DESIGN.md`, "Counting and grouping a whole table"). What differs
+  is a query over a whole table taking twenty times as long on one
+  core, and that again for each core the server has; and, of the
+  answer, the last bits of a sum of floats over a table large enough
+  to be read on several cores, which the server adds up part by part
+  and this adds up row by row.
+- **A query that adds up a large table takes every core** for as long
+  as it runs, in a build with `cluster`: some tens of milliseconds for
+  a million rows on four cores. The threads it makes for that end with
+  it, and on Linux run at a lower priority than the threads that
+  answer requests, which the system then serves first. There is no
+  setting for how many: a server that must not give such a query its
+  cores is started with `DATABASE_PLAN=off`, or is given fewer cores.
 
 ## When the disk fails
 

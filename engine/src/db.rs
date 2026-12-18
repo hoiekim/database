@@ -1909,6 +1909,13 @@ impl Pages for Recent<'_> {
     fn page_once(&self, id: PageId) -> Result<crate::page::Page> {
         self.store.read(id)
     }
+
+    /// The pages of a version that is held are read by any thread:
+    /// what is kept at hand is each thread's own.
+    #[cfg(feature = "cluster")]
+    fn shared(&self) -> Option<&(dyn Pages + Sync)> {
+        Some(self)
+    }
 }
 
 impl ReadTxn {

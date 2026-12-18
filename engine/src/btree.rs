@@ -72,6 +72,63 @@ pub trait Pages {
     fn page_once(&self, id: PageId) -> Result<Page> {
         self.page(id)
     }
+
+    /// This holder as several threads may ask it at once, if they
+    /// may: one that only reads what is shared already. A reader of a
+    /// whole table then reads parts of it on threads of their own.
+    #[cfg(feature = "cluster")]
+    fn shared(&self) -> Option<&(dyn Pages + Sync)> {
+        None
+    }
+}
+
+/// Keys that cut the entries of a tree into runs, at most `most` of
+/// them: where its upper branches divide, so that each run is whole
+/// subtrees, read without any page of another run but those on the
+/// way down. The keys ascend, and a run begins at one and ends before
+/// the next. None for a tree whose root is a leaf, and none where the
+/// root's children are leaves unless `small` says so: such a tree is
+/// read sooner than it is cut.
+///
+/// The cuts are a matter of the tree's shape alone, so that what is
+/// worked out run by run, and put together in their order, is the
+/// same however many threads read them.
+#[cfg(feature = "cluster")]
+pub fn cuts<P: Pages + ?Sized>(pages: &P, root: PageId, most: usize, small: bool) -> Result<Vec<Vec<u8>>> {
+    if root == NO_PAGE || most < 2 {
+        return Ok(Vec::new());
+    }
+    let page = pages.page(root)?;
+    let top = Node::new(&page, root)?;
+    if top.is_leaf() {
+        return Ok(Vec::new());
+    }
+    // The root's own divisions, and under each those of its child,
+    // where the root has too few to go round.
+    let finer = top.len() < most;
+    let (mut keys, mut branches) = (Vec::new(), false);
+    for i in 0..top.len() {
+        if i > 0 {
+            keys.push(top.key(i).to_vec());
+        }
+        if finer || i == 0 {
+            let id = top.child(i);
+            let page = pages.page(id)?;
+            let child = Node::new(&page, id)?;
+            branches |= !child.is_leaf();
+            if finer && !child.is_leaf() {
+                keys.extend((1..child.len()).map(|j| child.key(j).to_vec()));
+            }
+        }
+    }
+    if !branches && !small {
+        return Ok(Vec::new());
+    }
+    if keys.len() >= most {
+        let all = keys.len() + 1;
+        keys = (1..most).map(|run| std::mem::take(&mut keys[run * all / most - 1])).collect();
+    }
+    Ok(keys)
 }
 
 pub trait PagesMut: Pages {
@@ -1418,6 +1475,80 @@ pub(crate) mod tests {
                 let run = (start.clone().map_or(Bound::Unbounded, Bound::Included), end.clone().map_or(Bound::Unbounded, Bound::Excluded));
                 let expected: Vec<Vec<u8>> = if start.is_some() && end.is_some() && start >= end { Vec::new() } else { model.range(run).map(|(_, value)| value.clone()).collect() };
                 assert_eq!(read, expected, "from {start:?} to {end:?}");
+            }
+        }
+    }
+
+    // A tree is cut where its branches divide: into no more runs than
+    // asked for, each key of the tree in one run and no other, and into
+    // none where it is a leaf, or leaves under one branch unless a tree
+    // that small is asked to be cut.
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn a_tree_is_cut_into_runs_that_hold_each_of_its_entries_once() {
+        for (seed, entries) in [(0u64, 0), (1, 3), (2, 400), (3, 4_000), (4, 60_000)] {
+            let mut rng = Rng::new(seed);
+            let mut p = MemPages::new();
+            let (mut root, mut model) = (NO_PAGE, BTreeMap::new());
+            for _ in 0..entries {
+                let (key, value) = (random_key(&mut rng, 80_000), random_value(&mut rng));
+                root = put(&mut p, root, &key, &value).unwrap().0;
+                model.insert(key, value);
+            }
+            let leaves = |from: Option<&[u8]>, to: Option<&[u8]>| {
+                let (mut scan, mut values, mut read) = (Scan::new(root), Vec::new(), 0usize);
+                match from {
+                    Some(key) => scan.seek(&p, key).unwrap(),
+                    None => scan.first(&p).unwrap(),
+                }
+                while scan.rest_of_leaf(&p, to, &mut values).unwrap().is_some() {
+                    read += values.len();
+                }
+                read
+            };
+            let depth = {
+                let (mut at, mut depth) = (root, 0);
+                while at != NO_PAGE {
+                    let page = p.page(at).unwrap();
+                    let node = Node::new(&page, at).unwrap();
+                    depth += 1;
+                    at = if node.is_leaf() { NO_PAGE } else { node.child(0) };
+                }
+                depth
+            };
+            // Where the tree divides, two levels down: under its root,
+            // and under each branch that the root has for a child.
+            let divisions = match root {
+                NO_PAGE => 0,
+                _ => {
+                    let page = p.page(root).unwrap();
+                    let top = Node::new(&page, root).unwrap();
+                    let under = |i: usize| {
+                        let page = p.page(top.child(i)).unwrap();
+                        let child = Node::new(&page, top.child(i)).unwrap();
+                        if child.is_leaf() { 1 } else { child.len() }
+                    };
+                    if top.is_leaf() { 0 } else { (0..top.len()).map(under).sum::<usize>() - 1 }
+                }
+            };
+            for most in [1, 2, 5, 64, 1_000] {
+                for small in [false, true] {
+                    let cut = cuts(&p, root, most, small).unwrap();
+                    let wanted = most > 1 && (depth > 2 || (small && depth == 2));
+                    assert_eq!(!cut.is_empty(), wanted, "{entries} entries, a tree {depth} deep, {most} runs at most, small: {small}");
+                    assert!(cut.len() < most.max(1) && cut.windows(2).all(|pair| pair[0] < pair[1]), "{entries} entries, {most} runs: {} cuts", cut.len());
+                    // As many runs as were asked for, where the tree
+                    // divides so often, and else one for each division.
+                    if wanted {
+                        assert_eq!(cut.len(), divisions.min(most - 1), "{entries} entries, {most} runs at most");
+                    }
+                    let mut bounds: Vec<Option<&[u8]>> = vec![None];
+                    bounds.extend(cut.iter().map(|key| Some(&key[..])));
+                    bounds.push(None);
+                    let in_runs: Vec<usize> = bounds.windows(2).map(|run| leaves(run[0], run[1])).collect();
+                    assert_eq!(in_runs.iter().sum::<usize>(), model.len(), "{entries} entries, {most} runs: {in_runs:?}");
+                    assert!(cut.is_empty() || in_runs.iter().all(|run| *run > 0), "a run of nothing: {in_runs:?}");
+                }
             }
         }
     }
