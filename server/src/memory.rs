@@ -72,6 +72,48 @@ pub fn configure() {
     glibc::configure();
 }
 
+/// Lets go of what the process has mapped of its own code, once it
+/// has started. A program's code comes into its memory sixteen pages
+/// at a time, whichever of them is run: a server that has started has
+/// most of the code there is mapped, having run a small part of it,
+/// and nearly all of that part for the only time. What it runs from
+/// here on comes back as it is run, from the system's own copy of the
+/// file: an idle server of a cluster then holds a third less.
+///
+/// Nothing is done while a debugger is attached: its breakpoints are
+/// written into those pages. For the program that is the server, not
+/// for one that has the server in it: the code is the whole
+/// program's.
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+pub fn settle() {
+    use std::ffi::{c_int, c_void};
+    extern "C" {
+        // Where the program's file is mapped from, and where its code
+        // ends: before what it writes to. The linker gives both.
+        static __executable_start: u8;
+        static etext: u8;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+    const MADV_DONTNEED: c_int = 4;
+    let traced = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| status.lines().find_map(|line| line.strip_prefix("TracerPid:")?.trim().parse::<u32>().ok()));
+    if traced != Some(0) {
+        return;
+    }
+    // Whole pages, whatever size the system's are, up to 64 KiB.
+    const PAGE: usize = 64 * 1024;
+    let (start, end) = (std::ptr::addr_of!(__executable_start) as usize, std::ptr::addr_of!(etext) as usize);
+    let (start, end) = (start.next_multiple_of(PAGE), end / PAGE * PAGE);
+    if start < end {
+        // SAFETY: the range lies in the program's own mapping of its
+        // file, before anything it writes to, so every page of it is
+        // as the file has it and is read from there again when next
+        // touched: nothing the program can see changes.
+        unsafe {
+            madvise(start as *mut c_void, end - start, MADV_DONTNEED);
+        }
+    }
+}
+
 /// Gives memory that is free but still held back to the system.
 pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

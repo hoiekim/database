@@ -226,6 +226,8 @@ async fn serve() -> Result<(), String> {
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;
+    #[cfg(all(target_os = "linux", feature = "cluster"))]
+    hoie_database::memory::settle();
     let over = match &tls {
         Some(tls) if tls.plain => " (TLS, and in the clear)",
         Some(_) => " (TLS only)",
