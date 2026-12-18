@@ -478,6 +478,10 @@ type Subquery struct {
 	Kind  SubqueryKind
 }
 
+// Param is, in a prepared statement, the Nth value it is run with,
+// counting from 0.
+type Param struct{ N uint32 }
+
 func (Lit) isNode()      {}
 func (Column) isNode()   {}
 func (Excluded) isNode() {}
@@ -499,6 +503,7 @@ func (Cast) isNode()     {}
 func (ListOf) isNode()   {}
 func (Agg) isNode()      {}
 func (Subquery) isNode() {}
+func (Param) isNode()    {}
 
 // ---------------------------------------------------------------- queries
 
@@ -542,8 +547,8 @@ type KeyRangeSpec struct {
 	Nulls bool
 }
 
-// Access is a query's way into its table: one of Primary, Index, Walk
-// and Search.
+// Access is a query's way into its table: one of Primary, Index, Walk,
+// Search and Whole.
 type Access interface{ isAccess() }
 
 // Primary reads rows by primary key, in key order.
@@ -578,10 +583,15 @@ type Search struct {
 	MatchPrefix bool
 }
 
+// Whole reads every row of the table in primary key order, whatever the
+// filter: the server chooses no other way in.
+type Whole struct{}
+
 func (Primary) isAccess() {}
 func (Index) isAccess()   {}
 func (Walk) isAccess()    {}
 func (Search) isAccess()  {}
+func (Whole) isAccess()   {}
 
 // EveryRow is every row of a table, by primary key.
 func EveryRow() Access {

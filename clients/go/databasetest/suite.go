@@ -42,10 +42,19 @@ func Run(t *testing.T, h Harness) {
 		{"Values", values},
 		{"Statements", statements},
 		{"Transactions", transactions},
+		{"PreparedStatements", prepared},
+		{"Batches", batches},
+		{"FirstStatements", firstStatements},
+		{"Explain", explain},
+		{"Contention", contention},
 		{"LocksAndTimeouts", locksAndTimeouts},
 		{"Administration", administration},
 		{"Roles", roles},
 		{"Restarts", restarts},
+		{"Socket", socket},
+		{"Archive", archive},
+		{"Moving", moving},
+		{"Cluster", clusters},
 	}
 	for _, group := range groups {
 		t.Run(group.name, func(t *testing.T) {

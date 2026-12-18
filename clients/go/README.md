@@ -79,16 +79,9 @@ query, a table or an expression is on the wire.
   greeting with `CodeProtocolMismatch`, which `Connect` returns; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- It sends none of the requests versions 3 to 9 added: no prepared
-  statements or `param(n)`, no transaction that begins with its first
-  statement in one request, no batches, no `explain`, none of the
-  requests about roles, no `whole()` access (version 7), and none of
-  the admin requests `base`, `archive`, `recover`, `hold`, `attach` and
-  `detach` (versions 8 and 9). `Serial(ctx, work)` begins a
-  serial transaction on a directory held in the application's process,
-  and is `Exclusive` over a server (`docs/CLIENT.md`). It does set and read a column's
-  `KeepStart(bytes)` (`docs/CLIENT.md`, "Tables"), and makes and
-  describes summary indexes (below).
+- `Serial(ctx, work)` begins a serial transaction on a directory held
+  in the application's process, and is `Exclusive` over a server
+  (`docs/CLIENT.md`).
 - **Every call takes a `context.Context`.** A call waits until its
   context is done and no longer: the waits for a connection of the pool,
   for a connection to open and for an answer all end with it. A
@@ -101,11 +94,21 @@ query, a table or an expression is on the wire.
   used by one goroutine at a time.
 - **A transaction is ended by its caller:** one begun with `Begin`
   (exclusive), `BeginOptimistic` or `BeginRead` holds a connection of
-  the pool until `Commit` or `Rollback`. `Transaction(ctx, work)`
-  commits if `work` returns nil and rolls back if it returns an error or
-  panics, and is the one that runs `work` again after a conflict, as in
-  the Rust client: twice beside other writers, then as the database's
-  only writer. `Exclusive` and `Read` run `work` once.
+  the pool until `Commit` or `Rollback`, and exists on the server when
+  the call returns. `Transaction(ctx, work)` commits if `work` returns
+  nil and rolls back if it returns an error or panics, and is the one
+  that runs `work` again after a conflict, as in the Rust client: up to
+  `Config.OptimisticRuns` times beside other writers (2 unless set,
+  `?optimistic_runs=n` in the URL, 0 to take the write lock from the
+  start), then as the database's only writer; and while more than a
+  third of the client's transactions conflict on their first run, one
+  that conflicts goes to the lock at once, and only one in eight is
+  run beside the others first (`docs/CLIENT.md`, "Transactions").
+  `Exclusive` and `Read` run `work` once. `Transaction`, `Exclusive`
+  and `Read` send nothing until `work` runs a statement, and the begin
+  travels with that statement in one request; one that runs none costs
+  nothing. The zero value of `OptimisticRuns` in a `Config` built by
+  hand is 0: `NewConfig` and `ParseURL` give the default.
 
 ```go
 err := db.Exclusive(ctx, func(tx *database.Transaction) error {
@@ -120,6 +123,40 @@ if err != nil {
 defer guard.Unlock(ctx)
 migrate(db)
 ```
+
+## Prepared statements, batches and explain
+
+```go
+byToken := database.NewPrepared(database.QueryTable("sessions").Key(database.Param(0)))
+session, err := db.Execute(ctx, byToken, token) // sent whole the first time, by its number after
+
+results, err := db.Batch(ctx, database.NewBatch().
+	Add(database.UpdateTable("accounts").Key(1).Set("balance", database.Col("balance").Sub(10)).Filter(database.Col("balance").Ge(10))).
+	Expect(1). // or nothing of the batch takes effect: CodeUnmet
+	Add(database.UpdateTable("accounts").Key(2).Set("balance", database.Col("balance").Add(10))).
+	AddPrepared(logTransfer, 1, 2, 10))
+
+cost, err := db.Explain(ctx, database.QueryTable("mails").Filter(database.Col("user_id").Eq(user)).Limit(50))
+fmt.Println(cost.IndexEntries, cost.RowsRead, cost.RowsReturned, cost.Took, cost.Way)
+```
+
+- A `Prepared` is made of a `Query`, an `Insert`, an `Update` or a
+  `Delete` (each a `Statement`), with `Param(n)` where a value is given
+  each time it runs. `Execute` runs it, on a client or in a
+  transaction; `ExplainPrepared` explains it with the values given.
+  Each connection remembers which statements the server keeps for it
+  and sends those by their number; one the server let go of meanwhile
+  is sent again whole by the client itself, so `CodeNotPrepared` is
+  never seen. The database held in the application's own process (a
+  `Connector`) keeps no statements: each run hands it the statement
+  whole.
+- A `Batch` is a value, as the builders are: `Add`, `AddPrepared` and
+  `Expect` return a new batch. `db.Batch` sends it as one transaction
+  in one request and returns one `*Rows` for each statement; an empty
+  batch sends nothing.
+- `Explain` takes a query only. `Way` says how the query reached its
+  rows, and `, chosen` where it named none and the server chose.
+  `Query.Whole()` asks for every row of the table, whatever the filter.
 
 ## Summary indexes
 
@@ -219,17 +256,62 @@ db, err = database.Connect(ctx, "database://shop:secret@database.example.com?tls
 |---|---|---|
 | `tls=on` | `&TLS{}` | TLS, the server verified against the system's certificate authorities |
 | `tls_ca=<file>` | `&TLS{CA: ...}` | verified against the authorities in that PEM file, and no other |
+| `tls_cert=<file>` | `&TLS{Cert: ...}` | the server's certificate must be exactly the first one in that PEM file, whoever signed it and whatever name it carries: for a server whose certificate signs itself |
 | `tls_name=<name>` | `&TLS{Name: ...}` | the name or address the certificate must be for, where that is not the host |
 | `tls=off` | `nil` | in the clear: the default |
 
-`tls_ca` and `tls_name` turn TLS on by themselves, and `tls=off` beside
-either is an invalid URL. A client that asks for TLS always verifies the
-certificate and the name it is for: there is no setting that encrypts
+`tls_ca`, `tls_cert` and `tls_name` turn TLS on by themselves; `tls=off`
+beside any of them, and `tls_ca` beside `tls_cert`, are invalid URLs.
+A client that asks for TLS always verifies the certificate (and, but
+for `tls_cert`, the name it is for): there is no setting that encrypts
 without verifying, and no falling back to a connection in the clear. A
 server that cannot be verified, or that serves no TLS, is an error of
 code `CodeConnection` before the password is sent. Only TLS 1.3 is
-spoken. The Rust client's `tls_cert`, which takes one exact certificate
-for the server's, is not here.
+spoken.
+
+The files and names are read as the Rust client reads them, with
+`tls=on` as with `tls_ca` but in one thing: a server's certificate that
+did not issue itself, put among the system's authorities beside the one
+that issued it, is refused under `tls=on` (Go looks no further than a
+certificate the authorities hold) where `tls_ca` takes it; remove it
+from them, or give its authority as `tls_ca`. Each certificate of a
+`tls_ca` file (or of the system's authorities) is taken as the issuer of
+one in the chain the server sends, so an intermediate authority alone
+will do, and the server's own certificate will not unless it is its own
+issuer (named as its own issuer and signed with its own key), and even
+then it is asked all that the server's certificate is. The name is
+looked for only among the certificate's DNS names and addresses, never
+its common name, and a `*` stands for one whole leftmost label
+(`*.example.com`, never `d*.example.com`). A certificate that says what
+it may be used for, the server's own or one above it but the authority
+given, must name serverAuth itself: one for any use
+(anyExtendedKeyUsage), for Server Gated Cryptography, or whose list
+names no use, will not do. The names an authority may vouch for
+(nameConstraints) are kept, the given authority's as an intermediate's;
+a server's certificate that is its own authority and carries them is
+refused, as Go would not hold it to them. The server's certificate may
+not be an authority's (CA:TRUE), and it and each one above it but the
+authority given must be of version 3, carry no extension marked critical
+but keyUsage, subjectAltName, basicConstraints, nameConstraints,
+cRLDistributionPoints and extendedKeyUsage, and be signed with RSA
+(PKCS#1 or PSS) with SHA-256, 384 or 512, ECDSA with SHA-256 or 384, or
+Ed25519, by a key, the authority's too, that is RSA of 2048 to 8192 bits
+with an odd exponent of 3 to 2^33-1 (each integer written in the fewest
+bytes, never negative), P-256 or P-384 (its point written in full), or
+Ed25519; and at most six authorities may stand between it and the one
+given. A chain in which any certificate, the authority given included,
+has one of the keys webpki distrusts (those of eMudhra's G3
+authorities) is refused. Of a PEM file only its certificates are read, so one
+that holds a key as well will do; one with none is an error of code
+`CodeConnection`. So is an empty name (no host, or the URL's host `[]`,
+and no `tls_name`), with any of the TLS settings, before anything is
+dialed.
+
+An application on the server's own host can connect through the
+server's Unix domain socket (its `DATABASE_SOCKET`) instead of TCP:
+`?socket=/run/database/database.sock` in the URL, or `Config.Socket`.
+The host and port are then not used. A socket never leaves the host and
+is not encrypted, so a socket and TLS together are refused.
 
 ## Errors
 
@@ -265,6 +347,30 @@ databases...)` and `Restore(ctx, source, replace)`; all but
 database need the administrator's password
 (`database.Connect(ctx, "database://<admin password>@host")`).
 
+On a server with an archive (`DATABASE_ARCHIVE`, `docs/OPERATIONS.md`),
+`Base(ctx, databases...)` writes a copy of each named database's data
+file to it, `Archive(ctx, history, commits)` reports what it holds (with
+each commit's position where `commits` is set), and `Recover(ctx, from,
+moment, target, replace, password)` makes `target` what the history
+`from` held at a moment: `MomentEnd()` (the zero `Moment` too),
+`MomentTime(timestamp)` or `MomentPosition(generation, offset)`, as
+`Archive` lists them.
+
+`database.MoveDatabase(ctx, source, destination, name)` moves a
+database between two servers that share nothing, given a client on each
+with its administrator's password, and returns the bytes moved. It
+leaves the database on the source, and nothing at the destination, if
+anything fails before the destination has been sent the end of the
+restore. After that, a lost connection to either server is reported as
+not known, with what to look at, and a move cut off may leave it on
+both, the source's then taking writes again and being the one to keep.
+`Admin().Hold(ctx, name)` is its first step by itself, a `*Held` whose
+`Release` lets the database take writes again. `Attach(ctx, name,
+force)` and `Detach(ctx, name)` ask a server of a cluster to have a
+database or to let it go. A server built without its `cluster` feature
+refuses all three, and one that is not one of a cluster refuses the
+last two, with `CodeInvalidRequest`.
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:
@@ -283,10 +389,27 @@ role that is not there are all refused at `Connect` with
 the table: `role "reader" may not read table "orders"`. A revoke binds
 the next statement of a client that is already connected.
 
-This client cannot make a role or grant it anything: it does not send
-those requests. Roles are made and
-granted with the Rust client or on the server's command line (`database
-role create|grant|revoke|drop ...`).
+Roles are made and granted by the database's own password (or the
+administrator's, connected to the database), with `db.Roles()`:
+
+```go
+roles := db.Roles()
+err := roles.Create(ctx, "reader", "<role password>")           // or CreateIfNotExists
+err = roles.Grant(ctx, "reader", database.RightsRead, "orders") // or GrantEverywhere(ctx, role, rights)
+err = roles.Revoke(ctx, "reader", database.RightsRead, "orders") // or RevokeEverywhere
+err = roles.SetPassword(ctx, "reader", "<new password>")
+listed, err := roles.List(ctx) // []RoleRights: Role, Table ("" for every table), Rights
+err = roles.Drop(ctx, "reader")                                  // or DropIfExists
+```
+
+`Rights` are `RightsRead`, `RightsInsert`, `RightsUpdate`,
+`RightsDelete` and `RightsSchema`, joined with `|`; `RightsWrite` is the
+middle three and `RightsAll` every one. `ParseRights("read, insert")`
+reads their names. A `Rights` with a bit that is no right is refused
+before anything is sent, as a request the server would not read is (see
+"Errors"). The server's command
+line (`database role create|grant|revoke|drop ...`) changes the same
+roles.
 
 ## In the application's process
 
@@ -300,7 +423,7 @@ address in the configuration is not used.
 ## Tests
 
 ```sh
-cargo build -p hoie-database --features tls   # the integration tests start target/debug/database, and ask TLS of it
+cargo build -p hoie-database --features tls,cluster   # the integration tests start target/debug/database, and ask TLS of it
 cd clients/go
 go vet ./... && go test ./...
 ```
@@ -315,10 +438,18 @@ go vet ./... && go test ./...
   tests make it on a server, describe it back as sent, and read its
   totals after inserts, updates and deletes.
 - `values_test.go`: Go values, URLs and rows, without a server.
+- `prepared_test.go`: the requests of versions 3 to 9 set beside the
+  bytes `docs/PROTOCOL.md` gives, and what the client does with the
+  answers of a server played by the test: which prepared statements go
+  by their number, what is sent again after `CodeNotPrepared`, how a
+  transaction begins with its first statement, and how the client
+  counts conflicts.
 - `integration_test.go`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
-  `protocol/fixtures/tls`, and connecting as a role (the roles themselves
-  are made with the server binary's `database role` commands). Most of
+  `protocol/fixtures/tls`, through its Unix domain socket, with an
+  archive, and connecting as a role. The tests of holding, moving,
+  attaching and detaching a database are skipped where the server was
+  built without its `cluster` feature. Most of
   the tests are in the package `databasetest`, which runs them against
   any `Harness`; those here look inside the client at the frames it
   reads. Skipped if no server binary is found; `DATABASE_BIN` names one,
