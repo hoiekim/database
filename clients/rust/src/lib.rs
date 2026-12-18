@@ -53,6 +53,7 @@ pub use config::{Config, DEFAULT_PORT};
 pub use local::{Answer, Local, LocalConn};
 pub use row::{FromRow, Row, Rows};
 #[cfg(feature = "cluster")]
+#[doc(hidden)]
 pub use shards::shard_of;
 pub use tls::{Tls, Trust};
 
