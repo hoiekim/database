@@ -2011,9 +2011,14 @@ wait of its own so that two do not ask together again and again:
 2. asks the primary and the other follower to promise that term
    (`Follow::Promise`). A copy promises a term above any it has
    promised, for the history it holds, and not while it has heard from
-   the primary in the last second and a half. The primary, if it is
-   there to be asked, promises too, and commits nothing more in its
-   term;
+   the primary in the last second and a half: it counts the primary as
+   heard from when a request of the primary's is done, so that a write
+   its own disk held up is not taken for the primary's silence. The
+   primary, if it is there to be asked and no follower has answered it
+   in the last second and a half, promises too, and commits nothing
+   more in its term. One that a follower still answers promises
+   nothing: the database is served, and the server that asks was cut
+   off or held up by itself;
 3. needs one promise from a server that holds the history's log. With
    its own that is two of three, and every answered commit is on two
    of three, so one of the two has it; the longer of their logs has

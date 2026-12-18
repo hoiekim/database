@@ -207,16 +207,22 @@ async fn serve() -> Result<(), String> {
             Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_WARM_MB is not a number of megabytes".to_string())?,
             None => 1024,
         };
-        let pages = match env("DATABASE_PAGES_MB") {
-            Some(megabytes) => megabytes.parse::<u64>().map_err(|_| "DATABASE_PAGES_MB is not a number of megabytes".to_string())?,
-            None => 0,
-        };
-        let copies = match env("DATABASE_COPIES").as_deref() {
-            None | Some("3") => 3,
-            Some("1") => 1,
-            Some(_) => return Err("DATABASE_COPIES is 3, or 1: the log of a sharded database's part is kept on three servers, or on its own only".to_string()),
-        };
-        config.cluster = Some(hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, pages: pages << 20, copies, ..hoie_database::ClusterConfig::new(dir, &node) });
+        #[allow(unused_mut)]
+        let mut cluster = hoie_database::ClusterConfig { idle: std::time::Duration::from_secs(idle), warm: warm << 20, ..hoie_database::ClusterConfig::new(dir, &node) };
+        // What only a server that is one of a cluster is told: a build
+        // without the feature does not start as one, and reads no more.
+        #[cfg(feature = "cluster")]
+        {
+            if let Some(megabytes) = env("DATABASE_PAGES_MB") {
+                cluster.pages = megabytes.parse::<u64>().map_err(|_| "DATABASE_PAGES_MB is not a number of megabytes".to_string())? << 20;
+            }
+            cluster.copies = match env("DATABASE_COPIES").as_deref() {
+                None | Some("3") => 3,
+                Some("1") => 1,
+                Some(_) => return Err("DATABASE_COPIES is 3, or 1: the log of a sharded database's part is kept on three servers, or on its own only".to_string()),
+            };
+        }
+        config.cluster = Some(cluster);
     }
     let (data_dir, tls) = (config.data_dir.clone(), config.tls.clone());
     let server = Server::start(config).await.map_err(|e| format!("cannot start: {e}"))?;

@@ -233,25 +233,42 @@ pub struct ClusterConfig {
     /// order before the server that has the order carries it to its
     /// shards itself: longer than whoever put it there takes to finish
     /// it when nothing has failed.
+    #[cfg(feature = "cluster")]
     pub settle_after: Duration,
     /// How many bytes of its databases' pages this server keeps on its
     /// disk, of those the archive also holds: past that, the pages not
     /// read lately are let go, and read from the archive when they are
     /// next asked for. Zero: all of them.
+    #[cfg(feature = "cluster")]
     pub pages: u64,
     /// How long a server that keeps a copy of a database's log hears
     /// nothing from the server that has the database before it asks the
     /// other copies to let it take the database over.
+    #[cfg(feature = "cluster")]
     pub lead_after: Duration,
     /// On how many servers the log of each part of a sharded database
     /// made by this server is kept, the one that has the part among
     /// them: 3 where the cluster has that many, or 1 for its own only.
+    #[cfg(feature = "cluster")]
     pub copies: u8,
 }
 
 impl ClusterConfig {
     pub fn new(dir: impl Into<PathBuf>, node: &str) -> ClusterConfig {
-        ClusterConfig { dir: dir.into(), node: node.to_string(), idle: Duration::from_secs(300), warm: 1 << 30, settle_after: Duration::from_secs(10), pages: 0, lead_after: Duration::from_secs(3), copies: 3 }
+        ClusterConfig {
+            dir: dir.into(),
+            node: node.to_string(),
+            idle: Duration::from_secs(300),
+            warm: 1 << 30,
+            #[cfg(feature = "cluster")]
+            settle_after: Duration::from_secs(10),
+            #[cfg(feature = "cluster")]
+            pages: 0,
+            #[cfg(feature = "cluster")]
+            lead_after: Duration::from_secs(3),
+            #[cfg(feature = "cluster")]
+            copies: 3,
+        }
     }
 }
 

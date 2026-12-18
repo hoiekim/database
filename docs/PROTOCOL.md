@@ -1478,10 +1478,14 @@ the file ends there, and an `Io` error if it holds no such file; it
 changes nothing and is answered in any term.
 
 A server that is the database's primary answers `Promise` and `Fetch`
-about its own log, in the history it writes: having promised, it
-commits nothing more until the database's record gives it a term after
-the promise, and `Fetch` reads its log as far as it is synced. Asked in
-another history, it promises nothing and says which history it writes.
+about its own log, in the history it writes. It promises only a term
+later than its own, and only if no follower has answered it for half
+of the time after which a follower asks: while one does, the database
+is served, and whoever asks has only lost its own way to the primary.
+Having promised, it commits nothing more until the database's record
+gives it a term after the promise. `Fetch` reads its log as far as it
+is synced. Asked in another history, it promises nothing and says
+which history it writes.
 
 ```text
 e8 07 17 09                                        Follow

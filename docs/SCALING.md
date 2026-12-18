@@ -442,8 +442,8 @@ three seconds becomes a candidate:
    has promised before, only for the history whose log it holds, and
    not while it has itself heard from the primary lately; it keeps the
    promise on its disk. Once it has promised, it refuses what comes in
-   older terms. A primary that promises commits nothing more in its
-   term.
+   older terms. A primary promises only while no follower answers it,
+   and having promised commits nothing more in its term.
 2. With promises from a majority of the servers that hold the log,
    itself included, it takes the longest log among them, and copies
    what it lacks from the copy that has it. Without a majority, as

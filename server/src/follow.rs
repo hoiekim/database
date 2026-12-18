@@ -130,6 +130,8 @@ pub(crate) struct Leading {
     stopped: AtomicBool,
     /// Where its log ended when it began to lead.
     began: (u64, u64),
+    /// When a follower last answered it as its primary.
+    heard: Mutex<Instant>,
     /// The highest term this server has itself promised to one that
     /// would take the database over: it commits nothing until it leads
     /// in a term past that, or finds the database another's.
@@ -165,6 +167,22 @@ impl Leading {
             }
             sent = self.acked.wait_timeout(sent, Duration::from_millis(200)).unwrap().0;
         }
+    }
+}
+
+impl Leading {
+    /// Whether this primary gives a server that would take the
+    /// database over in `term` its word, and with it commits no more
+    /// until it leads in a later term. Not while a follower still
+    /// answers it: the one that asks has then only lost its own way to
+    /// this server, or was itself held up, and the database is served.
+    fn promises(&self, term: u64, lately: Duration) -> bool {
+        if term <= self.term.load(Ordering::Relaxed) || self.heard.lock().unwrap().elapsed() <= lately {
+            return false;
+        }
+        self.promised.fetch_max(term, Ordering::Relaxed);
+        self.more.notify_waiters();
+        true
     }
 }
 
@@ -366,6 +384,9 @@ impl Following {
                     }
                     _ => {}
                 }
+                // Heard from again as its request is done: a write the
+                // disk held up is not the primary's silence.
+                copy.heard = Instant::now();
                 Ok(position(copy))
             }
         }
@@ -394,14 +415,9 @@ impl Following {
                 Ok(Response::Chunk(bytes))
             }
             ask => {
-                if matches!(ask, Follow::Promise) && term > mine {
-                    // It commits no more in its term, whatever comes of
-                    // the asking: it leads again only in a later one.
-                    leading.promised.fetch_max(term, Ordering::Relaxed);
-                    leading.more.notify_waiters();
-                }
+                let promises = matches!(ask, Follow::Promise) && leading.promises(term, self.lead_after / 2);
                 let (generation, offset) = state.engine.database(&leading.name).map(|db| db.log_kept().0).unwrap_or((0, 0));
-                Ok(Response::Chunk(Position { promised: term.max(mine), history: leading.history.clone(), generation, offset }.encode()))
+                Ok(Response::Chunk(Position { promised: if promises { term } else { mine }, history: leading.history.clone(), generation, offset }.encode()))
             }
         }
     }
@@ -463,6 +479,7 @@ impl Following {
             term: AtomicU64::new(record.term),
             followers: record.followers.clone(),
             began: at,
+            heard: Mutex::new(Instant::now()),
             sent: Mutex::new(Sent { wanted: at, ends: BTreeMap::new(), acked: vec![(0, 0); record.followers.len()] }),
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
@@ -614,6 +631,7 @@ impl Following {
                     }
                 }
                 Ok(position) => {
+                    *leading.heard.lock().unwrap() = Instant::now();
                     let theirs = (position.generation, position.offset);
                     match sent_from {
                         Some((generation, offset, len)) if theirs == (generation, offset + len) => {
@@ -737,8 +755,16 @@ impl Following {
                         return;
                     }
                 }
+                let waited = Instant::now();
                 let silent: Vec<String> = {
                     let copies = following.copies.lock().unwrap();
+                    // Kept waiting by a write to a copy here: the disk
+                    // held this server up, and what its primaries sent
+                    // meanwhile is still to be taken. Looked at again
+                    // in a while.
+                    if waited.elapsed() > following.lead_after / 8 {
+                        continue;
+                    }
                     copies.iter().filter(|(name, copy)| !copy.history.is_empty() && copy.heard.elapsed() > following.lead_after + jitter(name, following.lead_after / 2)).map(|(name, _)| name.clone()).collect()
                 };
                 for name in silent {
@@ -915,6 +941,7 @@ mod tests {
             term: AtomicU64::new(1),
             followers: (0..followers).map(|n| format!("node-{n}")).collect(),
             began: (1, 0),
+            heard: Mutex::new(Instant::now()),
             sent: Mutex::new(Sent { wanted: (1, 0), ends: BTreeMap::new(), acked: vec![(0, 0); followers] }),
             acked: Condvar::new(),
             more: tokio::sync::Notify::new(),
@@ -998,6 +1025,20 @@ mod tests {
         assert!(Position::decode(&[0x03, 0x01, b'h', 0x07]).is_err());
     }
 
+    // A primary that a follower still answers gives no server its
+    // word to take the database over; one that hears from none does,
+    // and for a later term only.
+    #[test]
+    fn a_primary_that_is_heard_from_promises_nothing() {
+        let two = leading(2);
+        assert!(!two.promises(5, Duration::from_millis(100)), "a follower answered it just now");
+        assert_eq!(two.promised.load(Ordering::Relaxed), 0);
+        *two.heard.lock().unwrap() = Instant::now() - Duration::from_millis(300);
+        assert!(!two.promises(1, Duration::from_millis(100)), "its own term");
+        assert!(two.promises(5, Duration::from_millis(100)));
+        assert_eq!(two.promised.load(Ordering::Relaxed), 5);
+    }
+
     fn position(response: DbResult<Response>) -> Position {
         match response.unwrap() {
             Response::Chunk(bytes) => Position::decode(&bytes).unwrap(),
@@ -1033,7 +1074,10 @@ mod tests {
         assert_eq!(at(&position(following.answer_as_copy("shop--0", 9, "another", Follow::Promise))), (1, "h".into(), 4, 4));
         assert_eq!(at(&position(following.answer_as_copy("shop--0", 2, "h", Follow::Promise))), (2, "h".into(), 4, 4));
         // The primary of the term before is told of the promise, and
-        // given nothing; one of the term, or a later, is taken from.
+        // given nothing; one of the term, or a later, is taken from,
+        // and is heard from again by that.
+        assert_eq!(at(&append(2, "h", 4, 4, b"")), (2, "h".into(), 4, 4));
+        assert_eq!(position(following.answer_as_copy("shop--0", 3, "h", Follow::Promise)).promised, 2, "its primary was heard from just now");
         assert_eq!(at(&append(1, "h", 4, 4, b"lost")), (2, "h".into(), 4, 4));
         assert_eq!(std::fs::read(dir.join("followed/shop--0/wal-4")).unwrap(), b"0123");
         assert_eq!(at(&append(2, "h", 4, 4, b"kept")), (2, "h".into(), 4, 8));
