@@ -134,9 +134,9 @@ async fn the_benchmarks_statements_without_their_way_in_read_what_the_tuned_ones
         .select("id", col("s.id"))
         .select("username", col("u.username"));
     let untuned = Query::table("sessions")
-        .alias("s")
+        .alias("s").planned()
         .filter(col("s.token_hash").eq(token(1_234)).and(col("s.expires_at").gt(now())))
-        .join(Query::table("users").alias("u").filter(col("u.user_id").eq(col("s.user_id")).and(col("u.disabled").eq(false))))
+        .join(Query::table("users").alias("u").planned().filter(col("u.user_id").eq(col("s.user_id")).and(col("u.disabled").eq(false))))
         .select("id", col("s.id"))
         .select("username", col("u.username"));
     let read = three_ways(&db, &before, "session lookup with user", tuned, untuned).await?;
@@ -147,36 +147,36 @@ async fn the_benchmarks_statements_without_their_way_in_read_what_the_tuned_ones
     // The mailbox page: a user's newest 50 mails, with the start of each.
     let page = |q: Query| q.limit(50).columns(["mail_id", "subject", "date", "from_text", "read", "saved"]).select("preview", col("text").left(200));
     let tuned = page(Query::table("mails").index("mails_user_date", KeyRange::eq([user])));
-    let untuned = page(Query::table("mails").filter(col("user_id").eq(user)).order_by(col("date").desc()));
+    let untuned = page(Query::table("mails").planned().filter(col("user_id").eq(user)).order_by(col("date").desc()));
     let read = three_ways(&db, &before, "mailbox page: newest 50", tuned, untuned).await?;
     assert_eq!(read, [(50, 50), (50, 50), (0, mails)]);
 
     // The page after it, from where the first ended.
     let cursor = Timestamp(BASE_DATE + (mails_per_user() - 50) * 60_000_000);
     let tuned = page(Query::table("mails").index("mails_user_date", KeyRange::within([user], Bound::excluded([cursor]), Bound::Unbounded)));
-    let untuned = page(Query::table("mails").filter(col("user_id").eq(user).and(col("date").lt(cursor))).order_by(col("date").desc()));
+    let untuned = page(Query::table("mails").planned().filter(col("user_id").eq(user).and(col("date").lt(cursor))).order_by(col("date").desc()));
     let read = three_ways(&db, &before, "mailbox page: the next 50", tuned, untuned).await?;
     assert_eq!(read, [(50, 50), (50, 50), (0, mails)]);
 
     // The count of a user's mails, and of the unread among them.
     let counted = |q: Query| q.select("total", count()).select("unread", count().filter(col("read").eq(false)));
     let tuned = counted(Query::table("mails").index("mails_user_date", KeyRange::eq([user])));
-    let untuned = counted(Query::table("mails").filter(col("user_id").eq(user)));
+    let untuned = counted(Query::table("mails").planned().filter(col("user_id").eq(user)));
     let read = three_ways(&db, &before, "count unread of a user's mails", tuned, untuned).await?;
     assert_eq!(read, [(per_user, per_user), (per_user, per_user), (0, mails)]);
 
     // One mail by its id, as a filter.
-    let read = three_ways(&db, &before, "one mail", Query::table("mails").key([mail_id(7, 3)]).columns(["mail_id", "subject"]), Query::table("mails").filter(col("mail_id").eq(mail_id(7, 3))).columns(["mail_id", "subject"])).await?;
+    let read = three_ways(&db, &before, "one mail", Query::table("mails").key([mail_id(7, 3)]).columns(["mail_id", "subject"]), Query::table("mails").planned().filter(col("mail_id").eq(mail_id(7, 3))).columns(["mail_id", "subject"])).await?;
     assert_eq!(read, [(0, 1), (0, 1), (0, mails)]);
 
     // The flag update, by a filter on the key: the same row changed, and
     // found by one read.
-    let flag = Update::table("mails").filter(col("mail_id").eq(mail_id(7, 3))).set("read", true).returning(["mail_id", "read"]);
+    let flag = Update::table("mails").planned().filter(col("mail_id").eq(mail_id(7, 3))).set("read", true).returning(["mail_id", "read"]);
     let changed = db.update(flag).await?;
     assert_eq!(changed.len(), 1);
     assert!(db.get("mails", [mail_id(7, 3)]).await?.unwrap().get::<bool>("read")?);
     // And every mail of a user marked read, found through the index.
-    assert_eq!(db.update(Update::table("mails").filter(col("user_id").eq(user)).set("read", true)).await?.affected(), per_user);
+    assert_eq!(db.update(Update::table("mails").planned().filter(col("user_id").eq(user)).set("read", true)).await?.affected(), per_user);
     assert_eq!(db.query_one(Query::table("mails").index("mails_user_date", KeyRange::eq([user])).select("unread", count().filter(col("read").eq(false)))).await?.get::<i64>("unread")?, 0);
     assert_eq!(db.query_one(Query::table("mails").whole().select("unread", count().filter(col("read").eq(false)))).await?.get::<i64>("unread")?, ((USERS as u64 - 1) * (per_user - per_user.div_ceil(3))) as i64);
     Ok(())

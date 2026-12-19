@@ -50,7 +50,7 @@ do {
         for id in 1...10 {
             _ = try db.insert(Insert.into("items").set("id", id))
         }
-        _ = try db.query(Query.table("items").filter(col("id").eq(3)))
+        _ = try db.query(Query.table("items").planned().filter(col("id").eq(3)))
         try here.close()
     default:
         fail("unknown command \(arguments[2])")

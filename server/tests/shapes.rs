@@ -132,16 +132,16 @@ async fn a_missing_value_given_as_a_key_finds_nothing() -> DbResult<()> {
     assert_eq!(db.update(Update::table("people").key([no_id]).set("team", "x")).await?.affected(), 0);
     assert_eq!(db.update(Update::table("people").index("people_team", KeyRange::eq([none])).set("team", "x")).await?.affected(), 0);
     assert_eq!(db.delete(Delete::from("people").index("people_team", KeyRange::eq([none]))).await?.affected(), 0);
-    assert_eq!(db.query(Query::table("people")).await?.len(), 5);
+    assert_eq!(db.query(Query::table("people").whole()).await?.len(), 5);
 
     // A join on a key that is missing matches no row.
     db.create_table(TableDef::new("teams").column(ColumnDef::new("name", Type::Text)).column(ColumnDef::new("motto", Type::Text).nullable()).primary_key(["name"])).await?;
     db.insert(Insert::into("teams").set("name", "red").set("motto", "go")).await?;
     let joined = db
-        .query(Query::table("people").alias("p").left_join(Query::table("teams").alias("t").key([col("p.team")])).select("name", col("p.name")).select("motto", col("t.motto")))
+        .query(Query::table("people").alias("p").whole().left_join(Query::table("teams").alias("t").key([col("p.team")])).select("name", col("p.name")).select("motto", col("t.motto")))
         .await?;
     assert_eq!(column::<Option<String>>(&joined, "motto"), [Some("go".to_string()), Some("go".to_string()), None, None, None]);
-    let inner = db.query(Query::table("people").alias("p").join(Query::table("teams").alias("t").key([col("p.team")])).select("name", col("p.name"))).await?;
+    let inner = db.query(Query::table("people").alias("p").whole().join(Query::table("teams").alias("t").key([col("p.team")])).select("name", col("p.name"))).await?;
     assert_eq!(names(inner), ["ann", "bob"]);
     Ok(())
 }
@@ -163,7 +163,7 @@ async fn a_json_array_reads_as_a_list_of_text() -> DbResult<()> {
         ]
     );
     // As a list it can be searched, spread and counted.
-    let found = db.query(Query::table("people").filter(val("b@x.io").in_list(col("emails").json_texts())).columns(["name"])).await?;
+    let found = db.query(Query::table("people").whole().filter(val("b@x.io").in_list(col("emails").json_texts())).columns(["name"])).await?;
     assert_eq!(column::<String>(&found, "name"), ["ann"]);
     let spread = db.query(Query::table("people").key([1]).each("email", col("emails").json_texts()).filter(col("email").like("%@%")).select("email", col("email"))).await?;
     assert_eq!(column::<String>(&spread, "email"), ["a@x.io", "b@x.io"]);

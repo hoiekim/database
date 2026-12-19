@@ -424,13 +424,77 @@ public sealed class KeyRange
 }
 
 /// <summary>
+/// A table named by <see cref="Query.Table"/> before a way in is chosen.
+/// Cannot be filtered or executed until an access method is selected
+/// (Key, Keys, Range, Index, IndexRanges, Ancestors, Descendants, Search,
+/// Whole, or Planned), preventing accidental unindexed full-table scans
+/// at compile time.
+/// </summary>
+public sealed class TableQuery
+{
+    private readonly string _table;
+    private readonly string? _alias;
+
+    internal TableQuery(string table, string? alias = null)
+    {
+        _table = table ?? throw new ArgumentNullException(nameof(table));
+        _alias = alias;
+    }
+
+    public TableQuery Alias(string alias) => new(_table, alias);
+
+    /// <summary>The row with this primary key.</summary>
+    public Query Key(IEnumerable<object?> key) => Planned().Key(key);
+
+    /// <summary>The rows with these primary keys, in the order given.</summary>
+    public Query Keys(IEnumerable<IEnumerable<object?>> keys) => Planned().Keys(keys);
+
+    /// <summary>Rows whose primary key is in the range.</summary>
+    public Query Range(KeyRange keyRange) => Planned().Range(keyRange);
+
+    /// <summary>Rows through an index, in its order.</summary>
+    public Query Index(string index, KeyRange keyRange) => Planned().Index(index, keyRange);
+
+    /// <summary>Rows through an index, one range after another: <c>IN</c> over a key.</summary>
+    public Query IndexRanges(string index, IEnumerable<KeyRange> ranges) => Planned().IndexRanges(index, ranges);
+
+    /// <summary>
+    /// The rows above the start rows: each one's parent, grandparent, and
+    /// so on. <paramref name="parent"/> is the column holding the parent's primary key.
+    /// </summary>
+    public Query Ancestors(IEnumerable<IEnumerable<object?>> start, string parent) => Planned().Ancestors(start, parent);
+
+    /// <summary>The rows below the start rows. <paramref name="index"/> is an index whose first key is the parent column.</summary>
+    public Query Descendants(IEnumerable<IEnumerable<object?>> start, string parent, string index) => Planned().Descendants(start, parent, index);
+
+    /// <summary>Rows whose indexed text holds every word of <paramref name="query"/>.</summary>
+    public Query Search(string index, IEnumerable<object?> prefix, object? query) => Planned().Search(index, prefix, query);
+
+    /// <summary>
+    /// Every row, read from the table itself in primary key order, whatever
+    /// the filter: the server chooses no other way in.
+    /// </summary>
+    public Query Whole() => Planned().Whole();
+
+    /// <summary>
+    /// Leaves the way in to the server, which reads a range of the primary
+    /// key or of an index where the filter proves the answer is the same,
+    /// and otherwise scans the whole table.
+    /// </summary>
+    public Query Planned()
+    {
+        QuerySpec spec = Query.SpecOf(_table);
+        return new(_alias is null ? spec : spec with { Alias = _alias });
+    }
+}
+
+/// <summary>
 /// A read as the client states it. A query names its way in (the primary
 /// key, one index, a tree walk or a full-text search) and the range of
 /// keys to read; the server reads those rows in key order and applies the
 /// rest in a fixed sequence: joins, Each, filter, grouping, sort, offset
-/// and limit, select. A query that names no way in (Query.Table as it
-/// stands) is given a range by the server where its filter is one, and
-/// answers the same either way.
+/// and limit, select. A query that says Planned is given a range by the
+/// server where its filter is one, and answers the same either way.
 /// </summary>
 public sealed class Query
 {
@@ -458,11 +522,15 @@ public sealed class Query
 
     private Query With(QuerySpec spec) => new(spec);
 
-    /// <summary>Every row of a table, in primary key order, until narrowed.</summary>
-    public static Query Table(string name) => new(SpecOf(name));
+    /// <summary>
+    /// Starts a query against <paramref name="name"/>. Choose a way in
+    /// (Key, Keys, Range, Index, IndexRanges, Ancestors, Descendants,
+    /// Search, Whole, or Planned) to obtain a <see cref="Query"/>.
+    /// </summary>
+    public static TableQuery Table(string name) => new(name);
 
     /// <summary>One row of no table, to compute what needs none.</summary>
-    public static Query Row() => Table("");
+    public static Query Row() => new(SpecOf(""));
 
     public Query Alias(string alias) => With(Spec with { Alias = alias });
 
@@ -678,6 +746,41 @@ public sealed class Insert
 }
 
 /// <summary>
+/// A table named by <see cref="Update.Table"/> before a way in is chosen.
+/// Cannot be assigned or executed until an access method is selected
+/// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned).
+/// </summary>
+public sealed class TableUpdate
+{
+    private readonly string _table;
+    private readonly string? _alias;
+
+    internal TableUpdate(string table, string? alias = null)
+    {
+        _table = table ?? throw new ArgumentNullException(nameof(table));
+        _alias = alias;
+    }
+
+    public TableUpdate Alias(string alias) => new(_table, alias);
+
+    private TableQuery TableQuery() => new(_table, _alias);
+
+    public Update Key(IEnumerable<object?> key) => Update.Rows(TableQuery().Key(key));
+
+    public Update Keys(IEnumerable<IEnumerable<object?>> keys) => Update.Rows(TableQuery().Keys(keys));
+
+    public Update Range(KeyRange keyRange) => Update.Rows(TableQuery().Range(keyRange));
+
+    public Update Index(string index, KeyRange keyRange) => Update.Rows(TableQuery().Index(index, keyRange));
+
+    public Update IndexRanges(string index, IEnumerable<KeyRange> ranges) => Update.Rows(TableQuery().IndexRanges(index, ranges));
+
+    public Update Whole() => Update.Rows(TableQuery().Whole());
+
+    public Update Planned() => Update.Rows(TableQuery().Planned());
+}
+
+/// <summary>
 /// Changes the rows a query finds. The query's table is the one updated;
 /// its joins only help choose rows and supply values.
 /// </summary>
@@ -691,8 +794,12 @@ public sealed class Update
 
     public static Update Rows(Query rows) => new(new UpdateSpec(rows.Spec, [], []));
 
-    /// <summary>Every row of the table, until narrowed with Key, Index or Filter.</summary>
-    public static Update Table(string name) => new(new UpdateSpec(Query.SpecOf(name), [], []));
+    /// <summary>
+    /// Starts an update against <paramref name="name"/>. Choose a way in
+    /// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned) to obtain
+    /// an <see cref="Update"/>.
+    /// </summary>
+    public static TableUpdate Table(string name) => new(name);
 
     public Update Key(IEnumerable<object?> key) => RowsOf(new Query(Spec.Rows).Key(key));
 
@@ -711,6 +818,41 @@ public sealed class Update
     public Update ReturningAll() => new(Spec with { Returning = Selection.AllColumns });
 }
 
+/// <summary>
+/// A table named by <see cref="Delete.From"/> before a way in is chosen.
+/// Cannot be filtered or executed until an access method is selected
+/// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned).
+/// </summary>
+public sealed class TableDelete
+{
+    private readonly string _table;
+    private readonly string? _alias;
+
+    internal TableDelete(string table, string? alias = null)
+    {
+        _table = table ?? throw new ArgumentNullException(nameof(table));
+        _alias = alias;
+    }
+
+    public TableDelete Alias(string alias) => new(_table, alias);
+
+    private TableQuery TableQuery() => new(_table, _alias);
+
+    public Delete Key(IEnumerable<object?> key) => Delete.Rows(TableQuery().Key(key));
+
+    public Delete Keys(IEnumerable<IEnumerable<object?>> keys) => Delete.Rows(TableQuery().Keys(keys));
+
+    public Delete Range(KeyRange keyRange) => Delete.Rows(TableQuery().Range(keyRange));
+
+    public Delete Index(string index, KeyRange keyRange) => Delete.Rows(TableQuery().Index(index, keyRange));
+
+    public Delete IndexRanges(string index, IEnumerable<KeyRange> ranges) => Delete.Rows(TableQuery().IndexRanges(index, ranges));
+
+    public Delete Whole() => Delete.Rows(TableQuery().Whole());
+
+    public Delete Planned() => Delete.Rows(TableQuery().Planned());
+}
+
 /// <summary>Removes the rows a query finds from the query's table.</summary>
 public sealed class Delete
 {
@@ -722,7 +864,12 @@ public sealed class Delete
 
     public static Delete Rows(Query rows) => new(new DeleteSpec(rows.Spec, []));
 
-    public static Delete From(string table) => new(new DeleteSpec(Query.SpecOf(table), []));
+    /// <summary>
+    /// Starts a delete against <paramref name="table"/>. Choose a way in
+    /// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned) to obtain
+    /// a <see cref="Delete"/>.
+    /// </summary>
+    public static TableDelete From(string table) => new(table);
 
     public Delete Key(IEnumerable<object?> key) => RowsOf(new Query(Spec.Rows).Key(key));
 

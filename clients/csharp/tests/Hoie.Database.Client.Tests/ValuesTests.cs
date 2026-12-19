@@ -60,7 +60,7 @@ public class ValuesTests
         Assert.Equal(typeof(Json), Kind(Json.Of("7")));
         Assert.Equal(typeof(object[]), Kind(new[] { 7 }));
         Assert.Equal(typeof(object[]), Kind(new List<string> { "7" }));
-        foreach (object bad in new object[] { new Thing(), new Func<int>(() => 1), TimeSpan.Zero, Query.Table("t"), Expr.Col("a") })
+        foreach (object bad in new object[] { new Thing(), new Func<int>(() => 1), TimeSpan.Zero, Query.Table("t").Planned(), Expr.Col("a") })
         {
             Assert.Throws<ArgumentException>(() => Values.ToWire(bad));
         }

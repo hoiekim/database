@@ -74,7 +74,7 @@ func TestTheRequestsOfVersions3And4AreTheDocumentsBytes(t *testing.T) {
 	sameBytes(t, "a grant", encoded(t, rightsRequest(adminGrant, "reader", &table, RightsRead|RightsInsert)), spaced("e8 07 12 0f 06 72 65 61 64 65 72 01 06 6f 72 64 65 72 73 03"))
 
 	// The numbers it is sent by are its own: two statements never share one.
-	a, b := NewPrepared(QueryTable("t")), NewPrepared(QueryTable("t"))
+	a, b := NewPrepared(QueryTable("t").Planned()), NewPrepared(QueryTable("t").Planned())
 	if a.id == 0 || a.id == b.id {
 		t.Errorf("prepared statements numbered %d and %d", a.id, b.id)
 	}
@@ -557,7 +557,7 @@ func TestATransactionBeginsWithItsFirstStatement(t *testing.T) {
 	// changed nothing.
 	p.sent = nil
 	run("read", func(tx *Transaction) error {
-		if _, err := tx.Query(ctx, QueryTable("t").Filter(Col("a").Eq("\xff"))); err == nil {
+		if _, err := tx.Query(ctx, QueryTable("t").Planned().Filter(Col("a").Eq("\xff"))); err == nil {
 			t.Error("a text that is not UTF-8 was sent")
 		}
 		return twice(tx)

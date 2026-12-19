@@ -57,7 +57,7 @@ pub use database_protocol::error::{DbError, DbResult, ErrorCode};
 pub use database_protocol::expr::{self, *};
 pub use database_protocol::message::Moment;
 pub use database_protocol::rights::Rights;
-pub use database_protocol::query::{Access, Assign, Bound, Delete, Direction, Insert, InsertSource, Join, JoinKind, KeyRange, OnConflict, Order, Query, Select, Update, ALL};
+pub use database_protocol::query::{Access, Assign, Bound, Delete, Direction, Insert, InsertSource, Join, JoinKind, KeyRange, OnConflict, Order, Query, Select, TableDelete, TableQuery, TableUpdate, Update, ALL};
 pub use database_protocol::schema::{Check, ColumnDef, ForeignKey, IndexDef, IndexKey, IndexKind, OnDelete, TableDef, TextConfig, TextField, PRIMARY};
 pub use database_protocol::json;
 pub use database_protocol::value::{Date, FromValue, Json, JsonMap, JsonNumber, Timestamp, Type, Uuid, Value};

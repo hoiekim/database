@@ -37,7 +37,7 @@ func events() database.TableDef {
 // ids are the ids of the events db sees.
 func (e *env) ids(db database.Db) []any {
 	e.Helper()
-	return e.rows(db.Query(ctx, database.QueryTable("events").OrderBy(database.Col("id")))).Column("id")
+	return e.rows(db.Query(ctx, database.QueryTable("events").Planned().OrderBy(database.Col("id")))).Column("id")
 }
 
 // at is a URL of the named database on s, with the tests' password.
@@ -104,7 +104,7 @@ var archive = []test{
 		// rows are deleted is the commit before the delete.
 		beforeDelete, err := database.TimestampOf(time.Now())
 		e.must(err)
-		_, err = db.Delete(ctx, database.DeleteFrom("events").Filter(database.Col("id").Ge(5)))
+		_, err = db.Delete(ctx, database.DeleteFrom("events").Planned().Filter(database.Col("id").Ge(5)))
 		e.must(err)
 		e.must(admin.Checkpoint(ctx))
 		listed, err := admin.Archive(ctx, "shop", true)
@@ -152,7 +152,7 @@ var archive = []test{
 		// connections are told, and a new one finds the ten rows.
 		_, err = admin.Recover(ctx, "shop", before, "shop", true, "")
 		e.must(err)
-		_, err = db.Query(ctx, database.QueryTable("events"))
+		_, err = db.Query(ctx, database.QueryTable("events").Planned())
 		e.code(database.CodeUnavailable, err)
 		restored := e.connect(at(s, "shop"))
 		e.same(len(e.ids(restored)), 10)
@@ -309,18 +309,18 @@ var moving = []test{
 		e.must(err)
 		// The client that was connected is told so, once, and then
 		// refused by the server that no longer has it.
-		_, err = shop.Query(ctx, database.QueryTable("orders"))
+		_, err = shop.Query(ctx, database.QueryTable("orders").Planned())
 		e.code(database.CodeUnavailable, err)
-		_, err = shop.Query(ctx, database.QueryTable("orders"))
+		_, err = shop.Query(ctx, database.QueryTable("orders").Planned())
 		e.code(database.CodeAccessDenied, err)
 		there := e.connect(at(to, "shop"))
-		e.same(e.rows(there.Query(ctx, database.QueryTable("orders"))).Column("item"), []any{"tea", "milk"})
+		e.same(e.rows(there.Query(ctx, database.QueryTable("orders").Planned())).Column("item"), []any{"tea", "milk"})
 		e.same(e.rows(there.Query(ctx, database.QueryTable("orders").Index("orders_item", database.KeyEq("milk")))).Column("item"), []any{"milk"})
 		// The counter goes on from where it was, past the deleted row.
 		e.same(e.row(e.rows(there.Insert(ctx, database.InsertInto("orders").Set("item", "jam").Returning("id"))).One()).Get("id"), int64(4))
 		// The role came too, with its password and its rights.
 		reporting := e.connect(fmt.Sprintf("database://shop:role-password@127.0.0.1:%d?role=reporting", to.Port))
-		e.same(e.rows(reporting.Query(ctx, database.QueryTable("orders"))).Len(), 3)
+		e.same(e.rows(reporting.Query(ctx, database.QueryTable("orders").Planned())).Len(), 3)
 		_, err = reporting.Insert(ctx, database.InsertInto("orders").Set("item", "x"))
 		e.code(database.CodeAccessDenied, err)
 		// What was not moved is where it was.
@@ -468,7 +468,7 @@ var clusters = []test{
 		// Let go of by hand: only where it is.
 		e.code(database.CodeNotFound, direct[elsewhere].Detach(ctx, "shop"))
 		e.must(direct[holder].Detach(ctx, "shop"))
-		_, err := shop.Query(ctx, database.QueryTable("events"))
+		_, err := shop.Query(ctx, database.QueryTable("events").Planned())
 		e.code(database.CodeConnection, err)
 		// Asked for on the other, which has it from the archive, as often
 		// as it is asked.

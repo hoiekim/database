@@ -25,7 +25,7 @@ def accounts() -> TableDef:
 
 
 def balances(db: Client) -> List[Any]:
-    return db.query(Query.table("accounts")).column("balance")
+    return db.query(Query.table("accounts").whole()).column("balance")
 
 
 def number_before(report: str, line: str, after: str) -> int:
@@ -123,7 +123,7 @@ class Directory(unittest.TestCase):
             db = here.database("shop")
             db.create_table(accounts())
             here.admin().admin.drop_database("shop")
-            self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("accounts"))
+            self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("accounts").whole())
             # Asked for again, it is a new one.
             self.assertEqual(here.database("shop").describe(), [])
 
@@ -206,7 +206,7 @@ with hoie_database.open({path!r}, plan={plan!r}, slow_statement={0 if slow else 
     db.create_table(TableDef("items").column(ColumnDef("id", Type.INT)).primary_key(["id"]))
     for id in range(1, 11):
         db.insert(Insert.into("items").set("id", id))
-    db.query(Query.table("items").filter(col("id").eq(3)))
+    db.query(Query.table("items").planned().filter(col("id").eq(3)))
 """
             done = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=60, env=dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path)))
             self.assertEqual(done.returncode, 0, done.stderr)

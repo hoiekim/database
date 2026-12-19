@@ -55,6 +55,15 @@ order, which is sorted unless its `preserve_order` feature is on. Where
 `i64` and `u64` is written as the nearest `f64`, and a number too large
 for an `f64` as `null`.
 
+`Query::table`, `Update::table` and `Delete::from` return a
+`TableQuery`, `TableUpdate` or `TableDelete` that will not compile
+until an access method (`key`, `range`, `index`, `search`, `ancestors`,
+`descendants`, `whole`, or `planned`) is chosen. When adding this
+client to an application, also add the recommended review rule in
+`docs/CLIENT.md` ("Preventing accidental full-table scans") to flag
+`.whole()`, `.planned()`, and unbounded `KeyRange::all()` on large
+tables.
+
 `docs/CLIENT.md` in the repository describes what each piece means and
 how the things usually said in SQL are said here. The bytes on the wire
 are `docs/PROTOCOL.md`.

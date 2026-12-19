@@ -36,7 +36,7 @@ async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
 }
 
 async fn total(db: &Client) -> i64 {
-    db.query_one(Query::table("accounts").select("sum", sum(col("balance")))).await.unwrap().get("sum").unwrap()
+    db.query_one(Query::table("accounts").whole().select("sum", sum(col("balance")))).await.unwrap().get("sum").unwrap()
 }
 
 /// Everything a client is for, once each, on whatever runtime calls.
@@ -67,7 +67,7 @@ async fn everything(db: &Client) -> DbResult<()> {
     assert_eq!(db.execute(&by_id, [3]).await?.one()?.get::<i64>("balance")?, 110);
     assert!(db.execute(&by_id, [77]).await?.is_empty());
     // A query that fails says why, here as over a connection.
-    assert_eq!(db.query(Query::table("nothing")).await.unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(db.query(Query::table("nothing").whole()).await.unwrap_err().code, ErrorCode::NotFound);
     let explained = db.explain_prepared(&by_id, [3]).await?;
     assert_eq!((explained.rows_read, explained.rows_returned), (1, 1));
 
@@ -293,7 +293,7 @@ async fn transactions_from_many_tasks_lose_nothing_and_make_nothing() -> DbResul
     let transfers = (TASKS * EACH) as i64;
     assert_eq!(total(&db).await, 10 * 1000);
     assert_eq!(balance(&db, 0).await?, 1000 + transfers);
-    assert_eq!(db.query_one(Query::table("ledger").select("n", count())).await?.get::<i64>("n")?, transfers);
+    assert_eq!(db.query_one(Query::table("ledger").whole().select("n", count())).await?.get::<i64>("n")?, transfers);
     assert!(runs.load(Ordering::Relaxed) >= transfers as u64);
     assert!(db.admin().check().await?.contains("table ledger"));
     Ok(())
@@ -453,7 +453,7 @@ async fn a_connection_handed_to_a_client_in_another_language_answers_in_its_vers
         assert!(matches!(&counted[..], [Response::Rows { set, .. }] if set.rows.is_empty() && set.columns == ["n"]), "version {version}: {counted:?}");
         // `Explain` is a request of version 4 on.
         if version >= 4 {
-            let explained = conn.call(Box::new(Request::Explain(Box::new(Request::Query(Query::table("notes"))))), Duration::ZERO).await?;
+            let explained = conn.call(Box::new(Request::Explain(Box::new(Request::Query(Query::table("notes").whole())))), Duration::ZERO).await?;
             let [Response::Rows { set, .. }] = &explained[..] else { panic!("{explained:?}") };
             assert_eq!(set.columns.len(), if version >= CHOSEN_WAY_VERSION { 5 } else { 4 }, "version {version}");
         }

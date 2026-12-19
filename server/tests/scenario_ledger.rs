@@ -857,7 +857,7 @@ async fn bulk_soft_delete_by_column(db: &impl Db, table: &str, column: &str, val
         Value::List(items) => col(column).in_list(items),
         one => col(column).eq(one),
     };
-    let update = tombstone(Query::table(table).filter(matches), scope).returning([primary_key(table)]);
+    let update = tombstone(Query::table(table).whole().filter(matches), scope).returning([primary_key(table)]);
     Ok(db.update(update).await?.affected())
 }
 
@@ -872,8 +872,8 @@ async fn bulk_soft_delete_by_related_column(
     scope: Scope,
 ) -> DbResult<u64> {
     let (source, select, matches) = source;
-    let related = Query::table(source).filter(col(matches).in_list(values)).select(select, col(select));
-    let update = tombstone(Query::table(table).filter(col(column).in_list(list_of(related))), scope).returning([primary_key(table)]);
+    let related = Query::table(source).whole().filter(col(matches).in_list(values)).select(select, col(select));
+    let update = tombstone(Query::table(table).whole().filter(col(column).in_list(list_of(related))), scope).returning([primary_key(table)]);
     Ok(db.update(update).await?.affected())
 }
 
@@ -899,7 +899,7 @@ async fn hard_delete_by_column(db: &impl Db, table: &str, column: &str, value: i
 /// The builder's hard delete by a condition: `col <op> $1`.
 async fn delete_by_condition(db: &impl Db, table: &str, column: &str, op: CmpOp, value: impl Into<Value>) -> DbResult<u64> {
     let condition = Expr::Cmp(op, Box::new(col(column)), Box::new(val(value.into())));
-    Ok(db.delete(Delete::from(table).filter(condition).returning([primary_key(table)])).await?.affected())
+    Ok(db.delete(Delete::from(table).whole().filter(condition).returning([primary_key(table)])).await?.affected())
 }
 
 /// A user as password sign-up makes one: the id comes from the column's
@@ -1197,7 +1197,7 @@ async fn a_unique_index_is_built_only_once_its_duplicates_are_gone() -> DbResult
     // The keys held more than once, among the rows the index would cover.
     // Users without an email are not duplicates of each other.
     let duplicates = || {
-        Query::table("users")
+        Query::table("users").whole()
             .filter(col("email").is_not_null())
             .group_by([col("email").lower()])
             .having(count().gt(1))
@@ -1432,9 +1432,9 @@ async fn prices_and_quantities_keep_six_decimal_places() -> DbResult<()> {
     assert_eq!(cpi[0].get::<Decimal>("index_value")?.to_string(), "325.252000");
 
     // A price compares exactly with the float it was written from.
-    let found = db.query(Query::table("securities").filter(col("close_price").eq(123.456789))).await?;
+    let found = db.query(Query::table("securities").whole().filter(col("close_price").eq(123.456789))).await?;
     assert_eq!(texts_of(&found, "security_id"), ["sec-1"]);
-    assert!(db.query(Query::table("securities").filter(col("close_price").eq(123.4567891))).await?.is_empty());
+    assert!(db.query(Query::table("securities").whole().filter(col("close_price").eq(123.4567891))).await?.is_empty());
     Ok(())
 }
 
@@ -1613,7 +1613,7 @@ async fn dates_timestamps_and_uuids_written_as_text_are_parsed() -> DbResult<()>
     assert_eq!(ann, Uuid::parse(shouted).unwrap());
     assert!(db.get("users", [shouted]).await?.is_some());
     assert!(db.get("users", [ann]).await?.is_some());
-    let by_text = db.query(Query::table("users").filter(col("user_id").eq(shouted))).await?;
+    let by_text = db.query(Query::table("users").whole().filter(col("user_id").eq(shouted))).await?;
     assert_eq!(by_text.len(), 1);
 
     // A calendar day goes in as `YYYY-MM-DD` and comes back as one.
@@ -1660,9 +1660,9 @@ async fn dates_timestamps_and_uuids_written_as_text_are_parsed() -> DbResult<()>
     assert_eq!(stored(&db, "sessions", "s-day").await?.get::<Timestamp>("cookie_expires")?, ts("2026-03-05T00:00:00Z"));
 
     // Text compared with a timestamp column is read as a timestamp too.
-    let later = db.query(Query::table("sessions").filter(col("cookie_expires").gt("2026-03-05T10:20:30.123Z"))).await?;
+    let later = db.query(Query::table("sessions").whole().filter(col("cookie_expires").gt("2026-03-05T10:20:30.123Z"))).await?;
     assert_eq!(texts_of(&later, "session_id"), ["s-offset", "s-space", "s-utc"]);
-    let exactly = db.query(Query::table("sessions").filter(col("cookie_expires").eq("2026-03-05T11:20:30.123456+01:00"))).await?;
+    let exactly = db.query(Query::table("sessions").whole().filter(col("cookie_expires").eq("2026-03-05T11:20:30.123456+01:00"))).await?;
     assert_eq!(exactly.len(), 3);
 
     // The server's own clock fills `updated` and `created_at`, and reads
@@ -1707,15 +1707,15 @@ async fn unreadable_dates_and_ids_are_type_errors_not_empty_results() -> DbResul
 
     // A delta is asked for since `yesterday`: the cursor cannot be read as
     // a timestamp, whether it is compared or used as the bound of a range.
-    let compared = find(Query::table("recurrings"), &Filters::new(Scope::Group(ann)).since("updated", "yesterday"));
+    let compared = find(Query::table("recurrings").whole(), &Filters::new(Scope::Group(ann)).since("updated", "yesterday"));
     assert_eq!(code(db.query(compared).await), ErrorCode::TypeMismatch);
     let as_bound =
         Query::table("recurrings").index("idx_recurrings_user_id_updated", KeyRange::within([ann], Bound::included(["yesterday"]), Bound::Unbounded));
     assert_eq!(code(db.query(as_bound).await), ErrorCode::TypeMismatch);
     // A day that does not exist is no more readable.
-    let no_such_day = find(Query::table("transactions"), &Filters::new(Scope::Owner(ann)).since("date", "2026-02-30"));
+    let no_such_day = find(Query::table("transactions").whole(), &Filters::new(Scope::Owner(ann)).since("date", "2026-02-30"));
     assert_eq!(code(db.query(no_such_day).await), ErrorCode::TypeMismatch);
-    let no_such_instant = find(Query::table("snapshots"), &Filters::new(Scope::Owner(ann)).until("snapshot_date", "2026-02-30T00:00:00Z"));
+    let no_such_instant = find(Query::table("snapshots").whole(), &Filters::new(Scope::Owner(ann)).until("snapshot_date", "2026-02-30T00:00:00Z"));
     assert_eq!(code(db.query(no_such_instant).await), ErrorCode::TypeMismatch);
 
     // A read and a write of a recurring by an id that is no uuid.
@@ -1723,12 +1723,12 @@ async fn unreadable_dates_and_ids_are_type_errors_not_empty_results() -> DbResul
     assert_eq!(code(update(&db, "recurrings", "not-a-uuid", data! {"status": "dismissed"}, Scope::Owner(ann), vec![]).await), ErrorCode::TypeMismatch);
     // One bad id fails the whole batch, which is why callers validate.
     let one_bad_id =
-        find(Query::table("recurrings"), &Filters::new(Scope::Owner(ann)).any_of("recurring_id", [Value::from("not-a-uuid"), Value::from(uuid(1))]));
+        find(Query::table("recurrings").whole(), &Filters::new(Scope::Owner(ann)).any_of("recurring_id", [Value::from("not-a-uuid"), Value::from(uuid(1))]));
     assert_eq!(code(db.query(one_bad_id).await), ErrorCode::TypeMismatch);
-    assert_eq!(code(db.query(Query::table("recurrings").filter(col("user_id").eq("someone"))).await), ErrorCode::TypeMismatch);
+    assert_eq!(code(db.query(Query::table("recurrings").whole().filter(col("user_id").eq("someone"))).await), ErrorCode::TypeMismatch);
 
     // A webhook that carries a number where the id is text.
-    assert_eq!(code(db.query(Query::table("items").filter(col("item_id").eq(5))).await), ErrorCode::TypeMismatch);
+    assert_eq!(code(db.query(Query::table("items").whole().filter(col("item_id").eq(5))).await), ErrorCode::TypeMismatch);
     assert_eq!(code(db.get("items", [5]).await), ErrorCode::TypeMismatch);
     assert_eq!(
         code(find_one(&db, Query::table("snapshots").key([20260305]), &Filters::new(Scope::Group(ann)).eq("snapshot_type", "holding")).await),
@@ -1755,7 +1755,7 @@ async fn unreadable_dates_and_ids_are_type_errors_not_empty_results() -> DbResul
     // its answer, empty or not.
     assert_eq!(matching(&db, ann, val(true)).await?, ["t-1"]);
     assert!(stored_user(&db, "bob").await.is_err());
-    let far_future = find(Query::table("recurrings"), &Filters::new(Scope::Group(ann)).since("updated", "2099-01-01"));
+    let far_future = find(Query::table("recurrings").whole(), &Filters::new(Scope::Group(ann)).since("updated", "2099-01-01"));
     assert!(db.query(far_future).await?.is_empty());
     assert!(db.get("recurrings", ["6f9619ff-8b86-d011-b42d-00c04fc964ff"]).await?.is_none());
     Ok(())
@@ -1905,14 +1905,14 @@ async fn builder_reads_and_scope_filters_lists_and_the_live_predicate() -> DbRes
     let group = Filters::new(Scope::Group(home.alice));
 
     // The whole group's live rows, whoever of it asks.
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &group)).await?), ["acc-a1", "acc-a3", "acc-b1"]);
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &Filters::new(Scope::Group(home.bob)))).await?), ["acc-a1", "acc-a3", "acc-b1"]);
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &Filters::new(Scope::Group(home.carol)))).await?), ["acc-c1"]);
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &Filters::new(Scope::Owner(home.alice)))).await?), ["acc-a1", "acc-a3"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &group)).await?), ["acc-a1", "acc-a3", "acc-b1"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &Filters::new(Scope::Group(home.bob)))).await?), ["acc-a1", "acc-a3", "acc-b1"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &Filters::new(Scope::Group(home.carol)))).await?), ["acc-c1"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &Filters::new(Scope::Owner(home.alice)))).await?), ["acc-a1", "acc-a3"]);
     // With no owner at all: the hourly job reads everyone's.
-    assert_eq!(db.query(find(Query::table("accounts"), &Filters::new(Scope::Everyone))).await?.len(), 4);
+    assert_eq!(db.query(find(Query::table("accounts").whole(), &Filters::new(Scope::Everyone))).await?.len(), 4);
     // All rows come whole, in the model's column order.
-    let whole = db.query(find(Query::table("accounts"), &group)).await?;
+    let whole = db.query(find(Query::table("accounts").whole(), &group)).await?;
     assert_eq!(whole.columns(), all_columns("accounts"));
 
     // Equality filters are ANDed. The caller picks the way in; the filters
@@ -1921,21 +1921,21 @@ async fn builder_reads_and_scope_filters_lists_and_the_live_predicate() -> DbRes
     assert_eq!(ids(db.query(find(by_item.clone(), &group)).await?), ["acc-a1"]);
     assert_eq!(db.query(find(by_item.clone(), &group.clone().with_tombstones())).await?.len(), 2);
     assert_eq!(
-        ids(db.query(find(Query::table("accounts"), &group.clone().eq("institution_id", "ins-1").eq("type", "depository"))).await?),
+        ids(db.query(find(Query::table("accounts").whole(), &group.clone().eq("institution_id", "ins-1").eq("type", "depository"))).await?),
         ["acc-a1", "acc-b1"]
     );
     assert!(db.query(find(by_item, &Filters::new(Scope::Group(home.carol)))).await?.is_empty());
     // A null filter value means `IS NULL`.
     assert_eq!(
-        ids(db.query(find(Query::table("accounts"), &group.clone().eq("custom_name", Value::Null).eq("type", "depository"))).await?),
+        ids(db.query(find(Query::table("accounts").whole(), &group.clone().eq("custom_name", Value::Null).eq("type", "depository"))).await?),
         ["acc-a1", "acc-a3", "acc-b1"]
     );
 
     // An `IN` list; an empty one adds no condition.
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &group.clone().any_of("item_id", ["item-b", "item-c", "item-d"]))).await?), ["acc-a3", "acc-b1"]);
-    assert_eq!(ids(db.query(find(Query::table("accounts"), &group.clone().any_of("item_id", Vec::<String>::new()))).await?), ["acc-a1", "acc-a3", "acc-b1"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &group.clone().any_of("item_id", ["item-b", "item-c", "item-d"]))).await?), ["acc-a3", "acc-b1"]);
+    assert_eq!(ids(db.query(find(Query::table("accounts").whole(), &group.clone().any_of("item_id", Vec::<String>::new()))).await?), ["acc-a1", "acc-a3", "acc-b1"]);
     assert_eq!(
-        ids(db.query(find(Query::table("accounts"), &group.clone().with_tombstones().any_of("account_id", ["acc-a2", "acc-c1", "acc-zz"]))).await?),
+        ids(db.query(find(Query::table("accounts").whole(), &group.clone().with_tombstones().any_of("account_id", ["acc-a2", "acc-c1", "acc-zz"]))).await?),
         ["acc-a2"]
     );
 
@@ -1944,8 +1944,8 @@ async fn builder_reads_and_scope_filters_lists_and_the_live_predicate() -> DbRes
     assert_eq!(one.get::<Uuid>("user_id")?, home.bob);
     assert!(find_one(&db, Query::table("accounts").key(["acc-c1"]), &group).await?.is_none());
     assert!(find_one(&db, Query::table("accounts").key(["acc-a2"]), &group).await?.is_none());
-    assert!(find_one(&db, Query::table("accounts"), &group.clone().eq("type", "loan")).await?.is_none());
-    assert_eq!(find_one(&db, Query::table("accounts"), &group).await?.unwrap().get::<String>("account_id")?, "acc-a1");
+    assert!(find_one(&db, Query::table("accounts").whole(), &group.clone().eq("type", "loan")).await?.is_none());
+    assert_eq!(find_one(&db, Query::table("accounts").whole(), &group).await?.unwrap().get::<String>("account_id")?, "acc-a1");
 
     // By ids. Unknown, deleted and foreign ids are simply absent, and the
     // rows come in the order the ids were given.
@@ -1961,7 +1961,7 @@ async fn builder_reads_and_scope_filters_lists_and_the_live_predicate() -> DbRes
     // `lower(email) = lower($1)`, as a filter and through the index made
     // for it. Both fold the same way Rust's `to_lowercase` does.
     update(&db, "users", home.carol, data! {"email": "Carol.Émond@Example.com"}, Scope::Everyone, vec![]).await?;
-    let by_filter = find_one(&db, Query::table("users"), &Filters::new(Scope::Everyone).ignoring_case("email", "CAROL.ÉMOND@example.COM")).await?;
+    let by_filter = find_one(&db, Query::table("users").whole(), &Filters::new(Scope::Everyone).ignoring_case("email", "CAROL.ÉMOND@example.COM")).await?;
     assert_eq!(by_filter.expect("found whatever the case").get::<Uuid>("user_id")?, home.carol);
     let key = "CAROL.ÉMOND@example.COM".to_lowercase();
     assert_eq!(key, "carol.émond@example.com");
@@ -2033,7 +2033,7 @@ async fn builder_batches_stream_a_table_in_key_order_500_rows_at_a_time() -> DbR
     // a row is added before the cursor and one after it, and a row still
     // to come is deleted.
     let snapshot = db.begin_read().await?;
-    let first = snapshot.query(find(Query::table("transactions"), &group).limit(BATCH)).await?;
+    let first = snapshot.query(find(Query::table("transactions").whole(), &group).limit(BATCH)).await?;
     let cursor: String = first.iter().last().expect("a full page").get("transaction_id")?;
     assert_eq!(cursor, group_ids[499]);
     txn(&db, home.alice, "00000-early", "acc-even", 1, "2026-03-05").await?;
@@ -2146,7 +2146,7 @@ async fn builder_insert_takes_defaults_and_returns_the_stored_row() -> DbResult<
     let chart = insert(&db, "charts", data! {"user_id": ann, "type": "line"}, &["chart_id", "name"], false).await?.one()?;
     assert_eq!(chart.get::<String>("name")?, "Unnamed");
     // The charts of the group, narrowed by type or by id.
-    let lines = db.query(find(Query::table("charts"), &Filters::new(Scope::Group(ann)).eq("type", "line"))).await?;
+    let lines = db.query(find(Query::table("charts").whole(), &Filters::new(Scope::Group(ann)).eq("type", "line"))).await?;
     assert_eq!(column::<Uuid>(&lines, "chart_id"), [chart.get::<Uuid>("chart_id")?]);
     assert!(db.query(find(Query::table("charts").key([chart.get::<Uuid>("chart_id")?]), &Filters::new(Scope::Group(ann)).eq("type", "bar"))).await?.is_empty());
     let split =
@@ -2220,7 +2220,7 @@ async fn builder_insert_do_nothing_reports_any_taken_unique_key_as_no_row() -> D
     assert_eq!(third.get::<String>("username")?, "ann3");
     // Users without an email do not collide with each other.
     create_sso_user("ann4", "sub-4", None).await?.one()?;
-    assert_eq!(db.query(find(Query::table("users"), &Filters::new(Scope::Everyone))).await?.len(), 3);
+    assert_eq!(db.query(find(Query::table("users").whole(), &Filters::new(Scope::Everyone))).await?.len(), 3);
     assert_eq!(stored(&db, "users", ann).await?.get::<String>("email")?, "Ann@Example.com");
 
     // Without the clause each of those collisions is an error that names
@@ -2249,7 +2249,7 @@ async fn builder_insert_do_nothing_reports_any_taken_unique_key_as_no_row() -> D
     .await?
     .is_none());
     assert_eq!(invite(bob, ann).await?.len(), 1);
-    assert_eq!(db.query(Query::table("sharing_invitations")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("sharing_invitations").whole()).await?.len(), 2);
     Ok(())
 }
 
@@ -2595,7 +2595,7 @@ async fn builder_upsert_many_dedupes_rows_and_groups_them_by_columns() -> DbResu
         None,
     )
     .await?;
-    let all = db.query(Query::table("institutions")).await?;
+    let all = db.query(Query::table("institutions").whole()).await?;
     assert_eq!(texts_of(&all, "name"), ["1st", "2nd", "Third"]);
     assert_eq!(column::<Json>(&all, "raw"), [json!({"n": 3}), json!({"n": 2}), json!({"n": 4})]);
     assert!(upsert_many(&db, "institutions", Vec::new(), None).await?.is_empty());
@@ -2723,8 +2723,8 @@ async fn builder_soft_deletes_keep_tombstones_and_report_counts() -> DbResult<()
     assert!(soft_delete(&db, "charts", chart, Scope::Group(home.bob)).await?);
     assert_eq!(stored(&db, "charts", chart).await?.get::<Option<bool>>("is_deleted")?, Some(true));
     // The row stays, hidden from live reads and shown as a tombstone.
-    assert!(db.query(find(Query::table("charts"), &Filters::new(Scope::Group(home.alice)))).await?.is_empty());
-    assert_eq!(db.query(find(Query::table("charts"), &Filters::new(Scope::Group(home.alice)).with_tombstones())).await?.len(), 1);
+    assert!(db.query(find(Query::table("charts").whole(), &Filters::new(Scope::Group(home.alice)))).await?.is_empty());
+    assert_eq!(db.query(find(Query::table("charts").whole(), &Filters::new(Scope::Group(home.alice)).with_tombstones())).await?.len(), 1);
     // There is no `LIVE` guard: deleting it again succeeds and stamps it
     // again, so the tombstone shows up in the next delta too.
     backdate(&db, "charts", chart, long_ago).await?;
@@ -2775,7 +2775,7 @@ async fn builder_soft_deletes_keep_tombstones_and_report_counts() -> DbResult<()
         .await?;
     }
     let pair_flags =
-        || async { Ok::<_, DbError>(column::<Option<bool>>(&db.query(Query::table("transaction_pairs").columns(["is_deleted"])).await?, "is_deleted")) };
+        || async { Ok::<_, DbError>(column::<Option<bool>>(&db.query(Query::table("transaction_pairs").whole().columns(["is_deleted"])).await?, "is_deleted")) };
     assert_eq!(bulk_soft_delete_by_column(&db, "transaction_pairs", "transaction_id_a", vec!["t-a1", "t-c1"], Scope::Group(home.alice)).await?, 1);
     assert_eq!(bulk_soft_delete_by_column(&db, "transaction_pairs", "transaction_id_b", vec!["t-a1", "t-c1"], Scope::Group(home.alice)).await?, 1);
     assert_eq!(pair_flags().await?, [Some(true), Some(false), Some(true), Some(false), Some(false)]);
@@ -2856,7 +2856,7 @@ async fn users_are_found_by_key_name_and_subject_and_linked_to_an_identity_once(
     // Every live user, for the hourly jobs. A soft delete hides one, which
     // still holds its name.
     assert!(soft_delete(&db, "users", cat, Scope::Everyone).await?);
-    let live_users = db.query(find(Query::table("users"), &everyone)).await?;
+    let live_users = db.query(find(Query::table("users").whole(), &everyone)).await?;
     let mut names = texts_of(&live_users, "username");
     names.sort();
     assert_eq!(names, ["ann", "bob", "dan"]);
@@ -2973,12 +2973,12 @@ async fn sessions_are_upserted_refreshed_without_resurrection_and_hard_deleted()
     // The hourly purge, up to and including the caller's clock. A session
     // with no expiry is not "expired".
     assert_eq!(delete_by_condition(&db, "sessions", "cookie_expires", CmpOp::Le, "2026-03-05T00:00:00Z").await?, 2);
-    assert_eq!(texts_of(&db.query(Query::table("sessions")).await?, "session_id"), ["s-4", "s-5"]);
+    assert_eq!(texts_of(&db.query(Query::table("sessions").whole()).await?, "session_id"), ["s-4", "s-5"]);
     assert_eq!(hard_delete_by_column(&db, "sessions", "user_user_id", bob).await?, 2);
     // Several keys at once; the count is of the rows that existed.
     upsert(&db, "sessions", data! {"session_id": "s-7"}, None, None).await?;
     assert_eq!(bulk_hard_delete(&db, "sessions", vec!["s-7".into(), "s-8".into()]).await?, 1);
-    assert!(db.query(Query::table("sessions")).await?.is_empty());
+    assert!(db.query(Query::table("sessions").whole()).await?.is_empty());
     Ok(())
 }
 
@@ -3229,7 +3229,7 @@ async fn the_sharing_scope_is_the_viewer_and_their_group_read_afresh_by_every_st
 fn group_members(viewer: Uuid) -> Query {
     let own_group = scalar(Query::table("sharing_members").alias("own").key([viewer]).select("group_id", col("own.group_id")));
     Query::table("sharing_members")
-        .alias("m")
+        .alias("m").whole()
         .join(Query::table("users").alias("u").key([col("m.user_id")]))
         .filter(col("m.group_id").eq(own_group))
         .select("user_id", col("u.user_id"))
@@ -3240,7 +3240,7 @@ fn group_members(viewer: Uuid) -> Query {
 /// The invitations a viewer received, or that their group sent.
 fn invitations_for(viewer: Uuid) -> Query {
     Query::table("sharing_invitations")
-        .alias("i")
+        .alias("i").whole()
         .join(Query::table("users").alias("inviter").key([col("i.inviter_user_id")]))
         .join(Query::table("users").alias("invitee").key([col("i.invitee_user_id")]))
         .filter(col("i.invitee_user_id").eq(viewer).or(col("i.inviter_user_id").in_list(sharing_user_ids(viewer))))
@@ -3267,7 +3267,7 @@ fn concerns_by_email(viewer: Uuid) -> Expr {
 /// Those invitations, with whether the viewer's side sent them.
 fn email_invitations_for(viewer: Uuid) -> Query {
     Query::table("sharing_email_invitations")
-        .alias("e")
+        .alias("e").whole()
         .join(Query::table("users").alias("inviter").key([col("e.inviter_user_id")]))
         .filter(concerns_by_email(viewer))
         .select("invitation_id", col("e.invitation_id"))
@@ -3409,7 +3409,7 @@ async fn an_invitation_is_declined_or_withdrawn_only_by_those_it_concerns() -> D
     assert_eq!(parties(answer(bob, all.zed_to_carol).await?)?, None);
     assert_eq!(parties(answer(all.dave, all.bob_to_dave).await?)?, Some((bob, all.dave)));
     assert_eq!(parties(answer(alice, uuid(404)).await?)?, None);
-    assert_eq!(db.query(Query::table("sharing_invitations")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("sharing_invitations").whole()).await?.len(), 2);
 
     // The same for an invitation by email. The invitee is whoever holds the
     // address now, looked up as the row goes.
@@ -3435,7 +3435,7 @@ async fn an_invitation_is_declined_or_withdrawn_only_by_those_it_concerns() -> D
     assert_eq!(parties(answer_email(all.zed, all.bob_to_a_stranger).await?)?, Some((bob, None)));
     // The sender may withdraw an expired one.
     assert_eq!(parties(answer_email(all.dave, all.dave_to_carols_address_expired).await?)?, Some((all.dave, Some(carol))));
-    assert_eq!(texts_of(&db.query(Query::table("sharing_email_invitations")).await?, "invitee_email"), ["alice@example.com"]);
+    assert_eq!(texts_of(&db.query(Query::table("sharing_email_invitations").whole()).await?, "invitee_email"), ["alice@example.com"]);
     Ok(())
 }
 
@@ -3572,14 +3572,14 @@ async fn accept_invitation(db: &Client, invitation: Uuid, viewer: Uuid, new_grou
     // invitations whose two ends are now in the group.
     let member = |alias: &str, user: Expr| Query::table("sharing_members").alias(alias).key([user]).filter(col(&format!("{alias}.group_id")).eq(group));
     tx.delete(Delete::rows(
-        Query::table("sharing_invitations").alias("i").join(member("inviter", col("i.inviter_user_id"))).join(member("invitee", col("i.invitee_user_id"))),
+        Query::table("sharing_invitations").alias("i").whole().join(member("inviter", col("i.inviter_user_id"))).join(member("invitee", col("i.invitee_user_id"))),
     ))
     .await?;
     // The same through the address: the invitee is the user whose folded
     // email is the invited one.
     tx.delete(Delete::rows(
         Query::table("sharing_email_invitations")
-            .alias("e")
+            .alias("e").whole()
             .join(member("inviter", col("e.inviter_user_id")))
             .join(Query::table("users").alias("u").index("idx_users_lower_email", KeyRange::eq([col("e.invitee_email")])))
             .join(member("invitee", col("u.user_id"))),
@@ -3621,9 +3621,9 @@ async fn accepting_an_invitation_joins_the_group_and_settles_what_is_between_its
     assert!(find_one(&db, Query::table("accounts").key(["acc-alice"]), &Filters::new(Scope::Group(carol))).await?.is_some());
     // Everything between two members is settled with it: the crossing
     // invitation and Zed's. What involves Dave, outside, stays.
-    let left = db.query(Query::table("sharing_invitations")).await?;
+    let left = db.query(Query::table("sharing_invitations").whole()).await?;
     assert_eq!(sorted(column::<Uuid>(&left, "invitation_id")), sorted(vec![all.bob_to_dave, all.dave_to_carol]));
-    let left = db.query(Query::table("sharing_email_invitations").order_by(col("invitee_email")).order_by(col("expires_at"))).await?;
+    let left = db.query(Query::table("sharing_email_invitations").whole().order_by(col("invitee_email")).order_by(col("expires_at"))).await?;
     assert_eq!(column::<Uuid>(&left, "invitation_id"), [all.dave_to_alices_address, all.dave_to_carols_address_expired, all.bob_to_a_stranger]);
 
     // An invitation by email makes a new group when neither side has one.
@@ -3704,7 +3704,7 @@ async fn leaving_a_group_soft_deletes_the_pairs_that_span_the_split() -> DbResul
         .await?;
     }
     let state =
-        || async { Ok::<_, DbError>(column::<Option<bool>>(&db.query(Query::table("transaction_pairs").columns(["is_deleted"])).await?, "is_deleted")) };
+        || async { Ok::<_, DbError>(column::<Option<bool>>(&db.query(Query::table("transaction_pairs").whole().columns(["is_deleted"])).await?, "is_deleted")) };
 
     // Only a member can be removed, and only from one's own group.
     assert_eq!(remove_member(&db, home.carol, zed).await?, None);
@@ -3719,12 +3719,12 @@ async fn leaving_a_group_soft_deletes_the_pairs_that_span_the_split() -> DbResul
     assert_eq!(stored(&db, "transaction_pairs", uuid(5)).await?.get::<Timestamp>("updated")?, long_ago);
     assert_eq!(stored(&db, "transaction_pairs", uuid(4)).await?.get::<Timestamp>("updated")?, long_ago);
     assert_eq!(sharing_group(&db, zed).await?, [zed]);
-    assert!(db.query(find(Query::table("transactions"), &Filters::new(Scope::Group(zed)))).await?.iter().all(|row| row.get::<Uuid>("user_id").unwrap() == zed));
+    assert!(db.query(find(Query::table("transactions").whole(), &Filters::new(Scope::Group(zed)))).await?.iter().all(|row| row.get::<Uuid>("user_id").unwrap() == zed));
 
     // Bob leaves the two that remain, which dissolves the group.
     assert_eq!(remove_member(&db, home.bob, home.bob).await?, Some(1));
     assert_eq!(state().await?, [Some(false), Some(true), Some(true), Some(false), Some(true), Some(false)]);
-    assert!(db.query(Query::table("sharing_members")).await?.is_empty());
+    assert!(db.query(Query::table("sharing_members").whole()).await?.is_empty());
     assert_eq!(remove_member(&db, home.alice, home.bob).await?, None);
     Ok(())
 }
@@ -3837,11 +3837,11 @@ async fn delta_sync_returns_what_changed_since_the_cursor_tombstones_included() 
     );
     assert_eq!(bulk_soft_delete_by_column(&db, "transaction_pairs", "transaction_id_a", vec!["t-b1"], Scope::Group(home.alice)).await?, 1);
     let pairs =
-        db.query(find(Query::table("transaction_pairs"), &Filters::new(Scope::Group(home.alice)).with_tombstones().since("updated", cursor.as_str()))).await?;
+        db.query(find(Query::table("transaction_pairs").whole(), &Filters::new(Scope::Group(home.alice)).with_tombstones().since("updated", cursor.as_str()))).await?;
     assert_eq!(column::<Uuid>(&pairs, "pair_id"), [uuid(1), uuid(3)]);
     assert_eq!(texts_of(&pairs, "status"), ["suggested", "rejected"]);
     assert_eq!(column::<Option<bool>>(&pairs, "is_deleted"), [Some(true), Some(false)]);
-    let live_pairs = db.query(find(Query::table("transaction_pairs"), &Filters::new(Scope::Group(home.alice)))).await?;
+    let live_pairs = db.query(find(Query::table("transaction_pairs").whole(), &Filters::new(Scope::Group(home.alice)))).await?;
     assert_eq!(column::<Uuid>(&live_pairs, "pair_id"), [uuid(2), uuid(3)]);
     let same_through_the_index = db.query(changed("transaction_pairs", "idx_transaction_pairs_user_id_updated", &cursor).order_by(col("pair_id"))).await?;
     assert_eq!(column::<Uuid>(&same_through_the_index, "pair_id"), [uuid(1), uuid(3)]);
@@ -3849,12 +3849,12 @@ async fn delta_sync_returns_what_changed_since_the_cursor_tombstones_included() 
     // Recurrings of the group, some ids of them, or a delta.
     update(&db, "recurrings", uuid(2), data! {"status": "dismissed"}, Scope::Owner(home.bob), vec![]).await?;
     let group = Filters::new(Scope::Group(home.alice));
-    assert_eq!(column::<Uuid>(&db.query(find(Query::table("recurrings"), &group)).await?, "recurring_id"), [uuid(1), uuid(2)]);
+    assert_eq!(column::<Uuid>(&db.query(find(Query::table("recurrings").whole(), &group)).await?, "recurring_id"), [uuid(1), uuid(2)]);
     assert_eq!(
-        column::<Uuid>(&db.query(find(Query::table("recurrings"), &group.clone().any_of("recurring_id", [uuid(2), uuid(3)]))).await?, "recurring_id"),
+        column::<Uuid>(&db.query(find(Query::table("recurrings").whole(), &group.clone().any_of("recurring_id", [uuid(2), uuid(3)]))).await?, "recurring_id"),
         [uuid(2)]
     );
-    assert_eq!(column::<Uuid>(&db.query(find(Query::table("recurrings"), &group.clone().since("updated", cursor.as_str()))).await?, "recurring_id"), [uuid(2)]);
+    assert_eq!(column::<Uuid>(&db.query(find(Query::table("recurrings").whole(), &group.clone().since("updated", cursor.as_str()))).await?, "recurring_id"), [uuid(2)]);
 
     // Splits of the group, newest first, by parent or as a delta.
     for (date, parent) in [("2026-03-01", "t-a2"), ("2026-03-09", "t-a2"), ("2026-03-05", "t-b2")] {
@@ -3867,7 +3867,7 @@ async fn delta_sync_returns_what_changed_since_the_cursor_tombstones_included() 
         )
         .await?;
     }
-    let newest_first = |filters: &Filters| find(Query::table("split_transactions"), filters).order_by(col("date").desc());
+    let newest_first = |filters: &Filters| find(Query::table("split_transactions").whole(), filters).order_by(col("date").desc());
     let dates = |rows: Rows| column::<Date>(&rows, "date").iter().map(Date::to_string).collect::<Vec<_>>();
     assert_eq!(
         dates(db.query(newest_first(&group.clone().with_tombstones().since("updated", cursor.as_str()))).await?),
@@ -3944,9 +3944,9 @@ async fn date_ranges_are_inclusive_at_both_ends_on_dates_and_on_timestamps() -> 
     // The builder's own form filters instead of ranging, and leaves the
     // deleted row out unless asked.
     let filters = Filters::new(Scope::Group(home.alice)).any_of("account_id", ["acc-1", "acc-2"]).since("date", "2026-03-01").until("date", "2026-03-31");
-    let built = db.query(find(Query::table("transactions"), &filters).order_by(col("date").desc())).await?;
+    let built = db.query(find(Query::table("transactions").whole(), &filters).order_by(col("date").desc())).await?;
     assert_eq!(dates(&built), ["2026-03-31", "2026-03-10", "2026-03-01", "2026-03-01"]);
-    let built = db.query(find(Query::table("transactions"), &filters.clone().with_tombstones()).order_by(col("date").desc())).await?;
+    let built = db.query(find(Query::table("transactions").whole(), &filters.clone().with_tombstones()).order_by(col("date").desc())).await?;
     assert_eq!(dates(&built), dates(&march));
 
     // The same statement on the other table, sent at the same time on a
@@ -4037,7 +4037,7 @@ async fn date_ranges_are_inclusive_at_both_ends_on_dates_and_on_timestamps() -> 
     assert_eq!(texts_of(&db.query(holding_history).await?, "snapshot_id"), ["hold-1", "hold-2", "hold-3"]);
     // The builder's filter form of it, for a viewer outside the group.
     let none = find(
-        Query::table("snapshots"),
+        Query::table("snapshots").whole(),
         &Filters::new(Scope::Group(home.carol)).eq("snapshot_type", "holding").since("snapshot_date", "2026-03-01").until("snapshot_date", "2026-03-31"),
     );
     assert!(db.query(none.order_by(col("snapshot_date"))).await?.is_empty());
@@ -5098,7 +5098,7 @@ async fn transfer_detection_keeps_its_other_pairs_when_one_insert_hits_a_unique_
     let first = detect_transfers(&db, home.alice, 1).await?;
     assert_eq!(first, Detection { swept: 1, suggested: 4, inserted: 3, failed: 1 });
     let pairs =
-        db.query(Query::table("transaction_pairs").filter(col("user_id").in_list(uuid_list(&group))).filter(live()).order_by(col("transaction_id_a"))).await?;
+        db.query(Query::table("transaction_pairs").whole().filter(col("user_id").in_list(uuid_list(&group))).filter(live()).order_by(col("transaction_id_a"))).await?;
     assert_eq!(texts_of(&pairs, "transaction_id_a"), ["x1", "x5", "y1"]);
     assert_eq!(texts_of(&pairs, "transaction_id_b"), ["x2", "x6", "y2"]);
     assert!(texts_of(&pairs, "status").iter().all(|status| status == "suggested"));
@@ -5118,16 +5118,16 @@ async fn transfer_detection_keeps_its_other_pairs_when_one_insert_hits_a_unique_
     // An hour later nothing is stale and everything open is paired; only
     // the pair that cannot be inserted is tried, and fails, again.
     assert_eq!(detect_transfers(&db, home.bob, 2).await?, Detection { swept: 0, suggested: 0, inserted: 0, failed: 1 });
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 5);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 5);
 
     // Without the savepoint the same failure would have cost the run:
     // the transaction is aborted, and its commit is refused.
     let tx = db.begin().await?;
     tx.insert(suggest_pair(&group, uuid(4), home.alice, "y1", "y3")).await?;
     assert_eq!(code(tx.insert(suggest_pair(&group, uuid(5), home.alice, "x3", "x4")).await), ErrorCode::UniqueViolation);
-    assert_eq!(code(tx.query(Query::table("transaction_pairs")).await), ErrorCode::TransactionAborted);
+    assert_eq!(code(tx.query(Query::table("transaction_pairs").whole()).await), ErrorCode::TransactionAborted);
     assert_eq!(code(tx.commit().await), ErrorCode::TransactionAborted);
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 5);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 5);
 
     // A savepoint is also undone by name more than once, and released
     // work stays: the second attempt's row is kept, the first and third
@@ -5151,7 +5151,7 @@ async fn transfer_detection_keeps_its_other_pairs_when_one_insert_hits_a_unique_
         }
     }
     tx.commit().await?;
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 6);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 6);
     assert!(db.get("transaction_pairs", [uuid(11)]).await?.is_some());
     Ok(())
 }
@@ -5224,7 +5224,7 @@ async fn a_pair_upsert_inserts_revives_a_tombstone_or_leaves_a_live_pair_alone()
     db.update(Update::table("transaction_pairs").key([uuid(1)]).set("is_deleted", Value::Null).set("updated", long_ago)).await?;
     db.insert(upsert_pair(uuid(5), ann, "a", "b", "confirmed")).await?;
     assert_eq!(state(uuid(1)).await?, ("suggested".to_string(), Some(false), false));
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 1);
 
     // The key is the ordered pair: the application stores the two ids in
     // its own canonical order, and the same two the other way round are
@@ -5237,13 +5237,13 @@ async fn a_pair_upsert_inserts_revives_a_tombstone_or_leaves_a_live_pair_alone()
     assert!(same_id.violates(PRIMARY));
     assert_eq!(code(db.insert(upsert_pair(uuid(7), ann, "c", "nowhere", "suggested")).await), ErrorCode::ForeignKeyViolation);
     assert_eq!(code(db.insert(upsert_pair(uuid(7), uuid(404), "c", "d", "suggested")).await), ErrorCode::ForeignKeyViolation);
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 2);
     Ok(())
 }
 
 /// The group's live pairs that name either transaction, on either side.
 fn pairs_touching(viewer: Uuid, a: &str, b: &str) -> Query {
-    Query::table("transaction_pairs").filter(col("user_id").in_list(sharing_user_ids(viewer))).filter(live()).filter(any([
+    Query::table("transaction_pairs").whole().filter(col("user_id").in_list(sharing_user_ids(viewer))).filter(live()).filter(any([
         col("transaction_id_a").eq(a),
         col("transaction_id_b").eq(a),
         col("transaction_id_a").eq(b),
@@ -5378,7 +5378,7 @@ async fn pairing_two_transactions_checks_both_exist_and_rejects_rival_suggestion
     for missing in ["p6", "p5", "p-none"] {
         assert_eq!(pair_transactions(&db, home.alice, "p1", missing, uuid(9)).await?, Err(Refused::NotFound), "{missing}");
     }
-    assert_eq!(db.query(Query::table("transaction_pairs")).await?.len(), 3);
+    assert_eq!(db.query(Query::table("transaction_pairs").whole()).await?.len(), 3);
 
     // Alice pairs p2 with p1, naming them the other way round. The pair is
     // stored in canonical order; the suggestions that named either half are
@@ -5683,7 +5683,7 @@ async fn confirming_a_recurring_upserts_on_the_merchant_and_unions_its_members()
     // A member of another live recurring: refused by the overlap probe.
     let overlapping_hulu = Recurring { id: uuid(2), merchant_key: "hulu", merchant_name: "Hulu", members: vec!["n3", "n2"], ..netflix.clone() };
     assert_eq!(create_recurring(&db, &overlapping_hulu, false).await?, Err(Refused::Collision));
-    assert_eq!(db.query(Query::table("recurrings")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("recurrings").whole()).await?.len(), 1);
 
     // The same merchant again, under a new id and another spelling. The
     // row that stands is the first; the members are both lists, in order
@@ -5730,7 +5730,7 @@ async fn confirming_a_recurring_upserts_on_the_merchant_and_unions_its_members()
     txn(&db, home.alice, "refund-1", "acc-1", -15.99, "2026-03-05").await?;
     assert_eq!(create_recurring(&db, &Recurring { id: uuid(6), is_income: true, members: vec!["refund-1"], ..netflix.clone() }, false).await?, Ok(uuid(6)));
     assert_eq!(create_recurring(&db, &Recurring { id: uuid(7), owner: home.bob, members: vec!["b1"], ..netflix.clone() }, false).await?, Ok(uuid(7)));
-    assert_eq!(db.query(Query::table("recurrings")).await?.len(), 3);
+    assert_eq!(db.query(Query::table("recurrings").whole()).await?.len(), 3);
     Ok(())
 }
 
@@ -6315,7 +6315,7 @@ async fn default_splits_are_created_once_per_eligible_transaction_with_signed_am
 
     let made = db
         .query(
-            Query::table("split_transactions")
+            Query::table("split_transactions").whole()
                 .filter(col("custom_name").eq(""))
                 .order_by(col("transaction_id"))
                 .order_by(call(Func::Abs, [col("amount")]).desc()),
@@ -6348,7 +6348,7 @@ async fn default_splits_are_created_once_per_eligible_transaction_with_signed_am
     // Each transaction's splits add up to it exactly.
     let totals = db
         .query(
-            Query::table("split_transactions")
+            Query::table("split_transactions").whole()
                 .filter(col("custom_name").eq(""))
                 .group_by([col("transaction_id")])
                 .select("transaction_id", col("transaction_id"))
@@ -6366,7 +6366,7 @@ async fn default_splits_are_created_once_per_eligible_transaction_with_signed_am
     assert_eq!(again, 0);
     // s05's only live split was Bob's; Alice's own now stand beside it.
     assert_eq!(db.query(Query::table("split_transactions").index("idx_split_transactions_transaction_id", KeyRange::eq(["s05"]))).await?.len(), 4);
-    assert_eq!(db.query(Query::table("split_transactions")).await?.len(), 18);
+    assert_eq!(db.query(Query::table("split_transactions").whole()).await?.len(), 18);
     Ok(())
 }
 
@@ -6547,10 +6547,10 @@ async fn sections_and_categories_need_a_live_parent_that_the_group_owns() -> DbR
         names.sort();
         names
     };
-    assert_eq!(names(db.query(find(Query::table("budgets"), &group)).await?), ["Home"]);
+    assert_eq!(names(db.query(find(Query::table("budgets").whole(), &group)).await?), ["Home"]);
     assert_eq!(names(db.query(find(Query::table("sections").index("idx_sections_budget_id", KeyRange::eq([budget])), &group)).await?), ["Bills", "Fun"]);
     assert_eq!(names(db.query(find(Query::table("categories").index("idx_categories_section_id", KeyRange::eq([bills])), &group)).await?), ["Power", "Rent"]);
-    assert_eq!(names(db.query(find(Query::table("categories"), &group)).await?), ["Films", "Power", "Rent"]);
+    assert_eq!(names(db.query(find(Query::table("categories").whole(), &group)).await?), ["Films", "Power", "Rent"]);
     assert!(db
         .query(find(Query::table("sections").index("idx_sections_budget_id", KeyRange::eq([budget])), &Filters::new(Scope::Group(home.carol))))
         .await?
@@ -6649,7 +6649,7 @@ async fn deleting_a_budget_soft_deletes_its_sections_and_categories_or_nothing_a
         let mut live_rows = Vec::new();
         let mut stamped = 0;
         for table in ["budgets", "sections", "categories"] {
-            let rows = db.query(Query::table(table)).await?;
+            let rows = db.query(Query::table(table).whole()).await?;
             live_rows.push(rows.iter().filter(|row| row.get::<Option<bool>>("is_deleted").unwrap() != Some(true)).count());
             stamped += rows.iter().filter(|row| row.get::<Timestamp>("updated").unwrap() > long_ago).count();
         }
@@ -6670,9 +6670,9 @@ async fn deleting_a_budget_soft_deletes_its_sections_and_categories_or_nothing_a
     // dropped is rolled back, and the next writer is let in.
     let tx = db.begin().await?;
     assert_eq!(bulk_soft_delete_by_column(&tx, "categories", "section_id", tree[0].1[0].0, Scope::Group(home.bob)).await?, 2);
-    assert_eq!(tx.query(find(Query::table("categories"), &Filters::new(Scope::Group(home.alice)))).await?.len(), 6);
+    assert_eq!(tx.query(find(Query::table("categories").whole(), &Filters::new(Scope::Group(home.alice)))).await?.len(), 6);
     // Nobody else sees the flags meanwhile.
-    assert_eq!(db.query(find(Query::table("categories"), &Filters::new(Scope::Group(home.alice)))).await?.len(), 8);
+    assert_eq!(db.query(find(Query::table("categories").whole(), &Filters::new(Scope::Group(home.alice)))).await?.len(), 8);
     drop(tx);
     assert_eq!(counts().await?, (vec![2, 4, 8], 0));
 
@@ -6747,7 +6747,7 @@ async fn snapshot_upserts_keep_one_row_per_day_and_revive_tombstones() -> DbResu
     );
     let evening = write(balance(home.alice, "acc-1", "2026-03-05T20:00:00Z", 1100.0), Some(BALANCE_SNAPSHOT_COLUMNS)).await?.one()?;
     assert_eq!((evening.get::<Decimal>("balances_current")?, evening.get::<Timestamp>("snapshot_date")?), (dec("1100"), ts("2026-03-05T20:00:00Z")));
-    assert_eq!(db.query(Query::table("snapshots")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("snapshots").whole()).await?.len(), 1);
     // The same id arriving from another user and account rewrites the
     // numbers, which are on the list, and nothing that says whose row or
     // what kind of row it is.
@@ -6762,7 +6762,7 @@ async fn snapshot_upserts_keep_one_row_per_day_and_revive_tombstones() -> DbResu
     // always says `false`.
     assert!(soft_delete(&db, "snapshots", "acc-1-20260305", Scope::Group(home.bob)).await?);
     assert!(!soft_delete(&db, "snapshots", "acc-1-20260305", Scope::Group(home.carol)).await?);
-    assert!(db.query(find(Query::table("snapshots"), &Filters::new(Scope::Group(home.alice)))).await?.is_empty());
+    assert!(db.query(find(Query::table("snapshots").whole(), &Filters::new(Scope::Group(home.alice)))).await?.is_empty());
     let revived = write(balance(home.alice, "acc-1", "2026-03-05T22:00:00Z", 1300.0), Some(BALANCE_SNAPSHOT_COLUMNS)).await?.one()?;
     assert_eq!((revived.get::<Option<bool>>("is_deleted")?, revived.get::<Decimal>("balances_current")?), (Some(false), dec("1300")));
 
@@ -6844,7 +6844,7 @@ async fn snapshot_upserts_keep_one_row_per_day_and_revive_tombstones() -> DbResu
         bulk_soft_delete(&db, "snapshots", vec!["acc-2-20260305".into(), "acc-9-20260305".into(), "sec-1-20260305".into()], Scope::Group(home.alice)).await?,
         1
     );
-    let live_ids = texts_of(&db.query(find(Query::table("snapshots"), &Filters::new(Scope::Everyone))).await?, "snapshot_id");
+    let live_ids = texts_of(&db.query(find(Query::table("snapshots").whole(), &Filters::new(Scope::Everyone))).await?, "snapshot_id");
     assert_eq!(live_ids, ["acc-9-20260305", "holding-acc-9-sec-1-20260305"]);
     assert_eq!(update_status(&update(&db, "snapshots", holding, data! {"quantity": 1}, Scope::Group(home.alice), vec![]).await?), 304);
     Ok(())
@@ -6906,7 +6906,7 @@ async fn the_latest_snapshot_is_read_per_account_and_per_security() -> DbResult<
     // is read from its far end and the first live row taken. An account
     // without a snapshot still has its row.
     let latest = Query::table("accounts")
-        .alias("a")
+        .alias("a").whole()
         .filter(col("a.user_id").in_list(sharing_user_ids(home.alice)))
         .filter(live_in("a"))
         .left_join(
@@ -7030,7 +7030,7 @@ async fn the_latest_snapshot_is_read_per_account_and_per_security() -> DbResult<
     );
     // The builder could not say "mine or nobody's", hence three reads.
     // As an expression it is one condition.
-    let mine_or_global = Query::table("snapshots").filter(col("user_id").in_list(sharing_user_ids(home.alice)).or(col("user_id").is_null())).filter(live());
+    let mine_or_global = Query::table("snapshots").whole().filter(col("user_id").in_list(sharing_user_ids(home.alice)).or(col("user_id").is_null())).filter(live());
     assert_eq!(db.query(mine_or_global).await?.len(), 4 + 5 + 3);
     // The price stream can also page through `(snapshot_type,
     // snapshot_id)`, which skips the other kinds instead of filtering.
@@ -7096,7 +7096,7 @@ async fn securities_behind_a_groups_holdings_are_distinct_whole_rows() -> DbResu
     // whole rows. Deleted holdings count on purpose: their history still
     // needs the security.
     let held_by = |viewer: Uuid| {
-        Query::table("securities").alias("s").join(
+        Query::table("securities").alias("s").whole().join(
             Query::table("holdings")
                 .alias("h")
                 .index("idx_holdings_security_id", KeyRange::eq([col("s.security_id")]))
@@ -7139,17 +7139,17 @@ async fn securities_behind_a_groups_holdings_are_distinct_whole_rows() -> DbResu
     assert_eq!(find_one(&db, by_ticker("VTI"), &Filters::new(Scope::Everyone)).await?.expect("the row just written").get::<String>("security_id")?, "sec-1");
     // The builder's form: any of the filters, sorted by the caller.
     let searched =
-        db.query(find(Query::table("securities"), &Filters::new(Scope::Everyone).eq("ticker_symbol", "VTI")).order_by(col("updated").desc())).await?;
+        db.query(find(Query::table("securities").whole(), &Filters::new(Scope::Everyone).eq("ticker_symbol", "VTI")).order_by(col("updated").desc())).await?;
     assert_eq!(texts_of(&searched, "security_id"), ["sec-1", "sec-5"]);
-    assert_eq!(db.query(find(Query::table("securities"), &Filters::new(Scope::Everyone)).order_by(col("updated").desc())).await?.len(), 5);
+    assert_eq!(db.query(find(Query::table("securities").whole(), &Filters::new(Scope::Everyone)).order_by(col("updated").desc())).await?.len(), 5);
 
     // The group's live holdings, all or of some accounts.
     let group = Filters::new(Scope::Group(home.alice));
-    assert_eq!(texts_of(&db.query(find(Query::table("holdings"), &group)).await?, "holding_id"), ["h1", "h2", "h4"]);
+    assert_eq!(texts_of(&db.query(find(Query::table("holdings").whole(), &group)).await?, "holding_id"), ["h1", "h2", "h4"]);
     let of_accounts = Query::table("holdings").index_ranges("idx_holdings_account_id", ["acc-a2", "acc-b", "acc-c"].map(|account| KeyRange::eq([account])));
     assert_eq!(texts_of(&db.query(find(of_accounts, &group)).await?, "holding_id"), ["h2", "h4"]);
     assert_eq!(
-        texts_of(&db.query(find(Query::table("holdings"), &group.clone().any_of("account_id", ["acc-a2", "acc-b", "acc-c"]))).await?, "holding_id"),
+        texts_of(&db.query(find(Query::table("holdings").whole(), &group.clone().any_of("account_id", ["acc-a2", "acc-b", "acc-c"]))).await?, "holding_id"),
         ["h2", "h4"]
     );
     // Every security anyone still holds, for the price refresh.
@@ -7261,8 +7261,8 @@ async fn a_plan_statement_import_lands_whole_or_not_at_all() -> DbResult<()> {
         stored(&db, "accounts", "acc-401k").await?.get::<Json>("plan_fund_mappings")?.to_string(),
         r#"{"Bond":{"restated":false,"security_id":"sec-2"},"Target 2050":{"restated":false,"security_id":"sec-1"}}"#
     );
-    assert!(db.query(find(Query::table("snapshots"), &Filters::new(Scope::Owner(home.alice)))).await?.is_empty());
-    let sum = db.query_one(Query::table("investment_transactions").select("total", sum(col("amount"))).select("units", sum(col("quantity")))).await?;
+    assert!(db.query(find(Query::table("snapshots").whole(), &Filters::new(Scope::Owner(home.alice)))).await?.is_empty());
+    let sum = db.query_one(Query::table("investment_transactions").whole().select("total", sum(col("amount"))).select("units", sum(col("quantity")))).await?;
     assert_eq!((sum.get::<Decimal>("total")?.to_string(), sum.get::<Decimal>("units")?.to_string()), ("28382.00".to_string(), "283.948800".to_string()));
 
     // The same statement again, with another amount on every line and
@@ -7354,7 +7354,7 @@ async fn rejections_are_recorded_under_the_transactions_owner_and_move_with_it()
     db.update(Update::table("rejected_categories").key([val("pending-1"), val(food)]).set("rejected_at", long_ago)).await?;
     let again = reject(home.alice, "pending-1", food).await?.one()?;
     assert!(again.get::<Timestamp>("rejected_at")? > long_ago);
-    assert_eq!(db.query(Query::table("rejected_categories")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("rejected_categories").whole()).await?.len(), 1);
 
     // No row comes back, and none is written, for a transaction outside
     // the group or one that does not exist: nothing was selected.
@@ -7561,13 +7561,13 @@ async fn deleting_an_item_soft_deletes_everything_under_its_accounts() -> DbResu
                 ("snapshots", "holding_account_id"),
                 ("holdings", "account_id"),
             ] {
-                live_rows.push(db.query(find(Query::table(table), &Filters::new(Scope::Everyone).eq(column, account))).await?.len());
+                live_rows.push(db.query(find(Query::table(table).whole(), &Filters::new(Scope::Everyone).eq(column, account))).await?.len());
             }
             Ok::<_, DbError>(live_rows)
         }
     };
     let live_pairs =
-        || async { Ok::<_, DbError>(column::<Uuid>(&db.query(find(Query::table("transaction_pairs"), &Filters::new(Scope::Everyone))).await?, "pair_id")) };
+        || async { Ok::<_, DbError>(column::<Uuid>(&db.query(find(Query::table("transaction_pairs").whole(), &Filters::new(Scope::Everyone))).await?, "pair_id")) };
     assert_eq!(live_under("acc-1").await?, [1, 1, 1, 1, 1, 1, 1]);
 
     // Someone outside the group deletes nothing at all.
@@ -7647,7 +7647,7 @@ async fn a_swallowed_statement_error_aborts_the_transaction_and_nothing_is_store
     assert_eq!(statuses, [200, 500, 500, 500]);
     // So is the write that advances the item's fetch window, and a read.
     assert_eq!(upsert_status(&tx, "items", data! {"item_id": "item-1", "user_id": ann, "cursor": "window-2"}).await, 500);
-    assert_eq!(code(tx.query(Query::table("transactions")).await), ErrorCode::TransactionAborted);
+    assert_eq!(code(tx.query(Query::table("transactions").whole()).await), ErrorCode::TransactionAborted);
     assert_eq!(code(tx.savepoint("too-late").await), ErrorCode::TransactionAborted);
     // Postgres answers the `COMMIT` with a silent rollback. Here the commit
     // says what happened; either way nothing was written, not even the row
@@ -7729,11 +7729,11 @@ async fn hard_deletes_cascade_from_transactions_categories_and_users_and_are_ref
     // rejections go with it. The count is of the transaction alone.
     let deleted = db.delete(Delete::from("transactions").key(["t-1"]).returning(["transaction_id", "amount"])).await?;
     assert_eq!((deleted.affected(), deleted.one()?.get::<Decimal>("amount")?), (1, dec("10")));
-    assert_eq!(column::<Uuid>(&db.query(Query::table("transaction_pairs")).await?, "pair_id"), [uuid(2)]);
-    assert_eq!(texts_of(&db.query(Query::table("rejected_categories")).await?, "transaction_id"), ["t-2", "t-3"]);
+    assert_eq!(column::<Uuid>(&db.query(Query::table("transaction_pairs").whole()).await?, "pair_id"), [uuid(2)]);
+    assert_eq!(texts_of(&db.query(Query::table("rejected_categories").whole()).await?, "transaction_id"), ["t-2", "t-3"]);
     // `CASCADE` from a category: the rejections that name it.
     assert!(hard_delete(&db, "categories", category).await?);
-    assert_eq!(texts_of(&db.query(Query::table("rejected_categories")).await?, "transaction_id"), ["t-3"]);
+    assert_eq!(texts_of(&db.query(Query::table("rejected_categories").whole()).await?, "transaction_id"), ["t-3"]);
 
     // `CASCADE` from a user reaches their keys, membership, invitations
     // and rejections; a user who owns nothing else can be deleted.
@@ -7747,12 +7747,12 @@ async fn hard_deletes_cascade_from_transactions_categories_and_users_and_are_ref
     invite_email(&db, home.alice, "dave@example.com", ts("2030-01-01T00:00:00Z")).await?;
     db.insert(Insert::into("rejected_categories").set("transaction_id", "t-2").set("user_id", dave).set("category_id", other)).await?;
     assert!(hard_delete(&db, "users", dave).await?);
-    assert!(db.query(Query::table("api_keys")).await?.is_empty());
+    assert!(db.query(Query::table("api_keys").whole()).await?.is_empty());
     assert!(db.get("sharing_members", [dave]).await?.is_none());
-    assert_eq!(db.query(Query::table("sharing_invitations")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("sharing_invitations").whole()).await?.len(), 1);
     // An invitation to an address is not tied to whoever holds it.
-    assert_eq!(texts_of(&db.query(Query::table("sharing_email_invitations")).await?, "invitee_email"), ["dave@example.com"]);
-    assert_eq!(texts_of(&db.query(Query::table("rejected_categories")).await?, "transaction_id"), ["t-3"]);
+    assert_eq!(texts_of(&db.query(Query::table("sharing_email_invitations").whole()).await?, "invitee_email"), ["dave@example.com"]);
+    assert_eq!(texts_of(&db.query(Query::table("rejected_categories").whole()).await?, "transaction_id"), ["t-3"]);
 
     // What only looks like a reference is not one: a transaction on an
     // account that does not exist, a label naming a deleted category, a

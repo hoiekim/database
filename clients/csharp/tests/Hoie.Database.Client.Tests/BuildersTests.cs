@@ -2,7 +2,7 @@
 //
 // Each request here is written with this client's builders the way
 // protocol/tests/vectors.rs writes it with the Rust ones, and must come
-// out as the same bytes: so Query.Table(..).Filter(..).Filter(..),
+// out as the same bytes: so Query.Table(..).Planned().Filter(..).Filter(..),
 // KeyRange.Within, Returning and the rest mean the same in both.
 
 using System;
@@ -47,7 +47,7 @@ public class BuildersTests
             .Select("n", Count().Distinct())
             .Select("score", When(Col("x").Gt(1), Col("x").Mul(2).Add(1), Null).Cast(ColumnType.Float))
             .Select("j", Col("doc").JsonText(["a", 0]))
-            .Select("s", Scalar(Query.Table("t").Select("m", Max(Col("v")))))
+            .Select("s", Scalar(Query.Table("t").Planned().Select("m", Max(Col("v")))))
             .Distinct()
             .WithTotal();
 
@@ -98,7 +98,7 @@ public class BuildersTests
     [Fact]
     public void Queries()
     {
-        SameQuery("table", Query.Table("mails"));
+        SameQuery("table", Query.Table("mails").Planned());
         SameQuery("key", Query.Table("mails").Key([7]));
         SameQuery("keys", Query.Table("mails").Keys([[1, "a"], [2, "b"]]));
         SameQuery("range", Query.Table("mails").Range(KeyRange.Of(Bound.Excluded([10]), Bound.Unbounded)).Limit(50));
@@ -110,7 +110,7 @@ public class BuildersTests
                 [KeyRange.Eq([1]), KeyRange.Is([null]), KeyRange.All(), KeyRange.Of(Bound.Included([1, 2]), Bound.Excluded([3])).Nulls()]));
         SameQuery("sample", SampleQuery());
         SameQuery("row", Query.Row().Select("taken", Exists(Query.Table("t").Key([1]))).Select("at", Now()));
-        SameQuery("columns", Query.Table("mails").Alias("m").Columns(["m.subject", "date"]));
+        SameQuery("columns", Query.Table("mails").Alias("m").Planned().Columns(["m.subject", "date"]));
         SameQuery("ancestors", Query.Table("pages").Ancestors([[9]], "parent_id"));
         SameQuery(
             "descendants",
@@ -123,7 +123,7 @@ public class BuildersTests
         SameQuery("search", Query.Table("mails").Search("mails_search", [1], "hello world").MatchPrefix().OrderBy(Rank().Desc()));
         SameQuery(
             "order",
-            Query.Table("t").OrderBy(Col("a")).OrderBy(Col("b").Desc()).OrderBy(Col("c").Asc().NullsFirst()).OrderBy(Col("d").Desc().NullsLast()));
+            Query.Table("t").Planned().OrderBy(Col("a")).OrderBy(Col("b").Desc()).OrderBy(Col("c").Asc().NullsFirst()).OrderBy(Col("d").Desc().NullsLast()));
     }
 
     [Fact]
@@ -131,7 +131,7 @@ public class BuildersTests
     {
         SameQuery(
             "every_expression",
-            Query.Table("t")
+            Query.Table("t").Planned()
                 .Select("value", Val("x"))
                 .Select("column", Col("a"))
                 .Select("qualified", Col("t.a"))
@@ -145,7 +145,7 @@ public class BuildersTests
                 .Select("is_null", Col("a").IsNull())
                 .Select("is_not_null", Col("a").IsNotNull())
                 .Select("in", Col("a").InList(new[] { "x", "y" }))
-                .Select("not_in", Col("a").NotInList(ListOf(Query.Table("u").Columns(["a"]))))
+                .Select("not_in", Col("a").NotInList(ListOf(Query.Table("u").Planned().Columns(["a"]))))
                 .Select("like", Col("a").Like("a\\%%"))
                 .Select("not_like", Col("a").NotLike("_"))
                 .Select("ilike", Col("a").Ilike("%A%"))
@@ -172,7 +172,7 @@ public class BuildersTests
             every = every.Select(Describe.Snake(func.ToString()), Call(func, [Col("a")]));
         }
         SameQuery("every_function", every);
-        every = Query.Table("t");
+        every = Query.Table("t").Planned();
         ExprNode a = Col("a").Node;
         foreach (CmpOp op in Enum.GetValues<CmpOp>())
         {
@@ -197,7 +197,7 @@ public class BuildersTests
         Assert.Equal(new ExprNode.Constant(86_400_000_000L), Days(1).Node);
         Assert.Equal("50\\%\\_\\\\", LikeEscape("50%_\\"));
         // A builder or a statement is not a value.
-        Assert.Throws<ArgumentException>(() => Col("a").Eq(Query.Table("t")));
+        Assert.Throws<ArgumentException>(() => Col("a").Eq(Query.Table("t").Planned()));
         Assert.Throws<ArgumentException>(() => Val(Col("a")));
         Assert.Throws<ArgumentException>(() => Query.Table("t").Key([KeyRange.All()]));
         // A path is a list of steps. A bare string would be a list of its
@@ -225,14 +225,14 @@ public class BuildersTests
         Encode(walk.MaxDepth(uint.MaxValue));
         Assert.Throws<ArgumentOutOfRangeException>(() => ColumnType.DecimalOf(300, 2));
         Assert.Throws<ArgumentOutOfRangeException>(() => ColumnType.DecimalOf(15, -1));
-        Assert.Throws<ArgumentOutOfRangeException>(() => Query.Table("t").Limit(-1));
-        Assert.Throws<ArgumentOutOfRangeException>(() => Query.Table("t").Offset(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Query.Table("t").Planned().Limit(-1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Query.Table("t").Planned().Offset(-1));
         // The same for values handed over as plain data, in a node built by hand.
-        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Filter(new Expr(new ExprNode.Constant(ulong.MaxValue)))));
-        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Filter(new Expr(new ExprNode.Constant(System.Numerics.BigInteger.Pow(2, 63))))));
+        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Planned().Filter(new Expr(new ExprNode.Constant(ulong.MaxValue)))));
+        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Planned().Filter(new Expr(new ExprNode.Constant(System.Numerics.BigInteger.Pow(2, 63))))));
         Assert.ThrowsAny<ArgumentException>(() => new DbDecimal(Int128.MinValue, 0));
         Assert.ThrowsAny<ArgumentException>(() => new DbDecimal(1, 31));
-        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Filter(new Expr(new ExprNode.Call((Func)999, [])))));
+        Assert.ThrowsAny<ArgumentException>(() => Encode(Query.Table("t").Planned().Filter(new Expr(new ExprNode.Call((Func)999, [])))));
     }
 
     [Fact]
@@ -252,7 +252,7 @@ public class BuildersTests
                     .Returning(["a"])
                     .ReturningExpr("old_b", Old("b")).Spec));
         Same("insert.set", new Request.Insert(Insert.Into("users").Set("username", "ann").Set("age", 30).Returning(["id", "created"]).Spec));
-        Same("insert.from_query", new Request.Insert(Insert.Into("t").Columns(["a"]).FromQuery(Query.Table("s").Columns(["a"])).OnConflictDoNothing().Spec));
+        Same("insert.from_query", new Request.Insert(Insert.Into("t").Columns(["a"]).FromQuery(Query.Table("s").Planned().Columns(["a"])).OnConflictDoNothing().Spec));
         Same("insert.do_nothing_on", new Request.Insert(Insert.Into("t").Set("a", 1).OnConflictDoNothingOn("t_a").ReturningAll().Spec));
         Same("insert.empty", new Request.Insert(Insert.Into("t").Spec));
         Same("update.rows", new Request.Update(Update.Rows(SampleQuery()).Set("hits", Col("hits").Add(1)).Returning(["hits"]).ReturningExpr("was", Old("hits")).Spec));
@@ -267,7 +267,7 @@ public class BuildersTests
     [Fact]
     public void ABuilderIsNotChangedByWhatIsBuiltFromIt()
     {
-        var b = Query.Table("t").Filter(Col("a").Eq(1));
+        var b = Query.Table("t").Planned().Filter(Col("a").Eq(1));
         var narrowed = b.Filter(Col("b").Eq(2)).Limit(1);
         Assert.Null(b.Spec.Limit);
         Assert.IsType<ExprNode.Cmp>(b.Spec.Filter);

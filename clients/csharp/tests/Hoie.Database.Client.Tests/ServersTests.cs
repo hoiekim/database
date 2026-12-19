@@ -26,7 +26,7 @@ public sealed class ServersTests
     private static TableDef Events() =>
         new TableDef("events").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("body", ColumnType.Text).Default("")).PrimaryKey(["id"]);
 
-    private static async Task<long[]> IdsAsync(Db db) => (await db.QueryAsync(Query.Table("events"))).Column("id").Cast<long>().ToArray();
+    private static async Task<long[]> IdsAsync(Db db) => (await db.QueryAsync(Query.Table("events").Planned())).Column("id").Cast<long>().ToArray();
 
     /// <summary>Starts the servers, runs <paramref name="test"/> on them, and stops them whatever happens.</summary>
     private static async Task WithServersAsync(IEnumerable<Func<string, Task<Server>>> starts, Func<Server[], Task> test)
@@ -75,7 +75,7 @@ public sealed class ServersTests
             }
             await admin.Admin.CheckpointAsync();
             Timestamp beforeDelete = await db.NowAsync();
-            await db.DeleteAsync(Delete.From("orders").Filter(Col("id").Ge(5)));
+            await db.DeleteAsync(Delete.From("orders").Planned().Filter(Col("id").Ge(5)));
             await admin.Admin.CheckpointAsync();
             string based = await admin.Admin.BaseAsync(["shop"]);
             Assert.Contains("shop", based, StringComparison.Ordinal);
@@ -108,15 +108,15 @@ public sealed class ServersTests
             foreach ((string name, int rows) in new[] { ("latest", 5), ("then", 10), ("position", 10) })
             {
                 await using DbClient copy = await DbClient.ConnectAsync(server.Config(name));
-                Assert.Equal(rows, (await copy.QueryAsync(Query.Table("orders"))).Count);
+                Assert.Equal(rows, (await copy.QueryAsync(Query.Table("orders").Planned())).Count);
             }
 
             // Restored over itself: connections to the old one are told, and
             // a new one, with the password the database had, finds the ten rows.
             await admin.Admin.RecoverAsync("shop", before, "shop", true, "");
-            await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("orders")));
+            await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("orders").Planned()));
             await using DbClient again = await DbClient.ConnectAsync(server.Config("shop"));
-            Assert.Equal(10, (await again.QueryAsync(Query.Table("orders"))).Count);
+            Assert.Equal(10, (await again.QueryAsync(Query.Table("orders").Planned())).Count);
             db.Close();
 
             // A server without an archive says so.
@@ -220,18 +220,18 @@ public sealed class ServersTests
             await destination.Admin.CheckAsync();
 
             // The client that was connected is told so, once.
-            await CodeAsync(ErrorCode.Unavailable, () => shop.QueryAsync(Query.Table("orders")));
-            await CodeAsync(ErrorCode.AccessDenied, () => shop.QueryAsync(Query.Table("orders")));
+            await CodeAsync(ErrorCode.Unavailable, () => shop.QueryAsync(Query.Table("orders").Planned()));
+            await CodeAsync(ErrorCode.AccessDenied, () => shop.QueryAsync(Query.Table("orders").Planned()));
             shop.Close();
             await using DbClient moved = await DbClient.ConnectAsync(to.Config("shop"));
-            Assert.Equal(["tea", "milk"], (await moved.QueryAsync(Query.Table("orders"))).Column("item"));
+            Assert.Equal(["tea", "milk"], (await moved.QueryAsync(Query.Table("orders").Planned())).Column("item"));
             Assert.Equal(["milk"], (await moved.QueryAsync(Query.Table("orders").Index("orders_item", KeyRange.Eq(["milk"])))).Column("item"));
-            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events").Planned())).Count);
             // The counter goes on from where it was, past the row that was deleted.
             Assert.Equal(4L, (await moved.InsertAsync(Insert.Into("orders").Set("item", "jam").Returning(["id"]))).One()["id"]);
             // The role came too, with its password and its rights.
             await using DbClient reporting = await DbClient.ConnectAsync(to.Config("shop", "role-password") with { Role = "reporting" });
-            Assert.Equal(3, (await reporting.QueryAsync(Query.Table("orders"))).Count);
+            Assert.Equal(3, (await reporting.QueryAsync(Query.Table("orders").Planned())).Count);
             await CodeAsync(ErrorCode.AccessDenied, () => reporting.InsertAsync(Insert.Into("orders").Set("item", "x")));
             // What was not moved is where it was, untouched.
             Assert.Equal(new long[] { 7L }, await IdsAsync(stays));
@@ -249,7 +249,7 @@ public sealed class ServersTests
             // Both are as they were, and the source takes writes.
             await again.InsertAsync(Insert.Into("events").Set("id", 2));
             Assert.Equal(new long[] { 2L }, await IdsAsync(again));
-            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events").Planned())).Count);
             Assert.Equal(["shop", "stays"], (await source.Admin.ListDatabasesAsync()).Order());
             again.Close();
             stays.Close();
@@ -420,7 +420,7 @@ public sealed class ServersTests
             Assert.Empty(await source.Admin.ListDatabasesAsync());
             Assert.Equal(["shop"], await destination.Admin.ListDatabasesAsync());
             await using DbClient moved = await DbClient.ConnectAsync(to.Config("shop"));
-            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1000, (await moved.QueryAsync(Query.Table("events").Planned())).Count);
         });
     }
 
@@ -498,7 +498,7 @@ public sealed class ServersTests
             // The source has it whole, and takes writes again.
             await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
             await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
-            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events").Planned())).Count);
         });
     }
 
@@ -533,7 +533,7 @@ public sealed class ServersTests
             Assert.Empty(await destination.Admin.ListDatabasesAsync());
             await using DbClient shop = await DbClient.ConnectAsync(from.Config("shop"));
             await shop.InsertAsync(Insert.Into("events").Set("id", 5000));
-            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1001, (await shop.QueryAsync(Query.Table("events").Planned())).Count);
         });
     }
 
@@ -577,7 +577,7 @@ public sealed class ServersTests
             await using DbClient direct = await to.AdminAsync();
             Assert.Equal(["shop"], await direct.Admin.ListDatabasesAsync());
             await using DbClient copy = await DbClient.ConnectAsync(to.Config("shop"));
-            Assert.Equal(1000, (await copy.QueryAsync(Query.Table("events"))).Count);
+            Assert.Equal(1000, (await copy.QueryAsync(Query.Table("events").Planned())).Count);
         });
     }
 
@@ -902,7 +902,7 @@ public sealed class ServersTests
                 // Let go by hand, and asked for by hand on the other server.
                 await CodeAsync(ErrorCode.NotFound, () => b.Admin.DetachAsync("shop"));
                 await a.Admin.DetachAsync("shop");
-                await CodeAsync(ErrorCode.Connection, () => onA.QueryAsync(Query.Table("events")));
+                await CodeAsync(ErrorCode.Connection, () => onA.QueryAsync(Query.Table("events").Planned()));
                 onA.Close();
                 await b.Admin.AttachAsync("shop");
                 await b.Admin.AttachAsync("shop");

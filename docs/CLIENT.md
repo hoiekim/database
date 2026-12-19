@@ -264,16 +264,20 @@ db.create_table_if_not_exists(
 
 ## Reading
 
-A query names one way into the table and reads rows in that order:
+A query names one way into the table and reads rows in that order.
+`Query::table`, `Update::table` and `Delete::from` return a
+`TableQuery`, `TableUpdate` or `TableDelete` that cannot be filtered,
+assigned or executed until a way in is chosen — turning a forgotten
+index into a compile-time error in every typed client:
 
 ```rust
-Query::table("mails")                                   // no way in named: the server chooses (below)
-Query::table("mails").whole()                           // every row, by primary key
 Query::table("mails").key([mail_id])                    // one row by primary key
 Query::table("mails").keys(ids.iter().map(|id| [*id]))  // several, in the order given
 Query::table("mails").range(KeyRange::new(Bound::excluded([cursor]), Bound::Unbounded))
 Query::table("mails").index("mails_user_date", KeyRange::eq([user_id]))
 Query::table("mails").index("mails_user_date", KeyRange::eq([user_id])).reverse()
+Query::table("mails").whole()                           // explicit full-table scan, by primary key
+Query::table("mails").planned()                         // leave the way in to the server (below)
 ```
 
 A `KeyRange` is two bounds, each a prefix of the key. On an index over
@@ -301,8 +305,8 @@ an index reads that index however the filter could have been served
 better. A text in a range bound or compared with a uuid, timestamp,
 date or decimal is read as one, as in SQL.
 
-**A query that names no way in has one chosen for it**, each time it
-runs. `Query::table("users").filter(col("email").eq(x))` reads the
+**A query marked `.planned()` has a way in chosen for it**, each time it
+runs. `Query::table("users").planned().filter(col("email").eq(x))` reads the
 index on `email` if there is one, and the whole table if not. The
 choice never changes what the query answers: the same rows, in the same
 order, or the same error, as reading every row and filtering (R-Q23).
@@ -340,7 +344,7 @@ table's definition:
   key whose parts after the equalities are the sort columns, in the
   key's directions (or all reversed), is read in its own order and the
   read stops when the page is full (R-Q24):
-  `Query::table("mails").filter(col("user_id").eq(u)).order_by(col("date").desc()).limit(50)`
+  `Query::table("mails").planned().filter(col("user_id").eq(u)).order_by(col("date").desc()).limit(50)`
   reads 50 rows through an index on `(user_id, date desc, mail_id)`.
   Rows that tie on the sort keys must come as the sort would leave
   them, in primary key order, so the index's remaining parts must lead
@@ -348,7 +352,7 @@ table's definition:
   could fail. A key that binds fewer parts by equality than another is
   not read for its order.
 - The inner side of a `join` and a subquery are queries of their own,
-  chosen for each time they run: `join(Query::table("users").filter(col("users.id").eq(col("s.user_id"))))`
+  chosen for each time they run: `join(Query::table("users").planned().filter(col("users.id").eq(col("s.user_id"))))`
   is a lookup by primary key per row.
 - `Update` and `Delete` find their rows the same way, by range; what
   they change is the same (R-W14).
@@ -356,8 +360,35 @@ table's definition:
 `whole()` is the whole table on purpose: it is never chosen for. A
 server started with `DATABASE_PLAN=off` chooses for nobody. When the
 rules do not give the way wanted, name it: a named way in is the
-contract, and the choice is a default for queries nobody tuned.
-`docs/DESIGN.md`, "Choosing a way in", says why each rule is safe.
+contract, and `.planned()` is an explicit opt-in for queries nobody
+tuned. `docs/DESIGN.md`, "Choosing a way in", says why each rule is
+safe.
+
+### Preventing accidental full-table scans
+
+Because `Query::table`, `Update::table` and `Delete::from` require an
+access method before a statement compiles, a missing index cannot slip
+through silently. Three explicit escape hatches remain — `.whole()`,
+`.planned()`, and unbounded ranges (`KeyRange::all()` or an empty
+prefix) — and applications that grow large tables should add a code
+review rule when first adopting a client:
+
+- **Forbid `.whole()`, `.planned()`, and unbounded `KeyRange::all()` on
+  unbounded/large tables** (such as messages, transactions, documents,
+  or events). Every query on those tables must name a primary key, a
+  bounded index range, a full-text search, or a tree walk.
+- **Use a summary index** (`IndexDef::summary(...)`) for counts, sums,
+  or min/max aggregates instead of scanning a table or an entire user's
+  partition on every request.
+- **Require justification for `.whole()` on small tables** (such as
+  users, domains, or configuration tables), and prefer a thin runtime
+  statement guard in the application's database wrapper if a specific
+  table must never be scanned whole even by opt-in.
+
+When adding a `hoie-database` client to a new application, copy this
+rule into the repository's reviewer instructions (e.g.
+`docs/agents/<app>-reviewer.md` or `CONTRIBUTING.md`) in the same commit
+so both humans and automated reviewers enforce it from day one.
 
 The steps, in order: the range's rows; `join`s; `each`; `filter`;
 grouping and `having`; `order_by`; `offset` and `limit`; `select`.

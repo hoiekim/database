@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from typing import Any, Iterable, Sequence, Tuple, Union
+from typing import Any, Iterable, Optional, Sequence, Tuple, Union
 
 from . import ast
 from .ast import AggFunc, ArithOp, CmpOp, Func, OnDelete, SubqueryKind, TextConfig, Type
@@ -61,7 +61,7 @@ def node(value: Any) -> ast.ExprNode:
         return value.node
     if isinstance(value, _NODES):
         return value
-    if isinstance(value, (Query, Order, KeyRange, Insert, Update, Delete)):
+    if isinstance(value, (Query, TableQuery, TableUpdate, TableDelete, Order, KeyRange, Insert, Update, Delete)):
         raise TypeError(f"a {type(value).__name__} is not a value; wrap a query in scalar(), exists() or list_of()")
     return ast.Lit(value)
 
@@ -625,14 +625,85 @@ def _select_columns(names: Iterable[str], short: bool) -> Tuple[ast.Select, ...]
 _ALL_COLUMNS = (ast.Select(ALL, ast.Column(None, ALL)),)
 
 
+class TableQuery:
+    """A table named by ``Query.table`` before a way in is chosen.
+
+    Cannot be filtered or executed until an access method is selected
+    (``key``, ``keys``, ``range``, ``index``, ``index_ranges``,
+    ``ancestors``, ``descendants``, ``search``, ``whole``, or
+    ``planned``), preventing accidental unindexed full-table scans."""
+
+    __slots__ = ("_table", "_alias")
+
+    def __init__(self, table: str, alias: Optional[str] = None) -> None:
+        self._table = table
+        self._alias = alias
+
+    def __repr__(self) -> str:
+        if self._alias is None:
+            return f"TableQuery({self._table!r})"
+        return f"TableQuery({self._table!r}, alias={self._alias!r})"
+
+    def alias(self, alias: str) -> "TableQuery":
+        return TableQuery(self._table, alias)
+
+    def _with_access(self, access: ast.Access) -> "Query":
+        return Query(ast.QuerySpec(self._table, alias=self._alias, access=access))
+
+    def key(self, key: Iterable[Any]) -> "Query":
+        """The row with this primary key."""
+        return self._with_access(ast.Primary((KeyRange.eq(key).spec,)))
+
+    def keys(self, keys: Iterable[Iterable[Any]]) -> "Query":
+        """The rows with these primary keys, in the order given."""
+        return self._with_access(ast.Primary(tuple(KeyRange.eq(k).spec for k in keys)))
+
+    def range(self, key_range: Any) -> "Query":
+        """Rows whose primary key is in the range."""
+        return self._with_access(ast.Primary((_range(key_range),)))
+
+    def index(self, index: str, key_range: Any) -> "Query":
+        """Rows through an index, in its order."""
+        return self._with_access(ast.Index(index, (_range(key_range),)))
+
+    def index_ranges(self, index: str, ranges: Iterable[Any]) -> "Query":
+        """Rows through an index, one range after another: ``IN`` over a key."""
+        return self._with_access(ast.Index(index, tuple(_range(r) for r in ranges)))
+
+    def ancestors(self, start: Iterable[Iterable[Any]], parent: str) -> "Query":
+        """The rows above the start rows: each one's parent, grandparent,
+        and so on. ``parent`` is the column holding the parent's primary key."""
+        return self._with_access(ast.Walk(tuple(_nodes(k) for k in start), parent, ast.Direction.UP))
+
+    def descendants(self, start: Iterable[Iterable[Any]], parent: str, index: str) -> "Query":
+        """The rows below the start rows. ``index`` is an index whose
+        first key is the ``parent`` column."""
+        return self._with_access(ast.Walk(tuple(_nodes(k) for k in start), parent, ast.Direction.DOWN, index))
+
+    def search(self, index: str, prefix: Iterable[Any], query: Any) -> "Query":
+        """Rows whose indexed text holds every word of ``query``."""
+        return self._with_access(ast.Search(index, _nodes(prefix), node(query)))
+
+    def whole(self) -> "Query":
+        """Every row, read from the table itself in primary key order,
+        whatever the filter: the server chooses no other way in. For a
+        query meant to read the whole table, and for comparing a chosen
+        way with it."""
+        return self._with_access(ast.Whole())
+
+    def planned(self) -> "Query":
+        """Leaves the way in to the server, which reads a range of the
+        primary key or of an index where the filter proves the answer is
+        the same, and otherwise scans the whole table."""
+        return self._with_access(ast.Primary((KeyRange.all().spec,)))
+
+
 class Query:
     """A read as the client states it. A query names its way in (the
     primary key, one index, a tree walk or a full-text search) and the
     range of keys to read; the server reads those rows in key order and
     applies the rest in a fixed sequence: joins, ``each``, filter,
-    grouping, sort, offset and limit, select. A query that names no way
-    in (``Query.table`` as it stands) is given a range by the server
-    where its filter is one, and answers the same either way."""
+    grouping, sort, offset and limit, select."""
 
     __slots__ = ("spec",)
 
@@ -646,14 +717,17 @@ class Query:
         return Query(replace(self.spec, **changes))
 
     @staticmethod
-    def table(name: str) -> "Query":
-        """Every row of a table, in primary key order, until narrowed."""
-        return Query(ast.QuerySpec(name))
+    def table(name: str) -> "TableQuery":
+        """Starts a query against ``name``. Choose a way in (``key``,
+        ``keys``, ``range``, ``index``, ``index_ranges``, ``ancestors``,
+        ``descendants``, ``search``, ``whole``, or ``planned``) to obtain
+        a ``Query``."""
+        return TableQuery(name)
 
     @staticmethod
     def row() -> "Query":
         """One row of no table, to compute what needs none."""
-        return Query.table("")
+        return Query(ast.QuerySpec(""))
 
     def alias(self, alias: str) -> "Query":
         return self._with(alias=alias)
@@ -868,6 +942,52 @@ class Insert:
         return self._with(returning=_ALL_COLUMNS)
 
 
+class TableUpdate:
+    """A table named by ``Update.table`` before a way in is chosen.
+
+    Cannot be assigned or executed until an access method is selected
+    (``key``, ``keys``, ``range``, ``index``, ``index_ranges``, ``whole``,
+    or ``planned``)."""
+
+    __slots__ = ("_table", "_alias")
+
+    def __init__(self, table: str, alias: Optional[str] = None) -> None:
+        self._table = table
+        self._alias = alias
+
+    def __repr__(self) -> str:
+        if self._alias is None:
+            return f"TableUpdate({self._table!r})"
+        return f"TableUpdate({self._table!r}, alias={self._alias!r})"
+
+    def alias(self, alias: str) -> "TableUpdate":
+        return TableUpdate(self._table, alias)
+
+    def _table_query(self) -> TableQuery:
+        return TableQuery(self._table, self._alias)
+
+    def key(self, key: Iterable[Any]) -> "Update":
+        return Update.rows(self._table_query().key(key))
+
+    def keys(self, keys: Iterable[Iterable[Any]]) -> "Update":
+        return Update.rows(self._table_query().keys(keys))
+
+    def range(self, key_range: Any) -> "Update":
+        return Update.rows(self._table_query().range(key_range))
+
+    def index(self, index: str, key_range: Any) -> "Update":
+        return Update.rows(self._table_query().index(index, key_range))
+
+    def index_ranges(self, index: str, ranges: Iterable[Any]) -> "Update":
+        return Update.rows(self._table_query().index_ranges(index, ranges))
+
+    def whole(self) -> "Update":
+        return Update.rows(self._table_query().whole())
+
+    def planned(self) -> "Update":
+        return Update.rows(self._table_query().planned())
+
+
 class Update:
     """Changes the rows a query finds. The query's table is the one
     updated; its joins only help choose rows and supply values."""
@@ -888,10 +1008,11 @@ class Update:
         return Update(ast.UpdateSpec(_query(rows)))
 
     @staticmethod
-    def table(name: str) -> "Update":
-        """Every row of the table, until narrowed with ``key``, ``index``
-        or ``filter``."""
-        return Update(ast.UpdateSpec(ast.QuerySpec(name)))
+    def table(name: str) -> "TableUpdate":
+        """Starts an update against ``name``. Choose a way in (``key``,
+        ``keys``, ``range``, ``index``, ``index_ranges``, ``whole``, or
+        ``planned``) to obtain an ``Update``."""
+        return TableUpdate(name)
 
     def key(self, key: Iterable[Any]) -> "Update":
         return self._rows(Query(self.spec.rows).key(key))
@@ -918,6 +1039,52 @@ class Update:
         return Update(replace(self.spec, returning=_ALL_COLUMNS))
 
 
+class TableDelete:
+    """A table named by ``Delete.from_`` before a way in is chosen.
+
+    Cannot be filtered or executed until an access method is selected
+    (``key``, ``keys``, ``range``, ``index``, ``index_ranges``, ``whole``,
+    or ``planned``)."""
+
+    __slots__ = ("_table", "_alias")
+
+    def __init__(self, table: str, alias: Optional[str] = None) -> None:
+        self._table = table
+        self._alias = alias
+
+    def __repr__(self) -> str:
+        if self._alias is None:
+            return f"TableDelete({self._table!r})"
+        return f"TableDelete({self._table!r}, alias={self._alias!r})"
+
+    def alias(self, alias: str) -> "TableDelete":
+        return TableDelete(self._table, alias)
+
+    def _table_query(self) -> TableQuery:
+        return TableQuery(self._table, self._alias)
+
+    def key(self, key: Iterable[Any]) -> "Delete":
+        return Delete.rows(self._table_query().key(key))
+
+    def keys(self, keys: Iterable[Iterable[Any]]) -> "Delete":
+        return Delete.rows(self._table_query().keys(keys))
+
+    def range(self, key_range: Any) -> "Delete":
+        return Delete.rows(self._table_query().range(key_range))
+
+    def index(self, index: str, key_range: Any) -> "Delete":
+        return Delete.rows(self._table_query().index(index, key_range))
+
+    def index_ranges(self, index: str, ranges: Iterable[Any]) -> "Delete":
+        return Delete.rows(self._table_query().index_ranges(index, ranges))
+
+    def whole(self) -> "Delete":
+        return Delete.rows(self._table_query().whole())
+
+    def planned(self) -> "Delete":
+        return Delete.rows(self._table_query().planned())
+
+
 class Delete:
     """Removes the rows a query finds from the query's table."""
 
@@ -937,8 +1104,11 @@ class Delete:
         return Delete(ast.DeleteSpec(_query(rows)))
 
     @staticmethod
-    def from_(table: str) -> "Delete":
-        return Delete(ast.DeleteSpec(ast.QuerySpec(table)))
+    def from_(table: str) -> "TableDelete":
+        """Starts a delete against ``table``. Choose a way in (``key``,
+        ``keys``, ``range``, ``index``, ``index_ranges``, ``whole``, or
+        ``planned``) to obtain a ``Delete``."""
+        return TableDelete(table)
 
     def key(self, key: Iterable[Any]) -> "Delete":
         return self._rows(Query(self.spec.rows).key(key))

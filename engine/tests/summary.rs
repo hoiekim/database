@@ -161,18 +161,18 @@ fn write(db: &Arc<Database>, rng: &mut Rng, next_id: &mut i64) {
             }
             4..=6 => {
                 let column = pick(rng, &COLUMNS);
-                let mut upd = Update::table("t").set(column, random_value(rng, column));
+                let mut upd = Update::table("t").whole().set(column, random_value(rng, column));
                 upd = if rng.chance(3) { upd.filter(col("g").eq(rng.below(4) as i64)) } else { upd.filter(col("id").eq(rng.below(*next_id as u64 + 1) as i64)) };
                 txn.update(&upd, None).unwrap();
             }
             7 => {
                 // Moves a row's whole counting at once.
                 let id = rng.below(*next_id as u64 + 1) as i64;
-                let upd = COLUMNS.iter().fold(Update::table("t"), |u, c| u.set(c, random_value(rng, c))).filter(col("id").eq(id));
+                let upd = COLUMNS.iter().fold(Update::table("t").whole(), |u, c| u.set(c, random_value(rng, c))).filter(col("id").eq(id));
                 txn.update(&upd, None).unwrap();
             }
             _ => {
-                txn.delete(&Delete::from("t").filter(col("id").eq(rng.below(*next_id as u64 + 1) as i64)), None).unwrap();
+                txn.delete(&Delete::from("t").whole().filter(col("id").eq(rng.below(*next_id as u64 + 1) as i64)), None).unwrap();
             }
         }
     }
@@ -307,17 +307,17 @@ fn the_newest_mail_leaving_gives_the_next_newest() {
     assert_eq!(accounts(&db, 7), [vec![Value::Int(7), Value::Text("a@x".into()), Value::Int(3), Value::Int(3), Value::Timestamp(30)]]);
     // Expunged: out of the group, which now ends at the next newest.
     run(&db, |txn| {
-        txn.update(&Update::table("mails").set("expunged", true).filter(col("id").eq(2)), None).unwrap();
+        txn.update(&Update::table("mails").whole().set("expunged", true).filter(col("id").eq(2)), None).unwrap();
     });
     assert_eq!(accounts(&db, 7), [vec![Value::Int(7), Value::Text("a@x".into()), Value::Int(2), Value::Int(2), Value::Timestamp(20)]]);
     // Read: counted, but no longer unread.
     run(&db, |txn| {
-        txn.update(&Update::table("mails").set("read", true).filter(col("id").eq(3)), None).unwrap();
+        txn.update(&Update::table("mails").whole().set("read", true).filter(col("id").eq(3)), None).unwrap();
     });
     assert_eq!(accounts(&db, 7), [vec![Value::Int(7), Value::Text("a@x".into()), Value::Int(2), Value::Int(1), Value::Timestamp(20)]]);
     // The last mail of the address gone: so is its group.
     run(&db, |txn| {
-        txn.delete(&Delete::from("mails").filter(col("id").ne(2)), None).unwrap();
+        txn.delete(&Delete::from("mails").whole().filter(col("id").ne(2)), None).unwrap();
     });
     assert!(accounts(&db, 7).is_empty());
     db.check().unwrap();
@@ -407,7 +407,7 @@ fn a_decimal_sum_answers_at_the_scale_of_the_decimals_still_in_it() {
     assert_eq!(format!("{}", total()[0]), "3.625");
     assert_eq!(total()[1], Value::Int(6));
     run(&db, |txn| {
-        txn.delete(&Delete::from("t").filter(col("id").eq(2)), None).unwrap();
+        txn.delete(&Delete::from("t").whole().filter(col("id").eq(2)), None).unwrap();
     });
     // As a query would add 1.5 and 2: at one digit after the point.
     assert_eq!(format!("{}", total()[0]), "3.5");
@@ -428,7 +428,7 @@ fn a_minimum_of_integers_and_decimals_is_by_value_and_the_next_best_too() {
     let least = || format!("{}", db.begin_read().query(&Query::table("t").index("x", KeyRange::all()).columns(["least"]), None).unwrap().rows[0][0]);
     assert_eq!(least(), "1");
     run(&db, |txn| {
-        txn.delete(&Delete::from("t").filter(col("id").eq(2)), None).unwrap();
+        txn.delete(&Delete::from("t").whole().filter(col("id").eq(2)), None).unwrap();
     });
     // 2 is less than 10: members sort by value, not by kind.
     assert_eq!(least(), "2");
@@ -492,11 +492,11 @@ fn a_long_minimum_is_kept_as_long_as_an_ordered_index_keeps_a_key_and_a_row_leav
     assert_eq!(read_all(&db, "tops"), [vec![Value::Text("~".repeat(1_800))]]);
     // The best leaving makes the long ones the best: nothing to refuse.
     run(&db, |txn| {
-        txn.delete(&Delete::from("t").filter(col("id").eq(1)), None).unwrap();
+        txn.delete(&Delete::from("t").whole().filter(col("id").eq(1)), None).unwrap();
     });
     assert_eq!(read_all(&db, "mins"), [vec![Value::Text("x".repeat(700)), Value::Text("y".repeat(700)), Value::Text("z".repeat(700))]]);
     run(&db, |txn| {
-        txn.update(&Update::table("t").set("b", Value::Null).set("c", Value::Null).filter(col("id").eq(2)), None).unwrap();
+        txn.update(&Update::table("t").whole().set("b", Value::Null).set("c", Value::Null).filter(col("id").eq(2)), None).unwrap();
     });
     assert_eq!(read_all(&db, "mins"), [vec![Value::Text("x".repeat(700)), Value::Null, Value::Null]]);
     // Made over rows already there.
@@ -541,7 +541,7 @@ fn two_nans_in_a_list_are_one_key_and_count_the_row_once() {
     let counts: Vec<Value> = read_all(&db, "by_x").into_iter().map(|r| r[1].clone()).collect();
     assert_eq!(counts, [Value::Int(1), Value::Int(1)]);
     run(&db, |txn| {
-        txn.delete(&Delete::from("t").filter(col("id").eq(1)), None).unwrap();
+        txn.delete(&Delete::from("t").whole().filter(col("id").eq(1)), None).unwrap();
     });
     assert!(read_all(&db, "by_x").is_empty());
     db.check().unwrap();
@@ -632,14 +632,14 @@ fn a_group_made_at_its_limit_takes_any_rows_and_scales_after() {
     run(&db, |txn| {
         for scale in 0..=30usize {
             let d = if scale == 0 { "1".to_string() } else { format!("1.{}", "0".repeat(scale)) };
-            txn.update(&Update::table("t").set("d", Value::Decimal(d.parse().unwrap())).filter(col("id").eq(scale as i64 + 1)), None).unwrap();
+            txn.update(&Update::table("t").whole().set("d", Value::Decimal(d.parse().unwrap())).filter(col("id").eq(scale as i64 + 1)), None).unwrap();
         }
     });
     let rows = read_all(&db, "by_k");
     assert_eq!(rows[0][1], Value::Int(20_000));
     assert_eq!(format!("{}", rows[0][3]), format!("31.{}", "0".repeat(30)));
     run(&db, |txn| {
-        txn.delete(&Delete::from("t").filter(col("id").gt(10)), None).unwrap();
+        txn.delete(&Delete::from("t").whole().filter(col("id").gt(10)), None).unwrap();
     });
     let rows = read_all(&db, "by_k");
     assert_eq!(rows[0][1], Value::Int(10));

@@ -110,7 +110,7 @@ pub fn random_item(rng: &mut Rng, id: i64) -> Item {
 
 /// The table as it is, read by primary key.
 pub fn read_model(db: &Arc<Database>) -> Model {
-    let all = db.begin_read().query(&Query::table("items"), None).unwrap();
+    let all = db.begin_read().query(&Query::table("items").whole(), None).unwrap();
     all.rows
         .iter()
         .map(|r| {
@@ -207,7 +207,7 @@ pub fn compare_indexes(db: &Arc<Database>, model: &Model) {
     names.sort();
     assert_eq!(by_name.rows.len(), names.len());
     // The start a row keeps of a large body is how the body starts.
-    let heads = txn.query(&Query::table("items").select("id", col("id")).select("head", col("body").left(40)), None).unwrap();
+    let heads = txn.query(&Query::table("items").whole().select("id", col("id")).select("head", col("body").left(40)), None).unwrap();
     for r in &heads.rows {
         let (Value::Int(id), Value::Text(head)) = (&r[0], &r[1]) else { panic!("unexpected row {r:?}") };
         assert_eq!(*head, model[id].body.chars().take(40).collect::<String>(), "the start of body {id}");

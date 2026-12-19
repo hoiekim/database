@@ -12,6 +12,7 @@ from hoie_database_client import (
     Batch,
     Client,
     DbError,
+    Delete,
     ErrorCode,
     Insert,
     KeyRange,
@@ -206,29 +207,29 @@ class RefusedBeforeSending(unittest.TestCase):
             prepared._run(5)  # type: ignore[arg-type]
 
     def test_what_can_be_prepared_and_batched(self) -> None:
-        for statement in (Query.table("t"), Insert.into("t").set("a", 1), Update.table("t").set("a", 1), Query.table("t").spec):
+        for statement in (Query.table("t").whole(), Insert.into("t").set("a", 1), Update.table("t").whole().set("a", 1), Query.table("t").whole().spec):
             Prepared(statement)
             Batch().add(statement)
-        for wrong in ("t", KeyRange.all(), col("a")):
+        for wrong in ("t", KeyRange.all(), col("a"), Query.table("t"), Update.table("t"), Delete.from_("t")):
             with self.assertRaises(TypeError):
                 Prepared(wrong)  # type: ignore[arg-type]
             with self.assertRaises(TypeError):
                 Batch().add(wrong)  # type: ignore[arg-type]
 
     def test_each_prepared_statement_has_its_own_number(self) -> None:
-        a, b = Prepared(Query.table("t")), Prepared(Query.table("t"))
+        a, b = Prepared(Query.table("t").whole()), Prepared(Query.table("t").whole())
         self.assertNotEqual(a.id, b.id)
         self.assertGreater(a.id, 0)
 
     def test_what_a_batch_expects(self) -> None:
         # Of an empty batch, nothing: there is no statement to expect of.
         self.assertEqual(Batch().expect(1).items, ())
-        batch = Batch().add(Query.table("t")).add(Query.table("u")).expect(2)
+        batch = Batch().add(Query.table("t").whole()).add(Query.table("u").whole()).expect(2)
         self.assertEqual([expect for _, expect in batch.items], [None, 2])
         self.assertEqual([expect for _, expect in batch.expect(3).items], [None, 3])
         # Each method gives a new batch and leaves the old as it was.
         self.assertEqual(len(batch), 2)
-        self.assertEqual(len(batch.add(Query.table("v"))), 3)
+        self.assertEqual(len(batch.add(Query.table("v").whole())), 3)
         self.assertEqual(len(batch), 2)
         for wrong in (-1, 1 << 64, True, 1.5):
             with self.assertRaises(ValueError):
@@ -261,7 +262,7 @@ class RefusedBeforeSending(unittest.TestCase):
         with self.assertRaises(TypeError):
             client.admin.recover("a", "end", "b")  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            client.batch([Query.table("t")])  # type: ignore[arg-type]
+            client.batch([Query.table("t").whole()])  # type: ignore[arg-type]
 
     def test_rights(self) -> None:
         self.assertEqual(Rights.WRITE, Rights.INSERT | Rights.UPDATE | Rights.DELETE)

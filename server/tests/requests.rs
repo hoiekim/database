@@ -30,7 +30,7 @@ async fn balance(db: &impl Db, id: i64) -> DbResult<i64> {
 }
 
 async fn total(db: &impl Db) -> DbResult<i64> {
-    db.query_one(Query::table("accounts").select("total", sum(col("balance")))).await?.get("total")
+    db.query_one(Query::table("accounts").whole().select("total", sum(col("balance")))).await?.get("total")
 }
 
 /// A number from the server's counters: the first on the line that
@@ -144,7 +144,7 @@ async fn a_prepared_statement_is_sent_once_to_each_connection() -> DbResult<()> 
     // What cannot be kept is refused, and nothing is kept in its place.
     let e = db.call(Request::Prepared { id: 1 << 40, statement: Some(Arc::new(Request::Describe)), params: Vec::new() }).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidRequest, "{e}");
-    let huge = Prepared::new(Query::table("accounts").filter(col("id").in_list((0..200_000).collect::<Vec<i64>>())));
+    let huge = Prepared::new(Query::table("accounts").whole().filter(col("id").in_list((0..200_000).collect::<Vec<i64>>())));
     let e = db.execute(&huge, Vec::<i64>::new()).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidRequest, "{e}");
     assert_eq!(db.execute(&by_id, [1]).await?.len(), 1, "the connection is as usable as before");
@@ -200,7 +200,7 @@ async fn prepared_statements_run_in_every_kind_of_transaction() -> DbResult<()> 
     tx.execute(&add, [3, 1]).await?;
     tx.commit().await?;
     assert_eq!((balance(&db, 2).await?, balance(&db, 3).await?), (99, 1101));
-    let stored = db.query_one(Query::table("ledger").filter(col("from_id").eq(2))).await?;
+    let stored = db.query_one(Query::table("ledger").whole().filter(col("from_id").eq(2))).await?;
     assert_eq!(stored.get::<i64>("id")?, told);
 
     // And one that read what the other changed conflicts, as ever.
@@ -258,7 +258,7 @@ async fn a_batch_is_one_transaction_in_one_request() -> DbResult<()> {
     let e = db.batch(Batch::new().add(Update::table("accounts").key([2]).set("balance", 1)).add(Update::table("accounts").key([0]).set("balance", col("balance") - 1000))).await.unwrap_err();
     assert_eq!((e.code, e.constraint.as_deref()), (ErrorCode::CheckViolation, Some("not_negative")));
     assert_eq!((balance(&db, 0).await?, balance(&db, 2).await?), (70, 100));
-    assert_eq!(db.query(Query::table("ledger")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("ledger").whole()).await?.len(), 1);
 
     // Statements see what those before them did; results come in order,
     // a large one whole.
@@ -303,13 +303,13 @@ async fn a_batch_of_queries_reads_one_moment_and_large_results_come_whole() -> D
         }
         db.insert(insert).await?;
     }
-    let answers = db.batch(Batch::new().add(Query::table("notes")).add(Query::table("notes").select("n", count())).expect(1).add(Query::table("notes").reverse().limit(60))).await?;
+    let answers = db.batch(Batch::new().add(Query::table("notes").whole()).add(Query::table("notes").whole().select("n", count())).expect(1).add(Query::table("notes").planned().reverse().limit(60))).await?;
     assert_eq!((answers[0].len(), answers[2].len()), (100, 60));
     assert_eq!(answers[1].first().unwrap().get::<i64>("n")?, 100);
     assert_eq!(answers[2].first().unwrap().get::<i64>("id")?, 99);
     assert!(answers[0].iter().all(|row| row.get::<String>("body").unwrap().len() == 100_000));
     // The same with a write among them.
-    let answers = db.batch(Batch::new().add(Query::table("notes")).add(Delete::from("notes").key([0])).add(Query::table("notes"))).await?;
+    let answers = db.batch(Batch::new().add(Query::table("notes").whole()).add(Delete::from("notes").key([0])).add(Query::table("notes").whole())).await?;
     assert_eq!((answers[0].len(), answers[1].affected(), answers[2].len()), (100, 1, 99));
     Ok(())
 }
@@ -356,8 +356,8 @@ async fn batches_from_many_connections_never_lose_or_make_money() -> DbResult<()
     assert!(done > 0 && refused > 0, "{done} done, {refused} refused: the test means to see both");
     assert_eq!(total(&db).await?, 8 * 50);
     // A transfer is in the ledger exactly when it happened.
-    assert_eq!(db.query_one(Query::table("ledger").select("n", count())).await?.get::<i64>("n")?, done);
-    let lowest: i64 = db.query_one(Query::table("accounts").select("low", min(col("balance")))).await?.get("low")?;
+    assert_eq!(db.query_one(Query::table("ledger").whole().select("n", count())).await?.get::<i64>("n")?, done);
+    let lowest: i64 = db.query_one(Query::table("accounts").whole().select("low", min(col("balance")))).await?.get("low")?;
     assert!(lowest >= 0);
     db.admin().check().await?;
     Ok(())
@@ -494,7 +494,7 @@ async fn a_first_statement_that_fails_leaves_a_transaction_to_end_not_a_statemen
             assert_eq!(e.code, ErrorCode::LockTimeout, "{e}");
             let e = tx.update(Update::table("accounts").key([1]).set("balance", 2)).await.unwrap_err();
             assert_eq!(e.code, ErrorCode::TransactionAborted, "{e}");
-            let e = tx.query(Query::table("accounts")).await.unwrap_err();
+            let e = tx.query(Query::table("accounts").whole()).await.unwrap_err();
             assert_eq!(e.code, ErrorCode::TransactionAborted, "{e}");
             Ok(())
         })
@@ -511,7 +511,7 @@ async fn a_first_statement_that_fails_leaves_a_transaction_to_end_not_a_statemen
     // to tell that from a statement that failed, and goes on sending the
     // transaction's statements: they must find a transaction that can
     // only be ended, not run and commit one by one.
-    let too_large = Prepared::new(Query::table("accounts").filter(col("id").ne(val("x".repeat(70_000)))));
+    let too_large = Prepared::new(Query::table("accounts").whole().filter(col("id").ne(val("x".repeat(70_000)))));
     for exclusive in [true, false] {
         let work = |tx: Transaction| {
             let too_large = too_large.clone();
@@ -535,7 +535,7 @@ async fn a_first_statement_that_fails_leaves_a_transaction_to_end_not_a_statemen
     for commit in [false, true] {
         let result: DbResult<()> = db
             .exclusive(|tx| async move {
-                let e = tx.query(Query::table("accounts").filter(col("id").ne(val("x".repeat(257 * 1024 * 1024))))).await.unwrap_err();
+                let e = tx.query(Query::table("accounts").whole().filter(col("id").ne(val("x".repeat(257 * 1024 * 1024))))).await.unwrap_err();
                 assert_eq!(e.code, ErrorCode::InvalidRequest, "{e}");
                 tx.update(Update::table("accounts").key([1]).set("balance", col("balance") + 10)).await?;
                 assert_eq!(balance(&tx, 1).await?, 13, "inside the transaction");
@@ -555,15 +555,15 @@ async fn a_first_statement_that_fails_leaves_a_transaction_to_end_not_a_statemen
     // leaves a dead one all the same, until it is ended.
     let e = db.call(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(Request::Commit) }).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidRequest, "{e}");
-    let e = db.query(Query::table("accounts")).await.unwrap_err();
+    let e = db.query(Query::table("accounts").whole()).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::TransactionAborted, "{e}");
     assert!(matches!(db.call(Request::Rollback).await?, Response::Ok));
-    assert_eq!(db.query(Query::table("accounts")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("accounts").whole()).await?.len(), 2);
     // Only a statement the connection does not keep is refused with
     // nothing begun: the client sends the request again with it.
     let e = db.call(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(Request::Prepared { id: u64::MAX, statement: None, params: Vec::new() }) }).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::NotPrepared, "{e}");
-    assert_eq!(db.query(Query::table("accounts")).await?.len(), 2, "no transaction is open, dead or alive");
+    assert_eq!(db.query(Query::table("accounts").whole()).await?.len(), 2, "no transaction is open, dead or alive");
     assert_eq!(db.call(Request::Commit).await.unwrap_err().code, ErrorCode::TransactionAborted, "nor is there one to commit");
     // And inside a transaction there is none to begin.
     let tx = db.begin().await?;
@@ -741,7 +741,7 @@ async fn clients_on_the_same_host_connect_through_a_unix_socket() -> DbResult<()
     for id in 0..12 {
         db.insert(Insert::into("notes").set("id", id).set("body", "y".repeat(1_000_000))).await?;
     }
-    assert_eq!(db.query(Query::table("notes")).await?.len(), 12);
+    assert_eq!(db.query(Query::table("notes").whole()).await?.len(), 12);
     let guard = db.lock("job").await?;
     assert!(db.try_lock("job").await?.is_none());
     guard.unlock().await?;

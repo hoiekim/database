@@ -775,7 +775,7 @@ async fn a_migration_and_its_bookkeeping_row_commit_together_or_not_at_all() -> 
     let page = new_page(&db, space, None, "a0", "Before the migration").await?;
     new_page(&db, space, None, "a1", "Before the migration").await?;
     // What has been applied so far.
-    assert!(db.query(Query::table("schema_migrations").columns(["name"])).await?.is_empty());
+    assert!(db.query(Query::table("schema_migrations").whole().columns(["name"])).await?.is_empty());
 
     // Postgres makes migrators queue on an advisory lock inside the
     // transaction; here a named lock is held around it, so a second copy
@@ -834,7 +834,7 @@ async fn a_migration_and_its_bookkeeping_row_commit_together_or_not_at_all() -> 
 
     assert!(db.describe_table("half_done").await?.is_none());
     assert!(db.describe_table("pages").await?.expect("the table").find_index("pages_title_key").is_none());
-    assert_eq!(column::<String>(&db.query(Query::table("schema_migrations")).await?, "name"), ["006_stars"]);
+    assert_eq!(column::<String>(&db.query(Query::table("schema_migrations").whole()).await?, "name"), ["006_stars"]);
     // Adding what is there already is an error of its own.
     let again = db.add_column("pages", ColumnDef::new("stars", Type::Int).default(0)).await.unwrap_err();
     assert_eq!(again.code, ErrorCode::AlreadyExists);
@@ -850,7 +850,7 @@ async fn a_migration_and_its_bookkeeping_row_commit_together_or_not_at_all() -> 
 async fn first_run_setup(db: &Client, email: &str, workspace: &str) -> DbResult<Option<Uuid>> {
     db.transaction(|tx| async move {
         // Is anybody here yet?
-        if !tx.query(Query::table("users").limit(1).columns(["id"])).await?.is_empty() {
+        if !tx.query(Query::table("users").whole().limit(1).columns(["id"])).await?.is_empty() {
             return Ok(None);
         }
         // The owner.
@@ -913,8 +913,8 @@ async fn first_run_setup_happens_once_however_many_start_it() -> DbResult<()> {
         other => panic!("exactly one setup runs, got {other:?}"),
     };
 
-    assert_eq!(rows_in(&db, Query::table("users")).await?, 1);
-    assert_eq!(rows_in(&db, Query::table("groups").filter(col("is_default").eq(true))).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("users").whole()).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("groups").whole().filter(col("is_default").eq(true))).await?, 1);
     let general = db.query_one(Query::table("spaces").index("spaces_slug_key", KeyRange::eq(["general"]))).await?;
     let workspace = db.query_one(Query::table("workspace").key([1])).await?;
     assert_eq!(workspace.get::<Uuid>("default_space_id")?, general.get::<Uuid>("id")?);
@@ -935,7 +935,7 @@ async fn first_run_setup_happens_once_however_many_start_it() -> DbResult<()> {
         )
         .await?;
     assert_eq!(renamed.affected(), 1);
-    let rows = db.query(Query::table("workspace")).await?;
+    let rows = db.query(Query::table("workspace").whole()).await?;
     assert_eq!(column::<String>(&rows, "name"), ["Renamed"]);
     assert_eq!(rows.first().expect("the row").get::<Uuid>("default_space_id")?, general.get::<Uuid>("id")?);
     Ok(())
@@ -1141,7 +1141,7 @@ async fn users_are_found_by_id_by_case_folded_email_and_by_provider_subject() ->
     assert!(db.query_opt(taken_by_other("ann@example.com", bob_id)).await?.is_some());
 
     // Is there any user at all, and which of these addresses are known?
-    assert!(!db.query(Query::table("users").limit(1).columns(["id"])).await?.is_empty());
+    assert!(!db.query(Query::table("users").whole().limit(1).columns(["id"])).await?.is_empty());
     let asked = ["bob@example.com", "nobody@example.com", "ann@example.com"];
     let known = db
         .query(Query::table("users").index_ranges("users_email_key", asked.map(|email| KeyRange::eq([email]))).select("email", col("email").lower()))
@@ -1247,7 +1247,7 @@ async fn the_member_list_filters_orders_and_counts() -> DbResult<()> {
     // The active first, then by name without regard to case, then by
     // id; one page of it, and the count of all of it (`count(*) OVER ()`).
     let list = |needle: &str| {
-        Query::table("users")
+        Query::table("users").whole()
             .filter(member_matches(needle))
             .order_by(col("deactivated_at").is_not_null())
             .order_by(col("name").lower())
@@ -1268,11 +1268,11 @@ async fn the_member_list_filters_orders_and_counts() -> DbResult<()> {
     // Past the last page the rows are none and the total still stands.
     let beyond = db.query(list("bob").limit(2).offset(10).with_total()).await?;
     assert_eq!((beyond.len(), beyond.total()), (0, Some(3)));
-    assert_eq!(rows_in(&db, Query::table("users").filter(member_matches("bob"))).await?, 3);
+    assert_eq!(rows_in(&db, Query::table("users").whole().filter(member_matches("bob"))).await?, 3);
 
     // Suggestions. Names that start with the needle come first: a
     // sort key that is a condition.
-    let suggest = Query::table("users")
+    let suggest = Query::table("users").whole()
         .filter(col("deactivated_at").is_null())
         .filter(col("name").lower().like("%bob%").or(col("email").lower().like("%bob%")))
         .order_by(col("name").lower().like("bob%").desc())
@@ -1282,7 +1282,7 @@ async fn the_member_list_filters_orders_and_counts() -> DbResult<()> {
     assert_eq!(names(&db.query(suggest).await?), ["Bob", "bobby", "Abby Bobson"]);
 
     // How many owners there are, and how many of them are active.
-    let owners = Query::table("users")
+    let owners = Query::table("users").whole()
         .select("active", count().filter(col("role").eq("owner").and(col("deactivated_at").is_null())))
         .select("all", count().filter(col("role").eq("owner")));
     let owners = db.query_one(owners).await?;
@@ -1462,7 +1462,7 @@ async fn deleting_a_user_removes_what_was_theirs_and_blanks_authorship() -> DbRe
         ("watchers", "user_id"),
         ("notifications", "user_id"),
     ] {
-        assert_eq!(rows_in(&db, Query::table(table).filter(col(by).eq(bob))).await?, 0, "{table}");
+        assert_eq!(rows_in(&db, Query::table(table).whole().filter(col(by).eq(bob))).await?, 0, "{table}");
     }
     assert_eq!(rows_in(&db, Query::table("group_members").range(KeyRange::eq([team]))).await?, 1);
 
@@ -1607,7 +1607,7 @@ async fn sessions_end_by_key_by_user_by_provider_session_and_by_expiry() -> DbRe
             .set("expires_at", now() + expires);
         sessions.push(db.insert(session.returning(["id"])).await?.one()?.get::<Uuid>("id")?);
     }
-    let left = || async { Ok::<_, DbError>(ids(&db.query(Query::table("sessions").columns(["id"])).await?)) };
+    let left = || async { Ok::<_, DbError>(ids(&db.query(Query::table("sessions").whole().columns(["id"])).await?)) };
 
     // By id; and by id only if it is this user's.
     assert_eq!(db.delete(Delete::from("sessions").key([sessions[0]]).filter(col("user_id").eq(bob))).await?.affected(), 0);
@@ -1621,7 +1621,7 @@ async fn sessions_end_by_key_by_user_by_provider_session_and_by_expiry() -> DbRe
     assert_eq!(sorted(ids(&ended)), [uuid(2), uuid(3)]);
 
     // The hourly purge.
-    assert_eq!(db.delete(Delete::from("sessions").filter(col("expires_at").lt(now()))).await?.affected(), 1);
+    assert_eq!(db.delete(Delete::from("sessions").whole().filter(col("expires_at").lt(now()))).await?.affected(), 1);
     assert_eq!(left().await?, [uuid(4), uuid(5)]);
 
     // All of a user's but the one in use; then all of them.
@@ -1699,10 +1699,10 @@ async fn a_reset_token_is_consumed_exactly_once() -> DbResult<()> {
     assert_eq!(consume_reset_token(&db, "reset-bob-2", true).await?, None);
 
     // The purge of expired tokens, then the rest of one user's.
-    assert_eq!(db.delete(Delete::from("user_tokens").filter(col("expires_at").lt(now()))).await?.affected(), 1);
+    assert_eq!(db.delete(Delete::from("user_tokens").whole().filter(col("expires_at").lt(now()))).await?.affected(), 1);
     let of_bob = Delete::from("user_tokens").index("user_tokens_user_idx", KeyRange::eq([bob])).filter(col("purpose").eq("password-reset"));
     assert_eq!(db.delete(of_bob).await?.affected(), 1);
-    assert_eq!(rows_in(&db, Query::table("user_tokens")).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("user_tokens").whole()).await?, 0);
     Ok(())
 }
 
@@ -1711,7 +1711,7 @@ async fn a_reset_token_is_consumed_exactly_once() -> DbResult<()> {
 /// A group with the number of its members.
 fn groups_with_counts() -> Query {
     let members = Query::table("group_members").alias("gm").range(KeyRange::eq([col("g.id")])).select("n", count());
-    Query::table("groups").alias("g").columns(["g.id", "g.name", "g.description", "g.is_default"]).select("member_count", scalar(members))
+    Query::table("groups").alias("g").whole().columns(["g.id", "g.name", "g.description", "g.is_default"]).select("member_count", scalar(members))
 }
 
 // R-Q9, R-Q10, R-Q11, R-S3, R-W11: groups with a counted subquery, a case-insensitive unique name, and members joined to their accounts.
@@ -1793,7 +1793,7 @@ async fn groups_list_with_member_counts_and_refuse_a_taken_name() -> DbResult<()
     assert_eq!(db.delete(Delete::from("group_members").key([design, bob])).await?.affected(), 1);
     assert_eq!(db.delete(Delete::from("group_members").key([design, bob])).await?.affected(), 0);
     assert_eq!(db.delete(Delete::from("groups").key([everyone])).await?.affected(), 1);
-    assert_eq!(rows_in(&db, Query::table("group_members")).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("group_members").whole()).await?, 1);
     Ok(())
 }
 
@@ -1830,7 +1830,7 @@ async fn members_join_groups_from_a_query_that_skips_who_is_already_in() -> DbRe
     // The same insert fed otherwise: a new user joins the default groups,
     // alone or together with the groups they were invited to.
     let join = |user: Uuid, also: &[Uuid]| {
-        let groups = Query::table("groups")
+        let groups = Query::table("groups").whole()
             .filter(col("is_default").eq(true).or(col("id").in_list(uuids(also))))
             .select("group_id", col("id"))
             .select("user_id", val(user));
@@ -1893,7 +1893,7 @@ async fn an_invitation_is_replaced_by_email_and_claimed_once() -> DbResult<()> {
         ("admin".to_string(), "hash-2".to_string(), bob)
     );
     assert_eq!(row.get::<Vec<Uuid>>("group_ids")?, [sales, design]);
-    assert_eq!(rows_in(&db, Query::table("invitations")).await?, 2);
+    assert_eq!(rows_in(&db, Query::table("invitations").whole()).await?, 2);
     let bad_role = db.insert(invite("x@example.com", "owner", &[], "hash-x", ann)).await.unwrap_err();
     assert_eq!(bad_role.code, ErrorCode::CheckViolation);
 
@@ -1908,7 +1908,7 @@ async fn an_invitation_is_replaced_by_email_and_claimed_once() -> DbResult<()> {
     db.update(Update::table("invitations").key([other]).set("created_at", now() - hours(1))).await?;
     db.delete(Delete::from("users").key([bob])).await?;
     let list = Query::table("invitations")
-        .alias("i")
+        .alias("i").whole()
         .left_join(Query::table("users").alias("u").key([col("i.invited_by")]))
         .order_by(col("i.created_at").desc())
         .columns(["i.id", "i.email", "i.role", "i.group_ids", "i.created_at"])
@@ -1938,7 +1938,7 @@ async fn an_invitation_is_replaced_by_email_and_claimed_once() -> DbResult<()> {
                     .await?
                     .one()?
                     .get("id")?;
-                let groups = Query::table("groups")
+                let groups = Query::table("groups").whole()
                     .filter(col("id").in_list(claimed.value("group_ids")?.clone()))
                     .select("group_id", col("id"))
                     .select("user_id", val(user));
@@ -1964,7 +1964,7 @@ async fn an_invitation_is_replaced_by_email_and_claimed_once() -> DbResult<()> {
 fn spaces_for(user: Uuid) -> Query {
     let members = Query::table("space_members").alias("sm").index("space_members_space_idx", KeyRange::eq([col("s.id")])).select("n", count());
     Query::table("spaces")
-        .alias("s")
+        .alias("s").whole()
         .columns(["s.id", "s.name", "s.slug", "s.description", "s.icon", "s.settings", "s.created_at"])
         .select("rank", role_rank(col("s.id"), val(user)))
         .select("member_count", scalar(members))
@@ -2021,7 +2021,7 @@ async fn a_space_carries_the_callers_highest_role_and_its_member_count() -> DbRe
 
     // Every space a user can read, each once.
     let can_read =
-        |user: Uuid| Query::table("spaces").alias("s").filter(col("s.id").in_list(readable_spaces(val(user)))).select("space_id", col("s.id"));
+        |user: Uuid| Query::table("spaces").alias("s").whole().filter(col("s.id").in_list(readable_spaces(val(user)))).select("space_id", col("s.id"));
     let spaces_of = |rows: Rows| sorted(column::<Uuid>(&rows, "space_id"));
     assert_eq!(spaces_of(db.query(can_read(bob)).await?), sorted(vec![alpha, beta]));
     assert_eq!(spaces_of(db.query(can_read(ann)).await?), sorted(vec![alpha, gamma]));
@@ -2030,8 +2030,8 @@ async fn a_space_carries_the_callers_highest_role_and_its_member_count() -> DbRe
     // Deleting the group takes its memberships and its grants with
     // it, which silently changes who can read what.
     assert_eq!(db.delete(Delete::from("groups").key([eng])).await?.affected(), 1);
-    assert_eq!(rows_in(&db, Query::table("group_members")).await?, 0);
-    assert_eq!(rows_in(&db, Query::table("space_members").filter(col("group_id").is_not_null())).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("group_members").whole()).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("space_members").whole().filter(col("group_id").is_not_null())).await?, 0);
     assert_eq!(column::<Option<i64>>(&db.query(by_name(spaces_for(bob))).await?, "rank"), [None, Some(1), None]);
     assert_eq!(spaces_of(db.query(can_read(bob)).await?), [beta]);
     Ok(())
@@ -2073,8 +2073,8 @@ async fn a_taken_slug_fails_the_whole_space_creation() -> DbResult<()> {
     assert_eq!(taken.code, ErrorCode::UniqueViolation);
     assert!(taken.violates("spaces_slug_key"));
     let wiki = create("Wiki", "wiki").await?;
-    assert_eq!(rows_in(&db, Query::table("spaces")).await?, 2);
-    assert_eq!(rows_in(&db, Query::table("space_members")).await?, 2);
+    assert_eq!(rows_in(&db, Query::table("spaces").whole()).await?, 2);
+    assert_eq!(rows_in(&db, Query::table("space_members").whole()).await?, 2);
 
     // A patch that takes another space's slug changes nothing.
     let patch = |space: Uuid, slug: Option<&str>, settings: Json| {
@@ -2109,12 +2109,12 @@ async fn a_taken_slug_fails_the_whole_space_creation() -> DbResult<()> {
     db.transaction(|tx| async move {
         tx.update(patch(wiki, None, json!({"sharingDisabled": true}))).await?;
         let pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([wiki])).select("id", col("id"));
-        let dropped = tx.delete(Delete::from("shares").filter(col("page_id").in_list(list_of(pages)))).await?;
+        let dropped = tx.delete(Delete::from("shares").whole().filter(col("page_id").in_list(list_of(pages)))).await?;
         assert_eq!(dropped.affected(), 1);
         Ok::<_, DbError>(())
     })
     .await?;
-    assert_eq!(column::<String>(&db.query(Query::table("shares").columns(["key"])).await?, "key"), ["docs-key"]);
+    assert_eq!(column::<String>(&db.query(Query::table("shares").whole().columns(["key"])).await?, "key"), ["docs-key"]);
     assert!(!db.query_one(enabled(wiki)).await?.get::<bool>("ok")?);
     assert!(db.query_one(enabled(docs)).await?.get::<bool>("ok")?);
 
@@ -2307,7 +2307,7 @@ async fn change_role(db: &Client, user: Uuid, role: &str) -> DbResult<bool> {
         let current = tx.query_one(Query::table("users").key([user]).columns(["role", "deactivated_at"])).await?;
         if current.get::<String>("role")? == "owner" && role != "owner" {
             // How many active owners there are.
-            let owners = rows_in(&tx, Query::table("users").filter(col("role").eq("owner").and(col("deactivated_at").is_null()))).await?;
+            let owners = rows_in(&tx, Query::table("users").whole().filter(col("role").eq("owner").and(col("deactivated_at").is_null()))).await?;
             if owners <= 1 {
                 return Ok(false);
             }
@@ -2326,7 +2326,7 @@ async fn the_last_owner_and_the_last_admin_of_a_space_stay() -> DbResult<()> {
     schema(&db).await?;
     let w = wiki(&db).await?;
     let (ann, bob) = (w.ann, w.bob);
-    db.update(Update::table("users").filter(col("id").in_list(uuids(&[ann, bob]))).set("role", "owner")).await?;
+    db.update(Update::table("users").whole().filter(col("id").in_list(uuids(&[ann, bob]))).set("role", "owner")).await?;
 
     // Both owners of the workspace step down at once. Whoever goes
     // second finds one owner left, themselves, and stays.
@@ -2336,7 +2336,7 @@ async fn the_last_owner_and_the_last_admin_of_a_space_stay() -> DbResult<()> {
     };
     let (a, b) = race(demote(ann), demote(bob)).await;
     assert_eq!(sorted(vec![a?, b?]), [false, true]);
-    assert_eq!(rows_in(&db, Query::table("users").filter(col("role").eq("owner"))).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("users").whole().filter(col("role").eq("owner"))).await?, 1);
     // The role's check holds whoever asks.
     let bad = db.update(Update::table("users").key([ann]).set("role", "root")).await.unwrap_err();
     assert_eq!(bad.code, ErrorCode::CheckViolation);
@@ -2427,7 +2427,7 @@ async fn deleting_a_space_returns_its_file_keys_and_takes_everything_under_it() 
     let keys = db
         .transaction(|tx| async move {
             let pages = Query::table("pages").index("pages_tree_idx", KeyRange::eq([space])).select("id", col("id"));
-            let files = Delete::from("files").filter(col("space_id").eq(space).or(col("page_id").in_list(list_of(pages)))).returning(["storage_key"]);
+            let files = Delete::from("files").whole().filter(col("space_id").eq(space).or(col("page_id").in_list(list_of(pages)))).returning(["storage_key"]);
             let keys: Vec<String> = tx.delete(files).await?.column()?;
             assert_eq!(tx.delete(Delete::from("spaces").key([space])).await?.affected(), 1);
             Ok::<_, DbError>(keys)
@@ -2456,7 +2456,7 @@ async fn deleting_a_space_returns_its_file_keys_and_takes_everything_under_it() 
         ("labels", 1),
         ("users", 2),
     ] {
-        assert_eq!(rows_in(&db, Query::table(table)).await?, left, "{table}");
+        assert_eq!(rows_in(&db, Query::table(table).whole()).await?, left, "{table}");
     }
     assert!(db.get("files", [kept_file]).await?.is_some());
     assert!(db.query_one(Query::table("workspace").key([1])).await?.is_null("default_space_id")?);
@@ -3013,7 +3013,7 @@ async fn a_public_share_exposes_its_page_and_what_is_under_it() -> DbResult<()> 
     db.update(Update::table("shares").index("shares_key_key", KeyRange::eq(["b-key"])).set("created_at", now() - hours(1))).await?;
     db.update(Update::table("pages").key([t.c]).set("deleted_at", now())).await?;
     let of_space = Query::table("shares")
-        .alias("sh")
+        .alias("sh").whole()
         .join(Query::table("pages").alias("p").key([col("sh.page_id")]).filter(col("p.space_id").eq(w.space).and(col("p.deleted_at").is_null())))
         .order_by(col("sh.created_at").desc());
     let of_space = db.query(tree_columns(of_space).select("share_id", col("sh.id")).select("key", col("sh.key"))).await?;
@@ -3099,7 +3099,7 @@ async fn trash(db: &Client, page: Uuid, by: Uuid) -> DbResult<u64> {
             return Ok(0);
         }
         let live = || subtree(page).prune(col("deleted_at").is_null());
-        tx.delete(Delete::from("shares").filter(col("page_id").in_list(list_of(live().columns(["id"]))))).await?;
+        tx.delete(Delete::from("shares").whole().filter(col("page_id").in_list(list_of(live().columns(["id"]))))).await?;
         let trashed = tx.update(Update::rows(live()).set("deleted_at", now()).set("deleted_by", by)).await?;
         Ok::<_, DbError>(trashed.affected())
     })
@@ -3136,7 +3136,7 @@ async fn trashing_a_subtree_stamps_one_instant_and_drops_its_shares() -> DbResul
     assert_eq!((old_row.get::<Timestamp>("deleted_at")?, old_row.get::<Uuid>("deleted_by")?), (earlier, w.bob));
     assert!(db.get("pages", [under_old]).await?.expect("under old").is_null("deleted_at")?);
     assert!(db.get("pages", [t.x]).await?.expect("x").is_null("deleted_at")?);
-    assert_eq!(column::<String>(&db.query(Query::table("shares").columns(["key"])).await?, "key"), ["x-key"]);
+    assert_eq!(column::<String>(&db.query(Query::table("shares").whole().columns(["key"])).await?, "key"), ["x-key"]);
 
     // Already in the trash, or not there at all: nothing to do.
     assert_eq!(trash(&db, t.root, w.bob).await?, 0);
@@ -3209,7 +3209,7 @@ async fn restoring_brings_back_exactly_what_was_trashed_together() -> DbResult<(
     let a2 = new_page(&db, w.space, Some(a), "a1", "a2").await?;
     new_page(&db, w.space, Some(root), "a1", "k").await?;
     let in_trash = || async {
-        Ok::<_, DbError>(sorted(titles(&db.query(Query::table("pages").filter(col("deleted_at").is_not_null()).columns(["title"])).await?)))
+        Ok::<_, DbError>(sorted(titles(&db.query(Query::table("pages").whole().filter(col("deleted_at").is_not_null()).columns(["title"])).await?)))
     };
 
     // `a2` goes first, on its own; the rest of the tree a moment later.
@@ -3259,7 +3259,7 @@ async fn delete_subtrees(tx: &Transaction, roots: &[Uuid]) -> DbResult<(Vec<Stri
         return Ok((Vec::new(), Vec::new()));
     }
     let pages = || Query::table("pages").descendants(roots.iter().map(|id| [*id]), "parent_id", "pages_parent_idx");
-    let files = Delete::from("files").filter(col("page_id").in_list(list_of(pages().columns(["id"])))).returning(["storage_key"]);
+    let files = Delete::from("files").whole().filter(col("page_id").in_list(list_of(pages().columns(["id"])))).returning(["storage_key"]);
     let keys = tx.delete(files).await?.column()?;
     let removed = tx.delete(Delete::rows(pages()).returning(["id"])).await?.column()?;
     Ok((keys, removed))
@@ -3284,10 +3284,10 @@ async fn a_permanent_delete_returns_file_keys_and_page_ids() -> DbResult<()> {
     let (keys, pages) = db.transaction(|tx| async move { delete_subtrees(&tx, &[t.a]).await }).await?;
     assert_eq!(sorted(keys), ["key-a", "key-c"]);
     assert_eq!(sorted(pages), sorted(vec![t.a, t.b, t.c]));
-    assert_eq!(sorted(titles(&db.query(Query::table("pages").columns(["title"])).await?)), ["root", "x"]);
-    assert_eq!(sorted(column::<String>(&db.query(Query::table("files").columns(["storage_key"])).await?, "storage_key")), ["key-avatar", "key-x"]);
+    assert_eq!(sorted(titles(&db.query(Query::table("pages").whole().columns(["title"])).await?)), ["root", "x"]);
+    assert_eq!(sorted(column::<String>(&db.query(Query::table("files").whole().columns(["storage_key"])).await?, "storage_key")), ["key-avatar", "key-x"]);
     for table in ["comments", "page_links", "shares"] {
-        assert_eq!(rows_in(&db, Query::table(table)).await?, 0, "{table}");
+        assert_eq!(rows_in(&db, Query::table(table).whole()).await?, 0, "{table}");
     }
     assert!(!db.query_one(tree_columns(Query::table("pages").alias("p").key([t.root]))).await?.get::<bool>("has_children")?);
 
@@ -3309,7 +3309,7 @@ async fn a_permanent_delete_returns_file_keys_and_page_ids() -> DbResult<()> {
             let keep =
                 Query::table("workspace").key([1]).select("days", col("settings").json_text(["trashRetentionDays"]).cast(Type::Int).or_else(30));
             let keep: i64 = tx.query_one(keep).await?.get("days")?;
-            let expired = Query::table("pages").filter(col("deleted_at").is_not_null().and(col("deleted_at").lt(now() - days(keep)))).columns(["id"]);
+            let expired = Query::table("pages").whole().filter(col("deleted_at").is_not_null().and(col("deleted_at").lt(now() - days(keep)))).columns(["id"]);
             let expired = ids(&tx.query(expired).await?);
             assert_eq!(expired.len(), 2);
             delete_subtrees(&tx, &expired).await
@@ -3317,7 +3317,7 @@ async fn a_permanent_delete_returns_file_keys_and_page_ids() -> DbResult<()> {
         .await?;
     assert_eq!(keys, ["key-under"]);
     assert_eq!(sorted(pages), sorted(vec![old, older, under]));
-    assert_eq!(sorted(titles(&db.query(Query::table("pages").columns(["title"])).await?)), ["recent", "root", "x"]);
+    assert_eq!(sorted(titles(&db.query(Query::table("pages").whole().columns(["title"])).await?)), ["recent", "root", "x"]);
 
     // Nothing has expired now: no roots, nothing removed.
     let nothing = db.transaction(|tx| async move { delete_subtrees(&tx, &[]).await }).await?;
@@ -3337,10 +3337,10 @@ async fn move_to_space(db: &Client, page: Uuid, target: Uuid) -> DbResult<u64> {
             tx.query_one(siblings(target, None, Some(page)).select("position", max(col("p.position")))).await?.get("position")?;
         let position = key_after(last);
         let in_subtree = || col("page_id").in_list(list_of(subtree(page).columns(["id"])));
-        tx.update(Update::table("files").filter(in_subtree()).set("space_id", target)).await?;
+        tx.update(Update::table("files").whole().filter(in_subtree()).set("space_id", target)).await?;
         let sharing_off = scalar(Query::table("spaces").key([target]).select("off", col("settings").json_text(["sharingDisabled"]).cast(Type::Bool)))
             .or_else(false);
-        tx.delete(Delete::from("shares").filter(in_subtree().and(sharing_off))).await?;
+        tx.delete(Delete::from("shares").whole().filter(in_subtree().and(sharing_off))).await?;
         let moved = Update::rows(subtree(page))
             .set("space_id", target)
             .set("parent_id", when(col("id").eq(page), null(), col("parent_id")))
@@ -3383,7 +3383,7 @@ async fn moving_a_subtree_to_another_space_rewrites_each_row_by_its_place() -> D
     assert_eq!(db.get("files", [file]).await?.expect("the file").get::<Uuid>("space_id")?, open);
     assert_eq!(db.get("files", [outside]).await?.expect("the file").get::<Uuid>("space_id")?, w.space);
     // Sharing is allowed there: the links stay.
-    assert_eq!(rows_in(&db, Query::table("shares")).await?, 3);
+    assert_eq!(rows_in(&db, Query::table("shares").whole()).await?, 3);
     assert_eq!(titles(&db.query(children(open, None)).await?), ["already there", "a"]);
     assert!(db.query(children(w.space, Some(t.root))).await?.is_empty());
 
@@ -3392,7 +3392,7 @@ async fn moving_a_subtree_to_another_space_rewrites_each_row_by_its_place() -> D
     assert_eq!(move_to_space(&db, t.a, closed).await?, 3);
     assert_eq!(place(t.a).await?, (closed, None, "a0".to_string()));
     assert_eq!(place(t.c).await?, (closed, Some(t.b), "a0".to_string()));
-    assert_eq!(column::<String>(&db.query(Query::table("shares").columns(["key"])).await?, "key"), ["root-key"]);
+    assert_eq!(column::<String>(&db.query(Query::table("shares").whole().columns(["key"])).await?, "key"), ["root-key"]);
     assert_eq!(db.get("files", [file]).await?.expect("the file").get::<Uuid>("space_id")?, closed);
     Ok(())
 }
@@ -3471,7 +3471,7 @@ async fn two_thousand_pages_are_inserted_by_one_statement_or_none() -> DbResult<
         Some(uuid(404)),
     ));
     assert_eq!(db.insert(orphan).await.unwrap_err().code, ErrorCode::ForeignKeyViolation);
-    assert_eq!(rows_in(&db, Query::table("pages")).await?, 2000);
+    assert_eq!(rows_in(&db, Query::table("pages").whole()).await?, 2000);
     assert!(db.get("pages", [copy(5000)]).await?.is_none());
     Ok(())
 }
@@ -3908,7 +3908,7 @@ async fn a_new_page_goes_after_its_last_sibling_with_its_links_or_not_at_all() -
     let foreign = new_page(&db, other_space, None, "a0", "Foreign").await?;
     let titled = |title: &'static str| {
         let db = db.clone();
-        async move { rows_in(&db, Query::table("pages").filter(col("title").eq(title))).await }
+        async move { rows_in(&db, Query::table("pages").whole().filter(col("title").eq(title))).await }
     };
 
     // Two roots and a child, with links to pages that may not exist.
@@ -3994,8 +3994,8 @@ async fn a_new_page_goes_after_its_last_sibling_with_its_links_or_not_at_all() -
     let failed = create_base(&db, w.space, "Broken", &["Name", "Status", " name"], w.ann).await.unwrap_err();
     assert!(failed.violates("base_properties_name_key"));
     assert_eq!(titled("Broken").await?, 0);
-    assert_eq!(rows_in(&db, Query::table("base_properties")).await?, 3);
-    assert_eq!(rows_in(&db, Query::table("base_rows")).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("base_properties").whole()).await?, 3);
+    assert_eq!(rows_in(&db, Query::table("base_rows").whole()).await?, 1);
     Ok(())
 }
 
@@ -4117,8 +4117,8 @@ async fn a_stale_save_changes_nothing_and_of_two_at_once_one_wins() -> DbResult<
     );
     assert_eq!((row.get::<Uuid>("last_editor_id")?, row.get::<Timestamp>("updated_at")?), (w.ann, stamp));
     assert_eq!(rows_in(&db, Query::table("page_links").range(KeyRange::eq([page]))).await?, 1);
-    assert_eq!(rows_in(&db, Query::table("synced_blocks")).await?, 0);
-    assert_eq!(rows_in(&db, Query::table("page_versions")).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("synced_blocks").whole()).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("page_versions").whole()).await?, 0);
     assert_eq!(save_page(&db, Save::new(uuid(404), 0, json!({}), "")).await?, Saved::Gone);
 
     // Two sessions save from version 5 at the same moment. The second
@@ -4283,7 +4283,7 @@ async fn watchers_of_an_edited_page_are_told_once_per_window() -> DbResult<()> {
         let told = Query::table("notifications").alias("n").index("notifications_user_idx", KeyRange::eq([col("w.user_id")]));
         told.filter(all([col("n.page_id").eq(page), col("n.kind").eq("page.updated"), col("n.created_at").gt(now() - hours(7))]))
     };
-    let watching = || Query::table("watchers").alias("w").filter(col("w.page_id").eq(page).or(col("w.space_id").eq(space)));
+    let watching = || Query::table("watchers").alias("w").whole().filter(col("w.page_id").eq(page).or(col("w.space_id").eq(space)));
     let to_tell = watching().filter(col("w.user_id").not_in_list(uuids(&[ann]))).filter(exists(recently_told()).not());
     let to_tell: Vec<Uuid> = db.query(to_tell.select("user_id", col("w.user_id")).distinct()).await?.column()?;
     assert_eq!(to_tell.len(), 4);
@@ -4324,7 +4324,7 @@ async fn watchers_of_an_edited_page_are_told_once_per_window() -> DbResult<()> {
     let mailed =
         db.update(Update::rows(Query::table("notifications").keys(ids(&inserted).into_iter().map(|id| [id]))).set("emailed_at", now())).await?;
     assert_eq!(mailed.affected(), 2);
-    assert_eq!(rows_in(&db, Query::table("notifications").filter(col("emailed_at").is_not_null())).await?, 2);
+    assert_eq!(rows_in(&db, Query::table("notifications").whole().filter(col("emailed_at").is_not_null())).await?, 2);
 
     // The next edit, minutes later: they have just been told.
     let again = watching().filter(exists(recently_told()));
@@ -4873,8 +4873,8 @@ async fn a_comment_thread_reads_with_its_people_and_falls_with_its_first_comment
             .await?;
     }
     assert_eq!(db.delete(Delete::from("comments").key([uuid(11)])).await?.affected(), 1);
-    assert_eq!(numbers(&db.query(Query::table("comments").columns(["id"])).await?), [12]);
-    let left = db.query(Query::table("notifications").columns(["comment_id"])).await?;
+    assert_eq!(numbers(&db.query(Query::table("comments").whole().columns(["id"])).await?), [12]);
+    let left = db.query(Query::table("notifications").whole().columns(["comment_id"])).await?;
     assert_eq!(column::<Uuid>(&left, "comment_id"), [uuid(12)]);
     Ok(())
 }
@@ -4947,9 +4947,9 @@ async fn files_are_listed_by_page_and_removed_by_storage_key() -> DbResult<()> {
     assert!(db.get("files", [uuid(4)]).await?.expect("the file").is_null("page_id")?);
 
     // Removing by storage key, which is neither unique nor indexed.
-    assert_eq!(db.delete(Delete::from("files").filter(col("storage_key").eq("key-2"))).await?.affected(), 2);
-    assert_eq!(db.delete(Delete::from("files").filter(col("storage_key").eq("key-2"))).await?.affected(), 0);
-    assert_eq!(rows_in(&db, Query::table("files")).await?, 3);
+    assert_eq!(db.delete(Delete::from("files").whole().filter(col("storage_key").eq("key-2"))).await?.affected(), 2);
+    assert_eq!(db.delete(Delete::from("files").whole().filter(col("storage_key").eq("key-2"))).await?.affected(), 0);
+    assert_eq!(rows_in(&db, Query::table("files").whole()).await?, 3);
     Ok(())
 }
 
@@ -4993,7 +4993,7 @@ async fn a_share_is_created_or_patched_by_one_upsert() -> DbResult<()> {
     assert_eq!((patched.get::<Uuid>("id")?, patched.get::<Uuid>("created_by")?), (created.get::<Uuid>("id")?, w.ann));
     let cleared = db.insert(share_page("key-three", page, Some(false), Some(false), w.bob)).await?.one()?;
     assert_eq!(flags(&cleared)?, ("key-one".to_string(), false, false));
-    assert_eq!(rows_in(&db, Query::table("shares")).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("shares").whole()).await?, 1);
 
     // The upsert's target is the page; a key that another page's share
     // holds is still an error, and names its own index.
@@ -5005,7 +5005,7 @@ async fn a_share_is_created_or_patched_by_one_upsert() -> DbResult<()> {
     // Unsharing, once.
     assert_eq!(db.delete(Delete::from("shares").index("shares_page_id_key", KeyRange::eq([page]))).await?.affected(), 1);
     assert_eq!(db.delete(Delete::from("shares").index("shares_page_id_key", KeyRange::eq([page]))).await?.affected(), 0);
-    assert_eq!(column::<String>(&db.query(Query::table("shares").columns(["key"])).await?, "key"), ["key-other"]);
+    assert_eq!(column::<String>(&db.query(Query::table("shares").whole().columns(["key"])).await?, "key"), ["key-other"]);
     Ok(())
 }
 
@@ -5044,7 +5044,7 @@ async fn favorites_and_watches_are_added_once_and_listed_in_the_order_added() ->
     assert_eq!(db.insert(favor_space(ann, space)).await?.affected(), 1);
     assert_eq!(db.insert(favor_space(ann, space)).await?.affected(), 0);
     assert_eq!(db.insert(favor_space(ann, hidden)).await?.affected(), 1);
-    assert_eq!(rows_in(&db, Query::table("favorites")).await?, 7);
+    assert_eq!(rows_in(&db, Query::table("favorites").whole()).await?, 7);
     // A favourite is of a page or of a space.
     let both = db.insert(Insert::into("favorites").set("user_id", bob).set("page_id", uuid(2)).set("space_id", hidden)).await.unwrap_err();
     assert!(both.code == ErrorCode::CheckViolation && both.violates("favorites_check"));
@@ -5097,7 +5097,7 @@ async fn favorites_and_watches_are_added_once_and_listed_in_the_order_added() ->
     assert!(db.query_opt(watches_space(bob)).await?.is_none());
     assert_eq!(db.delete(Delete::from("watchers").index("watchers_page_key", KeyRange::eq([ann, uuid(1)]))).await?.affected(), 1);
     assert_eq!(db.delete(Delete::from("watchers").index("watchers_space_key", KeyRange::eq([ann, space]))).await?.affected(), 1);
-    assert_eq!(rows_in(&db, Query::table("watchers")).await?, 0);
+    assert_eq!(rows_in(&db, Query::table("watchers").whole()).await?, 0);
     Ok(())
 }
 
@@ -5147,7 +5147,7 @@ async fn labels_are_made_once_counted_by_readable_pages_and_collected_when_unuse
     db.update(Update::table("pages").key([uuid(4)]).set("deleted_at", now())).await?;
     // The name is unique as written: lower-casing it is the caller's job.
     assert_eq!(add_labels(&db, uuid(1), &["Rust"]).await?, (1, 1));
-    assert_eq!(rows_in(&db, Query::table("labels")).await?, 6);
+    assert_eq!(rows_in(&db, Query::table("labels").whole()).await?, 6);
 
     // The labels of a page, by name.
     let of_page = |n: u128| {
@@ -5163,7 +5163,7 @@ async fn labels_are_made_once_counted_by_readable_pages_and_collected_when_unuse
     // are not listed.
     let counted = |needle: &str| {
         Query::table("labels")
-            .alias("l")
+            .alias("l").whole()
             .join(Query::table("page_labels").alias("pl").index("page_labels_label_idx", KeyRange::eq([col("l.id")])))
             .join(Query::table("pages").alias("p").key([col("pl.page_id")]).filter(readable(ann)))
             .filter(val(needle.is_empty()).or(col("l.name").like(format!("%{}%", like_escape(needle)))))
@@ -5916,7 +5916,7 @@ async fn rows_are_patched_stripped_and_deleted_in_bulk() -> DbResult<()> {
     let gone =
         db.delete(Delete::rows(Query::table("base_rows").keys(asked.map(|id| [id])).filter(col("page_id").eq(base))).returning(["id"])).await?;
     assert_eq!((gone.affected(), ids(&gone)), (2, vec![uuid(3), uuid(4)]));
-    assert_eq!(rows_in(&db, Query::table("base_rows")).await?, 1199);
+    assert_eq!(rows_in(&db, Query::table("base_rows").whole()).await?, 1199);
     Ok(())
 }
 
@@ -6824,7 +6824,7 @@ async fn json_is_stored_in_jsonb_key_order_and_compared_by_structure() -> DbResu
         (compared.get::<bool>("distinct_null")?, compared.get::<bool>("null_distinct_null")?, compared.get::<Option<bool>>("equals_null")?),
         (true, false, None)
     );
-    assert_eq!(rows_in(&db, Query::table("base_rows").filter(col("cells").is_not_distinct_from(reordered))).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("base_rows").whole().filter(col("cells").is_not_distinct_from(reordered))).await?, 1);
 
     // Members: as JSON or as text, by key and by index, from either end.
     let members = of_row()
@@ -6975,13 +6975,13 @@ async fn the_leader_lease_passes_only_when_released_or_expired() -> DbResult<()>
     assert!(!claim_lease(&db, leader, 10.0).await?);
 
     // A clean shutdown releases the lease, and only its holder's.
-    assert_eq!(db.delete(Delete::from("realtime_leader").filter(col("holder").eq(leader))).await?.affected(), 0);
-    assert_eq!(db.delete(Delete::from("realtime_leader").filter(col("holder").eq(follower))).await?.affected(), 1);
+    assert_eq!(db.delete(Delete::from("realtime_leader").whole().filter(col("holder").eq(leader))).await?.affected(), 0);
+    assert_eq!(db.delete(Delete::from("realtime_leader").whole().filter(col("holder").eq(follower))).await?.affected(), 1);
     assert_eq!(holder().await?, None);
     assert!(claim_lease(&db, "copy-c", 10.0).await?);
 
     // A lease left behind by a copy that died long ago is no obstacle.
-    db.delete(Delete::from("realtime_leader")).await?;
+    db.delete(Delete::from("realtime_leader").whole()).await?;
     db.insert(Insert::into("realtime_leader").set("holder", "long-dead").set("expires_at", now() - hours(3))).await?;
     assert!(claim_lease(&db, leader, 10.0).await?);
     assert_eq!(holder().await?.as_deref(), Some(leader));
@@ -6990,6 +6990,6 @@ async fn the_leader_lease_passes_only_when_released_or_expired() -> DbResult<()>
     let second = db.insert(Insert::into("realtime_leader").set("id", 2).set("holder", "x").set("expires_at", now())).await.unwrap_err();
     assert_eq!(second.code, ErrorCode::CheckViolation);
     assert!(second.violates("realtime_leader_id_check"));
-    assert_eq!(rows_in(&db, Query::table("realtime_leader")).await?, 1);
+    assert_eq!(rows_in(&db, Query::table("realtime_leader").whole()).await?, 1);
     Ok(())
 }

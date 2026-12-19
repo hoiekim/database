@@ -87,7 +87,7 @@ final class SchemaTests: IntegrationCase {
         try db.dropTable("orders")
         try db.dropTableIfExists("orders")
         code(.notFound) { try self.db.dropTable("orders") }
-        code(.notFound) { try self.db.query(Query.table("orders")) }
+        code(.notFound) { try self.db.query(Query.table("orders").planned()) }
     }
 }
 
@@ -213,7 +213,7 @@ final class ValuesTests: IntegrationCase {
         third.append(contentsOf: [any Expressible](repeating: null(), count: 13))
         _ = try db.insert(Insert.into("things").columns(columns).values(first).values(second).values(third))
 
-        let rows = try db.query(Query.table("things"))
+        let rows = try db.query(Query.table("things").planned())
         XCTAssertEqual(rows.columns, columns)
         XCTAssertEqual(rows.affected, 3)
         XCTAssertEqual(rows.count, 3)
@@ -247,12 +247,12 @@ final class ValuesTests: IntegrationCase {
 
         // Values as keys and in expressions.
         XCTAssertEqual(try db.get("things", [1])?["uid"], .uuid(uid))
-        var found = try db.query(Query.table("things").filter(col("at").eq(at)).select("id", col("id")))
+        var found = try db.query(Query.table("things").planned().filter(col("at").eq(at)).select("id", col("id")))
         XCTAssertEqual(found.column(at: 0), [.int(1)])
         let threshold = try DecimalValue("5.001")
-        found = try db.query(Query.table("things").filter(col("money").gt(threshold)).select("id", col("id")))
+        found = try db.query(Query.table("things").planned().filter(col("money").gt(threshold)).select("id", col("id")))
         XCTAssertEqual(found.column(at: 0), [.int(1)])
-        found = try db.query(Query.table("things").filter(col("doc").jsonText(["a", 3, "k"]).eq("v")).select("id", col("id")))
+        found = try db.query(Query.table("things").planned().filter(col("doc").jsonText(["a", 3, "k"]).eq("v")).select("id", col("id")))
         XCTAssertEqual(found.column(at: 0), [.int(1)])
 
         // Times far from now are read as they are held.
@@ -299,7 +299,7 @@ final class StatementTests: IntegrationCase {
         XCTAssertEqual(skipped.affected, 0)
         XCTAssertEqual(skipped.count, 0)
         let copied = try db.insert(
-            Insert.into("users").columns(["name", "age"]).fromQuery(Query.table("users").select("name", concat([col("name"), "2"])).select("age", col("age")))
+            Insert.into("users").columns(["name", "age"]).fromQuery(Query.table("users").planned().select("name", concat([col("name"), "2"])).select("age", col("age")))
         )
         XCTAssertEqual(copied.affected, 3)
 
@@ -307,14 +307,14 @@ final class StatementTests: IntegrationCase {
         let swap = Update.table("users").key([1]).filter(col("age").eq(0)).set("age", col("age") + 1).returning(["age"]).returningExpr("was", old("age"))
         XCTAssertEqual(try db.update(swap).one().dictionary, ["age": .int(1), "was": .int(0)])
         XCTAssertEqual(try db.update(swap).affected, 0)
-        let raised = try db.update(Update.table("users").filter(col("age").ge(30)).set("age", col("age") + 100))
+        let raised = try db.update(Update.table("users").planned().filter(col("age").ge(30)).set("age", col("age") + 100))
         XCTAssertEqual(raised.affected, 4)
 
         let gone = try db.delete(Delete.from("users").key([3]).returning(["name"]))
         XCTAssertEqual(try gone.one()["name"], .text("cy"))
         XCTAssertNil(try db.get("users", [3]))
-        XCTAssertEqual(try db.delete(Delete.from("users").filter(col("name").like("%2"))).affected, 3)
-        XCTAssertEqual(try db.query(Query.table("users")).column("name"), [.text("ann"), .text("bob")])
+        XCTAssertEqual(try db.delete(Delete.from("users").planned().filter(col("name").like("%2"))).affected, 3)
+        XCTAssertEqual(try db.query(Query.table("users").planned()).column("name"), [.text("ann"), .text("bob")])
     }
 
     func testAQueryWithARangeAJoinAFilterAndAggregates() throws {
@@ -372,7 +372,7 @@ final class StatementTests: IntegrationCase {
         _ = try db.insert(Insert.into("users").set("name", "dee"))
         let counted = try db.query(
             Query.table("users")
-                .alias("u")
+                .alias("u").planned()
                 .leftJoin(Query.table("orders").alias("o").index("orders_user_day", KeyRange.eq([col("u.id")])).limit(1))
                 .select("name", col("u.name"))
                 .select("latest", col("o.day"))
@@ -383,7 +383,7 @@ final class StatementTests: IntegrationCase {
         XCTAssertEqual(counted.dictionaries()[3], ["name": .text("dee"), "latest": .null, "orders": .int(0), "any": .bool(false)])
 
         let paged = try db.query(
-            Query.table("orders").filter(col("paid")).orderBy(col("amount").desc()).orderBy(col("day")).offset(2).limit(3).withTotal().columns(["amount"])
+            Query.table("orders").planned().filter(col("paid")).orderBy(col("amount").desc()).orderBy(col("day")).offset(2).limit(3).withTotal().columns(["amount"])
         )
         XCTAssertEqual(paged.count, 3)
         XCTAssertEqual(paged.affected, 3)
@@ -393,7 +393,7 @@ final class StatementTests: IntegrationCase {
         XCTAssertEqual(row.dictionary, ["sum": .int(3), "text": .text("A"), "list": .list([.int(1), .text("b")])])
         XCTAssertNil(try db.queryOpt(Query.table("users").key([99])))
         code(.notFound) { try self.db.queryOne(Query.table("users").key([99])) }
-        code(.invalidRequest) { try self.db.queryOne(Query.table("users")) }
+        code(.invalidRequest) { try self.db.queryOne(Query.table("users").planned()) }
     }
 
     func testTreesAndFullTextSearch() throws {
@@ -448,7 +448,7 @@ final class StatementTests: IntegrationCase {
             }
             _ = try db.insert(insert)
         }
-        let rows = try db.query(Query.table("big"))
+        let rows = try db.query(Query.table("big").planned())
         XCTAssertEqual(rows.count, 48)
         XCTAssertEqual(rows.affected, 48)
         for row in rows {
@@ -463,7 +463,7 @@ final class StatementTests: IntegrationCase {
         defer {
             conn.close()
         }
-        try conn.send(.query(Query.table("big").spec))
+        try conn.send(.query(Query.table("big").planned().spec))
         var frames: [(RowSet, Bool)] = []
         while frames.isEmpty || frames[frames.count - 1].1 {
             guard case .rows(let set, let more) = try conn.receive() else {
@@ -498,19 +498,19 @@ final class StatementTests: IntegrationCase {
         let orphan = Insert.into("orders").set("user_id", 99).set("day", newYear).set("amount", 1)
         XCTAssertEqual(code(.foreignKeyViolation) { try self.db.insert(orphan) }?.constraint, "orders_user_id_fkey")
         code(.typeMismatch) { try self.db.insert(Insert.into("users").set("name", 5)) }
-        code(.typeMismatch) { try self.db.query(Query.table("users").filter(col("name").eq(5))) }
-        code(.notFound) { try self.db.query(Query.table("nothing")) }
+        code(.typeMismatch) { try self.db.query(Query.table("users").planned().filter(col("name").eq(5))) }
+        code(.notFound) { try self.db.query(Query.table("nothing").planned()) }
         code(.notFound) { try self.db.query(Query.table("users").index("no_such_index", KeyRange.all())) }
         code(.arithmetic) { try self.db.query(Query.row().select("x", val(1) / 0)) }
         let large = try DecimalValue("1e14")
         code(.outOfRange) { try self.db.insert(Insert.into("orders").set("user_id", 1).set("day", newYear).set("amount", large)) }
         // An error is an answer: the connection carries on, and nothing
         // was written.
-        XCTAssertEqual(try db.query(Query.table("users")).column("name"), [.text("ann")])
+        XCTAssertEqual(try db.query(Query.table("users").planned()).column("name"), [.text("ann")])
         // A delete takes its children with it, as the foreign key says.
         _ = try db.insert(Insert.into("orders").set("user_id", 1).set("day", newYear).set("amount", 1))
         XCTAssertEqual(try db.delete(Delete.from("users").key([1])).affected, 1)
-        XCTAssertEqual(try db.query(Query.table("orders")).count, 0)
+        XCTAssertEqual(try db.query(Query.table("orders").planned()).count, 0)
     }
 }
 
@@ -545,7 +545,7 @@ final class TransactionTests: IntegrationCase {
         try tx.commit()
         XCTAssertEqual(try balance(1), 50)
         XCTAssertTrue(tx.ended)
-        code(.transactionAborted) { try tx.query(Query.table("accounts")) }
+        code(.transactionAborted) { try tx.query(Query.table("accounts").planned()) }
         code(.transactionAborted) { try tx.commit() }
 
         XCTAssertThrowsError(try db.exclusive { tx -> Void in
@@ -613,7 +613,7 @@ final class TransactionTests: IntegrationCase {
         _ = try tx.update(set(1, 10))
         try tx.savepoint("before")
         code(.uniqueViolation) { try tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0)) }
-        code(.transactionAborted) { try tx.query(Query.table("accounts")) }
+        code(.transactionAborted) { try tx.query(Query.table("accounts").planned()) }
         try tx.rollbackTo("before")
         _ = try tx.update(set(2, 20))
         try tx.savepoint("again")
@@ -625,7 +625,7 @@ final class TransactionTests: IntegrationCase {
         XCTAssertEqual(try balance(2), 20)
 
         tx = try db.begin()
-        code(.notFound) { try tx.query(Query.table("nothing")) }
+        code(.notFound) { try tx.query(Query.table("nothing").planned()) }
         code(.transactionAborted) { try tx.commit() }
         XCTAssertTrue(tx.ended)
     }
@@ -727,7 +727,7 @@ final class TransactionTests: IntegrationCase {
         }
         XCTAssertEqual(runs, [0, 1])
         XCTAssertEqual(try balance(1), 101)
-        XCTAssertEqual(try db.query(Query.table("accounts").filter(col("id").ge(10))).column("id"), (20..<29).map { Value.int(Int64($0)) })
+        XCTAssertEqual(try db.query(Query.table("accounts").planned().filter(col("id").ge(10))).column("id"), (20..<29).map { Value.int(Int64($0)) })
     }
 
     func testAReadingTransactionSeesOneMoment() throws {
@@ -736,7 +736,7 @@ final class TransactionTests: IntegrationCase {
         _ = try db.update(set(1, 7))
         _ = try db.insert(Insert.into("accounts").set("id", 3).set("balance", 1))
         XCTAssertEqual(try balance(1, tx), 100)
-        XCTAssertEqual(try tx.query(Query.table("accounts")).count, 2)
+        XCTAssertEqual(try tx.query(Query.table("accounts").planned()).count, 2)
         code(.invalidRequest) { try tx.update(self.set(1, 0)) }
         let moment = try tx.nowMicros()
         usleep(10_000)
@@ -744,7 +744,7 @@ final class TransactionTests: IntegrationCase {
         try tx.commit()
         XCTAssertEqual(try balance(1), 7)
         let total = try db.read { tx -> Int64 in
-            return try tx.query(Query.table("accounts")).column("balance").compactMap { $0.intValue }.reduce(0, +)
+            return try tx.query(Query.table("accounts").planned()).column("balance").compactMap { $0.intValue }.reduce(0, +)
         }
         XCTAssertEqual(total, 108)
     }
@@ -824,7 +824,7 @@ final class LockAndTimeoutTests: IntegrationCase {
         // Every row is read and matched against a pattern that never
         // matches.
         let never = col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")
-        let slow = Query.table("big").filter(never).select("n", count())
+        let slow = Query.table("big").planned().filter(never).select("n", count())
         var quickest = Double.infinity
         for _ in 0..<3 {
             let began = Date()
@@ -835,7 +835,7 @@ final class LockAndTimeoutTests: IntegrationCase {
         // the machine is.
         let hurried = try another(Settings(statementTimeout: max(quickest / 8, 0.001)))
         code(.timeout) { try hurried.query(slow) }
-        code(.timeout) { try hurried.update(Update.table("big").filter(never.not()).set("text", "x")) }
+        code(.timeout) { try hurried.update(Update.table("big").planned().filter(never.not()).set("text", "x")) }
         // The connection is still good, and nothing was changed.
         XCTAssertEqual(try hurried.get("big", [1])?["text"].stringValue?.utf8.count, 27 * 40)
     }
@@ -947,14 +947,14 @@ final class AdministrationTests: IntegrationCase {
         try admin.admin.restore(replace: true, from: once(dump))
         // The database was replaced under the old connections: they are
         // told to reconnect, and a new client reads what the dump held.
-        code(.unavailable) { try self.db.query(Query.table("users")) }
+        code(.unavailable) { try self.db.query(Query.table("users").planned()) }
         let restored = try Client.connect(server.config(dbName))
         defer {
             restored.close()
         }
-        XCTAssertEqual(try restored.query(Query.table("users")).column("name"), [.text("ann"), .text("bob")])
+        XCTAssertEqual(try restored.query(Query.table("users").planned()).column("name"), [.text("ann"), .text("bob")])
         code(.invalidRequest) { try admin.admin.restore(replace: true, from: once(Array(dump[0..<(dump.count / 2)]))) }
-        XCTAssertEqual(try restored.query(Query.table("users")).column("name"), [.text("ann"), .text("bob")])
+        XCTAssertEqual(try restored.query(Query.table("users").planned()).column("name"), [.text("ann"), .text("bob")])
     }
 }
 
@@ -990,23 +990,23 @@ final class RoleTests: IntegrationCase {
         // The role is named in the greeting's database, which this
         // client's protocol version has like every other.
         let reader = try asRole("reader", "reader-password")
-        XCTAssertEqual(try reader.query(Query.table("users").columns(["name"])).column(at: 0), [.text("ann")])
+        XCTAssertEqual(try reader.query(Query.table("users").planned().columns(["name"])).column(at: 0), [.text("ann")])
         let port = try server().port
         let byUrl = try Client.connect("database://\(dbName):reader-password@127.0.0.1:\(port)?role=reader")
         defer {
             byUrl.close()
         }
-        XCTAssertEqual(try byUrl.query(Query.table("users")).count, 1)
+        XCTAssertEqual(try byUrl.query(Query.table("users").planned()).count, 1)
 
         // No statement reads or changes a table without the right, and the
         // refusal names the role.
-        let read = code(.accessDenied) { try reader.query(Query.table("orders")) }
+        let read = code(.accessDenied) { try reader.query(Query.table("orders").planned()) }
         XCTAssertTrue(read?.message.contains("role \"reader\"") ?? false, "\(String(describing: read))")
         XCTAssertTrue(read?.message.contains("\"orders\"") ?? false, "\(String(describing: read))")
         let writes: [() throws -> Void] = [
             { _ = try reader.insert(Insert.into("users").set("name", "bob")) },
-            { _ = try reader.update(Update.table("users").filter(col("name").eq("ann")).set("age", 1)) },
-            { _ = try reader.delete(Delete.from("users").filter(col("name").eq("ann"))) },
+            { _ = try reader.update(Update.table("users").planned().filter(col("name").eq("ann")).set("age", 1)) },
+            { _ = try reader.delete(Delete.from("users").planned().filter(col("name").eq("ann"))) },
             { try reader.dropTable("users") },
         ]
         for write in writes {
@@ -1015,13 +1015,13 @@ final class RoleTests: IntegrationCase {
         }
         // The role is still served after a refusal, and nothing was
         // changed.
-        XCTAssertEqual(try reader.query(Query.table("users").columns(["name", "age"])).dictionaries(), [["name": .text("ann"), "age": .int(0)]])
+        XCTAssertEqual(try reader.query(Query.table("users").planned().columns(["name", "age"])).dictionaries(), [["name": .text("ann"), "age": .int(0)]])
 
         // The database's own password does beside the role what it always
         // did.
         _ = try db.insert(Insert.into("users").set("name", "bob"))
-        XCTAssertEqual(try db.query(Query.table("orders")).count, 0)
-        XCTAssertEqual(try reader.query(Query.table("users").columns(["name"]).orderBy(col("name"))).column(at: 0), [.text("ann"), .text("bob")])
+        XCTAssertEqual(try db.query(Query.table("orders").planned()).count, 0)
+        XCTAssertEqual(try reader.query(Query.table("users").planned().columns(["name"]).orderBy(col("name"))).column(at: 0), [.text("ann"), .text("bob")])
     }
 
     func testARoleConnectsWithItsOwnPasswordAndNoOther() throws {
@@ -1041,15 +1041,15 @@ final class RoleTests: IntegrationCase {
 
     func testARevokeBindsTheNextStatementOfARoleAlreadyConnected() throws {
         let reader = try asRole("reader", "reader-password")
-        XCTAssertEqual(try reader.query(Query.table("users")).count, 1)
+        XCTAssertEqual(try reader.query(Query.table("users").planned()).count, 1)
         // The revoke is answered when the command returns, and the read
         // that begins after it goes over the connection made before it.
         try server().role(["revoke", dbName, "reader", "read", "users"])
-        let refused = code(.accessDenied) { try reader.query(Query.table("users")) }
+        let refused = code(.accessDenied) { try reader.query(Query.table("users").planned()) }
         XCTAssertTrue(refused?.message.contains("role \"reader\"") ?? false, "\(String(describing: refused))")
         try server().role(["grant", dbName, "reader", "read"])
-        XCTAssertEqual(try reader.query(Query.table("users")).count, 1)
-        XCTAssertEqual(try reader.query(Query.table("orders")).count, 0)
+        XCTAssertEqual(try reader.query(Query.table("users").planned()).count, 1)
+        XCTAssertEqual(try reader.query(Query.table("orders").planned()).count, 0)
     }
 }
 
@@ -1079,14 +1079,14 @@ final class RestartTests: XCTestCase {
         XCTAssertThrowsError(try db.ping()) { error in
             XCTAssertEqual((error as? DbError)?.code, .connection, "\(error)")
         }
-        XCTAssertEqual(try db.query(Query.table("t")).column(at: 0), [.int(1)])
+        XCTAssertEqual(try db.query(Query.table("t").planned()).column(at: 0), [.int(1)])
         // A connection that has sat idle is tried with a ping first, so
         // its caller sees nothing of the restart.
         try server.restart()
         for conn in db.pool.idle {
             conn.lastUsed -= 60
         }
-        XCTAssertEqual(try db.query(Query.table("t")).column(at: 0), [.int(1)])
+        XCTAssertEqual(try db.query(Query.table("t").planned()).column(at: 0), [.int(1)])
     }
 
     func testAClientWhoseDatabaseIsGoneFromTheServerFindsTheOneThatIsThereNext() throws {
@@ -1109,12 +1109,12 @@ final class RestartTests: XCTestCase {
         try admin.admin.dropDatabase("moved")
         try admin.admin.createDatabase("moved", password: testPassword)
         // The connection it had is told so once, and is not kept.
-        XCTAssertThrowsError(try db.query(Query.table("t"))) { error in
+        XCTAssertThrowsError(try db.query(Query.table("t").planned())) { error in
             XCTAssertEqual((error as? DbError)?.code, .unavailable, "\(error)")
         }
         try db.createTable(table)
         _ = try db.insert(Insert.into("t").set("id", 2))
-        XCTAssertEqual(try db.query(Query.table("t")).column(at: 0), [.int(2)])
+        XCTAssertEqual(try db.query(Query.table("t").planned()).column(at: 0), [.int(2)])
         // A dump is told so the same way, and its connection is not kept
         // either.
         try admin.admin.dropDatabase("moved")
@@ -1161,6 +1161,6 @@ final class TlsServerTests: XCTestCase {
         }
         try clear.createTable(TableDef("notes").column(ColumnDef("id", .int)).primaryKey(["id"]))
         _ = try clear.insert(Insert.into("notes").set("id", 1))
-        XCTAssertEqual(try clear.query(Query.table("notes")).column(at: 0), [.int(1)])
+        XCTAssertEqual(try clear.query(Query.table("notes").planned()).column(at: 0), [.int(1)])
     }
 }

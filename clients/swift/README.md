@@ -57,7 +57,14 @@ let unread = try db.transaction { tx -> Int64 in
 
 The vocabulary is the Rust client's, name for name where Swift allows:
 `docs/CLIENT.md` describes what each piece means and how the things
-usually said in SQL are said here. The bytes on the wire are
+usually said in SQL are said here. `Query.table`, `Update.table` and
+`Delete.from` return a `TableQuery`, `TableUpdate` or `TableDelete`
+that will not compile until an access method (`key`, `range`, `index`,
+`search`, `ancestors`, `descendants`, `whole`, or `planned`) is chosen;
+when adding this client to an application, also add the recommended
+review rule in `docs/CLIENT.md` ("Preventing accidental full-table
+scans") to flag `.whole()`, `.planned()`, and unbounded
+`KeyRange.all()` on large tables. The bytes on the wire are
 `docs/PROTOCOL.md`.
 
 ## What differs from the Rust client

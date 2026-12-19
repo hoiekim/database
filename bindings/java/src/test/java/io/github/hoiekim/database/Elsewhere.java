@@ -43,7 +43,7 @@ final class Elsewhere {
                     for (int id = 1; id <= 10; id++) {
                         db.insert(Insert.into("items").set("id", id));
                     }
-                    db.query(Query.table("items").filter(Expr.col("id").eq(3)));
+                    db.query(Query.table("items").planned().filter(Expr.col("id").eq(3)));
                 }
             }
             default -> throw new IllegalArgumentException(args[0]);

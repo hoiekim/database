@@ -290,7 +290,7 @@ std::string shapes(const std::vector<Seen>& seen) {
 }
 
 rq::Prepared prepared(std::uint64_t id) {
-    return rq::Prepared{id, codec::boxed(rq::Query{Query::table("t").spec()}), {}};
+    return rq::Prepared{id, codec::boxed(rq::Query{Query::table("t").planned().spec()}), {}};
 }
 
 }  // namespace
@@ -308,7 +308,7 @@ TEST(a_prepared_statement_is_sent_once_and_named_by_its_number_after) {
     db.exclusive([&](Transaction& tx) { tx.execute(p, {5}); });
     CHECK_EQ(shapes(server.taken()), "21- 22- 20- 4");
     // Another statement goes with its text, the first time.
-    Prepared other(Query::table("t"));
+    Prepared other(Query::table("t").planned());
     db.batch(Batch().add_prepared(other));
     db.execute(other);
     CHECK_EQ(shapes(server.taken()), "21+ 19-");
@@ -317,7 +317,7 @@ TEST(a_prepared_statement_is_sent_once_and_named_by_its_number_after) {
 TEST(a_statement_the_server_let_go_of_is_sent_again_whole) {
     Played server;
     Client db(server.config());
-    Prepared p(Query::table("t"));
+    Prepared p(Query::table("t").planned());
     db.execute(p);
     bool forgot = true;
     server.answer = [&](const Seen& s) -> std::optional<Bytes> {
@@ -427,9 +427,9 @@ TEST(a_transaction_begins_with_its_first_statement_that_left) {
     // A statement that could not be sent did not begin it: the next one
     // does.
     db.exclusive([](Transaction& tx) {
-        CHECK_THROWS(std::out_of_range, tx.query(Query::table("t").offset(-1)));
-        tx.query(Query::table("t"));
-        tx.query(Query::table("t"));
+        CHECK_THROWS(std::out_of_range, tx.query(Query::table("t").planned().offset(-1)));
+        tx.query(Query::table("t").planned());
+        tx.query(Query::table("t").planned());
     });
     CHECK_EQ(shapes(server.taken()), "20 9 4");
     // One the server refused did: what follows is in that transaction,
@@ -440,8 +440,8 @@ TEST(a_transaction_begins_with_its_first_statement_that_left) {
         return std::nullopt;
     };
     DbError e = CHECK_THROWS(DbError, db.exclusive([](Transaction& tx) {
-        CHECK_THROWS(DbError, tx.query(Query::table("t")));
-        tx.query(Query::table("t"));
+        CHECK_THROWS(DbError, tx.query(Query::table("t").planned()));
+        tx.query(Query::table("t").planned());
     }));
     CHECK_EQ(e.code(), ErrorCode::LockTimeout);
     CHECK_EQ(shapes(server.taken()), "20 9 4");

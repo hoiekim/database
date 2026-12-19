@@ -207,7 +207,7 @@ class IntegrationTest {
             db.dropTable("orders");
             db.dropTableIfExists("orders");
             code(ErrorCode.NOT_FOUND, () -> db.dropTable("orders"));
-            code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("orders")));
+            code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("orders").planned()));
         }
 
         @Test
@@ -319,7 +319,7 @@ class IntegrationTest {
             third.set(0, 3L);
             db.insert(Insert.into("things").columns(columns).values(first).values(second).values(third));
 
-            Rows rows = db.query(Query.table("things"));
+            Rows rows = db.query(Query.table("things").planned());
             assertEquals(columns, rows.columns());
             assertEquals(3, rows.affected());
             Row one = rows.get(0);
@@ -358,11 +358,11 @@ class IntegrationTest {
 
             // Values as keys and in expressions.
             assertEquals(uid, db.get("things", List.of(1)).orElseThrow().get("uid"));
-            Rows found = db.query(Query.table("things").filter(col("at").eq(at)).select("id", col("id")));
+            Rows found = db.query(Query.table("things").planned().filter(col("at").eq(at)).select("id", col("id")));
             assertEquals(List.of(1L), found.column());
-            found = db.query(Query.table("things").filter(col("money").gt(new BigDecimal("5.001"))).select("id", col("id")));
+            found = db.query(Query.table("things").planned().filter(col("money").gt(new BigDecimal("5.001"))).select("id", col("id")));
             assertEquals(List.of(1L), found.column());
-            found = db.query(Query.table("things").filter(col("doc").jsonText(List.of("a", 3, "k")).eq("v"))
+            found = db.query(Query.table("things").planned().filter(col("doc").jsonText(List.of("a", 3, "k")).eq("v"))
                     .select("id", col("id")));
             assertEquals(List.of(1L), found.column());
 
@@ -425,7 +425,7 @@ class IntegrationTest {
             assertEquals(0, skipped.affected());
             assertEquals(0, skipped.size());
             Rows copied = db.insert(Insert.into("users").columns(List.of("name", "age")).fromQuery(
-                    Query.table("users").select("name", concat(col("name"), "2")).select("age", col("age"))));
+                    Query.table("users").planned().select("name", concat(col("name"), "2")).select("age", col("age"))));
             assertEquals(3, copied.affected());
 
             // Compare-and-swap: the count is the answer.
@@ -433,14 +433,14 @@ class IntegrationTest {
                     .returning(List.of("age")).returningExpr("was", old("age"));
             assertEquals(map("age", 1L, "was", 0L), db.update(swap).one().asMap());
             assertEquals(0, db.update(swap).affected());
-            Rows raised = db.update(Update.table("users").filter(col("age").ge(30)).set("age", col("age").add(100)));
+            Rows raised = db.update(Update.table("users").planned().filter(col("age").ge(30)).set("age", col("age").add(100)));
             assertEquals(4, raised.affected());
 
             Rows gone = db.delete(Delete.from("users").key(List.of(3)).returning(List.of("name")));
             assertEquals("cy", gone.one().get("name"));
             assertEquals(Optional.empty(), db.get("users", List.of(3)));
-            assertEquals(3, db.delete(Delete.from("users").filter(col("name").like("%2"))).affected());
-            assertEquals(List.of("ann", "bob"), db.query(Query.table("users")).column("name"));
+            assertEquals(3, db.delete(Delete.from("users").planned().filter(col("name").like("%2"))).affected());
+            assertEquals(List.of("ann", "bob"), db.query(Query.table("users").planned()).column("name"));
         }
 
         @Test
@@ -501,7 +501,7 @@ class IntegrationTest {
             db.insert(Insert.into("users").set("name", "dee"));
             Query ofUser = Query.table("orders").index("orders_user_day", KeyRange.eq(List.of(col("u.id"))));
             Rows counted = db.query(Query.table("users")
-                    .alias("u")
+                    .alias("u").planned()
                     .leftJoin(Query.table("orders").alias("o").index("orders_user_day", KeyRange.eq(List.of(col("u.id"))))
                             .limit(1))
                     .select("name", col("u.name"))
@@ -512,7 +512,7 @@ class IntegrationTest {
                     counted.maps().get(0));
             assertEquals(map("name", "dee", "latest", null, "orders", 0L, "any", false), counted.maps().get(3));
 
-            Rows paged = db.query(Query.table("orders").filter(col("paid")).orderBy(col("amount").desc())
+            Rows paged = db.query(Query.table("orders").planned().filter(col("paid")).orderBy(col("amount").desc())
                     .orderBy(col("day")).offset(2).limit(3).withTotal().columns(List.of("amount")));
             assertEquals(3, paged.size());
             assertEquals(3, paged.affected());
@@ -523,7 +523,7 @@ class IntegrationTest {
             assertEquals(map("sum", 3L, "text", "A", "list", List.of(1L, "b")), row.asMap());
             assertEquals(Optional.empty(), db.queryOpt(Query.table("users").key(List.of(99))));
             code(ErrorCode.NOT_FOUND, () -> db.queryOne(Query.table("users").key(List.of(99))));
-            code(ErrorCode.INVALID_REQUEST, () -> db.queryOne(Query.table("users")));
+            code(ErrorCode.INVALID_REQUEST, () -> db.queryOne(Query.table("users").planned()));
         }
 
         private List<Object> days(int... days) {
@@ -583,7 +583,7 @@ class IntegrationTest {
                 }
                 db.insert(insert);
             }
-            Rows rows = db.query(Query.table("big"));
+            Rows rows = db.query(Query.table("big").planned());
             assertEquals(48, rows.size());
             assertEquals(48, rows.affected());
             for (Row row : rows) {
@@ -596,7 +596,7 @@ class IntegrationTest {
             }
             Conn conn = new Conn(server().config(name), null, null);
             later(conn::close);
-            conn.send(new Request(Codec.QUERY, Query.table("big").spec()));
+            conn.send(new Request(Codec.QUERY, Query.table("big").planned().spec()));
             List<Response> frames = new ArrayList<>();
             while (frames.isEmpty() || frames.get(frames.size() - 1).more) {
                 frames.add(conn.receive());
@@ -636,18 +636,18 @@ class IntegrationTest {
             Insert orphan = Insert.into("orders").set("user_id", 99).set("day", LocalDate.of(2026, 1, 1)).set("amount", 1);
             assertEquals("orders_user_id_fkey", code(ErrorCode.FOREIGN_KEY_VIOLATION, () -> db.insert(orphan)).constraint());
             code(ErrorCode.TYPE_MISMATCH, () -> db.insert(Insert.into("users").set("name", 5)));
-            code(ErrorCode.TYPE_MISMATCH, () -> db.query(Query.table("users").filter(col("name").eq(5))));
-            code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("nothing")));
+            code(ErrorCode.TYPE_MISMATCH, () -> db.query(Query.table("users").planned().filter(col("name").eq(5))));
+            code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("nothing").planned()));
             code(ErrorCode.NOT_FOUND, () -> db.query(Query.table("users").index("no_such_index", KeyRange.all())));
             code(ErrorCode.ARITHMETIC, () -> db.query(Query.row().select("x", val(1).div(0))));
             code(ErrorCode.OUT_OF_RANGE, () -> db.insert(Insert.into("orders").set("user_id", 1)
                     .set("day", LocalDate.of(2026, 1, 1)).set("amount", new BigDecimal("1e14"))));
             // An error is an answer: the connection carries on, and nothing was written.
-            assertEquals(List.of("ann"), db.query(Query.table("users")).column("name"));
+            assertEquals(List.of("ann"), db.query(Query.table("users").planned()).column("name"));
             // A delete takes its children with it, as the foreign key says.
             db.insert(Insert.into("orders").set("user_id", 1).set("day", LocalDate.of(2026, 1, 1)).set("amount", 1));
             assertEquals(1, db.delete(Delete.from("users").key(List.of(1))).affected());
-            assertEquals(0, db.query(Query.table("orders")).size());
+            assertEquals(0, db.query(Query.table("orders").planned()).size());
         }
     }
 
@@ -686,7 +686,7 @@ class IntegrationTest {
             }
             assertEquals(50, balance(1));
             assertTrue(committed.isEnded());
-            code(ErrorCode.TRANSACTION_ABORTED, () -> committed.query(Query.table("accounts")));
+            code(ErrorCode.TRANSACTION_ABORTED, () -> committed.query(Query.table("accounts").planned()));
             code(ErrorCode.TRANSACTION_ABORTED, committed::commit);
 
             // A transaction closed before its commit is rolled back.
@@ -755,7 +755,7 @@ class IntegrationTest {
             tx.update(Update.table("accounts").key(List.of(1)).set("balance", 10));
             tx.savepoint("before");
             code(ErrorCode.UNIQUE_VIOLATION, () -> tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0)));
-            code(ErrorCode.TRANSACTION_ABORTED, () -> tx.query(Query.table("accounts")));
+            code(ErrorCode.TRANSACTION_ABORTED, () -> tx.query(Query.table("accounts").planned()));
             tx.rollbackTo("before");
             tx.update(Update.table("accounts").key(List.of(2)).set("balance", 20));
             tx.savepoint("again");
@@ -766,7 +766,7 @@ class IntegrationTest {
             assertEquals(List.of(10L, 20L), List.of(balance(1), balance(2)));
 
             Transaction failed = db.begin();
-            code(ErrorCode.NOT_FOUND, () -> failed.query(Query.table("nothing")));
+            code(ErrorCode.NOT_FOUND, () -> failed.query(Query.table("nothing").planned()));
             code(ErrorCode.TRANSACTION_ABORTED, failed::commit);
             assertTrue(failed.isEnded());
         }
@@ -865,7 +865,7 @@ class IntegrationTest {
             assertEquals(List.of(0, 1), runs);
             assertEquals(101, balance(1));
             assertEquals(IntStream.range(20, 29).mapToObj(n -> (Object) (long) n).collect(Collectors.toList()),
-                    db.query(Query.table("accounts").filter(col("id").ge(10))).column("id"));
+                    db.query(Query.table("accounts").planned().filter(col("id").ge(10))).column("id"));
         }
 
         @Test
@@ -875,14 +875,14 @@ class IntegrationTest {
                 db.update(Update.table("accounts").key(List.of(1)).set("balance", 7));
                 db.insert(Insert.into("accounts").set("id", 3).set("balance", 1));
                 assertEquals(100, balance(1, tx));
-                assertEquals(2, tx.query(Query.table("accounts")).size());
+                assertEquals(2, tx.query(Query.table("accounts").planned()).size());
                 code(ErrorCode.INVALID_REQUEST, () -> tx.update(Update.table("accounts").key(List.of(1)).set("balance", 0)));
                 long moment = tx.nowMicros();
                 Thread.sleep(10);
                 assertEquals(moment, tx.nowMicros());
             }
             assertEquals(7, balance(1));
-            long total = db.read(t -> t.query(Query.table("accounts")).column("balance").stream()
+            long total = db.read(t -> t.query(Query.table("accounts").planned()).column("balance").stream()
                     .mapToLong(n -> (Long) n).sum());
             assertEquals(108, total);
         }
@@ -961,7 +961,7 @@ class IntegrationTest {
             }
             // Every row is read and matched against a pattern that never matches.
             Expr never = col("text").ilike("%a%b%c%d%e%f%g%h%zzz%");
-            Query slow = Query.table("big").filter(never).select("n", count());
+            Query slow = Query.table("big").planned().filter(never).select("n", count());
             long quickest = Long.MAX_VALUE;
             for (int i = 0; i < 3; i++) {
                 long began = System.nanoTime();
@@ -973,7 +973,7 @@ class IntegrationTest {
             Duration hurry = Duration.ofNanos(Math.max(quickest / 8, 1_000_000));
             Client hurried = later(target.client(name, c -> c.withStatementTimeout(hurry)));
             code(ErrorCode.TIMEOUT, () -> hurried.query(slow));
-            code(ErrorCode.TIMEOUT, () -> hurried.update(Update.table("big").filter(never.not()).set("text", "x")));
+            code(ErrorCode.TIMEOUT, () -> hurried.update(Update.table("big").planned().filter(never.not()).set("text", "x")));
             // The connection is still good, and nothing was changed.
             assertEquals(27 * 40, hurried.get("big", List.of(1)).orElseThrow().getString("text").length());
         }
@@ -1061,12 +1061,12 @@ class IntegrationTest {
             admin.restore(new ByteArrayInputStream(dumped), true);
             // The database was replaced under the old connections: they are
             // told to reconnect, and a new client reads what the dump held.
-            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("users")));
+            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("users").planned()));
             Client restored = later(Client.connect(server.config(name)));
-            assertEquals(List.of("ann", "bob"), restored.query(Query.table("users")).column("name"));
+            assertEquals(List.of("ann", "bob"), restored.query(Query.table("users").planned()).column("name"));
             byte[] half = Arrays.copyOf(dumped, dumped.length / 2);
             code(ErrorCode.INVALID_REQUEST, () -> admin.restore(new ByteArrayInputStream(half), true));
-            assertEquals(List.of("ann", "bob"), restored.query(Query.table("users")).column("name"));
+            assertEquals(List.of("ann", "bob"), restored.query(Query.table("users").planned()).column("name"));
         }
     }
 
@@ -1100,19 +1100,19 @@ class IntegrationTest {
             // R-A1: the role is named in the greeting's database, which this
             // client's protocol version has like every other.
             Client reader = asRole("reader", "reader-password");
-            assertEquals(List.of("ann"), reader.query(Query.table("users").columns(List.of("name"))).column());
+            assertEquals(List.of("ann"), reader.query(Query.table("users").planned().columns(List.of("name"))).column());
             Client byUrl = later(Client.connect(url("reader-password", "role=reader")));
-            assertEquals(1, byUrl.query(Query.table("users")).size());
+            assertEquals(1, byUrl.query(Query.table("users").planned()).size());
 
             // R-A2: no statement reads or changes a table without the right,
             // and the refusal names the role.
-            DbException read = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("orders")));
+            DbException read = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("orders").planned()));
             assertTrue(read.message().contains("role \"reader\""), read::message);
             assertTrue(read.message().contains("\"orders\""), read::message);
             List<Executable> writes = List.of(
                     () -> reader.insert(Insert.into("users").set("name", "bob")),
-                    () -> reader.update(Update.table("users").filter(col("name").eq("ann")).set("age", 1)),
-                    () -> reader.delete(Delete.from("users").filter(col("name").eq("ann"))),
+                    () -> reader.update(Update.table("users").planned().filter(col("name").eq("ann")).set("age", 1)),
+                    () -> reader.delete(Delete.from("users").planned().filter(col("name").eq("ann"))),
                     () -> reader.dropTable("users"));
             for (Executable write : writes) {
                 DbException refused = code(ErrorCode.ACCESS_DENIED, write);
@@ -1120,13 +1120,13 @@ class IntegrationTest {
             }
             // The role is still served after a refusal, and nothing was changed.
             assertEquals(List.of(map("name", "ann", "age", 0L)),
-                    reader.query(Query.table("users").columns(List.of("name", "age"))).maps());
+                    reader.query(Query.table("users").planned().columns(List.of("name", "age"))).maps());
 
             // The database's own password does beside the role what it always did.
             db.insert(Insert.into("users").set("name", "bob"));
-            assertEquals(0, db.query(Query.table("orders")).size());
+            assertEquals(0, db.query(Query.table("orders").planned()).size());
             assertEquals(List.of("ann", "bob"),
-                    reader.query(Query.table("users").columns(List.of("name")).orderBy(col("name"))).column());
+                    reader.query(Query.table("users").planned().columns(List.of("name")).orderBy(col("name"))).column());
         }
 
         @Test
@@ -1147,15 +1147,15 @@ class IntegrationTest {
         @Test
         void aRevokeBindsTheNextStatementOfARoleAlreadyConnected() {
             Client reader = asRole("reader", "reader-password");
-            assertEquals(1, reader.query(Query.table("users")).size());
+            assertEquals(1, reader.query(Query.table("users").planned()).size());
             // R-A4: the revoke is answered when the call returns, and the
             // read that begins after it goes over the connection made before it.
             db.roles().revoke("reader", Rights.READ, "users");
-            DbException refused = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("users")));
+            DbException refused = code(ErrorCode.ACCESS_DENIED, () -> reader.query(Query.table("users").planned()));
             assertTrue(refused.message().contains("role \"reader\""), refused::message);
             db.roles().grantEverywhere("reader", Rights.READ);
-            assertEquals(1, reader.query(Query.table("users")).size());
-            assertEquals(0, reader.query(Query.table("orders")).size());
+            assertEquals(1, reader.query(Query.table("users").planned()).size());
+            assertEquals(0, reader.query(Query.table("orders").planned()).size());
         }
 
         @Test
@@ -1178,7 +1178,7 @@ class IntegrationTest {
 
             // What the rights say is what the role may do.
             Client clerk = asRole("clerk", "clerk-password");
-            long ann = (Long) clerk.queryOne(Query.table("users")).get("id");
+            long ann = (Long) clerk.queryOne(Query.table("users").planned()).get("id");
             clerk.update(Update.table("users").key(List.of(ann)).set("age", 40));
             code(ErrorCode.ACCESS_DENIED, () -> clerk.delete(Delete.from("users").key(List.of(ann))));
             clerk.createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
@@ -1194,7 +1194,7 @@ class IntegrationTest {
 
             // A new password opens new connections; the old one opens none.
             roles.setPassword("clerk", "new-password");
-            assertEquals(1, clerk.query(Query.table("users")).size(), "a connection already open stays open");
+            assertEquals(1, clerk.query(Query.table("users").planned()).size(), "a connection already open stays open");
             code(ErrorCode.ACCESS_DENIED, () -> Client.connect(config("clerk", "clerk-password")));
             asRole("clerk", "new-password").close();
 
@@ -1228,14 +1228,14 @@ class IntegrationTest {
             // The pooled connection is dead, and a client cannot know before
             // it tries: that request fails, and the next has a new connection.
             assertEquals(ErrorCode.CONNECTION, assertThrows(DbException.class, db::ping).code());
-            assertEquals(List.of(1L), db.query(Query.table("t")).column());
+            assertEquals(List.of(1L), db.query(Query.table("t").planned()).column());
             // A connection that has sat idle is tried with a ping first, so
             // its caller sees nothing of the restart.
             own.restart();
             for (Conn conn : db.pool.idle()) {
                 conn.lastUsed -= Pool.IDLE_CHECK_NANOS * 3;
             }
-            assertEquals(List.of(1L), db.query(Query.table("t")).column());
+            assertEquals(List.of(1L), db.query(Query.table("t").planned()).column());
         }
 
         @Test
@@ -1253,10 +1253,10 @@ class IntegrationTest {
             admin.dropDatabase("moved");
             admin.createDatabase("moved", TestServer.PASSWORD);
             // The connection it had is told so once, and is not kept.
-            assertEquals(ErrorCode.UNAVAILABLE, assertThrows(DbException.class, () -> db.query(Query.table("t"))).code());
+            assertEquals(ErrorCode.UNAVAILABLE, assertThrows(DbException.class, () -> db.query(Query.table("t").planned())).code());
             db.createTable(table);
             db.insert(Insert.into("t").set("id", 2));
-            assertEquals(List.of(2L), db.query(Query.table("t")).column());
+            assertEquals(List.of(2L), db.query(Query.table("t").planned()).column());
         }
     }
 
@@ -1328,7 +1328,7 @@ class IntegrationTest {
             for (int n = 0; n < 12; n++) {
                 db.insert(Insert.into("notes").set("id", n).set("body", n + ":" + body));
             }
-            Rows rows = db.query(Query.table("notes"));
+            Rows rows = db.query(Query.table("notes").planned());
             assertEquals(12, rows.size());
             for (Row row : rows) {
                 assertEquals(row.get("id") + ":" + body, row.get("body"));
@@ -1344,7 +1344,7 @@ class IntegrationTest {
             Conn conn = new Conn(config, config.tls().context(), null);
             later(conn::close);
             assertTrue(conn.isTls());
-            conn.send(new Request(Codec.QUERY, Query.table("notes").spec()));
+            conn.send(new Request(Codec.QUERY, Query.table("notes").planned().spec()));
             List<Response> frames = new ArrayList<>();
             while (frames.isEmpty() || frames.get(frames.size() - 1).more) {
                 frames.add(conn.receive());
@@ -1381,8 +1381,8 @@ class IntegrationTest {
             secured.createTable(new TableDef("notes").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
             secured.insert(Insert.into("notes").set("id", 1));
             clear.insert(Insert.into("notes").set("id", 2));
-            assertEquals(List.of(1L, 2L), secured.query(Query.table("notes")).column());
-            assertEquals(List.of(1L, 2L), clear.query(Query.table("notes")).column());
+            assertEquals(List.of(1L, 2L), secured.query(Query.table("notes").planned()).column());
+            assertEquals(List.of(1L, 2L), clear.query(Query.table("notes").planned()).column());
         }
 
         // R-O12: a server the client cannot verify is not sent a greeting,
@@ -2106,7 +2106,7 @@ class IntegrationTest {
             Prepared credit = new Prepared(move(Expr.param(0), Expr.param(1)));
             assertEquals(1, db.execute(credit, List.of(3, 5)).affected());
             assertEquals(12, balance(3));
-            Prepared remove = new Prepared(Delete.from("accounts").filter(col("balance").lt(Expr.param(0))));
+            Prepared remove = new Prepared(Delete.from("accounts").planned().filter(col("balance").lt(Expr.param(0))));
             assertEquals(1, db.execute(remove, List.of(50)).affected());
 
             // In a transaction, the first statement prepared included, and
@@ -2115,7 +2115,7 @@ class IntegrationTest {
                 tx.execute(credit, List.of(1, -10));
                 return tx.execute(credit, List.of(2, 10));
             });
-            assertEquals(List.of(90L, 110L), db.query(Query.table("accounts")).column("balance"));
+            assertEquals(List.of(90L, 110L), db.query(Query.table("accounts").planned()).column("balance"));
             Client other = later(target.client(name));
             assertEquals(110L, other.execute(byKey, List.of(2)).get(0).get("balance"));
 
@@ -2165,7 +2165,7 @@ class IntegrationTest {
             assertEquals(List.of(1L, 1L), List.of(results.get(0).affected(), results.get(1).affected()));
             assertEquals(List.of(70L), results.get(2).column("balance"));
             assertEquals(1, results.get(3).affected());
-            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts").planned()).column("balance"));
 
             // A statement that changes other than the rows it expects undoes
             // the whole batch, and so does one that fails.
@@ -2175,7 +2175,7 @@ class IntegrationTest {
                     unmet::message);
             code(ErrorCode.UNIQUE_VIOLATION,
                     () -> db.batch(new Batch().add(move(1, -30)).add(Insert.into("accounts").set("id", 3).set("balance", 1))));
-            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts")).column("balance"));
+            assertEquals(List.of(70L, 130L, 0L), db.query(Query.table("accounts").planned()).column("balance"));
             assertEquals(List.of(), db.batch(new Batch()));
 
             // The same batch, run again on this client and then on another
@@ -2205,7 +2205,7 @@ class IntegrationTest {
             assertEquals(13, whole.rowsReturned());
             assertEquals("\"accounts\" by the whole table", whole.way());
             assertFalse(whole.took().isNegative());
-            assertEquals(db.query(Query.table("accounts").filter(col("balance").ge(40))), db.query(all));
+            assertEquals(db.query(Query.table("accounts").planned().filter(col("balance").ge(40))), db.query(all));
             // A whole table has no order to reverse.
             assertEquals(db.query(Query.table("accounts").whole()), db.query(Query.table("accounts").whole().reverse()));
             assertEquals(50, db.query(Query.table("accounts").whole()).size());
@@ -2260,7 +2260,7 @@ class IntegrationTest {
                 holder.update(bump());
                 // Nothing run, nothing waited for.
                 assertEquals("nothing", other.exclusive(tx -> "nothing"));
-                code(ErrorCode.LOCK_TIMEOUT, () -> other.exclusive(tx -> tx.query(Query.table("accounts"))));
+                code(ErrorCode.LOCK_TIMEOUT, () -> other.exclusive(tx -> tx.query(Query.table("accounts").planned())));
                 holder.commit();
             }
             assertEquals(1L, other.<Long>exclusive(tx -> tx.update(bump()).affected()));
@@ -2410,7 +2410,7 @@ class IntegrationTest {
             for (int n = 0; n < 12; n++) {
                 db.insert(Insert.into("notes").set("id", n).set("body", n + ":" + body));
             }
-            Rows rows = db.query(Query.table("notes"));
+            Rows rows = db.query(Query.table("notes").planned());
             assertEquals(12, rows.size());
             for (Row row : rows) {
                 assertEquals(row.get("id") + ":" + body, row.get("body"));
@@ -2422,7 +2422,7 @@ class IntegrationTest {
             // By URL, the path percent-encoded.
             Client byUrl = later(Client.connect("database://shop:" + TestServer.PASSWORD + "@localhost?socket="
                     + OverTls.quote(socket)));
-            assertEquals(12, byUrl.query(Query.table("notes").columns(List.of("id"))).size());
+            assertEquals(12, byUrl.query(Query.table("notes").planned().columns(List.of("id"))).size());
             // The administrator too.
             Client admin = later(Client.connect("database://" + TestServer.ADMIN_PASSWORD + "@localhost?socket="
                     + OverTls.quote(socket)));
@@ -2453,7 +2453,7 @@ class IntegrationTest {
             }
             Instant afterTen = db.now();
             admin.checkpoint();
-            db.delete(Delete.from("orders").filter(col("id").ge(5)));
+            db.delete(Delete.from("orders").planned().filter(col("id").ge(5)));
             admin.checkpoint();
 
             // Each commit is listed with its position: the moment before the
@@ -2475,15 +2475,15 @@ class IntegrationTest {
 
             String report = admin.recover("shop", before, "copy", false, TestServer.PASSWORD);
             assertTrue(report.contains("restored from shop."), report);
-            assertEquals(10, later(Client.connect(own.config("copy"))).query(Query.table("orders")).size());
+            assertEquals(10, later(Client.connect(own.config("copy"))).query(Query.table("orders").planned()).size());
             admin.recover("shop", Moment.time(afterTen), "then", false, TestServer.PASSWORD);
-            assertEquals(10, later(Client.connect(own.config("then"))).query(Query.table("orders")).size());
+            assertEquals(10, later(Client.connect(own.config("then"))).query(Query.table("orders").planned()).size());
             admin.recover("shop", Moment.LATEST, "now", false, TestServer.PASSWORD);
-            assertEquals(5, later(Client.connect(own.config("now"))).query(Query.table("orders")).size());
+            assertEquals(5, later(Client.connect(own.config("now"))).query(Query.table("orders").planned()).size());
             // Over the database itself: its connections are told.
             admin.recover("shop", before, "shop", true, "");
-            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("orders")));
-            assertEquals(10, db.query(Query.table("orders")).size());
+            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("orders").planned()));
+            assertEquals(10, db.query(Query.table("orders").planned()).size());
 
             // A base, of one database and of all.
             assertFalse(admin.base(List.of("shop")).isEmpty());
@@ -2532,7 +2532,7 @@ class IntegrationTest {
         }
 
         List<Object> ids(Client db) {
-            return db.query(Query.table("events")).column("id");
+            return db.query(Query.table("events").planned()).column("id");
         }
 
         /** Waits until {@code check} passes, which it does once the server has noticed what the test did. */
@@ -2607,7 +2607,7 @@ class IntegrationTest {
             assertEquals(List.of(1L, 2L, 3L), ids(moved));
             moved.insert(Insert.into("events").set("id", 4));
             Client reader = later(Client.connect(to.config("shop", "reader-password").withRole("reader")));
-            assertEquals(4, reader.query(Query.table("events")).size());
+            assertEquals(4, reader.query(Query.table("events").planned()).size());
 
             // Not over a database of the same name, nor one that is not there:
             // the source's stays as it was, and takes writes.
@@ -2743,7 +2743,7 @@ class IntegrationTest {
             // Let go by the one that has it, and asked for by the other.
             code(ErrorCode.NOT_FOUND, () -> two.detach("shop"));
             one.detach("shop");
-            code(ErrorCode.CONNECTION, () -> onFirst.query(Query.table("events")));
+            code(ErrorCode.CONNECTION, () -> onFirst.query(Query.table("events").planned()));
             two.attach("shop", false);
             two.attach("shop", false);
             code(ErrorCode.UNAVAILABLE, () -> one.attach("shop", false));

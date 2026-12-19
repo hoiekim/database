@@ -24,7 +24,14 @@ export type Arg = Expr | Value;
 /** The expression a value stands for: an `Expr` as it is, anything else as a constant. */
 export function node(value: Arg): ast.ExprNode {
   if (value instanceof Expr) return value.node;
-  if (value instanceof Query || value instanceof Order || value instanceof KeyRange) {
+  if (
+    value instanceof Query ||
+    value instanceof TableQuery ||
+    value instanceof TableUpdate ||
+    value instanceof TableDelete ||
+    value instanceof Order ||
+    value instanceof KeyRange
+  ) {
     throw new TypeError(`a ${value.constructor.name} is not a value; wrap a query in scalar(), exists() or listOf()`);
   }
   if (value === undefined) throw new TypeError("undefined is not a value; use null for NULL");
@@ -407,6 +414,9 @@ export function collect(arg: Arg): Expr {
 }
 
 function query(q: Query | ast.QuerySpec): ast.QuerySpec {
+  if (q instanceof TableQuery) {
+    throw new TypeError("TableQuery has no access method; choose key(), range(), index(), whole(), planned(), etc.");
+  }
   return q instanceof Query ? q.spec : q;
 }
 
@@ -578,13 +588,95 @@ function andFilter(spec: ast.QuerySpec, condition: Arg): ast.QuerySpec {
 }
 
 /**
+ * A table named by `Query.table` before a way in is chosen.
+ *
+ * Cannot be filtered or executed until an access method is selected
+ * (`key`, `keys`, `range`, `index`, `indexRanges`, `ancestors`,
+ * `descendants`, `search`, `whole`, or `planned`), preventing accidental
+ * unindexed full-table scans at compile time.
+ */
+export class TableQuery {
+  constructor(
+    private readonly table: string,
+    private readonly tableAlias: string | null = null,
+  ) {}
+
+  alias(alias: string): TableQuery {
+    return new TableQuery(this.table, alias);
+  }
+
+  private withAccess(access: ast.AccessSpec): Query {
+    return new Query({ ...querySpec(this.table), alias: this.tableAlias, access });
+  }
+
+  /** The row with this primary key. */
+  key(key: Iterable<Arg>): Query {
+    return this.withAccess({ kind: "primary", ranges: [KeyRange.eq(key).spec], reverse: false });
+  }
+
+  /** The rows with these primary keys, in the order given. */
+  keys(keys: Iterable<Iterable<Arg>>): Query {
+    return this.withAccess({ kind: "primary", ranges: Array.from(keys, (k) => KeyRange.eq(k).spec), reverse: false });
+  }
+
+  /** Rows whose primary key is in the range. */
+  range(keyRange: KeyRange | ast.KeyRangeSpec): Query {
+    return this.withAccess({ kind: "primary", ranges: [range(keyRange)], reverse: false });
+  }
+
+  /** Rows through an index, in its order. */
+  index(index: string, keyRange: KeyRange | ast.KeyRangeSpec): Query {
+    return this.withAccess({ kind: "index", index, ranges: [range(keyRange)], reverse: false });
+  }
+
+  /** Rows through an index, one range after another: `IN` over a key. */
+  indexRanges(index: string, ranges: Iterable<KeyRange | ast.KeyRangeSpec>): Query {
+    return this.withAccess({ kind: "index", index, ranges: Array.from(ranges, range), reverse: false });
+  }
+
+  /**
+   * The rows above the start rows: each one's parent, grandparent, and
+   * so on. `parent` is the column holding the parent's primary key.
+   */
+  ancestors(start: Iterable<Iterable<Arg>>, parent: string): Query {
+    return this.withAccess({ kind: "walk", start: Array.from(start, nodes), parent, direction: "up", index: null, prune: null, stop: null, maxDepth: 1000 });
+  }
+
+  /** The rows below the start rows. `index` is an index whose first key is the `parent` column. */
+  descendants(start: Iterable<Iterable<Arg>>, parent: string, index: string): Query {
+    return this.withAccess({ kind: "walk", start: Array.from(start, nodes), parent, direction: "down", index, prune: null, stop: null, maxDepth: 1000 });
+  }
+
+  /** Rows whose indexed text holds every word of `query`. */
+  search(index: string, prefix: Iterable<Arg>, query: Arg): Query {
+    return this.withAccess({ kind: "search", index, prefix: nodes(prefix), query: node(query), matchPrefix: false });
+  }
+
+  /**
+   * Every row, read from the table itself in primary key order, whatever
+   * the filter: the server chooses no other way in. For a query meant to
+   * read the whole table, and for comparing a chosen way with it.
+   */
+  whole(): Query {
+    return this.withAccess({ kind: "whole" });
+  }
+
+  /**
+   * Leaves the way in to the server, which reads a range of the primary
+   * key or of an index where the filter proves the answer is the same,
+   * and otherwise scans the whole table.
+   */
+  planned(): Query {
+    return this.withAccess(everyRow());
+  }
+}
+
+/**
  * A read as the client states it. A query names its way in (the
  * primary key, one index, a tree walk or a full-text search) and the
  * range of keys to read; the server reads those rows in key order and
  * applies the rest in a fixed sequence: joins, `each`, filter, grouping,
- * sort, offset and limit, select. A query that names no way in
- * (`Query.table` as it stands) is given a range by the server where its
- * filter is one, and answers the same either way.
+ * sort, offset and limit, select.
  */
 export class Query {
   constructor(readonly spec: ast.QuerySpec) {}
@@ -593,14 +685,18 @@ export class Query {
     return new Query({ ...this.spec, ...changes });
   }
 
-  /** Every row of a table, in primary key order, until narrowed. */
-  static table(name: string): Query {
-    return new Query(querySpec(name));
+  /**
+   * Starts a query against `name`. Choose a way in (`key`, `keys`,
+   * `range`, `index`, `indexRanges`, `ancestors`, `descendants`,
+   * `search`, `whole`, or `planned`) to obtain a `Query`.
+   */
+  static table(name: string): TableQuery {
+    return new TableQuery(name);
   }
 
   /** One row of no table, to compute what needs none. */
   static row(): Query {
-    return Query.table("");
+    return new Query(querySpec(""));
   }
 
   alias(alias: string): Query {
@@ -838,6 +934,55 @@ export class Insert {
 }
 
 /**
+ * A table named by `Update.table` before a way in is chosen.
+ *
+ * Cannot be assigned or executed until an access method is selected
+ * (`key`, `keys`, `range`, `index`, `indexRanges`, `whole`, or `planned`).
+ */
+export class TableUpdate {
+  constructor(
+    private readonly table: string,
+    private readonly tableAlias: string | null = null,
+  ) {}
+
+  alias(alias: string): TableUpdate {
+    return new TableUpdate(this.table, alias);
+  }
+
+  private tableQuery(): TableQuery {
+    return new TableQuery(this.table, this.tableAlias);
+  }
+
+  key(key: Iterable<Arg>): Update {
+    return Update.rows(this.tableQuery().key(key));
+  }
+
+  keys(keys: Iterable<Iterable<Arg>>): Update {
+    return Update.rows(this.tableQuery().keys(keys));
+  }
+
+  range(keyRange: KeyRange | ast.KeyRangeSpec): Update {
+    return Update.rows(this.tableQuery().range(keyRange));
+  }
+
+  index(index: string, keyRange: KeyRange | ast.KeyRangeSpec): Update {
+    return Update.rows(this.tableQuery().index(index, keyRange));
+  }
+
+  indexRanges(index: string, ranges: Iterable<KeyRange | ast.KeyRangeSpec>): Update {
+    return Update.rows(this.tableQuery().indexRanges(index, ranges));
+  }
+
+  whole(): Update {
+    return Update.rows(this.tableQuery().whole());
+  }
+
+  planned(): Update {
+    return Update.rows(this.tableQuery().planned());
+  }
+}
+
+/**
  * Changes the rows a query finds. The query's table is the one updated;
  * its joins only help choose rows and supply values.
  */
@@ -852,9 +997,13 @@ export class Update {
     return new Update({ rows: query(rows), set: [], returning: [] });
   }
 
-  /** Every row of the table, until narrowed with `key`, `index` or `filter`. */
-  static table(name: string): Update {
-    return Update.rows(querySpec(name));
+  /**
+   * Starts an update against `name`. Choose a way in (`key`, `keys`,
+   * `range`, `index`, `indexRanges`, `whole`, or `planned`) to obtain
+   * an `Update`.
+   */
+  static table(name: string): TableUpdate {
+    return new TableUpdate(name);
   }
 
   key(key: Iterable<Arg>): Update {
@@ -890,6 +1039,55 @@ export class Update {
   }
 }
 
+/**
+ * A table named by `Delete.from` before a way in is chosen.
+ *
+ * Cannot be filtered or executed until an access method is selected
+ * (`key`, `keys`, `range`, `index`, `indexRanges`, `whole`, or `planned`).
+ */
+export class TableDelete {
+  constructor(
+    private readonly table: string,
+    private readonly tableAlias: string | null = null,
+  ) {}
+
+  alias(alias: string): TableDelete {
+    return new TableDelete(this.table, alias);
+  }
+
+  private tableQuery(): TableQuery {
+    return new TableQuery(this.table, this.tableAlias);
+  }
+
+  key(key: Iterable<Arg>): Delete {
+    return Delete.rows(this.tableQuery().key(key));
+  }
+
+  keys(keys: Iterable<Iterable<Arg>>): Delete {
+    return Delete.rows(this.tableQuery().keys(keys));
+  }
+
+  range(keyRange: KeyRange | ast.KeyRangeSpec): Delete {
+    return Delete.rows(this.tableQuery().range(keyRange));
+  }
+
+  index(index: string, keyRange: KeyRange | ast.KeyRangeSpec): Delete {
+    return Delete.rows(this.tableQuery().index(index, keyRange));
+  }
+
+  indexRanges(index: string, ranges: Iterable<KeyRange | ast.KeyRangeSpec>): Delete {
+    return Delete.rows(this.tableQuery().indexRanges(index, ranges));
+  }
+
+  whole(): Delete {
+    return Delete.rows(this.tableQuery().whole());
+  }
+
+  planned(): Delete {
+    return Delete.rows(this.tableQuery().planned());
+  }
+}
+
 /** Removes the rows a query finds from the query's table. */
 export class Delete {
   constructor(readonly spec: ast.DeleteSpec) {}
@@ -902,8 +1100,13 @@ export class Delete {
     return new Delete({ rows: query(rows), returning: [] });
   }
 
-  static from(table: string): Delete {
-    return Delete.rows(querySpec(table));
+  /**
+   * Starts a delete against `table`. Choose a way in (`key`, `keys`,
+   * `range`, `index`, `indexRanges`, `whole`, or `planned`) to obtain
+   * a `Delete`.
+   */
+  static from(table: string): TableDelete {
+    return new TableDelete(table);
   }
 
   key(key: Iterable<Arg>): Delete {

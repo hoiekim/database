@@ -588,7 +588,7 @@ fn a_rolled_back_savepoint_leaves_what_came_before_it() {
     for n in 41..=80 {
         txn.insert(&insert_of(n, &item(n)), None).unwrap();
     }
-    txn.update(&Update::table("items").set("owner", 3), None).unwrap();
+    txn.update(&Update::table("items").whole().set("owner", 3), None).unwrap();
     txn.delete(&Delete::from("items").key([5]), None).unwrap();
     // A statement that fails leaves the transaction unusable...
     let duplicate = txn.insert(&insert_of(999, &Item { name: "n7".into(), ..item(999) }), None);
@@ -599,7 +599,7 @@ fn a_rolled_back_savepoint_leaves_what_came_before_it() {
     txn.insert(&insert_of(81, &item(81)), None).unwrap();
     model.insert(81, item(81));
     txn.savepoint("b").unwrap();
-    txn.delete(&Delete::from("items"), None).unwrap();
+    txn.delete(&Delete::from("items").whole(), None).unwrap();
     txn.rollback_to("b").unwrap();
     txn.release("b").unwrap();
     txn.commit().unwrap();
@@ -635,7 +635,7 @@ fn readers_keep_their_version_while_writers_go_on() {
         }
         // Every reader still sees exactly the moment it began.
         for (txn, then) in &held {
-            let rows = txn.query(&Query::table("items").columns(["id", "name"]), None).unwrap().rows;
+            let rows = txn.query(&Query::table("items").whole().columns(["id", "name"]), None).unwrap().rows;
             assert_eq!(rows.len(), then.len());
             for row in rows {
                 let (Value::Int(id), Value::Text(name)) = (&row[0], &row[1]) else { panic!() };
@@ -735,7 +735,7 @@ fn documents_are_logged_packed_and_come_back_whole_from_the_log() {
     drop(engine);
     let recovered = try_open_with(&image, options()).unwrap();
     let db = recovered.database("docs").unwrap();
-    let rows = db.begin_read().query(&Query::table("docs"), None).unwrap().rows;
+    let rows = db.begin_read().query(&Query::table("docs").whole(), None).unwrap().rows;
     assert_eq!(rows.len(), docs.len());
     for (n, (row, doc)) in rows.iter().zip(&docs).enumerate() {
         assert_eq!(row[1], Value::Json(doc.clone()), "document {n}");

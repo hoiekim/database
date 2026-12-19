@@ -84,7 +84,7 @@ async fn a_kept_start_changes_no_answer() -> DbResult<()> {
     for n in [0i64, 1, 2, 3, 49, 50, 51, 99, 100, 101, 127, 128, 200, 255, 256, 257, 400, 1_023, 1_024, 1_025, 2_099, 2_100, 6_000, 100_000] {
         let want: Vec<Vec<Value>> = texts.iter().map(|text| vec![text.as_ref().map(|t| t.chars().take(n as usize).collect::<String>()).into()]).collect();
         for (table, _) in TABLES {
-            assert_eq!(all(&db, Query::table(table).select("head", col("body").left(n))).await?, want, "left({n}) of {table}");
+            assert_eq!(all(&db, Query::table(table).whole().select("head", col("body").left(n))).await?, want, "left({n}) of {table}");
         }
     }
     // A stretch of characters: from the start, from before it, from inside
@@ -99,7 +99,7 @@ async fn a_kept_start_changes_no_answer() -> DbResult<()> {
             })
             .collect();
         for (table, _) in TABLES {
-            assert_eq!(all(&db, Query::table(table).select("part", col("body").substr(start, len))).await?, want, "substr({start}, {len}) of {table}");
+            assert_eq!(all(&db, Query::table(table).whole().select("part", col("body").substr(start, len))).await?, want, "substr({start}, {len}) of {table}");
         }
     }
     // A stretch of bytes, of the bytes column and of the text's own bytes.
@@ -112,19 +112,19 @@ async fn a_kept_start_changes_no_answer() -> DbResult<()> {
         let of_raw: Vec<Vec<Value>> = bytes.iter().map(|raw| vec![raw.as_deref().map(cut).into()]).collect();
         let of_text: Vec<Vec<Value>> = texts.iter().map(|text| vec![text.as_ref().map(|t| cut(t.as_bytes())).into()]).collect();
         for (table, _) in TABLES {
-            assert_eq!(all(&db, Query::table(table).select("part", col("raw").substr_bytes(start, len))).await?, of_raw, "substr_bytes({start}, {len}) of raw in {table}");
-            assert_eq!(all(&db, Query::table(table).select("part", col("body").substr_bytes(start, len))).await?, of_text, "substr_bytes({start}, {len}) of body in {table}");
+            assert_eq!(all(&db, Query::table(table).whole().select("part", col("raw").substr_bytes(start, len))).await?, of_raw, "substr_bytes({start}, {len}) of raw in {table}");
+            assert_eq!(all(&db, Query::table(table).whole().select("part", col("body").substr_bytes(start, len))).await?, of_text, "substr_bytes({start}, {len}) of body in {table}");
         }
     }
     // Lengths, the values whole, and a start used to choose and to order
     // rows: all as in the table that keeps none.
     let plain = |query: fn(&str) -> Query| query("plain");
     let questions: [fn(&str) -> Query; 5] = [
-        |table| Query::table(table).select("octets", col("body").octet_length()).select("characters", col("body").length()).select("raw_octets", col("raw").octet_length()),
-        |table| Query::table(table),
-        |table| Query::table(table).filter(col("body").left(3).eq("ééé")).columns(["id"]),
-        |table| Query::table(table).filter(col("raw").substr_bytes(1, 2).eq(Value::Bytes(vec![0xFF, 0xFF]))).select("n", count()),
-        |table| Query::table(table).order_by(col("body").left(120).desc().nulls_last()).order_by(col("id")).select("id", col("id")).select("lower", col("body").left(40).lower()),
+        |table| Query::table(table).whole().select("octets", col("body").octet_length()).select("characters", col("body").length()).select("raw_octets", col("raw").octet_length()),
+        |table| Query::table(table).whole(),
+        |table| Query::table(table).whole().filter(col("body").left(3).eq("ééé")).columns(["id"]),
+        |table| Query::table(table).whole().filter(col("raw").substr_bytes(1, 2).eq(Value::Bytes(vec![0xFF, 0xFF]))).select("n", count()),
+        |table| Query::table(table).whole().order_by(col("body").left(120).desc().nulls_last()).order_by(col("id")).select("id", col("id")).select("lower", col("body").left(40).lower()),
     ];
     for (n, question) in questions.into_iter().enumerate() {
         let want = all(&db, plain(question)).await?;
@@ -144,7 +144,7 @@ async fn a_kept_start_follows_its_value_through_every_write() -> DbResult<()> {
     for (table, keep) in TABLES {
         db.create_table(notes(table, keep)).await?;
     }
-    let head = |table: &'static str| Query::table(table).select("id", col("id")).select("head", col("body").left(60)).select("bytes", col("raw").substr_bytes(1, 30)).select("octets", col("body").octet_length());
+    let head = |table: &'static str| Query::table(table).whole().select("id", col("id")).select("head", col("body").left(60)).select("bytes", col("raw").substr_bytes(1, 30)).select("octets", col("body").octet_length());
     let first = "α".repeat(2_500);
     let second = "ω".repeat(4_000);
     let mut want = Vec::new();
@@ -178,13 +178,13 @@ async fn a_kept_start_follows_its_value_through_every_write() -> DbResult<()> {
     }
     // What the last steps left, read back whole.
     for (table, _) in TABLES {
-        let rows = db.query(Query::table(table)).await?;
+        let rows = db.query(Query::table(table).whole()).await?;
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.get::<String>("body").unwrap() == second && row.get::<Vec<u8>>("raw").unwrap() == vec![3u8; 5_000]));
     }
     // A deleted row takes its value with it, start or no start.
     for (table, _) in TABLES {
-        assert_eq!(db.delete(Delete::from(table).returning_expr("head", col("body").left(2))).await?.len(), 2);
+        assert_eq!(db.delete(Delete::from(table).whole().returning_expr("head", col("body").left(2))).await?.len(), 2);
     }
     assert!(db.admin().check().await?.contains("0 rows"));
     Ok(())
@@ -210,7 +210,7 @@ async fn the_setting_is_part_of_the_definition_wherever_that_is_kept() -> DbResu
         db.insert(Insert::into(table).set("id", 1_000).set("summary", "s".repeat(9_000)).set("body", "b".repeat(9_000))).await?;
     }
     let read = |table: &'static str| {
-        Query::table(table).select("id", col("id")).select("summary", col("summary").left(50)).select("body", col("body").left(80)).select("raw", col("raw").substr_bytes(1, 60)).select("all", col("summary").length())
+        Query::table(table).whole().select("id", col("id")).select("summary", col("summary").left(50)).select("body", col("body").left(80)).select("raw", col("raw").substr_bytes(1, 60)).select("all", col("summary").length())
     };
     let want = all(&db, read("plain")).await?;
     assert_eq!(want.len() as i64, rows + 1);
@@ -288,7 +288,7 @@ async fn a_start_is_kept_only_where_it_can_be() -> DbResult<()> {
         }
     }
     for n in [0i64, 1, 5, 30, 60, 500] {
-        let read = |table: &'static str| Query::table(table).select("head", col("body").left(n)).select("bytes", col("raw").substr_bytes(1, n)).select("size", col("body").octet_length());
+        let read = |table: &'static str| Query::table(table).whole().select("head", col("body").left(n)).select("bytes", col("raw").substr_bytes(1, n)).select("size", col("body").octet_length());
         let want = all(&db, read("tight_plain")).await?;
         assert_eq!(want.len(), 4);
         assert_eq!(all(&db, read("tight")).await?, want, "the first {n}");
@@ -350,6 +350,6 @@ async fn a_client_older_than_the_setting_is_described_its_tables_without_it() ->
     // The rows read the same whoever asks: the setting changes only where
     // the values are stored.
     let n = fill(&db, "kept").await?;
-    assert_eq!(db.query(Query::table("kept").select("head", col("body").left(10))).await?.len() as i64, n);
+    assert_eq!(db.query(Query::table("kept").whole().select("head", col("body").left(10))).await?.len() as i64, n);
     Ok(())
 }

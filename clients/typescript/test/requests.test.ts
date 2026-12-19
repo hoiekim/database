@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { decodeResponse, encodeRequest } from "../src/codec.js";
-import { Batch, Client, DbError, ErrorCode, Moment, Prepared, Query, Rights, Timestamp, Update, col, config, param, toWire, type ast } from "../src/index.js";
+import { Batch, Client, DbError, Delete, ErrorCode, Moment, Prepared, Query, Rights, Timestamp, Update, col, config, param, toWire, type ast } from "../src/index.js";
 import * as browser from "../src/socket-browser.js";
 import { hex, unhex } from "./describe.js";
 
@@ -69,7 +69,7 @@ test("a batch, with what a statement must affect", () => {
   const expected = bytes(`e8 07 15 02 ${update} 01 01 13 07 00 01 03 0a 00`);
   assert.equal(encoded(numbered({ kind: "batch", items: [...batch.items] }, 7n, false)), expected);
   // A batch is not changed by what is built from it.
-  const longer = batch.add(Query.table("t"));
+  const longer = batch.add(Query.table("t").whole());
   assert.deepEqual([batch.length, longer.length], [2, 3]);
   assert.equal(batch.expect(0).items[1]!.expect, 0n);
   assert.equal(batch.items[1]!.expect, null);
@@ -137,7 +137,13 @@ test("what a builder refuses before anything is sent", () => {
   assert.throws(() => new Batch().addPrepared(prepared, [undefined as never]), TypeError);
   assert.throws(() => new Batch().addPrepared({ id: 1n, statement: byKey().spec } as never, [1]), TypeError);
   assert.throws(() => new Prepared(byKey().spec as never), TypeError);
+  assert.throws(() => new Prepared(Query.table("t") as never), TypeError);
+  assert.throws(() => new Prepared(Update.table("t") as never), TypeError);
+  assert.throws(() => new Prepared(Delete.from("t") as never), TypeError);
   assert.throws(() => new Batch().add("t" as never), TypeError);
+  assert.throws(() => new Batch().add(Query.table("t") as never), TypeError);
+  assert.throws(() => new Batch().add(Update.table("t") as never), TypeError);
+  assert.throws(() => new Batch().add(Delete.from("t") as never), TypeError);
   // What a statement affects is a count of rows.
   for (const rows of [-1, 1.5, -1n, 2n ** 64n, NaN]) assert.throws(() => new Batch().add(byKey()).expect(rows as never), RangeError, String(rows));
   assert.throws(() => new Batch().expect(1), TypeError);
@@ -189,6 +195,9 @@ test("over a Transport, a database in the process, each request brings its prepa
     close(): void {},
   };
   const db = await Client.connect(config("", 0, "shop", "pw"), () => transport);
+  await assert.rejects(() => db.query(Query.table("t") as never), TypeError);
+  await assert.rejects(() => db.update(Update.table("t") as never), TypeError);
+  await assert.rejects(() => db.delete(Delete.from("t") as never), TypeError);
   const prepared = new Prepared(byKey());
   await db.execute(prepared, [5]);
   await db.execute(prepared, [5]);

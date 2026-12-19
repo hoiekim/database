@@ -41,7 +41,7 @@ def sample_query() -> Query:
         .select("n", count().distinct())
         .select("score", when(col("x").gt(1), col("x") * 2 + 1, null()).cast(Type.FLOAT))
         .select("j", col("doc").json_text(["a", 0]))
-        .select("s", scalar(Query.table("t").select("m", max_(col("v")))))
+        .select("s", scalar(Query.table("t").planned().select("m", max_(col("v")))))
         .distinct()
         .with_total()
     )
@@ -102,7 +102,7 @@ class Builders(unittest.TestCase):
 
     def test_queries(self) -> None:
         one = uuid.UUID(bytes=bytes([1] * 16))
-        self.query("table", Query.table("mails"))
+        self.query("table", Query.table("mails").planned())
         self.query("key", Query.table("mails").key([7]))
         self.query("keys", Query.table("mails").keys([[1, "a"], [2, "b"]]))
         self.query("range", Query.table("mails").range(KeyRange.new(Bound.excluded([10]), Bound.UNBOUNDED)).limit(50))
@@ -116,7 +116,7 @@ class Builders(unittest.TestCase):
         )
         self.query("sample", sample_query())
         self.query("row", Query.row().select("taken", exists(Query.table("t").key([1]))).select("at", now()))
-        self.query("columns", Query.table("mails").alias("m").columns(["m.subject", "date"]))
+        self.query("columns", Query.table("mails").alias("m").planned().columns(["m.subject", "date"]))
         self.query("ancestors", Query.table("pages").ancestors([[9]], "parent_id"))
         self.query(
             "descendants",
@@ -130,13 +130,14 @@ class Builders(unittest.TestCase):
         self.query("search", Query.table("mails").search("mails_search", [1], "hello world").match_prefix().order_by(rank().desc()))
         self.query(
             "order",
-            Query.table("t").order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last()),
+            Query.table("t").planned().order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last()),
         )
 
     def test_every_expression(self) -> None:
         self.query(
             "every_expression",
             Query.table("t")
+            .planned()
             .select("value", val("x"))
             .select("column", col("a"))
             .select("qualified", col("t.a"))
@@ -150,7 +151,7 @@ class Builders(unittest.TestCase):
             .select("is_null", col("a").is_null())
             .select("is_not_null", col("a").is_not_null())
             .select("in", col("a").in_list(["x", "y"]))
-            .select("not_in", col("a").not_in_list(list_of(Query.table("u").columns(["a"]))))
+            .select("not_in", col("a").not_in_list(list_of(Query.table("u").planned().columns(["a"]))))
             .select("like", col("a").like("a\\%%"))
             .select("not_like", col("a").not_like("_"))
             .select("ilike", col("a").ilike("%A%"))
@@ -173,7 +174,7 @@ class Builders(unittest.TestCase):
         for name, number in describe.load()["tables"]["functions"].items():
             every = every.select(name, call(Func(number), [col("a")]))
         self.query("every_function", every)
-        every = Query.table("t")
+        every = Query.table("t").planned()
         for op in CmpOp:
             every = every.select(op.name.lower(), Expr(ast.Cmp(op, col("a").node, val(1).node)))
         for arith in ArithOp:
@@ -226,7 +227,7 @@ class Builders(unittest.TestCase):
             with self.assertRaises(ValueError):
                 column(bytes)
         column(2**32 - 1)
-        for bad in [Query.table("t").select("x", col("a").cast(Type.decimal(300, 2))), Query.table("t").select("x", col("a") + seconds(1e13)), Query.table("t").select("x", col("a") + days(110_000_000))]:
+        for bad in [Query.table("t").planned().select("x", col("a").cast(Type.decimal(300, 2))), Query.table("t").planned().select("x", col("a") + seconds(1e13)), Query.table("t").planned().select("x", col("a") + days(110_000_000))]:
             with self.assertRaises(ValueError):
                 encode(bad)
 
@@ -247,7 +248,7 @@ class Builders(unittest.TestCase):
             .spec,
         )
         self.same("insert.set", codec.INSERT, Insert.into("users").set("username", "ann").set("age", 30).returning(["id", "created"]).spec)
-        self.same("insert.from_query", codec.INSERT, Insert.into("t").columns(["a"]).from_query(Query.table("s").columns(["a"])).on_conflict_do_nothing().spec)
+        self.same("insert.from_query", codec.INSERT, Insert.into("t").columns(["a"]).from_query(Query.table("s").planned().columns(["a"])).on_conflict_do_nothing().spec)
         self.same("insert.do_nothing_on", codec.INSERT, Insert.into("t").set("a", 1).on_conflict_do_nothing_on("t_a").returning_all().spec)
         self.same("insert.empty", codec.INSERT, Insert.into("t").spec)
         self.same("update.rows", codec.UPDATE, Update.rows(sample_query()).set("hits", col("hits") + 1).returning(["hits"]).returning_expr("was", old("hits")).spec)
@@ -260,7 +261,7 @@ class Builders(unittest.TestCase):
         self.same("delete.key", codec.DELETE, Delete.from_("access").key(["u", "svc"]).returning_all().spec)
 
     def test_a_builder_is_not_changed_by_what_is_built_from_it(self) -> None:
-        base = Query.table("t").filter(col("a").eq(1))
+        base = Query.table("t").planned().filter(col("a").eq(1))
         narrowed = base.filter(col("b").eq(2)).limit(1)
         self.assertIsNone(base.spec.limit)
         self.assertIsInstance(base.spec.filter, ast.Cmp)
@@ -268,6 +269,52 @@ class Builders(unittest.TestCase):
         insert = Insert.into("t").set("a", 1)
         insert.set("b", 2)
         self.assertEqual(insert.spec.columns, ("a",))
+
+    def test_table_builders_require_an_access_method(self) -> None:
+        tq = Query.table("t")
+        tu = Update.table("t")
+        td = Delete.from_("t")
+        self.assertIsInstance(tq, TableQuery)
+        self.assertIsInstance(tu, TableUpdate)
+        self.assertIsInstance(td, TableDelete)
+
+        self.assertFalse(hasattr(tq, "filter"))
+        self.assertFalse(hasattr(tu, "set"))
+        self.assertFalse(hasattr(tu, "filter"))
+        self.assertFalse(hasattr(td, "filter"))
+        self.assertFalse(hasattr(tq, "spec"))
+        self.assertFalse(hasattr(tu, "spec"))
+        self.assertFalse(hasattr(td, "spec"))
+
+        for consumer in (scalar, exists, list_of, Update.rows, Delete.rows, Insert.into("x").from_query):
+            with self.assertRaises(TypeError):
+                consumer(tq)
+        for unchosen in (tq, tu, td):
+            with self.assertRaises(TypeError):
+                Prepared(unchosen)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                Batch().add(unchosen)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                col("a").eq(unchosen)
+
+        client = Client.lazy("database://d:pw@127.0.0.1:1")
+        with self.assertRaises(TypeError):
+            client.query(tq)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            client.update(tu)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            client.delete(td)  # type: ignore[arg-type]
+
+        self.assertIsInstance(tq.alias("a").whole(), Query)
+        self.assertIsInstance(tq.alias("a").planned(), Query)
+        self.assertIsInstance(tu.alias("a").whole(), Update)
+        self.assertIsInstance(tu.alias("a").planned(), Update)
+        self.assertIsInstance(tu.keys([[1], [2]]), Update)
+        self.assertIsInstance(tu.index_ranges("i", [KeyRange.eq([1])]), Update)
+        self.assertIsInstance(td.alias("a").whole(), Delete)
+        self.assertIsInstance(td.alias("a").planned(), Delete)
+        self.assertIsInstance(td.keys([[1], [2]]), Delete)
+        self.assertIsInstance(td.index_ranges("i", [KeyRange.eq([1])]), Delete)
 
     def test_schema(self) -> None:
         self.same("ddl.create_table", codec.DDL, codec.CREATE_TABLE, sample_table().spec, True)

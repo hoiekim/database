@@ -29,8 +29,8 @@ async fn pairs(db: &Client) -> DbResult<()> {
 
 async fn assert_paired(db: &Client) -> DbResult<()> {
     let tx = db.begin_read().await?;
-    let left: Vec<(i64, i64)> = tx.query(Query::table("left").columns(["id", "n"])).await?.map()?;
-    let right: Vec<(i64, i64)> = tx.query(Query::table("right").columns(["id", "n"])).await?.map()?;
+    let left: Vec<(i64, i64)> = tx.query(Query::table("left").whole().columns(["id", "n"])).await?.map()?;
+    let right: Vec<(i64, i64)> = tx.query(Query::table("right").whole().columns(["id", "n"])).await?.map()?;
     assert_eq!(left.len(), 200);
     for ((id, a), (other, b)) in left.iter().zip(&right) {
         assert_eq!((id, a + b), (other, 100), "rows of one transaction are together");
@@ -89,7 +89,7 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     // The databases' passwords came with it.
     let restored = Client::connect_url(&fresh_server.url("test")).await?;
     assert_paired(&restored).await?;
-    let docs = restored.query(Query::table("docs")).await?;
+    let docs = restored.query(Query::table("docs").whole()).await?;
     assert_eq!(docs.len(), 2);
     assert_eq!(docs.first().unwrap().get::<String>("body")?, long);
     assert_eq!(docs.first().unwrap().get::<Json>("meta")?.to_string(), r#"{"a":[1,2,{"k":null}],"zz":1}"#);
@@ -97,14 +97,14 @@ async fn a_dump_taken_under_load_restores_whole() -> DbResult<()> {
     let next: i64 = restored.insert(Insert::into("docs").set("body", "new").returning(["id"])).await?.one()?.get("id")?;
     assert_eq!(next, 3);
     let second = Client::connect_url(&fresh_server.url("second")).await?;
-    assert_eq!(second.query(Query::table("left")).await?.len(), 1);
+    assert_eq!(second.query(Query::table("left").whole()).await?.len(), 1);
     assert!(fresh_admin.admin().check().await?.contains("database test"));
     // And it is all still there after a restart.
     let dir = fresh_server.restart_dir().await;
     let again = TestServer::start_with(dir, |_| {}).await;
     let restored = Client::connect_url(&again.url("test")).await?;
     assert_paired(&restored).await?;
-    assert_eq!(restored.query(Query::table("docs")).await?.len(), 3);
+    assert_eq!(restored.query(Query::table("docs").whole()).await?.len(), 3);
     Ok(())
 }
 
@@ -119,12 +119,12 @@ async fn a_restore_replaces_only_when_asked_and_only_from_a_whole_dump() -> DbRe
 
     // Changes after the dump.
     db.delete(Delete::from("left").range(KeyRange::new(Bound::included([100]), Bound::Unbounded))).await?;
-    assert_eq!(db.query(Query::table("left")).await?.len(), 100);
+    assert_eq!(db.query(Query::table("left").whole()).await?.len(), 100);
 
     // Not over an existing database unless told to.
     let err = admin.admin().restore(&mut dump.as_slice(), false).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::AlreadyExists);
-    assert_eq!(db.query(Query::table("left")).await?.len(), 100);
+    assert_eq!(db.query(Query::table("left").whole()).await?.len(), 100);
 
     // Not from a dump that is cut short or damaged, even with replace.
     let cut = &dump[..dump.len() - 1];
@@ -134,16 +134,16 @@ async fn a_restore_replaces_only_when_asked_and_only_from_a_whole_dump() -> DbRe
     flipped[middle] ^= 0x01;
     assert!(admin.admin().restore(&mut flipped.as_slice(), true).await.is_err());
     assert!(admin.admin().restore(&mut &b"not a dump at all"[..], true).await.is_err());
-    assert_eq!(db.query(Query::table("left")).await?.len(), 100);
+    assert_eq!(db.query(Query::table("left").whole()).await?.len(), 100);
     assert_eq!(admin.admin().list_databases().await?, ["test"], "nothing half-built is left behind");
 
     // With replace, the dump's state comes back.
     admin.admin().restore(&mut dump.as_slice(), true).await?;
     // A connection opened on the replaced database is told to reconnect.
-    let err = db.query(Query::table("left")).await.unwrap_err();
+    let err = db.query(Query::table("left").whole()).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Unavailable);
     let db = Client::connect_url(&server.url("test")).await?;
-    assert_eq!(db.query(Query::table("left")).await?.len(), 200);
+    assert_eq!(db.query(Query::table("left").whole()).await?.len(), 200);
     assert_paired(&db).await?;
     Ok(())
 }
@@ -193,8 +193,8 @@ async fn a_database_of_empty_tables_is_restored_with_them() -> DbResult<()> {
     assert_eq!(id, 1);
     assert_eq!(column::<String>(&restored.query(Query::table("orders").index("orders_item", KeyRange::eq(["tea"]))).await?, "item"), ["tea"]);
     let reporting = Client::connect_url(&format!("database://test:role-password@127.0.0.1:{}?role=reporting", other.port)).await?;
-    assert_eq!(reporting.query(Query::table("orders")).await?.len(), 1);
-    assert_eq!(reporting.query(Query::table("lines")).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(reporting.query(Query::table("orders").whole()).await?.len(), 1);
+    assert_eq!(reporting.query(Query::table("lines").whole()).await.unwrap_err().code, ErrorCode::AccessDenied);
     // And it is there after a restart, which reads it from the files.
     let port_dir = other.restart_dir().await;
     let again = TestServer::start_with(port_dir, |_| {}).await;
@@ -221,7 +221,7 @@ async fn databases_are_separate_and_guarded() -> DbResult<()> {
     shop.create_table(TableDef::new("users").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
     blog.create_table(TableDef::new("users").column(ColumnDef::new("name", Type::Text)).primary_key(["name"])).await?;
     shop.insert(Insert::into("users").set("id", 1)).await?;
-    assert_eq!(blog.query(Query::table("users")).await?.len(), 0);
+    assert_eq!(blog.query(Query::table("users").whole()).await?.len(), 0);
 
     // Wrong password, another database's password, no such database:
     // all the same refusal.
@@ -230,7 +230,7 @@ async fn databases_are_separate_and_guarded() -> DbResult<()> {
         assert_eq!(err.code, ErrorCode::AccessDenied, "{database}");
     }
     // The administrator may enter any database.
-    assert_eq!(Client::connect_url(&url("shop", ADMIN_PASSWORD)).await?.query(Query::table("users")).await?.len(), 1);
+    assert_eq!(Client::connect_url(&url("shop", ADMIN_PASSWORD)).await?.query(Query::table("users").whole()).await?.len(), 1);
 
     // A database's password does not administer the server.
     assert_eq!(shop.admin().create_database("other", "x").await.unwrap_err().code, ErrorCode::AccessDenied);
@@ -252,7 +252,7 @@ async fn databases_are_separate_and_guarded() -> DbResult<()> {
 
     // A dropped database is gone, with its password.
     admin.admin().drop_database("blog").await?;
-    assert_eq!(blog.query(Query::table("users")).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(blog.query(Query::table("users").whole()).await.unwrap_err().code, ErrorCode::Unavailable);
     assert!(Client::connect_url(&url("blog", "blog-secret")).await.is_err());
     admin.admin().drop_database_if_exists("blog").await?;
     assert_eq!(admin.admin().drop_database("blog").await.unwrap_err().code, ErrorCode::NotFound);
@@ -419,15 +419,15 @@ async fn a_misbehaving_client_gets_an_error_and_harms_nothing() -> DbResult<()> 
     assert!(matches!(answers[2], Some(Response::Error(_))));
     assert!(matches!(answers[3], Some(Response::Ok)));
     // Statements that make no sense.
-    assert_eq!(db.query(Query::table("nowhere")).await.unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(db.query(Query::table("nowhere").whole()).await.unwrap_err().code, ErrorCode::NotFound);
     assert_eq!(db.query(Query::table("left").index("no_such_index", KeyRange::all())).await.unwrap_err().code, ErrorCode::NotFound);
-    assert_eq!(db.query(Query::table("left").filter(col("nope").eq(1))).await.unwrap_err().code, ErrorCode::NotFound);
-    assert_eq!(db.query(Query::table("left").filter(col("n").eq("text"))).await.unwrap_err().code, ErrorCode::TypeMismatch);
+    assert_eq!(db.query(Query::table("left").whole().filter(col("nope").eq(1))).await.unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(db.query(Query::table("left").whole().filter(col("n").eq("text"))).await.unwrap_err().code, ErrorCode::TypeMismatch);
     assert_eq!(db.query(Query::table("left").key([1, 2])).await.unwrap_err().code, ErrorCode::InvalidRequest);
     assert_eq!(db.insert(Insert::into("left").set("id", "one").set("n", 1)).await.unwrap_err().code, ErrorCode::TypeMismatch);
     assert_eq!(db.insert(Insert::into("left").set("id", 999)).await.unwrap_err().code, ErrorCode::NotNullViolation);
     assert_eq!(db.update(Update::table("left").key([1]).set("id", 2)).await.unwrap_err().code, ErrorCode::InvalidRequest);
-    assert_eq!(db.query(Query::table("left").select("x", col("n") / 0)).await.unwrap_err().code, ErrorCode::Arithmetic);
+    assert_eq!(db.query(Query::table("left").whole().select("x", col("n") / 0)).await.unwrap_err().code, ErrorCode::Arithmetic);
     let tx = db.begin().await?;
     assert_eq!(tx.rollback_to("never").await.unwrap_err().code, ErrorCode::NotFound);
     tx.rollback().await?;
@@ -498,7 +498,7 @@ async fn a_large_search_index_agrees_with_reading_every_row() -> DbResult<()> {
     agrees(&db, &model).await?;
 
     // A third of the rows go, and a third are rewritten.
-    db.delete(Delete::from("notes").filter((col("id") % 3).eq(0))).await?;
+    db.delete(Delete::from("notes").whole().filter((col("id") % 3).eq(0))).await?;
     model.retain(|id, _| id % 3 != 0);
     for (id, (_, text)) in model.iter_mut().filter(|(id, _)| *id % 3 == 1) {
         *text = body(&mut next);
@@ -517,7 +517,7 @@ async fn a_large_search_index_agrees_with_reading_every_row() -> DbResult<()> {
     let db = Client::connect_url(&server.url("test")).await?;
     agrees(&db, &model).await?;
     // Emptied, the index gives its room back.
-    db.delete(Delete::from("notes")).await?;
+    db.delete(Delete::from("notes").whole()).await?;
     model.clear();
     agrees(&db, &model).await?;
     db.admin().check().await?;

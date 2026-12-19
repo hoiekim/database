@@ -32,7 +32,7 @@ try
         {
             await db.InsertAsync(Insert.Into("items").Set("id", id));
         }
-        await db.QueryAsync(Query.Table("items").Filter(Expr.Col("id").Eq(3)));
+        await db.QueryAsync(Query.Table("items").Planned().Filter(Expr.Col("id").Eq(3)));
         return 0;
     }
     Embedded here = await Embedded.OpenAsync(args[0]);

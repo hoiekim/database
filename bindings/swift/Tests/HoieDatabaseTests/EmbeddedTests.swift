@@ -14,7 +14,7 @@ private func accounts() -> TableDef {
 }
 
 private func balances(_ db: Client) throws -> [Value] {
-    return try db.query(Query.table("accounts")).column("balance")
+    return try db.query(Query.table("accounts").planned()).column("balance")
 }
 
 /// The program the tests run as another process: built beside the tests,
@@ -185,7 +185,7 @@ final class EmbeddedTests: XCTestCase {
         let db = try here.database("shop")
         try db.createTable(accounts())
         try here.admin().admin.dropDatabase("shop")
-        code(.unavailable) { try db.query(Query.table("accounts")) }
+        code(.unavailable) { try db.query(Query.table("accounts").planned()) }
         // Asked for again, it is a new one.
         XCTAssertEqual(try here.database("shop").describe(), [])
     }

@@ -45,9 +45,13 @@ public final class Delete implements Statement {
         return new Delete(new DeleteSpec(rows.spec(), List.of()));
     }
 
-    /** Every row of the table, until narrowed with {@code key}, {@code index} or {@code filter}. */
-    public static Delete from(String table) {
-        return new Delete(new DeleteSpec(QuerySpec.of(table), List.of()));
+    /**
+     * Starts a delete against {@code table}. Choose a way in ({@code key},
+     * {@code keys}, {@code range}, {@code index}, {@code indexRanges},
+     * {@code whole}, or {@code planned}) to obtain a {@link Delete}.
+     */
+    public static TableDelete from(String table) {
+        return new TableDelete(table, null);
     }
 
     public Delete key(List<?> key) {

@@ -681,13 +681,98 @@ private func selectColumns(_ names: [String], short: Bool) -> [Select] {
 
 private let allColumns = [Select(ALL, .column(table: nil, name: ALL))]
 
+/// A table named by `Query.table` before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `indexRanges`, `ancestors`,
+/// `descendants`, `search`, `whole`, or `planned`), preventing accidental
+/// unindexed full-table scans at compile time.
+public struct TableQuery: Equatable {
+    private let table: String
+    private let aliasName: String?
+
+    init(_ table: String, alias: String? = nil) {
+        self.table = table
+        self.aliasName = alias
+    }
+
+    public func alias(_ alias: String) -> TableQuery {
+        return TableQuery(table, alias: alias)
+    }
+
+    private func withAccess(_ access: Access) -> Query {
+        return Query(QuerySpec(table: table, alias: aliasName, access: access))
+    }
+
+    /// The row with this primary key.
+    public func key(_ key: [any Expressible]) -> Query {
+        return withAccess(.primary(ranges: [KeyRange.eq(key).spec], reverse: false))
+    }
+
+    /// The rows with these primary keys, in the order given.
+    public func keys(_ keys: [[any Expressible]]) -> Query {
+        let ranges = keys.map { KeyRange.eq($0).spec }
+        return withAccess(.primary(ranges: ranges, reverse: false))
+    }
+
+    /// Rows whose primary key is in the range.
+    public func range(_ keyRange: KeyRange) -> Query {
+        return withAccess(.primary(ranges: [keyRange.spec], reverse: false))
+    }
+
+    /// Every row, read from the table itself in primary key order,
+    /// whatever the filter: the server chooses no other way in. For a
+    /// query meant to read the whole table, and for comparing a chosen
+    /// way with it.
+    public func whole() -> Query {
+        return withAccess(.whole)
+    }
+
+    /// Leaves the way in to the server, which reads a range of the primary
+    /// key or of an index where the filter proves the answer is the same,
+    /// and otherwise scans the whole table.
+    public func planned() -> Query {
+        return withAccess(.primary(ranges: [KeyRangeSpec()], reverse: false))
+    }
+
+    /// Rows through an index, in its order.
+    public func index(_ index: String, _ keyRange: KeyRange) -> Query {
+        return withAccess(.index(index, ranges: [keyRange.spec], reverse: false))
+    }
+
+    /// Rows through an index, one range after another: `IN` over a key.
+    public func indexRanges(_ index: String, _ ranges: [KeyRange]) -> Query {
+        let specs = ranges.map { $0.spec }
+        return withAccess(.index(index, ranges: specs, reverse: false))
+    }
+
+    /// The rows above the start rows: each one's parent, grandparent, and
+    /// so on. `parent` is the column holding the parent's primary key.
+    public func ancestors(_ start: [[any Expressible]], parent: String) -> Query {
+        let keys = start.map { nodes($0) }
+        return withAccess(.walk(WalkSpec(start: keys, parent: parent, direction: .up)))
+    }
+
+    /// The rows below the start rows. `index` is an index whose first key
+    /// is the `parent` column.
+    public func descendants(_ start: [[any Expressible]], parent: String, index: String) -> Query {
+        let keys = start.map { nodes($0) }
+        return withAccess(.walk(WalkSpec(start: keys, parent: parent, direction: .down, index: index)))
+    }
+
+    /// Rows whose indexed text holds every word of `query`.
+    public func search(_ index: String, prefix: [any Expressible], query: any Expressible) -> Query {
+        let found = SearchSpec(index: index, prefix: nodes(prefix), query: query.exprNode)
+        return withAccess(.search(found))
+    }
+}
+
 /// A read as the client states it. A query names its way in (the primary
 /// key, one index, a tree walk or a full-text search) and the range of
 /// keys to read; the server reads those rows in key order and applies the
 /// rest in a fixed sequence: joins, `each`, filter, grouping, sort,
-/// offset and limit, select. A query that names no way in (`Query.table`
-/// as it stands) is given a range by the server where its filter is one,
-/// and answers the same either way.
+/// offset and limit, select. A query that says `planned` is given a range
+/// by the server where its filter is one, and answers the same either way.
 public struct Query: Equatable {
     public private(set) var spec: QuerySpec
 
@@ -701,14 +786,16 @@ public struct Query: Equatable {
         return Query(copy)
     }
 
-    /// Every row of a table, in primary key order, until narrowed.
-    public static func table(_ name: String) -> Query {
-        return Query(QuerySpec(table: name))
+    /// Starts a query against `name`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `indexRanges`, `ancestors`, `descendants`,
+    /// `search`, `whole`, or `planned`) to obtain a `Query`.
+    public static func table(_ name: String) -> TableQuery {
+        return TableQuery(name)
     }
 
     /// One row of no table, to compute what needs none.
     public static func row() -> Query {
-        return Query.table("")
+        return Query(QuerySpec(table: ""))
     }
 
     public func alias(_ alias: String) -> Query {
@@ -1015,6 +1102,57 @@ public struct Insert: Equatable {
     }
 }
 
+/// A table named by `Update.table` before a way in is chosen.
+///
+/// Cannot be assigned or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `indexRanges`, `whole`, or
+/// `planned`).
+public struct TableUpdate: Equatable {
+    private let table: String
+    private let aliasName: String?
+
+    init(_ table: String, alias: String? = nil) {
+        self.table = table
+        self.aliasName = alias
+    }
+
+    public func alias(_ alias: String) -> TableUpdate {
+        return TableUpdate(table, alias: alias)
+    }
+
+    private func tableQuery() -> TableQuery {
+        return TableQuery(table, alias: aliasName)
+    }
+
+    public func key(_ key: [any Expressible]) -> Update {
+        return Update.rows(tableQuery().key(key))
+    }
+
+    public func keys(_ keys: [[any Expressible]]) -> Update {
+        return Update.rows(tableQuery().keys(keys))
+    }
+
+    public func range(_ keyRange: KeyRange) -> Update {
+        return Update.rows(tableQuery().range(keyRange))
+    }
+
+    public func index(_ index: String, _ keyRange: KeyRange) -> Update {
+        return Update.rows(tableQuery().index(index, keyRange))
+    }
+
+    public func indexRanges(_ index: String, _ ranges: [KeyRange]) -> Update {
+        return Update.rows(tableQuery().indexRanges(index, ranges))
+    }
+
+    public func whole() -> Update {
+        return Update.rows(tableQuery().whole())
+    }
+
+    public func planned() -> Update {
+        return Update.rows(tableQuery().planned())
+    }
+}
+
 /// Changes the rows a query finds. The query's table is the one updated;
 /// its joins only help choose rows and supply values.
 public struct Update: Equatable {
@@ -1039,10 +1177,11 @@ public struct Update: Equatable {
         return Update(UpdateSpec(rows: rows.spec))
     }
 
-    /// Every row of the table, until narrowed with `key`, `index` or
-    /// `filter`.
-    public static func table(_ name: String) -> Update {
-        return Update(UpdateSpec(rows: QuerySpec(table: name)))
+    /// Starts an update against `name`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `indexRanges`, `whole`, or `planned`) to obtain
+    /// an `Update`.
+    public static func table(_ name: String) -> TableUpdate {
+        return TableUpdate(name)
     }
 
     public func key(_ key: [any Expressible]) -> Update {
@@ -1081,6 +1220,57 @@ public struct Update: Equatable {
     }
 }
 
+/// A table named by `Delete.from` before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `indexRanges`, `whole`, or
+/// `planned`).
+public struct TableDelete: Equatable {
+    private let table: String
+    private let aliasName: String?
+
+    init(_ table: String, alias: String? = nil) {
+        self.table = table
+        self.aliasName = alias
+    }
+
+    public func alias(_ alias: String) -> TableDelete {
+        return TableDelete(table, alias: alias)
+    }
+
+    private func tableQuery() -> TableQuery {
+        return TableQuery(table, alias: aliasName)
+    }
+
+    public func key(_ key: [any Expressible]) -> Delete {
+        return Delete.rows(tableQuery().key(key))
+    }
+
+    public func keys(_ keys: [[any Expressible]]) -> Delete {
+        return Delete.rows(tableQuery().keys(keys))
+    }
+
+    public func range(_ keyRange: KeyRange) -> Delete {
+        return Delete.rows(tableQuery().range(keyRange))
+    }
+
+    public func index(_ index: String, _ keyRange: KeyRange) -> Delete {
+        return Delete.rows(tableQuery().index(index, keyRange))
+    }
+
+    public func indexRanges(_ index: String, _ ranges: [KeyRange]) -> Delete {
+        return Delete.rows(tableQuery().indexRanges(index, ranges))
+    }
+
+    public func whole() -> Delete {
+        return Delete.rows(tableQuery().whole())
+    }
+
+    public func planned() -> Delete {
+        return Delete.rows(tableQuery().planned())
+    }
+}
+
 /// Removes the rows a query finds from the query's table.
 public struct Delete: Equatable {
     public private(set) var spec: DeleteSpec
@@ -1104,8 +1294,11 @@ public struct Delete: Equatable {
         return Delete(DeleteSpec(rows: rows.spec))
     }
 
-    public static func from(_ table: String) -> Delete {
-        return Delete(DeleteSpec(rows: QuerySpec(table: table)))
+    /// Starts a delete against `table`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `indexRanges`, `whole`, or `planned`) to obtain
+    /// a `Delete`.
+    public static func from(_ table: String) -> TableDelete {
+        return TableDelete(table)
     }
 
     public func key(_ key: [any Expressible]) -> Delete {
