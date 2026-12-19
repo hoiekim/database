@@ -732,7 +732,7 @@ public struct TableQuery: Equatable {
     /// key or of an index where the filter proves the answer is the same,
     /// and otherwise scans the whole table.
     public func planned() -> Query {
-        return withAccess(.primary(ranges: [KeyRangeSpec()], reverse: false))
+        return withAccess(.primary(ranges: [KeyRange.all().spec], reverse: false))
     }
 
     /// Rows through an index, in its order.

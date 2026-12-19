@@ -69,7 +69,7 @@ fn events() -> TableDef {
 }
 
 async fn ids(db: &Client) -> DbResult<BTreeSet<i64>> {
-    Ok(column::<i64>(&db.query(Query::table("events")).await?, "id").into_iter().collect())
+    Ok(column::<i64>(&db.query(Query::table("events").whole()).await?, "id").into_iter().collect())
 }
 
 // R-O15: a held database takes no write, by any way a write comes, and
@@ -101,7 +101,7 @@ async fn a_held_database_takes_no_write_until_it_is_let_go() -> DbResult<()> {
     // Reads go on, and so does what looks after the files.
     assert_eq!(ids(&db).await?, BTreeSet::from([1]));
     let reading = db.begin_read().await?;
-    assert_eq!(reading.query(Query::table("events")).await?.len(), 1);
+    assert_eq!(reading.query(Query::table("events").whole()).await?.len(), 1);
     reading.rollback().await?;
     admin.admin().checkpoint().await?;
     admin.admin().check().await?;
@@ -194,10 +194,10 @@ async fn a_database_moves_with_everything_it_holds() -> DbResult<()> {
     // The client that was connected is told so, once, and is refused by
     // the server that no longer has the database until the name leads
     // to the one that has.
-    assert_eq!(shop.query(Query::table("orders")).await.unwrap_err().code, ErrorCode::Unavailable);
-    assert_eq!(shop.query(Query::table("orders")).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(shop.query(Query::table("orders").whole()).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(shop.query(Query::table("orders").whole()).await.unwrap_err().code, ErrorCode::AccessDenied);
     name.point_at(to);
-    let orders = shop.query(Query::table("orders")).await?;
+    let orders = shop.query(Query::table("orders").whole()).await?;
     assert_eq!(column::<String>(&orders, "item"), ["tea", "milk"]);
     assert_eq!(column::<String>(&shop.query(Query::table("orders").index("orders_item", KeyRange::eq(["milk"]))).await?, "item"), ["milk"]);
     // The counter goes on from where it was, past the row that was deleted.
@@ -205,7 +205,7 @@ async fn a_database_moves_with_everything_it_holds() -> DbResult<()> {
     assert_eq!(next, 4);
     // The role came too, with its password and its rights.
     let reporting = Client::connect_url(&format!("database://shop:role-password@127.0.0.1:{}?role=reporting", name.port)).await?;
-    assert_eq!(reporting.query(Query::table("orders")).await?.len(), 3);
+    assert_eq!(reporting.query(Query::table("orders").whole()).await?.len(), 3);
     assert_eq!(reporting.insert(Insert::into("orders").set("item", "x")).await.unwrap_err().code, ErrorCode::AccessDenied);
     // What was not moved is where it was, untouched.
     assert_eq!(ids(&stays).await?, BTreeSet::from([7]));

@@ -17,7 +17,7 @@ Client db = here.database("shop");          // a Client of clients/cpp; the data
 db.create_table_if_not_exists(
     TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("name", Type::Text)).primary_key({"id"}));
 db.insert(Insert::into("items").set("id", 1).set("name", "nut"));
-Rows items = db.query(Query::table("items"));
+Rows items = db.query(Query::table("items").whole());
 here.close();
 ```
 

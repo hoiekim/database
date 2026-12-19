@@ -36,7 +36,7 @@ try db.createTableIfNotExists(
     TableDef("items").column(ColumnDef("id", .int)).column(ColumnDef("name", .text)).primaryKey(["id"])
 )
 _ = try db.insert(Insert.into("items").set("id", 1).set("name", "nut"))
-let items = try db.query(Query.table("items"))
+let items = try db.query(Query.table("items").whole())
 ```
 
 `HoieDatabase` exports everything `HoieDatabaseClient` does, and

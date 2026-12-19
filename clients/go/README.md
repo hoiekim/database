@@ -143,7 +143,7 @@ results, err := db.Batch(ctx, database.NewBatch().
 	Add(database.UpdateTable("accounts").Key(2).Set("balance", database.Col("balance").Add(10))).
 	AddPrepared(logTransfer, 1, 2, 10))
 
-cost, err := db.Explain(ctx, database.QueryTable("mails").Filter(database.Col("user_id").Eq(user)).Limit(50))
+cost, err := db.Explain(ctx, database.QueryTable("mails").Planned().Filter(database.Col("user_id").Eq(user)).Limit(50))
 fmt.Println(cost.IndexEntries, cost.RowsRead, cost.RowsReturned, cost.Took, cost.Way)
 ```
 

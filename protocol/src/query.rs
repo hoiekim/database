@@ -121,8 +121,8 @@ pub enum Access {
 
 impl Access {
     /// Whether no way in was named: every row by primary key, as
-    /// `Query::table` leaves it. The server may then read a range that
-    /// answers the same.
+    /// `TableQuery::planned` builds it. The server may then read a range
+    /// that answers the same.
     pub fn is_unnamed(&self) -> bool {
         matches!(self, Access::Primary { ranges, reverse: false }
             if matches!(&ranges[..], [KeyRange { lower: Bound::Unbounded, upper: Bound::Unbounded, .. }]))

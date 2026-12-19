@@ -62,9 +62,9 @@ async fn one_certificate_serves_every_shard_and_every_database_by_name() -> DbRe
         .output()
         .expect("the command runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(shop.query(Query::table("notes")).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(shop.query(Query::table("notes").whole()).await.unwrap_err().code, ErrorCode::Unavailable);
     let shop = by_name(&shards[1], "db-shop.shards.svc.cluster.local", "shop").await?;
-    assert_eq!(shop.query(Query::table("notes")).await?.len(), 1);
+    assert_eq!(shop.query(Query::table("notes").whole()).await?.len(), 1);
     assert!(by_name(&shards[0], "database-0.database.shards.svc.cluster.local", "").await?.admin().list_databases().await?.is_empty());
     Ok(())
 }
@@ -119,7 +119,7 @@ async fn the_router_sends_a_tls_connection_on_by_the_name_it_asks_for() -> DbRes
     let server = nodes.iter().find(|node| format!("127.0.0.1:{}", node.port) == holders[0]).unwrap();
     by_name(server, "database-0.database.shards.svc.cluster.local", "").await?.admin().detach("shop").await?;
     let shop = through("db-shop.shards.svc.cluster.local", "shop").await?;
-    assert_eq!(column::<i64>(&shop.query(Query::table("notes")).await?, "id"), [4]);
+    assert_eq!(column::<i64>(&shop.query(Query::table("notes").whole()).await?, "id"), [4]);
     // The name says where the connection goes, and the greeting says
     // what it may do there: a name for one database opens no other.
     assert_eq!(through("db-shop.shards.svc.cluster.local", "blog").await.err().map(|e| e.code), Some(ErrorCode::Unavailable));

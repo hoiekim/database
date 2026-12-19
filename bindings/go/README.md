@@ -28,7 +28,7 @@ err = db.CreateTableIfNotExists(ctx, database.NewTable("items").
 	Column(database.NewColumn("name", database.TypeText)).
 	PrimaryKey("id"))
 _, err = db.Insert(ctx, database.InsertInto("items").Set("id", 1).Set("name", "nut"))
-items, err := db.Query(ctx, database.QueryTable("items"))
+items, err := db.Query(ctx, database.QueryTable("items").Whole())
 ```
 
 The client's README and `docs/CLIENT.md` in the repository describe the

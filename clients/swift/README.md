@@ -152,7 +152,7 @@ let results = try db.batch(Batch()
     .addPrepared(touch, [id, ip]))
 
 // What a query made the server read, and by which way in.
-let cost = try db.explain(Query.table("mails").filter(col("subject").eq("hello")).limit(50))
+let cost = try db.explain(Query.table("mails").planned().filter(col("subject").eq("hello")).limit(50))
 print(cost.rowsRead, cost.rowsReturned, cost.took, cost.way)
 let whole = try db.query(Query.table("mails").whole())   // the whole table, in key order
 ```

@@ -416,10 +416,10 @@ nothing the server could choose. `explain` says how much was read and
 by which way in:
 
 ```rust
-let cost = db.explain(Query::table("mails").filter(col("subject").eq("hello")).limit(50)).await?;
+let cost = db.explain(Query::table("mails").planned().filter(col("subject").eq("hello")).limit(50)).await?;
 // Explained { index_entries: 0, rows_read: 98_112, rows_returned: 50, took: 71ms,
 //             way: "\"mails\" by the whole table, chosen" }
-let cost = db.explain(Query::table("mails").filter(col("user_id").eq(user)).limit(50)).await?;
+let cost = db.explain(Query::table("mails").planned().filter(col("user_id").eq(user)).limit(50)).await?;
 // Explained { index_entries: 5_000, rows_read: 50, rows_returned: 50, took: 1ms,
 //             way: "\"mails\" by index \"mails_user_date\", chosen" }
 let cost = db.explain(Query::table("mails").index("mails_user_date", KeyRange::eq([user])).limit(50)).await?;
