@@ -8,7 +8,7 @@ later.
 <dependency>
   <groupId>kim.hoie</groupId>
   <artifactId>database-client</artifactId>
-  <version>0.1.9</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 

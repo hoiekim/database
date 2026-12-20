@@ -11,7 +11,7 @@
     <RootNamespace>Hoie.Database.Client</RootNamespace>
 
     <PackageId>Hoie.Database.Client</PackageId>
-    <Version>0.1.9</Version>
+    <Version>0.2.0</Version>
     <Authors>hoiekim</Authors>
     <Description>The C# client for the database server</Description>
     <PackageTags>database;client</PackageTags>
