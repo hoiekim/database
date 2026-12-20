@@ -589,7 +589,7 @@ jobs:
             const db = await here.database("shop");
             await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
             await db.insert(Insert.into("t").set("id", 1));
-            if ((await db.query(Query.table("t"))).length !== 1) throw new Error("the row is not there");
+            if ((await db.query(Query.table("t").whole())).length !== 1) throw new Error("the row is not there");
             await here.close();
           '
       - uses: actions/upload-artifact@v4
@@ -927,7 +927,7 @@ jobs:
             const db = await here.database("shop");
             await db.createTable(new TableDef("t").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
             await db.insert(Insert.into("t").set("id", 1));
-            if ((await db.query(Query.table("t"))).length !== 1) throw new Error("the row is not there");
+            if ((await db.query(Query.table("t").whole())).length !== 1) throw new Error("the row is not there");
             await here.close();
           '
       - uses: actions/upload-artifact@v4
@@ -1245,7 +1245,7 @@ jobs:
                       Client db = here.database("shop");
                       db.createTable(new TableDef("t").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id")));
                       db.insert(Insert.into("t").set("id", 1));
-                      if (db.query(Query.table("t")).size() != 1) {
+                      if (db.query(Query.table("t").whole()).size() != 1) {
                           throw new AssertionError("the row is not there");
                       }
                   }
@@ -1425,7 +1425,7 @@ jobs:
           Client db = await here.DatabaseAsync("shop");
           await db.CreateTableAsync(new TableDef("t").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]));
           await db.InsertAsync(Insert.Into("t").Set("id", 1));
-          if ((await db.QueryAsync(Query.Table("t"))).Count != 1)
+          if ((await db.QueryAsync(Query.Table("t").Whole())).Count != 1)
           {
               throw new Exception("the row is not there");
           }
@@ -1567,7 +1567,7 @@ jobs:
           	if _, err := db.Insert(ctx, database.InsertInto("t").Set("id", 1)); err != nil {
           		panic(err)
           	}
-          	rows, err := db.Query(ctx, database.QueryTable("t"))
+          	rows, err := db.Query(ctx, database.QueryTable("t").Whole())
           	if err != nil {
           		panic(err)
           	}
@@ -1723,7 +1723,7 @@ jobs:
               Client db = here.database("shop");
               db.create_table(TableDef("t").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
               db.insert(Insert::into("t").set("id", 1));
-              if (db.query(Query::table("t")).size() != 1) {
+              if (db.query(Query::table("t").whole()).size() != 1) {
                   throw std::runtime_error("the row is not there");
               }
               here.close();
