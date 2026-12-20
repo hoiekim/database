@@ -73,7 +73,7 @@ async fn words_cut_ahead_are_those_of_the_row_as_written() -> DbResult<()> {
     insert = insert.values([val(5i64), val("taken")]);
     assert_eq!(db.insert(insert).await.unwrap_err().code, ErrorCode::UniqueViolation);
     assert!(found(&db, "doomed2001").await?.is_empty());
-    assert_eq!(db.query(Query::table("notes")).await?.len(), 600);
+    assert_eq!(db.query(Query::table("notes").whole()).await?.len(), 600);
 
     let report = server.admin().await.admin().check().await?;
     assert!(!report.is_empty());
@@ -92,7 +92,7 @@ fn documents(name: &str) -> TableDef {
 
 /// The documents of a table, in the order of its rows, as text.
 async fn stored(db: &Client, name: &str) -> DbResult<Vec<String>> {
-    db.query(Query::table(name)).await?.iter().map(|row| Ok(row.get::<Json>("doc")?.to_string())).collect()
+    db.query(Query::table(name).whole()).await?.iter().map(|row| Ok(row.get::<Json>("doc")?.to_string())).collect()
 }
 
 // A large statement of JSON documents takes the way of a bulk load
@@ -130,7 +130,7 @@ async fn documents_of_a_bulk_load_are_stored_as_those_of_small_statements() -> D
         let nested = (0..101).fold(json!("x"), |inner, _| json!([inner]));
         insert = insert.values([val(2000), val(nested)]);
         assert_eq!(db.insert(insert).await.unwrap_err().code, ErrorCode::OutOfRange);
-        assert_eq!(db.query(Query::table("at_once")).await?.len(), 300);
+        assert_eq!(db.query(Query::table("at_once").whole()).await?.len(), 300);
     }
     drop(embedded);
     here.close().await
@@ -165,13 +165,13 @@ async fn the_holder_of_the_turn_does_not_wait_for_memory_held_by_one_waiting_for
 
     // A request of ordinary size does not wait for the budget.
     let third = server.client("test").await;
-    tokio::time::timeout(Duration::from_secs(5), third.query(Query::table("blobs"))).await.expect("a small request goes at once")?;
+    tokio::time::timeout(Duration::from_secs(5), third.query(Query::table("blobs").whole())).await.expect("a small request goes at once")?;
 
     // The holder of the turn sends a large request too, and is answered.
     tokio::time::timeout(Duration::from_secs(20), tx.insert(big(1, 20))).await.expect("the holder of the turn does not wait for the budget")?;
     tx.commit().await?;
     tokio::time::timeout(Duration::from_secs(30), waiting).await.expect("the large request goes once the turn is free").unwrap()?;
-    assert_eq!(db.query(Query::table("blobs")).await?.len(), 81);
+    assert_eq!(db.query(Query::table("blobs").whole()).await?.len(), 81);
     Ok(())
 }
 
@@ -208,7 +208,7 @@ async fn a_frame_that_never_comes_holds_up_no_other_connection() -> DbResult<()>
         insert = insert.values([val(id), val("x".repeat(100_000))]);
     }
     tokio::time::timeout(Duration::from_secs(10), db.insert(insert)).await.expect("a quiet connection holds up no other")?;
-    assert_eq!(db.query(Query::table("blobs")).await?.len(), 20);
+    assert_eq!(db.query(Query::table("blobs").whole()).await?.len(), 20);
     drop(quiet);
     Ok(())
 }

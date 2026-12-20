@@ -148,7 +148,7 @@ public class StatementsTests
         Assert.Empty(empty.Items);
         Assert.Throws<ArgumentOutOfRangeException>(() => empty.Expect(-1));
         Batch one = empty.Add(Delete.From("t").Key([1]));
-        Batch two = one.Expect(1).Add(Query.Table("t"));
+        Batch two = one.Expect(1).Add(Query.Table("t").Planned());
         Assert.Equal([1UL, null], two.Items.Select(i => i.Expect));
         // Each method returned a new batch.
         Assert.Equal([(ulong?)null], one.Items.Select(i => i.Expect));

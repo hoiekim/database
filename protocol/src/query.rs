@@ -7,11 +7,13 @@
 //! select. A way in that is named is exactly what runs, and a filter
 //! over it is only ever as fast as the range named for it.
 //!
-//! A query that names no way in (`Query::table` as it stands) leaves the
-//! choice to the server, which reads a range of the primary key or of an
-//! index where the filter gives one and the answer is sure to be the
-//! same, and otherwise the whole table. `Query::whole` asks for the
-//! whole table and is not chosen for.
+//! `Query::table`, `Update::table` and `Delete::from` return a
+//! `TableQuery`, `TableUpdate` or `TableDelete` that cannot be filtered
+//! or sent until a way in is chosen: a key, a range, an index, a walk, a
+//! full-text search, `.whole()` for an intentional full-table scan, or
+//! `.planned()` to leave the choice to the server (which picks a primary
+//! key or index range when the filter proves the answer is identical, and
+//! otherwise scans the whole table).
 
 use crate::expr::Expr;
 use crate::schema::TextConfig;
@@ -119,8 +121,8 @@ pub enum Access {
 
 impl Access {
     /// Whether no way in was named: every row by primary key, as
-    /// `Query::table` leaves it. The server may then read a range that
-    /// answers the same.
+    /// `TableQuery::planned` builds it. The server may then read a range
+    /// that answers the same.
     pub fn is_unnamed(&self) -> bool {
         matches!(self, Access::Primary { ranges, reverse: false }
             if matches!(&ranges[..], [KeyRange { lower: Bound::Unbounded, upper: Bound::Unbounded, .. }]))
@@ -240,21 +242,120 @@ pub enum JoinKind {
     Left = 1,
 }
 
-impl Query {
-    /// One row of no table, to compute what needs none:
-    /// `Query::row().select("taken", exists(..)).select("at", now())`.
-    pub fn row() -> Query {
-        Query::table("")
+/// A table named by [`Query::table`] before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `ancestors`,
+/// `descendants`, `search`, `whole`, or `planned`), preventing accidental
+/// unindexed full-table scans at compile time.
+///
+/// ```compile_fail
+/// use hoie_database_protocol::expr::col;
+/// use hoie_database_protocol::query::Query;
+///
+/// let _ = Query::table("users").filter(col("email").eq("a@b.c"));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableQuery {
+    table: String,
+    alias: Option<String>,
+}
+
+impl TableQuery {
+    pub fn alias(mut self, alias: &str) -> TableQuery {
+        self.alias = Some(alias.to_string());
+        self
     }
 
-    /// Every row of a table, in primary key order, until narrowed. A
-    /// query left so names no way in, and the server chooses one from
-    /// its filter where that answers the same (see `Query::whole`).
-    pub fn table(name: &str) -> Query {
+    fn with_access(self, access: Access) -> Query {
+        Query::with_access(self.table, self.alias, access)
+    }
+
+    /// The row with this primary key.
+    pub fn key<E: Into<Expr>>(self, key: impl IntoIterator<Item = E>) -> Query {
+        self.with_access(Access::Primary { ranges: vec![KeyRange::eq(key)], reverse: false })
+    }
+
+    /// The rows with these primary keys, in the order given.
+    pub fn keys<E: Into<Expr>, K: IntoIterator<Item = E>>(self, keys: impl IntoIterator<Item = K>) -> Query {
+        self.with_access(Access::Primary { ranges: keys.into_iter().map(KeyRange::eq).collect(), reverse: false })
+    }
+
+    /// Rows whose primary key is in the range.
+    pub fn range(self, range: KeyRange) -> Query {
+        self.with_access(Access::Primary { ranges: vec![range], reverse: false })
+    }
+
+    /// Every row, read from the table itself in primary key order,
+    /// whatever the filter: the server chooses no other way in. For a
+    /// query meant to read the whole table, and for comparing a chosen
+    /// way with it.
+    pub fn whole(self) -> Query {
+        self.with_access(Access::Whole)
+    }
+
+    /// Leaves the way in to the server, which reads a range of the primary
+    /// key or of an index where the filter proves the answer is the same,
+    /// and otherwise scans the whole table.
+    pub fn planned(self) -> Query {
+        self.with_access(Access::Primary { ranges: vec![KeyRange::all()], reverse: false })
+    }
+
+    /// Rows through an index, in its order.
+    pub fn index(self, index: &str, range: KeyRange) -> Query {
+        self.with_access(Access::Index { index: index.to_string(), ranges: vec![range], reverse: false })
+    }
+
+    /// Rows through an index, one range after another: `IN` over a key.
+    pub fn index_ranges(self, index: &str, ranges: impl IntoIterator<Item = KeyRange>) -> Query {
+        self.with_access(Access::Index { index: index.to_string(), ranges: ranges.into_iter().collect(), reverse: false })
+    }
+
+    /// The rows above the start rows: each one's parent, grandparent, and
+    /// so on. `parent` is the column holding the parent's primary key.
+    pub fn ancestors<E: Into<Expr>, K: IntoIterator<Item = E>>(self, start: impl IntoIterator<Item = K>, parent: &str) -> Query {
+        self.with_access(Access::Walk {
+            start: start.into_iter().map(exprs).collect(),
+            parent: parent.to_string(),
+            direction: Direction::Up,
+            index: None,
+            prune: None,
+            stop: None,
+            max_depth: 1000,
+        })
+    }
+
+    /// The rows below the start rows. `index` is an index whose first key
+    /// is the `parent` column.
+    pub fn descendants<E: Into<Expr>, K: IntoIterator<Item = E>>(self, start: impl IntoIterator<Item = K>, parent: &str, index: &str) -> Query {
+        self.with_access(Access::Walk {
+            start: start.into_iter().map(exprs).collect(),
+            parent: parent.to_string(),
+            direction: Direction::Down,
+            index: Some(index.to_string()),
+            prune: None,
+            stop: None,
+            max_depth: 1000,
+        })
+    }
+
+    /// Rows whose indexed text holds every word of `query`.
+    pub fn search<E: Into<Expr>>(self, index: &str, prefix: impl IntoIterator<Item = E>, query: impl Into<Expr>) -> Query {
+        self.with_access(Access::Search {
+            index: index.to_string(),
+            prefix: exprs(prefix),
+            query: query.into(),
+            match_prefix: false,
+        })
+    }
+}
+
+impl Query {
+    fn with_access(table: String, alias: Option<String>, access: Access) -> Query {
         Query {
-            table: name.to_string(),
-            alias: None,
-            access: Access::Primary { ranges: vec![KeyRange::all()], reverse: false },
+            table,
+            alias,
+            access,
             joins: Vec::new(),
             unnest: None,
             filter: None,
@@ -267,6 +368,19 @@ impl Query {
             distinct: false,
             with_total: false,
         }
+    }
+
+    /// One row of no table, to compute what needs none:
+    /// `Query::row().select("taken", exists(..)).select("at", now())`.
+    pub fn row() -> Query {
+        Query::with_access(String::new(), None, Access::Primary { ranges: vec![KeyRange::all()], reverse: false })
+    }
+
+    /// Starts a query against `name`. Choose a way in (`key`, `range`,
+    /// `index`, `search`, `ancestors`, `descendants`, `whole`, or
+    /// `planned`) to obtain a [`Query`].
+    pub fn table(name: &str) -> TableQuery {
+        TableQuery { table: name.to_string(), alias: None }
     }
 
     pub fn alias(mut self, alias: &str) -> Query {
@@ -636,15 +750,72 @@ pub struct Update {
     pub returning: Vec<Select>,
 }
 
+/// A table named by [`Update::table`] before a way in is chosen.
+///
+/// Cannot be assigned or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `whole`, or
+/// `planned`).
+///
+/// ```compile_fail
+/// use hoie_database_protocol::query::Update;
+///
+/// let _ = Update::table("users").set("active", false);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableUpdate {
+    table: String,
+    alias: Option<String>,
+}
+
+impl TableUpdate {
+    pub fn alias(mut self, alias: &str) -> TableUpdate {
+        self.alias = Some(alias.to_string());
+        self
+    }
+
+    fn into_table_query(self) -> TableQuery {
+        TableQuery { table: self.table, alias: self.alias }
+    }
+
+    pub fn key<E: Into<Expr>>(self, key: impl IntoIterator<Item = E>) -> Update {
+        Update::rows(self.into_table_query().key(key))
+    }
+
+    pub fn keys<E: Into<Expr>, K: IntoIterator<Item = E>>(self, keys: impl IntoIterator<Item = K>) -> Update {
+        Update::rows(self.into_table_query().keys(keys))
+    }
+
+    pub fn range(self, range: KeyRange) -> Update {
+        Update::rows(self.into_table_query().range(range))
+    }
+
+    pub fn index(self, index: &str, range: KeyRange) -> Update {
+        Update::rows(self.into_table_query().index(index, range))
+    }
+
+    pub fn index_ranges(self, index: &str, ranges: impl IntoIterator<Item = KeyRange>) -> Update {
+        Update::rows(self.into_table_query().index_ranges(index, ranges))
+    }
+
+    pub fn whole(self) -> Update {
+        Update::rows(self.into_table_query().whole())
+    }
+
+    pub fn planned(self) -> Update {
+        Update::rows(self.into_table_query().planned())
+    }
+}
+
 impl Update {
     pub fn rows(rows: Query) -> Update {
         Update { rows, set: Vec::new(), returning: Vec::new() }
     }
 
-    /// Every row of the table, until narrowed with `key`, `index` or
-    /// `filter`.
-    pub fn table(name: &str) -> Update {
-        Update::rows(Query::table(name))
+    /// Starts an update against `name`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `index_ranges`, `whole`, or `planned`) to obtain
+    /// an [`Update`].
+    pub fn table(name: &str) -> TableUpdate {
+        TableUpdate { table: name.to_string(), alias: None }
     }
 
     pub fn key<E: Into<Expr>>(mut self, key: impl IntoIterator<Item = E>) -> Update {
@@ -702,13 +873,73 @@ pub struct Delete {
     pub returning: Vec<Select>,
 }
 
+/// A table named by [`Delete::from`] before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `whole`, or
+/// `planned`).
+///
+/// ```compile_fail
+/// use hoie_database_protocol::expr::col;
+/// use hoie_database_protocol::query::Delete;
+///
+/// let _ = Delete::from("users").filter(col("active").eq(false));
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableDelete {
+    table: String,
+    alias: Option<String>,
+}
+
+impl TableDelete {
+    pub fn alias(mut self, alias: &str) -> TableDelete {
+        self.alias = Some(alias.to_string());
+        self
+    }
+
+    fn into_table_query(self) -> TableQuery {
+        TableQuery { table: self.table, alias: self.alias }
+    }
+
+    pub fn key<E: Into<Expr>>(self, key: impl IntoIterator<Item = E>) -> Delete {
+        Delete::rows(self.into_table_query().key(key))
+    }
+
+    pub fn keys<E: Into<Expr>, K: IntoIterator<Item = E>>(self, keys: impl IntoIterator<Item = K>) -> Delete {
+        Delete::rows(self.into_table_query().keys(keys))
+    }
+
+    pub fn range(self, range: KeyRange) -> Delete {
+        Delete::rows(self.into_table_query().range(range))
+    }
+
+    pub fn index(self, index: &str, range: KeyRange) -> Delete {
+        Delete::rows(self.into_table_query().index(index, range))
+    }
+
+    pub fn index_ranges(self, index: &str, ranges: impl IntoIterator<Item = KeyRange>) -> Delete {
+        Delete::rows(self.into_table_query().index_ranges(index, ranges))
+    }
+
+    pub fn whole(self) -> Delete {
+        Delete::rows(self.into_table_query().whole())
+    }
+
+    pub fn planned(self) -> Delete {
+        Delete::rows(self.into_table_query().planned())
+    }
+}
+
 impl Delete {
     pub fn rows(rows: Query) -> Delete {
         Delete { rows, returning: Vec::new() }
     }
 
-    pub fn from(table: &str) -> Delete {
-        Delete::rows(Query::table(table))
+    /// Starts a delete against `table`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `index_ranges`, `whole`, or `planned`) to obtain
+    /// a [`Delete`].
+    pub fn from(table: &str) -> TableDelete {
+        TableDelete { table: table.to_string(), alias: None }
     }
 
     pub fn key<E: Into<Expr>>(mut self, key: impl IntoIterator<Item = E>) -> Delete {

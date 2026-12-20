@@ -447,7 +447,7 @@ mod tests {
             [Response::Rows { set, .. }] => set.rows.len(),
             other => panic!("not rows: {other:?}"),
         };
-        let all = || Request::Query(hoie_database_protocol::query::Query::table("items"));
+        let all = || Request::Query(hoie_database_protocol::query::Query::table("items").whole());
         assert_eq!(count(ask(&other, all()).await), 0);
         assert_eq!(ask(&shop, Request::Commit).await, [Response::Ok]);
         assert_eq!(count(ask(&other, all()).await), 1);

@@ -427,7 +427,7 @@ fn new_client(id: &str, service: &str, kind: &str) -> Insert {
 
 /// Every change to the services starts by counting it.
 fn bump_revision() -> Update {
-    Update::table("services_revision").set("revision", col("revision") + 1)
+    Update::table("services_revision").whole().set("revision", col("revision") + 1)
 }
 
 /// A refresh token of a public client, in a family of its own and tied to
@@ -463,7 +463,7 @@ fn session_token(token: &str, client: &str, session: &str) -> Insert {
 /// The two columns have an index each, and a query reads one, so this reads
 /// the table.
 fn clients_of(session_or_family: &str) -> Query {
-    Query::table("refresh_tokens")
+    Query::table("refresh_tokens").whole()
         .filter(col("session_id").eq(session_or_family).or(col("family_id").eq(session_or_family)))
         .select("client_id", col("client_id"))
         .distinct()
@@ -673,9 +673,9 @@ async fn a_row_that_breaks_a_check_a_not_null_or_a_foreign_key_is_refused() -> D
     assert_eq!(err.code, ErrorCode::ForeignKeyViolation);
 
     for table in ["credentials", "one_time_tokens", "clients", "access", "sessions"] {
-        assert_eq!(rows_of(&db, Query::table(table)).await?, 0, "{table}");
+        assert_eq!(rows_of(&db, Query::table(table).whole()).await?, 0, "{table}");
     }
-    assert_eq!((rows_of(&db, Query::table("users")).await?, rows_of(&db, Query::table("services")).await?), (1, 1));
+    assert_eq!((rows_of(&db, Query::table("users").whole()).await?, rows_of(&db, Query::table("services").whole()).await?), (1, 1));
     Ok(())
 }
 
@@ -687,7 +687,7 @@ async fn the_services_revision_is_one_row_that_every_change_counts_up() -> DbRes
     schema(&db).await?;
 
     // Read on every request.
-    let revision = Query::table("services_revision").columns(["revision"]);
+    let revision = Query::table("services_revision").whole().columns(["revision"]);
     assert_eq!(db.query_one(revision.clone()).await?.get::<i64>("revision")?, 0);
 
     // There is never a second row: the default key is taken, and the only
@@ -828,7 +828,7 @@ async fn a_taken_username_or_email_is_reported_by_the_name_of_its_index() -> DbR
 
     let err = db.insert(person("usr_ann", "anna", None)).await.unwrap_err();
     assert!(err.is_unique_violation() && err.violates(PRIMARY), "{err}");
-    assert_eq!(rows_of(&db, Query::table("users")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("users").whole()).await?, 1);
 
     // Any number of users have no address: NULL is not a key.
     db.insert(person("usr_bob", "bob", None)).await?;
@@ -846,7 +846,7 @@ async fn a_taken_username_or_email_is_reported_by_the_name_of_its_index() -> DbR
         Update::table("users").key(["usr_bob"]).set("email", "ann@example.com").set("email_verified_at", null()).set("updated_at", now());
     let err = tx.update(take_address).await.unwrap_err();
     assert!(err.is_unique_violation() && err.violates("users_email"), "{err}");
-    assert_eq!(tx.query(Query::table("users")).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(tx.query(Query::table("users").whole()).await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(db.get("users", ["usr_bob"]).await?.expect("bob is there").get::<String>("name")?, "bob");
 
@@ -936,9 +936,9 @@ async fn the_admin_user_list_pages_by_id_and_searches_by_an_escaped_prefix() -> 
     assert!(db.query(user_page("", "%", 10)).await?.is_empty());
 
     // Unescaped they are wildcards, and a pattern minds the case.
-    let loose = db.query(Query::table("users").filter(col("email").like("f_n%")).columns(["id"])).await?;
+    let loose = db.query(Query::table("users").whole().filter(col("email").like("f_n%")).columns(["id"])).await?;
     assert_eq!(ids(loose), ["usr_06", "usr_07"]);
-    assert!(db.query(Query::table("users").filter(col("name").like("ann%"))).await?.is_empty());
+    assert!(db.query(Query::table("users").whole().filter(col("name").like("ann%"))).await?.is_empty());
     Ok(())
 }
 
@@ -1051,7 +1051,7 @@ async fn an_import_learns_in_one_read_which_names_addresses_and_keys_exist() -> 
         db.query(Query::table("users").index_ranges("users_username_key", wanted.map(|name| KeyRange::eq([name]))).columns(["username"])).await?;
     assert_eq!(taken.column::<String>()?, ["zoe", "ann"]);
     // The same as a filter reads the table, in the order of its key.
-    let scanned = db.query(Query::table("users").filter(col("username").in_list(wanted.to_vec())).columns(["username"])).await?;
+    let scanned = db.query(Query::table("users").whole().filter(col("username").in_list(wanted.to_vec())).columns(["username"])).await?;
     assert_eq!(scanned.column::<String>()?, ["ann", "zoe"]);
 
     // An import checks up to ten thousand names at once.
@@ -1078,7 +1078,7 @@ async fn an_import_learns_in_one_read_which_names_addresses_and_keys_exist() -> 
     // text the import carries.
     let carried = vec![hex(&digest("secret-2")), hex(&digest("secret-9"))];
     let as_hex = || call(Func::Hex, [col("secret_hash")]);
-    let known = db.query(Query::table("credentials").filter(as_hex().in_list(carried.clone())).select("h", as_hex())).await?;
+    let known = db.query(Query::table("credentials").whole().filter(as_hex().in_list(carried.clone())).select("h", as_hex())).await?;
     assert_eq!(known.column::<String>()?, [hex(&digest("secret-2"))]);
     // The same through the index, which is over the bytes themselves.
     let candidates = [digest("secret-2"), digest("secret-9")].map(|hash| KeyRange::eq([hash]));
@@ -1184,7 +1184,7 @@ async fn an_activation_that_matches_no_account_leaves_its_token_unused() -> DbRe
     let token = db.get("one_time_tokens", [digest("activate-new")]).await?.expect("the token is there");
     assert!(token.is_null("used_at")?);
     assert!(db.get("users", ["usr_new"]).await?.expect("the user is there").is_null("password_hash")?);
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 0);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 0);
 
     // With the address back, the same token activates the account. The
     // three writes carry one and the same time.
@@ -1195,7 +1195,7 @@ async fn an_activation_that_matches_no_account_leaves_its_token_unused() -> DbRe
     let verified: Timestamp = user.get("email_verified_at")?;
     let token = db.get("one_time_tokens", [digest("activate-new")]).await?.expect("the token is there");
     assert_eq!(token.get::<Timestamp>("used_at")?, verified);
-    let logged = db.query_one(Query::table("audit")).await?;
+    let logged = db.query_one(Query::table("audit").whole()).await?;
     assert_eq!((logged.get::<String>("action")?, logged.get::<Timestamp>("at")?), ("user.activate".to_string(), verified));
 
     // A second visit finds the token used, and a password already set
@@ -1271,7 +1271,7 @@ async fn deleting_a_user_empties_every_table_that_points_at_them() -> DbResult<(
         ("credentials", 1),
         ("one_time_tokens", 1),
     ];
-    let of = |table: &str, user: &str| Query::table(table).filter(col("user_id").eq(user));
+    let of = |table: &str, user: &str| Query::table(table).whole().filter(col("user_id").eq(user));
 
     // A user who still owns a bot cannot be deleted, and the refused
     // statement takes nothing with it. The service counts the bots first.
@@ -1314,7 +1314,7 @@ async fn deleting_a_user_empties_every_table_that_points_at_them() -> DbResult<(
     // The log has no foreign key and keeps her lines.
     let logged = db.query(Query::table("audit").index("audit_user", KeyRange::eq(["usr_ann"])).columns(["action"])).await?;
     assert_eq!(logged.column::<String>()?, ["login.ok", "user.delete"]);
-    assert_eq!(rows_of(&db, Query::table("outbox")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("outbox").whole()).await?, 1);
 
     // A delete that is rolled back brings the children back with it.
     let tx = db.begin().await?;
@@ -1358,7 +1358,7 @@ async fn a_role_is_granted_by_upsert_read_for_enabled_users_and_revoked_once() -
         .await?;
     assert_eq!((second.get::<String>("role")?, second.get::<String>("granted_by")?), ("admin".to_string(), "cli_files".to_string()));
     assert!(second.get::<Timestamp>("granted_at")? >= first.get::<Timestamp>("granted_at")?);
-    assert_eq!(rows_of(&db, Query::table("access")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("access").whole()).await?, 1);
 
     // The row as it now is, and whether there is one.
     let row = db.query_one(Query::table("access").key(["usr_ann", "files"]).columns(["service", "role", "granted_by", "granted_at"])).await?;
@@ -1512,7 +1512,7 @@ async fn a_totp_step_is_accepted_once_however_many_requests_carry_it() -> DbResu
     // Enrolling again replaces the secret and the step.
     assert_eq!(db.insert(enrol_totp("usr_ann", b"v1:first", 0)).await?.affected(), 1);
     assert_eq!(db.insert(enrol_totp("usr_ann", b"v1:second", 100)).await?.affected(), 1);
-    assert_eq!(rows_of(&db, Query::table("totp")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("totp").whole()).await?, 1);
     let stored = db.query_one(Query::table("totp").key(["usr_ann"]).columns(["secret_enc", "last_step"])).await?;
     assert_eq!((stored.get::<Vec<u8>>("secret_enc")?, stored.get::<i64>("last_step")?), (b"v1:second".to_vec(), 100));
 
@@ -1539,7 +1539,7 @@ async fn a_totp_step_is_accepted_once_however_many_requests_carry_it() -> DbResu
     // then reads and rewrites each row in a transaction of its own, so that
     // no secret changes between its read and its write.
     db.insert(enrol_totp("usr_bob", b"v1:bob", 7)).await?;
-    let ids: Vec<String> = db.query(Query::table("totp").select("id", col("user_id"))).await?.column()?;
+    let ids: Vec<String> = db.query(Query::table("totp").whole().select("id", col("user_id"))).await?.column()?;
     assert_eq!(ids, ["usr_ann", "usr_bob"]);
     for id in &ids {
         db.transaction(|tx| async move {
@@ -1550,7 +1550,7 @@ async fn a_totp_step_is_accepted_once_however_many_requests_carry_it() -> DbResu
         })
         .await?;
     }
-    let sealed: Vec<Vec<u8>> = db.query(Query::table("totp").columns(["secret_enc"])).await?.column()?;
+    let sealed: Vec<Vec<u8>> = db.query(Query::table("totp").whole().columns(["secret_enc"])).await?.column()?;
     assert_eq!(sealed, [b"v2:second".to_vec(), b"v2:bob".to_vec()]);
     assert_eq!(db.get("totp", ["usr_ann"]).await?.expect("ann is enrolled").get::<i64>("last_step")?, 102);
 
@@ -1558,7 +1558,7 @@ async fn a_totp_step_is_accepted_once_however_many_requests_carry_it() -> DbResu
     let remove = || Delete::from("totp").key(["usr_ann"]).returning_expr("one", 1);
     assert_eq!(db.delete(remove()).await?.len(), 1);
     assert!(db.delete(remove()).await?.is_empty());
-    assert_eq!(rows_of(&db, Query::table("totp")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("totp").whole()).await?, 1);
     Ok(())
 }
 
@@ -1592,7 +1592,7 @@ async fn a_passkey_is_registered_once_and_found_by_its_credential_id() -> DbResu
     let taken = db.insert(new_passkey("pk_2", "usr_bob", b"credential-a", "borrowed")).await?;
     assert!(taken.is_empty());
     assert_eq!(taken.affected(), 0);
-    assert_eq!(rows_of(&db, Query::table("passkeys")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("passkeys").whole()).await?, 1);
     // Only that index is forgiven: the same id again is an error.
     let err = db.insert(new_passkey("pk_1", "usr_ann", b"credential-b", "phone")).await.unwrap_err();
     assert!(err.is_unique_violation() && err.violates(PRIMARY), "{err}");
@@ -1649,7 +1649,7 @@ async fn a_passkey_is_registered_once_and_found_by_its_credential_id() -> DbResu
 
     // Clearing a user's second factors removes the rest of theirs.
     assert_eq!(db.delete(Delete::from("passkeys").index("passkeys_user", KeyRange::eq(["usr_ann"]))).await?.affected(), 1);
-    assert_eq!(db.query(Query::table("passkeys").columns(["id"])).await?.column::<String>()?, ["pk_4"]);
+    assert_eq!(db.query(Query::table("passkeys").whole().columns(["id"])).await?.column::<String>()?, ["pk_4"]);
     Ok(())
 }
 
@@ -1795,7 +1795,7 @@ async fn a_session_is_loaded_by_its_token_hash_with_its_user_and_its_age() -> Db
     for cookie in ["cookie-3", "cookie-4", "cookie-5", "cookie-6"] {
         assert!(db.query_opt(load_session(cookie)).await?.is_none(), "{cookie}");
     }
-    assert_eq!(rows_of(&db, Query::table("sessions")).await?, 6);
+    assert_eq!(rows_of(&db, Query::table("sessions").whole()).await?, 6);
     Ok(())
 }
 
@@ -2045,7 +2045,7 @@ async fn ending_a_session_takes_its_tokens_and_codes_with_it() -> DbResult<()> {
     assert!(db.get("refresh_tokens", [digest("files-2")]).await?.is_some());
     assert!(db.get("auth_codes", [digest("code-2")]).await?.is_some());
     assert!(db.get("refresh_tokens", [digest("ios-1")]).await?.is_some());
-    assert_eq!((rows_of(&db, Query::table("outbox")).await?, rows_of(&db, Query::table("audit")).await?), (2, 1));
+    assert_eq!((rows_of(&db, Query::table("outbox").whole()).await?, rows_of(&db, Query::table("audit").whole()).await?), (2, 1));
     assert_eq!(db.delete(Delete::from("sessions").key(["ses_1"])).await?.affected(), 0);
 
     // Housekeeping removes sessions past either expiry, and the same
@@ -2056,11 +2056,11 @@ async fn ending_a_session_takes_its_tokens_and_codes_with_it() -> DbResult<()> {
     db.update(Update::table("sessions").key(["ses_3"]).set("ends_at", now() - seconds(1))).await?;
     db.insert(new_session("ses_4", "usr_ann", "cookie-4")).await?;
     db.insert(session_token("files-4", "files-web", "ses_4")).await?;
-    let swept = db.delete(Delete::from("sessions").filter(col("expires_at").lt(now()).or(col("ends_at").lt(now())))).await?;
+    let swept = db.delete(Delete::from("sessions").whole().filter(col("expires_at").lt(now()).or(col("ends_at").lt(now())))).await?;
     assert_eq!(swept.affected(), 2);
-    assert_eq!(db.query(Query::table("sessions").columns(["id"])).await?.column::<String>()?, ["ses_4"]);
-    assert_eq!(sorted(&db, Query::table("refresh_tokens").columns(["client_id"])).await?, ["files-ios", "files-web"]);
-    assert_eq!(rows_of(&db, Query::table("auth_codes")).await?, 0);
+    assert_eq!(db.query(Query::table("sessions").whole().columns(["id"])).await?.column::<String>()?, ["ses_4"]);
+    assert_eq!(sorted(&db, Query::table("refresh_tokens").whole().columns(["client_id"])).await?, ["files-ios", "files-web"]);
+    assert_eq!(rows_of(&db, Query::table("auth_codes").whole()).await?, 0);
     Ok(())
 }
 
@@ -2326,7 +2326,7 @@ async fn a_refresh_token_is_rotated_and_its_reuse_revokes_the_whole_family() -> 
     assert_eq!(refresh(&db, "files-ios", "chat", "t2", "x2").await?, Refreshed::Refused);
     assert_eq!(refresh(&db, "files-ios", "files", "never-issued", "x3").await?, Refreshed::Refused);
     assert!(refresh_token(&db, "t2").await?.expect("the token is there").is_null("rotated_at")?);
-    assert_eq!(rows_of(&db, Query::table("refresh_tokens")).await?, 3);
+    assert_eq!(rows_of(&db, Query::table("refresh_tokens").whole()).await?, 3);
 
     // The client did not get its answer and asks again with the old token a
     // moment later: it gets another token, and the time of the first
@@ -2348,10 +2348,10 @@ async fn a_refresh_token_is_rotated_and_its_reuse_revokes_the_whole_family() -> 
     assert!(revoked_at[0].is_some() && revoked_at.iter().all(|at| *at == revoked_at[0]));
     assert!(refresh_token(&db, "tablet-1").await?.expect("the other device's token is there").is_null("revoked_at")?);
     assert_eq!(
-        db.query(Query::table("outbox").columns(["service", "token"])).await?.map::<(String, String)>()?,
+        db.query(Query::table("outbox").whole().columns(["service", "token"])).await?.map::<(String, String)>()?,
         [("files".to_string(), "family-revoked:files-ios".to_string())]
     );
-    let logged = db.query_one(Query::table("audit")).await?;
+    let logged = db.query_one(Query::table("audit").whole()).await?;
     assert_eq!((logged.get::<String>("action")?, logged.get::<Option<String>>("user_id")?), ("token.reuse".to_string(), Some("usr_ann".to_string())));
     assert_eq!(logged.get::<Json>("detail")?, json!({"family": "ses_phone", "revoked": 4}));
     assert_eq!(logged.get::<Timestamp>("at")?, revoked_at[0].expect("the family is revoked"));
@@ -2504,10 +2504,10 @@ async fn a_password_change_ends_every_session_and_token_family_of_the_user() -> 
     // Three events for the clients of her two sessions, one for each
     // token ended in a family.
     assert_eq!(
-        sorted(&db, Query::table("outbox").columns(["token"])).await?,
+        sorted(&db, Query::table("outbox").whole().columns(["token"])).await?,
         ["family-ended", "family-ended", "family-ended", "session-ended", "session-ended", "session-ended"]
     );
-    assert_eq!(db.query_one(Query::table("audit")).await?.get::<Json>("detail")?, json!({"sessions": 2}));
+    assert_eq!(db.query_one(Query::table("audit").whole()).await?.get::<Json>("detail")?, json!({"sessions": 2}));
 
     // Nobody else is signed out.
     assert!(db.query_opt(load_session("cookie-b")).await?.is_some());
@@ -2516,7 +2516,7 @@ async fn a_password_change_ends_every_session_and_token_family_of_the_user() -> 
 
     // A second pass finds nothing left to end.
     assert_eq!(db.transaction(|tx| async move { end_sessions(&tx, "usr_ann").await }).await?, (0, 0));
-    assert_eq!(rows_of(&db, Query::table("outbox")).await?, 6);
+    assert_eq!(rows_of(&db, Query::table("outbox").whole()).await?, 6);
     Ok(())
 }
 
@@ -2614,7 +2614,7 @@ async fn five_racing_redemptions_of_one_auth_code_have_one_winner() -> DbResult<
         }
     }
     assert_eq!(granted, 1);
-    assert_eq!(rows_of(&db, Query::table("refresh_tokens")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("refresh_tokens").whole()).await?, 1);
 
     // The same race between lone statements: the condition is tested and
     // the row written as one step, so only one of them finds the code
@@ -2812,7 +2812,7 @@ async fn introspection_reads_a_credential_its_user_and_their_role_in_one_query()
 /// this reads the table that always has exactly one row.
 fn expiry_check(text: &str) -> Query {
     let parsed = || call(Func::ParseTimestamp, [val(text)]);
-    Query::table("services_revision").select("ok", parsed().is_not_null()).select("ahead", parsed().gt(now()))
+    Query::table("services_revision").whole().select("ok", parsed().is_not_null()).select("ahead", parsed().gt(now()))
 }
 
 /// An API key carried over from another system with the times it had there,
@@ -2864,7 +2864,7 @@ async fn a_timestamp_given_as_text_is_read_or_refused_by_the_server() -> DbResul
         let check = db.query_one(expiry_check(text)).await?;
         assert_eq!((check.get::<bool>("ok")?, check.get::<Option<bool>>("ahead")?), (true, Some(true)), "{text}");
         // As SQL would write it: the text converted, then compared.
-        let ahead = db.query_one(Query::table("services_revision").select("ahead", val(text).cast(Type::Timestamp).gt(now()))).await?;
+        let ahead = db.query_one(Query::table("services_revision").whole().select("ahead", val(text).cast(Type::Timestamp).gt(now()))).await?;
         assert!(ahead.get::<bool>("ahead")?, "{text}");
         // Written to the column, the text is the same moment.
         let stored =
@@ -2887,9 +2887,9 @@ async fn a_timestamp_given_as_text_is_read_or_refused_by_the_server() -> DbResul
     assert!(db.get("credentials", ["key_bad"]).await?.is_none());
     // A conversion fails loudly, unless asked to give NULL instead.
     let impossible = || val("2031-02-30T00:00:00Z");
-    let err = db.query(Query::table("services_revision").select("at", impossible().cast(Type::Timestamp))).await.unwrap_err();
+    let err = db.query(Query::table("services_revision").whole().select("at", impossible().cast(Type::Timestamp))).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::TypeMismatch);
-    assert!(db.query_one(Query::table("services_revision").select("at", impossible().try_cast(Type::Timestamp))).await?.is_null("at")?);
+    assert!(db.query_one(Query::table("services_revision").whole().select("at", impossible().try_cast(Type::Timestamp))).await?.is_null("at")?);
 
     // An imported key keeps the times it came with.
     db.insert(imported_key(
@@ -2944,7 +2944,7 @@ async fn an_import_of_three_hundred_users_that_fails_midway_writes_nothing() -> 
     async fn counts(db: &Client) -> DbResult<Vec<i64>> {
         let mut counts = Vec::new();
         for table in ["users", "audit", "access", "one_time_tokens"] {
-            counts.push(rows_of(db, Query::table(table)).await?);
+            counts.push(rows_of(db, Query::table(table).whole()).await?);
         }
         Ok(counts)
     }
@@ -2961,8 +2961,8 @@ async fn an_import_of_three_hundred_users_that_fails_midway_writes_nothing() -> 
     for (id, username, email) in &people[..50] {
         tx.insert(user_row(id, username, Some(email), "person", None, None)).await?;
     }
-    assert_eq!(rows_of(&tx, Query::table("users")).await?, 51);
-    assert_eq!(rows_of(&db, Query::table("users")).await?, 1);
+    assert_eq!(rows_of(&tx, Query::table("users").whole()).await?, 51);
+    assert_eq!(rows_of(&db, Query::table("users").whole()).await?, 1);
     tx.rollback().await?;
 
     // Corrected, the same import writes every row.
@@ -2972,7 +2972,7 @@ async fn an_import_of_three_hundred_users_that_fails_midway_writes_nothing() -> 
     // The log's lines were numbered by the server in the order they were
     // written: read by number, they name the people in the import's own
     // order.
-    let logged = db.query(Query::table("audit").filter(col("action").eq("user.import")).columns(["user_id"])).await?;
+    let logged = db.query(Query::table("audit").whole().filter(col("action").eq("user.import")).columns(["user_id"])).await?;
     assert_eq!(logged.column::<Option<String>>()?, people.iter().map(|(id, _, _)| Some(id.clone())).collect::<Vec<_>>());
 
     // Run again, it fails on its first row and changes nothing.
@@ -3073,7 +3073,7 @@ async fn retiring_a_clients_old_secrets_revokes_all_but_the_newest() -> DbResult
     for request in requests {
         request.await.expect("the task ran")?;
     }
-    let live = Query::table("client_secrets").filter(col("revoked_at").is_null());
+    let live = Query::table("client_secrets").whole().filter(col("revoked_at").is_null());
     assert_eq!(rows_of(&db, live.clone().range(KeyRange::eq(["files-web"]))).await?, 2);
     assert!(!works(&db, "files-web", "s3").await? && !works(&db, "files-web", "s4").await?);
 
@@ -3081,7 +3081,7 @@ async fn retiring_a_clients_old_secrets_revokes_all_but_the_newest() -> DbResult
     let listed = db.query(live.order_by(col("created_at").desc()).columns(["client_id", "created_at"])).await?;
     assert_eq!(column::<String>(&listed, "client_id"), ["files-web", "files-web", "chat-web", "chat-web"]);
     assert!(column::<Timestamp>(&listed, "created_at").windows(2).all(|pair| pair[0] >= pair[1]));
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 6);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 6);
     Ok(())
 }
 
@@ -3164,7 +3164,7 @@ async fn an_invitation_is_accepted_once_while_it_is_good() -> DbResult<()> {
     assert!(err.violates("users_username_key"), "{err}");
     assert!(db.get("users", ["usr_bob"]).await?.is_none());
     assert!(db.query_opt(open_invite("token-3")).await?.is_some());
-    assert_eq!((rows_of(&db, Query::table("audit")).await?, rows_of(&db, Query::table("outbox")).await?), (0, 0));
+    assert_eq!((rows_of(&db, Query::table("audit").whole()).await?, rows_of(&db, Query::table("outbox").whole()).await?), (0, 0));
 
     // With a free one, everything is there at once.
     join_by_invite(&db, "token-3", "usr_bob", "bob").await?;
@@ -3173,14 +3173,14 @@ async fn an_invitation_is_accepted_once_while_it_is_good() -> DbResult<()> {
         Some("usr_bob")
     );
     assert_eq!(db.query_one(role_of("usr_bob", "chat")).await?.get::<String>("role")?, "editor");
-    assert_eq!((rows_of(&db, Query::table("audit")).await?, rows_of(&db, Query::table("outbox")).await?), (1, 1));
+    assert_eq!((rows_of(&db, Query::table("audit").whole()).await?, rows_of(&db, Query::table("outbox").whole()).await?), (1, 1));
 
     // The same link opened by somebody else: the invitation is taken,
     // and the account made a statement earlier is undone.
     let err = join_by_invite(&db, "token-3", "usr_cy", "cy").await.unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
     assert!(db.get("users", ["usr_cy"]).await?.is_none());
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 1);
     Ok(())
 }
 
@@ -3329,7 +3329,7 @@ async fn a_one_time_token_is_used_once_for_its_purpose_before_it_expires() -> Db
     // Her requests to change address, then every token of hers.
     assert_eq!(db.delete(Delete::rows(hers(vec!["verify_email"]))).await?.affected(), 1);
     assert_eq!(db.delete(Delete::from("one_time_tokens").index("one_time_tokens_user", KeyRange::eq(["usr_ann"]))).await?.affected(), 2);
-    assert_eq!(sorted(&db, Query::table("one_time_tokens").columns(["user_id"])).await?, ["usr_bob"]);
+    assert_eq!(sorted(&db, Query::table("one_time_tokens").whole().columns(["user_id"])).await?, ["usr_bob"]);
     Ok(())
 }
 
@@ -3348,9 +3348,9 @@ fn new_key(kid: &str, publish_in_hours: i64, sign_in_hours: i64) -> Insert {
 /// the one that signs now: the one whose `sign_from` is the latest already
 /// reached.
 fn published_keys() -> Query {
-    let signing_since = Query::table("signing_keys").alias("n").filter(col("n.sign_from").le(now())).select("latest", max(col("n.sign_from")));
+    let signing_since = Query::table("signing_keys").alias("n").whole().filter(col("n.sign_from").le(now())).select("latest", max(col("n.sign_from")));
     Query::table("signing_keys")
-        .alias("k")
+        .alias("k").whole()
         .filter(col("k.publish_at").le(now()).and(col("k.retire_at").is_null().or(col("k.retire_at").gt(now()))))
         .order_by(col("k.sign_from"))
         .select("kid", col("k.kid"))
@@ -3395,7 +3395,7 @@ async fn the_published_keys_say_which_one_signs_now() -> DbResult<()> {
 
     // Re-encrypting the private keys reads every id in order, then each key
     // in a transaction of its own.
-    let kids: Vec<String> = db.query(Query::table("signing_keys").select("id", col("kid"))).await?.column()?;
+    let kids: Vec<String> = db.query(Query::table("signing_keys").whole().select("id", col("kid"))).await?.column()?;
     assert_eq!(kids, ["Bk3-current", "Ck4-next", "Zk1-retired", "aK2-previous", "dk5-unpublished"]);
     for kid in &kids {
         db.transaction(|tx| async move {
@@ -3420,7 +3420,7 @@ async fn the_published_keys_say_which_one_signs_now() -> DbResult<()> {
 /// gives one row.
 fn rotation_state() -> Query {
     let current_from = || max(col("sign_from")).filter(col("sign_from").le(now()));
-    Query::table("signing_keys")
+    Query::table("signing_keys").whole()
         .select("current_from", current_from())
         .select("pending", count().filter(col("sign_from").gt(now())))
         .select("due", current_from().le(now() - days(89)))
@@ -3450,7 +3450,7 @@ async fn rotate_keys(db: &Client, kid: &str) -> DbResult<bool> {
         false
     };
 
-    let in_order = Query::table("signing_keys")
+    let in_order = Query::table("signing_keys").whole()
         .order_by(col("sign_from"))
         .columns(["kid", "sign_from", "retire_at"])
         .select("signing", col("sign_from").le(now()));
@@ -3467,7 +3467,7 @@ async fn rotate_keys(db: &Client, kid: &str) -> DbResult<bool> {
         }
     }
 
-    tx.delete(Delete::from("signing_keys").filter(col("retire_at").lt(now() - days(1)))).await?;
+    tx.delete(Delete::from("signing_keys").whole().filter(col("retire_at").lt(now() - days(1)))).await?;
     tx.commit().await?;
     Ok(added)
 }
@@ -3495,7 +3495,7 @@ async fn key_rotation_adds_a_key_when_one_is_due_and_retires_the_keys_it_replace
     assert_eq!(k1.get::<Timestamp>("publish_at")?, k1.get::<Timestamp>("sign_from")?);
     assert_eq!(state(&db).await?, (Some(k1.get("sign_from")?), 0, Some(false)));
     assert!(!rotate_keys(&db, "k2").await?);
-    assert_eq!(rows_of(&db, Query::table("signing_keys")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("signing_keys").whole()).await?, 1);
 
     // Eighty-nine days on, a successor is published, to sign from a day
     // later. Until it signs nothing is retired, and no third key is made.
@@ -3508,7 +3508,7 @@ async fn key_rotation_adds_a_key_when_one_is_due_and_retires_the_keys_it_replace
     assert_eq!(state(&db).await?, (Some(k1_from), 1, Some(true)));
     assert!(key(&db, "k1").await?.is_null("retire_at")?);
     assert!(!rotate_keys(&db, "k3").await?);
-    assert_eq!(rows_of(&db, Query::table("signing_keys")).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("signing_keys").whole()).await?, 2);
 
     // The successor has begun to sign: the key before it retires a day
     // after that moment, and until then both are published.
@@ -3530,7 +3530,7 @@ async fn key_rotation_adds_a_key_when_one_is_due_and_retires_the_keys_it_replace
     // A day after its retirement the old key is deleted.
     db.update(Update::table("signing_keys").key(["k1"]).set("retire_at", now() - days(1) - seconds(1))).await?;
     assert!(!rotate_keys(&db, "k3").await?);
-    assert_eq!(db.query(Query::table("signing_keys").columns(["kid"])).await?.column::<String>()?, ["k2"]);
+    assert_eq!(db.query(Query::table("signing_keys").whole().columns(["kid"])).await?.column::<String>()?, ["k2"]);
 
     // Two processes rotate in the same hour when a key is due. One adds
     // it; the other waits for that transaction, then finds a key waiting
@@ -3546,7 +3546,7 @@ async fn key_rotation_adds_a_key_when_one_is_due_and_retires_the_keys_it_replace
         added += usize::from(pass.await.expect("the task ran")?);
     }
     assert_eq!(added, 1);
-    assert_eq!(rows_of(&db, Query::table("signing_keys")).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("signing_keys").whole()).await?, 2);
     Ok(())
 }
 
@@ -3576,7 +3576,7 @@ async fn the_outbox_leases_its_oldest_due_events_to_one_taker_at_a_time() -> DbR
     }
     // The insert leaves the number, the count of attempts and the time of
     // the first attempt to the server.
-    let queued = db.query(Query::table("outbox")).await?;
+    let queued = db.query(Query::table("outbox").whole()).await?;
     assert_eq!(column::<i64>(&queued, "id"), (1..=25).collect::<Vec<i64>>());
     assert!(column::<i64>(&queued, "attempts").iter().all(|attempts| *attempts == 0));
     assert!(column::<Timestamp>(&queued, "next_attempt_at").windows(2).all(|pair| pair[0] <= pair[1]));
@@ -3663,7 +3663,7 @@ async fn an_event_and_its_log_line_exist_only_if_the_change_they_report_commits(
     db.insert(person("usr_ann", "ann", None)).await?;
     async fn written(db: &Client) -> DbResult<(i64, i64, String)> {
         let role = db.query_one(role_of("usr_ann", "files")).await?.get("role")?;
-        Ok((rows_of(db, Query::table("audit")).await?, rows_of(db, Query::table("outbox")).await?, role))
+        Ok((rows_of(db, Query::table("audit").whole()).await?, rows_of(db, Query::table("outbox").whole()).await?, role))
     }
 
     db.transaction(|tx| async move { put_access(&tx, "usr_ann", "member").await }).await?;
@@ -3674,7 +3674,7 @@ async fn an_event_and_its_log_line_exist_only_if_the_change_they_report_commits(
     // nothing.
     let tx = db.begin().await?;
     put_access(&tx, "usr_ann", "admin").await?;
-    assert_eq!(rows_of(&tx, Query::table("outbox")).await?, 2);
+    assert_eq!(rows_of(&tx, Query::table("outbox").whole()).await?, 2);
     assert_eq!(written(&db).await?, (1, 1, "member".to_string()));
     tx.rollback().await?;
     assert_eq!(written(&db).await?, (1, 1, "member".to_string()));
@@ -3697,7 +3697,7 @@ async fn an_event_and_its_log_line_exist_only_if_the_change_they_report_commits(
     // two come in the order they were committed.
     db.transaction(|tx| async move { put_access(&tx, "usr_ann", "owner").await }).await?;
     assert_eq!(written(&db).await?, (2, 2, "owner".to_string()));
-    let queued: Vec<String> = db.query(Query::table("outbox").columns(["token"])).await?.column()?;
+    let queued: Vec<String> = db.query(Query::table("outbox").whole().columns(["token"])).await?.column()?;
     assert_eq!(queued, ["access:usr_ann:member", "access:usr_ann:owner"]);
 
     // An event or a log line may be inserted with a number of its own, far
@@ -3738,7 +3738,7 @@ async fn the_audit_log_is_numbered_by_the_server_and_paged_newest_first() -> DbR
     let after = db.now().await?;
 
     // The number and the time are the server's.
-    let lines = db.query(Query::table("audit")).await?;
+    let lines = db.query(Query::table("audit").whole()).await?;
     assert_eq!(column::<i64>(&lines, "id"), (1..=12).collect::<Vec<i64>>());
     let times = column::<Timestamp>(&lines, "at");
     assert!(before <= times[0] && times[11] <= after && times.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -4061,8 +4061,8 @@ async fn a_once_only_key_goes_to_the_first_to_ask_and_a_count_can_be_read_withou
 /// where a client's columns would be.
 fn registry() -> Query {
     Query::table("services_revision")
-        .alias("r")
-        .left_join(Query::table("services").alias("s"))
+        .alias("r").whole()
+        .left_join(Query::table("services").alias("s").whole())
         .left_join(Query::table("clients").alias("c").index("clients_service", KeyRange::eq([col("s.name")])))
         .order_by(col("s.created_at"))
         .order_by(col("s.name"))
@@ -4092,7 +4092,7 @@ async fn register_service(db: &Client, name: &str, clients: &[(&str, &str)]) -> 
     let tx = db.begin().await?;
     tx.update(bump_revision()).await?;
     let mut free = tx.query_opt(Query::table("services").key([name]).select("one", 1)).await?.is_none();
-    free &= rows_of(&tx, Query::table("services")).await? < 100;
+    free &= rows_of(&tx, Query::table("services").whole()).await? < 100;
     for (id, _) in clients {
         free &= tx.query_opt(Query::table("clients").key([*id]).columns(["service"])).await?.is_none();
     }
@@ -4132,7 +4132,7 @@ async fn the_registry_of_services_and_clients_is_loaded_whole_in_one_read() -> D
     assert!(!register_service(&db, "files", &[("files-tv", "public")]).await?);
     assert!(!register_service(&db, "calendar", &[("calendar-web", "confidential"), ("files-web", "confidential")]).await?);
     assert_eq!(
-        (rows_of(&db, Query::table("services")).await?, rows_of(&db, Query::table("clients")).await?, rows_of(&db, Query::table("audit")).await?),
+        (rows_of(&db, Query::table("services").whole()).await?, rows_of(&db, Query::table("clients").whole()).await?, rows_of(&db, Query::table("audit").whole()).await?),
         (3, 3, 3)
     );
     assert_eq!(db.query_one(Query::table("clients").key(["files-ios"]).columns(["service"])).await?.get::<String>("service")?, "files");
@@ -4202,9 +4202,9 @@ async fn retire_client(tx: &Transaction, client: &str) -> DbResult<(u64, u64, u6
     let live_secrets = Query::table("client_secrets").range(KeyRange::eq([client])).filter(col("revoked_at").is_null());
     let secrets = tx.update(Update::rows(live_secrets).set("revoked_at", now())).await?;
     let tokens = tx
-        .update(Update::table("refresh_tokens").filter(col("client_id").eq(client).and(col("revoked_at").is_null())).set("revoked_at", now()))
+        .update(Update::table("refresh_tokens").whole().filter(col("client_id").eq(client).and(col("revoked_at").is_null())).set("revoked_at", now()))
         .await?;
-    let codes = tx.delete(Delete::from("auth_codes").filter(col("client_id").eq(client))).await?;
+    let codes = tx.delete(Delete::from("auth_codes").whole().filter(col("client_id").eq(client))).await?;
     Ok((secrets.affected(), tokens.affected(), codes.affected()))
 }
 
@@ -4323,7 +4323,7 @@ async fn replacing_a_service_changes_it_and_its_clients_and_what_hung_on_them_to
                     .set("post_logout_redirect_uris", vec!["https://files.example/bye"]),
             )
             .await?;
-            let stale = Delete::from("auth_codes")
+            let stale = Delete::from("auth_codes").whole()
                 .filter(col("client_id").eq("files-web").and(col("redirect_uri").in_list(vec!["https://files.example/old"])));
             let stale = tx.delete(stale).await?.affected();
             // The client that is new, and the log.
@@ -4346,7 +4346,7 @@ async fn replacing_a_service_changes_it_and_its_clients_and_what_hung_on_them_to
     );
     assert!(files.get::<Timestamp>("updated_at")? > files.get::<Timestamp>("created_at")?);
     assert!(!files.get::<bool>("held")?);
-    assert_eq!(db.query_one(Query::table("services_revision")).await?.get::<i64>("revision")?, 3);
+    assert_eq!(db.query_one(Query::table("services_revision").whole()).await?.get::<i64>("revision")?, 3);
 
     assert_eq!(
         sorted(&db, Query::table("clients").index("clients_service", KeyRange::eq(["files"])).columns(["id"])).await?,
@@ -4376,8 +4376,8 @@ async fn replacing_a_service_changes_it_and_its_clients_and_what_hung_on_them_to
     assert!(db.get("auth_codes", [digest("code-chat")]).await?.is_some());
     assert!(refresh_token(&db, "web-1").await?.expect("the token is there").is_null("revoked_at")?);
     assert!(refresh_token(&db, "chat-1").await?.expect("the token is there").is_null("revoked_at")?);
-    assert_eq!(rows_of(&db, Query::table("client_secrets").filter(col("revoked_at").is_null())).await?, 2);
-    assert_eq!(rows_of(&db, Query::table("access")).await?, 4);
+    assert_eq!(rows_of(&db, Query::table("client_secrets").whole().filter(col("revoked_at").is_null())).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("access").whole()).await?, 4);
     Ok(())
 }
 
@@ -4398,8 +4398,8 @@ async fn delete_service(db: &Client, name: &str) -> DbResult<bool> {
         tx.query(Query::table("clients").index("clients_service", KeyRange::eq([name])).order_by(col("id")).columns(["id"])).await?.column()?;
     tx.delete(Delete::from("access").index("access_service", KeyRange::eq([name]))).await?;
     tx.delete(Delete::from("invites").index("invites_service", KeyRange::eq([name]))).await?;
-    tx.update(Update::table("credentials").filter(col("service").eq(name).and(col("revoked_at").is_null())).set("revoked_at", now())).await?;
-    tx.delete(Delete::from("outbox").filter(all([col("service").eq(name), col("delivered_at").is_null(), col("failed_at").is_null()]))).await?;
+    tx.update(Update::table("credentials").whole().filter(col("service").eq(name).and(col("revoked_at").is_null())).set("revoked_at", now())).await?;
+    tx.delete(Delete::from("outbox").whole().filter(all([col("service").eq(name), col("delivered_at").is_null(), col("failed_at").is_null()]))).await?;
     for client in &clients {
         retire_client(&tx, client).await?;
     }
@@ -4442,10 +4442,10 @@ async fn deleting_a_service_cleans_up_by_hand_what_no_foreign_key_reaches() -> D
             rows_of(db, Query::table("invites").index("invites_service", KeyRange::eq([service]))).await?,
             rows_of(db, key.clone()).await?,
             rows_of(db, key.filter(col("revoked_at").is_null())).await?,
-            rows_of(db, Query::table("outbox").filter(col("service").eq(service))).await?,
+            rows_of(db, Query::table("outbox").whole().filter(col("service").eq(service))).await?,
             rows_of(db, Query::table("client_secrets").range(KeyRange::eq([client.as_str()])).filter(col("revoked_at").is_null())).await?,
-            rows_of(db, Query::table("refresh_tokens").filter(col("client_id").eq(client.as_str()).and(col("revoked_at").is_null()))).await?,
-            rows_of(db, Query::table("auth_codes").filter(col("client_id").eq(client.as_str()))).await?,
+            rows_of(db, Query::table("refresh_tokens").whole().filter(col("client_id").eq(client.as_str()).and(col("revoked_at").is_null()))).await?,
+            rows_of(db, Query::table("auth_codes").whole().filter(col("client_id").eq(client.as_str()))).await?,
         ])
     }
     assert_eq!(left(&db, "files").await?, [1, 2, 1, 1, 1, 1, 3, 1, 1, 1]);
@@ -4456,20 +4456,20 @@ async fn deleting_a_service_cleans_up_by_hand_what_no_foreign_key_reaches() -> D
     // credential, the secret and the tokens are kept, revoked. Events
     // already delivered or given up stay for the record.
     assert_eq!(left(&db, "files").await?, [0, 0, 0, 0, 1, 0, 2, 0, 0, 0]);
-    assert_eq!(sorted(&db, Query::table("outbox").filter(col("service").eq("files")).columns(["token"])).await?, ["delivered", "given-up"]);
+    assert_eq!(sorted(&db, Query::table("outbox").whole().filter(col("service").eq("files")).columns(["token"])).await?, ["delivered", "given-up"]);
     assert_eq!(rows_of(&db, Query::table("client_secrets").range(KeyRange::eq(["files-web"]))).await?, 1);
     assert!(!refresh_token(&db, "token-files").await?.expect("the token is kept").is_null("revoked_at")?);
     assert!(!refresh_token(&db, "token-ios").await?.expect("the token is kept").is_null("revoked_at")?);
     // The other service has everything it had.
     assert_eq!(left(&db, "chat").await?, [1, 1, 1, 1, 1, 1, 3, 1, 1, 1]);
-    assert_eq!(db.query_one(Query::table("services_revision")).await?.get::<i64>("revision")?, 3);
-    let logged = db.query_one(Query::table("audit").filter(col("action").eq("service.delete"))).await?;
+    assert_eq!(db.query_one(Query::table("services_revision").whole()).await?.get::<i64>("revision")?, 3);
+    let logged = db.query_one(Query::table("audit").whole().filter(col("action").eq("service.delete"))).await?;
     assert_eq!(logged.get::<Json>("detail")?, json!({"service": "files", "clients": ["files-ios", "files-web"]}));
 
     // A service that is not there: nothing happens, and the count of
     // changes stays where it was.
     assert!(!delete_service(&db, "files").await?);
-    assert_eq!(db.query_one(Query::table("services_revision")).await?.get::<i64>("revision")?, 3);
+    assert_eq!(db.query_one(Query::table("services_revision").whole()).await?.get::<i64>("revision")?, 3);
     Ok(())
 }
 
@@ -4487,7 +4487,7 @@ async fn held_services_are_flagged_and_their_release_is_reported_once() -> DbRes
 
     // The services that issue API keys, which are those whose list of
     // scopes for them is not the empty list.
-    let issuing = db.query(Query::table("services").filter(col("api_key_scopes").ne(no_texts())).columns(["name"])).await?;
+    let issuing = db.query(Query::table("services").whole().filter(col("api_key_scopes").ne(no_texts())).columns(["name"])).await?;
     assert_eq!(issuing.column::<String>()?, ["files", "wiki"]);
 
     // Of the services named, those not yet held are held now.
@@ -4497,14 +4497,14 @@ async fn held_services_are_flagged_and_their_release_is_reported_once() -> DbRes
     assert_eq!(db.update(hold(vec!["files", "chat", "calendar"])).await?.affected(), 2);
     assert_eq!(db.update(hold(vec!["files", "chat"])).await?.affected(), 0);
     let held = |rows: Rows| rows.map::<(String, bool)>();
-    let flags = Query::table("services").columns(["name", "held"]);
+    let flags = Query::table("services").whole().columns(["name", "held"]);
     assert_eq!(held(db.query(flags.clone()).await?)?, [("chat".to_string(), true), ("files".to_string(), true), ("wiki".to_string(), false)]);
 
     // At start-up every process releases the services that are no longer
     // held and logs each release. Three start together: each service is
     // named to exactly one of them, and logged once.
     let release =
-        |names: Vec<&str>| Update::table("services").filter(col("name").in_list(names).and(col("held"))).set("held", false).returning(["name"]);
+        |names: Vec<&str>| Update::table("services").whole().filter(col("name").in_list(names).and(col("held"))).set("held", false).returning(["name"]);
     let mut starts = Vec::new();
     for _ in 0..3 {
         let db = db.clone();
@@ -4525,7 +4525,7 @@ async fn held_services_are_flagged_and_their_release_is_reported_once() -> DbRes
     }
     released.sort();
     assert_eq!(released, ["chat", "files"]);
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 2);
     assert!(held(db.query(flags).await?)?.iter().all(|(_, held)| !held));
     Ok(())
 }
@@ -4566,13 +4566,13 @@ async fn a_grant_and_a_change_to_its_service_never_overlap() -> DbResult<()> {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!removal.is_finished(), "a change to the service waits for the grant");
     // Readers wait for neither, and see what is committed.
-    assert_eq!(rows_of(&db, Query::table("services")).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("services").whole()).await?, 2);
     assert!(db.query_opt(role_of("usr_ann", "files")).await?.is_none());
 
     grant.insert(grant_role("usr_ann", "files", "member", "usr_admin")).await?;
     grant.commit().await?;
     assert_eq!(removal.await.expect("the task ran")?, 1);
-    assert_eq!((rows_of(&db, Query::table("services")).await?, rows_of(&db, Query::table("clients")).await?), (1, 0));
+    assert_eq!((rows_of(&db, Query::table("services").whole()).await?, rows_of(&db, Query::table("clients").whole()).await?), (1, 0));
     assert_eq!(db.query_one(role_of("usr_ann", "files")).await?.get::<String>("role")?, "member");
 
     // The other way round: while a change to a service is open, a grant
@@ -4613,13 +4613,13 @@ async fn housekeeping(db: &Client, audit_days: i64) -> DbResult<Option<[u64; 8]>
         return Ok(None);
     };
     let passes = [
-        Delete::from("auth_codes").filter(col("expires_at").lt(now() - hours(1))),
-        Delete::from("one_time_tokens").filter(col("expires_at").lt(now() - days(1))),
-        Delete::from("sessions").filter(col("expires_at").lt(now()).or(col("ends_at").lt(now()))),
-        Delete::from("refresh_tokens").filter(col("expires_at").lt(now()).or(col("revoked_at").lt(now() - days(1)))),
-        Delete::from("invites").filter(col("accepted_at").is_null().and(col("expires_at").lt(now() - days(30)))),
-        Delete::from("throttle").filter(col("window_start").lt(now() - days(1))),
-        Delete::from("outbox").filter(col("delivered_at").lt(now() - days(7)).or(col("failed_at").lt(now() - days(7)))),
+        Delete::from("auth_codes").whole().filter(col("expires_at").lt(now() - hours(1))),
+        Delete::from("one_time_tokens").whole().filter(col("expires_at").lt(now() - days(1))),
+        Delete::from("sessions").whole().filter(col("expires_at").lt(now()).or(col("ends_at").lt(now()))),
+        Delete::from("refresh_tokens").whole().filter(col("expires_at").lt(now()).or(col("revoked_at").lt(now() - days(1)))),
+        Delete::from("invites").whole().filter(col("accepted_at").is_null().and(col("expires_at").lt(now() - days(30)))),
+        Delete::from("throttle").whole().filter(col("window_start").lt(now() - days(1))),
+        Delete::from("outbox").whole().filter(col("delivered_at").lt(now() - days(7)).or(col("failed_at").lt(now() - days(7)))),
         Delete::rows(Query::table("audit").index("audit_at", KeyRange::new(Bound::Unbounded, Bound::excluded([now() - days(audit_days)])))),
     ];
     let tx = db.begin().await?;
@@ -4702,12 +4702,12 @@ async fn housekeeping_deletes_in_one_pass_what_expired_long_enough_ago() -> DbRe
     assert!(
         db.get("one_time_tokens", [digest("token-old")]).await?.is_none() && db.get("one_time_tokens", [digest("token-recent")]).await?.is_some()
     );
-    assert_eq!(sorted(&db, Query::table("sessions").columns(["id"])).await?, ["ses_live"]);
-    assert_eq!(sorted(&db, Query::table("refresh_tokens").columns(["family_id"])).await?, ["ses_c", "ses_d"]);
-    assert_eq!(sorted(&db, Query::table("invites").columns(["id"])).await?, ["inv_accepted", "inv_recent"]);
-    assert_eq!(sorted(&db, Query::table("throttle").columns(["key"])).await?, ["recent"]);
-    assert_eq!(sorted(&db, Query::table("outbox").columns(["token"])).await?, ["delivered-recent", "waiting"]);
-    assert_eq!(sorted(&db, Query::table("audit").columns(["action"])).await?, ["recent"]);
+    assert_eq!(sorted(&db, Query::table("sessions").whole().columns(["id"])).await?, ["ses_live"]);
+    assert_eq!(sorted(&db, Query::table("refresh_tokens").whole().columns(["family_id"])).await?, ["ses_c", "ses_d"]);
+    assert_eq!(sorted(&db, Query::table("invites").whole().columns(["id"])).await?, ["inv_accepted", "inv_recent"]);
+    assert_eq!(sorted(&db, Query::table("throttle").whole().columns(["key"])).await?, ["recent"]);
+    assert_eq!(sorted(&db, Query::table("outbox").whole().columns(["token"])).await?, ["delivered-recent", "waiting"]);
+    assert_eq!(sorted(&db, Query::table("audit").whole().columns(["action"])).await?, ["recent"]);
 
     // A second pass finds nothing, and a shorter retention takes the
     // rest of the log.
@@ -4756,7 +4756,7 @@ async fn apply_0003(db: &Client, broken: bool) -> DbResult<()> {
 async fn migrate(db: &Client) -> DbResult<Vec<&'static str>> {
     let lock = db.lock("app.migrate").await?;
     db.create_table_if_not_exists(schema_migrations()).await?;
-    let applied: Vec<String> = db.query(Query::table("schema_migrations").columns(["version"])).await?.column()?;
+    let applied: Vec<String> = db.query(Query::table("schema_migrations").whole().columns(["version"])).await?.column()?;
     let mut ran = Vec::new();
     if !applied.iter().any(|version| version == "0003_notes") {
         apply_0003(db, false).await?;
@@ -4777,7 +4777,7 @@ async fn a_migration_commits_with_its_bookkeeping_row_or_leaves_no_trace() -> Db
     for version in ["0001_initial", "0002_services"] {
         db.insert(Insert::into("schema_migrations").set("version", version)).await?;
     }
-    let versions = Query::table("schema_migrations").columns(["version"]);
+    let versions = Query::table("schema_migrations").whole().columns(["version"]);
     assert_eq!(db.query(versions.clone()).await?.column::<String>()?, ["0001_initial", "0002_services"]);
 
     // The migration fails at its last statement. The column, the table,
@@ -4808,7 +4808,7 @@ async fn a_migration_commits_with_its_bookkeeping_row_or_leaves_no_trace() -> Db
     assert_eq!(users.columns.last().map(|column| column.name.as_str()), Some("locale"));
     // A row that was there before reads the new column's default.
     assert_eq!(db.get("users", ["usr_ann"]).await?.expect("ann is there").get::<String>("locale")?, "en");
-    let note = db.query_one(Query::table("user_notes")).await?;
+    let note = db.query_one(Query::table("user_notes").whole()).await?;
     assert_eq!(
         (note.get::<i64>("id")?, note.get::<String>("user_id")?, note.get::<String>("note")?),
         (1, "usr_ann".to_string(), "migrated".to_string())
@@ -4830,7 +4830,7 @@ async fn a_migration_commits_with_its_bookkeeping_row_or_leaves_no_trace() -> Db
     assert_eq!(db.get("users", ["usr_bob"]).await?.expect("bob is there").get::<String>("locale")?, "nl");
     // The new table's foreign key is in force.
     db.delete(Delete::from("users").key(["usr_ann"])).await?;
-    assert_eq!(rows_of(&db, Query::table("user_notes")).await?, 0);
+    assert_eq!(rows_of(&db, Query::table("user_notes").whole()).await?, 0);
 
     // Applied a second time it fails at its first statement, and again
     // changes nothing.
@@ -4867,8 +4867,8 @@ async fn processes_that_start_together_apply_a_migration_once() -> DbResult<()> 
         applied.extend(start.await.expect("the task ran")?);
     }
     assert_eq!(applied, ["0003_notes"]);
-    assert_eq!(db.query(Query::table("schema_migrations").columns(["version"])).await?.column::<String>()?, ["0003_notes"]);
-    assert_eq!(rows_of(&db, Query::table("user_notes")).await?, 1);
+    assert_eq!(db.query(Query::table("schema_migrations").whole().columns(["version"])).await?.column::<String>()?, ["0003_notes"]);
+    assert_eq!(rows_of(&db, Query::table("user_notes").whole()).await?, 1);
 
     // A later start finds it applied, and the lock free.
     assert!(migrate(&db).await?.is_empty());
@@ -4911,7 +4911,7 @@ async fn a_named_lock_is_waited_for_or_only_tried_and_is_freed_when_its_holder_g
     db.insert(audit_entry(None, "first", None, json!({}))).await?;
     held.unlock().await?;
     waiter.await.expect("the task ran")?;
-    assert_eq!(db.query(Query::table("audit").columns(["action"])).await?.column::<String>()?, ["first", "second"]);
+    assert_eq!(db.query(Query::table("audit").whole().columns(["action"])).await?.column::<String>()?, ["first", "second"]);
 
     assert!(other.try_lock("app.housekeeping").await?.is_none());
     housekeeping.unlock().await?;
@@ -4933,7 +4933,7 @@ async fn a_named_lock_is_waited_for_or_only_tried_and_is_freed_when_its_holder_g
     assert!(other.try_lock("app.keys").await?.is_none());
     lock.unlock().await?;
     other.try_lock("app.keys").await?.expect("the lock is free once unlocked").unlock().await?;
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 3);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 3);
     Ok(())
 }
 
@@ -4984,7 +4984,7 @@ async fn a_commit_is_seen_at_once_on_every_pooled_connection() -> DbResult<()> {
             let (db, id) = (db.clone(), id.clone());
             readers.push(tokio::spawn(async move {
                 let passkey = db.query_opt(Query::table("passkeys").key([id]).columns(["id", "name", "created_at", "last_used_at"])).await?;
-                Ok::<_, DbError>(passkey.is_some() && rows_of(&db, Query::table("audit")).await? == round + 1)
+                Ok::<_, DbError>(passkey.is_some() && rows_of(&db, Query::table("audit").whole()).await? == round + 1)
             }));
         }
         for reader in readers {
@@ -5003,7 +5003,7 @@ async fn a_commit_is_seen_at_once_on_every_pooled_connection() -> DbResult<()> {
             let db = db.clone();
             readers.push(tokio::spawn(async move {
                 let stored: String = db.query_one(Query::table("users").key(["usr_ann"]).columns(["name"])).await?.get("name")?;
-                Ok::<_, DbError>((stored, rows_of(&db, Query::table("passkeys")).await?))
+                Ok::<_, DbError>((stored, rows_of(&db, Query::table("passkeys").whole()).await?))
             }));
         }
         for reader in readers {
@@ -5034,20 +5034,20 @@ async fn nothing_is_seen_before_a_commit_and_nothing_is_left_by_a_rollback() -> 
     tx.insert(audit_entry(Some("usr_ann"), "user.create", Some("usr_ann"), json!({}))).await?;
     assert!(tx.get("users", ["usr_ann"]).await?.is_some());
     assert!(db.get("users", ["usr_ann"]).await?.is_none());
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 0);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 0);
     tx.commit().await?;
     assert!(db.get("users", ["usr_ann"]).await?.is_some());
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 1);
 
     // Rolled back, an insert, an update and a delete are all undone.
     let tx = db.begin().await?;
     tx.insert(person("usr_bob", "bob", None)).await?;
     tx.update(Update::table("users").key(["usr_ann"]).set("name", "Changed")).await?;
-    assert_eq!(tx.delete(Delete::from("audit")).await?.affected(), 1);
+    assert_eq!(tx.delete(Delete::from("audit").whole()).await?.affected(), 1);
     tx.rollback().await?;
     assert!(db.get("users", ["usr_bob"]).await?.is_none());
     assert_eq!(db.get("users", ["usr_ann"]).await?.expect("ann is there").get::<String>("name")?, "ann");
-    assert_eq!(rows_of(&db, Query::table("audit")).await?, 1);
+    assert_eq!(rows_of(&db, Query::table("audit").whole()).await?, 1);
 
     // Dropped without a word, as when a request is cancelled or its
     // handler panics: rolled back. The next writer gets the write lock
@@ -5058,20 +5058,20 @@ async fn nothing_is_seen_before_a_commit_and_nothing_is_left_by_a_rollback() -> 
     drop(tx);
     db.insert(person("usr_dee", "dee", None)).await?;
     assert!(db.get("users", ["usr_cy"]).await?.is_none());
-    assert_eq!(rows_of(&db, Query::table("users")).await?, 2);
+    assert_eq!(rows_of(&db, Query::table("users").whole()).await?, 2);
 
     // A transaction that has ended takes no more statements.
     let tx = db.begin().await?;
     let handle = tx.clone();
     tx.commit().await?;
-    assert_eq!(handle.query(Query::table("users")).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(handle.query(Query::table("users").whole()).await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(handle.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
 
     // A reading transaction sees one moment, whatever is committed
     // meanwhile, and holds up no writer. The registry is loaded so:
     // the revision and the rows it counts must belong together.
     db.insert(new_service("files", "invite")).await?;
-    let revision = Query::table("services_revision").columns(["revision"]);
+    let revision = Query::table("services_revision").whole().columns(["revision"]);
     let snapshot = db.begin_read().await?;
     assert_eq!(snapshot.query_one(revision.clone()).await?.get::<i64>("revision")?, 0);
     db.transaction(|tx| async move {
@@ -5080,7 +5080,7 @@ async fn nothing_is_seen_before_a_commit_and_nothing_is_left_by_a_rollback() -> 
         Ok::<_, DbError>(())
     })
     .await?;
-    assert_eq!(rows_of(&snapshot, Query::table("services")).await?, 1);
+    assert_eq!(rows_of(&snapshot, Query::table("services").whole()).await?, 1);
     assert_eq!(snapshot.query_one(revision.clone()).await?.get::<i64>("revision")?, 0);
     assert_eq!(snapshot.query(registry()).await?.len(), 1);
     snapshot.rollback().await?;
@@ -5088,7 +5088,7 @@ async fn nothing_is_seen_before_a_commit_and_nothing_is_left_by_a_rollback() -> 
     let loaded = db
         .read(|tx| async move {
             let revision: i64 = tx.query_one(revision).await?.get("revision")?;
-            let names: Vec<String> = tx.query(Query::table("services").columns(["name"])).await?.column()?;
+            let names: Vec<String> = tx.query(Query::table("services").whole().columns(["name"])).await?.column()?;
             Ok::<_, DbError>((revision, names))
         })
         .await?;
@@ -5118,8 +5118,8 @@ async fn the_clock_is_the_servers_and_stands_still_inside_a_transaction() -> DbR
     tx.insert(audit_entry(Some("usr_ann"), "reset.request", Some("usr_ann"), json!({}))).await?;
     tx.update(Update::table("users").key(["usr_ann"]).set("updated_at", now())).await?;
     assert_eq!(tx.now().await?, began);
-    assert_eq!(tx.query_one(Query::table("services_revision").select("at", now())).await?.get::<Timestamp>("at")?, began);
-    assert_eq!(rows_of(&tx, Query::table("audit").filter(col("at").eq(now()))).await?, 1);
+    assert_eq!(tx.query_one(Query::table("services_revision").whole().select("at", now())).await?.get::<Timestamp>("at")?, began);
+    assert_eq!(rows_of(&tx, Query::table("audit").whole().filter(col("at").eq(now()))).await?, 1);
     tx.commit().await?;
     let after = db.now().await?;
     assert!(before <= began && began < after);
@@ -5127,7 +5127,7 @@ async fn the_clock_is_the_servers_and_stands_still_inside_a_transaction() -> DbR
         db.get("one_time_tokens", [digest("reset-1")]).await?.expect("the token is there").get::<Timestamp>("expires_at")?,
         began.plus_secs(60)
     );
-    assert_eq!(db.query_one(Query::table("audit")).await?.get::<Timestamp>("at")?, began);
+    assert_eq!(db.query_one(Query::table("audit").whole()).await?.get::<Timestamp>("at")?, began);
     assert_eq!(db.get("users", ["usr_ann"]).await?.expect("ann is there").get::<Timestamp>("updated_at")?, began);
 
     // Outside a transaction each statement has a time of its own, which
@@ -5138,8 +5138,8 @@ async fn the_clock_is_the_servers_and_stands_still_inside_a_transaction() -> DbR
     assert!(after <= first && first < second && second <= db.now().await?);
 
     // One statement has one time for all the rows it writes.
-    assert_eq!(db.update(Update::table("audit").set("at", now())).await?.affected(), 3);
-    let times = column::<Timestamp>(&db.query(Query::table("audit").columns(["at"])).await?, "at");
+    assert_eq!(db.update(Update::table("audit").whole().set("at", now())).await?.affected(), 3);
+    let times = column::<Timestamp>(&db.query(Query::table("audit").whole().columns(["at"])).await?, "at");
     assert!(times.iter().all(|at| *at == times[0] && *at >= second));
     Ok(())
 }

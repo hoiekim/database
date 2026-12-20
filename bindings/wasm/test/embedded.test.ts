@@ -52,7 +52,7 @@ async function code(expected: ErrorCode, attempt: Promise<unknown>): Promise<DbE
 
 const accounts = (): TableDef => new TableDef("accounts").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("balance", Type.Int)).primaryKey(["id"]);
 
-const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts"))).column("balance");
+const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts").whole())).column("balance");
 
 test("a client of the directory is the client of @hoie/database-client, and its owner", async (t) => {
   const here = await open(directory(t));
@@ -161,7 +161,7 @@ test("a client asked for while the directory closes is closed with it", async (t
   await here.close();
   for (const result of await Promise.allSettled(asked)) {
     if (result.status === "fulfilled") {
-      await code(ErrorCode.Unavailable, result.value.query(Query.table("x")));
+      await code(ErrorCode.Unavailable, result.value.query(Query.table("x").whole()));
     } else {
       assert.ok(result.reason instanceof DbError || result.reason instanceof Error);
     }
@@ -278,7 +278,7 @@ test("a database that was dropped is gone for those who held it", async (t) => {
     const db = await here.database("shop");
     await db.createTable(accounts());
     await (await here.admin()).admin.dropDatabase("shop");
-    await code(ErrorCode.Unavailable, db.query(Query.table("accounts")));
+    await code(ErrorCode.Unavailable, db.query(Query.table("accounts").whole()));
     // Asked for again, it is a new one.
     assert.deepEqual(await (await here.database("shop")).describe(), []);
   } finally {
@@ -356,7 +356,7 @@ test("a directory logs its slow statements, and plans its queries, as its settin
        const db = await here.database("shop");
        await db.createTable(new database.TableDef("items").column(new database.ColumnDef("id", database.Type.Int)).primaryKey(["id"]));
        for (let id = 1; id <= 10; id++) await db.insert(database.Insert.into("items").set("id", id));
-       await db.query(database.Query.table("items").filter(database.col("id").eq(3)));
+       await db.query(database.Query.table("items").planned().filter(database.col("id").eq(3)));
        await here.close();`,
     );
   const query = (log: string): string => {

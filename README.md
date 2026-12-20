@@ -6,12 +6,16 @@ it in its own process, with no server at all, where it would otherwise
 embed SQLite: the same client, the same files, the same promises.
 
 It has no SQL. An application talks to it through a typed client: a
-table, a query and a write are values the application builds, and a
-query names the index it reads. That is what keeps it small: there is no
-parser and no optimizer, and the server does exactly what it is asked.
-A query that names no index is the one thing chosen for: the server
-reads a range of a key off its filter, by a few fixed rules, where that
-is sure to answer what reading the whole table would. The client below is the Rust one; `clients/` holds it and the same
+table, a query and a write are values the application builds, and every
+query, update and delete must name a way in (`key`, `range`, `index`,
+`search`, `ancestors`/`descendants`, or an explicit `.whole()` /
+`.planned()`) before it compiles. That is what keeps it small and
+prevents accidental full-table scans: there is no parser and no
+optimizer, and the server does exactly what it is asked. When you first
+add a client to an application, also add the recommended review rule in
+`docs/CLIENT.md` ("Preventing accidental full-table scans") so
+`.whole()`, `.planned()`, and unbounded `KeyRange::all()` on large
+tables are caught in review. The client below is the Rust one; `clients/` holds it and the same
 vocabulary for TypeScript, Python, Go, Java, C#, C++ and Swift. Each is
 published where its language looks for packages:
 `hoie-database-client` on [crates.io](https://crates.io/crates/hoie-database-client)

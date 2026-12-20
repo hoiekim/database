@@ -49,7 +49,7 @@ var transactions = []test{
 		e.must(tx.Commit(ctx))
 		e.same(e.balance(db, 1), int64(50))
 		e.same(tx.Ended(), true)
-		_, err = tx.Query(ctx, database.QueryTable("accounts"))
+		_, err = tx.Query(ctx, database.QueryTable("accounts").Planned())
 		e.code(database.CodeTransactionAborted, err)
 		e.code(database.CodeTransactionAborted, tx.Commit(ctx))
 
@@ -161,7 +161,7 @@ var transactions = []test{
 		e.must(tx.Savepoint(ctx, "before"))
 		_, err = tx.Insert(ctx, database.InsertInto("accounts").Set("id", 1).Set("balance", 0))
 		e.code(database.CodeUniqueViolation, err)
-		_, err = tx.Query(ctx, database.QueryTable("accounts"))
+		_, err = tx.Query(ctx, database.QueryTable("accounts").Planned())
 		e.code(database.CodeTransactionAborted, err)
 		e.must(tx.RollbackTo(ctx, "before"))
 		e.must(update(tx, setBalance(2, 20)))
@@ -174,7 +174,7 @@ var transactions = []test{
 
 		tx, err = db.Begin(ctx)
 		e.must(err)
-		_, err = tx.Query(ctx, database.QueryTable("nothing"))
+		_, err = tx.Query(ctx, database.QueryTable("nothing").Planned())
 		e.code(database.CodeNotFound, err)
 		e.code(database.CodeTransactionAborted, tx.Commit(ctx))
 		e.same(tx.Ended(), true)
@@ -285,7 +285,7 @@ var transactions = []test{
 		}))
 		e.same(runs, []int{0, 1})
 		e.same(e.balance(db, 1), int64(101))
-		e.same(e.rows(db.Query(ctx, database.QueryTable("accounts").Filter(database.Col("id").Ge(10)))).Column("id"), ints(20, 21, 22, 23, 24, 25, 26, 27, 28))
+		e.same(e.rows(db.Query(ctx, database.QueryTable("accounts").Planned().Filter(database.Col("id").Ge(10)))).Column("id"), ints(20, 21, 22, 23, 24, 25, 26, 27, 28))
 	}),
 	withAccounts("AReadingTransactionSeesOneMoment", func(e *env) {
 		db := e.db
@@ -295,7 +295,7 @@ var transactions = []test{
 		e.must(update(db, setBalance(1, 7)))
 		e.rows(db.Insert(ctx, database.InsertInto("accounts").Set("id", 3).Set("balance", 1)))
 		e.same(e.balance(tx, 1), int64(100))
-		e.same(e.rows(tx.Query(ctx, database.QueryTable("accounts"))).Len(), 2)
+		e.same(e.rows(tx.Query(ctx, database.QueryTable("accounts").Planned())).Len(), 2)
 		e.code(database.CodeInvalidRequest, update(tx, setBalance(1, 0)))
 		moment, err := tx.NowMicros(ctx)
 		e.must(err)
@@ -307,7 +307,7 @@ var transactions = []test{
 		e.same(e.balance(db, 1), int64(7))
 		var total int64
 		e.must(db.Read(ctx, func(tx *database.Transaction) error {
-			rows, err := tx.Query(ctx, database.QueryTable("accounts"))
+			rows, err := tx.Query(ctx, database.QueryTable("accounts").Planned())
 			if err != nil {
 				return err
 			}
@@ -368,7 +368,7 @@ var locksAndTimeouts = []test{
 		e.must(err)
 		_, err = tx.Update(gone, setBalance(1, 0))
 		e.code(database.CodeConnection, err)
-		_, err = tx.Query(gone, database.QueryTable("accounts"))
+		_, err = tx.Query(gone, database.QueryTable("accounts").Planned())
 		e.code(database.CodeConnection, err)
 		e.must(update(tx, setBalance(2, 50)))
 		e.must(tx.Commit(ctx))
@@ -456,7 +456,7 @@ var locksAndTimeouts = []test{
 		}
 		// Every row is read and matched against a pattern that never matches.
 		never := database.Col("text").ILike("%a%b%c%d%e%f%g%h%zzz%")
-		slow := database.QueryTable("big").Filter(never).Select("n", database.Count())
+		slow := database.QueryTable("big").Planned().Filter(never).Select("n", database.Count())
 		quickest := time.Duration(1<<63 - 1)
 		for range 3 {
 			began := time.Now()
@@ -468,7 +468,7 @@ var locksAndTimeouts = []test{
 		hurried := e.h.Client(e, e.name, func(c *database.Config) { c.StatementTimeout = max(quickest/8, time.Millisecond) })
 		_, err := hurried.Query(ctx, slow)
 		e.code(database.CodeTimeout, err)
-		e.code(database.CodeTimeout, update(hurried, database.UpdateTable("big").Filter(never.Not()).Set("text", "x")))
+		e.code(database.CodeTimeout, update(hurried, database.UpdateTable("big").Planned().Filter(never.Not()).Set("text", "x")))
 		// The connection is still good, and nothing was changed.
 		e.same(len(e.found(hurried.Get(ctx, "big", 1)).Get("text").(string)), 27*40)
 	}},

@@ -47,7 +47,7 @@ func (e *env) ledger(db *database.Client, n int, balance int64) {
 // total is the money in every account.
 func (e *env) total(db database.Db) int64 {
 	e.Helper()
-	return e.row(db.QueryOne(ctx, database.QueryTable("accounts").Select("total", database.Sum(database.Col("balance"))))).Get("total").(int64)
+	return e.row(db.QueryOne(ctx, database.QueryTable("accounts").Planned().Select("total", database.Sum(database.Col("balance"))))).Get("total").(int64)
 }
 
 // oneConnection is a client on the test's database that keeps to one
@@ -174,7 +174,7 @@ var prepared = []test{
 		// held in the process keeps no statements, being handed them, so
 		// there it runs.
 		pad := strings.Repeat("x", 70_000)
-		huge := database.NewPrepared(database.QueryTable("accounts").Select("pad", database.Val(pad)))
+		huge := database.NewPrepared(database.QueryTable("accounts").Planned().Select("pad", database.Val(pad)))
 		if e.h.Server() == nil {
 			rows := e.rows(db.Execute(ctx, huge))
 			e.same(rows.Column("pad"), []any{pad, pad, pad})
@@ -223,7 +223,7 @@ var prepared = []test{
 		e.rows(tx.Execute(ctx, add, 3, 1))
 		e.must(tx.Commit(ctx))
 		e.same([]int64{e.balance(db, 2), e.balance(db, 3)}, []int64{99, 1101})
-		e.same(e.row(db.QueryOne(ctx, database.QueryTable("ledger").Filter(database.Col("from_id").Eq(2)))).Get("id"), told)
+		e.same(e.row(db.QueryOne(ctx, database.QueryTable("ledger").Planned().Filter(database.Col("from_id").Eq(2)))).Get("id"), told)
 
 		// And one that read what the other changed conflicts, as ever.
 		tx, err = db.BeginOptimistic(ctx)
@@ -313,7 +313,7 @@ var batches = []test{
 		_, err = db.Batch(ctx, database.NewBatch().Add(setBalance(2, 1)).Add(setBalance(0, database.Col("balance").Sub(1000))))
 		e.same(e.code(database.CodeCheckViolation, err).Constraint, "not_negative")
 		e.same([]int64{e.balance(db, 0), e.balance(db, 2)}, []int64{70, 100})
-		e.same(e.rows(db.Query(ctx, database.QueryTable("ledger"))).Len(), 1)
+		e.same(e.rows(db.Query(ctx, database.QueryTable("ledger").Planned())).Len(), 1)
 
 		// Statements see what those before them did; results come in
 		// order.
@@ -366,10 +366,10 @@ var batches = []test{
 			e.rows(db.Insert(ctx, insert))
 		}
 		answers, err := db.Batch(ctx, database.NewBatch().
-			Add(database.QueryTable("notes")).
-			Add(database.QueryTable("notes").Select("n", database.Count())).
+			Add(database.QueryTable("notes").Planned()).
+			Add(database.QueryTable("notes").Planned().Select("n", database.Count())).
 			Expect(1).
-			Add(database.QueryTable("notes").Reverse().Limit(60)))
+			Add(database.QueryTable("notes").Planned().Reverse().Limit(60)))
 		e.must(err)
 		e.same([]int{answers[0].Len(), answers[2].Len()}, []int{100, 60})
 		e.same(answers[1].At(0).Get("n"), int64(100))
@@ -378,7 +378,7 @@ var batches = []test{
 			e.same(len(row.Get("body").(string)), 100_000)
 		}
 		// The same with a write among them.
-		answers, err = db.Batch(ctx, database.NewBatch().Add(database.QueryTable("notes")).Add(database.DeleteFrom("notes").Key(0)).Add(database.QueryTable("notes")))
+		answers, err = db.Batch(ctx, database.NewBatch().Add(database.QueryTable("notes").Planned()).Add(database.DeleteFrom("notes").Key(0)).Add(database.QueryTable("notes").Planned()))
 		e.must(err)
 		e.same([]any{answers[0].Len(), answers[1].Affected, answers[2].Len()}, []any{100, uint64(1), 99})
 	}},
@@ -424,8 +424,8 @@ var batches = []test{
 		}
 		e.same(e.total(e.db), int64(8*50))
 		// A transfer is in the ledger exactly when it happened.
-		e.same(e.row(e.db.QueryOne(ctx, database.QueryTable("ledger").Select("n", database.Count()))).Get("n"), done)
-		lowest := e.row(e.db.QueryOne(ctx, database.QueryTable("accounts").Select("low", database.Min(database.Col("balance"))))).Get("low").(int64)
+		e.same(e.row(e.db.QueryOne(ctx, database.QueryTable("ledger").Planned().Select("n", database.Count()))).Get("n"), done)
+		lowest := e.row(e.db.QueryOne(ctx, database.QueryTable("accounts").Planned().Select("low", database.Min(database.Col("balance"))))).Get("low").(int64)
 		if lowest < 0 {
 			e.Fatalf("an account went below 0: %d", lowest)
 		}
@@ -523,7 +523,7 @@ var firstStatements = []test{
 		err = impatient.Exclusive(ctx, func(tx *database.Transaction) error {
 			e.code(database.CodeLockTimeout, update(tx, setBalance(1, 1)))
 			e.code(database.CodeTransactionAborted, update(tx, setBalance(1, 2)))
-			_, err := tx.Query(ctx, database.QueryTable("accounts"))
+			_, err := tx.Query(ctx, database.QueryTable("accounts").Planned())
 			e.code(database.CodeTransactionAborted, err)
 			return nil
 		})
@@ -541,7 +541,7 @@ var firstStatements = []test{
 		// cannot tell that from a statement that failed, and goes on
 		// sending the transaction's statements: they must find a
 		// transaction that can only be ended, not run one by one.
-		tooLarge := database.NewPrepared(database.QueryTable("accounts").Filter(database.Col("id").Ne(strings.Repeat("x", 70_000))))
+		tooLarge := database.NewPrepared(database.QueryTable("accounts").Planned().Filter(database.Col("id").Ne(strings.Repeat("x", 70_000))))
 		for _, exclusive := range []bool{true, false} {
 			if e.h.Server() == nil {
 				break
@@ -570,11 +570,11 @@ var firstStatements = []test{
 		defer cancel()
 		for _, commit := range []bool{false, true} {
 			err := db.Exclusive(ctx, func(tx *database.Transaction) error {
-				_, err := tx.Query(ctx, database.QueryTable("accounts").Filter(database.Col("id").Ne("\xff")))
+				_, err := tx.Query(ctx, database.QueryTable("accounts").Planned().Filter(database.Col("id").Ne("\xff")))
 				if _, isDb := database.CodeOf(err); err == nil || isDb {
 					e.Fatalf("expected an error of the client's own, got %v", err)
 				}
-				_, err = tx.Query(gone, database.QueryTable("accounts"))
+				_, err = tx.Query(gone, database.QueryTable("accounts").Planned())
 				e.code(database.CodeConnection, err)
 				e.must(update(tx, setBalance(1, database.Col("balance").Add(10))))
 				e.same(e.balance(tx, 1), int64(13))
@@ -649,24 +649,24 @@ var explain = []test{
 		}
 		e.same(read(explain(database.QueryTable("notes").Index("notes_owner_day", database.KeyEq(3)))), [3]uint64{50, 50, 50})
 		// Where it names none, what the server chose, marked so.
-		chosen := explain(database.QueryTable("notes").Filter(database.Col("owner").Eq(3)))
+		chosen := explain(database.QueryTable("notes").Planned().Filter(database.Col("owner").Eq(3)))
 		e.same(chosen.Way, `"notes" by index "notes_owner_day", chosen`)
 		e.same(read(chosen), [3]uint64{50, 50, 50})
-		e.same(explain(database.QueryTable("notes")).Way, `"notes" by the whole table, chosen`)
+		e.same(explain(database.QueryTable("notes").Planned()).Way, `"notes" by the whole table, chosen`)
 		// Whole reads every row whatever the filter, and is not chosen.
 		whole := explain(database.QueryTable("notes").Whole().Filter(database.Col("owner").Eq(3)))
 		e.same(whole.Way, `"notes" by the whole table`)
 		e.same(read(whole), [3]uint64{0, 1000, 50})
 		e.same(e.rows(db.Query(ctx, database.QueryTable("notes").Whole().Filter(database.Col("owner").Eq(3)))).Len(), 50)
 		// A join has a way in of its own.
-		joined := database.QueryTable("notes").Alias("n").Index("notes_owner_day", database.KeyEq(3)).Join(database.QueryTable("owners").Alias("o").Filter(database.Col("o.id").Eq(database.Col("n.owner"))))
+		joined := database.QueryTable("notes").Alias("n").Index("notes_owner_day", database.KeyEq(3)).Join(database.QueryTable("owners").Alias("o").Planned().Filter(database.Col("o.id").Eq(database.Col("n.owner"))))
 		explained := explain(joined)
 		e.same(explained.Way, `"notes" by index "notes_owner_day"; "owners" by its primary key, chosen`)
 		e.same(read(explained), [3]uint64{50, 100, 50})
 
 		// A prepared query is chosen for each time it runs, by the values
 		// it is run with: a NULL owner is no range at all.
-		byOwner := database.NewPrepared(database.QueryTable("notes").Filter(database.Col("owner").Eq(database.Param(0))))
+		byOwner := database.NewPrepared(database.QueryTable("notes").Planned().Filter(database.Col("owner").Eq(database.Param(0))))
 		explained, err := db.ExplainPrepared(ctx, byOwner, 4)
 		e.must(err)
 		e.same([]any{explained.Way, explained.RowsRead}, []any{`"notes" by index "notes_owner_day", chosen`, uint64(50)})

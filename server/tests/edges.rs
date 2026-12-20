@@ -116,21 +116,21 @@ async fn nothing_is_in_an_empty_list_and_other_small_rules() -> DbResult<()> {
     let none: Vec<String> = Vec::new();
 
     // `x NOT IN ()` is true for every row, a row whose x is NULL too.
-    assert_eq!(ids(db.query(Query::table("t").filter(col("team").not_in_list(none.clone()))).await?), [1, 2]);
-    assert!(db.query(Query::table("t").filter(col("team").in_list(none))).await?.is_empty());
+    assert_eq!(ids(db.query(Query::table("t").whole().filter(col("team").not_in_list(none.clone()))).await?), [1, 2]);
+    assert!(db.query(Query::table("t").whole().filter(col("team").in_list(none))).await?.is_empty());
     // In a list that is not empty, NULL is still unknown.
-    assert_eq!(ids(db.query(Query::table("t").filter(col("team").not_in_list(vec!["blue"]))).await?), [1]);
+    assert_eq!(ids(db.query(Query::table("t").whole().filter(col("team").not_in_list(vec!["blue"]))).await?), [1]);
 
     // Zero and minus zero are one number.
-    assert_eq!(ids(db.query(Query::table("t").filter(col("x").eq(0.0))).await?), [1]);
-    assert_eq!(ids(db.query(Query::table("t").filter(col("x").ge(0.0))).await?), [1, 2]);
+    assert_eq!(ids(db.query(Query::table("t").whole().filter(col("x").eq(0.0))).await?), [1]);
+    assert_eq!(ids(db.query(Query::table("t").whole().filter(col("x").ge(0.0))).await?), [1, 2]);
 
     // A join asked for no rows gives none: an inner join drops the row,
     // a left join keeps it alone.
-    let joined = |query: Query| Query::table("t").alias("a").join(query).select("id", col("a.id"));
+    let joined = |query: Query| Query::table("t").alias("a").whole().join(query).select("id", col("a.id"));
     assert!(db.query(joined(Query::table("t").alias("b").key([col("a.id")]).limit(0))).await?.is_empty());
     assert_eq!(db.query(joined(Query::table("t").alias("b").key([col("a.id")]).limit(1))).await?.len(), 2);
-    let left = Query::table("t").alias("a").left_join(Query::table("t").alias("b").key([col("a.id")]).limit(0)).select("id", col("a.id")).select("other", col("b.id"));
+    let left = Query::table("t").alias("a").whole().left_join(Query::table("t").alias("b").key([col("a.id")]).limit(0)).select("id", col("a.id")).select("other", col("b.id"));
     assert_eq!(column::<Option<i64>>(&db.query(left).await?, "other"), [None, None]);
 
     // A float too large for an integer is out of range, not the largest
@@ -196,10 +196,10 @@ async fn a_connection_does_not_outlive_its_database() -> DbResult<()> {
     let mut sink = Vec::new();
     assert_eq!(old.admin().dump(&[], &mut sink).await.unwrap_err().code, ErrorCode::Unavailable);
     assert!(sink.is_empty());
-    assert_eq!(old.query(Query::table("t")).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(old.query(Query::table("t").whole()).await.unwrap_err().code, ErrorCode::Unavailable);
     // Told so, the client lets go of the connection, and the next one it
     // opens is to a database that has another password.
-    assert_eq!(old.query(Query::table("t")).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(old.query(Query::table("t").whole()).await.unwrap_err().code, ErrorCode::AccessDenied);
     // The new database is empty and takes its own password.
     let new = Client::connect_url(&format!("database://shop:another-password@127.0.0.1:{}", server.port)).await?;
     assert!(new.describe().await?.is_empty());
@@ -216,17 +216,17 @@ async fn an_abandoned_call_ends_its_transaction() -> DbResult<()> {
     let tx = db.begin().await?;
     tx.insert(Insert::into("t").set("id", 2)).await?;
     // Sent, and dropped before the answer could arrive.
-    let slow = Query::table("t").select("n", count());
+    let slow = Query::table("t").whole().select("n", count());
     let abandoned = tokio::time::timeout(Duration::from_nanos(1), tx.query(slow)).await;
     if abandoned.is_err() {
         // Every later call on the transaction fails; none reads the
         // count as if it were its own answer.
-        assert_eq!(tx.query(Query::table("t")).await.unwrap_err().code, ErrorCode::Connection);
+        assert_eq!(tx.query(Query::table("t").whole()).await.unwrap_err().code, ErrorCode::Connection);
         assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::Connection);
         // Nothing of the transaction was kept, and the client goes on
         // with other connections.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(column::<i64>(&db.query(Query::table("t")).await?, "id"), [1]);
+        assert_eq!(column::<i64>(&db.query(Query::table("t").whole()).await?, "id"), [1]);
     } else {
         // The answer came within a nanosecond: nothing was abandoned.
         tx.rollback().await?;

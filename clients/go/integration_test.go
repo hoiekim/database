@@ -92,14 +92,14 @@ func TestAResultLargerThanAFrameIsSentInSeveralFrames(t *testing.T) {
 		_, err := db.Insert(ctx, insert)
 		must(t, err)
 	}
-	rows, err := db.Query(ctx, database.QueryTable("big"))
+	rows, err := db.Query(ctx, database.QueryTable("big").Planned())
 	must(t, err)
 	if rows.Len() != 48 {
 		t.Fatalf("%d rows came back", rows.Len())
 	}
 
 	// On the wire it was several frames, all but the last marked so.
-	read := frames(t, s.Config("big"), database.QueryTable("big"))
+	read := frames(t, s.Config("big"), database.QueryTable("big").Planned())
 	if len(read) < 2 {
 		t.Fatalf("the answer came in %d frame", len(read))
 	}
@@ -133,7 +133,7 @@ func TestAPooledConnectionFromBeforeARestartIsReplaced(t *testing.T) {
 	must(t, err)
 	ids := func() []any {
 		t.Helper()
-		rows, err := db.Query(ctx, database.QueryTable("t"))
+		rows, err := db.Query(ctx, database.QueryTable("t").Planned())
 		must(t, err)
 		return rows.ColumnAt(0)
 	}
@@ -293,7 +293,7 @@ func TestAClientThatVerifiesTheServerRunsItsStatementsUnderTLS(t *testing.T) {
 		_, err := db.Insert(ctx, database.InsertInto("notes").Set("id", n).Set("body", fmt.Sprintf("%d:%s", n, body)))
 		must(t, err)
 	}
-	rows, err := db.Query(ctx, database.QueryTable("notes"))
+	rows, err := db.Query(ctx, database.QueryTable("notes").Planned())
 	must(t, err)
 	if rows.Len() != 12 {
 		t.Fatalf("%d rows came back", rows.Len())
@@ -323,7 +323,7 @@ func TestAClientThatVerifiesTheServerRunsItsStatementsUnderTLS(t *testing.T) {
 		t.Fatal("the connection is not under TLS")
 	}
 	conn.Close()
-	if read := frames(t, s.Config("test"), database.QueryTable("notes")); len(read) < 2 {
+	if read := frames(t, s.Config("test"), database.QueryTable("notes").Planned()); len(read) < 2 {
 		t.Fatalf("the answer came in %d frame", len(read))
 	}
 

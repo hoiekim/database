@@ -221,7 +221,7 @@ async fn what_it_was_told_is_what_is_stored() -> DbResult<()> {
         assert_eq!(stored.get::<Uuid>("token")?, told.get::<Uuid>("token")?);
         assert_eq!(stored.get::<Timestamp>("at")?, told.get::<Timestamp>("at")?);
     }
-    assert_eq!(db.query(Query::table("things")).await?.len(), 3);
+    assert_eq!(db.query(Query::table("things").whole()).await?.len(), 3);
     // The counter goes on above every number given.
     let next: i64 = db.insert(insert("next")).await?.one()?.get("id")?;
     assert!(next > *ids.last().unwrap());
@@ -253,7 +253,7 @@ async fn failures_and_savepoints_are_run_again_too() -> DbResult<()> {
     db.insert(insert("z")).await?;
     tx.commit().await?;
     let names: Vec<String> = db
-        .query(Query::table("counters").columns(["name"]))
+        .query(Query::table("counters").whole().columns(["name"]))
         .await?
         .column()?;
     assert_eq!(names, ["a", "b", "c", "d", "z"]);
@@ -557,7 +557,7 @@ async fn under_contention_every_transaction_counts_once() -> DbResult<()> {
         task.await.unwrap();
     }
     assert_eq!(n(&db, "a").await? + n(&db, "b").await?, 8 * 40);
-    let log = db.query(Query::table("log")).await?;
+    let log = db.query(Query::table("log").whole()).await?;
     assert_eq!(log.len(), 8 * 40);
     // What each transaction read, it read alone: no two saw the same
     // count of the same counter, which they could only have by one
@@ -606,12 +606,12 @@ async fn a_counter_gives_each_number_once_whoever_asks() -> DbResult<()> {
     exclusive.commit().await?;
     tx.commit().await?;
 
-    let ids: Vec<i64> = db.query(Query::table("events").columns(["id"])).await?.column()?;
+    let ids: Vec<i64> = db.query(Query::table("events").whole().columns(["id"])).await?.column()?;
     assert_eq!(ids.len(), 4);
     let mut expected = vec![lone_event, told_event, held_event, second_event];
     expected.sort();
     assert_eq!(ids, expected, "every event has the number its insert was told");
-    let mut numbers: Vec<i64> = db.query(Query::table("notes").columns(["n"])).await?.column()?;
+    let mut numbers: Vec<i64> = db.query(Query::table("notes").whole().columns(["n"])).await?.column()?;
     numbers.sort();
     let mut told = vec![lone_note, told_note, held_note, second_note];
     told.sort();

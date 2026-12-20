@@ -309,7 +309,7 @@ fn try_read_state(engine: &Engine) -> std::result::Result<State, Unread> {
     }
     if table("items").is_some() {
         let mut rows = Model::new();
-        for row in txn.query(&Query::table("items"), None)?.rows {
+        for row in txn.query(&Query::table("items").whole(), None)?.rows {
             let [Value::Int(id), Value::Int(owner), Value::Text(name), Value::Text(body), Value::List(tags)] = &row[..] else { return Err(wrong("a row of items", &row)) };
             let item = Item { owner: *owner, name: name.clone(), body: body.clone(), tags: tags.iter().map(|tag| tag.to_string()).collect() };
             if rows.insert(*id, item).is_some() {
@@ -322,7 +322,7 @@ fn try_read_state(engine: &Engine) -> std::result::Result<State, Unread> {
         let ranked = def.columns.iter().any(|column| column.name == "rank");
         let indexed = def.indexes.iter().any(|index| index.name == "notes_text");
         let mut rows = BTreeMap::new();
-        for row in txn.query(&Query::table("notes"), None)?.rows {
+        for row in txn.query(&Query::table("notes").whole(), None)?.rows {
             let text = match &row[..] {
                 [Value::Int(_), Value::Text(text)] if !ranked => text,
                 // The added column reads its default in every row.
@@ -368,7 +368,7 @@ fn compare_rest(db: &Arc<Database>, state: &State, restarted: bool) {
     if let Some(model) = &state.items {
         compare_indexes(db, model);
         if restarted {
-            assert!(db.begin_read().query(&Query::table("hits"), None).unwrap().rows.is_empty(), "a table that need not survive a restart did");
+            assert!(db.begin_read().query(&Query::table("hits").whole(), None).unwrap().rows.is_empty(), "a table that need not survive a restart did");
         }
     }
     if let Some(notes) = &state.notes {

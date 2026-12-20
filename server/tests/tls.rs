@@ -69,7 +69,7 @@ async fn a_client_that_verifies_the_server_reads_and_writes_over_tls() -> DbResu
     for id in 0..12 {
         db.insert(Insert::into("notes").set("id", id).set("body", "y".repeat(1_000_000))).await?;
     }
-    let rows = db.query(Query::table("notes")).await?;
+    let rows = db.query(Query::table("notes").whole()).await?;
     assert_eq!(rows.len(), 12);
     assert!(rows.iter().all(|row| row.get::<String>("body").unwrap().len() == 1_000_000));
     db.transaction(|tx| async move {
@@ -154,7 +154,7 @@ async fn a_role_is_refused_in_the_clear_and_held_to_its_rights_under_tls() -> Db
     assert!(refused.message.contains("TLS"), "{}", refused.message);
     reader.tls = Some(Tls::authority(fixture("ca.pem")));
     let reader = Client::connect(reader).await?;
-    assert_eq!(reader.query(Query::table("notes")).await?.len(), 0);
+    assert_eq!(reader.query(Query::table("notes").whole()).await?.len(), 0);
     let written = reader.insert(Insert::into("notes").set("id", 1).set("body", "a")).await.expect_err("a role that only reads does not write");
     assert_eq!(written.code, ErrorCode::AccessDenied);
     assert!(!written.message.contains("TLS"), "{}", written.message);
@@ -291,7 +291,7 @@ async fn a_renewed_certificate_is_served_without_a_restart() -> DbResult<()> {
     std::fs::write(&certificate, "not a certificate").unwrap();
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let after = connect(&server, Tls::certificate(fixture("renewed.pem"))).await?;
-    assert_eq!(after.query(Query::table("notes")).await?.len(), 1);
+    assert_eq!(after.query(Query::table("notes").whole()).await?.len(), 1);
     Ok(())
 }
 

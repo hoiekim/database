@@ -70,7 +70,7 @@ class EmbeddedTest {
     }
 
     static List<Object> balances(Client db) {
-        return db.query(Query.table("accounts")).column("balance");
+        return db.query(Query.table("accounts").planned()).column("balance");
     }
 
     static DbException code(ErrorCode expected, Executable call) {
@@ -195,7 +195,7 @@ class EmbeddedTest {
             Client db = here.database("shop");
             db.createTable(accounts());
             here.admin().admin().dropDatabase("shop");
-            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("accounts")));
+            code(ErrorCode.UNAVAILABLE, () -> db.query(Query.table("accounts").planned()));
             // Asked for again, it is a new one.
             assertEquals(List.of(), here.database("shop").describe());
         }

@@ -148,7 +148,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await db.DropTableAsync("orders");
         await db.DropTableIfExistsAsync("orders");
         await CodeAsync(ErrorCode.NotFound, () => db.DropTableAsync("orders"));
-        await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("orders")));
+        await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("orders").Planned()));
     }
 
     [Fact]
@@ -246,7 +246,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
                 .Values([2, false, long.MaxValue, double.NegativeInfinity, DbDecimal.Parse("5"), DbDecimal.Parse("123456789012345678.90"), "", Array.Empty<byte>(), Guid.Empty, DateTime.UnixEpoch.AddMilliseconds(1500), CalendarDate.Parse("0001-01-01"), Json.Of("just text"), Array.Empty<string>(), null])
                 .Values([3, .. Enumerable.Repeat<object?>(null, 13)]));
 
-        var rows = await db.QueryAsync(Query.Table("things"));
+        var rows = await db.QueryAsync(Query.Table("things").Planned());
         Assert.Equal(columns, rows.Columns);
         Assert.Equal(3, rows.Affected);
         var (one, two, three) = (rows[0], rows[1], rows[2]);
@@ -283,10 +283,10 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         // Values as keys and in expressions.
         Assert.Equal(uid, (await db.GetAsync("things", [1]))!["uid"]);
         async Task<object?[]> IdsAsync(Query q) => (await db.QueryAsync(q.Select("id", Col("id")))).Column();
-        Assert.Equal([1L], await IdsAsync(Query.Table("things").Filter(Col("at").Eq(at))));
-        Assert.Equal([1L], await IdsAsync(Query.Table("things").Filter(Col("money").Gt(DbDecimal.Parse("5.001")))));
-        Assert.Equal([1L], await IdsAsync(Query.Table("things").Filter(Col("doc").JsonText(["a", 3, "k"]).Eq("v"))));
-        Assert.Equal([2L], await IdsAsync(Query.Table("things").Filter(Col("at").Eq(DateTimeOffset.FromUnixTimeMilliseconds(1500)))));
+        Assert.Equal([1L], await IdsAsync(Query.Table("things").Planned().Filter(Col("at").Eq(at))));
+        Assert.Equal([1L], await IdsAsync(Query.Table("things").Planned().Filter(Col("money").Gt(DbDecimal.Parse("5.001")))));
+        Assert.Equal([1L], await IdsAsync(Query.Table("things").Planned().Filter(Col("doc").JsonText(["a", 3, "k"]).Eq("v"))));
+        Assert.Equal([2L], await IdsAsync(Query.Table("things").Planned().Filter(Col("at").Eq(DateTimeOffset.FromUnixTimeMilliseconds(1500)))));
         // A whole number given to a float column is widened by the server.
         await db.UpdateAsync(Update.Table("things").Key([3]).Set("x", 2));
         Assert.Equal(2.0, (await db.GetAsync("things", [3]))!["x"]);
@@ -327,7 +327,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
                 .Values([3, twice, Json.Of(twice), Array.Empty<string>()]));
 
         var rows = await db.QueryAsync(
-            Query.Table("mails")
+            Query.Table("mails").Planned()
                 .Select("body", Col("body"))
                 .Select("doc", Col("doc"))
                 .Select("tags", Col("tags"))
@@ -347,7 +347,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         var member = await db.QueryOneAsync(Query.Table("mails").Key([2]).Select("v", Col("doc").JsonText(["body"])));
         Assert.Equal(letter, member["v"]);
         Assert.Equal(only, (await db.GetAsync("mails", [1]))!["body"]);
-        var found = await db.QueryAsync(Query.Table("mails").Filter(Col("body").Eq(only)).Select("id", Col("id")));
+        var found = await db.QueryAsync(Query.Table("mails").Planned().Filter(Col("body").Eq(only)).Select("id", Col("id")));
         Assert.Equal([1L], found.Column("id"));
     }
 
@@ -383,20 +383,20 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         var copied = await db.InsertAsync(
             Insert.Into("users")
                 .Columns(["name", "age"])
-                .FromQuery(Query.Table("users").Select("name", Concat([Col("name"), "2"])).Select("age", Col("age"))));
+                .FromQuery(Query.Table("users").Planned().Select("name", Concat([Col("name"), "2"])).Select("age", Col("age"))));
         Assert.Equal(3, copied.Affected);
 
         // Compare-and-swap: the count is the answer.
         var swap = Update.Table("users").Key([1]).Filter(Col("age").Eq(0)).Set("age", Col("age").Add(1)).Returning(["age"]).ReturningExpr("was", Old("age"));
         Assert.Equal(new Dictionary<string, object?> { ["age"] = 1L, ["was"] = 0L }, (await db.UpdateAsync(swap)).One().ToDictionary());
         Assert.Equal(0, (await db.UpdateAsync(swap)).Affected);
-        Assert.Equal(4, (await db.UpdateAsync(Update.Table("users").Filter(Col("age").Ge(30)).Set("age", Col("age").Add(100)))).Affected);
+        Assert.Equal(4, (await db.UpdateAsync(Update.Table("users").Planned().Filter(Col("age").Ge(30)).Set("age", Col("age").Add(100)))).Affected);
 
         var gone = await db.DeleteAsync(Delete.From("users").Key([3]).Returning(["name"]));
         Assert.Equal("cy", gone.One()["name"]);
         Assert.Null(await db.GetAsync("users", [3]));
-        Assert.Equal(3, (await db.DeleteAsync(Delete.From("users").Filter(Col("name").Like("%2")))).Affected);
-        Assert.Equal(["ann", "bob"], (await db.QueryAsync(Query.Table("users"))).Column("name"));
+        Assert.Equal(3, (await db.DeleteAsync(Delete.From("users").Planned().Filter(Col("name").Like("%2")))).Affected);
+        Assert.Equal(["ann", "bob"], (await db.QueryAsync(Query.Table("users").Planned())).Column("name"));
     }
 
     [Fact]
@@ -452,7 +452,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         static Query Own() => Query.Table("orders").Index("orders_user_day", KeyRange.Eq([Col("u.id")]));
         var counted = await db.QueryAsync(
             Query.Table("users")
-                .Alias("u")
+                .Alias("u").Planned()
                 .LeftJoin(Own().Alias("o").Limit(1))
                 .Select("name", Col("u.name"))
                 .Select("latest", Col("o.day"))
@@ -462,7 +462,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         Assert.Equal(new Dictionary<string, object?> { ["name"] = "ann", ["latest"] = Day(10), ["orders"] = 10L, ["any"] = true }, objects[0]);
         Assert.Equal(new Dictionary<string, object?> { ["name"] = "dee", ["latest"] = null, ["orders"] = 0L, ["any"] = false }, objects[3]);
 
-        var paged = await db.QueryAsync(Query.Table("orders").Filter(Col("paid")).OrderBy(Col("amount").Desc()).OrderBy(Col("day")).Offset(2).Limit(3).WithTotal().Columns(["amount"]));
+        var paged = await db.QueryAsync(Query.Table("orders").Planned().Filter(Col("paid")).OrderBy(Col("amount").Desc()).OrderBy(Col("day")).Offset(2).Limit(3).WithTotal().Columns(["amount"]));
         Assert.Equal((3, 3L, (long?)15L), (paged.Count, paged.Affected, paged.Total));
         Assert.Equal(["5.00", "4.50", "4.00"], Text(paged.Column()));
         var row = await db.QueryOneAsync(Query.Row().Select("sum", Val(1).Add(2)).Select("text", Val("a").Upper()).Select("list", List([1, "b"])));
@@ -470,7 +470,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         Assert.Equal(new object?[] { 1L, "b" }, row["list"]);
         Assert.Null(await db.QueryOptAsync(Query.Table("users").Key([99])));
         await CodeAsync(ErrorCode.NotFound, () => db.QueryOneAsync(Query.Table("users").Key([99])));
-        await CodeAsync(ErrorCode.InvalidRequest, () => db.QueryOneAsync(Query.Table("users")));
+        await CodeAsync(ErrorCode.InvalidRequest, () => db.QueryOneAsync(Query.Table("users").Planned()));
     }
 
     [Fact]
@@ -526,7 +526,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
             }
             await db.InsertAsync(insert);
         }
-        var rows = await db.QueryAsync(Query.Table("big"));
+        var rows = await db.QueryAsync(Query.Table("big").Planned());
         Assert.Equal((48, 48L), (rows.Count, rows.Affected));
         Assert.All(rows, row => Assert.Equal($"{row.Get<long>("id")}:{body}", row["body"]));
 
@@ -538,7 +538,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         Conn conn = await Conn.OpenAsync(Server.Config(name), null, CancellationToken.None);
         try
         {
-            await conn.SendAsync(new Request.Query(Query.Table("big").Spec), CancellationToken.None);
+            await conn.SendAsync(new Request.Query(Query.Table("big").Planned().Spec), CancellationToken.None);
             var frames = new List<Response.Rows>();
             do
             {
@@ -609,17 +609,17 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         var orphan = Insert.Into("orders").Set("user_id", 99).Set("day", Day(1)).Set("amount", 1);
         Assert.Equal("orders_user_id_fkey", (await CodeAsync(ErrorCode.ForeignKeyViolation, () => db.InsertAsync(orphan))).Constraint);
         await CodeAsync(ErrorCode.TypeMismatch, () => db.InsertAsync(Insert.Into("users").Set("name", 5)));
-        await CodeAsync(ErrorCode.TypeMismatch, () => db.QueryAsync(Query.Table("users").Filter(Col("name").Eq(5))));
-        await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("nothing")));
+        await CodeAsync(ErrorCode.TypeMismatch, () => db.QueryAsync(Query.Table("users").Planned().Filter(Col("name").Eq(5))));
+        await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("nothing").Planned()));
         await CodeAsync(ErrorCode.NotFound, () => db.QueryAsync(Query.Table("users").Index("no_such_index", KeyRange.All())));
         await CodeAsync(ErrorCode.Arithmetic, () => db.QueryAsync(Query.Row().Select("x", Val(1).Div(0))));
         await CodeAsync(ErrorCode.OutOfRange, () => db.InsertAsync(Insert.Into("orders").Set("user_id", 1).Set("day", Day(1)).Set("amount", DbDecimal.Parse("1e14"))));
         // An error is an answer: the connection carries on, and nothing was written.
-        Assert.Equal(["ann"], (await db.QueryAsync(Query.Table("users"))).Column("name"));
+        Assert.Equal(["ann"], (await db.QueryAsync(Query.Table("users").Planned())).Column("name"));
         // A delete takes its children with it, as the foreign key says.
         await db.InsertAsync(Insert.Into("orders").Set("user_id", 1).Set("day", Day(1)).Set("amount", 1));
         Assert.Equal(1, (await db.DeleteAsync(Delete.From("users").Key([1]))).Affected);
-        Assert.Empty(await db.QueryAsync(Query.Table("orders")));
+        Assert.Empty(await db.QueryAsync(Query.Table("orders").Planned()));
     }
 
     private async Task<(string Name, DbClient Db)> AccountsAsync()
@@ -648,7 +648,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await tx.CommitAsync();
         Assert.Equal(50, await BalanceAsync(db, 1));
         Assert.True(tx.Ended);
-        await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts")));
+        await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts").Planned()));
         await CodeAsync(ErrorCode.TransactionAborted, () => tx.CommitAsync());
 
         tx = await db.BeginOptimisticAsync();
@@ -728,7 +728,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await tx.UpdateAsync(SetBalance(1, 10));
         await tx.SavepointAsync("before");
         await CodeAsync(ErrorCode.UniqueViolation, () => tx.InsertAsync(Insert.Into("accounts").Set("id", 1).Set("balance", 0)));
-        await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts")));
+        await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts").Planned()));
         await tx.RollbackToAsync("before");
         await tx.UpdateAsync(SetBalance(2, 20));
         await tx.SavepointAsync("again");
@@ -739,7 +739,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         Assert.Equal((10L, 20L), (await BalanceAsync(db, 1), await BalanceAsync(db, 2)));
 
         tx = await db.BeginAsync();
-        await CodeAsync(ErrorCode.NotFound, () => tx.QueryAsync(Query.Table("nothing")));
+        await CodeAsync(ErrorCode.NotFound, () => tx.QueryAsync(Query.Table("nothing").Planned()));
         await CodeAsync(ErrorCode.TransactionAborted, () => tx.CommitAsync());
         Assert.True(tx.Ended);
     }
@@ -808,7 +808,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await CodeAsync(ErrorCode.NotFound, () => db.TransactionAsync(async tx =>
         {
             runs++;
-            await tx.QueryAsync(Query.Table("nothing"));
+            await tx.QueryAsync(Query.Table("nothing").Planned());
         }));
         Assert.Equal(1, runs);
     }
@@ -855,7 +855,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         });
         Assert.Equal(2, runs);
         Assert.Equal(101, await BalanceAsync(db, 1));
-        var ids = (await db.QueryAsync(Query.Table("accounts").Filter(Col("id").Ge(10)))).Column("id");
+        var ids = (await db.QueryAsync(Query.Table("accounts").Planned().Filter(Col("id").Ge(10)))).Column("id");
         Assert.Equal([20L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L], ids);
     }
 
@@ -868,14 +868,14 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await db.UpdateAsync(SetBalance(1, 7));
         await db.InsertAsync(Insert.Into("accounts").Set("id", 3).Set("balance", 1));
         Assert.Equal(100, await BalanceAsync(tx, 1));
-        Assert.Equal(2, (await tx.QueryAsync(Query.Table("accounts"))).Count);
+        Assert.Equal(2, (await tx.QueryAsync(Query.Table("accounts").Planned())).Count);
         await CodeAsync(ErrorCode.InvalidRequest, () => tx.UpdateAsync(SetBalance(1, 0)));
         Timestamp moment = await tx.NowAsync();
         await Task.Delay(10);
         Assert.Equal(moment, await tx.NowAsync());
         await tx.RollbackAsync();
         Assert.Equal(7, await BalanceAsync(db, 1));
-        long total = await db.ReadAsync(async tx => (await tx.QueryAsync(Query.Table("accounts"))).Sum(row => row.Get<long>("balance")));
+        long total = await db.ReadAsync(async tx => (await tx.QueryAsync(Query.Table("accounts").Planned())).Sum(row => row.Get<long>("balance")));
         Assert.Equal(108, total);
     }
 
@@ -944,7 +944,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         }
         // Every row is read and matched against a pattern that never matches.
         Expr never = Col("text").Ilike("%a%b%c%d%e%f%g%h%zzz%");
-        Query slow = Query.Table("big").Filter(never).Select("n", Count());
+        Query slow = Query.Table("big").Planned().Filter(never).Select("n", Count());
         double quickest = double.PositiveInfinity;
         for (int i = 0; i < 3; i++)
         {
@@ -955,7 +955,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         // The deadline must fall while the statement runs, however fast the machine is.
         DbClient hurried = await AnotherAsync(name, config => config with { StatementTimeout = TimeSpan.FromMilliseconds(Math.Max(quickest / 8, 1)) });
         await CodeAsync(ErrorCode.Timeout, () => hurried.QueryAsync(slow));
-        await CodeAsync(ErrorCode.Timeout, () => hurried.UpdateAsync(Update.Table("big").Filter(never.Not()).Set("text", "x")));
+        await CodeAsync(ErrorCode.Timeout, () => hurried.UpdateAsync(Update.Table("big").Planned().Filter(never.Not()).Set("text", "x")));
         // The connection is still good, and nothing was changed.
         Assert.Equal(27 * 40, (await hurried.GetAsync("big", [1]))!.Get<string>("text").Length);
     }
@@ -1056,20 +1056,20 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         // R-A1: the role is named in the greeting's database, which this
         // client's protocol version has like every other.
         DbClient reader = await AsRoleAsync(name, "reader", "reader-password");
-        Assert.Equal(["ann"], (await reader.QueryAsync(Query.Table("users").Columns(["name"]))).Column());
+        Assert.Equal(["ann"], (await reader.QueryAsync(Query.Table("users").Planned().Columns(["name"]))).Column());
         DbClient byUrl = _fixture.Keep(await DbClient.ConnectAsync($"database://{name}:reader-password@127.0.0.1:{Server.Port}?role=reader"));
-        Assert.Single(await byUrl.QueryAsync(Query.Table("users")));
+        Assert.Single(await byUrl.QueryAsync(Query.Table("users").Planned()));
 
         // R-A2: no statement reads or changes a table without the right, and
         // the refusal names the role.
-        var read = await CodeAsync(ErrorCode.AccessDenied, () => reader.QueryAsync(Query.Table("orders")));
+        var read = await CodeAsync(ErrorCode.AccessDenied, () => reader.QueryAsync(Query.Table("orders").Planned()));
         Assert.Contains("role \"reader\"", read.Message, StringComparison.Ordinal);
         Assert.Contains("\"orders\"", read.Message, StringComparison.Ordinal);
         foreach (Func<Task> write in new Func<Task>[]
         {
             () => reader.InsertAsync(Insert.Into("users").Set("name", "bob")),
-            () => reader.UpdateAsync(Update.Table("users").Filter(Col("name").Eq("ann")).Set("age", 1)),
-            () => reader.DeleteAsync(Delete.From("users").Filter(Col("name").Eq("ann"))),
+            () => reader.UpdateAsync(Update.Table("users").Planned().Filter(Col("name").Eq("ann")).Set("age", 1)),
+            () => reader.DeleteAsync(Delete.From("users").Planned().Filter(Col("name").Eq("ann"))),
             () => reader.DropTableAsync("users"),
         })
         {
@@ -1077,13 +1077,13 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
             Assert.Contains("role \"reader\"", refused.Message, StringComparison.Ordinal);
         }
         // The role is still served after a refusal, and nothing was changed.
-        var left = (await reader.QueryAsync(Query.Table("users").Columns(["name", "age"]))).Objects();
+        var left = (await reader.QueryAsync(Query.Table("users").Planned().Columns(["name", "age"]))).Objects();
         Assert.Equal([new Dictionary<string, object?> { ["name"] = "ann", ["age"] = 0L }], left);
 
         // The database's own password does beside the role what it always did.
         await db.InsertAsync(Insert.Into("users").Set("name", "bob"));
-        Assert.Empty(await db.QueryAsync(Query.Table("orders")));
-        Assert.Equal(["ann", "bob"], (await reader.QueryAsync(Query.Table("users").Columns(["name"]).OrderBy(Col("name")))).Column());
+        Assert.Empty(await db.QueryAsync(Query.Table("orders").Planned()));
+        Assert.Equal(["ann", "bob"], (await reader.QueryAsync(Query.Table("users").Planned().Columns(["name"]).OrderBy(Col("name")))).Column());
     }
 
     [Fact]
@@ -1110,15 +1110,15 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         ServerFixture.NeedServer();
         var (name, db) = await WithReaderAsync();
         DbClient reader = await AsRoleAsync(name, "reader", "reader-password");
-        Assert.Single(await reader.QueryAsync(Query.Table("users")));
+        Assert.Single(await reader.QueryAsync(Query.Table("users").Planned()));
         // R-A4: the revoke is answered when the call returns, and the read
         // that begins after it goes over the connection made before it.
         await db.Roles.RevokeAsync("reader", Rights.Read, "users");
-        var refused = await CodeAsync(ErrorCode.AccessDenied, () => reader.QueryAsync(Query.Table("users")));
+        var refused = await CodeAsync(ErrorCode.AccessDenied, () => reader.QueryAsync(Query.Table("users").Planned()));
         Assert.Contains("role \"reader\"", refused.Message, StringComparison.Ordinal);
         await db.Roles.GrantEverywhereAsync("reader", Rights.Read);
-        Assert.Single(await reader.QueryAsync(Query.Table("users")));
-        Assert.Empty(await reader.QueryAsync(Query.Table("orders")));
+        Assert.Single(await reader.QueryAsync(Query.Table("users").Planned()));
+        Assert.Empty(await reader.QueryAsync(Query.Table("orders").Planned()));
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> PiecesAsync(params ReadOnlyMemory<byte>[] pieces)
@@ -1153,11 +1153,11 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
         await admin.Admin.RestoreAsync(PiecesAsync(dump.AsMemory(0, 100), dump.AsMemory(100)), replace: true);
         // The database was replaced under the old connections: they are told
         // to reconnect, and a new client reads what the dump held.
-        await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("users")));
+        await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("users").Planned()));
         DbClient restored = _fixture.Keep(await DbClient.ConnectAsync(Server.Config(name)));
-        Assert.Equal(["ann", "bob"], (await restored.QueryAsync(Query.Table("users"))).Column("name"));
+        Assert.Equal(["ann", "bob"], (await restored.QueryAsync(Query.Table("users").Planned())).Column("name"));
         await CodeAsync(ErrorCode.InvalidRequest, () => admin.Admin.RestoreAsync(new MemoryStream(dump, 0, (int)(written >> 1)), replace: true));
-        Assert.Equal(["ann", "bob"], (await restored.QueryAsync(Query.Table("users"))).Column("name"));
+        Assert.Equal(["ann", "bob"], (await restored.QueryAsync(Query.Table("users").Planned())).Column("name"));
     }
 
     [Fact]
@@ -1174,7 +1174,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
             // The pooled connection is dead, and a client cannot know before
             // it tries: that request fails, and the next has a new connection.
             await CodeAsync(ErrorCode.Connection, () => db.PingAsync());
-            Assert.Equal([1L], (await db.QueryAsync(Query.Table("t"))).Column());
+            Assert.Equal([1L], (await db.QueryAsync(Query.Table("t").Planned())).Column());
             // A connection that has sat idle is tried with a ping first, so
             // its caller sees nothing of the restart.
             await own.RestartAsync();
@@ -1182,7 +1182,7 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
             {
                 conn.LastUsed -= 60_000;
             }
-            Assert.Equal([1L], (await db.QueryAsync(Query.Table("t"))).Column());
+            Assert.Equal([1L], (await db.QueryAsync(Query.Table("t").Planned())).Column());
             db.Close();
         }
         finally
@@ -1209,10 +1209,10 @@ public sealed class IntegrationTests : IClassFixture<ServerFixture>
             await admin.Admin.DropDatabaseAsync("moved");
             await admin.Admin.CreateDatabaseAsync("moved", Server.Password);
             // The connection it had is told so once, and is not kept.
-            await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("t")));
+            await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("t").Planned()));
             await db.CreateTableAsync(table);
             await db.InsertAsync(Insert.Into("t").Set("id", 2));
-            Assert.Equal([2L], (await db.QueryAsync(Query.Table("t"))).Column());
+            Assert.Equal([2L], (await db.QueryAsync(Query.Table("t").Planned())).Column());
             db.Close();
             admin.Close();
         }
@@ -1309,7 +1309,7 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         {
             await db.InsertAsync(Insert.Into("notes").Set("id", id).Set("body", $"{id}:{body}"));
         }
-        var rows = await db.QueryAsync(Query.Table("notes"));
+        var rows = await db.QueryAsync(Query.Table("notes").Planned());
         Assert.Equal(12, rows.Count);
         Assert.All(rows, row => Assert.Equal($"{row.Get<long>("id")}:{body}", row["body"]));
         await db.TransactionAsync(async tx =>
@@ -1323,7 +1323,7 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         Conn conn = await Conn.OpenAsync(config, new TlsContext(config.Tls!), CancellationToken.None);
         try
         {
-            await conn.SendAsync(new Request.Query(Query.Table("notes").Spec), CancellationToken.None);
+            await conn.SendAsync(new Request.Query(Query.Table("notes").Planned().Spec), CancellationToken.None);
             int frames = 0;
             for (bool more = true; more; frames++)
             {
@@ -1369,8 +1369,8 @@ public sealed class TlsTests : IClassFixture<TlsServers>
         await secured.CreateTableAsync(new TableDef("notes").Column(new ColumnDef("id", ColumnType.Int)).PrimaryKey(["id"]));
         await secured.InsertAsync(Insert.Into("notes").Set("id", 1));
         await clear.InsertAsync(Insert.Into("notes").Set("id", 2));
-        Assert.Equal([1L, 2L], (await secured.QueryAsync(Query.Table("notes"))).Column());
-        Assert.Equal([1L, 2L], (await clear.QueryAsync(Query.Table("notes"))).Column());
+        Assert.Equal([1L, 2L], (await secured.QueryAsync(Query.Table("notes").Planned())).Column());
+        Assert.Equal([1L, 2L], (await clear.QueryAsync(Query.Table("notes").Planned())).Column());
     }
 
     // R-O12: a server the client cannot verify is not sent a greeting, also

@@ -27,7 +27,7 @@ public sealed class EmbeddedTests : IDisposable
     private static TableDef Accounts() =>
         new TableDef("accounts").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("balance", ColumnType.Int)).PrimaryKey(["id"]);
 
-    private static async Task<object?[]> BalancesAsync(DbClient db) => (await db.QueryAsync(Query.Table("accounts"))).Column("balance");
+    private static async Task<object?[]> BalancesAsync(DbClient db) => (await db.QueryAsync(Query.Table("accounts").Planned())).Column("balance");
 
     private static async Task<DbException> CodeAsync(ErrorCode expected, Func<Task> attempt)
     {
@@ -125,7 +125,7 @@ public sealed class EmbeddedTests : IDisposable
         Assert.Equal(0, locking.Config.OptimisticRuns);
         await locking.TransactionAsync(async tx =>
         {
-            await tx.QueryAsync(Query.Table("accounts"));
+            await tx.QueryAsync(Query.Table("accounts").Planned());
             await CodeAsync(ErrorCode.LockTimeout, () => impatient.ExclusiveAsync(other => other.InsertAsync(Insert.Into("events").Set("id", 1))));
         });
 
@@ -135,14 +135,14 @@ public sealed class EmbeddedTests : IDisposable
         await db.TransactionAsync(async tx =>
         {
             runs++;
-            await tx.QueryAsync(Query.Table("accounts"));
+            await tx.QueryAsync(Query.Table("accounts").Planned());
             if (runs == 1)
             {
                 await impatient.ExclusiveAsync(other => other.InsertAsync(Insert.Into("events").Set("id", 2)));
             }
         });
         Assert.Equal(1, runs);
-        Assert.Equal([2L], (await db.QueryAsync(Query.Table("events"))).Column("id"));
+        Assert.Equal([2L], (await db.QueryAsync(Query.Table("events").Planned())).Column("id"));
 
         // A number of runs that cannot be is refused before anything is had.
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => here.DatabaseAsync("other", new Settings { OptimisticRuns = -1 }));
@@ -268,7 +268,7 @@ public sealed class EmbeddedTests : IDisposable
         DbClient db = await here.DatabaseAsync("shop");
         await db.CreateTableAsync(Accounts());
         await (await here.AdminAsync()).Admin.DropDatabaseAsync("shop");
-        await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("accounts")));
+        await CodeAsync(ErrorCode.Unavailable, () => db.QueryAsync(Query.Table("accounts").Planned()));
         // Asked for again, it is a new one.
         Assert.Equal(new List<Hoie.Database.Client.Ast.TableSpec>(), await (await here.DatabaseAsync("shop")).DescribeAsync());
     }

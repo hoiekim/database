@@ -132,7 +132,7 @@ fn events() -> TableDef {
 }
 
 async fn ids(db: &Client) -> DbResult<BTreeSet<i64>> {
-    Ok(column::<i64>(&db.query(Query::table("events")).await?, "id").into_iter().collect())
+    Ok(column::<i64>(&db.query(Query::table("events").whole()).await?, "id").into_iter().collect())
 }
 
 /// Whether a server has the database's files.
@@ -190,7 +190,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     // Its connections were closed, which a client that has sat idle
     // finds out before it sends a request on one (after twenty seconds,
     // in the Rust client; this one has not sat so long, and is told).
-    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection);
+    assert_eq!(shop.query(Query::table("events").whole()).await.unwrap_err().code, ErrorCode::Connection);
     shop.close();
     drop(shop);
     // It is still a database of the cluster.
@@ -220,7 +220,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     }
     // A role with its password wakes it, as the database's own does.
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    assert_eq!(reporting.query(Query::table("events").whole()).await?.len(), 50);
     drop(reporting);
     let holder = catalog.read("shop").unwrap().unwrap().node;
     Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach("shop").await?;
@@ -234,7 +234,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     assert!(back.loaded && back.history != away.history, "it carries on as a history of its own");
     assert_eq!(nodes.iter().filter(|node| has_files(node, "shop")).count(), 1);
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    assert_eq!(reporting.query(Query::table("events").whole()).await?.len(), 50);
     assert_eq!(reporting.insert(Insert::into("events").set("id", 99)).await.unwrap_err().code, ErrorCode::AccessDenied);
     shop.insert(Insert::into("events").set("id", 51)).await?;
     // Many times over, it is the same database.
@@ -329,7 +329,7 @@ async fn a_database_is_resumed_from_the_file_its_server_kept_only_while_that_is_
     assert!(kept(&nodes[0], "big-c"), "the last let go is kept");
     assert!(!kept(&nodes[0], "big-a"), "about 25 MB each, and 64 kept");
     for name in ["big-a", "big-b", "big-c"] {
-        assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
+        assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").whole().select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
     }
     Ok(())
 }
@@ -521,7 +521,7 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     // Let go by hand, and asked for by hand on the other server.
     assert_eq!(direct[1 - holder].admin().detach("shop").await.unwrap_err().code, ErrorCode::NotFound);
     direct[holder].admin().detach("shop").await?;
-    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection, "its connections were closed");
+    assert_eq!(shop.query(Query::table("events").whole()).await.unwrap_err().code, ErrorCode::Connection, "its connections were closed");
     // A password changed while no server has it.
     direct[0].admin().set_password("shop", "another").await?;
     direct[1 - holder].admin().attach("shop", false).await?;
@@ -529,7 +529,7 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     assert!(has_files(&nodes[1 - holder], "shop") && !has_files(&nodes[holder], "shop"));
     // The server that does not have it says who does, and takes it only by force.
     assert_eq!(direct[holder].admin().attach("shop", false).await.unwrap_err().code, ErrorCode::Unavailable);
-    assert_eq!(shop.query(Query::table("events")).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "its password was changed");
+    assert_eq!(shop.query(Query::table("events").whole()).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "its password was changed");
     let shop = Client::connect_url(&format!("database://shop:another@{}", router.addr())).await?;
     assert_eq!(ids(&shop).await?, BTreeSet::from([1]));
     // And a password changed while one has it stays with it when it goes.
@@ -670,7 +670,7 @@ async fn a_killed_server_keeps_its_databases_until_they_are_taken_by_force() -> 
     first.kill();
     // Nobody answers for it, and nobody else takes it: its last commits
     // are on that server's disk and nowhere else.
-    let refused = shop.query(Query::table("events")).await.unwrap_err();
+    let refused = shop.query(Query::table("events").whole()).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Connection);
     let refused = Client::connect_url(&url(&router, "shop")).await.err().expect("no server answers for it");
     assert!(refused.code == ErrorCode::Unavailable && refused.message.contains("does not answer"), "{refused:?}");

@@ -283,7 +283,7 @@ async fn writes(db: &Client, pid: Option<u32>, first: u64, inserts: u64, flips: 
     let started = Instant::now();
     for j in 0..flips {
         let k = first + j % inserts;
-        db.update(Update::table("mails").set("read", col("read").not()).key([Value::Uuid(mail(k).id)])).await.unwrap();
+        db.update(Update::table("mails").key([Value::Uuid(mail(k).id)]).set("read", col("read").not())).await.unwrap();
     }
     let flip = Write { wall: started.elapsed() / flips as u32, cpu: per(cpu_between(cpu, pid.and_then(server_cpu)), flips) };
     (insert, flip)

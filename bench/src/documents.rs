@@ -176,7 +176,7 @@ pub async fn run_ours(db: &Client) -> Timing {
         }
     })
     .await;
-    let count = db.query_one(Query::table("documents").select("n", count())).await.unwrap().get::<i64>("n").unwrap();
+    let count = db.query_one(Query::table("documents").whole().select("n", count())).await.unwrap().get::<i64>("n").unwrap();
     assert_eq!(count, stored(), "the documents, each once");
     timing.moved = Some(moved());
     timing

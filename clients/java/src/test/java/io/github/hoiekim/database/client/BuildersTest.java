@@ -48,7 +48,7 @@ import org.junit.jupiter.api.Test;
  * <p>Each request here is written with this client's builders the way
  * {@code protocol/tests/vectors.rs} writes it with the Rust ones, and must
  * come out as the same bytes: so
- * {@code Query.table(..).filter(..).filter(..)}, {@code KeyRange.within},
+ * {@code Query.table(..).planned().filter(..).filter(..)}, {@code KeyRange.within},
  * {@code returning} and the rest mean the same in both.
  */
 class BuildersTest {
@@ -81,7 +81,7 @@ class BuildersTest {
                 .select("n", count().distinct())
                 .select("score", when(col("x").gt(1), col("x").mul(2).add(1), NULL).cast(Type.FLOAT))
                 .select("j", col("doc").jsonText(List.of("a", 0)))
-                .select("s", scalar(Query.table("t").select("m", max(col("v")))))
+                .select("s", scalar(Query.table("t").planned().select("m", max(col("v")))))
                 .distinct()
                 .withTotal();
     }
@@ -140,7 +140,7 @@ class BuildersTest {
 
     @Test
     void queries() {
-        query("table", Query.table("mails"));
+        query("table", Query.table("mails").planned());
         query("key", Query.table("mails").key(List.of(7)));
         query("keys", Query.table("mails").keys(List.of(List.of(1, "a"), List.of(2, "b"))));
         query("range", Query.table("mails").range(KeyRange.of(Bound.excluded(List.of(10)), Bound.UNBOUNDED)).limit(50));
@@ -150,7 +150,7 @@ class BuildersTest {
                 KeyRange.of(Bound.included(List.of(1, 2)), Bound.excluded(List.of(3))).nulls())));
         query("sample", sampleQuery());
         query("row", Query.row().select("taken", exists(Query.table("t").key(List.of(1)))).select("at", now()));
-        query("columns", Query.table("mails").alias("m").columns(List.of("m.subject", "date")));
+        query("columns", Query.table("mails").alias("m").planned().columns(List.of("m.subject", "date")));
         query("ancestors", Query.table("pages").ancestors(List.of(List.of(9)), "parent_id"));
         query("descendants", Query.table("pages")
                 .descendants(List.of(List.of(1), List.of(2)), "parent_id", "pages_parent")
@@ -159,13 +159,13 @@ class BuildersTest {
                 .maxDepth(5)
                 .select("d", depth()));
         query("search", Query.table("mails").search("mails_search", List.of(1), "hello world").matchPrefix().orderBy(rank().desc()));
-        query("order", Query.table("t").orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst())
+        query("order", Query.table("t").planned().orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst())
                 .orderBy(col("d").desc().nullsLast()));
     }
 
     @Test
     void everyExpression() {
-        query("every_expression", Query.table("t")
+        query("every_expression", Query.table("t").planned()
                 .select("value", val("x"))
                 .select("column", col("a"))
                 .select("qualified", col("t.a"))
@@ -179,7 +179,7 @@ class BuildersTest {
                 .select("is_null", col("a").isNull())
                 .select("is_not_null", col("a").isNotNull())
                 .select("in", col("a").inList(List.of("x", "y")))
-                .select("not_in", col("a").notInList(listOf(Query.table("u").columns(List.of("a")))))
+                .select("not_in", col("a").notInList(listOf(Query.table("u").planned().columns(List.of("a")))))
                 .select("like", col("a").like("a\\%%"))
                 .select("not_like", col("a").notLike("_"))
                 .select("ilike", col("a").ilike("%A%"))
@@ -206,7 +206,7 @@ class BuildersTest {
             every = every.select(f.getKey(), call(Func.fromWire(((Long) f.getValue()).intValue()), List.of(col("a"))));
         }
         query("every_function", every);
-        every = Query.table("t");
+        every = Query.table("t").planned();
         for (CmpOp op : CmpOp.values()) {
             every = every.select(op.name().toLowerCase(), new Expr(new Ast.Cmp(op, col("a").node(), val(1).node())));
         }
@@ -230,7 +230,7 @@ class BuildersTest {
                 col("d").json(List.of("device")).node());
         // A query is not a value: it is asked for as one through scalar,
         // exists or listOf.
-        assertThrows(IllegalArgumentException.class, () -> col("a").eq(Query.table("t")));
+        assertThrows(IllegalArgumentException.class, () -> col("a").eq(Query.table("t").planned()));
         assertThrows(IllegalArgumentException.class, () -> val(col("a")));
     }
 
@@ -243,11 +243,11 @@ class BuildersTest {
         }
         Codec.encodeRequest(new Request(Codec.QUERY, walk.maxDepth((1L << 32) - 1).spec()), 0);
         assertThrows(IllegalArgumentException.class, () -> Codec.encodeRequest(
-                new Request(Codec.QUERY, Query.table("t").select("x", col("a").cast(Type.decimal(300, 2))).spec()), 0));
+                new Request(Codec.QUERY, Query.table("t").planned().select("x", col("a").cast(Type.decimal(300, 2))).spec()), 0));
         assertThrows(IllegalArgumentException.class, () -> Codec.encodeRequest(
-                new Request(Codec.QUERY, Query.table("t").offset(-1).spec()), 0));
+                new Request(Codec.QUERY, Query.table("t").planned().offset(-1).spec()), 0));
         assertThrows(IllegalArgumentException.class, () -> Codec.encodeRequest(
-                new Request(Codec.QUERY, Query.table("t").limit(-1).spec()), 0));
+                new Request(Codec.QUERY, Query.table("t").planned().limit(-1).spec()), 0));
         assertThrows(IllegalArgumentException.class, () -> col("a").add(seconds(1e13)));
         assertThrows(IllegalArgumentException.class, () -> col("a").add(days(110_000_000)));
         assertThrows(IllegalArgumentException.class, () -> seconds(Double.NaN));
@@ -273,7 +273,7 @@ class BuildersTest {
         same("insert.set", Codec.INSERT,
                 Insert.into("users").set("username", "ann").set("age", 30).returning(List.of("id", "created")).spec());
         same("insert.from_query", Codec.INSERT, Insert.into("t").columns(List.of("a"))
-                .fromQuery(Query.table("s").columns(List.of("a"))).onConflictDoNothing().spec());
+                .fromQuery(Query.table("s").planned().columns(List.of("a"))).onConflictDoNothing().spec());
         same("insert.do_nothing_on", Codec.INSERT, Insert.into("t").set("a", 1).onConflictDoNothingOn("t_a").returningAll().spec());
         same("insert.empty", Codec.INSERT, Insert.into("t").spec());
         same("update.rows", Codec.UPDATE, Update.rows(sampleQuery()).set("hits", col("hits").add(1)).returning(List.of("hits"))
@@ -287,7 +287,7 @@ class BuildersTest {
 
     @Test
     void aBuilderIsNotChangedByWhatIsBuiltFromIt() {
-        Query base = Query.table("t").filter(col("a").eq(1));
+        Query base = Query.table("t").planned().filter(col("a").eq(1));
         Query narrowed = base.filter(col("b").eq(2)).limit(1);
         assertNull(base.spec().limit());
         assertInstanceOf(Ast.Cmp.class, base.spec().filter());

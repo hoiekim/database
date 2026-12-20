@@ -123,7 +123,7 @@ class ConnTest {
             byte[] answer = answers.get(i);
             opened.clear();
             try (Client db = client(kind -> answer)) {
-                DbException e = assertThrows(DbException.class, () -> db.query(Query.table("items")));
+                DbException e = assertThrows(DbException.class, () -> db.query(Query.table("items").planned()));
                 assertEquals(codes.get(i), e.code(), "answer " + i);
                 assertEquals(List.of(), db.pool.idle(), "answer " + i);
                 assertTrue(opened.get(0).closed, "answer " + i);
@@ -132,7 +132,7 @@ class ConnTest {
         // An error in place of the whole result leaves the connection as it was.
         opened.clear();
         try (Client db = client(kind -> frames(error(ErrorCode.TYPE_MISMATCH)))) {
-            assertEquals(ErrorCode.TYPE_MISMATCH, assertThrows(DbException.class, () -> db.query(Query.table("items"))).code());
+            assertEquals(ErrorCode.TYPE_MISMATCH, assertThrows(DbException.class, () -> db.query(Query.table("items").planned())).code());
             assertEquals(1, db.pool.idle().size());
         }
     }
@@ -152,7 +152,7 @@ class ConnTest {
         // BEGIN is answered; the query that follows is not answered in time.
         try (Client db = client(kind -> kind == Codec.BEGIN ? frames(ok()) : null)) {
             Transaction tx = db.begin();
-            DbException e = assertThrows(DbException.class, () -> tx.query(Query.table("items")));
+            DbException e = assertThrows(DbException.class, () -> tx.query(Query.table("items").planned()));
             assertEquals(ErrorCode.CONNECTION, e.code());
             // The transaction still holds its lease, and its connection is
             // closed already: what it held is let go of now.

@@ -66,7 +66,7 @@ func sampleQuery() Query {
 		Select("n", Count().Distinct()).
 		Select("score", When(Col("x").Gt(1), Col("x").Mul(2).Add(1), Null()).Cast(TypeFloat)).
 		Select("j", Col("doc").JSONText("a", 0)).
-		Select("s", Scalar(QueryTable("t").Select("m", Max(Col("v"))))).
+		Select("s", Scalar(QueryTable("t").Planned().Select("m", Max(Col("v"))))).
 		Distinct().
 		WithTotal()
 }
@@ -112,7 +112,7 @@ func sampleTable() TableDef {
 func TestQueries(t *testing.T) {
 	v := vectorsByName(t)
 	query := func(name string, q Query) { t.Helper(); sameAs(t, v, "query."+name, queryRequest(q.Spec())) }
-	query("table", QueryTable("mails"))
+	query("table", QueryTable("mails").Planned())
 	query("key", QueryTable("mails").Key(7))
 	query("keys", QueryTable("mails").Keys([]any{1, "a"}, []any{2, "b"}))
 	query("range", QueryTable("mails").Range(NewKeyRange(Exclusive(10), Unbounded)).Limit(50))
@@ -121,7 +121,7 @@ func TestQueries(t *testing.T) {
 		KeyEq(1), KeyIs(nil), AllKeys(), NewKeyRange(Inclusive(1, 2), Exclusive(3)).Nulls()))
 	query("sample", sampleQuery())
 	query("row", QueryRow().Select("taken", Exists(QueryTable("t").Key(1))).Select("at", Now()))
-	query("columns", QueryTable("mails").Alias("m").Columns("m.subject", "date"))
+	query("columns", QueryTable("mails").Alias("m").Planned().Columns("m.subject", "date"))
 	query("ancestors", QueryTable("pages").Ancestors([][]any{{9}}, "parent_id"))
 	query("descendants", QueryTable("pages").
 		Descendants([][]any{{1}, {2}}, "parent_id", "pages_parent").
@@ -130,11 +130,11 @@ func TestQueries(t *testing.T) {
 		MaxDepth(5).
 		Select("d", Depth()))
 	query("search", QueryTable("mails").Search("mails_search", []any{1}, "hello world").MatchPrefix().OrderBy(Rank().Desc()))
-	query("order", QueryTable("t").OrderBy(Col("a")).OrderBy(Col("b").Desc()).OrderBy(Col("c").Asc().NullsFirst()).OrderBy(Col("d").Desc().NullsLast()))
+	query("order", QueryTable("t").Planned().OrderBy(Col("a")).OrderBy(Col("b").Desc()).OrderBy(Col("c").Asc().NullsFirst()).OrderBy(Col("d").Desc().NullsLast()))
 }
 
 func TestEveryExpression(t *testing.T) {
-	sameAs(t, vectorsByName(t), "query.every_expression", queryRequest(QueryTable("t").
+	sameAs(t, vectorsByName(t), "query.every_expression", queryRequest(QueryTable("t").Planned().
 		Select("value", Val("x")).
 		Select("column", Col("a")).
 		Select("qualified", Col("t.a")).
@@ -148,7 +148,7 @@ func TestEveryExpression(t *testing.T) {
 		Select("is_null", Col("a").IsNull()).
 		Select("is_not_null", Col("a").IsNotNull()).
 		Select("in", Col("a").InList([]string{"x", "y"})).
-		Select("not_in", Col("a").NotInList(ListOf(QueryTable("u").Columns("a")))).
+		Select("not_in", Col("a").NotInList(ListOf(QueryTable("u").Planned().Columns("a")))).
 		Select("like", Col("a").Like(`a\%%`)).
 		Select("not_like", Col("a").NotLike("_")).
 		Select("ilike", Col("a").ILike("%A%")).
@@ -176,7 +176,7 @@ func TestEveryFunctionAndOperator(t *testing.T) {
 		every = every.Select(f.String(), Call(f, Col("a")))
 	}
 	sameAs(t, v, "query.every_function", queryRequest(every.Spec()))
-	every = QueryTable("t")
+	every = QueryTable("t").Planned()
 	for _, op := range ast.CmpOps() {
 		every = every.Select(op.String(), Expr{ast.Cmp{Op: op, Left: Col("a").Node(), Right: Val(1).Node()}})
 	}
@@ -261,7 +261,7 @@ func TestTheOperatorsAndSpansAreTheirMethods(t *testing.T) {
 	same(Col("a").Filter(true), Col("a"))
 	same(Col("a").Distinct(), Col("a"))
 	// A walk's settings change nothing on a query that is not a walk.
-	same(QueryTable("t").MaxDepth(3).Prune(true).StopAt(true).MatchPrefix(), QueryTable("t"))
+	same(QueryTable("t").Planned().MaxDepth(3).Prune(true).StopAt(true).MatchPrefix(), QueryTable("t").Planned())
 	same(QueryTable("t").Ancestors([][]any{{1}}, "p").Reverse(), QueryTable("t").Ancestors([][]any{{1}}, "p"))
 }
 
@@ -284,13 +284,13 @@ func TestANumberPastItsFieldsWidthIsRefused(t *testing.T) {
 	if err := encodeQuery(QueryTable("t").Ancestors([][]any{{1}}, "parent").MaxDepth(1<<32 - 1)); err != nil {
 		t.Error(err)
 	}
-	refused("scale above the precision", QueryTable("t").Select("x", Col("a").Cast(DecimalType(2, 3))), "decimal(2, 3)")
-	refused("scale above 30", QueryTable("t").Select("x", Col("a").Cast(DecimalType(40, 31))), "decimal(40, 31)")
-	refused("seconds past 64 bits", QueryTable("t").Select("x", Col("a").Add(Seconds(10_000_000_000_000))), "10000000000000000000")
-	refused("days past 64 bits", QueryTable("t").Select("x", Col("a").Add(Days(110_000_000))), "9504000000000000000")
-	refused("an unsigned integer past 63 bits", QueryTable("t").Select("x", Val(uint64(1<<63))), "9223372036854775808")
-	refused("a query as a value", QueryTable("t").Filter(Col("a").Eq(QueryTable("u"))), "Scalar, Exists or ListOf")
-	refused("a comparison number past the table", QueryTable("t").Filter(Expr{ast.Cmp{Op: 8, Left: Col("a").Node(), Right: Col("b").Node()}}), "comparison")
+	refused("scale above the precision", QueryTable("t").Planned().Select("x", Col("a").Cast(DecimalType(2, 3))), "decimal(2, 3)")
+	refused("scale above 30", QueryTable("t").Planned().Select("x", Col("a").Cast(DecimalType(40, 31))), "decimal(40, 31)")
+	refused("seconds past 64 bits", QueryTable("t").Planned().Select("x", Col("a").Add(Seconds(10_000_000_000_000))), "10000000000000000000")
+	refused("days past 64 bits", QueryTable("t").Planned().Select("x", Col("a").Add(Days(110_000_000))), "9504000000000000000")
+	refused("an unsigned integer past 63 bits", QueryTable("t").Planned().Select("x", Val(uint64(1<<63))), "9223372036854775808")
+	refused("a query as a value", QueryTable("t").Planned().Filter(Col("a").Eq(QueryTable("u").Planned())), "Scalar, Exists or ListOf")
+	refused("a comparison number past the table", QueryTable("t").Planned().Filter(Expr{ast.Cmp{Op: 8, Left: Col("a").Node(), Right: Col("b").Node()}}), "comparison")
 }
 
 func TestAnUpsertMustNameItsIndex(t *testing.T) {
@@ -307,10 +307,10 @@ func TestNestingDeeperThanTheServerReadsIsRefused(t *testing.T) {
 		deep = deep.Not()
 	}
 	// The query is a level, and so is each expression in it.
-	if err := encodeQuery(QueryTable("t").Filter(deep)); err != nil {
+	if err := encodeQuery(QueryTable("t").Planned().Filter(deep)); err != nil {
 		t.Errorf("%d levels: %v", MaxDepth, err)
 	}
-	if err := encodeQuery(QueryTable("t").Filter(deep.Not())); err == nil || !strings.Contains(err.Error(), "nests deeper") {
+	if err := encodeQuery(QueryTable("t").Planned().Filter(deep.Not())); err == nil || !strings.Contains(err.Error(), "nests deeper") {
 		t.Errorf("%d levels: %v", MaxDepth+1, err)
 	}
 	// A list that holds itself ends in that error, not a crash.
@@ -346,7 +346,7 @@ func TestWrites(t *testing.T) {
 		ReturningExpr("old_b", Old("b")).
 		Spec()))
 	sameAs(t, v, "insert.set", insertRequest(InsertInto("users").Set("username", "ann").Set("age", 30).Returning("id", "created").Spec()))
-	sameAs(t, v, "insert.from_query", insertRequest(InsertInto("t").Columns("a").FromQuery(QueryTable("s").Columns("a")).OnConflictDoNothing().Spec()))
+	sameAs(t, v, "insert.from_query", insertRequest(InsertInto("t").Columns("a").FromQuery(QueryTable("s").Planned().Columns("a")).OnConflictDoNothing().Spec()))
 	sameAs(t, v, "insert.do_nothing_on", insertRequest(InsertInto("t").Set("a", 1).OnConflictDoNothingOn("t_a").ReturningAll().Spec()))
 	sameAs(t, v, "insert.empty", insertRequest(InsertInto("t").Spec()))
 	sameAs(t, v, "update.rows", updateRequest(UpdateRows(sampleQuery()).Set("hits", Col("hits").Add(1)).Returning("hits").ReturningExpr("was", Old("hits")).Spec()))
@@ -356,7 +356,7 @@ func TestWrites(t *testing.T) {
 }
 
 func TestAnInsertsSourceIsRowsOrAQuery(t *testing.T) {
-	fromQuery := InsertInto("t").Columns("a").FromQuery(QueryTable("s"))
+	fromQuery := InsertInto("t").Columns("a").FromQuery(QueryTable("s").Planned())
 	if spec := fromQuery.Values(1).Spec(); spec.Query != nil || len(spec.Rows) != 1 {
 		t.Errorf("values after a query: %#v", spec)
 	}
@@ -370,7 +370,7 @@ func TestAnInsertsSourceIsRowsOrAQuery(t *testing.T) {
 }
 
 func TestABuilderIsNotChangedByWhatIsBuiltFromIt(t *testing.T) {
-	base := QueryTable("t").Filter(Col("a").Eq(1))
+	base := QueryTable("t").Planned().Filter(Col("a").Eq(1))
 	narrowed := base.Filter(Col("b").Eq(2)).Limit(1)
 	if base.Spec().Limit != nil {
 		t.Error("the limit reached the base")
@@ -387,7 +387,7 @@ func TestABuilderIsNotChangedByWhatIsBuiltFromIt(t *testing.T) {
 		t.Errorf("%#v", insert.Spec())
 	}
 	// Two builders made from one do not share where they add.
-	selected := QueryTable("t").Select("a", 1)
+	selected := QueryTable("t").Planned().Select("a", 1)
 	left, right := selected.Select("b", 2), selected.Select("c", 3)
 	if left.Spec().Select[1].Name != "b" || right.Spec().Select[1].Name != "c" {
 		t.Errorf("%v %v", left.Spec().Select, right.Spec().Select)

@@ -23,7 +23,7 @@ await db.createTableIfNotExists(
   new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("name", Type.Text)).primaryKey(["id"]),
 );
 await db.insert(Insert.into("items").set("id", 1).set("name", "nut"));
-const items = await db.query(Query.table("items"));
+const items = await db.query(Query.table("items").whole());
 
 await here.close();
 ```
@@ -73,7 +73,7 @@ import { open, Query } from "@hoie/database-wasm/browser";
 
 const here = await open("shop-data");       // a directory in the origin private file system: a name, or names with `/` between
 const db = await here.database("shop");     // a `Client`, as under Node
-const items = await db.query(Query.table("items"));
+const items = await db.query(Query.table("items").whole());
 await here.close();
 ```
 

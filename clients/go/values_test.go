@@ -284,7 +284,7 @@ func TestJSONIsWrittenCompactlyAndReadAsItsText(t *testing.T) {
 func TestTextMustBeUTF8(t *testing.T) {
 	refusedValue(t, "a\xffb")
 	refusedValue(t, []any{"ok", "\xed\xa0\x80"})
-	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Spec()), 0, nil); err == nil {
+	if _, err := encodeRequest(queryRequest(QueryTable("t\xff").Planned().Spec()), 0, nil); err == nil {
 		t.Error("a table name that is not UTF-8 was written")
 	}
 }

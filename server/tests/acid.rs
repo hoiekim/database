@@ -38,7 +38,7 @@ async fn accounts(db: &Client, n: i64, balance: i64) -> DbResult<()> {
 }
 
 async fn total(db: &impl Db) -> DbResult<i64> {
-    db.query_one(Query::table("accounts").select("total", sum(col("balance")))).await?.get("total")
+    db.query_one(Query::table("accounts").whole().select("total", sum(col("balance")))).await?.get("total")
 }
 
 // R-X1: all of a transaction's statements, or none.
@@ -78,7 +78,7 @@ async fn a_transaction_applies_whole_or_not_at_all() -> DbResult<()> {
     let tx = db.begin().await?;
     tx.update(Update::table("accounts").key([3]).set("balance", 7)).await?;
     assert!(tx.insert(Insert::into("accounts").set("id", 1).set("balance", 0)).await.is_err());
-    assert_eq!(tx.query(Query::table("accounts")).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(tx.query(Query::table("accounts").whole()).await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(tx.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(db.get("accounts", [3]).await?.unwrap().get::<i64>("balance")?, 100);
 
@@ -105,19 +105,19 @@ async fn a_statement_that_fails_on_its_last_row_changes_no_row() -> DbResult<()>
     // The last row repeats a key.
     let err = db.insert(insert.values([val(2), val(1)])).await.unwrap_err();
     assert!(err.is_unique_violation() && err.violates(PRIMARY));
-    assert_eq!(db.query_one(Query::table("accounts").select("n", count())).await?.get::<i64>("n")?, 3);
+    assert_eq!(db.query_one(Query::table("accounts").whole().select("n", count())).await?.get::<i64>("n")?, 3);
 
     // An update that would overdraw the last account it reaches.
     db.update(Update::table("accounts").key([3]).set("balance", 10)).await?;
-    let err = db.update(Update::table("accounts").set("balance", col("balance") - 50)).await.unwrap_err();
+    let err = db.update(Update::table("accounts").whole().set("balance", col("balance") - 50)).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::CheckViolation);
     assert_eq!(total(&db).await?, 210);
 
     // A delete stopped by a row that is still pointed at.
     db.insert(Insert::into("ledger").set("from_id", 1).set("to_id", 3).set("amount", 5)).await?;
-    let err = db.delete(Delete::from("accounts")).await.unwrap_err();
+    let err = db.delete(Delete::from("accounts").whole()).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::ForeignKeyViolation);
-    assert_eq!(db.query_one(Query::table("accounts").select("n", count())).await?.get::<i64>("n")?, 3);
+    assert_eq!(db.query_one(Query::table("accounts").whole().select("n", count())).await?.get::<i64>("n")?, 3);
     Ok(())
 }
 
@@ -135,7 +135,7 @@ async fn readers_see_only_what_is_committed() -> DbResult<()> {
     assert_eq!(db.get("accounts", [1]).await?.unwrap().get::<i64>("balance")?, 100);
     assert!(db.get("accounts", [3]).await?.is_none());
     assert!(db.get("accounts", [2]).await?.is_some());
-    assert_eq!(db.query(Query::table("accounts")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("accounts").whole()).await?.len(), 2);
     tx.commit().await?;
     // And at once after it commits.
     assert_eq!(db.get("accounts", [1]).await?.unwrap().get::<i64>("balance")?, 1);
@@ -152,13 +152,13 @@ async fn a_reading_transaction_keeps_its_moment() -> DbResult<()> {
     let reader = db.begin_read().await?;
     assert_eq!(total(&reader).await?, 300);
 
-    db.update(Update::table("accounts").set("balance", 0)).await?;
+    db.update(Update::table("accounts").whole().set("balance", 0)).await?;
     db.delete(Delete::from("accounts").key([3])).await?;
     db.insert(Insert::into("accounts").set("id", 9).set("balance", 1)).await?;
     db.admin().checkpoint().await?;
 
     assert_eq!(total(&reader).await?, 300);
-    assert_eq!(reader.query(Query::table("accounts")).await?.len(), 3);
+    assert_eq!(reader.query(Query::table("accounts").whole()).await?.len(), 3);
     assert!(reader.get("accounts", [9]).await?.is_none());
     // It cannot write.
     assert!(reader.insert(Insert::into("accounts").set("id", 10).set("balance", 1)).await.is_err());
@@ -243,7 +243,7 @@ async fn concurrent_transfers_never_lose_or_make_money() -> DbResult<()> {
     }
     assert_eq!(total(&db).await?, expected);
     // The ledger agrees with the balances: every transfer is in both.
-    let ledger = db.query(Query::table("ledger")).await?;
+    let ledger = db.query(Query::table("ledger").whole()).await?;
     let mut balances = vec![1000i64; ACCOUNTS as usize + 1];
     for entry in &ledger {
         balances[entry.get::<i64>("from_id")? as usize] -= entry.get::<i64>("amount")?;
@@ -325,7 +325,7 @@ async fn a_unique_key_is_given_to_exactly_one_of_many_racing_inserts() -> DbResu
         won += task.await.unwrap();
     }
     assert_eq!(won, 20);
-    assert_eq!(db.query(Query::table("names")).await?.len(), 20);
+    assert_eq!(db.query(Query::table("names").whole()).await?.len(), 20);
     Ok(())
 }
 
@@ -402,7 +402,7 @@ async fn a_statement_past_its_deadline_is_stopped() -> DbResult<()> {
         db.insert(insert).await?;
     }
     // Every row is read and matched against a pattern that never matches.
-    let slow = Query::table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")).select("n", count());
+    let slow = Query::table("big").whole().filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")).select("n", count());
     // The deadline must fall while the statement runs, however fast the
     // machine is: it is an eighth of the quickest the statement is seen
     // to be here.
@@ -415,7 +415,7 @@ async fn a_statement_past_its_deadline_is_stopped() -> DbResult<()> {
     let allowed = (quickest / 8).max(Duration::from_millis(1));
     let hurried = server.client_with("test", |c| c.statement_timeout = allowed).await;
     assert_eq!(hurried.query(slow.clone()).await.unwrap_err().code, ErrorCode::Timeout);
-    let err = hurried.update(Update::table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%").not()).set("text", "x")).await.unwrap_err();
+    let err = hurried.update(Update::table("big").whole().filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%").not()).set("text", "x")).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Timeout);
     // The connection is still good, and nothing was changed.
     assert_eq!(hurried.get("big", [1]).await?.unwrap().get::<String>("text")?.len(), 27 * 40);
@@ -476,7 +476,7 @@ async fn now_is_fixed_for_a_transaction() -> DbResult<()> {
     tx.update(Update::table("stamps").key([1]).set("at", now())).await?;
     assert_eq!(tx.now().await?, begun);
     tx.commit().await?;
-    let stamps: Vec<Timestamp> = db.query(Query::table("stamps").columns(["at"])).await?.column()?;
+    let stamps: Vec<Timestamp> = db.query(Query::table("stamps").whole().columns(["at"])).await?.column()?;
     assert_eq!(stamps, vec![begun, begun]);
     assert!(before <= begun);
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -499,7 +499,7 @@ async fn a_savepoint_undoes_part_of_a_transaction() -> DbResult<()> {
     tx.update(Update::table("accounts").key([2]).set("balance", 2)).await?;
     // An expected failure...
     assert!(tx.insert(Insert::into("accounts").set("id", 1).set("balance", 5)).await.is_err());
-    assert_eq!(tx.query(Query::table("accounts")).await.unwrap_err().code, ErrorCode::TransactionAborted);
+    assert_eq!(tx.query(Query::table("accounts").whole()).await.unwrap_err().code, ErrorCode::TransactionAborted);
     // ...is undone, with what the savepoint covered, and the work goes on.
     tx.rollback_to("attempt").await?;
     assert_eq!(tx.get("accounts", [2]).await?.unwrap().get::<i64>("balance")?, 100);
@@ -510,7 +510,7 @@ async fn a_savepoint_undoes_part_of_a_transaction() -> DbResult<()> {
     tx.rollback_to("attempt").await?;
     tx.update(Update::table("accounts").key([3]).set("balance", 33)).await?;
     tx.commit().await?;
-    let balances: Vec<i64> = db.query(Query::table("accounts").columns(["balance"])).await?.column()?;
+    let balances: Vec<i64> = db.query(Query::table("accounts").whole().columns(["balance"])).await?.column()?;
     assert_eq!(balances, vec![1, 100, 33]);
     Ok(())
 }
@@ -541,7 +541,7 @@ async fn schema_changes_commit_and_roll_back_with_their_transaction() -> DbResul
         Ok::<_, DbError>(())
     })
     .await?;
-    assert_eq!(db.query(Query::table("notes")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("notes").whole()).await?.len(), 1);
     assert_eq!(db.get("accounts", [2]).await?.unwrap().get::<String>("label")?, "none");
     db.admin().check().await?;
     Ok(())

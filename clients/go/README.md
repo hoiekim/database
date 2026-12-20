@@ -52,7 +52,14 @@ err = db.Transaction(ctx, func(tx *database.Transaction) error {
 
 The vocabulary is the Rust client's, in Go's spelling: `docs/CLIENT.md`
 describes what each piece means and how the things usually said in SQL
-are said here. The bytes on the wire are `docs/PROTOCOL.md`. The
+are said here. `QueryTable`, `UpdateTable` and `DeleteFrom` return a
+`TableQuery`, `TableUpdate` or `TableDelete` that will not compile
+until an access method (`Key`, `Range`, `Index`, `Search`, `Ancestors`,
+`Descendants`, `Whole`, or `Planned`) is chosen; when adding this
+client to an application, also add the recommended review rule in
+`docs/CLIENT.md` ("Preventing accidental full-table scans") to flag
+`Whole()`, `Planned()`, and unbounded `All()` ranges on large tables.
+The bytes on the wire are `docs/PROTOCOL.md`. The
 package `ast` holds what the builders build, as plain data: what a
 query, a table or an expression is on the wire.
 
@@ -136,7 +143,7 @@ results, err := db.Batch(ctx, database.NewBatch().
 	Add(database.UpdateTable("accounts").Key(2).Set("balance", database.Col("balance").Add(10))).
 	AddPrepared(logTransfer, 1, 2, 10))
 
-cost, err := db.Explain(ctx, database.QueryTable("mails").Filter(database.Col("user_id").Eq(user)).Limit(50))
+cost, err := db.Explain(ctx, database.QueryTable("mails").Planned().Filter(database.Col("user_id").Eq(user)).Limit(50))
 fmt.Println(cost.IndexEntries, cost.RowsRead, cost.RowsReturned, cost.Took, cost.Way)
 ```
 

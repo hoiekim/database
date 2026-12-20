@@ -190,7 +190,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await db.dropTable("orders");
     await db.dropTableIfExists("orders");
     await code(ErrorCode.NotFound, db.dropTable("orders"));
-    await code(ErrorCode.NotFound, db.query(Query.table("orders")));
+    await code(ErrorCode.NotFound, db.query(Query.table("orders").whole()));
   });
 
   test("summary indexes: made with a table and on one, described, kept by every write", async () => {
@@ -285,7 +285,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
         .values([3, ...Array<null>(13).fill(null)]),
     );
 
-    const rows = await db.query(Query.table("things"));
+    const rows = await db.query(Query.table("things").whole());
     assert.deepEqual(rows.columns, columns);
     assert.equal(rows.affected, 3);
     const [one, two, three] = rows.rows as [(typeof rows.rows)[0], (typeof rows.rows)[0], (typeof rows.rows)[0]];
@@ -322,9 +322,9 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // Values as keys and in expressions.
     assert.ok(((await db.get("things", [1]))?.get("uid") as Uuid).equals(uid));
     const ids = async (q: Query): Promise<unknown[]> => (await db.query(q.select("id", col("id")))).column();
-    assert.deepEqual(await ids(Query.table("things").filter(col("at").eq(at))), [1]);
-    assert.deepEqual(await ids(Query.table("things").filter(col("money").gt(Decimal.parse("5.001")))), [1]);
-    assert.deepEqual(await ids(Query.table("things").filter(col("doc").jsonText(["a", 3, "k"]).eq("v"))), [1]);
+    assert.deepEqual(await ids(Query.table("things").planned().filter(col("at").eq(at))), [1]);
+    assert.deepEqual(await ids(Query.table("things").planned().filter(col("money").gt(Decimal.parse("5.001")))), [1]);
+    assert.deepEqual(await ids(Query.table("things").planned().filter(col("doc").jsonText(["a", 3, "k"]).eq("v"))), [1]);
     // A whole number given to a float column is widened by the server.
     await db.update(Update.table("things").key([3]).set("x", 2));
     assert.equal((await db.get("things", [3]))?.get("x"), 2);
@@ -364,7 +364,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     );
 
     const rows = await db.query(
-      Query.table("mails")
+      Query.table("mails").whole()
         .select("body", col("body"))
         .select("doc", col("doc"))
         .select("tags", col("tags"))
@@ -382,7 +382,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     const member = await db.queryOne(Query.table("mails").key([2]).select("v", col("doc").jsonText(["body"])));
     assert.equal(member.get("v"), letter);
     assert.equal((await db.get("mails", [1]))?.get("body"), only);
-    const found = await db.query(Query.table("mails").filter(col("body").eq(only)).select("id", col("id")));
+    const found = await db.query(Query.table("mails").planned().filter(col("body").eq(only)).select("id", col("id")));
     assert.deepEqual(found.column("id"), [1]);
   });
 
@@ -417,7 +417,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     const copied = await db.insert(
       Insert.into("users")
         .columns(["name", "age"])
-        .fromQuery(Query.table("users").select("name", concat([col("name"), "2"])).select("age", col("age"))),
+        .fromQuery(Query.table("users").whole().select("name", concat([col("name"), "2"])).select("age", col("age"))),
     );
     assert.equal(copied.affected, 3);
 
@@ -425,13 +425,13 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     const swap = Update.table("users").key([1]).filter(col("age").eq(0)).set("age", col("age").add(1)).returning(["age"]).returningExpr("was", old("age"));
     assert.deepEqual((await db.update(swap)).one().toObject(), { age: 1, was: 0 });
     assert.equal((await db.update(swap)).affected, 0);
-    assert.equal((await db.update(Update.table("users").filter(col("age").ge(30)).set("age", col("age").add(100)))).affected, 4);
+    assert.equal((await db.update(Update.table("users").planned().filter(col("age").ge(30)).set("age", col("age").add(100)))).affected, 4);
 
     const gone = await db.delete(Delete.from("users").key([3]).returning(["name"]));
     assert.equal(gone.one().get("name"), "cy");
     assert.equal(await db.get("users", [3]), null);
-    assert.equal((await db.delete(Delete.from("users").filter(col("name").like("%2")))).affected, 3);
-    assert.deepEqual((await db.query(Query.table("users"))).column("name"), ["ann", "bob"]);
+    assert.equal((await db.delete(Delete.from("users").planned().filter(col("name").like("%2")))).affected, 3);
+    assert.deepEqual((await db.query(Query.table("users").whole())).column("name"), ["ann", "bob"]);
   });
 
   test("a query with a range, a join, a filter and aggregates", async () => {
@@ -482,7 +482,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     const own = (): Query => Query.table("orders").index("orders_user_day", KeyRange.eq([col("u.id")]));
     const counted = await db.query(
       Query.table("users")
-        .alias("u")
+        .alias("u").whole()
         .leftJoin(own().alias("o").limit(1))
         .select("name", col("u.name"))
         .select("latest", col("o.day"))
@@ -493,14 +493,14 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual({ ...objects[0], latest: String(objects[0]!.latest) }, { name: "ann", latest: "2026-01-10", orders: 10, any: true });
     assert.deepEqual(objects[3], { name: "dee", latest: null, orders: 0, any: false });
 
-    const paged = await db.query(Query.table("orders").filter(col("paid")).orderBy(col("amount").desc()).orderBy(col("day")).offset(2).limit(3).withTotal().columns(["amount"]));
+    const paged = await db.query(Query.table("orders").planned().filter(col("paid")).orderBy(col("amount").desc()).orderBy(col("day")).offset(2).limit(3).withTotal().columns(["amount"]));
     assert.deepEqual([paged.length, paged.affected, paged.total], [3, 3, 15]);
     assert.deepEqual(text(paged.column()), ["5.00", "4.50", "4.00"]);
     const row = await db.queryOne(Query.row().select("sum", val(1).add(2)).select("text", val("a").upper()).select("list", list([1, "b"])));
     assert.deepEqual(row.toObject(), { sum: 3, text: "A", list: [1, "b"] });
     assert.equal(await db.queryOpt(Query.table("users").key([99])), null);
     await code(ErrorCode.NotFound, db.queryOne(Query.table("users").key([99])));
-    await code(ErrorCode.InvalidRequest, db.queryOne(Query.table("users")));
+    await code(ErrorCode.InvalidRequest, db.queryOne(Query.table("users").whole()));
   });
 
   test("trees and full-text search", async () => {
@@ -554,7 +554,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
       for (let n = start; n < start + 8; n++) insert = insert.values([n, `${n}:${body}`]);
       await db.insert(insert);
     }
-    const rows = await db.query(Query.table("big"));
+    const rows = await db.query(Query.table("big").whole());
     assert.deepEqual([rows.length, rows.affected], [48, 48]);
     assert.ok(rows.rows.every((row) => row.get("body") === `${row.int("id")}:${body}`));
 
@@ -562,7 +562,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     if (EMBEDDED) return;
     const conn = await Conn.open(server.config(name));
     try {
-      await conn.send({ kind: "query", query: Query.table("big").spec });
+      await conn.send({ kind: "query", query: Query.table("big").whole().spec });
       const frames: (ast.Response & { kind: "rows" })[] = [];
       do {
         const frame = await conn.receive();
@@ -639,17 +639,17 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     const orphan = Insert.into("orders").set("user_id", 99).set("day", day(1)).set("amount", 1);
     assert.equal((await code(ErrorCode.ForeignKeyViolation, db.insert(orphan))).constraint, "orders_user_id_fkey");
     await code(ErrorCode.TypeMismatch, db.insert(Insert.into("users").set("name", 5)));
-    await code(ErrorCode.TypeMismatch, db.query(Query.table("users").filter(col("name").eq(5))));
-    await code(ErrorCode.NotFound, db.query(Query.table("nothing")));
+    await code(ErrorCode.TypeMismatch, db.query(Query.table("users").planned().filter(col("name").eq(5))));
+    await code(ErrorCode.NotFound, db.query(Query.table("nothing").whole()));
     await code(ErrorCode.NotFound, db.query(Query.table("users").index("no_such_index", KeyRange.all())));
     await code(ErrorCode.Arithmetic, db.query(Query.row().select("x", val(1).div(0))));
     await code(ErrorCode.OutOfRange, db.insert(Insert.into("orders").set("user_id", 1).set("day", day(1)).set("amount", Decimal.parse("1e14"))));
     // An error is an answer: the connection carries on, and nothing was written.
-    assert.deepEqual((await db.query(Query.table("users"))).column("name"), ["ann"]);
+    assert.deepEqual((await db.query(Query.table("users").whole())).column("name"), ["ann"]);
     // A delete takes its children with it, as the foreign key says.
     await db.insert(Insert.into("orders").set("user_id", 1).set("day", day(1)).set("amount", 1));
     assert.equal((await db.delete(Delete.from("users").key([1]))).affected, 1);
-    assert.equal((await db.query(Query.table("orders"))).length, 0);
+    assert.equal((await db.query(Query.table("orders").whole())).length, 0);
   });
 
   async function accounts(): Promise<[string, Client]> {
@@ -673,7 +673,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await tx.commit();
     assert.equal(await balance(db, 1), 50);
     assert.ok(tx.ended);
-    await code(ErrorCode.TransactionAborted, tx.query(Query.table("accounts")));
+    await code(ErrorCode.TransactionAborted, tx.query(Query.table("accounts").whole()));
     await code(ErrorCode.TransactionAborted, tx.commit());
 
     tx = await db.beginOptimistic();
@@ -747,7 +747,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await tx.update(setBalance(1, 10));
     await tx.savepoint("before");
     await code(ErrorCode.UniqueViolation, tx.insert(Insert.into("accounts").set("id", 1).set("balance", 0)));
-    await code(ErrorCode.TransactionAborted, tx.query(Query.table("accounts")));
+    await code(ErrorCode.TransactionAborted, tx.query(Query.table("accounts").whole()));
     await tx.rollbackTo("before");
     await tx.update(setBalance(2, 20));
     await tx.savepoint("again");
@@ -758,7 +758,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual([await balance(db, 1), await balance(db, 2)], [10, 20]);
 
     tx = await db.begin();
-    await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+    await code(ErrorCode.NotFound, tx.query(Query.table("nothing").whole()));
     await code(ErrorCode.TransactionAborted, tx.commit());
     assert.ok(tx.ended);
   });
@@ -848,7 +848,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     });
     assert.equal(runs, 2);
     assert.equal(await balance(db, 1), 101);
-    const ids = (await db.query(Query.table("accounts").filter(col("id").ge(10)))).column("id");
+    const ids = (await db.query(Query.table("accounts").planned().filter(col("id").ge(10)))).column("id");
     assert.deepEqual(ids, [20, 21, 22, 23, 24, 25, 26, 27, 28]);
   });
 
@@ -859,14 +859,14 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await db.update(setBalance(1, 7));
     await db.insert(Insert.into("accounts").set("id", 3).set("balance", 1));
     assert.equal(await balance(tx, 1), 100);
-    assert.equal((await tx.query(Query.table("accounts"))).length, 2);
+    assert.equal((await tx.query(Query.table("accounts").whole())).length, 2);
     await code(ErrorCode.InvalidRequest, tx.update(setBalance(1, 0)));
     const moment = await tx.now();
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.ok((await tx.now()).equals(moment));
     await tx.rollback();
     assert.equal(await balance(db, 1), 7);
-    const total = await db.read(async (tx) => (await tx.query(Query.table("accounts"))).rows.reduce((n, row) => n + row.int("balance"), 0));
+    const total = await db.read(async (tx) => (await tx.query(Query.table("accounts").whole())).rows.reduce((n, row) => n + row.int("balance"), 0));
     assert.equal(total, 108);
   });
 
@@ -922,7 +922,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     }
     // Every row is read and matched against a pattern that never matches.
     const never = col("text").ilike("%a%b%c%d%e%f%g%h%zzz%");
-    const slow = Query.table("big").filter(never).select("n", count());
+    const slow = Query.table("big").planned().filter(never).select("n", count());
     let quickest = Infinity;
     for (let i = 0; i < 3; i++) {
       const began = performance.now();
@@ -932,7 +932,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // The deadline must fall while the statement runs, however fast the machine is.
     const hurried = await another(name, { statementTimeout: Math.max(quickest / 8, 1) / 1000 });
     await code(ErrorCode.Timeout, hurried.query(slow));
-    await code(ErrorCode.Timeout, hurried.update(Update.table("big").filter(never.not()).set("text", "x")));
+    await code(ErrorCode.Timeout, hurried.update(Update.table("big").planned().filter(never.not()).set("text", "x")));
     // The connection is still good, and nothing was changed.
     assert.equal(((await hurried.get("big", [1]))?.get("text") as string).length, 27 * 40);
   });
@@ -1032,32 +1032,32 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // R-A1: the role is named in the greeting's database, which this
     // client's protocol version has like every other.
     const reader = await asRole(name, "reader", "reader-password");
-    assert.deepEqual((await reader.query(Query.table("users").columns(["name"]))).column(), ["ann"]);
+    assert.deepEqual((await reader.query(Query.table("users").whole().columns(["name"]))).column(), ["ann"]);
     const byUrl = await Client.connect(`database://${name}:reader-password@127.0.0.1:${server.port}?role=reader`);
     opened.push(byUrl);
-    assert.equal((await byUrl.query(Query.table("users"))).rows.length, 1);
+    assert.equal((await byUrl.query(Query.table("users").whole())).rows.length, 1);
 
     // R-A2: no statement reads or changes a table without the right, and
     // the refusal names the role.
-    const read = await code(ErrorCode.AccessDenied, reader.query(Query.table("orders")));
+    const read = await code(ErrorCode.AccessDenied, reader.query(Query.table("orders").whole()));
     assert.match(read.message, /role "reader"/);
     assert.match(read.message, /"orders"/);
     for (const write of [
       reader.insert(Insert.into("users").set("name", "bob")),
-      reader.update(Update.table("users").filter(col("name").eq("ann")).set("age", 1)),
-      reader.delete(Delete.from("users").filter(col("name").eq("ann"))),
+      reader.update(Update.table("users").planned().filter(col("name").eq("ann")).set("age", 1)),
+      reader.delete(Delete.from("users").planned().filter(col("name").eq("ann"))),
       reader.dropTable("users"),
     ]) {
       const refused = await code(ErrorCode.AccessDenied, write);
       assert.match(refused.message, /role "reader"/);
     }
     // The role is still served after a refusal, and nothing was changed.
-    assert.deepEqual((await reader.query(Query.table("users").columns(["name", "age"]))).rows.map((row) => row.toObject()), [{ name: "ann", age: 0 }]);
+    assert.deepEqual((await reader.query(Query.table("users").whole().columns(["name", "age"]))).rows.map((row) => row.toObject()), [{ name: "ann", age: 0 }]);
 
     // The database's own password does beside the role what it always did.
     await db.insert(Insert.into("users").set("name", "bob"));
-    assert.deepEqual((await db.query(Query.table("orders"))).rows.length, 0);
-    assert.deepEqual((await reader.query(Query.table("users").columns(["name"]).orderBy(col("name")))).column(), ["ann", "bob"]);
+    assert.deepEqual((await db.query(Query.table("orders").whole())).rows.length, 0);
+    assert.deepEqual((await reader.query(Query.table("users").whole().columns(["name"]).orderBy(col("name")))).column(), ["ann", "bob"]);
   });
 
   test("a role connects with its own password and no other", { skip: serverAlone }, async () => {
@@ -1091,19 +1091,19 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
   test("a revoke binds the next statement of a role already connected", { skip: serverAlone }, async () => {
     const [name, db] = await withReader();
     const reader = await asRole(name, "reader", "reader-password");
-    assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
+    assert.equal((await reader.query(Query.table("users").whole())).rows.length, 1);
     // R-A4: the revoke is answered when the command returns, and the read
     // that begins after it goes over the connection made before it.
     await db.roles.revoke("reader", Rights.READ, "users");
-    const refused = await code(ErrorCode.AccessDenied, reader.query(Query.table("users")));
+    const refused = await code(ErrorCode.AccessDenied, reader.query(Query.table("users").whole()));
     assert.match(refused.message, /role "reader"/);
     await db.roles.grantEverywhere("reader", Rights.READ);
-    assert.equal((await reader.query(Query.table("users"))).rows.length, 1);
-    assert.equal((await reader.query(Query.table("orders"))).rows.length, 0);
+    assert.equal((await reader.query(Query.table("users").whole())).rows.length, 1);
+    assert.equal((await reader.query(Query.table("orders").whole())).rows.length, 0);
     // A right held on every table is not taken on one.
     await code(ErrorCode.InvalidRequest, db.roles.revoke("reader", Rights.READ, "users"));
     await db.roles.revokeEverywhere("reader", Rights.READ);
-    await code(ErrorCode.AccessDenied, reader.query(Query.table("orders")));
+    await code(ErrorCode.AccessDenied, reader.query(Query.table("orders").whole()));
   });
 
   test("the roles of a database are listed with their rights", { skip: serverAlone }, async () => {
@@ -1150,12 +1150,12 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await admin.admin.restore([dump.subarray(0, 100), dump.subarray(100)], true);
     // The database was replaced under the old connections: they are told
     // to reconnect, and a new client reads what the dump held.
-    await code(ErrorCode.Unavailable, db.query(Query.table("users")));
+    await code(ErrorCode.Unavailable, db.query(Query.table("users").whole()));
     const restored = await Client.connect(server.config(name));
     opened.push(restored);
-    assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
+    assert.deepEqual((await restored.query(Query.table("users").whole())).column("name"), ["ann", "bob"]);
     await code(ErrorCode.InvalidRequest, admin.admin.restore(dump.subarray(0, written >> 1), true));
-    assert.deepEqual((await restored.query(Query.table("users"))).column("name"), ["ann", "bob"]);
+    assert.deepEqual((await restored.query(Query.table("users").whole())).column("name"), ["ann", "bob"]);
   });
 
   test("a prepared statement runs with the values it is given", async () => {
@@ -1169,7 +1169,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     assert.deepEqual([inserted.affected, inserted.one().int("balance")], [1, 7]);
     const move = new Prepared(Update.table("accounts").key([param(0)]).set("balance", col("balance").add(param(1))));
     assert.equal((await db.execute(move, [3, -2])).affected, 1);
-    const close = new Prepared(Delete.from("accounts").filter(col("balance").lt(param(0))));
+    const close = new Prepared(Delete.from("accounts").planned().filter(col("balance").lt(param(0))));
     assert.equal((await db.execute(close, [6])).affected, 1);
     // A prepared statement runs in a transaction as any statement does,
     // and the transaction can begin with it.
@@ -1202,7 +1202,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // database held in this process keeps none, and each request brings
     // the statement as it is.
     const kept = prepared.statement;
-    (prepared as { statement: ast.Request }).statement = { kind: "query", query: Query.table("nothing").spec };
+    (prepared as { statement: ast.Request }).statement = { kind: "query", query: Query.table("nothing").whole().spec };
     try {
       if (EMBEDDED) {
         await code(ErrorCode.NotFound, db.execute(prepared, [1]));
@@ -1232,7 +1232,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
         .expect(1)
         .add(Update.table("accounts").key([to]).set("balance", col("balance").add(amount)))
         .expect(1)
-        .add(Query.table("accounts").columns(["id", "balance"]));
+        .add(Query.table("accounts").whole().columns(["id", "balance"]));
     const [debit, credit, after] = await db.batch(transfer(1, 2, 30));
     assert.deepEqual([debit!.affected, credit!.affected], [1, 1]);
     assert.deepEqual(after!.objects(), [
@@ -1279,7 +1279,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     await code(ErrorCode.InvalidRequest, db.explainPrepared(new Prepared(Delete.from("accounts").key([1])), []));
     assert.equal(await balance(db, 1), 100);
     // In a transaction too.
-    assert.equal(await db.read(async (tx) => (await tx.explain(Query.table("accounts"))).rowsReturned), 10);
+    assert.equal(await db.read(async (tx) => (await tx.explain(Query.table("accounts").whole())).rowsReturned), 10);
   });
 
   test("a transaction begins with its first statement", { skip: serverAlone }, async () => {
@@ -1353,14 +1353,14 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
     // the server holds it: dead, until it is rolled back.
     await db
       .exclusive(async (tx) => {
-        await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+        await code(ErrorCode.NotFound, tx.query(Query.table("nothing").whole()));
         await code(ErrorCode.TransactionAborted, tx.insert(Insert.into("accounts").set("id", 3).set("balance", 3)));
         throw new Error("rolled back");
       })
       .catch((e: unknown) => assert.match(String(e), /rolled back/));
     assert.equal(await db.get("accounts", [3]), null);
     const tx = await db.begin();
-    await code(ErrorCode.NotFound, tx.query(Query.table("nothing")));
+    await code(ErrorCode.NotFound, tx.query(Query.table("nothing").whole()));
     await code(ErrorCode.TransactionAborted, tx.commit());
     assert.equal(await balance(db, 1), 100);
   });
@@ -1464,7 +1464,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
   test("a first run whose statement conflicts counts as one that conflicts", { skip: serverAlone }, async () => {
     // By filter, the update takes the write lock, and the conflict fails
     // the statement inside `work`, before any commit.
-    await contention((available) => Update.table("accounts").filter(col("id").eq(2)).set("balance", available));
+    await contention((available) => Update.table("accounts").planned().filter(col("id").eq(2)).set("balance", available));
   });
 
   test("a commit that fails for another reason than a conflict is not run again", { skip: serverAlone }, async () => {
@@ -1503,7 +1503,7 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
       // The pooled connection was closed by the server, and the pool saw
       // it close: the next request gets a new one, and what was
       // committed is there.
-      assert.deepEqual((await db.query(Query.table("t"))).column(), [1]);
+      assert.deepEqual((await db.query(Query.table("t").whole())).column(), [1]);
       db.close();
     } finally {
       await own.stop();
@@ -1524,10 +1524,10 @@ describe(EMBEDDED ? "against a directory held in this process" : "against a serv
       await admin.admin.dropDatabase("moved");
       await admin.admin.createDatabase("moved", PASSWORD);
       // The connection it had is told so once, and is not kept.
-      await code(ErrorCode.Unavailable, db.query(Query.table("t")));
+      await code(ErrorCode.Unavailable, db.query(Query.table("t").whole()));
       await db.createTable(table);
       await db.insert(Insert.into("t").set("id", 2));
-      assert.deepEqual((await db.query(Query.table("t"))).column(), [2]);
+      assert.deepEqual((await db.query(Query.table("t").whole())).column(), [2]);
       db.close();
       admin.close();
     } finally {
@@ -1570,7 +1570,7 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     // requests as large.
     const body = "y".repeat(500_000);
     for (let id = 0; id < 12; id++) await db.insert(Insert.into("notes").set("id", id).set("body", `${id}:${body}`));
-    const rows = await db.query(Query.table("notes"));
+    const rows = await db.query(Query.table("notes").whole());
     assert.equal(rows.length, 12);
     assert.ok(rows.rows.every((row) => row.get("body") === `${row.int("id")}:${body}`));
     await db.transaction(async (tx) => {
@@ -1581,7 +1581,7 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
 
     const conn = await Conn.open(required.config("test"));
     try {
-      await conn.send({ kind: "query", query: Query.table("notes").spec });
+      await conn.send({ kind: "query", query: Query.table("notes").whole().spec });
       let frames = 0;
       for (let more = true; more; frames++) {
         const frame = await conn.receive();
@@ -1621,8 +1621,8 @@ describe("against a server that serves TLS", { skip: serverAlone }, () => {
     await secured.createTable(new TableDef("notes").column(new ColumnDef("id", Type.Int)).primaryKey(["id"]));
     await secured.insert(Insert.into("notes").set("id", 1));
     await clear.insert(Insert.into("notes").set("id", 2));
-    assert.deepEqual((await secured.query(Query.table("notes"))).column(), [1, 2]);
-    assert.deepEqual((await clear.query(Query.table("notes"))).column(), [1, 2]);
+    assert.deepEqual((await secured.query(Query.table("notes").whole())).column(), [1, 2]);
+    assert.deepEqual((await clear.query(Query.table("notes").whole())).column(), [1, 2]);
   });
 
   // R-O12: a server the client cannot verify is not sent a greeting, also
@@ -2201,7 +2201,7 @@ describe("against a server that listens on a Unix domain socket", { skip: proces
       await db.createTable(new TableDef("notes").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text)).primaryKey(["id"]));
       const body = "z".repeat(300_000);
       for (let id = 0; id < 4; id++) await db.insert(Insert.into("notes").set("id", id).set("body", body));
-      assert.equal((await db.query(Query.table("notes"))).length, 4);
+      assert.equal((await db.query(Query.table("notes").whole())).length, 4);
       await db.transaction(async (tx) => {
         await tx.update(Update.table("notes").key([1]).set("body", "short"));
       });
@@ -2248,7 +2248,7 @@ describe("against a server that keeps an archive", { skip: serverAlone }, () => 
       assert.match(await admin.admin.base(["shop"]), /shop/);
       await admin.admin.checkpoint();
       const before = await db.now();
-      await db.delete(Delete.from("orders").filter(col("id").ge(3)));
+      await db.delete(Delete.from("orders").planned().filter(col("id").ge(3)));
       await admin.admin.checkpoint();
 
       // Each commit is listed with its position: the one before the
@@ -2274,7 +2274,7 @@ describe("against a server that keeps an archive", { skip: serverAlone }, () => 
       const ids = async (name: string, password = PASSWORD): Promise<unknown[]> => {
         const copy = await Client.connect(server.config(name, password));
         try {
-          return (await copy.query(Query.table("orders"))).column("id");
+          return (await copy.query(Query.table("orders").whole())).column("id");
         } finally {
           copy.close();
         }
@@ -2287,7 +2287,7 @@ describe("against a server that keeps an archive", { skip: serverAlone }, () => 
       assert.deepEqual(await ids("at_end"), [0, 1, 2]);
       // Over itself, keeping its password.
       await admin.admin.recover("shop", beforeDelete, "shop", true);
-      await code(ErrorCode.Unavailable, db.query(Query.table("orders")));
+      await code(ErrorCode.Unavailable, db.query(Query.table("orders").whole()));
       assert.deepEqual(await ids("shop"), [0, 1, 2, 3, 4]);
       // A base of every database at once.
       assert.match(await admin.admin.base(), /at_end/);
@@ -2343,7 +2343,7 @@ describe("between two servers, a database held and moved", { skip: serverAlone }
   };
 
   const events = (): TableDef => new TableDef("events").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("body", Type.Text).nullable()).primaryKey(["id"]);
-  const ids = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("events"))).column("id");
+  const ids = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("events").whole())).column("id");
 
   test("a held database takes no write until it is let go", async () => {
     const db = await from.client("held");
@@ -2398,16 +2398,16 @@ describe("between two servers, a database held and moved", { skip: serverAlone }
     assert.ok(!(await (await admin(from)).admin.listDatabases()).includes("shop"));
     assert.ok((await (await admin(to)).admin.listDatabases()).includes("shop"));
     // The client of the source is told the database is gone.
-    await code(ErrorCode.Unavailable, shop.query(Query.table("orders")));
+    await code(ErrorCode.Unavailable, shop.query(Query.table("orders").whole()));
     const moved = await to.client("shop");
     opened.push(moved);
-    assert.deepEqual((await moved.query(Query.table("orders"))).column("item"), ["tea", "milk"]);
+    assert.deepEqual((await moved.query(Query.table("orders").whole())).column("item"), ["tea", "milk"]);
     assert.deepEqual((await moved.query(Query.table("orders").index("orders_item", KeyRange.eq(["milk"])))).column("item"), ["milk"]);
     // Its counters and its roles came along.
     assert.equal((await moved.insert(Insert.into("orders").set("item", "jam").returning(["id"]))).one().int("id"), 3);
     const reporting = await Client.connect({ ...to.config("shop", "role-password"), role: "reporting" });
     opened.push(reporting);
-    assert.equal((await reporting.query(Query.table("orders"))).length, 3);
+    assert.equal((await reporting.query(Query.table("orders").whole())).length, 3);
     await code(ErrorCode.AccessDenied, reporting.insert(Insert.into("orders").set("item", "x")));
     assert.deepEqual(await ids(stays), [7]);
   });
@@ -2607,13 +2607,13 @@ describe("against the servers of a cluster", { skip: serverAlone }, () => {
     await code(ErrorCode.Unavailable, direct[holder]!.admin.attach("shop"));
     const there = await Client.connect(nodes[elsewhere]!.config("shop"));
     opened.push(there);
-    assert.deepEqual((await there.query(Query.table("events"))).column("id"), [1]);
+    assert.deepEqual((await there.query(Query.table("events").whole())).column("id"), [1]);
     await code(ErrorCode.Unavailable, Client.connect(nodes[holder]!.config("shop")));
     // By force, it is taken from the server that has it.
     await direct[holder]!.admin.attach("shop", true);
     const back = await Client.connect(nodes[holder]!.config("shop"));
     opened.push(back);
-    assert.deepEqual((await back.query(Query.table("events"))).column("id"), [1]);
+    assert.deepEqual((await back.query(Query.table("events").whole())).column("id"), [1]);
   });
 
   test("a server that is not one of a cluster attaches nothing", async () => {

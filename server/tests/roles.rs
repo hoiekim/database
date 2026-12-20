@@ -190,7 +190,7 @@ async fn tables(db: &Client) -> DbResult<()> {
 async fn everything(db: &Client) -> DbResult<Vec<(String, Vec<Vec<Value>>)>> {
     let mut all = Vec::new();
     for table in db.describe().await? {
-        let rows = db.query(Query::table(&table.name)).await?;
+        let rows = db.query(Query::table(&table.name).whole()).await?;
         all.push((format!("{table:?}"), rows.iter().map(|row| row.values().to_vec()).collect()));
     }
     Ok(all)
@@ -268,27 +268,27 @@ async fn without_the_right_to_read_a_table_no_statement_is_told_what_it_holds() 
         &["customers"],
         &[
             ("a query of the table", &|_| q(Query::table("customers").key([1]))),
-            ("a query of all of it", &|_| q(Query::table("customers"))),
-            ("a count of its rows", &|_| q(Query::table("customers").select("n", count()))),
+            ("a query of all of it", &|_| q(Query::table("customers").whole())),
+            ("a count of its rows", &|_| q(Query::table("customers").whole().select("n", count()))),
             ("a query through its index", &|_| q(Query::table("customers").index("customers_code", KeyRange::eq([1])))),
-            ("a join to it", &|_| q(Query::table("orders").join(Query::table("customers").alias("c").key([col("orders.customer_id")])))),
-            ("a left join to it", &|_| q(Query::table("orders").left_join(Query::table("customers").alias("c").key([col("orders.customer_id")])))),
-            ("a join that is asked for no rows", &|_| q(Query::table("orders").left_join(Query::table("customers").alias("c").key([col("orders.customer_id")]).limit(0)))),
-            ("a filter that asks whether it holds a row", &|_| q(Query::table("orders").filter(exists(customer_of())))),
-            ("a value selected from it", &|_| q(Query::table("orders").select("name", scalar(customer_of().columns(["name"]))))),
-            ("a list made of it", &|_| q(Query::table("orders").filter(col("customer_id").in_list(list_of(Query::table("customers").columns(["id"])))))),
-            ("a sort by a value of it", &|_| q(Query::table("orders").order_by(scalar(customer_of().columns(["name"])).asc()))),
-            ("a query of no table that selects from it", &|_| q(Query::table("").select("n", scalar(Query::table("customers").select("n", count()))))),
-            ("a subquery inside a subquery", &|_| q(Query::table("audit").filter(exists(Query::table("orders").filter(exists(customer_of())))))),
+            ("a join to it", &|_| q(Query::table("orders").whole().join(Query::table("customers").alias("c").key([col("orders.customer_id")])))),
+            ("a left join to it", &|_| q(Query::table("orders").whole().left_join(Query::table("customers").alias("c").key([col("orders.customer_id")])))),
+            ("a join that is asked for no rows", &|_| q(Query::table("orders").whole().left_join(Query::table("customers").alias("c").key([col("orders.customer_id")]).limit(0)))),
+            ("a filter that asks whether it holds a row", &|_| q(Query::table("orders").whole().filter(exists(customer_of())))),
+            ("a value selected from it", &|_| q(Query::table("orders").whole().select("name", scalar(customer_of().columns(["name"]))))),
+            ("a list made of it", &|_| q(Query::table("orders").whole().filter(col("customer_id").in_list(list_of(Query::table("customers").whole().columns(["id"])))))),
+            ("a sort by a value of it", &|_| q(Query::table("orders").whole().order_by(scalar(customer_of().columns(["name"])).asc()))),
+            ("a query of no table that selects from it", &|_| q(Query::table("").whole().select("n", scalar(Query::table("customers").whole().select("n", count()))))),
+            ("a subquery inside a subquery", &|_| q(Query::table("audit").whole().filter(exists(Query::table("orders").whole().filter(exists(customer_of())))))),
             ("an insert of its rows into another table", &|n| Request::Insert(Insert::into("audit").columns(["id", "what"]).from_query(Query::table("customers").key([1]).select("id", val(n)).select("what", col("name"))))),
             ("an insert into it that returns the row", &|n| Request::Insert(Insert::into("customers").set("id", n).set("name", "new").returning(["id"]))),
             ("an insert into it that updates on conflict", &|_| Request::Insert(Insert::into("customers").set("id", 1).set("name", "again").on_conflict_update(PRIMARY).update("name", excluded("name")))),
             ("an update of it by key", &|_| Request::Update(Update::table("customers").key([1]).set("name", "renamed"))),
-            ("an update of it by filter", &|_| Request::Update(Update::rows(Query::table("customers").filter(col("name").eq("customer 2"))).set("name", "customer 2"))),
+            ("an update of it by filter", &|_| Request::Update(Update::rows(Query::table("customers").whole().filter(col("name").eq("customer 2"))).set("name", "customer 2"))),
             ("a delete from it by key", &|n| Request::Delete(Delete::from("customers").key([n]))),
-            ("an update of another table's rows found through it", &|_| Request::Update(Update::rows(Query::table("orders").join(Query::table("customers").alias("c").key([col("orders.customer_id")]))).set("total", 1))),
-            ("an update of another table to a value of it", &|_| Request::Update(Update::table("orders").key([1]).set("total", scalar(Query::table("customers").select("n", count()))))),
-            ("a delete from another table that returns a value of it", &|n| Request::Delete(Delete::rows(Query::table("audit").key([n % 9 + 1])).returning_expr("n", scalar(Query::table("customers").select("n", count()))))),
+            ("an update of another table's rows found through it", &|_| Request::Update(Update::rows(Query::table("orders").whole().join(Query::table("customers").alias("c").key([col("orders.customer_id")]))).set("total", 1))),
+            ("an update of another table to a value of it", &|_| Request::Update(Update::table("orders").key([1]).set("total", scalar(Query::table("customers").whole().select("n", count()))))),
+            ("a delete from another table that returns a value of it", &|n| Request::Delete(Delete::rows(Query::table("audit").key([n % 9 + 1])).returning_expr("n", scalar(Query::table("customers").whole().select("n", count()))))),
             ("an insert of a row that points at it", &|n| Request::Insert(Insert::into("orders").set("id", n).set("customer_id", 1))),
             ("an update that points a row at it", &|_| Request::Update(Update::table("orders").key([2]).set("customer_id", 2))),
         ],
@@ -317,7 +317,7 @@ async fn without_the_right_to_read_a_table_no_statement_is_told_what_it_holds() 
     // row calls for reads nothing, and is not refused.
     owner.roles().create("filer", ROLE_PASSWORD).await?;
     owner.roles().grant("filer", Rights::ALL, "audit").await?;
-    let unread = |key: i64| Request::Delete(Delete::rows(Query::table("audit").key([key])).returning_expr("n", scalar(Query::table("customers").select("n", count()))));
+    let unread = |key: i64| Request::Delete(Delete::rows(Query::table("audit").key([key])).returning_expr("n", scalar(Query::table("customers").whole().select("n", count()))));
     owner.insert(Insert::into("audit").set("id", 5_000)).await?;
     send(&server, "filer", Way::Alone, unread(-1)).await?;
     assert_eq!(send(&server, "filer", Way::Alone, unread(5_000)).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
@@ -379,10 +379,10 @@ async fn without_the_right_to_update_no_statement_changes_a_row() -> DbResult<()
         &["audit"],
         &[
             ("an update by key", &|_| Request::Update(Update::table("audit").key([1]).set("what", "changed"))),
-            ("an update by filter", &|_| Request::Update(Update::rows(Query::table("audit").filter(col("what").eq("seen"))).set("times", col("times") + 1))),
+            ("an update by filter", &|_| Request::Update(Update::rows(Query::table("audit").whole().filter(col("what").eq("seen"))).set("times", col("times") + 1))),
             ("an update that changes no row", &|n| Request::Update(Update::table("audit").key([n]).set("what", "nobody"))),
             ("an update that returns the row", &|_| Request::Update(Update::table("audit").key([2]).set("what", "changed").returning(["what"]))),
-            ("an update of rows found through a join", &|_| Request::Update(Update::rows(Query::table("audit").join(Query::table("orders").key([col("audit.id")]))).set("what", "has an order"))),
+            ("an update of rows found through a join", &|_| Request::Update(Update::rows(Query::table("audit").whole().join(Query::table("orders").key([col("audit.id")]))).set("what", "has an order"))),
             ("an insert that updates on conflict", &|_| Request::Insert(Insert::into("audit").set("id", 1).on_conflict_update(PRIMARY).update("times", col("times") + 1))),
         ],
     )
@@ -403,7 +403,7 @@ async fn without_the_right_to_delete_no_statement_removes_a_row() -> DbResult<()
         &["audit"],
         &[
             ("a delete by key", &|_| Request::Delete(Delete::from("audit").key([1]))),
-            ("a delete by filter", &|_| Request::Delete(Delete::rows(Query::table("audit").filter(col("what").eq("nothing is called this"))))),
+            ("a delete by filter", &|_| Request::Delete(Delete::rows(Query::table("audit").whole().filter(col("what").eq("nothing is called this"))))),
             ("a delete that returns the row", &|_| Request::Delete(Delete::from("audit").key([2]).returning(["what"]))),
             ("a delete that removes no row", &|n| Request::Delete(Delete::from("audit").key([n]))),
         ],
@@ -475,7 +475,7 @@ async fn a_role_is_not_told_which_tables_exist_among_those_it_has_no_right_to() 
         }
     };
     for (there, absent) in [("orders", "nowhere")] {
-        assert_eq!(message(there, q(Query::table(there))).await, message(absent, q(Query::table(absent))).await);
+        assert_eq!(message(there, q(Query::table(there).whole())).await, message(absent, q(Query::table(absent).whole())).await);
         assert_eq!(message(there, Request::Insert(Insert::into(there).set("id", 1))).await, message(absent, Request::Insert(Insert::into(absent).set("id", 1))).await);
         assert_eq!(message(there, Request::Update(Update::table(there).key([1]).set("id", 1))).await, message(absent, Request::Update(Update::table(absent).key([1]).set("id", 1))).await);
         assert_eq!(message(there, Request::Delete(Delete::from(there).key([1]))).await, message(absent, Request::Delete(Delete::from(absent).key([1]))).await);
@@ -689,14 +689,14 @@ async fn a_role_does_what_it_was_granted_and_nothing_else() -> DbResult<()> {
     filer.insert(Insert::into("audit").set("id", 100).on_conflict_do_nothing()).await?;
     let taken = filer.insert(Insert::into("audit").set("id", 100)).await.expect_err("the key is taken");
     assert_eq!(taken.code, ErrorCode::UniqueViolation);
-    for refused in [filer.query(Query::table("audit")).await.err(), filer.update(Update::table("audit").key([100]).set("what", "x")).await.err(), filer.delete(Delete::from("audit").key([100])).await.err(), filer.query(Query::table("orders")).await.err(), filer.insert(Insert::into("orders").set("id", 100)).await.err()] {
+    for refused in [filer.query(Query::table("audit").whole()).await.err(), filer.update(Update::table("audit").key([100]).set("what", "x")).await.err(), filer.delete(Delete::from("audit").key([100])).await.err(), filer.query(Query::table("orders").whole()).await.err(), filer.insert(Insert::into("orders").set("id", 100)).await.err()] {
         assert_eq!(refused.map(|e| e.code), Some(ErrorCode::AccessDenied));
     }
     // One that may read everything reads tables made after the grant
     // too, and writes none.
     let reader = as_role("reader").await?;
     owner.create_table(TableDef::new("later").column(ColumnDef::new("id", Type::Int)).primary_key(["id"])).await?;
-    assert_eq!(reader.query(Query::table("later")).await?.len(), 0);
+    assert_eq!(reader.query(Query::table("later").whole()).await?.len(), 0);
     assert_eq!(reader.query(Query::table("audit").key([100])).await?.one()?.get::<String>("what")?, "filed");
     assert_eq!(reader.describe().await?.len(), TABLES.len() + 1);
     assert_eq!(reader.insert(Insert::into("later").set("id", 1)).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
@@ -704,7 +704,7 @@ async fn a_role_does_what_it_was_granted_and_nothing_else() -> DbResult<()> {
     // statement does: nothing of it commits.
     let tx = filer.begin().await?;
     tx.insert(Insert::into("audit").set("id", 101)).await?;
-    assert_eq!(tx.query(Query::table("audit")).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
+    assert_eq!(tx.query(Query::table("audit").whole()).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied));
     assert!(tx.commit().await.is_err());
     assert!(owner.get("audit", [101]).await?.is_none());
     Ok(())
@@ -722,7 +722,7 @@ async fn a_role_connects_with_its_own_password_from_a_client_of_any_version() ->
     for version in 2..=PROTOCOL_VERSION {
         let mut wire = Wire::greet(&server, "test/reader", ROLE_PASSWORD, version).await?;
         assert!(matches!(wire.call(q(Query::table("audit").key([1]))).await, Response::Rows { set, .. } if set.rows.len() == 1), "version {version}");
-        assert!(matches!(wire.call(q(Query::table("orders"))).await, Response::Error(e) if e.code == ErrorCode::AccessDenied), "version {version}");
+        assert!(matches!(wire.call(q(Query::table("orders").whole())).await, Response::Error(e) if e.code == ErrorCode::AccessDenied), "version {version}");
     }
     // Nobody else's password opens a role, the administrator's included:
     // a greeting that names a role gets what the role may do or nothing.
@@ -734,7 +734,7 @@ async fn a_role_connects_with_its_own_password_from_a_client_of_any_version() ->
     // A role whose password is the administrator's is still only a role.
     owner.roles().create("twin", ADMIN_PASSWORD).await?;
     let mut twin = Wire::greet(&server, "test/twin", ADMIN_PASSWORD, PROTOCOL_VERSION).await?;
-    assert!(matches!(twin.call(q(Query::table("audit"))).await, Response::Error(e) if e.code == ErrorCode::AccessDenied));
+    assert!(matches!(twin.call(q(Query::table("audit").whole())).await, Response::Error(e) if e.code == ErrorCode::AccessDenied));
     assert!(matches!(twin.call(Request::Admin(Admin::ListDatabases)).await, Response::Error(e) if e.code == ErrorCode::AccessDenied));
     // A changed password is the one that opens it from then on.
     owner.roles().set_password("reader", "another").await?;
@@ -742,7 +742,7 @@ async fn a_role_connects_with_its_own_password_from_a_client_of_any_version() ->
     Wire::greet(&server, "test/reader", "another", 2).await?;
     // The client names the role in its URL.
     let reader = Client::connect_url(&format!("database://test:another@127.0.0.1:{}?role=reader", server.port)).await?;
-    assert_eq!(reader.query(Query::table("audit")).await?.len(), 9);
+    assert_eq!(reader.query(Query::table("audit").whole()).await?.len(), 9);
     // Names are held to what a greeting can carry.
     for bad in ["", "Reader", "a/b", "a b", "a.b"] {
         assert_eq!(owner.roles().create(bad, ROLE_PASSWORD).await.err().map(|e| e.code), Some(ErrorCode::InvalidRequest), "{bad:?}");
@@ -791,7 +791,7 @@ async fn a_database_with_one_password_is_served_as_before() -> DbResult<()> {
     let (server, owner) = shop().await?;
     for version in 2..=PROTOCOL_VERSION {
         let mut wire = Wire::greet(&server, "test", PASSWORD, version).await?;
-        assert!(matches!(wire.call(q(Query::table("customers"))).await, Response::Rows { .. }));
+        assert!(matches!(wire.call(q(Query::table("customers").whole())).await, Response::Rows { .. }));
         assert!(matches!(wire.call(Request::Admin(Admin::Check)).await, Response::Text(_)));
         let mut admin = Wire::greet(&server, "test", ADMIN_PASSWORD, version).await?;
         assert!(matches!(admin.call(Request::Admin(Admin::ListDatabases)).await, Response::Names(_)));
@@ -892,7 +892,7 @@ async fn a_role_that_only_reads_holds_no_named_lock() -> DbResult<()> {
 // -------------------------------------------------------------- revoke
 
 async fn reads(wire: &mut Wire, table: &str) -> DbResult<Response> {
-    wire.ask(q(Query::table(table).limit(1))).await
+    wire.ask(q(Query::table(table).whole().limit(1))).await
 }
 
 // R-A4: once a revoke is answered, no statement that begins runs by the

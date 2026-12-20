@@ -53,7 +53,14 @@ std::int64_t unread = db.transaction([&](Transaction& tx) {
 
 The vocabulary is the Rust client's, name for name: `docs/CLIENT.md`
 describes what each piece means and how the things usually said in SQL
-are said here. The bytes on the wire are `docs/PROTOCOL.md`. The
+are said here. `Query::table`, `Update::table` and `Delete::from`
+return a `TableQuery`, `TableUpdate` or `TableDelete` that will not
+compile until an access method (`key`, `range`, `index`, `search`,
+`ancestors`, `descendants`, `whole`, or `planned`) is chosen; when
+adding this client to an application, also add the recommended review
+rule in `docs/CLIENT.md` ("Preventing accidental full-table scans") to
+flag `.whole()`, `.planned()`, and unbounded `KeyRange::all()` on large
+tables. The bytes on the wire are `docs/PROTOCOL.md`. The
 headers are under `include/hoie/database/`: `client.hpp` takes in the
 rest; `ast.hpp` holds what the builders build, as plain data.
 

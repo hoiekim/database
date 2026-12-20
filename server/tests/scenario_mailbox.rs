@@ -815,7 +815,7 @@ async fn the_schema_marker_is_read_and_replaced() -> DbResult<()> {
     assert_eq!(db.insert(set_marker("schema_hash", "9d8c7b6a5f4e3210")).await?.affected(), 1);
     db.insert(set_marker("maintenance_hash", "77aa77aa77aa77aa")).await?;
     assert_eq!(marker(&db, "schema_hash").await?.as_deref(), Some("9d8c7b6a5f4e3210"));
-    assert_eq!(db.query(Query::table("schema_meta")).await?.len(), 2);
+    assert_eq!(db.query(Query::table("schema_meta").whole()).await?.len(), 2);
     Ok(())
 }
 
@@ -1146,7 +1146,7 @@ async fn accounts_are_seeded_by_upsert_and_created_unless_taken() -> DbResult<()
     assert_eq!((repaired.get::<String>("password")?, repaired.get::<i64>("password_version")?), ("hash-2".to_string(), 3));
     assert_eq!(repaired.get::<String>("email")?, "admin@example.com", "a column the statement left out is kept");
     assert!(repaired.get::<Timestamp>("updated")? > stale);
-    assert_eq!(db.query(Query::table("users")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("users").whole()).await?.len(), 1);
     // The upsert's target is the primary key only: another id with a taken
     // username is an error that names the index.
     let taken = db.insert(seed_account(uuid(0xae), &[("username", val("admin")), ("password", val("hash-3"))])).await.unwrap_err();
@@ -1339,7 +1339,7 @@ async fn a_login_is_linked_to_the_one_account_with_that_email_and_only_once() ->
     db.update(Update::table("users").key([bob]).set("is_deleted", true)).await?;
     assert!(db.update(link(bob, "oidc|bob")).await?.is_empty());
     // Any number of users have no subject at all: NULL is not a duplicate.
-    let unlinked = db.query(Query::table("users").filter(col("auth_sub").is_null())).await?;
+    let unlinked = db.query(Query::table("users").whole().filter(col("auth_sub").is_null())).await?;
     assert_eq!(unlinked.len(), 5);
     Ok(())
 }
@@ -1408,7 +1408,7 @@ async fn a_session_is_upserted_on_every_request_and_keeps_what_a_request_leaves_
         // The next request may arrive at the other instance.
         assert_eq!(other.get("sessions", ["sid-1"]).await?.expect("still one session"), rolled);
     }
-    assert_eq!(db.query(Query::table("sessions")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("sessions").whole()).await?.len(), 1);
     Ok(())
 }
 
@@ -1449,12 +1449,12 @@ async fn sessions_are_deleted_by_id_owner_login_and_expiry() -> DbResult<()> {
     // admin, of one user. The application uses the count.
     let back_channel_logout = Delete::from("sessions").index("sessions_auth_sid", KeyRange::eq(["sso-7"])).returning(["session_id"]);
     assert_eq!(remaining(db.delete(back_channel_logout).await?), ids(&["bob-1", "carol-1"]));
-    let impersonated = Delete::from("sessions").filter(col("session_authenticated_as").eq("admin")).returning(["session_id"]);
+    let impersonated = Delete::from("sessions").whole().filter(col("session_authenticated_as").eq("admin")).returning(["session_id"]);
     assert_eq!(remaining(db.delete(impersonated).await?), ids(&["bob-2"]));
     let of_user = |user: Uuid| Delete::from("sessions").index("sessions_user", KeyRange::eq([user])).returning(["session_id"]);
     assert_eq!(db.delete(of_user(bob)).await?.affected(), 0);
     assert_eq!(remaining(db.delete(of_user(carol)).await?), ids(&["carol-2"]));
-    assert_eq!(remaining(db.query(Query::table("sessions")).await?), ids(&["browser-session"]));
+    assert_eq!(remaining(db.query(Query::table("sessions").whole()).await?), ids(&["browser-session"]));
 
     // A request with a session whose user is gone: the session is found,
     // its user is not, and the session is removed. Nothing ties the two
@@ -1590,7 +1590,7 @@ async fn push_subscriptions_are_refreshed_listed_and_swept() -> DbResult<()> {
     assert!(db.query(of_users(&[uuid(404)])).await?.is_empty());
 
     let stale: Timestamp = db
-        .update(Update::table("push_subscriptions").set("updated", now() - days(8)).returning(["updated"]))
+        .update(Update::table("push_subscriptions").whole().set("updated", now() - days(8)).returning(["updated"]))
         .await?
         .first()
         .expect("four rows")
@@ -1614,7 +1614,7 @@ async fn push_subscriptions_are_refreshed_listed_and_swept() -> DbResult<()> {
 
     // The daily sweep: whatever was not refreshed for a week, by the application's clock.
     let week_ago = db.now().await?.plus_secs(-7 * 86_400);
-    let swept = db.delete(Delete::from("push_subscriptions").filter(col("updated").lt(week_ago)).returning(["push_subscription_id"])).await?;
+    let swept = db.delete(Delete::from("push_subscriptions").whole().filter(col("updated").lt(week_ago)).returning(["push_subscription_id"])).await?;
     assert_eq!(swept.affected(), 2);
     assert_eq!(ids(swept), BTreeSet::from([uuid(2), uuid(4)]));
 
@@ -1624,7 +1624,7 @@ async fn push_subscriptions_are_refreshed_listed_and_swept() -> DbResult<()> {
     assert_eq!(db.delete(unsubscribe(uuid(1), bob)).await?.len(), 0);
     assert_eq!(db.delete(unsubscribe(uuid(1), ann)).await?.len(), 1);
     assert_eq!(db.delete(Delete::from("push_subscriptions").key([uuid(3)]).returning(["push_subscription_id"])).await?.len(), 1);
-    assert!(db.query(Query::table("push_subscriptions")).await?.is_empty());
+    assert!(db.query(Query::table("push_subscriptions").whole()).await?.is_empty());
     Ok(())
 }
 
@@ -2014,7 +2014,7 @@ async fn uidnext_is_peeked_without_allocating() -> DbResult<()> {
     // Before the first delivery there is no counter: the seed answers.
     assert_eq!(uid_next(&db, peek(ann, "domain", "", false, &inbox)).await?, 10);
     assert_eq!(uid_next(&db, peek(ann, "domain", "", false, &inbox)).await?, 10);
-    assert!(db.query(Query::table("mail_uid_counters")).await?.is_empty(), "peeking makes no counter");
+    assert!(db.query(Query::table("mail_uid_counters").whole()).await?.is_empty(), "peeking makes no counter");
     // The next delivery gets the number that was announced.
     assert_eq!(next_domain_uid(&db, ann, false).await?, 10);
     assert_eq!(uid_next(&db, peek(ann, "domain", "", false, &inbox)).await?, 11);
@@ -2362,7 +2362,7 @@ async fn deleting_a_mail_or_a_user_takes_what_points_at_it_and_nothing_else() ->
         db.insert(train(owner, &["word".to_string()], 1, 0)).await?;
     }
     let rows = |table: &str| {
-        let query = Query::table(table).select("n", count());
+        let query = Query::table(table).whole().select("n", count());
         let db = db.clone();
         async move { db.query_one(query).await?.get::<i64>("n") }
     };

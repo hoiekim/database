@@ -38,7 +38,7 @@ private func numbers() -> TableDef {
 }
 
 private func ids(_ db: Db, _ table: String = "t") throws -> [Value] {
-    return try db.query(Query.table(table).orderBy(col("id"))).column("id")
+    return try db.query(Query.table(table).planned().orderBy(col("id"))).column("id")
 }
 
 private func events() -> TableDef {
@@ -248,7 +248,7 @@ final class PreparedTests: IntegrationCase {
         for (name, age) in [("ann", 30), ("bob", 40), ("cy", 50)] {
             XCTAssertEqual(try db.execute(add, [name, age]).column(at: 0), [.text(name)])
         }
-        let byName = Prepared(Query.table("users").filter(col("name").eq(param(0))).columns(["age"]))
+        let byName = Prepared(Query.table("users").planned().filter(col("name").eq(param(0))).columns(["age"]))
         XCTAssertEqual(try db.execute(byName, ["bob"]).column(at: 0), [.int(40)])
         XCTAssertEqual(try db.execute(byName, ["cy"]).column(at: 0), [.int(50)])
         XCTAssertEqual(try db.execute(byName, ["nobody"]).count, 0)
@@ -270,11 +270,11 @@ final class PreparedTests: IntegrationCase {
         let results = try db.batch(Batch().addPrepared(add, ["eve", 70]).addPrepared(byName, ["eve"]))
         XCTAssertEqual(results.count, 2)
         XCTAssertEqual(results[1].column(at: 0), [.int(70)])
-        let update = Prepared(Update.table("users").filter(col("name").eq(param(0))).set("age", col("age").add(param(1))))
+        let update = Prepared(Update.table("users").planned().filter(col("name").eq(param(0))).set("age", col("age").add(param(1))))
         XCTAssertEqual(try db.execute(update, ["ann", 1]).affected, 1)
-        let delete = Prepared(Delete.from("users").filter(col("age").ge(param(0))))
+        let delete = Prepared(Delete.from("users").planned().filter(col("age").ge(param(0))))
         XCTAssertEqual(try db.execute(delete, [60]).affected, 2)
-        XCTAssertEqual(try db.query(Query.table("users").orderBy(col("name")).columns(["age"])).column(at: 0), [.int(31), .int(40), .int(50)])
+        XCTAssertEqual(try db.query(Query.table("users").planned().orderBy(col("name")).columns(["age"])).column(at: 0), [.int(31), .int(40), .int(50)])
     }
 
     /// A connection keeps 256 statements: the one used longest ago makes
@@ -323,11 +323,11 @@ final class BeginWithTests: IntegrationCase {
             }
         }
         try db.transaction { tx in
-            _ = try tx.query(Query.table("t"))
+            _ = try tx.query(Query.table("t").planned())
             try write(1)
         }
         try alone.transaction { tx in
-            _ = try tx.query(Query.table("t"))
+            _ = try tx.query(Query.table("t").planned())
             XCTAssertThrowsError(try write(2)) { error in
                 XCTAssertEqual((error as? DbError)?.code, .lockTimeout, "\(error)")
             }
@@ -348,10 +348,10 @@ final class BeginWithTests: IntegrationCase {
     func testAFirstStatementThatFailsLeavesATransactionToEnd() throws {
         try db.createTable(numbers())
         XCTAssertThrowsError(try db.exclusive { tx in
-            _ = try tx.query(Query.table("nowhere"))
+            _ = try tx.query(Query.table("nowhere").planned())
         })
         XCTAssertThrowsError(try db.read { tx in
-            _ = try tx.query(Query.table("nowhere"))
+            _ = try tx.query(Query.table("nowhere").planned())
         })
         try db.exclusive { tx in
             _ = try tx.insert(Insert.into("t").set("id", 1))
@@ -367,11 +367,11 @@ final class BatchTests: IntegrationCase {
             .expect(1)
             .add(Update.table("accounts").key([2]).set("balance", col("balance").add(amount)))
             .expect(1)
-            .add(Query.table("accounts").orderBy(col("id")).columns(["balance"]))
+            .add(Query.table("accounts").planned().orderBy(col("id")).columns(["balance"]))
     }
 
     private func balances() throws -> [Value] {
-        return try db.query(Query.table("accounts").orderBy(col("id")).columns(["balance"])).column(at: 0)
+        return try db.query(Query.table("accounts").planned().orderBy(col("id")).columns(["balance"])).column(at: 0)
     }
 
     func testABatchTakesEffectWholeOrNotAtAll() throws {
@@ -391,7 +391,7 @@ final class BatchTests: IntegrationCase {
         XCTAssertEqual(try balances(), [.int(70), .int(30)])
         XCTAssertEqual(try db.batch(Batch()), [])
         // Queries alone read one moment.
-        let read = try db.batch(Batch().add(Query.table("accounts")).add(Query.table("accounts").key([1])))
+        let read = try db.batch(Batch().add(Query.table("accounts").planned()).add(Query.table("accounts").key([1])))
         XCTAssertEqual(read.map { $0.count }, [2, 1])
     }
 }
@@ -421,7 +421,7 @@ final class ExplainTests: IntegrationCase {
         XCTAssertEqual(try db.explainPrepared(byKey, [99]).rowsReturned, 0)
         // Explaining returns no rows, and runs in a transaction too.
         try db.read { tx in
-            XCTAssertEqual(try tx.explain(Query.table("users")).rowsReturned, 10)
+            XCTAssertEqual(try tx.explain(Query.table("users").planned()).rowsReturned, 10)
         }
         // The whole table, in key order, whatever the filter.
         XCTAssertEqual(try db.query(Query.table("users").whole().filter(col("name").ge("n7")).columns(["name"])).column(at: 0), [.text("n7"), .text("n8"), .text("n9")])
@@ -450,21 +450,21 @@ final class RolesByTheClientTests: IntegrationCase {
         defer {
             reader.close()
         }
-        XCTAssertEqual(try reader.query(Query.table("users").columns(["name"])).column(at: 0), [.text("ann")])
-        let refused = code(.accessDenied) { try reader.query(Query.table("orders")) }
+        XCTAssertEqual(try reader.query(Query.table("users").planned().columns(["name"])).column(at: 0), [.text("ann")])
+        let refused = code(.accessDenied) { try reader.query(Query.table("orders").planned()) }
         XCTAssertTrue(refused?.message.contains("role \"reader\"") ?? false, "\(String(describing: refused))")
         // A role administers nothing.
         XCTAssertThrowsError(try reader.roles.list())
 
         // A revoke binds the next statement.
         try roles.revoke("reader", .read, on: "users")
-        code(.accessDenied) { try reader.query(Query.table("users")) }
+        code(.accessDenied) { try reader.query(Query.table("users").planned()) }
         try roles.revokeEverywhere("reader", .insert)
         listed = try roles.list()
         XCTAssertTrue(listed.contains(RoleRights(role: "reader", table: nil, rights: .none)), "\(listed)")
         XCTAssertFalse(listed.contains { $0.role == "reader" && !$0.rights.isEmpty }, "\(listed)")
         try roles.grant("reader", Rights.read | Rights.update, on: "users")
-        _ = try reader.update(Update.table("users").filter(col("name").eq("ann")).set("age", 7))
+        _ = try reader.update(Update.table("users").planned().filter(col("name").eq("ann")).set("age", 7))
 
         // Its password is its own, and changed.
         try roles.setPassword("reader", password: "new-password")
@@ -1314,7 +1314,7 @@ final class TlsTests: OwnServerCase {
             }
             _ = try db.insert(insert)
         }
-        let rows = try db.query(Query.table("big"))
+        let rows = try db.query(Query.table("big").planned())
         XCTAssertEqual(rows.count, 48)
         for row in rows {
             XCTAssertEqual(row["body"].stringValue, "\(row["id"].intValue ?? -1):\(body)")

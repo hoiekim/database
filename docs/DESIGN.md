@@ -760,8 +760,8 @@ keys; a delete then visits the tables that point at the deleted rows.
 
 A query that names its way in (`key`, `range`, `index`, a walk, a
 search, `whole`) is run as written and never second-guessed. A query
-that names none, which is what `Query::table` gives until it is
-narrowed, has its way in chosen when it runs. The same holds for the
+marked `.planned()` names no way in on the wire, and has its way in
+chosen when it runs. The same holds for the
 query inside a join, a subquery, an `Insert::from_query`, an `Update`
 and a `Delete`: each is a query, and each is looked at on its own.
 
@@ -887,7 +887,7 @@ order, and the read stops when the page is full: the untuned "newest
 **Joins and subqueries are in scope, each as a query of its own.** The
 inner side of a join runs once per row so far, with that row as its
 enclosing scope, and a column of the outer row is a value for it: so
-`join(Query::table("users").filter(col("users.id").eq(col("s.user_id"))))`
+`join(Query::table("users").planned().filter(col("users.id").eq(col("s.user_id"))))`
 is a lookup by primary key per row, chosen each time it runs. Nothing
 is reordered, no join is turned into another kind, and the outer side
 is not chosen by what the inner side could do. Choosing per row costs a
@@ -1047,7 +1047,7 @@ IndexDef::new("mails_accounts")
 ```
 
 It holds one entry per group: what
-`Query::table(t).filter(f).each(..).group_by(keys)` would count, kept
+`Query::table(t).whole().filter(f).each(..).group_by(keys)` would count, kept
 by every write in the same transaction as the rows. A query reads it
 by naming it, as it names any index, and gets one row per group in key
 order, with the keys and the totals as its columns; filter, sort,

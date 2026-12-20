@@ -57,7 +57,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
 
     private static async Task<long> BalanceAsync(Db db, long id) => (await db.GetAsync("accounts", [id]))!.Get<long>("balance");
 
-    private static async Task<long> TotalAsync(Db db) => (await db.QueryOneAsync(Query.Table("accounts").Select("total", Sum(Col("balance"))))).Get<long>("total");
+    private static async Task<long> TotalAsync(Db db) => (await db.QueryOneAsync(Query.Table("accounts").Planned().Select("total", Sum(Col("balance"))))).Get<long>("total");
 
     /// <summary>A number from the server's counters: the <paramref name="nth"/> on the line that starts with <paramref name="label"/>.</summary>
     private static async Task<long> StatAsync(DbClient db, string label, int nth)
@@ -159,7 +159,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
             // is asked, and kept by no connection: no size is too large.
             return;
         }
-        var huge = new Prepared(Query.Table("accounts").Filter(Col("id").InList(Enumerable.Range(0, 200_000).Select(i => (object?)(long)i).ToArray())));
+        var huge = new Prepared(Query.Table("accounts").Planned().Filter(Col("id").InList(Enumerable.Range(0, 200_000).Select(i => (object?)(long)i).ToArray())));
         await CodeAsync(ErrorCode.InvalidRequest, () => db.ExecuteAsync(huge, []));
         Assert.Single(await db.ExecuteAsync(byId, [1]));
         await CodeAsync(ErrorCode.InvalidRequest, () => db.ExecuteAsync(huge, []));
@@ -199,7 +199,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         await t.ExecuteAsync(add, [3, 1]);
         await t.CommitAsync();
         Assert.Equal((99L, 1101L), (await BalanceAsync(db, 2), await BalanceAsync(db, 3)));
-        Assert.Equal(told, (await db.QueryOneAsync(Query.Table("ledger").Filter(Col("from_id").Eq(2)))).Get<long>("id"));
+        Assert.Equal(told, (await db.QueryOneAsync(Query.Table("ledger").Planned().Filter(Col("from_id").Eq(2)))).Get<long>("id"));
 
         // And one that read what the other changed conflicts, as ever.
         t = await db.BeginOptimisticAsync();
@@ -279,7 +279,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         var check = await CodeAsync(ErrorCode.CheckViolation, () => db.BatchAsync(new Batch().Add(Update.Table("accounts").Key([2]).Set("balance", 1)).Add(Update.Table("accounts").Key([0]).Set("balance", Col("balance").Sub(1000)))));
         Assert.Equal("not_negative", check.Constraint);
         Assert.Equal((70L, 100L), (await BalanceAsync(db, 0), await BalanceAsync(db, 2)));
-        Assert.Single(await db.QueryAsync(Query.Table("ledger")));
+        Assert.Single(await db.QueryAsync(Query.Table("ledger").Planned()));
 
         // Statements see what those before them did; results come in order.
         answers = await db.BatchAsync(
@@ -324,12 +324,12 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
             }
             await db.InsertAsync(insert);
         }
-        IReadOnlyList<Rows> answers = await db.BatchAsync(new Batch().Add(Query.Table("notes")).Add(Query.Table("notes").Select("n", Count())).Expect(1).Add(Query.Table("notes").Reverse().Limit(60)));
+        IReadOnlyList<Rows> answers = await db.BatchAsync(new Batch().Add(Query.Table("notes").Planned()).Add(Query.Table("notes").Planned().Select("n", Count())).Expect(1).Add(Query.Table("notes").Planned().Reverse().Limit(60)));
         Assert.Equal((100, 60), (answers[0].Count, answers[2].Count));
         Assert.Equal(100L, answers[1].One()["n"]);
         Assert.Equal(99L, answers[2].First()["id"]);
         Assert.All(answers[0], row => Assert.Equal(100_000, row.Get<string>("body").Length));
-        answers = await db.BatchAsync(new Batch().Add(Query.Table("notes")).Add(Delete.From("notes").Key([0])).Add(Query.Table("notes")));
+        answers = await db.BatchAsync(new Batch().Add(Query.Table("notes").Planned()).Add(Delete.From("notes").Key([0])).Add(Query.Table("notes").Planned()));
         Assert.Equal((100, 1, 99), (answers[0].Count, answers[1].Affected, answers[2].Count));
     }
 
@@ -413,7 +413,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
             {
                 await CodeAsync(ErrorCode.LockTimeout, () => tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", 1)));
                 await CodeAsync(ErrorCode.TransactionAborted, () => tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", 2)));
-                await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts")));
+                await CodeAsync(ErrorCode.TransactionAborted, () => tx.QueryAsync(Query.Table("accounts").Planned()));
             }));
             await holder.RollbackAsync();
             Assert.Equal(100L, await BalanceAsync(db, 1));
@@ -429,7 +429,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         // The first statement is refused before the transaction could begin:
         // here one too large for a connection to keep. The statements after
         // it find a transaction that can only be ended.
-        var tooLarge = new Prepared(Query.Table("accounts").Filter(Col("id").Ne(Val(new string('x', 70_000)))));
+        var tooLarge = new Prepared(Query.Table("accounts").Planned().Filter(Col("id").Ne(Val(new string('x', 70_000)))));
         // In the application's process no statement is too large to keep.
         foreach (bool exclusive in Server.Embedded ? [] : new[] { true, false })
         {
@@ -455,7 +455,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         {
             var outcome = await Record.ExceptionAsync(() => db.ExclusiveAsync(async tx =>
             {
-                await CodeAsync(ErrorCode.InvalidRequest, () => tx.QueryAsync(Query.Table("accounts").Filter(deep)));
+                await CodeAsync(ErrorCode.InvalidRequest, () => tx.QueryAsync(Query.Table("accounts").Planned().Filter(deep)));
                 await tx.UpdateAsync(Update.Table("accounts").Key([1]).Set("balance", Col("balance").Add(10)));
                 Assert.Equal(13L, await BalanceAsync(tx, 1));
                 if (!commit)
@@ -584,11 +584,11 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         Explained whole = await db.ExplainAsync(Query.Table("accounts").Whole().Filter(Col("id").Eq(1)));
         Assert.Equal((0L, 3L, 1L), (whole.IndexEntries, whole.RowsRead, whole.RowsReturned));
         Assert.Equal("\"accounts\" by the whole table", whole.Way);
-        Explained chosen = await db.ExplainAsync(Query.Table("accounts").Filter(Col("id").Eq(1)));
+        Explained chosen = await db.ExplainAsync(Query.Table("accounts").Planned().Filter(Col("id").Eq(1)));
         Assert.Equal((1L, 1L), (chosen.RowsRead, chosen.RowsReturned));
         Assert.Equal("\"accounts\" by its primary key, chosen", chosen.Way);
         // The rows themselves are the same either way.
-        Assert.Equal((await db.QueryAsync(Query.Table("accounts").Filter(Col("id").Eq(1)))).Column("id"), (await db.QueryAsync(Query.Table("accounts").Whole().Filter(Col("id").Eq(1)))).Column("id"));
+        Assert.Equal((await db.QueryAsync(Query.Table("accounts").Planned().Filter(Col("id").Eq(1)))).Column("id"), (await db.QueryAsync(Query.Table("accounts").Whole().Filter(Col("id").Eq(1)))).Column("id"));
         Assert.Equal(3, (await db.QueryAsync(Query.Table("accounts").Whole())).Count);
 
         // A prepared statement, explained with its values, and inside a transaction.
@@ -602,7 +602,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         Assert.Equal((3L, 3L), (inside.RowsRead, inside.RowsReturned));
         // Only a query is explained.
         await CodeAsync(ErrorCode.InvalidRequest, () => db.ExplainPreparedAsync(new Prepared(Delete.From("accounts").Key([Param(0)])), [1]));
-        Assert.Equal(3, (await db.QueryAsync(Query.Table("accounts"))).Count);
+        Assert.Equal(3, (await db.QueryAsync(Query.Table("accounts").Planned())).Count);
     }
 
     // --------------------------------------------------------------- roles
@@ -647,7 +647,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
         await CodeAsync(ErrorCode.NotFound, () => db.Roles.DropAsync("clerk"));
         await db.Roles.DropIfExistsAsync("clerk");
         Assert.Empty(await db.Roles.ListAsync());
-        await CodeAsync(ErrorCode.AccessDenied, () => clerk.QueryAsync(Query.Table("accounts")));
+        await CodeAsync(ErrorCode.AccessDenied, () => clerk.QueryAsync(Query.Table("accounts").Planned()));
     }
 
     // --------------------------------------------------------- unix socket
@@ -676,7 +676,7 @@ public sealed class RequestsTests : IClassFixture<ServerFixture>
             {
                 await db.InsertAsync(Insert.Into("notes").Set("id", id).Set("body", new string('y', 1_000_000)));
             }
-            Assert.Equal(12, (await db.QueryAsync(Query.Table("notes"))).Count);
+            Assert.Equal(12, (await db.QueryAsync(Query.Table("notes").Planned())).Count);
             await using (LockGuard guard = await db.LockAsync("job"))
             {
                 Assert.Null(await db.TryLockAsync("job"));
