@@ -22,7 +22,7 @@ Client db = await here.DatabaseAsync("shop");                     // a Client of
 await db.CreateTableIfNotExistsAsync(
     new TableDef("items").Column(new ColumnDef("id", ColumnType.Int)).Column(new ColumnDef("name", ColumnType.Text)).PrimaryKey(["id"]));
 await db.InsertAsync(Insert.Into("items").Set("id", 1).Set("name", "nut"));
-Rows items = await db.QueryAsync(Query.Table("items"));
+Rows items = await db.QueryAsync(Query.Table("items").Whole());
 ```
 
 The package adds `Embedded`, `Settings` and `DirectorySettings` to what `Hoie.Database.Client`

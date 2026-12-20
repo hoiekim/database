@@ -391,7 +391,7 @@ public sealed class PoolTests
         DbClient db = Over(opened, request => fail
             ? Answering("response.error.Unmet")
             : Task.FromResult(Answer("response.rows.affected").Concat(Answer("response.rows.one")).Concat(Answer("response.rows.empty")).ToArray()));
-        var batch = new Batch().Add(Update.Table("t").Key([1]).Set("a", 1)).Expect(1).Add(Query.Table("t")).Add(Query.Table("t").Key([2]));
+        var batch = new Batch().Add(Update.Table("t").Key([1]).Set("a", 1)).Expect(1).Add(Query.Table("t").Planned()).Add(Query.Table("t").Key([2]));
         IReadOnlyList<Rows> answers = await db.BatchAsync(batch);
         Assert.Equal([0, 1, 0], answers.Select(a => a.Count));
         Assert.Equal(1UL, Assert.IsType<Request.Batch>(opened.Single().Requests.Single()).Items[0].Expect);
@@ -415,7 +415,7 @@ public sealed class PoolTests
     {
         var opened = new List<Scripted>();
         DbClient db = Over(opened, request => Answering(request is Request.Commit or Request.Rollback ? "response.ok" : "response.rows.one"), config => config with { LockWait = TimeSpan.FromSeconds(2) });
-        Query q = Query.Table("t");
+        Query q = Query.Table("t").Planned();
         await db.TransactionAsync(async tx => { await tx.QueryAsync(q); await tx.QueryAsync(q); });
         await db.ExclusiveAsync(tx => tx.QueryAsync(q));
         await db.ReadAsync(tx => tx.QueryAsync(q));
@@ -455,15 +455,15 @@ public sealed class PoolTests
         }
         await db.ExclusiveAsync(async tx =>
         {
-            await Check.CodeAsync(ErrorCode.InvalidRequest, () => tx.QueryAsync(Query.Table("t").Filter(deep)));
-            await tx.QueryAsync(Query.Table("t"));
+            await Check.CodeAsync(ErrorCode.InvalidRequest, () => tx.QueryAsync(Query.Table("t").Planned().Filter(deep)));
+            await tx.QueryAsync(Query.Table("t").Planned());
         });
         Assert.Equal(["BeginWith", "Commit"], opened.Single().Asked);
 
         await db.ExclusiveAsync(async tx =>
         {
             await Check.CodeAsync(ErrorCode.UniqueViolation, () => tx.InsertAsync(Insert.Into("t").Set("a", 1)));
-            await tx.QueryAsync(Query.Table("t"));
+            await tx.QueryAsync(Query.Table("t").Planned());
         });
         Assert.Equal(["BeginWith", "Commit", "BeginWith", "Query", "Commit"], opened.Single().Asked);
     }
@@ -498,7 +498,7 @@ public sealed class PoolTests
     [Fact]
     public async Task ATransactionRunsAgainAfterAConflictAndOnlyThen()
     {
-        Query q = Query.Table("t");
+        Query q = Query.Table("t").Planned();
         const string Conflict = "response.error.Conflict", Ok = "response.ok";
 
         // A conflict at the commit: run again, beside the others.
@@ -553,7 +553,7 @@ public sealed class PoolTests
     [Fact]
     public async Task ARunAsTheOnlyWriterRefusedForSeveralShardsGoesBackToRunsBesideTheOthers()
     {
-        Query q = Query.Table("t");
+        Query q = Query.Table("t").Planned();
         const string Conflict = "response.error.Conflict", Ok = "response.ok";
 
         // Sent straight to the lock and refused there: beside the others
@@ -622,7 +622,7 @@ public sealed class PoolTests
     [Fact]
     public async Task HowManyRunsBesideTheOthersIsTheClientsToSay()
     {
-        Query q = Query.Table("t");
+        Query q = Query.Table("t").Planned();
         foreach ((int runs, TxnKind[] kinds) in new[]
         {
             (0, new[] { TxnKind.Exclusive }),
@@ -652,7 +652,7 @@ public sealed class PoolTests
             Request.Commit or Request.Rollback => Answering("response.ok"),
             _ => Answering("response.rows.one"),
         });
-        Query q = Query.Table("t");
+        Query q = Query.Table("t").Planned();
         var expected = new List<TxnKind>();
         // While first runs have mostly committed, two runs beside the others.
         for (int n = 0; n < 3; n++)

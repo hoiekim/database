@@ -115,8 +115,8 @@ async fn a_summary_index_is_read_by_its_groups_and_says_so() -> DbResult<()> {
     let rows = |rows: Rows| rows.iter().map(|r| r.values().to_vec()).collect::<Vec<_>>();
     assert_eq!(rows(db.query(all.clone()).await?), rows(db.query(grouped.clone()).await?));
     // Kept as rows change, in the transaction that changes them.
-    db.delete(Delete::from("notes").filter(col("owner").eq(0).and(col("day").ge(40)))).await?;
-    db.update(Update::table("notes").set("owner", 1).filter(col("id").eq(20))).await?;
+    db.delete(Delete::from("notes").planned().filter(col("owner").eq(0).and(col("day").ge(40)))).await?;
+    db.update(Update::table("notes").planned().set("owner", 1).filter(col("id").eq(20))).await?;
     assert_eq!(rows(db.query(all.clone()).await?), rows(db.query(grouped).await?));
     let one = db.query(Query::table("notes").index("notes_days", KeyRange::eq([0])).columns(["notes", "last"])).await?;
     assert_eq!(rows(one), [vec![Value::Int(39), Value::Int(39)]]);
@@ -142,7 +142,7 @@ async fn a_query_says_what_its_way_in_made_the_server_read() -> DbResult<()> {
     // row for each. The same again where no way in is named and the
     // server reads that range of its own accord.
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([3, 10]))).await?), (1, 1, 1));
-    assert_eq!(read(db.explain(Query::table("notes").filter(col("owner").eq(3).and(col("day").eq(10)))).await?), (1, 1, 1));
+    assert_eq!(read(db.explain(Query::table("notes").planned().filter(col("owner").eq(3).and(col("day").eq(10)))).await?), (1, 1, 1));
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([3]))).await?), (50, 50, 50));
     // A range wider than what the filter keeps shows as the difference.
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([3])).filter(col("day").ge(45))).await?), (50, 50, 5));
@@ -151,13 +151,13 @@ async fn a_query_says_what_its_way_in_made_the_server_read() -> DbResult<()> {
     // one is: the whole range is read to be sorted.
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([3])).limit(10)).await?), (10, 10, 10));
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([3])).order_by(col("body")).limit(10)).await?), (50, 50, 10));
-    assert_eq!(read(db.explain(Query::table("notes").limit(3)).await?), (0, 3, 3));
+    assert_eq!(read(db.explain(Query::table("notes").planned().limit(3)).await?), (0, 3, 3));
 
     // A join reads a row of the other table for each row so far; a
     // subquery in a filter likewise.
     let joined = Query::table("notes").alias("n").index("notes_owner_day", KeyRange::eq([3])).join(Query::table("owners").alias("o").key([col("n.owner")])).select("name", col("o.name"));
     assert_eq!(read(db.explain(joined).await?), (50, 100, 50));
-    let with_subquery = Query::table("owners").filter(exists(Query::table("notes").index("notes_owner_day", KeyRange::eq([col("owners.id"), val(0)]))));
+    let with_subquery = Query::table("owners").planned().filter(exists(Query::table("notes").index("notes_owner_day", KeyRange::eq([col("owners.id"), val(0)]))));
     assert_eq!(read(db.explain(with_subquery).await?), (20, 40, 20));
 
     // An aggregate returns one row for all it read.
@@ -167,7 +167,7 @@ async fn a_query_says_what_its_way_in_made_the_server_read() -> DbResult<()> {
     assert_eq!(read(db.explain(Query::table("notes").search("notes_search", [0], "common")).await?), (40, 40, 40));
 
     // It says how long it took, and it took some time.
-    let slow = db.explain(Query::table("notes").filter(col("body").like("%rare%"))).await?;
+    let slow = db.explain(Query::table("notes").planned().filter(col("body").like("%rare%"))).await?;
     assert_eq!(read(slow.clone()), (0, 1_000, 10));
     assert!(slow.took > Duration::ZERO && slow.took < Duration::from_secs(10), "{:?}", slow.took);
     Ok(())
@@ -190,24 +190,24 @@ async fn a_query_says_which_way_in_it_took_and_who_chose_it() -> DbResult<()> {
     // Where it names none, what the server chose, marked so: a range of
     // an index or of the primary key, a tree in its own order for a
     // sorted page, or the whole table when nothing fits.
-    assert_eq!(way(Query::table("notes").filter(col("owner").eq(3))).await?, r#""notes" by index "notes_owner_day", chosen"#);
-    assert_eq!(way(Query::table("notes").filter(col("id").lt(9))).await?, r#""notes" by its primary key, chosen"#);
-    assert_eq!(way(Query::table("notes").filter(col("owner").eq(3)).order_by(col("day")).limit(5)).await?, r#""notes" by index "notes_owner_day", in its order, chosen"#);
-    assert_eq!(way(Query::table("notes").filter(col("body").like("%rare%"))).await?, r#""notes" by the whole table, chosen"#);
-    assert_eq!(way(Query::table("notes")).await?, r#""notes" by the whole table, chosen"#);
+    assert_eq!(way(Query::table("notes").planned().filter(col("owner").eq(3))).await?, r#""notes" by index "notes_owner_day", chosen"#);
+    assert_eq!(way(Query::table("notes").planned().filter(col("id").lt(9))).await?, r#""notes" by its primary key, chosen"#);
+    assert_eq!(way(Query::table("notes").planned().filter(col("owner").eq(3)).order_by(col("day")).limit(5)).await?, r#""notes" by index "notes_owner_day", in its order, chosen"#);
+    assert_eq!(way(Query::table("notes").planned().filter(col("body").like("%rare%"))).await?, r#""notes" by the whole table, chosen"#);
+    assert_eq!(way(Query::table("notes").planned()).await?, r#""notes" by the whole table, chosen"#);
     // A join and a subquery each have a way in of their own: the
     // query's first, then each that was chosen.
-    let joined = Query::table("notes").alias("n").index("notes_owner_day", KeyRange::eq([3])).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner"))));
+    let joined = Query::table("notes").alias("n").index("notes_owner_day", KeyRange::eq([3])).join(Query::table("owners").alias("o").planned().filter(col("o.id").eq(col("n.owner"))));
     let explained = db.explain(joined).await?;
     assert_eq!(explained.way, r#""notes" by index "notes_owner_day"; "owners" by its primary key, chosen"#);
     assert_eq!(read(explained), (50, 100, 50));
-    let with_notes = Query::table("owners").filter(exists(Query::table("notes").filter(col("notes.owner").eq(col("owners.id")).and(col("notes.day").eq(0)))));
+    let with_notes = Query::table("owners").planned().filter(exists(Query::table("notes").planned().filter(col("notes.owner").eq(col("owners.id")).and(col("notes.day").eq(0)))));
     assert_eq!(way(with_notes).await?, r#""owners" by the whole table, chosen; "notes" by index "notes_owner_day", chosen"#);
-    assert_eq!(way(Query::row().select("n", scalar(Query::table("notes").filter(col("id").eq(1)).columns(["day"])))).await?, r#""notes" by its primary key, chosen"#);
+    assert_eq!(way(Query::row().select("n", scalar(Query::table("notes").planned().filter(col("id").eq(1)).columns(["day"])))).await?, r#""notes" by its primary key, chosen"#);
     assert_eq!(way(Query::row().select("at", now())).await?, "");
     // A prepared query is chosen for each time it runs, by the values
     // it is run with: a NULL owner is no range at all.
-    let by_owner = Prepared::new(Query::table("notes").filter(col("owner").eq(param(0))));
+    let by_owner = Prepared::new(Query::table("notes").planned().filter(col("owner").eq(param(0))));
     let explained = db.explain_prepared(&by_owner, [4]).await?;
     assert_eq!((explained.way.as_str(), explained.rows_read), (r#""notes" by index "notes_owner_day", chosen"#, 50));
     let explained = db.explain_prepared(&by_owner, [Value::Null]).await?;
@@ -237,7 +237,7 @@ async fn a_client_from_before_the_way_was_told_is_answered_as_it_always_was() ->
     let (server, db) = fresh().await;
     notes(&db).await?;
     let hello = |version: u32| encode_request(&Request::Hello { version, database: "test".into(), password: PASSWORD.into(), client: "raw".into() }, 0);
-    let explain = encode_request(&Request::Explain(Box::new(Request::Query(Query::table("notes").filter(col("owner").eq(3))))), 0);
+    let explain = encode_request(&Request::Explain(Box::new(Request::Query(Query::table("notes").planned().filter(col("owner").eq(3))))), 0);
     for version in OLDEST_PROTOCOL_VERSION..=PROTOCOL_VERSION {
         let answers = raw(server.port, &[hello(version), explain.clone()]).await;
         let Response::Rows { set, .. } = &answers[1] else { panic!("version {version}: {:?}", answers[1]) };
@@ -260,13 +260,13 @@ async fn a_server_told_not_to_choose_reads_the_whole_table_for_every_query_that_
     let server = TestServer::start_with(TempDir::new(), |config| config.plan = false).await;
     let db = server.client("test").await;
     notes(&db).await?;
-    let untuned = Query::table("notes").filter(col("owner").eq(3));
+    let untuned = Query::table("notes").planned().filter(col("owner").eq(3));
     let explained = db.explain(untuned.clone()).await?;
     assert_eq!(explained.way, r#""notes" by the whole table"#);
     assert_eq!(read(explained), (0, 1_000, 50));
     assert_eq!(read(db.explain(untuned.clone().order_by(col("day")).limit(5)).await?), (0, 1_000, 5));
     // An update finds its rows the same way.
-    assert_eq!(db.update(Update::table("notes").filter(col("owner").eq(3)).set("day", 0)).await?.affected(), 50);
+    assert_eq!(db.update(Update::table("notes").planned().filter(col("owner").eq(3)).set("day", 0)).await?.affected(), 50);
     // A way in that is named is read as named, as everywhere.
     assert_eq!(read(db.explain(Query::table("notes").index("notes_owner_day", KeyRange::eq([4]))).await?), (50, 50, 50));
     Ok(())
@@ -280,7 +280,7 @@ async fn a_prepared_statement_is_chosen_for_by_the_indexes_there_are_when_it_run
     // One connection, so that the statement is kept by it throughout.
     let db = server.client_with("test", |config| config.pool_size = 1).await;
     notes(&db).await?;
-    let by_day = Prepared::new(Query::table("notes").filter(col("day").eq(param(0))).columns(["id"]));
+    let by_day = Prepared::new(Query::table("notes").planned().filter(col("day").eq(param(0))).columns(["id"]));
     let run = |day: i64| {
         let (db, by_day) = (&db, &by_day);
         async move {
@@ -352,10 +352,10 @@ async fn explaining_runs_only_queries_and_changes_nothing() -> DbResult<()> {
         let e = db.call(Request::Explain(Box::new(write.clone()))).await.unwrap_err();
         assert_eq!(e.code, ErrorCode::InvalidRequest, "{write:?}: {e}");
     }
-    assert_eq!(db.query_one(Query::table("notes").select("n", count())).await?.get::<i64>("n")?, 1_000);
+    assert_eq!(db.query_one(Query::table("notes").planned().select("n", count())).await?.get::<i64>("n")?, 1_000);
     assert!(db.get("owners", [99]).await?.is_none());
     // An error of the query is the error of explaining it.
-    let e = db.explain(Query::table("nowhere")).await.unwrap_err();
+    let e = db.explain(Query::table("nowhere").planned()).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     Ok(())
 }
@@ -392,10 +392,10 @@ async fn a_slow_statement_is_written_to_the_log_with_what_it_read() -> DbResult<
     let dir = TempDir::new();
     let (mut server, lines, db) = logged(&dir, Some("0")).await;
     notes(&db).await?;
-    db.query(Query::table("notes").filter(col("body").eq("secret-filter-value"))).await?;
-    db.query(Query::table("notes").filter(col("owner").eq(6)).limit(7)).await?;
+    db.query(Query::table("notes").planned().filter(col("body").eq("secret-filter-value"))).await?;
+    db.query(Query::table("notes").planned().filter(col("owner").eq(6)).limit(7)).await?;
     db.query(Query::table("notes").whole().filter(col("owner").eq(6)).limit(9)).await?;
-    db.update(Update::table("notes").filter(col("owner").eq(7).and(col("day").lt(2))).set("body", "secret-other-value")).await?;
+    db.update(Update::table("notes").planned().filter(col("owner").eq(7).and(col("day").lt(2))).set("body", "secret-other-value")).await?;
     db.query(Query::table("notes").alias("n").index("notes_owner_day", KeyRange::eq([3])).join(Query::table("owners").alias("o").key([col("n.owner")])).order_by(col("n.day")).limit(5)).await?;
     db.update(Update::table("notes").index("notes_owner_day", KeyRange::eq([4])).set("body", "secret-new-value")).await?;
     db.transaction(|tx| async move {
@@ -406,14 +406,14 @@ async fn a_slow_statement_is_written_to_the_log_with_what_it_read() -> DbResult<
     let tx = db.begin().await?;
     tx.query(Query::table("owners").key([1])).await?;
     tx.rollback().await?;
-    db.batch(Batch::new().add(Query::table("notes").key([2])).add(Query::table("owners"))).await?;
+    db.batch(Batch::new().add(Query::table("notes").key([2])).add(Query::table("owners").planned())).await?;
     let by_body = Prepared::new(Query::table("notes").index("notes_owner_day", KeyRange::eq([param(0)])).filter(col("body").eq(param(1))));
     db.execute(&by_body, [Value::from(5), Value::from("secret-parameter-value")]).await?;
     // A statement can name what does not exist, and the name is then
     // whatever the client sent: here, one that tries to end the line and
     // begin another.
     let forged = "notes\ndatabase: slow: 9 ms, database \"forged\"";
-    assert!(db.query(Query::table(forged)).await.is_err());
+    assert!(db.query(Query::table(forged).planned()).await.is_err());
     assert!(db.query(Query::table("notes").index(forged, KeyRange::eq([1]))).await.is_err());
     assert!(db.insert(Insert::into(forged).columns(["id"]).values([val(1)])).await.is_err());
     drop(db);
@@ -474,13 +474,13 @@ async fn nothing_is_logged_unless_asked_for() -> DbResult<()> {
     let dir = TempDir::new();
     let (mut server, lines, db) = logged(&dir, None).await;
     notes(&db).await?;
-    db.query(Query::table("notes").filter(col("day").eq(10))).await?;
+    db.query(Query::table("notes").planned().filter(col("day").eq(10))).await?;
     db.transaction(|tx| async move {
         tx.delete(Delete::from("notes").key([1])).await?;
         Ok::<_, DbError>(())
     })
     .await?;
-    assert_eq!(read(db.explain(Query::table("notes").limit(1)).await?), (0, 1, 1));
+    assert_eq!(read(db.explain(Query::table("notes").planned().limit(1)).await?), (0, 1, 1));
     drop(db);
     server.stop();
     let lines = lines.join().unwrap();
@@ -506,7 +506,7 @@ async fn a_way_in_chosen_for_a_role_reads_no_table_the_role_may_not() -> DbResul
         })
         .await;
     // Its query that names no way in is chosen for like anyone's.
-    let by_owner = Query::table("notes").filter(col("owner").eq(3));
+    let by_owner = Query::table("notes").planned().filter(col("owner").eq(3));
     let explained = reader.explain(by_owner.clone()).await?;
     assert_eq!(explained.way, r#""notes" by index "notes_owner_day", chosen"#);
     assert_eq!(read(explained), (50, 50, 50));
@@ -518,20 +518,20 @@ async fn a_way_in_chosen_for_a_role_reads_no_table_the_role_may_not() -> DbResul
         let reader = &reader;
         async move { reader.explain(q).await.map(|e| e.way).unwrap_err().code }
     };
-    assert_eq!(refused(Query::table("owners").filter(col("id").eq(3))).await, ErrorCode::AccessDenied);
-    let joined = Query::table("notes").alias("n").filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner"))));
+    assert_eq!(refused(Query::table("owners").planned().filter(col("id").eq(3))).await, ErrorCode::AccessDenied);
+    let joined = Query::table("notes").alias("n").planned().filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").planned().filter(col("o.id").eq(col("n.owner"))));
     assert_eq!(refused(joined.clone()).await, ErrorCode::AccessDenied);
-    assert_eq!(refused(Query::table("notes").filter(col("owner").eq(3).and(exists(Query::table("owners").filter(col("owners.id").eq(col("notes.owner"))))))).await, ErrorCode::AccessDenied);
+    assert_eq!(refused(Query::table("notes").planned().filter(col("owner").eq(3).and(exists(Query::table("owners").planned().filter(col("owners.id").eq(col("notes.owner"))))))).await, ErrorCode::AccessDenied);
     // Also where the range chosen for the notes would have held no row,
     // and so never have come to the join: the whole table read is
     // refused on its first row, and so is this.
-    let none = Query::table("notes").alias("n").filter(col("n.owner").eq(300)).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner"))));
+    let none = Query::table("notes").alias("n").planned().filter(col("n.owner").eq(300)).join(Query::table("owners").alias("o").planned().filter(col("o.id").eq(col("n.owner"))));
     assert_eq!(refused(none.clone()).await, ErrorCode::AccessDenied);
     assert_eq!(owner.query(none).await?.len(), 0);
     assert_eq!(owner.query(joined).await?.len(), 50);
     // A filter is no way to change what it may only read.
-    assert_eq!(reader.update(Update::table("notes").filter(col("owner").eq(3)).set("day", 0)).await.unwrap_err().code, ErrorCode::AccessDenied);
-    assert_eq!(reader.delete(Delete::from("notes").filter(col("id").eq(7))).await.unwrap_err().code, ErrorCode::AccessDenied);
-    assert_eq!(owner.query_one(Query::table("notes").filter(col("owner").eq(3).and(col("day").eq(0))).select("n", count())).await?.get::<i64>("n")?, 1);
+    assert_eq!(reader.update(Update::table("notes").planned().filter(col("owner").eq(3)).set("day", 0)).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(reader.delete(Delete::from("notes").planned().filter(col("id").eq(7))).await.unwrap_err().code, ErrorCode::AccessDenied);
+    assert_eq!(owner.query_one(Query::table("notes").planned().filter(col("owner").eq(3).and(col("day").eq(0))).select("n", count())).await?.get::<i64>("n")?, 1);
     Ok(())
 }

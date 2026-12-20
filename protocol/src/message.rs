@@ -1160,7 +1160,7 @@ mod tests {
             .select("n", count().distinct())
             .select("score", when(col("x").gt(1), col("x") * 2 + 1, null()).cast(Type::Float))
             .select("j", col("doc").json_text([val("a"), val(0)]))
-            .select("s", scalar(Query::table("t").select("m", max(col("v")))))
+            .select("s", scalar(Query::table("t").planned().select("m", max(col("v")))))
             .distinct()
             .with_total()
     }
@@ -1209,7 +1209,7 @@ mod tests {
                     .returning(["a"])
                     .returning_expr("old_b", old("b")),
             ),
-            Request::Insert(Insert::into("t").columns(["a"]).from_query(Query::table("s").columns(["a"])).on_conflict_do_nothing()),
+            Request::Insert(Insert::into("t").columns(["a"]).from_query(Query::table("s").planned().columns(["a"])).on_conflict_do_nothing()),
             Request::Insert(Insert::into("t").set("a", 1).on_conflict_do_nothing_on("t_a")),
             Request::Update(Update::rows(sample_query()).set("hits", col("hits") + 1).returning(["hits"]).returning_expr("was", old("hits"))),
             Request::Delete(Delete::from("t").index("t_a", KeyRange::eq([1])).filter(col("b").lt(now())).returning(["a"])),
@@ -1385,8 +1385,8 @@ mod tests {
     fn a_count_alone_never_sizes_an_allocation() {
         // Find where a query's count of joins is written: the first byte
         // that differs between no join and one.
-        let plain = encode_request(&Request::Query(Query::table("t")), 0);
-        let joined = encode_request(&Request::Query(Query::table("t").join(Query::table("u"))), 0);
+        let plain = encode_request(&Request::Query(Query::table("t").planned()), 0);
+        let joined = encode_request(&Request::Query(Query::table("t").planned().join(Query::table("u").planned())), 0);
         let at = plain.iter().zip(&joined).position(|(a, b)| a != b).unwrap();
         assert_eq!((plain[at], joined[at]), (0, 1));
         // Claim two million joins, each of which would take 700 bytes in
@@ -1409,7 +1409,7 @@ mod tests {
         for _ in 0..300 {
             e = e.not();
         }
-        let frame = encode_request(&Request::Query(Query::table("t").filter(e)), 0);
+        let frame = encode_request(&Request::Query(Query::table("t").planned().filter(e)), 0);
         assert!(decode_request(&frame).is_err());
         // Requests hold requests only as deep as a transaction that
         // begins by explaining a prepared statement needs.

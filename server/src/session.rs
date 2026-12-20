@@ -2871,7 +2871,7 @@ mod tests {
         for answer in [one.await.unwrap(), two.await.unwrap()] {
             assert!(!answer.unwrap().iter().any(|r| matches!(r, Response::Error(_))));
         }
-        assert_eq!(db.begin_read().query(&Query::table("notes"), None).unwrap().rows.len(), 2);
+        assert_eq!(db.begin_read().query(&Query::table("notes").whole(), None).unwrap().rows.len(), 2);
         assert_eq!(db.store().dirty_pages(), 0, "the pages were written out");
     }
 
@@ -2895,7 +2895,7 @@ mod tests {
         }
         let answer = session.local_call(Box::new(Request::Insert(insert)), Duration::ZERO).await.unwrap();
         assert!(!answer.iter().any(|r| matches!(r, Response::Error(_))), "{answer:?}");
-        assert_eq!(db.begin_read().query(&Query::table("documents"), None).unwrap().rows.len(), 100);
+        assert_eq!(db.begin_read().query(&Query::table("documents").whole(), None).unwrap().rows.len(), 100);
         assert!(session.leftover.is_none(), "the connection still holds the load it answered");
     }
 

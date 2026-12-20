@@ -2727,7 +2727,7 @@ mod tests {
         };
         let all_stored: Vec<String> = (0..4).map(stored).chain(["Value(Null)".to_string()]).collect();
         let read_back = |name: &str| {
-            let rows = db.begin_read().query(&Query::table(name), None).unwrap().rows;
+            let rows = db.begin_read().query(&Query::table(name).whole(), None).unwrap().rows;
             rows.iter().map(|row| match &row[1] { Value::Json(json) => json.to_string(), other => format!("{other:?}") }).collect::<Vec<_>>()
         };
         let each = |insert: Insert| {
@@ -2779,7 +2779,7 @@ mod tests {
         }
         drop(db);
         let db = Database::open(vfs.clone(), dir, "test", cache, 1, options).unwrap();
-        assert_eq!(db.begin_read().query(&Query::table("notes"), None).unwrap().rows.len(), 30);
+        assert_eq!(db.begin_read().query(&Query::table("notes").whole(), None).unwrap().rows.len(), 30);
         drop(db);
         Database::destroy(&*vfs, dir, "test").unwrap();
         assert_eq!(vfs.list(dir).unwrap(), Vec::<String>::new());

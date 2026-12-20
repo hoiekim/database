@@ -122,7 +122,7 @@ async fn writer(db: Client, next: Arc<AtomicI64>, stop: Arc<AtomicBool>, begun: 
 
 /// The batches a database holds, each checked to be there whole.
 async fn batches(db: &Client) -> DbResult<std::collections::HashMap<i64, i64>> {
-    let stored: std::collections::HashMap<i64, i64> = db.query(Query::table("batches")).await?.iter().map(|r| (r.get("batch").unwrap(), r.get("rows").unwrap())).collect();
+    let stored: std::collections::HashMap<i64, i64> = db.query(Query::table("batches").whole()).await?.iter().map(|r| (r.get("batch").unwrap(), r.get("rows").unwrap())).collect();
     let counts = db.query(Query::table("entries").index("entries_batch", KeyRange::all()).group_by([col("batch")]).select("batch", col("batch")).select("n", count())).await?;
     assert_eq!(counts.len(), stored.len(), "entries without their batch, or a batch without entries");
     for row in &counts {
@@ -278,7 +278,7 @@ async fn commits_go_on_while_the_archive_is_away_and_reach_it_when_it_is_back() 
     server.kill();
     let server = Process::start(dir.path(), &archive).await;
     let (admin, db) = (server.connect("").await?, server.connect("test").await?);
-    assert_eq!(db.query(Query::table("batches")).await?.len(), 60);
+    assert_eq!(db.query(Query::table("batches").whole()).await?.len(), 60);
     assert!(logs() >= 4, "{}", logs());
     // It comes back, and the next checkpoint hands it all that was kept.
     std::fs::remove_file(&archive).unwrap();
@@ -291,7 +291,7 @@ async fn commits_go_on_while_the_archive_is_away_and_reach_it_when_it_is_back() 
     let report = admin.admin().archive("test", true).await?;
     assert!(report.contains("whole"), "{report}");
     admin.admin().recover("test", Moment::End, "then", false, PASSWORD).await?;
-    assert_eq!(server.connect("then").await?.query(Query::table("batches")).await?.len(), 70);
+    assert_eq!(server.connect("then").await?.query(Query::table("batches").whole()).await?.len(), 70);
     Ok(())
 }
 
@@ -314,7 +314,7 @@ async fn a_dropped_database_is_restored_from_the_archive_and_a_restore_is_refuse
     admin.admin().checkpoint().await?;
     // Each commit is listed with its position: the moment before the
     // rows are deleted is the commit before the delete.
-    db.delete(Delete::from("orders").filter(col("id").ge(5))).await?;
+    db.delete(Delete::from("orders").whole().filter(col("id").ge(5))).await?;
     admin.admin().checkpoint().await?;
     let listed = admin.admin().archive("shop", true).await?;
     let positions: Vec<&str> = listed.lines().filter(|line| line.contains(" bytes") && !line.contains("base")).map(|line| line.split_whitespace().next().unwrap()).collect();
@@ -333,9 +333,9 @@ async fn a_dropped_database_is_restored_from_the_archive_and_a_restore_is_refuse
     // Restored over itself: connections to the old one are told, and a
     // new one, with the password the database had, finds the ten rows.
     admin.admin().recover("shop", before, "shop", true, "").await?;
-    assert_eq!(db.query(Query::table("orders")).await.unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(db.query(Query::table("orders").whole()).await.unwrap_err().code, ErrorCode::Unavailable);
     let db = Client::connect_url(&server.url("shop")).await?;
-    assert_eq!(db.query(Query::table("orders")).await?.len(), 10);
+    assert_eq!(db.query(Query::table("orders").whole()).await?.len(), 10);
     db.insert(Insert::into("orders").set("id", 10).set("item", "milk")).await?;
 
     // Dropped, it is in the archive to its last commit, under the
@@ -345,7 +345,7 @@ async fn a_dropped_database_is_restored_from_the_archive_and_a_restore_is_refuse
     assert!(admin.admin().recover("shop", Moment::End, "shop", false, PASSWORD).await.unwrap_err().message.contains("histories of"));
     admin.admin().recover(&history, Moment::End, "shop", false, PASSWORD).await?;
     let db = Client::connect_url(&server.url("shop")).await?;
-    assert_eq!(db.query(Query::table("orders")).await?.len(), 11);
+    assert_eq!(db.query(Query::table("orders").whole()).await?.len(), 11);
     db.admin().check().await?;
 
     // A server without an archive says so.
@@ -441,13 +441,13 @@ async fn no_base_is_taken_of_a_damaged_data_file_and_the_archive_restores_it_who
     assert!(report.contains("whole"), "{report}");
     admin.admin().recover("test", Moment::End, "then", false, PASSWORD).await?;
     let then = server.connect("then").await?;
-    assert_eq!(then.query(Query::table("batches")).await?.len(), 300);
-    assert_eq!(then.query(Query::table("entries")).await?.len(), 20);
+    assert_eq!(then.query(Query::table("batches").whole()).await?.len(), 300);
+    assert_eq!(then.query(Query::table("entries").whole()).await?.len(), 20);
     then.admin().check().await?;
     admin.admin().recover("test", Moment::End, "test", true, "").await?;
     let db = server.connect("test").await?;
-    assert_eq!(db.query(Query::table("batches")).await?.len(), 300);
-    assert_eq!(db.query(Query::table("entries")).await?.len(), 20);
+    assert_eq!(db.query(Query::table("batches").whole()).await?.len(), 300);
+    assert_eq!(db.query(Query::table("entries").whole()).await?.len(), 20);
     db.admin().check().await?;
     // What was restored is a data file with no damage, and gets its base.
     admin.admin().base(&["test"]).await?;

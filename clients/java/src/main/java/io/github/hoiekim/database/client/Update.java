@@ -50,9 +50,13 @@ public final class Update implements Statement {
         return new Update(new UpdateSpec(rows.spec(), List.of(), List.of()));
     }
 
-    /** Every row of the table, until narrowed with {@code key}, {@code index} or {@code filter}. */
-    public static Update table(String name) {
-        return new Update(new UpdateSpec(QuerySpec.of(name), List.of(), List.of()));
+    /**
+     * Starts an update against {@code name}. Choose a way in ({@code key},
+     * {@code keys}, {@code range}, {@code index}, {@code indexRanges},
+     * {@code whole}, or {@code planned}) to obtain an {@link Update}.
+     */
+    public static TableUpdate table(String name) {
+        return new TableUpdate(name, null);
     }
 
     public Update key(List<?> key) {

@@ -135,7 +135,7 @@ class Schema(Case):
         db.drop_table("orders")
         db.drop_table_if_exists("orders")
         self.code(ErrorCode.NOT_FOUND, db.drop_table, "orders")
-        self.code(ErrorCode.NOT_FOUND, db.query, Query.table("orders"))
+        self.code(ErrorCode.NOT_FOUND, db.query, Query.table("orders").whole())
 
     def test_summary_indexes(self) -> None:
         """Made with a table and on one, described, kept by every write."""
@@ -233,7 +233,7 @@ class Values(Case):
         third = [3] + [None] * 13
         db.insert(Insert.into("things").columns(columns).values(first).values(second).values(third))
 
-        rows = db.query(Query.table("things"))
+        rows = db.query(Query.table("things").whole())
         self.assertEqual(rows.columns, tuple(columns))
         self.assertEqual(rows.affected, 3)
         one, two, three = rows
@@ -266,11 +266,11 @@ class Values(Case):
 
         # Values as keys and in expressions.
         self.assertEqual(db.get("things", [1])["uid"], uid)  # type: ignore[index]
-        found = db.query(Query.table("things").filter(col("at").eq(at)).select("id", col("id")))
+        found = db.query(Query.table("things").planned().filter(col("at").eq(at)).select("id", col("id")))
         self.assertEqual(found.column(), [1])
-        found = db.query(Query.table("things").filter(col("money").gt(Decimal("5.001"))).select("id", col("id")))
+        found = db.query(Query.table("things").planned().filter(col("money").gt(Decimal("5.001"))).select("id", col("id")))
         self.assertEqual(found.column(), [1])
-        found = db.query(Query.table("things").filter(col("doc").json_text(["a", 3, "k"]).eq("v")).select("id", col("id")))
+        found = db.query(Query.table("things").planned().filter(col("doc").json_text(["a", 3, "k"]).eq("v")).select("id", col("id")))
         self.assertEqual(found.column(), [1])
 
         # Times beyond what datetime can express are read as they are held.
@@ -324,7 +324,7 @@ class Statements(Case):
         skipped = db.insert(Insert.into("users").set("name", "bob").on_conflict_do_nothing())
         self.assertEqual((skipped.affected, len(skipped)), (0, 0))
         copied = db.insert(
-            Insert.into("users").columns(["name", "age"]).from_query(Query.table("users").select("name", concat([col("name"), "2"])).select("age", col("age")))
+            Insert.into("users").columns(["name", "age"]).from_query(Query.table("users").whole().select("name", concat([col("name"), "2"])).select("age", col("age")))
         )
         self.assertEqual(copied.affected, 3)
 
@@ -332,14 +332,14 @@ class Statements(Case):
         swap = Update.table("users").key([1]).filter(col("age").eq(0)).set("age", col("age") + 1).returning(["age"]).returning_expr("was", old("age"))
         self.assertEqual(db.update(swap).one().as_dict(), {"age": 1, "was": 0})
         self.assertEqual(db.update(swap).affected, 0)
-        raised = db.update(Update.table("users").filter(col("age").ge(30)).set("age", col("age") + 100))
+        raised = db.update(Update.table("users").planned().filter(col("age").ge(30)).set("age", col("age") + 100))
         self.assertEqual(raised.affected, 4)
 
         gone = db.delete(Delete.from_("users").key([3]).returning(["name"]))
         self.assertEqual(gone.one()["name"], "cy")
         self.assertIsNone(db.get("users", [3]))
-        self.assertEqual(db.delete(Delete.from_("users").filter(col("name").like("%2"))).affected, 3)
-        self.assertEqual(db.query(Query.table("users")).column("name"), ["ann", "bob"])
+        self.assertEqual(db.delete(Delete.from_("users").planned().filter(col("name").like("%2"))).affected, 3)
+        self.assertEqual(db.query(Query.table("users").whole()).column("name"), ["ann", "bob"])
 
     def test_a_query_with_a_range_a_join_a_filter_and_aggregates(self) -> None:
         db = self.db
@@ -386,7 +386,7 @@ class Statements(Case):
         db.insert(Insert.into("users").set("name", "dee"))
         counted = db.query(
             Query.table("users")
-            .alias("u")
+            .alias("u").whole()
             .left_join(Query.table("orders").alias("o").index("orders_user_day", KeyRange.eq([col("u.id")])).limit(1))
             .select("name", col("u.name"))
             .select("latest", col("o.day"))
@@ -396,14 +396,14 @@ class Statements(Case):
         self.assertEqual(counted.dicts()[0], {"name": "ann", "latest": dt.date(2026, 1, 10), "orders": 10, "any": True})
         self.assertEqual(counted.dicts()[3], {"name": "dee", "latest": None, "orders": 0, "any": False})
 
-        paged = db.query(Query.table("orders").filter(col("paid")).order_by(col("amount").desc()).order_by(col("day")).offset(2).limit(3).with_total().columns(["amount"]))
+        paged = db.query(Query.table("orders").planned().filter(col("paid")).order_by(col("amount").desc()).order_by(col("day")).offset(2).limit(3).with_total().columns(["amount"]))
         self.assertEqual((len(paged), paged.affected, paged.total), (3, 3, 15))
         self.assertEqual(paged.column(), [Decimal("5.00"), Decimal("4.50"), Decimal("4.00")])
         row = db.query_one(Query.row().select("sum", val(1) + 2).select("text", val("a").upper()).select("list", list_([1, "b"])))
         self.assertEqual(row.as_dict(), {"sum": 3, "text": "A", "list": [1, "b"]})
         self.assertIsNone(db.query_opt(Query.table("users").key([99])))
         self.code(ErrorCode.NOT_FOUND, db.query_one, Query.table("users").key([99]))
-        self.code(ErrorCode.INVALID_REQUEST, db.query_one, Query.table("users"))
+        self.code(ErrorCode.INVALID_REQUEST, db.query_one, Query.table("users").whole())
 
     def test_trees_and_full_text_search(self) -> None:
         db = self.db
@@ -442,7 +442,7 @@ class Statements(Case):
             for n in range(start, start + 8):
                 insert = insert.values([n, f"{n}:{body}"])
             db.insert(insert)
-        rows = db.query(Query.table("big"))
+        rows = db.query(Query.table("big").whole())
         self.assertEqual((len(rows), rows.affected), (48, 48))
         self.assertTrue(all(row["body"] == f"{row['id']}:{body}" for row in rows))
 
@@ -451,7 +451,7 @@ class Statements(Case):
             return
         conn = Conn(self.server.config(self.name))
         self.addCleanup(conn.close)
-        conn.send(codec.request(codec.QUERY, Query.table("big").spec))
+        conn.send(codec.request(codec.QUERY, Query.table("big").whole().spec))
         frames: List[Any] = []
         while not frames or frames[-1].more:
             frames.append(conn.receive())
@@ -478,17 +478,17 @@ class Statements(Case):
         orphan = Insert.into("orders").set("user_id", 99).set("day", dt.date(2026, 1, 1)).set("amount", 1)
         self.assertEqual(self.code(ErrorCode.FOREIGN_KEY_VIOLATION, db.insert, orphan).constraint, "orders_user_id_fkey")
         self.code(ErrorCode.TYPE_MISMATCH, db.insert, Insert.into("users").set("name", 5))
-        self.code(ErrorCode.TYPE_MISMATCH, db.query, Query.table("users").filter(col("name").eq(5)))
-        self.code(ErrorCode.NOT_FOUND, db.query, Query.table("nothing"))
+        self.code(ErrorCode.TYPE_MISMATCH, db.query, Query.table("users").planned().filter(col("name").eq(5)))
+        self.code(ErrorCode.NOT_FOUND, db.query, Query.table("nothing").whole())
         self.code(ErrorCode.NOT_FOUND, db.query, Query.table("users").index("no_such_index", KeyRange.all()))
         self.code(ErrorCode.ARITHMETIC, db.query, Query.row().select("x", val(1) / 0))
         self.code(ErrorCode.OUT_OF_RANGE, db.insert, Insert.into("orders").set("user_id", 1).set("day", dt.date(2026, 1, 1)).set("amount", Decimal("1e14")))
         # An error is an answer: the connection carries on, and nothing was written.
-        self.assertEqual(db.query(Query.table("users")).column("name"), ["ann"])
+        self.assertEqual(db.query(Query.table("users").whole()).column("name"), ["ann"])
         # A delete takes its children with it, as the foreign key says.
         db.insert(Insert.into("orders").set("user_id", 1).set("day", dt.date(2026, 1, 1)).set("amount", 1))
         self.assertEqual(db.delete(Delete.from_("users").key([1])).affected, 1)
-        self.assertEqual(len(db.query(Query.table("orders"))), 0)
+        self.assertEqual(len(db.query(Query.table("orders").whole())), 0)
 
 
 class Transactions(Case):
@@ -512,7 +512,7 @@ class Transactions(Case):
             self.assertEqual(self.balance(1), 100)
         self.assertEqual(self.balance(1), 50)
         self.assertTrue(tx.ended)
-        self.code(ErrorCode.TRANSACTION_ABORTED, tx.query, Query.table("accounts"))
+        self.code(ErrorCode.TRANSACTION_ABORTED, tx.query, Query.table("accounts").whole())
         self.code(ErrorCode.TRANSACTION_ABORTED, tx.commit)
 
         with self.assertRaises(RuntimeError):
@@ -579,7 +579,7 @@ class Transactions(Case):
         tx.update(Update.table("accounts").key([1]).set("balance", 10))
         tx.savepoint("before")
         self.code(ErrorCode.UNIQUE_VIOLATION, tx.insert, Insert.into("accounts").set("id", 1).set("balance", 0))
-        self.code(ErrorCode.TRANSACTION_ABORTED, tx.query, Query.table("accounts"))
+        self.code(ErrorCode.TRANSACTION_ABORTED, tx.query, Query.table("accounts").whole())
         tx.rollback_to("before")
         tx.update(Update.table("accounts").key([2]).set("balance", 20))
         tx.savepoint("again")
@@ -590,7 +590,7 @@ class Transactions(Case):
         self.assertEqual((self.balance(1), self.balance(2)), (10, 20))
 
         tx = db.begin()
-        self.code(ErrorCode.NOT_FOUND, tx.query, Query.table("nothing"))
+        self.code(ErrorCode.NOT_FOUND, tx.query, Query.table("nothing").whole())
         self.code(ErrorCode.TRANSACTION_ABORTED, tx.commit)
         self.assertTrue(tx.ended)
 
@@ -691,7 +691,7 @@ class Transactions(Case):
         db.transaction(work)
         self.assertEqual(runs, [0, 1])
         self.assertEqual(self.balance(1), 101)
-        self.assertEqual(db.query(Query.table("accounts").filter(col("id").ge(10))).column("id"), list(range(20, 29)))
+        self.assertEqual(db.query(Query.table("accounts").planned().filter(col("id").ge(10))).column("id"), list(range(20, 29)))
 
     def test_a_transaction_begins_with_its_first_statement(self) -> None:
         db = self.db
@@ -771,7 +771,7 @@ class Transactions(Case):
             def work(tx: Transaction) -> str:
                 # Sent, and refused by the server: the transaction began
                 # with it, and has failed.
-                self.code(ErrorCode.NOT_FOUND, tx.query, Query.table("nothing"))
+                self.code(ErrorCode.NOT_FOUND, tx.query, Query.table("nothing").whole())
                 # So the next statement does not begin another one.
                 self.code(ErrorCode.TRANSACTION_ABORTED, tx.update, Update.table("accounts").key([1]).set("balance", 0))
                 return "done"
@@ -860,13 +860,13 @@ class Transactions(Case):
             db.update(Update.table("accounts").key([1]).set("balance", 7))
             db.insert(Insert.into("accounts").set("id", 3).set("balance", 1))
             self.assertEqual(self.balance(1, tx), 100)
-            self.assertEqual(len(tx.query(Query.table("accounts"))), 2)
+            self.assertEqual(len(tx.query(Query.table("accounts").whole())), 2)
             self.code(ErrorCode.INVALID_REQUEST, tx.update, Update.table("accounts").key([1]).set("balance", 0))
             moment = tx.now_micros()
             time.sleep(0.01)
             self.assertEqual(tx.now_micros(), moment)
         self.assertEqual(self.balance(1), 7)
-        total = db.read(lambda tx: sum(tx.query(Query.table("accounts")).column("balance")))
+        total = db.read(lambda tx: sum(tx.query(Query.table("accounts").whole()).column("balance")))
         self.assertEqual(total, 108)
 
     def test_many_threads_share_the_pool(self) -> None:
@@ -980,7 +980,7 @@ class PreparedStatements(Case):
         self.assertIn("given 0", refused.message)
         # A statement larger than a connection keeps, which only a server
         # keeps: the database in this process keeps none, and runs it.
-        large = Prepared(Query.table("items").filter(col("name").in_list(["x" * 1000] * 70)))
+        large = Prepared(Query.table("items").planned().filter(col("name").in_list(["x" * 1000] * 70)))
         if EMBEDDED:
             self.assertEqual(len(db.execute(large, [])), 0)
         else:
@@ -1004,7 +1004,7 @@ class Batches(Case):
         self.db.insert(Insert.into("accounts").columns(["id", "balance"]).values([1, 100]).values([2, 100]))
 
     def balances(self) -> List[int]:
-        return self.db.query(Query.table("accounts")).column("balance")
+        return self.db.query(Query.table("accounts").whole()).column("balance")
 
     @staticmethod
     def transfer(amount: int) -> Batch:
@@ -1028,7 +1028,7 @@ class Batches(Case):
         unmet = self.code(ErrorCode.UNMET, db.batch, self.transfer(100))
         self.assertIn("statement 1", unmet.message)
         self.assertEqual(self.balances(), [70, 130])
-        self.assertEqual(len(db.query(Query.table("ledger"))), 1)
+        self.assertEqual(len(db.query(Query.table("ledger").whole())), 1)
         # A statement that fails undoes those before it.
         failing = Batch().add(Update.table("accounts").key([1]).set("balance", 0)).add(Insert.into("accounts").set("id", 2).set("balance", 0))
         self.code(ErrorCode.UNIQUE_VIOLATION, db.batch, failing)
@@ -1038,12 +1038,12 @@ class Batches(Case):
         self.assertEqual(len(kept), 1)
         self.code(ErrorCode.UNMET, db.batch, self.transfer(100))
         self.assertEqual(db._pool._idle, kept)
-        self.assertEqual(len(db.batch(Batch().add(Query.table("ledger")))[0]), 1)
+        self.assertEqual(len(db.batch(Batch().add(Query.table("ledger").whole()))[0]), 1)
 
     def test_a_batch_of_queries_prepared_statements_and_long_results(self) -> None:
         db = self.db
         by_id = Prepared(Query.table("accounts").key([param(0)]).columns(["balance"]))
-        both = Batch().add_prepared(by_id, [2]).add_prepared(by_id, [1]).add(Query.table("ledger"))
+        both = Batch().add_prepared(by_id, [2]).add_prepared(by_id, [1]).add(Query.table("ledger").whole())
         for _ in range(2):
             answers = db.batch(both)
             self.assertEqual([rows.column() for rows in answers[:2]], [[100], [100]])
@@ -1056,7 +1056,7 @@ class Batches(Case):
             for n in range(start, start + 8):
                 insert = insert.values([n, f"{n}:{body}"])
             db.insert(insert)
-        answers = db.batch(Batch().add(Query.table("big")).add(Query.table("accounts")).expect(2))
+        answers = db.batch(Batch().add(Query.table("big").whole()).add(Query.table("accounts").whole()).expect(2))
         self.assertEqual((len(answers), len(answers[0]), len(answers[1])), (2, 48, 2))
         self.assertTrue(all(row["body"] == f"{row['id']}:{body}" for row in answers[0]))
         # An empty batch asks nothing: there is no server here.
@@ -1079,16 +1079,16 @@ class Explain(Case):
         self.assertEqual(named.way, '"items" by index "items_owner"')
         self.assertGreaterEqual(named.took, dt.timedelta(0))
         # A query that names no way in is given one from its filter.
-        chosen = db.explain(Query.table("items").filter(col("owner").eq(1)))
+        chosen = db.explain(Query.table("items").planned().filter(col("owner").eq(1)))
         self.assertEqual((chosen.rows_read, chosen.rows_returned, chosen.way), (5, 5, '"items" by index "items_owner", chosen'))
-        by_key = db.explain(Query.table("items").filter(col("id").eq(3)))
+        by_key = db.explain(Query.table("items").planned().filter(col("id").eq(3)))
         self.assertEqual((by_key.rows_read, by_key.way), (1, '"items" by its primary key, chosen'))
         # In a transaction as well.
         self.assertEqual(db.read(lambda tx: tx.explain(Query.table("items").key([3])).rows_returned), 1)
 
     def test_the_whole_table_is_read_when_asked_for(self) -> None:
         db = self.db
-        query = Query.table("items").filter(col("owner").eq(1))
+        query = Query.table("items").planned().filter(col("owner").eq(1))
         whole = db.explain(query.whole())
         self.assertEqual((whole.index_entries, whole.rows_read, whole.rows_returned), (0, 20, 5))
         self.assertEqual(whole.way, '"items" by the whole table')
@@ -1139,7 +1139,7 @@ class LocksAndTimeouts(Case):
                 insert = insert.values([batch * 500 + n, "lorem ipsum dolor sit amet " * 40])
             db.insert(insert)
         # Every row is read and matched against a pattern that never matches.
-        slow = Query.table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")).select("n", count())
+        slow = Query.table("big").planned().filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%")).select("n", count())
         quickest = float("inf")
         for _ in range(3):
             began = time.monotonic()
@@ -1150,7 +1150,7 @@ class LocksAndTimeouts(Case):
         hurried = self.server.client(self.name, statement_timeout=max(quickest / 8, 0.001))
         self.addCleanup(hurried.close)
         self.code(ErrorCode.TIMEOUT, hurried.query, slow)
-        self.code(ErrorCode.TIMEOUT, hurried.update, Update.table("big").filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%").not_()).set("text", "x"))
+        self.code(ErrorCode.TIMEOUT, hurried.update, Update.table("big").planned().filter(col("text").ilike("%a%b%c%d%e%f%g%h%zzz%").not_()).set("text", "x"))
         # The connection is still good, and nothing was changed.
         self.assertEqual(len(hurried.get("big", [1])["text"]), 27 * 40)  # type: ignore[index]
 
@@ -1235,12 +1235,12 @@ class Administration(Case):
         admin.admin.restore(dump, replace=True)
         # The database was replaced under the old connections: they are
         # told to reconnect, and a new client reads what the dump held.
-        self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("users"))
+        self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("users").whole())
         restored = Client.connect(self.server.config(self.name))
         self.addCleanup(restored.close)
-        self.assertEqual(restored.query(Query.table("users")).column("name"), ["ann", "bob"])
+        self.assertEqual(restored.query(Query.table("users").whole()).column("name"), ["ann", "bob"])
         self.code(ErrorCode.INVALID_REQUEST, admin.admin.restore, io.BytesIO(dump.getvalue()[: written // 2]), True)
-        self.assertEqual(restored.query(Query.table("users")).column("name"), ["ann", "bob"])
+        self.assertEqual(restored.query(Query.table("users").whole()).column("name"), ["ann", "bob"])
 
 
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)
@@ -1268,31 +1268,31 @@ class RolesOfADatabase(Case):
         # R-A1: the role is named in the greeting's database, which this
         # client's protocol version has like every other.
         reader = self.as_role("reader", "reader-password")
-        self.assertEqual(reader.query(Query.table("users").columns(["name"])).column(), ["ann"])
+        self.assertEqual(reader.query(Query.table("users").whole().columns(["name"])).column(), ["ann"])
         by_url = Client.connect(f"database://{self.name}:reader-password@127.0.0.1:{self.server.port}?role=reader")
         self.addCleanup(by_url.close)
-        self.assertEqual(len(by_url.query(Query.table("users"))), 1)
+        self.assertEqual(len(by_url.query(Query.table("users").whole())), 1)
 
         # R-A2: no statement reads or changes a table without the right,
         # and the refusal names the role.
-        read = self.code(ErrorCode.ACCESS_DENIED, reader.query, Query.table("orders"))
+        read = self.code(ErrorCode.ACCESS_DENIED, reader.query, Query.table("orders").whole())
         self.assertIn('role "reader"', read.message)
         self.assertIn('"orders"', read.message)
         for write, statement in [
             (reader.insert, Insert.into("users").set("name", "bob")),
-            (reader.update, Update.table("users").filter(col("name").eq("ann")).set("age", 1)),
-            (reader.delete, Delete.from_("users").filter(col("name").eq("ann"))),
+            (reader.update, Update.table("users").planned().filter(col("name").eq("ann")).set("age", 1)),
+            (reader.delete, Delete.from_("users").planned().filter(col("name").eq("ann"))),
             (reader.drop_table, "users"),
         ]:
             refused = self.code(ErrorCode.ACCESS_DENIED, write, statement)
             self.assertIn('role "reader"', refused.message)
         # The role is still served after a refusal, and nothing was changed.
-        self.assertEqual([row.as_dict() for row in reader.query(Query.table("users").columns(["name", "age"]))], [{"name": "ann", "age": 0}])
+        self.assertEqual([row.as_dict() for row in reader.query(Query.table("users").whole().columns(["name", "age"]))], [{"name": "ann", "age": 0}])
 
         # The database's own password does beside the role what it always did.
         self.db.insert(Insert.into("users").set("name", "bob"))
-        self.assertEqual(len(self.db.query(Query.table("orders"))), 0)
-        self.assertEqual(reader.query(Query.table("users").columns(["name"]).order_by(col("name"))).column(), ["ann", "bob"])
+        self.assertEqual(len(self.db.query(Query.table("orders").whole())), 0)
+        self.assertEqual(reader.query(Query.table("users").whole().columns(["name"]).order_by(col("name"))).column(), ["ann", "bob"])
 
     def test_a_role_connects_with_its_own_password_and_no_other(self) -> None:
         # R-A1: the password that opens a role's connection is the role's.
@@ -1309,15 +1309,15 @@ class RolesOfADatabase(Case):
 
     def test_a_revoke_binds_the_next_statement_of_a_role_already_connected(self) -> None:
         reader = self.as_role("reader", "reader-password")
-        self.assertEqual(len(reader.query(Query.table("users"))), 1)
+        self.assertEqual(len(reader.query(Query.table("users").whole())), 1)
         # R-A4: the revoke is answered when the call returns, and the
         # read that begins after it goes over the connection made before it.
         self.db.roles.revoke("reader", Rights.READ, "users")
-        refused = self.code(ErrorCode.ACCESS_DENIED, reader.query, Query.table("users"))
+        refused = self.code(ErrorCode.ACCESS_DENIED, reader.query, Query.table("users").whole())
         self.assertIn('role "reader"', refused.message)
         self.db.roles.grant_everywhere("reader", Rights.READ)
-        self.assertEqual(len(reader.query(Query.table("users"))), 1)
-        self.assertEqual(len(reader.query(Query.table("orders"))), 0)
+        self.assertEqual(len(reader.query(Query.table("users").whole())), 1)
+        self.assertEqual(len(reader.query(Query.table("orders").whole())), 0)
 
 
     def test_roles_are_made_granted_listed_changed_and_dropped(self) -> None:
@@ -1357,7 +1357,7 @@ class RolesOfADatabase(Case):
         roles.revoke_everywhere("writer", Rights.DELETE)
         writer = self.as_role("writer", "writer-password")
         writer.insert(Insert.into("users").set("name", "bob"))
-        self.code(ErrorCode.ACCESS_DENIED, writer.delete, Delete.from_("users").filter(col("name").eq("bob")))
+        self.code(ErrorCode.ACCESS_DENIED, writer.delete, Delete.from_("users").planned().filter(col("name").eq("bob")))
         writer.create_index("orders", IndexDef("orders_paid").on(["paid"]))
         self.code(ErrorCode.ACCESS_DENIED, writer.create_index, "users", IndexDef("users_age").on(["age"]))
         # A role manages no roles.
@@ -1395,7 +1395,7 @@ class Archive(unittest.TestCase):
         # The server's clock, by which commits are timed: after the ten
         # rows and before the delete.
         between = db.now()
-        db.delete(Delete.from_("orders").filter(col("id").ge(5)))
+        db.delete(Delete.from_("orders").planned().filter(col("id").ge(5)))
         admin.admin.checkpoint()
 
         # Each commit is listed with its position: the moment before the
@@ -1420,7 +1420,7 @@ class Archive(unittest.TestCase):
         def rows(name: str) -> int:
             recovered = own.client(name)
             self.addCleanup(recovered.close)
-            return len(recovered.query(Query.table("orders")))
+            return len(recovered.query(Query.table("orders").whole()))
 
         self.assertIn("copy", admin.admin.recover("shop", before, "copy", False, PASSWORD))
         self.assertEqual(rows("copy"), 10)
@@ -1430,7 +1430,7 @@ class Archive(unittest.TestCase):
         self.assertEqual(rows("now"), 5)
         # Over itself: connections to the old one are told.
         admin.admin.recover("shop", before, "shop", True)
-        self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("orders"))
+        self.code(ErrorCode.UNAVAILABLE, db.query, Query.table("orders").whole())
         self.assertEqual(rows("shop"), 10)
         self.assertIn("whole", admin.admin.archive())
 
@@ -1515,7 +1515,7 @@ class Moving(unittest.TestCase):
         self.assertIn("moved", refused.message)
         self.code(ErrorCode.UNAVAILABLE, db.roles.create, "reader", "password")
         # Reads go on.
-        self.assertEqual(db.query(Query.table("events")).column(), [1])
+        self.assertEqual(db.query(Query.table("events").whole()).column(), [1])
         # One holder at a time, and only the administrator.
         other = self.client(self.source.admin())
         self.code(ErrorCode.UNAVAILABLE, other.admin.hold, name)
@@ -1524,7 +1524,7 @@ class Moving(unittest.TestCase):
 
         held.release()
         self.takes_writes_again(db, 3)
-        self.assertEqual(db.query(Query.table("events")).column(), [1, 3])
+        self.assertEqual(db.query(Query.table("events").whole()).column(), [1, 3])
         # Let go of, it is not dropped by what held it.
         self.code(ErrorCode.INVALID_REQUEST, held.drop_database)
         with other.admin.hold(name):
@@ -1548,15 +1548,15 @@ class Moving(unittest.TestCase):
         self.assertIn(stays, source.admin.list_databases())
         self.assertIn(name, destination.admin.list_databases())
         # The client that was connected is told so, once.
-        self.code(ErrorCode.UNAVAILABLE, shop.query, Query.table("orders"))
-        self.code(ErrorCode.ACCESS_DENIED, shop.query, Query.table("orders"))
+        self.code(ErrorCode.UNAVAILABLE, shop.query, Query.table("orders").whole())
+        self.code(ErrorCode.ACCESS_DENIED, shop.query, Query.table("orders").whole())
         moved = self.client(Client.connect(self.destination.config(name)))
-        self.assertEqual(moved.query(Query.table("orders")).column("item"), ["tea", "milk"])
+        self.assertEqual(moved.query(Query.table("orders").whole()).column("item"), ["tea", "milk"])
         # The counter goes on from where it was, past the row deleted.
         self.assertEqual(moved.insert(Insert.into("orders").set("item", "jam").returning(["id"])).one()["id"], 4)
         # The role came too, with its password and its rights.
         reporting = self.client(Client.connect(dataclasses.replace(self.destination.config(name, "role-password"), role="reporting")))
-        self.assertEqual(len(reporting.query(Query.table("orders"))), 3)
+        self.assertEqual(len(reporting.query(Query.table("orders").whole())), 3)
         self.code(ErrorCode.ACCESS_DENIED, reporting.insert, Insert.into("orders").set("item", "x"))
 
     def test_a_move_that_cannot_be_made_leaves_the_database_where_it_was(self) -> None:
@@ -1579,8 +1579,8 @@ class Moving(unittest.TestCase):
         self.code(ErrorCode.ACCESS_DENIED, move_database, shop, destination, f"{name}_mine")
         # Both are as they were, and the source takes writes.
         shop.insert(Insert.into("events").set("id", 2))
-        self.assertEqual(shop.query(Query.table("events")).column(), [1, 2])
-        self.assertEqual(there.query(Query.table("events")).column(), [99])
+        self.assertEqual(shop.query(Query.table("events").whole()).column(), [1, 2])
+        self.assertEqual(there.query(Query.table("events").whole()).column(), [99])
 
     def test_a_move_whose_connection_to_the_destination_is_lost_says_what_to_look_at(self) -> None:
         # R-O15: whether the restore's end reached the destination, which
@@ -1656,7 +1656,7 @@ class Moving(unittest.TestCase):
         # connection close; and cut before its end, the restore kept
         # nothing there.
         self.takes_writes_again(shop, 100)
-        self.assertEqual(len(shop.query(Query.table("events")).column()), 101)
+        self.assertEqual(len(shop.query(Query.table("events").whole()).column()), 101)
         self.assertNotIn(name, self.client(self.destination.admin()).admin.list_databases())
 
     def test_a_server_that_is_not_one_of_a_cluster_attaches_and_detaches_nothing(self) -> None:
@@ -1709,8 +1709,8 @@ class Sharded(unittest.TestCase):
             self.assertEqual(shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", 1)).affected, 1)
         # A query that names no shard key is answered by every shard, and
         # is ordered and cut over the rows of all of them.
-        self.assertEqual(sorted(shop.query(Query.table("orders")).column("customer")), list(range(1, 21)))
-        last = shop.query(Query.table("orders").order_by(col("customer").desc()).limit(3).columns(["customer"]))
+        self.assertEqual(sorted(shop.query(Query.table("orders").planned()).column("customer")), list(range(1, 21)))
+        last = shop.query(Query.table("orders").planned().order_by(col("customer").desc()).limit(3).columns(["customer"]))
         self.assertEqual(last.column("customer"), [20, 19, 18])
         # Each shard is a database of its own name. It has the reference
         # table whole, and the orders its hash gives it: customer 1's are
@@ -1719,8 +1719,8 @@ class Sharded(unittest.TestCase):
         for n in range(2):
             shard = Client.connect(own.config(f"shop--{n}"))
             self.addCleanup(shard.close)
-            self.assertEqual(shard.query(Query.table("items")).column("price"), [5, 7])
-            held.append(shard.query(Query.table("orders")).column("customer"))
+            self.assertEqual(shard.query(Query.table("items").planned()).column("price"), [5, 7])
+            held.append(shard.query(Query.table("orders").planned()).column("customer"))
         self.assertIn(1, held[0])
         self.assertIn(2, held[1])
         self.assertEqual(sorted(held[0] + held[1]), list(range(1, 21)))
@@ -1791,7 +1791,7 @@ class OverASocket(unittest.TestCase):
         # The host and port are not used: there is nothing at these.
         by_config = Client.connect(Config("nowhere.invalid", 1, "shop", PASSWORD, socket=own.socket))
         self.addCleanup(by_config.close)
-        self.assertEqual(by_config.query(Query.table("notes")).column(), [1])
+        self.assertEqual(by_config.query(Query.table("notes").whole()).column(), [1])
 
         missing = os.path.join(own.dir, "nothing.sock")
         refused = self.code(ErrorCode.CONNECTION, Config("localhost", own.port, "shop", PASSWORD, socket=missing))
@@ -1824,13 +1824,13 @@ class Restarts(unittest.TestCase):
         with self.assertRaises(DbError) as caught:
             db.ping()
         self.assertEqual(caught.exception.code, ErrorCode.CONNECTION)
-        self.assertEqual(db.query(Query.table("t")).column(), [1])
+        self.assertEqual(db.query(Query.table("t").whole()).column(), [1])
         # A connection that has sat idle is tried with a ping first, so
         # its caller sees nothing of the restart.
         own.restart()
         for conn in db._pool._idle:
             conn.last_used -= 60
-        self.assertEqual(db.query(Query.table("t")).column(), [1])
+        self.assertEqual(db.query(Query.table("t").whole()).column(), [1])
 
     def test_a_client_whose_database_is_gone_from_the_server_finds_the_one_that_is_there_next(self) -> None:
         # What a database moved to another server looks like to a client
@@ -1850,11 +1850,11 @@ class Restarts(unittest.TestCase):
         admin.admin.create_database("moved", PASSWORD)
         # The connection it had is told so once, and is not kept.
         with self.assertRaises(DbError) as caught:
-            db.query(Query.table("t"))
+            db.query(Query.table("t").whole())
         self.assertEqual(caught.exception.code, ErrorCode.UNAVAILABLE)
         db.create_table(table)
         db.insert(Insert.into("t").set("id", 2))
-        self.assertEqual(db.query(Query.table("t")).column(), [2])
+        self.assertEqual(db.query(Query.table("t").whole()).column(), [2])
 
 
 #: The extensions of a server's certificate made for a test, and of an
@@ -2107,7 +2107,7 @@ class OverTls(unittest.TestCase):
         body = "y" * 500_000
         for n in range(12):
             db.insert(Insert.into("notes").set("id", n).set("body", f"{n}:{body}"))
-        rows = db.query(Query.table("notes"))
+        rows = db.query(Query.table("notes").whole())
         self.assertEqual(len(rows), 12)
         self.assertTrue(all(row["body"] == f"{row['id']}:{body}" for row in rows))
 
@@ -2121,7 +2121,7 @@ class OverTls(unittest.TestCase):
         conn = Conn(self.required.config("test"))
         self.addCleanup(conn.close)
         self.assertIsInstance(conn.sock, ssl.SSLSocket)
-        conn.send(codec.request(codec.QUERY, Query.table("notes").spec))
+        conn.send(codec.request(codec.QUERY, Query.table("notes").whole().spec))
         frames: List[Any] = []
         while not frames or frames[-1].more:
             frames.append(conn.receive())
@@ -2620,8 +2620,8 @@ class OverTls(unittest.TestCase):
         secured.create_table(TableDef("notes").column(ColumnDef("id", Type.INT)).primary_key(["id"]))
         secured.insert(Insert.into("notes").set("id", 1))
         clear.insert(Insert.into("notes").set("id", 2))
-        self.assertEqual(secured.query(Query.table("notes")).column(), [1, 2])
-        self.assertEqual(clear.query(Query.table("notes")).column(), [1, 2])
+        self.assertEqual(secured.query(Query.table("notes").whole()).column(), [1, 2])
+        self.assertEqual(clear.query(Query.table("notes").whole()).column(), [1, 2])
 
     # R-O12: a server the client cannot verify is not sent a greeting, also
     # where the server would have served the client in the clear.

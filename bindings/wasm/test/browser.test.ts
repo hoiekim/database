@@ -43,7 +43,7 @@ async function code(expected: ErrorCode, attempt: Promise<unknown>): Promise<DbE
 
 const accounts = (): TableDef => new TableDef("accounts").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("balance", Type.Int)).primaryKey(["id"]);
 
-const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts"))).column("balance");
+const balances = async (db: Client): Promise<unknown[]> => (await db.query(Query.table("accounts").whole())).column("balance");
 
 test("a page's directory is kept in the origin private file system from one opening to the next", async (t) => {
   const root = origin(t);
@@ -272,7 +272,7 @@ test("a client asked for while the directory closes is closed with it", async (t
   await here.close();
   for (const result of await Promise.allSettled(asked)) {
     if (result.status === "fulfilled") {
-      await code(ErrorCode.Unavailable, result.value.query(Query.table("x")));
+      await code(ErrorCode.Unavailable, result.value.query(Query.table("x").whole()));
     } else {
       assert.ok(result.reason instanceof DbError || result.reason instanceof Error);
     }
@@ -379,7 +379,7 @@ test("a page's directory is opened as its settings say, but for an archive", asy
         const db = await here.database("shop");
         await db.createTable(accounts());
         for (let id = 1; id <= 10; id++) await db.insert(Insert.into("accounts").set("id", id).set("balance", 0));
-        await db.query(Query.table("accounts").filter(col("id").eq(3)));
+        await db.query(Query.table("accounts").planned().filter(col("id").eq(3)));
       } finally {
         await here.close();
       }

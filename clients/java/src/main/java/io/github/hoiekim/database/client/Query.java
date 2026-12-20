@@ -77,14 +77,19 @@ public final class Query implements Statement {
         return out;
     }
 
-    /** Every row of a table, in primary key order, until narrowed. */
-    public static Query table(String name) {
-        return new Query(QuerySpec.of(name));
+    /**
+     * Starts a query against {@code name}. Choose a way in ({@code key},
+     * {@code keys}, {@code range}, {@code index}, {@code indexRanges},
+     * {@code ancestors}, {@code descendants}, {@code search}, {@code whole},
+     * or {@code planned}) to obtain a {@link Query}.
+     */
+    public static TableQuery table(String name) {
+        return new TableQuery(name, null);
     }
 
     /** One row of no table, to compute what needs none. */
     public static Query row() {
-        return table("");
+        return new Query(QuerySpec.of(""));
     }
 
     public Query alias(String alias) {

@@ -149,7 +149,7 @@ fn events() -> TableDef {
 }
 
 async fn ids(db: &Client) -> DbResult<BTreeSet<i64>> {
-    Ok(column::<i64>(&db.query(Query::table("events")).await?, "id").into_iter().collect())
+    Ok(column::<i64>(&db.query(Query::table("events").whole()).await?, "id").into_iter().collect())
 }
 
 /// Whether a server has the database's files.
@@ -225,7 +225,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     // Its connections were closed, which a client that has sat idle
     // finds out before it sends a request on one (after twenty seconds,
     // in the Rust client; this one has not sat so long, and is told).
-    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection);
+    assert_eq!(shop.query(Query::table("events").whole()).await.unwrap_err().code, ErrorCode::Connection);
     shop.close();
     drop(shop);
     // It is still a database of the cluster.
@@ -255,7 +255,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     }
     // A role with its password wakes it, as the database's own does.
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(again(true, || reporting.query(Query::table("events"))).await?.len(), 50);
+    assert_eq!(again(true, || reporting.query(Query::table("events").whole())).await?.len(), 50);
     drop(reporting);
     let holder = catalog.read("shop").unwrap().unwrap().node;
     Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{holder}")).await?.admin().detach("shop").await?;
@@ -269,7 +269,7 @@ async fn a_database_leaves_when_nobody_uses_it_and_comes_back_when_asked_for() -
     assert!(back.loaded && back.history != away.history, "it carries on as a history of its own");
     assert_eq!(nodes.iter().filter(|node| has_files(node, "shop")).count(), 1);
     let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
-    assert_eq!(reporting.query(Query::table("events")).await?.len(), 50);
+    assert_eq!(reporting.query(Query::table("events").whole()).await?.len(), 50);
     assert_eq!(reporting.insert(Insert::into("events").set("id", 99)).await.unwrap_err().code, ErrorCode::AccessDenied);
     again(false, || shop.insert(Insert::into("events").set("id", 51))).await?;
     // Many times over, it is the same database.
@@ -364,7 +364,7 @@ async fn a_database_is_resumed_from_the_file_its_server_kept_only_while_that_is_
     assert!(kept(&nodes[0], "big-c"), "the last let go is kept");
     assert!(!kept(&nodes[0], "big-a"), "about 25 MB each, and 64 kept");
     for name in ["big-a", "big-b", "big-c"] {
-        assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
+        assert_eq!(Client::connect_url(&url(&router, name)).await?.query(Query::table("events").whole().select("n", count())).await?.one()?.get::<i64>("n")?, 6250, "{name}");
     }
     Ok(())
 }
@@ -556,7 +556,7 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     // Let go by hand, and asked for by hand on the other server.
     assert_eq!(direct[1 - holder].admin().detach("shop").await.unwrap_err().code, ErrorCode::NotFound);
     direct[holder].admin().detach("shop").await?;
-    assert_eq!(shop.query(Query::table("events")).await.unwrap_err().code, ErrorCode::Connection, "its connections were closed");
+    assert_eq!(shop.query(Query::table("events").whole()).await.unwrap_err().code, ErrorCode::Connection, "its connections were closed");
     // A password changed while no server has it.
     direct[0].admin().set_password("shop", "another").await?;
     direct[1 - holder].admin().attach("shop", false).await?;
@@ -564,7 +564,7 @@ async fn a_cluster_is_administered_as_one_server_is() -> DbResult<()> {
     assert!(has_files(&nodes[1 - holder], "shop") && !has_files(&nodes[holder], "shop"));
     // The server that does not have it says who does, and takes it only by force.
     assert_eq!(direct[holder].admin().attach("shop", false).await.unwrap_err().code, ErrorCode::Unavailable);
-    assert_eq!(shop.query(Query::table("events")).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "its password was changed");
+    assert_eq!(shop.query(Query::table("events").whole()).await.err().map(|e| e.code), Some(ErrorCode::AccessDenied), "its password was changed");
     let shop = Client::connect_url(&format!("database://shop:another@{}", router.addr())).await?;
     assert_eq!(ids(&shop).await?, BTreeSet::from([1]));
     // And a password changed while one has it stays with it when it goes.
@@ -737,7 +737,7 @@ async fn a_killed_server_keeps_its_databases_until_they_are_taken_by_force() -> 
     first.kill();
     // Nobody answers for it, and nobody else takes it: its last commits
     // are on that server's disk and nowhere else.
-    let refused = shop.query(Query::table("events")).await.unwrap_err();
+    let refused = shop.query(Query::table("events").whole()).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Connection);
     let refused = Client::connect_url(&url(&router, "shop")).await.err().expect("no server answers for it");
     assert!(refused.code == ErrorCode::Unavailable && refused.message.contains("does not answer"), "{refused:?}");
@@ -919,7 +919,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             println!("  2,000 rows by their keys, all over it, {what}: {:.2} ms each; on the server's volume: {:.0} MB", ms(from) / 2000.0, taken(&name));
         }
         let from = Instant::now();
-        let all = column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0];
+        let all = column::<i64>(&db.query(Query::table("events").planned().select("n", count())).await?, "n")[0];
         assert_eq!(all, rows);
         println!("  every row counted: {:.1} s; on the server's volume: {:.0} MB", from.elapsed().as_secs_f64(), taken(&name));
         if shared.asked().is_some() {
@@ -960,7 +960,7 @@ async fn a_database_is_taken_up_by_another_server_without_being_copied() -> DbRe
     assert!(there.get("events", [3999]).await?.is_some());
     let here = pages(&direct[second].admin().stats().await?).expect("the server says how many of its pages it has");
     assert!(here < 40, "{here} pages of about 600 were read to answer one row");
-    let rows = async |db: &Client| -> DbResult<i64> { Ok(column::<i64>(&db.query(Query::table("events").select("n", count())).await?, "n")[0]) };
+    let rows = async |db: &Client| -> DbResult<i64> { Ok(column::<i64>(&db.query(Query::table("events").planned().select("n", count())).await?, "n")[0]) };
     assert_eq!(rows(&there).await?, 4000);
     there.insert(Insert::into("events").set("id", 4000).set("body", "after")).await?;
     // By force, the first server takes it as the archive has it: whole.
@@ -1240,7 +1240,7 @@ async fn takeovers(writers: usize, payload: usize, rounds: usize) -> DbResult<Ve
     // are not rows that are lost, and are not said to be.
     let (mut held, mut first, mut unread) = (BTreeSet::new(), BTreeSet::new(), None);
     for _ in 0..600 {
-        match (shop.query(Query::table("notes").columns(["id"])).await, shop.query(Query::table("accounts").columns(["id"])).await) {
+        match (shop.query(Query::table("notes").planned().columns(["id"])).await, shop.query(Query::table("accounts").planned().columns(["id"])).await) {
             (Ok(notes), Ok(accounts)) => {
                 held = column::<i64>(&notes, "id").into_iter().collect();
                 first = column::<i64>(&accounts, "id").into_iter().collect();
@@ -1357,7 +1357,7 @@ async fn customers_by_shard(router: &Router, shards: u32) -> DbResult<Vec<BTreeS
     let mut held = Vec::new();
     for n in 0..shards {
         let shard = Client::connect_url(&url(router, &format!("shop--{n}"))).await?;
-        held.push(column::<i64>(&shard.query(Query::table("orders")).await?, "customer").into_iter().collect());
+        held.push(column::<i64>(&shard.query(Query::table("orders").planned()).await?, "customer").into_iter().collect());
     }
     Ok(held)
 }
@@ -1394,7 +1394,7 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     shop.insert(Insert::into("items").columns(["id", "price"]).values([1, 5]).values([2, 7])).await?;
     for n in 0..4 {
         let shard = Client::connect_url(&url(&router, &format!("shop--{n}"))).await?;
-        assert_eq!(column::<i64>(&shard.query(Query::table("items")).await?, "price"), [5, 7], "shard {n}");
+        assert_eq!(column::<i64>(&shard.query(Query::table("items").planned()).await?, "price"), [5, 7], "shard {n}");
     }
     // Rows of a table that is split: one at a time, and forty at once,
     // which fall on every shard. Each is where its key says, and once.
@@ -1411,39 +1411,39 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     // By the key: one shard answers. By nothing: every shard does.
     let seven = shop.query(Query::table("orders").range(KeyRange::eq([7])).columns(["n", "item"])).await?;
     assert_eq!((column::<i64>(&seven, "n"), column::<i64>(&seven, "item")), (vec![1, 2], vec![1, 2]));
-    assert_eq!(shop.query(Query::table("orders")).await?.len(), 60);
-    let first = shop.query(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).await?;
+    assert_eq!(shop.query(Query::table("orders").planned()).await?.len(), 60);
+    let first = shop.query(Query::table("orders").planned().filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).await?;
     assert_eq!(column::<i64>(&first, "customer"), [39, 38, 37], "ordered over every shard, then cut");
     let read = shop.query(Query::table("items").key([2]).columns(["price"])).await?;
     assert_eq!(column::<i64>(&read, "price"), [7]);
     // Over every shard a query may join a reference table, or a table
     // split by the same key on that key: each shard has what it needs.
     // What would read another shard's rows is refused, not half read.
-    let priced = shop.query(Query::table("orders").join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
+    let priced = shop.query(Query::table("orders").planned().join(Query::table("items").alias("i").key([col("item")])).select("customer", col("customer")).select("price", Expr::Column(Some("i".into()), "price".into())).order_by(col("customer").desc()).order_by(col("n")).limit(3)).await?;
     assert_eq!((column::<i64>(&priced, "customer"), column::<i64>(&priced, "price")), (vec![40, 39, 38], vec![7, 7, 7]));
     let first = |column: &str| Expr::Column(Some("a".into()), column.into());
-    let twice = shop.query(Query::table("orders").alias("a").filter(first("n").eq(1)).join(Query::table("orders").alias("o").key([first("customer"), val(2)])).select("customer", first("customer"))).await?;
+    let twice = shop.query(Query::table("orders").alias("a").planned().filter(first("n").eq(1)).join(Query::table("orders").alias("o").key([first("customer"), val(2)])).select("customer", first("customer"))).await?;
     assert_eq!(twice.len(), 20, "each first order beside the same customer's second");
     // Queries in one batch read every shard at one place in the order:
     // each is ordered and cut over all the shards, as when sent alone.
-    let read = shop.batch(Batch::new().add(Query::table("orders").filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).add(Query::table("orders").filter(col("n").eq(1)).columns(["customer"])).add(Query::table("items").order_by(col("id")))).await?;
+    let read = shop.batch(Batch::new().add(Query::table("orders").planned().filter(col("n").eq(2)).order_by(col("customer").desc()).offset(1).limit(3).columns(["customer"])).add(Query::table("orders").planned().filter(col("n").eq(1)).columns(["customer"])).add(Query::table("items").planned().order_by(col("id")))).await?;
     assert_eq!(column::<i64>(&read[0], "customer"), [39, 38, 37]);
     assert_eq!((read[0].columns().len(), read[1].len(), column::<i64>(&read[2], "price")), (1, 20, vec![5, 7]));
     // And one that counts is counted over all of them.
-    let counted = shop.batch(Batch::new().add(Query::table("orders").select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
+    let counted = shop.batch(Batch::new().add(Query::table("orders").planned().select("n", count())).add(Query::table("orders").key([7, 1]))).await?;
     assert_eq!((column::<i64>(&counted[0], "n"), counted[1].len()), (vec![60], 1));
     let others = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
-    for refused in [shop.query(Query::table("orders").filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
+    for refused in [shop.query(Query::table("orders").planned().filter(col("item").eq(others.clone()))).await.map(|_| ()), shop.update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", others)).await.map(|_| ())] {
         let refused = refused.unwrap_err();
         assert_eq!(refused.code, ErrorCode::InvalidRequest);
         assert!(refused.message.contains("another shard"), "{refused}");
     }
 
     // A write that names no key is made on every shard, at once.
-    let dearer = shop.update(Update::table("orders").filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
+    let dearer = shop.update(Update::table("orders").planned().filter(col("n").eq(2)).set("quantity", col("quantity") + 1)).await?;
     assert_eq!(dearer.affected(), 40);
-    assert_eq!(shop.delete(Delete::from("orders").filter(col("customer").gt(30))).await?.affected(), 10);
-    assert_eq!(shop.query(Query::table("orders")).await?.len(), 50);
+    assert_eq!(shop.delete(Delete::from("orders").planned().filter(col("customer").gt(30))).await?.affected(), 10);
+    assert_eq!(shop.query(Query::table("orders").planned()).await?.len(), 50);
     // A write to a reference table is the same write on every shard.
     assert_eq!(shop.update(Update::table("items").key([1]).set("price", 6)).await?.affected(), 1);
     for n in 0..4 {
@@ -1468,9 +1468,9 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(refused.code, ErrorCode::Unmet, "{refused}");
     assert_eq!((quantity(1).await?, quantity(2).await?), (0, 2), "nothing of it took effect");
     // What had to be affected over every shard is counted over them.
-    let all = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 9)).expect(20);
+    let all = Batch::new().add(Update::table("orders").planned().filter(col("n").eq(1)).set("quantity", 9)).expect(20);
     assert_eq!(shop.batch(all).await?[0].affected(), 20);
-    let short = Batch::new().add(Update::table("orders").filter(col("n").eq(1)).set("quantity", 8)).expect(21);
+    let short = Batch::new().add(Update::table("orders").planned().filter(col("n").eq(1)).set("quantity", 8)).expect(21);
     assert_eq!(shop.batch(short).await.unwrap_err().code, ErrorCode::Unmet);
     assert_eq!(quantity(1).await?, 9);
 
@@ -1505,7 +1505,7 @@ async fn a_sharded_database_is_one_database_to_whoever_connects_to_it() -> DbRes
     assert_eq!(shard.insert(Insert::into("orders").set("customer", 3).set("n", 9).set("item", 1)).await.unwrap_err().code, ErrorCode::WrongShard);
     // The order holds nothing once every transaction has its outcome.
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
-    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty());
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty() && order.query(Query::table("ran").planned()).await?.is_empty());
     Ok(())
 }
 
@@ -1567,20 +1567,20 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
     // were before it was cut.
     let answer = |rows: &Rows| (rows.columns().to_vec(), rows.iter().map(|row| row.values().to_vec()).collect::<Vec<_>>(), rows.total());
     let queries: Vec<(&str, Query)> = vec![
-        ("the rows counted", Query::table("sales").select("rows", count())),
-        ("each aggregate, of all", Query::table("sales").select("rows", count()).select("priced", count_of(col("price"))).select("total", total()).select("cheapest", min(col("price"))).select("dearest", max(col("price"))).select("mean", avg(col("amount"))).select("mean price", avg(col("price")))),
-        ("of no row", Query::table("sales").filter(col("amount").gt(10_000)).select("rows", count()).select("total", total()).select("mean", avg(col("amount"))).select("least", min(col("amount")))),
-        ("by customer", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).select("total", total()).select("mean", avg(col("price"))).order_by(col("customer").asc())),
-        ("by an expression of the key", Query::table("sales").group_by([col("customer") % 5]).select("fifth", col("customer") % 5).select("total", total()).select("dearest", max(col("price"))).order_by((col("customer") % 5).asc())),
-        ("by a column that is no key", Query::table("sales").group_by([col("note")]).select("note", col("note")).select("rows", count()).select("mean", avg(col("amount"))).order_by(col("note").asc())),
-        ("by two", Query::table("sales").group_by([col("paid"), col("note")]).select("paid", col("paid")).select("note", col("note")).select("total", total()).order_by(col("paid").asc()).order_by(col("note").asc())),
-        ("the groups that have much, the greatest first, and cut", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("total", total()).having(total().gt(200)).order_by(total().desc()).order_by(col("customer").asc()).offset(2).limit(5)),
-        ("ordered by a selected item's name, with how many there were", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).order_by(col("rows").desc()).order_by(col("customer").desc()).limit(4).with_total()),
-        ("an aggregate over some of the rows", Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("noted", count().filter(col("note").is_not_null())).select("mean of the dear", avg(col("amount")).filter(col("price").gt(6.0))).order_by(col("paid").asc())),
-        ("what is worked out of aggregates", Query::table("sales").group_by([col("customer")]).select("customer", col("customer")).select("share", total() * 100 / count()).select("spread", max(col("amount")) - min(col("amount"))).order_by(col("customer").asc())),
-        ("whether any, and whether all", Query::table("sales").group_by([col("customer") % 3]).select("third", col("customer") % 3).select("any", agg(AggFunc::BoolOr, col("paid"))).select("all", agg(AggFunc::BoolAnd, col("amount").gt(-21))).order_by((col("customer") % 3).asc())),
-        ("what holds no aggregate, of rows that one shard has", Query::table("sales").filter(col("customer").eq(5)).select("customer", col("customer")).select("doubled", col("customer") * 2).select("rows", count())),
-        ("a filter and a range of the key", Query::table("sales").filter(col("customer").ge(10).and(col("customer").lt(20))).group_by([col("paid")]).select("paid", col("paid")).select("total", total()).order_by(col("paid").asc())),
+        ("the rows counted", Query::table("sales").planned().select("rows", count())),
+        ("each aggregate, of all", Query::table("sales").planned().select("rows", count()).select("priced", count_of(col("price"))).select("total", total()).select("cheapest", min(col("price"))).select("dearest", max(col("price"))).select("mean", avg(col("amount"))).select("mean price", avg(col("price")))),
+        ("of no row", Query::table("sales").planned().filter(col("amount").gt(10_000)).select("rows", count()).select("total", total()).select("mean", avg(col("amount"))).select("least", min(col("amount")))),
+        ("by customer", Query::table("sales").planned().group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).select("total", total()).select("mean", avg(col("price"))).order_by(col("customer").asc())),
+        ("by an expression of the key", Query::table("sales").planned().group_by([col("customer") % 5]).select("fifth", col("customer") % 5).select("total", total()).select("dearest", max(col("price"))).order_by((col("customer") % 5).asc())),
+        ("by a column that is no key", Query::table("sales").planned().group_by([col("note")]).select("note", col("note")).select("rows", count()).select("mean", avg(col("amount"))).order_by(col("note").asc())),
+        ("by two", Query::table("sales").planned().group_by([col("paid"), col("note")]).select("paid", col("paid")).select("note", col("note")).select("total", total()).order_by(col("paid").asc()).order_by(col("note").asc())),
+        ("the groups that have much, the greatest first, and cut", Query::table("sales").planned().group_by([col("customer")]).select("customer", col("customer")).select("total", total()).having(total().gt(200)).order_by(total().desc()).order_by(col("customer").asc()).offset(2).limit(5)),
+        ("ordered by a selected item's name, with how many there were", Query::table("sales").planned().group_by([col("customer")]).select("customer", col("customer")).select("rows", count()).order_by(col("rows").desc()).order_by(col("customer").desc()).limit(4).with_total()),
+        ("an aggregate over some of the rows", Query::table("sales").planned().group_by([col("paid")]).select("paid", col("paid")).select("noted", count().filter(col("note").is_not_null())).select("mean of the dear", avg(col("amount")).filter(col("price").gt(6.0))).order_by(col("paid").asc())),
+        ("what is worked out of aggregates", Query::table("sales").planned().group_by([col("customer")]).select("customer", col("customer")).select("share", total() * 100 / count()).select("spread", max(col("amount")) - min(col("amount"))).order_by(col("customer").asc())),
+        ("whether any, and whether all", Query::table("sales").planned().group_by([col("customer") % 3]).select("third", col("customer") % 3).select("any", agg(AggFunc::BoolOr, col("paid"))).select("all", agg(AggFunc::BoolAnd, col("amount").gt(-21))).order_by((col("customer") % 3).asc())),
+        ("what holds no aggregate, of rows that one shard has", Query::table("sales").planned().filter(col("customer").eq(5)).select("customer", col("customer")).select("doubled", col("customer") * 2).select("rows", count())),
+        ("a filter and a range of the key", Query::table("sales").planned().filter(col("customer").ge(10).and(col("customer").lt(20))).group_by([col("paid")]).select("paid", col("paid")).select("total", total()).order_by(col("paid").asc())),
     ];
     for (what, query) in &queries {
         let (sharded, plain) = (shop.query(query.clone()).await?, one.query(query.clone()).await?);
@@ -1588,7 +1588,7 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
         assert!(!plain.is_empty(), "{what}: the plain database answers something");
     }
     // The values of a group as a list: every shard's, in whatever order.
-    let listed = Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("amounts", collect(col("amount"))).order_by(col("paid").asc());
+    let listed = Query::table("sales").planned().group_by([col("paid")]).select("paid", col("paid")).select("amounts", collect(col("amount"))).order_by(col("paid").asc());
     let lists = |rows: &Rows| -> Vec<Vec<i64>> {
         let sorted = |row: &Row| {
             let mut items: Vec<i64> = row.get("amounts").expect("a list of numbers");
@@ -1599,7 +1599,7 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
     };
     assert_eq!(lists(&shop.query(listed.clone()).await?), lists(&one.query(listed).await?));
     // With values given each time, and in a batch with other queries.
-    let above = Prepared::new(Query::table("sales").filter(col("amount").gt(param(0))).select("rows", count()).select("total", total() + param(1)));
+    let above = Prepared::new(Query::table("sales").planned().filter(col("amount").gt(param(0))).select("rows", count()).select("total", total() + param(1)));
     for floor in [-100i64, 0, 50, 500] {
         assert_eq!(answer(&shop.execute(&above, [floor, 7]).await?), answer(&one.execute(&above, [floor, 7]).await?), "above {floor}");
     }
@@ -1610,7 +1610,7 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
     let (sharded, plain) = (both(&shop).await?, both(&one).await?);
     assert_eq!((answer(&sharded[0]), answer(&sharded[1])), (answer(&plain[0]), answer(&plain[1])));
     // Each value counted once is the one thing shards cannot each say.
-    let once = shop.query(Query::table("sales").select("notes", count_of(col("note")).distinct())).await.unwrap_err();
+    let once = shop.query(Query::table("sales").planned().select("notes", count_of(col("note")).distinct())).await.unwrap_err();
     assert_eq!(once.code, ErrorCode::InvalidRequest);
     assert!(once.message.contains("distinct"), "{once}");
     // By its key a customer is on one shard, which answers as it always did.
@@ -1621,7 +1621,7 @@ async fn a_query_that_counts_or_groups_answers_over_every_shard_as_over_one_data
 
 /// Two queries for one batch: a grouping one and a plain one.
 fn queries_of_a_batch() -> (Query, Query) {
-    (Query::table("sales").group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))
+    (Query::table("sales").planned().group_by([col("paid")]).select("paid", col("paid")).select("total", sum(col("amount"))).order_by(col("paid").asc()), Query::table("sales").planned().filter(col("customer").eq(3)).order_by(col("n").asc()).columns(["n", "amount"]))
 }
 
 async fn waiting_on(shard: &Client) -> DbResult<u64> {
@@ -1884,12 +1884,12 @@ async fn a_write_sent_on_to_another_server_is_run_once_though_its_answer_is_lost
     assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
     let order = Client::connect_url(&direct("shop--order")).await?;
     for _ in 0..1000 {
-        if order.query(Query::table("entries")).await?.is_empty() {
+        if order.query(Query::table("entries").planned()).await?.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(order.query(Query::table("entries")).await?.is_empty(), "the order holds what nobody finishes");
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty(), "the order holds what nobody finishes");
     assert_eq!((counted(here).await?, counted(there).await?), (2, 1), "the write across shards was run, and once");
     Ok(())
 }
@@ -1925,18 +1925,18 @@ async fn a_transaction_across_shards_left_in_the_order_is_finished_by_the_server
     let unknown = shop.batch(both).await.unwrap_err();
     assert_eq!(unknown.code, ErrorCode::Connection, "{unknown}");
     assert!(unknown.message.contains("not known here"), "{unknown}");
-    assert_eq!(order.query(Query::table("entries")).await?.len(), 1, "it is in the order");
+    assert_eq!(order.query(Query::table("entries").planned()).await?.len(), 1, "it is in the order");
     assert_eq!(waiting_on(&shards[0]).await?, 1, "and shard 0 has voted on it");
     // Shard 1 is free again: with nobody asking, the transaction is
     // carried to it, and commits on both shards.
     held.commit().await?;
     for _ in 0..1000 {
-        if order.query(Query::table("entries")).await?.is_empty() {
+        if order.query(Query::table("entries").planned()).await?.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(order.query(Query::table("entries")).await?.is_empty() && order.query(Query::table("ran")).await?.is_empty(), "the order holds nothing that is finished");
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty() && order.query(Query::table("ran").planned()).await?.is_empty(), "the order holds nothing that is finished");
     assert_eq!((quantity(here).await?, quantity(there).await?), (2, 2));
     assert_eq!((waiting_on(&shards[0]).await?, waiting_on(&shards[1]).await?), (0, 0));
     Ok(())
@@ -1994,12 +1994,12 @@ async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -
         refused += r;
     }
     assert!(moved > 50 && refused > 0, "{moved} transfers were made and {refused} refused: both happen");
-    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    let balances = column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance");
     assert_eq!(balances.len() as i64, ACCOUNTS);
     assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
     assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
-    assert!(order.query(Query::table("entries")).await?.is_empty());
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty());
     Ok(())
 }
 
@@ -2068,16 +2068,16 @@ async fn a_role_of_a_sharded_database_is_not_told_of_a_table_it_has_no_right_on(
     type Statement = Box<dyn Fn(&str) -> Request>;
     let batch = |statements: Vec<Request>| Request::Batch(statements.into_iter().map(|statement| BatchItem { statement, expect: None }).collect());
     let statements: Vec<(&str, Statement)> = vec![
-        ("every row", Box::new(|table| Request::Query(Query::table(table)))),
-        ("every row in order", Box::new(|table| Request::Query(Query::table(table).order_by(col("id"))))),
+        ("every row", Box::new(|table| Request::Query(Query::table(table).planned()))),
+        ("every row in order", Box::new(|table| Request::Query(Query::table(table).planned().order_by(col("id"))))),
         ("a row by its key", Box::new(move |table| Request::Query(Query::table(table).key([here])))),
-        ("a count", Box::new(|table| Request::Query(Query::table(table).select("n", count())))),
-        ("its own rows, where the other has one", Box::new(|table| Request::Query(Query::table("accounts").filter(exists(Query::table(table)))))),
+        ("a count", Box::new(|table| Request::Query(Query::table(table).planned().select("n", count())))),
+        ("its own rows, where the other has one", Box::new(|table| Request::Query(Query::table("accounts").planned().filter(exists(Query::table(table).planned()))))),
         ("a row inserted", Box::new(move |table| Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1)))),
         ("rows inserted for two shards", Box::new(move |table| Request::Insert(Insert::into(table).columns(["id", "balance"]).values([here + 1000, 1]).values([there + 1000, 1])))),
         ("a row inserted without what would be its shard key", Box::new(|table| Request::Insert(Insert::into(table).set("balance", 1)))),
         ("a row updated by its key", Box::new(move |table| Request::Update(Update::table(table).key([here]).set("balance", 1)))),
-        ("rows updated wherever they are", Box::new(|table| Request::Update(Update::table(table).filter(col("balance").gt(0)).set("balance", 1)))),
+        ("rows updated wherever they are", Box::new(|table| Request::Update(Update::table(table).planned().filter(col("balance").gt(0)).set("balance", 1)))),
         ("a row deleted by its key", Box::new(move |table| Request::Delete(Delete::from(table).key([there])))),
         ("a batch that comes to it after a read of its own", Box::new(move |table| batch(vec![Request::Query(Query::table("accounts").key([here])), Request::Insert(Insert::into(table).set("id", here + 1000).set("balance", 1))]))),
         ("a batch across shards", Box::new(move |table| batch(vec![Request::Update(Update::table(table).key([here]).set("balance", 1)), Request::Update(Update::table(table).key([there]).set("balance", 1))]))),
@@ -2111,16 +2111,16 @@ async fn a_role_of_a_sharded_database_is_not_told_of_a_table_it_has_no_right_on(
     }
     // Nothing of it was done.
     for table in ["accounts", "secrets"] {
-        assert_eq!(column::<i64>(&shop.query(Query::table(table).order_by(col("id"))).await?, "balance"), [100, 100], "{table}");
+        assert_eq!(column::<i64>(&shop.query(Query::table(table).planned().order_by(col("id"))).await?, "balance"), [100, 100], "{table}");
     }
     // What it may read it reads, and it is granted a table and told of it.
-    let read = match reader.ask(Request::Query(Query::table("accounts").order_by(col("id"))), 1).await?.pop() {
+    let read = match reader.ask(Request::Query(Query::table("accounts").planned().order_by(col("id"))), 1).await?.pop() {
         Some(Response::Rows { set, .. }) => set.rows,
         other => panic!("{other:?}"),
     };
     assert_eq!(read.len(), 2);
     shop.roles().grant("reader", Rights::READ, "secrets").await?;
-    assert!(reader.ask(Request::Query(Query::table("secrets").order_by(col("id"))), 1).await.is_ok());
+    assert!(reader.ask(Request::Query(Query::table("secrets").planned().order_by(col("id"))), 1).await.is_ok());
     assert_eq!(tables(reader.ask(Request::Shard(Shard::Map), 1).await?), [hex("accounts"), hex("secrets")]);
     Ok(())
 }
@@ -2151,7 +2151,7 @@ async fn a_sealed_transaction_is_committed_only_by_who_sealed_it_on_the_shard_it
     shop.roles().create("reader", "role-password").await?;
     shop.roles().grant("reader", Rights::READ, "accounts").await?;
     let reader = Client::connect_url(&format!("database://shop:role-password@{}?role=reader", router.addr())).await?;
-    let balances = async || Ok::<_, DbError>(column::<i64>(&shop.query(Query::table("accounts")).await?, "balance"));
+    let balances = async || Ok::<_, DbError>(column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance"));
     let emptied = |id: i64| Request::Update(Update::table("accounts").key([id]).set("balance", 0));
 
     // What the owner of another database did there, sealed, would be
@@ -2214,7 +2214,7 @@ async fn a_transaction_across_shards_with_a_statement_that_failed_commits_nothin
     // update that names no shard key: refused before any shard hears
     // of it.
     let taken = || Insert::into("accounts").set("id", there).set("balance", 1);
-    let nowhere = || Update::table("accounts").filter(col("balance").gt(0)).set("balance", 7);
+    let nowhere = || Update::table("accounts").planned().filter(col("balance").gt(0)).set("balance", 7);
 
     // Through a server, for a client that does not know the shards.
     let mut conn = shop.keep().await?;
@@ -2362,13 +2362,13 @@ async fn a_transaction_that_spans_shards_commits_on_all_of_them_or_on_none() -> 
     assert_eq!(exclusive.commit().await.unwrap_err().code, ErrorCode::TransactionAborted);
     assert_eq!(balance(&shop, here).await?, 95);
     let tx = shop.begin_optimistic().await?;
-    let refused = tx.update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0)).await.unwrap_err();
+    let refused = tx.update(Update::table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0)).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
     assert!(refused.message.contains("names the shard key"), "{refused}");
     tx.rollback().await?;
     assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?, balance(&shop, elsewhere).await?), (95, 0, 102));
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
-    assert!(order.query(Query::table("entries")).await?.is_empty());
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty());
     Ok(())
 }
 
@@ -2472,7 +2472,7 @@ async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any
 
     // Begun with a statement that is refused, it can only be ended; and
     // nothing is open after that.
-    let whole = Request::Update(Update::table("accounts").filter(col("balance").gt(0)).set("balance", 0));
+    let whole = Request::Update(Update::table("accounts").planned().filter(col("balance").gt(0)).set("balance", 0));
     let refused = conn.ask(Request::BeginWith { kind: TxnKind::Optimistic, lock_wait_ms: 0, statement: Box::new(whole) }, 1).await.unwrap_err();
     assert!(refused.message.contains("names the shard key"), "{refused}");
     assert_eq!(conn.ask(add(here, 1), 1).await.unwrap_err().code, ErrorCode::TransactionAborted);
@@ -2491,7 +2491,7 @@ async fn a_client_that_does_not_know_the_shards_has_its_transactions_through_any
     shop.update(Update::table("accounts").key([here]).set("balance", col("balance") + 1)).await?;
     assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (7, 7));
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
-    assert!(order.query(Query::table("entries")).await?.is_empty());
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty());
     Ok(())
 }
 
@@ -2552,7 +2552,7 @@ async fn transactions_that_read_and_write_across_shards_are_serializable() -> Db
         moved += mover.await.unwrap()?.0;
     }
     assert!(moved > 40, "{moved} transfers were made");
-    let balances = column::<i64>(&shop.query(Query::table("accounts")).await?, "balance");
+    let balances = column::<i64>(&shop.query(Query::table("accounts").planned()).await?, "balance");
     assert_eq!(balances.iter().sum::<i64>(), ACCOUNTS * 100, "{balances:?}");
     assert!(balances.iter().all(|balance| *balance >= 0), "{balances:?}");
     Ok(())

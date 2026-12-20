@@ -43,7 +43,14 @@ long unread = await db.TransactionAsync(async tx =>
 
 The vocabulary is the Rust client's, name for name in PascalCase:
 `docs/CLIENT.md` describes what each piece means and how the things
-usually said in SQL are said here. The bytes on the wire are
+usually said in SQL are said here. `Query.Table`, `Update.Table` and
+`Delete.From` return a `TableQuery`, `TableUpdate` or `TableDelete`
+that will not compile until an access method (`Key`, `Range`, `Index`,
+`Search`, `Ancestors`, `Descendants`, `Whole`, or `Planned`) is chosen;
+when adding this client to an application, also add the recommended
+review rule in `docs/CLIENT.md` ("Preventing accidental full-table
+scans") to flag `.Whole()`, `.Planned()`, and unbounded
+`KeyRange.All()` on large tables. The bytes on the wire are
 `docs/PROTOCOL.md`.
 
 ## What differs from the Rust client

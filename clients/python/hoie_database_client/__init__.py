@@ -37,6 +37,9 @@ from .builders import (
     Order,
     Query,
     TableDef,
+    TableDelete,
+    TableQuery,
+    TableUpdate,
     Update,
     all_,
     any_,
@@ -78,7 +81,7 @@ from .conn import DEFAULT_PORT, Config, Connector, Tls, Transport
 from .errors import DbError, ErrorCode
 from .values import Date, Json, Timestamp
 
-__version__ = "0.1.9"
+__version__ = "0.2.0"
 
 __all__ = [
     "ALL",
@@ -127,6 +130,9 @@ __all__ = [
     "Statement",
     "SubqueryKind",
     "TableDef",
+    "TableDelete",
+    "TableQuery",
+    "TableUpdate",
     "TextConfig",
     "Timestamp",
     "Tls",

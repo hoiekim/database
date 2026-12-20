@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     db.insert(Insert::into("items").set("id", 1).set("name", "nut").on_conflict_do_nothing()).await?;
-    let rows = db.query(Query::table("items")).await?;
+    let rows = db.query(Query::table("items").whole()).await?;
     println!("{} rows", rows.len());
 
     drop(db);

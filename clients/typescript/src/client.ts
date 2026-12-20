@@ -1,7 +1,7 @@
 // The client: statements, transactions, named locks, administration.
 
 import type * as ast from "./ast.js";
-import { ColumnDef, Delete, IndexDef, Insert, Query, RIGHT_NAMES, type Rights, TableDef, Update, rightsBits, type Arg } from "./builders.js";
+import { ColumnDef, Delete, IndexDef, Insert, Query, RIGHT_NAMES, type Rights, TableDef, TableDelete, TableQuery, TableUpdate, Update, rightsBits, type Arg } from "./builders.js";
 import { type Config, type Conn, type Connector, type Lease, Pool, configFromUrl } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
 import { type ReadValue, Timestamp, type Value, type WireValue, fromWire, toWire } from "./values.js";
@@ -116,6 +116,9 @@ function listed(names: readonly string[]): string {
 }
 
 function spec<S>(statement: { spec: S } | S): S {
+  if (statement instanceof TableQuery || statement instanceof TableUpdate || statement instanceof TableDelete) {
+    throw new TypeError(`${statement.constructor.name} has no access method; choose key(), range(), index(), whole(), planned(), etc.`);
+  }
   return statement instanceof Query ||
     statement instanceof Insert ||
     statement instanceof Update ||

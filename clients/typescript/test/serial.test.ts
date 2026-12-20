@@ -125,10 +125,10 @@ test("a transaction refused as the only writer because it spans shards is run be
     try {
       const work = (tx: Transaction) =>
         refusedAt.endsWith("of its own")
-          ? tx.query(Query.table("t")).catch((e: unknown) => {
+          ? tx.query(Query.table("t").planned()).catch((e: unknown) => {
               throw new Error("the work could not read", { cause: e });
             })
-          : tx.query(Query.table("t"));
+          : tx.query(Query.table("t").planned());
       const failed = await db.transaction(work).then(
         () => assert.fail("it did not fail"),
         (e: unknown) => e,

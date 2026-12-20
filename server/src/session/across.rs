@@ -840,7 +840,7 @@ mod tests {
     fn only_what_reads_is_sent_to_a_shard_a_second_time() {
         let prepared = |statement: Request| Request::Prepared { id: 0, statement: Some(Arc::new(statement)), params: Vec::new() };
         let batch = |statements: Vec<Request>| Request::Batch(statements.into_iter().map(|statement| BatchItem { statement, expect: None }).collect());
-        let read = || Request::Query(Query::table("t"));
+        let read = || Request::Query(Query::table("t").planned());
         let writes = || [Request::Insert(Insert::into("t").set("id", 1)), Request::Update(Update::table("t").key([1]).set("n", 2)), Request::Delete(Delete::from("t").key([1]))];
         for reads in [read(), prepared(read()), batch(vec![read(), prepared(read())]), Request::Describe, Request::Explain(Box::new(read())), Request::Admin(Admin::ListRoles)] {
             assert!(only_reads(&reads), "{reads:?}");

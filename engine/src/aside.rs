@@ -351,7 +351,7 @@ mod tests {
     }
 
     fn balances(db: &Arc<Database>) -> Vec<(i64, i64)> {
-        let rows = db.begin_read().query(&Query::table("accounts").columns(["id", "balance"]), None).unwrap().rows;
+        let rows = db.begin_read().query(&Query::table("accounts").planned().columns(["id", "balance"]), None).unwrap().rows;
         rows.iter().map(|row| match (&row[0], &row[1]) {
             (Value::Int(id), Value::Int(balance)) => (*id, *balance),
             other => panic!("{other:?}"),
@@ -506,7 +506,7 @@ mod tests {
         // the earlier one read.
         assert_eq!(run(&db, 3, |txn| txn.query(&Query::table("accounts").key([1]), None).map(|_| ())), Err(1));
         assert_eq!(run(&db, 3, |txn| txn.query(&Query::table("accounts").index("accounts_owner", database_protocol::query::KeyRange::eq(["ann"])), None).map(|_| ())), Err(1));
-        assert_eq!(run(&db, 3, |txn| txn.query(&Query::table("accounts").filter(col("balance").gt(0)), None).map(|_| ())), Err(1));
+        assert_eq!(run(&db, 3, |txn| txn.query(&Query::table("accounts").planned().filter(col("balance").gt(0)), None).map(|_| ())), Err(1));
         assert_eq!(run(&db, 3, |txn| txn.update(&pay(2, 1), None).map(|_| ())), Err(1));
         assert_eq!(run(&db, 3, |txn| txn.update(&pay(3, 1), None).map(|_| ())), Err(2));
         // A part that read a table by an index has set all of it aside.

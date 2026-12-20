@@ -583,7 +583,7 @@ fn sample_query() -> Query {
         .select("n", count().distinct())
         .select("score", when(col("x").gt(1), col("x") * 2 + 1, null()).cast(Type::Float))
         .select("j", col("doc").json_text([val("a"), val(0)]))
-        .select("s", scalar(Query::table("t").select("m", max(col("v")))))
+        .select("s", scalar(Query::table("t").planned().select("m", max(col("v")))))
         .distinct()
         .with_total()
 }
@@ -670,7 +670,7 @@ fn all_vectors() -> Vectors {
     v.request("now", 1500, Request::Now);
 
     // ---- queries
-    v.request("query.table", 60_000, Request::Query(Query::table("mails")));
+    v.request("query.table", 60_000, Request::Query(Query::table("mails").planned()));
     v.request("query.key", 60_000, Request::Query(Query::table("mails").key([val(7)])));
     v.request("query.keys", 60_000, Request::Query(Query::table("mails").keys([[val(1), val("a")], [val(2), val("b")]])));
     v.request("query.range", 60_000, Request::Query(Query::table("mails").range(KeyRange::new(Bound::excluded([val(10)]), Bound::Unbounded)).limit(50)));
@@ -685,7 +685,7 @@ fn all_vectors() -> Vectors {
     );
     v.request("query.sample", 1500, Request::Query(sample_query()));
     v.request("query.row", 60_000, Request::Query(Query::row().select("taken", exists(Query::table("t").key([val(1)]))).select("at", now())));
-    v.request("query.columns", 60_000, Request::Query(Query::table("mails").alias("m").columns(["m.subject", "date"])));
+    v.request("query.columns", 60_000, Request::Query(Query::table("mails").alias("m").planned().columns(["m.subject", "date"])));
     v.request("query.ancestors", 60_000, Request::Query(Query::table("pages").ancestors([[val(9)]], "parent_id")));
     v.request(
         "query.descendants",
@@ -696,7 +696,7 @@ fn all_vectors() -> Vectors {
     v.request(
         "query.order",
         60_000,
-        Request::Query(Query::table("t").order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last())),
+        Request::Query(Query::table("t").planned().order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last())),
     );
     let mut every = Query::row();
     for (i, value) in every_value().into_iter().enumerate() {
@@ -708,7 +708,7 @@ fn all_vectors() -> Vectors {
         every = every.select(name, call(func, [col("a")]));
     }
     v.request("query.every_function", 60_000, Request::Query(every));
-    let mut every = Query::table("t");
+    let mut every = Query::table("t").planned();
     for (op, name) in CMP_OPS {
         every = every.select(name, Expr::Cmp(op, Box::new(col("a")), Box::new(val(1))));
     }
@@ -723,7 +723,7 @@ fn all_vectors() -> Vectors {
         "query.every_expression",
         60_000,
         Request::Query(
-            Query::table("t")
+            Query::table("t").planned()
                 .select("value", val("x"))
                 .select("column", col("a"))
                 .select("qualified", col("t.a"))
@@ -737,7 +737,7 @@ fn all_vectors() -> Vectors {
                 .select("is_null", col("a").is_null())
                 .select("is_not_null", col("a").is_not_null())
                 .select("in", col("a").in_list(vec!["x", "y"]))
-                .select("not_in", col("a").not_in_list(list_of(Query::table("u").columns(["a"]))))
+                .select("not_in", col("a").not_in_list(list_of(Query::table("u").planned().columns(["a"]))))
                 .select("like", col("a").like("a\\%%"))
                 .select("not_like", col("a").not_like("_"))
                 .select("ilike", col("a").ilike("%A%"))
@@ -774,7 +774,7 @@ fn all_vectors() -> Vectors {
         ),
     );
     v.request("insert.set", 1500, Request::Insert(Insert::into("users").set("username", "ann").set("age", 30).returning(["id", "created"])));
-    v.request("insert.from_query", 1500, Request::Insert(Insert::into("t").columns(["a"]).from_query(Query::table("s").columns(["a"])).on_conflict_do_nothing()));
+    v.request("insert.from_query", 1500, Request::Insert(Insert::into("t").columns(["a"]).from_query(Query::table("s").planned().columns(["a"])).on_conflict_do_nothing()));
     v.request("insert.do_nothing_on", 1500, Request::Insert(Insert::into("t").set("a", 1).on_conflict_do_nothing_on("t_a").returning_all()));
     v.request("insert.empty", 1500, Request::Insert(Insert::into("t")));
     v.request("update.rows", 1500, Request::Update(Update::rows(sample_query()).set("hits", col("hits") + 1).returning(["hits"]).returning_expr("was", old("hits"))));
@@ -987,7 +987,7 @@ fn what_the_specification_says_of_limits_holds() {
         for _ in 1..depth {
             e = e.not();
         }
-        encode_request(&Request::Query(Query::table("t").filter(e)), 0)
+        encode_request(&Request::Query(Query::table("t").planned().filter(e)), 0)
     };
     // The query is one level, so 99 expressions inside it make 100.
     assert!(decode_request(&nested(99)).is_ok());

@@ -511,14 +511,61 @@ KeyRange KeyRange::nulls() const {
 
 // --------------------------------------------------------------- queries
 
-Query Query::table(std::string_view name) {
+TableQuery TableQuery::alias(std::string_view alias) const {
+    return TableQuery(table_, std::string(alias));
+}
+
+Query TableQuery::planned() const {
     ast::QuerySpec spec;
-    spec.table = std::string(name);
+    spec.table = table_;
+    spec.alias = alias_;
     return Query(std::move(spec));
 }
 
+Query TableQuery::key(std::vector<Expr> key) const {
+    return planned().key(std::move(key));
+}
+
+Query TableQuery::keys(std::vector<std::vector<Expr>> keys) const {
+    return planned().keys(std::move(keys));
+}
+
+Query TableQuery::range(const KeyRange& range) const {
+    return planned().range(range);
+}
+
+Query TableQuery::index(std::string_view index, const KeyRange& range) const {
+    return planned().index(index, range);
+}
+
+Query TableQuery::index_ranges(std::string_view index, std::vector<KeyRange> ranges) const {
+    return planned().index_ranges(index, std::move(ranges));
+}
+
+Query TableQuery::ancestors(std::vector<std::vector<Expr>> start, std::string_view parent) const {
+    return planned().ancestors(std::move(start), parent);
+}
+
+Query TableQuery::descendants(std::vector<std::vector<Expr>> start, std::string_view parent, std::string_view index) const {
+    return planned().descendants(std::move(start), parent, index);
+}
+
+Query TableQuery::search(std::string_view index, std::vector<Expr> prefix, const Expr& query) const {
+    return planned().search(index, std::move(prefix), query);
+}
+
+Query TableQuery::whole() const {
+    return planned().whole();
+}
+
+TableQuery Query::table(std::string_view name) {
+    return TableQuery(std::string(name));
+}
+
 Query Query::row() {
-    return table("");
+    ast::QuerySpec spec;
+    spec.table = "";
+    return Query(std::move(spec));
 }
 
 Query Query::alias(std::string_view alias) const {
@@ -840,14 +887,46 @@ Insert Insert::returning_all() const {
     return Insert(std::move(spec));
 }
 
+TableUpdate TableUpdate::alias(std::string_view alias) const {
+    return TableUpdate(table_, std::string(alias));
+}
+
+Update TableUpdate::key(std::vector<Expr> key) const {
+    return Update::rows(TableQuery(table_, alias_).key(std::move(key)));
+}
+
+Update TableUpdate::keys(std::vector<std::vector<Expr>> keys) const {
+    return Update::rows(TableQuery(table_, alias_).keys(std::move(keys)));
+}
+
+Update TableUpdate::range(const KeyRange& range) const {
+    return Update::rows(TableQuery(table_, alias_).range(range));
+}
+
+Update TableUpdate::index(std::string_view index, const KeyRange& range) const {
+    return Update::rows(TableQuery(table_, alias_).index(index, range));
+}
+
+Update TableUpdate::index_ranges(std::string_view index, std::vector<KeyRange> ranges) const {
+    return Update::rows(TableQuery(table_, alias_).index_ranges(index, std::move(ranges)));
+}
+
+Update TableUpdate::whole() const {
+    return Update::rows(TableQuery(table_, alias_).whole());
+}
+
+Update TableUpdate::planned() const {
+    return Update::rows(TableQuery(table_, alias_).planned());
+}
+
 Update Update::rows(const Query& rows) {
     ast::UpdateSpec spec;
     spec.rows = rows.spec();
     return Update(std::move(spec));
 }
 
-Update Update::table(std::string_view name) {
-    return rows(Query::table(name));
+TableUpdate Update::table(std::string_view name) {
+    return TableUpdate(std::string(name));
 }
 
 Update Update::key(std::vector<Expr> key) const {
@@ -890,14 +969,46 @@ Update Update::returning_all() const {
     return Update(std::move(spec));
 }
 
+TableDelete TableDelete::alias(std::string_view alias) const {
+    return TableDelete(table_, std::string(alias));
+}
+
+Delete TableDelete::key(std::vector<Expr> key) const {
+    return Delete::rows(TableQuery(table_, alias_).key(std::move(key)));
+}
+
+Delete TableDelete::keys(std::vector<std::vector<Expr>> keys) const {
+    return Delete::rows(TableQuery(table_, alias_).keys(std::move(keys)));
+}
+
+Delete TableDelete::range(const KeyRange& range) const {
+    return Delete::rows(TableQuery(table_, alias_).range(range));
+}
+
+Delete TableDelete::index(std::string_view index, const KeyRange& range) const {
+    return Delete::rows(TableQuery(table_, alias_).index(index, range));
+}
+
+Delete TableDelete::index_ranges(std::string_view index, std::vector<KeyRange> ranges) const {
+    return Delete::rows(TableQuery(table_, alias_).index_ranges(index, std::move(ranges)));
+}
+
+Delete TableDelete::whole() const {
+    return Delete::rows(TableQuery(table_, alias_).whole());
+}
+
+Delete TableDelete::planned() const {
+    return Delete::rows(TableQuery(table_, alias_).planned());
+}
+
 Delete Delete::rows(const Query& rows) {
     ast::DeleteSpec spec;
     spec.rows = rows.spec();
     return Delete(std::move(spec));
 }
 
-Delete Delete::from(std::string_view table) {
-    return rows(Query::table(table));
+TableDelete Delete::from(std::string_view table) {
+    return TableDelete(std::string(table));
 }
 
 Delete Delete::key(std::vector<Expr> key) const {

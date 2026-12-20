@@ -605,24 +605,111 @@ func selectColumns(names []string, short bool) []ast.Select {
 
 var allColumns = []ast.Select{{Name: AllColumns, Expr: ast.Column{Name: AllColumns}}}
 
+// TableQuery is a table named by QueryTable before a way in is chosen.
+//
+// Cannot be filtered or executed until an access method is selected
+// (Key, Keys, Range, Index, IndexRanges, Ancestors, Descendants, Search,
+// Whole, or Planned), preventing accidental unindexed full-table scans
+// at compile time.
+type TableQuery struct {
+	table string
+	alias *string
+}
+
+func (t TableQuery) Alias(alias string) TableQuery {
+	t.alias = &alias
+	return t
+}
+
+func (t TableQuery) withAccess(access ast.Access) Query {
+	return Query{ast.QuerySpec{Table: t.table, Alias: t.alias, Access: access}}
+}
+
+// Key is the row with this primary key.
+func (t TableQuery) Key(key ...any) Query {
+	return t.withAccess(ast.Primary{Ranges: []ast.KeyRangeSpec{KeyEq(key...).spec}})
+}
+
+// Keys is the rows with these primary keys, in the order given.
+func (t TableQuery) Keys(keys ...[]any) Query {
+	ranges := make([]ast.KeyRangeSpec, len(keys))
+	for i, k := range keys {
+		ranges[i] = KeyEq(k...).spec
+	}
+	return t.withAccess(ast.Primary{Ranges: ranges})
+}
+
+// Range is the rows whose primary key is in the range.
+func (t TableQuery) Range(r KeyRange) Query {
+	return t.withAccess(ast.Primary{Ranges: []ast.KeyRangeSpec{r.spec}})
+}
+
+// Index is the rows through an index, in its order.
+func (t TableQuery) Index(index string, r KeyRange) Query {
+	return t.withAccess(ast.Index{Index: index, Ranges: []ast.KeyRangeSpec{r.spec}})
+}
+
+// IndexRanges is the rows through an index, one range after another: IN
+// over a key.
+func (t TableQuery) IndexRanges(index string, ranges ...KeyRange) Query {
+	specs := make([]ast.KeyRangeSpec, len(ranges))
+	for i, r := range ranges {
+		specs[i] = r.spec
+	}
+	return t.withAccess(ast.Index{Index: index, Ranges: specs})
+}
+
+// Ancestors is the rows above the start rows: each one's parent,
+// grandparent, and so on. parent is the column holding the parent's
+// primary key.
+func (t TableQuery) Ancestors(start [][]any, parent string) Query {
+	return t.withAccess(ast.Walk{Start: startKeys(start), Parent: parent, Direction: ast.DirectionUp, MaxDepth: 1000})
+}
+
+// Descendants is the rows below the start rows. index is an index whose
+// first key is the parent column.
+func (t TableQuery) Descendants(start [][]any, parent, index string) Query {
+	return t.withAccess(ast.Walk{Start: startKeys(start), Parent: parent, Direction: ast.DirectionDown, Index: &index, MaxDepth: 1000})
+}
+
+// Search is the rows whose indexed text holds every word of query.
+func (t TableQuery) Search(index string, prefix []any, query any) Query {
+	return t.withAccess(ast.Search{Index: index, Prefix: nodes(prefix), Query: node(query)})
+}
+
+// Whole is every row, read from the table itself in primary key order,
+// whatever the filter: the server chooses no other way in. For a query
+// meant to read the whole table, and for comparing a chosen way with it.
+func (t TableQuery) Whole() Query {
+	return t.withAccess(ast.Whole{})
+}
+
+// Planned leaves the way in to the server, which reads a range of the
+// primary key or of an index where the filter proves the answer is the
+// same, and otherwise scans the whole table.
+func (t TableQuery) Planned() Query {
+	return t.withAccess(ast.EveryRow())
+}
+
 // Query is a read as the client states it. A query names its way in (the
 // primary key, one index, a tree walk or a full-text search) and the
 // range of keys to read; the server reads those rows in key order and
 // applies the rest in a fixed sequence: joins, Each, Filter, grouping,
-// sort, offset and limit, select. A query that names no way in
-// (QueryTable as it stands) is given a range by the server where its
-// filter is one, and answers the same either way; one that says Whole
-// is not.
+// sort, offset and limit, select. A query that says Planned is given a
+// range by the server where its filter is one, and answers the same
+// either way; one that says Whole is not.
 type Query struct{ spec ast.QuerySpec }
 
 // Spec is the plain data the wire carries.
 func (q Query) Spec() ast.QuerySpec { return q.spec }
 
-// QueryTable is every row of a table, in primary key order, until narrowed.
-func QueryTable(name string) Query { return Query{ast.QuerySpec{Table: name, Access: ast.EveryRow()}} }
+// QueryTable starts a query against name. Choose a way in (Key, Keys,
+// Range, Index, IndexRanges, Ancestors, Descendants, Search, Whole, or
+// Planned) to obtain a Query.
+func QueryTable(name string) TableQuery { return TableQuery{table: name} }
 
 // QueryRow is one row of no table, to compute what needs none.
-func QueryRow() Query { return QueryTable("") }
+func QueryRow() Query { return Query{ast.QuerySpec{Table: "", Access: ast.EveryRow()}} }
 
 func (q Query) Alias(alias string) Query {
 	q.spec.Alias = &alias
@@ -945,6 +1032,52 @@ func (i Insert) ReturningAll() Insert {
 	return i
 }
 
+// TableUpdate is a table named by UpdateTable before a way in is chosen.
+//
+// Cannot be assigned or executed until an access method is selected
+// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned).
+type TableUpdate struct {
+	table string
+	alias *string
+}
+
+func (t TableUpdate) Alias(alias string) TableUpdate {
+	t.alias = &alias
+	return t
+}
+
+func (t TableUpdate) tableQuery() TableQuery {
+	return TableQuery{table: t.table, alias: t.alias}
+}
+
+func (t TableUpdate) Key(key ...any) Update {
+	return UpdateRows(t.tableQuery().Key(key...))
+}
+
+func (t TableUpdate) Keys(keys ...[]any) Update {
+	return UpdateRows(t.tableQuery().Keys(keys...))
+}
+
+func (t TableUpdate) Range(r KeyRange) Update {
+	return UpdateRows(t.tableQuery().Range(r))
+}
+
+func (t TableUpdate) Index(index string, r KeyRange) Update {
+	return UpdateRows(t.tableQuery().Index(index, r))
+}
+
+func (t TableUpdate) IndexRanges(index string, ranges ...KeyRange) Update {
+	return UpdateRows(t.tableQuery().IndexRanges(index, ranges...))
+}
+
+func (t TableUpdate) Whole() Update {
+	return UpdateRows(t.tableQuery().Whole())
+}
+
+func (t TableUpdate) Planned() Update {
+	return UpdateRows(t.tableQuery().Planned())
+}
+
 // Update changes the rows a query finds. The query's table is the one
 // updated; its joins only help choose rows and supply values.
 type Update struct{ spec ast.UpdateSpec }
@@ -952,8 +1085,9 @@ type Update struct{ spec ast.UpdateSpec }
 // Spec is the plain data the wire carries.
 func (u Update) Spec() ast.UpdateSpec { return u.spec }
 
-// UpdateTable is every row of the table, until narrowed with Key, Index or Filter.
-func UpdateTable(name string) Update { return Update{ast.UpdateSpec{Rows: QueryTable(name).spec}} }
+// UpdateTable starts an update against name. Choose a way in (Key, Keys,
+// Range, Index, IndexRanges, Whole, or Planned) to obtain an Update.
+func UpdateTable(name string) TableUpdate { return TableUpdate{table: name} }
 
 // UpdateRows is the rows the query finds.
 func UpdateRows(rows Query) Update { return Update{ast.UpdateSpec{Rows: rows.spec}} }
@@ -998,14 +1132,61 @@ func (u Update) ReturningAll() Update {
 	return u
 }
 
+// TableDelete is a table named by DeleteFrom before a way in is chosen.
+//
+// Cannot be filtered or executed until an access method is selected
+// (Key, Keys, Range, Index, IndexRanges, Whole, or Planned).
+type TableDelete struct {
+	table string
+	alias *string
+}
+
+func (t TableDelete) Alias(alias string) TableDelete {
+	t.alias = &alias
+	return t
+}
+
+func (t TableDelete) tableQuery() TableQuery {
+	return TableQuery{table: t.table, alias: t.alias}
+}
+
+func (t TableDelete) Key(key ...any) Delete {
+	return DeleteRows(t.tableQuery().Key(key...))
+}
+
+func (t TableDelete) Keys(keys ...[]any) Delete {
+	return DeleteRows(t.tableQuery().Keys(keys...))
+}
+
+func (t TableDelete) Range(r KeyRange) Delete {
+	return DeleteRows(t.tableQuery().Range(r))
+}
+
+func (t TableDelete) Index(index string, r KeyRange) Delete {
+	return DeleteRows(t.tableQuery().Index(index, r))
+}
+
+func (t TableDelete) IndexRanges(index string, ranges ...KeyRange) Delete {
+	return DeleteRows(t.tableQuery().IndexRanges(index, ranges...))
+}
+
+func (t TableDelete) Whole() Delete {
+	return DeleteRows(t.tableQuery().Whole())
+}
+
+func (t TableDelete) Planned() Delete {
+	return DeleteRows(t.tableQuery().Planned())
+}
+
 // Delete removes the rows a query finds from the query's table.
 type Delete struct{ spec ast.DeleteSpec }
 
 // Spec is the plain data the wire carries.
 func (d Delete) Spec() ast.DeleteSpec { return d.spec }
 
-// DeleteFrom is every row of the table, until narrowed with Key, Index or Filter.
-func DeleteFrom(table string) Delete { return Delete{ast.DeleteSpec{Rows: QueryTable(table).spec}} }
+// DeleteFrom starts a delete against table. Choose a way in (Key, Keys,
+// Range, Index, IndexRanges, Whole, or Planned) to obtain a Delete.
+func DeleteFrom(table string) TableDelete { return TableDelete{table: table} }
 
 // DeleteRows is the rows the query finds.
 func DeleteRows(rows Query) Delete { return Delete{ast.DeleteSpec{Rows: rows.spec}} }

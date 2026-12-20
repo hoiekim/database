@@ -1302,7 +1302,7 @@ fn what_would_restore_a_damaged_database_is_not_removed_for_its_age() {
     engine.archive_report("test", false).unwrap_or_else(|e| panic!("the archive is not whole: {e}"));
     let back = restore(&engine, Moment::End, "back");
     verify(&back, &model);
-    let count = back.begin_read().query(&Query::table("later").select("n", database_protocol::expr::count()), None).unwrap();
+    let count = back.begin_read().query(&Query::table("later").whole().select("n", database_protocol::expr::count()), None).unwrap();
     assert_eq!(count.rows[0][0], Value::Int(later));
     verify(&restore(&engine, moment(&made[1]), "then"), &made[1].model);
     // And to restore it over the damaged database itself, which is what

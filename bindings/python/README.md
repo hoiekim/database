@@ -22,7 +22,7 @@ with hoie_database.open("./data") as here:      # the directory a server would b
         TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("name", Type.TEXT)).primary_key(["id"])
     )
     db.insert(Insert.into("items").set("id", 1).set("name", "nut"))
-    items = db.query(Query.table("items"))
+    items = db.query(Query.table("items").whole())
 ```
 
 The package exports everything `hoie_database_client` does, and `hoie_database.open`

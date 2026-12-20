@@ -571,9 +571,9 @@ mod tests {
         assert_eq!(both, on(&map, 7).with(on(&map, 8)));
         // Nothing that fixes the shard key: every shard.
         for every in [
-            Query::table("orders"),
+            Query::table("orders").planned(),
             Query::table("orders").index("orders_item", KeyRange::eq([3])),
-            Query::table("orders").filter(col("customer").eq(7)),
+            Query::table("orders").planned().filter(col("customer").eq(7)),
             Query::table("orders").range(KeyRange::new(Bound::included([7]), Bound::included([9]))),
             Query::table("orders").key([col("n"), col("n")]),
             Query::table("orders").key([Value::Text("7".into()), Value::Int(1)]),
@@ -614,14 +614,14 @@ mod tests {
         let joined = |inner: Query| Request::Query(Query::table("orders").key([7, 1]).join(inner));
         assert_eq!(route(joined(Query::table("returns").key([col("customer"), col("n")]))), on(&map, 7));
         assert_eq!(route(joined(Query::table("returns").range(KeyRange::eq([col("customer")])))), on(&map, 7));
-        assert_eq!(route(Request::Query(Query::table("orders").alias("o").join(Query::table("returns").key([Expr::Column(Some("o".into()), "customer".into()), col("n")])))), Route::Every);
+        assert_eq!(route(Request::Query(Query::table("orders").alias("o").planned().join(Query::table("returns").key([Expr::Column(Some("o".into()), "customer".into()), col("n")])))), Route::Every);
         assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", scalar(Query::table("returns").key([col("customer"), col("n")]).columns(["n"]))))), on(&map, 7));
         // Not on the key, on another table's column of its name, or on
         // a key of another type: wherever the rows may be.
         for inner in [
             Query::table("returns").key([col("n"), col("n")]),
             Query::table("returns").key([Expr::Column(Some("x".into()), "customer".into()), col("n")]),
-            Query::table("returns").filter(col("customer").eq(col("n"))),
+            Query::table("returns").planned().filter(col("customer").eq(col("n"))),
             Query::table("named").key([col("customer")]),
         ] {
             assert_eq!(route(joined(inner.clone())), Route::Every, "{inner:?}");
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(route(Request::Query(Query::table("orders").key([7, 1]).join(Query::table("items").key([col("item")])).join(Query::table("returns").key([col("customer"), col("n")])))), on(&map, 7));
         assert_eq!(route(Request::Query(Query::table("orders").key([7, 1]).join(Query::table("customers").key([col("item")])).join(Query::table("returns").key([col("customer"), col("n")])))), Route::Every, "the customers have a column of that name too");
         // A query inside that names no shard: every shard.
-        assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", scalar(Query::table("orders").filter(col("n").eq(1)).columns(["item"]))))), Route::Every);
+        assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", scalar(Query::table("orders").planned().filter(col("n").eq(1)).columns(["item"]))))), Route::Every);
         // A batch runs where its statements do.
         let item = |statement: Request| BatchItem { statement, expect: None };
         let batch = Request::Batch(vec![item(Request::Query(Query::table("items").key([3]))), item(Request::Update(Update::table("orders").key([7, 1]).set("item", 4))), item(Request::Delete(Delete::from("orders").key([7, 2])))]);
@@ -644,29 +644,29 @@ mod tests {
     #[test]
     fn each_shard_runs_a_statement_for_several_only_if_it_reads_no_other_shard() {
         let map = map();
-        let all = |inner: Query| Request::Query(Query::table("orders").join(inner));
+        let all = |inner: Query| Request::Query(Query::table("orders").planned().join(inner));
         let price = scalar(Query::table("items").key([3]).columns(["price"]));
         for statement in [
-            Request::Query(Query::table("orders")),
+            Request::Query(Query::table("orders").planned()),
             all(Query::table("items").key([col("item")])),
             all(Query::table("returns").key([col("customer"), col("n")])),
-            Request::Query(Query::table("orders").filter(col("item").eq(price.clone()))),
-            Request::Update(Update::table("orders").filter(col("n").eq(1)).set("item", price)),
-            Request::Delete(Delete::from("orders").filter(col("n").eq(1))),
+            Request::Query(Query::table("orders").planned().filter(col("item").eq(price.clone()))),
+            Request::Update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", price)),
+            Request::Delete(Delete::from("orders").planned().filter(col("n").eq(1))),
             Request::Prepared { id: 0, statement: Some(std::sync::Arc::new(all(Query::table("returns").range(KeyRange::eq([col("customer")]))))), params: vec![Value::Int(1)] },
         ] {
             assert!(map.apart(&statement, &[]), "{statement:?}");
         }
         let another = scalar(Query::table("orders").key([7, 1]).columns(["item"]));
-        let anywhere = scalar(Query::table("orders").filter(col("n").eq(2)).columns(["item"]));
+        let anywhere = scalar(Query::table("orders").planned().filter(col("n").eq(2)).columns(["item"]));
         for statement in [
             all(Query::table("returns").key([col("n"), col("n")])),
-            all(Query::table("returns").filter(col("customer").eq(col("n")))),
+            all(Query::table("returns").planned().filter(col("customer").eq(col("n")))),
             all(Query::table("orders").alias("o").key([7, 1])),
-            Request::Query(Query::table("orders").filter(col("item").eq(another.clone()))),
-            Request::Query(Query::table("orders").filter(col("item").eq(anywhere.clone()))),
-            Request::Update(Update::table("orders").filter(col("n").eq(1)).set("item", another)),
-            Request::Delete(Delete::from("orders").filter(col("item").eq(anywhere))),
+            Request::Query(Query::table("orders").planned().filter(col("item").eq(another.clone()))),
+            Request::Query(Query::table("orders").planned().filter(col("item").eq(anywhere.clone()))),
+            Request::Update(Update::table("orders").planned().filter(col("n").eq(1)).set("item", another)),
+            Request::Delete(Delete::from("orders").planned().filter(col("item").eq(anywhere))),
         ] {
             assert!(!map.apart(&statement, &[]), "{statement:?}");
         }

@@ -159,12 +159,12 @@ var administration = []test{
 		e.must(admin.Restore(ctx, bytes.NewReader(dump.Bytes()), true))
 		// The database was replaced under the old connections: they are
 		// told to reconnect, and a new client reads what the dump held.
-		_, err = db.Query(ctx, database.QueryTable("users"))
+		_, err = db.Query(ctx, database.QueryTable("users").Planned())
 		e.code(database.CodeUnavailable, err)
 		restored := e.connect(s.Config(e.name))
-		e.same(e.rows(restored.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann", "bob"})
+		e.same(e.rows(restored.Query(ctx, database.QueryTable("users").Planned())).Column("name"), []any{"ann", "bob"})
 		e.code(database.CodeInvalidRequest, admin.Restore(ctx, bytes.NewReader(dump.Bytes()[:written/2]), true))
-		e.same(e.rows(restored.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann", "bob"})
+		e.same(e.rows(restored.Query(ctx, database.QueryTable("users").Planned())).Column("name"), []any{"ann", "bob"})
 	}},
 }
 
@@ -196,13 +196,13 @@ var roles = []test{
 		// R-A1: the role is named in the greeting's database, which this
 		// client's protocol version has like every other.
 		reader := e.connect(roleConfig(e, s, "reader", "reader-password"))
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name"))).ColumnAt(0), []any{"ann"})
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Planned().Columns("name"))).ColumnAt(0), []any{"ann"})
 		byURL := e.connect(fmt.Sprintf("database://%s:reader-password@127.0.0.1:%d?role=reader", e.name, s.Port))
-		e.same(e.rows(byURL.Query(ctx, database.QueryTable("users"))).Len(), 1)
+		e.same(e.rows(byURL.Query(ctx, database.QueryTable("users").Planned())).Len(), 1)
 
 		// R-A2: no statement reads or changes a table without the right,
 		// and the refusal names the role.
-		_, err := reader.Query(ctx, database.QueryTable("orders"))
+		_, err := reader.Query(ctx, database.QueryTable("orders").Planned())
 		read := e.code(database.CodeAccessDenied, err)
 		e.contains(read.Message, `role "reader"`)
 		e.contains(read.Message, `"orders"`)
@@ -212,10 +212,10 @@ var roles = []test{
 				return err
 			},
 			func() error {
-				return update(reader, database.UpdateTable("users").Filter(database.Col("name").Eq("ann")).Set("age", 1))
+				return update(reader, database.UpdateTable("users").Planned().Filter(database.Col("name").Eq("ann")).Set("age", 1))
 			},
 			func() error {
-				_, err := reader.Delete(ctx, database.DeleteFrom("users").Filter(database.Col("name").Eq("ann")))
+				_, err := reader.Delete(ctx, database.DeleteFrom("users").Planned().Filter(database.Col("name").Eq("ann")))
 				return err
 			},
 			func() error { return reader.DropTable(ctx, "users") },
@@ -224,12 +224,12 @@ var roles = []test{
 			e.contains(e.code(database.CodeAccessDenied, write()).Message, `role "reader"`)
 		}
 		// The role is still served after a refusal, and nothing was changed.
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name", "age"))).Maps(), []map[string]any{{"name": "ann", "age": int64(0)}})
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Planned().Columns("name", "age"))).Maps(), []map[string]any{{"name": "ann", "age": int64(0)}})
 
 		// The database's own password does beside the role what it always did.
 		e.rows(e.db.Insert(ctx, database.InsertInto("users").Set("name", "bob")))
-		e.same(e.rows(e.db.Query(ctx, database.QueryTable("orders"))).Len(), 0)
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Columns("name").OrderBy(database.Col("name")))).ColumnAt(0), []any{"ann", "bob"})
+		e.same(e.rows(e.db.Query(ctx, database.QueryTable("orders").Planned())).Len(), 0)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Planned().Columns("name").OrderBy(database.Col("name")))).ColumnAt(0), []any{"ann", "bob"})
 	}),
 	withReader("ARoleConnectsWithItsOwnPasswordAndNoOther", func(e *env, s *Server) {
 		// R-A1: the password that opens a role's connection is the role's.
@@ -246,18 +246,18 @@ var roles = []test{
 	}),
 	withReader("ARevokeBindsTheNextStatementOfARoleAlreadyConnected", func(e *env, s *Server) {
 		reader := e.connect(roleConfig(e, s, "reader", "reader-password"))
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Planned())).Len(), 1)
 		// R-A4: the revoke is answered when it returns, and the read that
 		// begins after it goes over the connection made before it.
 		e.must(e.db.Roles().Revoke(ctx, "reader", database.RightsRead, "users"))
-		_, err := reader.Query(ctx, database.QueryTable("users"))
+		_, err := reader.Query(ctx, database.QueryTable("users").Planned())
 		e.contains(e.code(database.CodeAccessDenied, err).Message, `role "reader"`)
 		e.must(e.db.Roles().GrantEverywhere(ctx, "reader", database.RightsRead))
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("users"))).Len(), 1)
-		e.same(e.rows(reader.Query(ctx, database.QueryTable("orders"))).Len(), 0)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("users").Planned())).Len(), 1)
+		e.same(e.rows(reader.Query(ctx, database.QueryTable("orders").Planned())).Len(), 0)
 		// The operator's command and the client change the same roles.
 		s.Role(e, "", "revoke", e.name, "reader", "read")
-		_, err = reader.Query(ctx, database.QueryTable("orders"))
+		_, err = reader.Query(ctx, database.QueryTable("orders").Planned())
 		e.code(database.CodeAccessDenied, err)
 		listed, err := e.db.Roles().List(ctx)
 		e.must(err)
@@ -326,8 +326,8 @@ var roles = []test{
 		e.same(clerk[1].Rights.Names(), []string{"read", "update"})
 		e.must(roles.RevokeEverywhere(ctx, "clerk", database.RightsSchema))
 		clerkDb := e.connect(roleConfig(e, s, "clerk", "p"))
-		e.same(e.rows(clerkDb.Query(ctx, database.QueryTable("users").Columns("name"))).ColumnAt(0), []any{"cy"})
-		e.must(update(clerkDb, database.UpdateTable("users").Filter(database.Col("name").Eq("cy")).Set("age", 2)))
+		e.same(e.rows(clerkDb.Query(ctx, database.QueryTable("users").Planned().Columns("name"))).ColumnAt(0), []any{"cy"})
+		e.must(update(clerkDb, database.UpdateTable("users").Planned().Filter(database.Col("name").Eq("cy")).Set("age", 2)))
 		_, err := clerkDb.Insert(ctx, database.InsertInto("users").Set("name", "dee"))
 		e.code(database.CodeAccessDenied, err)
 		e.code(database.CodeAccessDenied, clerkDb.DropTable(ctx, "orders"))
@@ -380,11 +380,11 @@ var restarts = []test{
 		e.must(admin.DropDatabase(ctx, "moved"))
 		e.must(admin.CreateDatabase(ctx, "moved", Password))
 		// The connection it had is told so once, and is not kept.
-		_, err := db.Query(ctx, database.QueryTable("t"))
+		_, err := db.Query(ctx, database.QueryTable("t").Planned())
 		e.code(database.CodeUnavailable, err)
 		e.must(db.CreateTable(ctx, table))
 		e.rows(db.Insert(ctx, database.InsertInto("t").Set("id", 2)))
-		e.same(e.rows(db.Query(ctx, database.QueryTable("t"))).ColumnAt(0), ints(2))
+		e.same(e.rows(db.Query(ctx, database.QueryTable("t").Planned())).ColumnAt(0), ints(2))
 	}},
 }
 
@@ -435,8 +435,8 @@ func overTLS(t *testing.T, h Harness) {
 		e.must(secured.CreateTable(ctx, database.NewTable("notes").Column(database.NewColumn("id", database.TypeInt)).PrimaryKey("id")))
 		e.rows(secured.Insert(ctx, database.InsertInto("notes").Set("id", 1)))
 		e.rows(clear.Insert(ctx, database.InsertInto("notes").Set("id", 2)))
-		e.same(e.rows(secured.Query(ctx, database.QueryTable("notes"))).ColumnAt(0), ints(1, 2))
-		e.same(e.rows(clear.Query(ctx, database.QueryTable("notes"))).ColumnAt(0), ints(1, 2))
+		e.same(e.rows(secured.Query(ctx, database.QueryTable("notes").Planned())).ColumnAt(0), ints(1, 2))
+		e.same(e.rows(clear.Query(ctx, database.QueryTable("notes").Planned())).ColumnAt(0), ints(1, 2))
 	})
 
 	// R-O12: a server the client cannot verify is not sent a greeting, also

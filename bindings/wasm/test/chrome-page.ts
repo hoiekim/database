@@ -43,7 +43,7 @@ async function first(): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.insert(Insert.into("accounts").set("id", 2).set("balance", 20));
   });
-  check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20]), "the rows written were not read back");
+  check(same((await db.query(Query.table("accounts").whole())).column("balance"), [10, 20]), "the rows written were not read back");
   // Held against every other worker of the site until it is closed.
   await refused(open("tests/shop-data"), "a second opening while it was open");
 
@@ -65,14 +65,14 @@ async function first(): Promise<void> {
     check(stats.split("\n").some((line) => line.startsWith("cache: ") && line.includes(" of 512 pages")), `the page cache was not as set: ${stats}`);
     await (await set.admin()).admin.restore(dump("shop", [[1, 10], [2, 20]]));
     const restored = await set.database("shop");
-    check(same((await restored.query(Query.table("accounts"))).column("balance"), [10, 20]), "the dump was not restored");
+    check(same((await restored.query(Query.table("accounts").whole())).column("balance"), [10, 20]), "the dump was not restored");
     const seen = await restored.serial(async (tx) => {
       const seen = (await tx.get("accounts", [1]))!.int("balance");
       await tx.update(Update.table("accounts").key([1]).set("balance", col("balance").add(5)));
       return seen;
     });
     check(seen === 10, `a serial transaction saw ${seen}`);
-    check(same((await restored.query(Query.table("accounts"))).column("balance"), [15, 20]), "a serial transaction's commit was not kept");
+    check(same((await restored.query(Query.table("accounts").whole())).column("balance"), [15, 20]), "a serial transaction's commit was not kept");
   } finally {
     await set.close();
   }
@@ -89,7 +89,7 @@ async function first(): Promise<void> {
 async function second(): Promise<void> {
   const here = await open("tests/shop-data");
   const db = await here.database("shop");
-  check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20]), "the rows were not kept from the first loading");
+  check(same((await db.query(Query.table("accounts").whole())).column("balance"), [10, 20]), "the rows were not kept from the first loading");
   check(same(await (await here.admin()).admin.listDatabases(), ["shop"]), "the databases kept were not the one made");
   // Left without closing.
   await db.insert(Insert.into("accounts").set("id", 3).set("balance", 30));
@@ -99,7 +99,7 @@ async function third(): Promise<void> {
   const here = await open("tests/shop-data");
   try {
     const db = await here.database("shop");
-    check(same((await db.query(Query.table("accounts"))).column("balance"), [10, 20, 30]), "what the page left unclosed was not kept");
+    check(same((await db.query(Query.table("accounts").whole())).column("balance"), [10, 20, 30]), "what the page left unclosed was not kept");
   } finally {
     await here.close();
   }

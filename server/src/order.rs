@@ -522,14 +522,14 @@ fn decode_body(bytes: &[u8]) -> DbResult<Vec<(u32, Vec<u8>)>> {
 
 /// The oldest entry still in the order, as a query in a batch on it.
 fn oldest() -> Query {
-    Query::table("entries").limit(1).columns(["position"])
+    Query::table("entries").planned().limit(1).columns(["position"])
 }
 
 /// Gives a transaction across shards its place in the order of
 /// `database`: one commit of the order, which holds the entry and, for
 /// each shard, which entry it follows there.
 async fn append(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Vec<u8>)>) -> DbResult<Entry> {
-    let newest = || scalar(Query::table("entries").reverse().limit(1).columns(["position"]));
+    let newest = || scalar(Query::table("entries").planned().reverse().limit(1).columns(["position"]));
     let mut items = vec![BatchItem { statement: Request::Insert(Insert::into("entries").set("role", role).set("body", Value::Bytes(encode_body(&parts))).returning(["position", "at"])), expect: Some(1) }];
     for (shard, _) in &parts {
         let before = scalar(Query::table("ran").range(KeyRange::eq([i64::from(*shard)])).reverse().limit(1).columns(["position"]));
@@ -750,7 +750,7 @@ fn answered(words: Vec<Word>, parts: &[(u32, Part)]) -> DbResult<Vec<Vec<Vec<Res
 async fn sweep(state: &Arc<State>, database: &str) -> DbResult<()> {
     let cluster = state.cluster.as_ref().expect("a server in a cluster");
     let before = database_protocol::time::now_micros() - cluster.settle_after.as_micros() as i64;
-    let old = Query::table("entries").filter(col("at").lt(Value::Timestamp(before))).limit(64).columns(["position"]);
+    let old = Query::table("entries").planned().filter(col("at").lt(Value::Timestamp(before))).limit(64).columns(["position"]);
     let old = match cluster.peers.ask(state, &order_name(database), &Request::Query(old), 1).await?.pop() {
         Some(Response::Rows { set, .. }) => set.rows,
         other => return Err(DbError::new(ErrorCode::Internal, format!("the order answered {other:?}"))),
@@ -802,7 +802,7 @@ pub(crate) fn sweeping(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 }
                 // Read here, not asked for: a look that finds nothing
                 // is no use of the order.
-                let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").limit(1).columns(["at"]), None));
+                let oldest = crate::session::in_place(|| order.begin_read().query(&Query::table("entries").planned().limit(1).columns(["at"]), None));
                 let Ok(Some(Value::Timestamp(at))) = oldest.map(|set| set.rows.first().and_then(|row| row.first().cloned())) else { continue };
                 left = true;
                 cluster.activity(&state, &name);

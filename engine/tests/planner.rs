@@ -377,9 +377,9 @@ impl Gen<'_> {
             }
             // A subquery that reads the row.
             74 | 75 => match rng.below(3) {
-                0 => exists(Query::table("u").filter(col("u.i").eq(col(&format!("{}.i", self.alias))))),
-                1 => self.column(rng, "i").in_list(list_of(Query::table("u").columns(["i"]))),
-                _ => exists(Query::table("u").filter(col("u.id").eq(col(&format!("{}.j", self.alias))).and(col("u.ok")))),
+                0 => exists(Query::table("u").planned().filter(col("u.i").eq(col(&format!("{}.i", self.alias))))),
+                1 => self.column(rng, "i").in_list(list_of(Query::table("u").planned().columns(["i"]))),
+                _ => exists(Query::table("u").planned().filter(col("u.id").eq(col(&format!("{}.j", self.alias))).and(col("u.ok")))),
             },
             // A partial index's own condition, as the index has it or by
             // the table's name.
@@ -452,7 +452,7 @@ impl Gen<'_> {
     /// names its way in, and ones that fail.
     fn join(&mut self, rng: &mut Rng, q: Query) -> Query {
         let t = |name: &str| col(&format!("{}.{name}", self.alias));
-        let mut inner = Query::table("u");
+        let mut inner = Query::table("u").planned();
         inner = match rng.below(9) {
             0 | 1 => inner.filter(col("u.i").eq(t("i"))),
             2 => inner.filter(col("u.id").eq(t("j")).and(col("u.ok"))),
@@ -477,7 +477,7 @@ impl Gen<'_> {
     /// The table and how its rows are found: what a query, an update and
     /// a delete all start from.
     fn rows(&mut self, rng: &mut Rng) -> Query {
-        let mut q = Query::table("t");
+        let mut q = Query::table("t").planned();
         if self.alias != "t" {
             q = q.alias(self.alias);
         }
@@ -523,7 +523,7 @@ impl Gen<'_> {
         let schema = self.schema;
         let tree = pick(rng, &schema.trees);
         let bound = rng.below(tree.len() as u64) as usize;
-        let mut q = Query::table("t");
+        let mut q = Query::table("t").planned();
         if self.alias != "t" {
             q = q.alias(self.alias);
         }
@@ -872,7 +872,7 @@ fn by(index: &str) -> String {
 fn equality_on_the_leading_parts_of_a_key_reads_that_range() {
     // R-Q23
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     // The primary key: one row, a few rows, a range of rows.
     assert_eq!(read(&db, all().filter(col("id").eq(7))), (0, 1, 1));
     assert_eq!(read(&db, all().filter(val(7).eq(col("id")))), (0, 1, 1));
@@ -906,7 +906,7 @@ fn equality_on_the_leading_parts_of_a_key_reads_that_range() {
 fn a_range_of_a_key_never_takes_in_the_keys_that_are_null() {
     // R-Q23
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     // 250 notes have no category. Of the rest, 100 have each odd one
     // from 1 to 9 and 50 each even one from 0 to 8.
     assert_eq!(read(&db, all().filter(col("category").eq(7))), (100, 100, 100));
@@ -937,7 +937,7 @@ fn a_range_of_a_key_never_takes_in_the_keys_that_are_null() {
 fn a_bound_that_is_null_holds_for_no_row_and_nothing_is_read() {
     // R-Q23
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     for condition in [col("owner").eq(null()), col("id").lt(null()), col("title").ne(null()), col("id").in_list(list(Vec::<Expr>::new())), col("id").in_list(list([null()])), val(1).eq(2)] {
         assert_eq!(read(&db, all().filter(condition.clone().and(col("day").eq(1)))), (0, 0, 0), "{condition:?}");
     }
@@ -978,7 +978,7 @@ fn a_bound_of_another_kind_is_not_made_into_a_key() {
         insert = insert.values([val(uuid_of(n)), val(i64::from(n)), val(format!("{n}.50")), Expr::Value(Value::Timestamp(i64::from(n) * 86_400_000_000)), Expr::Value(Value::Date(i32::from(n)))]);
     }
     let (_engine, db) = database(vec![events], vec![insert]);
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     // A text beside a uuid, a timestamp, a date or a decimal is read as
     // one by the filter, and so it is as a bound.
     assert_eq!(read(&db, all().filter(col("id").eq(database_protocol::value::format_uuid(&uuid_of(7))))), (0, 1, 1));
@@ -1015,7 +1015,7 @@ fn a_bound_of_another_kind_is_not_made_into_a_key() {
 fn a_partial_index_is_read_only_where_the_filter_demands_its_condition() {
     // R-Q23
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     // `notes_early` holds the notes of days before the fifth.
     assert_eq!(way(&db, all().filter(col("day").lt(5).and(col("day").eq(3)))), by("notes_early"));
     assert_eq!(read(&db, all().filter(col("day").lt(5).and(col("day").eq(3)))), (20, 20, 20));
@@ -1033,7 +1033,7 @@ fn a_partial_index_is_read_only_where_the_filter_demands_its_condition() {
 fn an_index_on_an_expression_is_read_where_the_filter_writes_the_expression() {
     // R-Q23, R-Q3
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     assert_eq!(read(&db, all().filter(col("title").lower().eq("note 7"))), (1, 1, 1));
     assert_eq!(read(&db, all().filter(col("notes.title").lower().eq("note 7"))), (1, 1, 1));
     assert_eq!(read(&db, all().alias("n").filter(col("n.title").lower().ge("note 995"))), (5, 5, 5));
@@ -1047,7 +1047,7 @@ fn an_index_on_an_expression_is_read_where_the_filter_writes_the_expression() {
 fn what_no_rule_covers_reads_the_whole_table() {
     // R-Q23
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     for (what, q) in [
         ("an or", all().filter(col("owner").eq(3).or(col("owner").eq(4)))),
         ("a float's key", all().filter(col("score").eq(3.5))),
@@ -1094,7 +1094,7 @@ fn between_two_trees_that_fit_the_choice_is_fixed() {
         insert = insert.values([val(id), val(id % 10), val(id % 7), val(id % 3), val(format!("code {id}"))]);
     }
     let (_engine, db) = database(vec![table], vec![insert]);
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     // Of two that bind the same, the one defined first.
     assert_eq!(way(&db, all().filter(col("a").eq(1))), by("by_a"));
     // More parts bound by equality, wherever the conditions stand.
@@ -1122,7 +1122,7 @@ fn between_two_trees_that_fit_the_choice_is_fixed() {
 fn a_page_in_a_trees_own_order_is_read_until_it_is_full() {
     // R-Q24
     let (_engine, db) = notes();
-    let all = || Query::table("notes");
+    let all = || Query::table("notes").planned();
     let in_order = |index: &str| format!("{}, in its order", by(index));
     // The untuned page: one owner's notes by day, the first ten. Ten
     // entries and ten rows are read, where the whole table read took a
@@ -1191,7 +1191,7 @@ fn rows_that_tie_in_a_page_come_in_primary_key_order() {
     let (_engine, db) = database(vec![table], vec![insert]);
     // Twenty mails of a box share each day. The stable sort leaves them
     // by primary key, and so does the index, whose entries end with it.
-    let page = Query::table("mails").filter(col("box").eq(1)).order_by(col("day").desc()).limit(25).columns(["id", "day"]);
+    let page = Query::table("mails").planned().filter(col("box").eq(1)).order_by(col("day").desc()).limit(25).columns(["id", "day"]);
     let (answer, cost, ways) = asked(&db, page, &[]);
     let rows = answer.unwrap().rows;
     assert_eq!((cost, ways), ((25, 25), vec![r#""mails" by index "by_day", in its order"#.to_string()]));
@@ -1202,8 +1202,8 @@ fn rows_that_tie_in_a_page_come_in_primary_key_order() {
     // has its mails by box and id, which is the primary key's order, but
     // within a size alone it has them by day first.
     let by_size = |q: Query| asked(&db, q, &[]).2;
-    assert_eq!(by_size(Query::table("mails").filter(col("size").eq(1)).order_by(col("day")).limit(5)), vec![r#""mails" by index "by_size_day", in its order"#.to_string()]);
-    assert_eq!(by_size(Query::table("mails").order_by(col("size")).limit(5)), vec![r#""mails" by the whole table"#.to_string()]);
+    assert_eq!(by_size(Query::table("mails").planned().filter(col("size").eq(1)).order_by(col("day")).limit(5)), vec![r#""mails" by index "by_size_day", in its order"#.to_string()]);
+    assert_eq!(by_size(Query::table("mails").planned().order_by(col("size")).limit(5)), vec![r#""mails" by the whole table"#.to_string()]);
 }
 
 #[test]
@@ -1212,29 +1212,29 @@ fn a_join_and_a_subquery_are_each_looked_up_by_their_own_filter() {
     let (_engine, db) = notes();
     // The inner side names no way in: it is a lookup by primary key for
     // each row so far, where it was the whole of `owners` for each.
-    let joined = Query::table("notes").alias("n").filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.owner")))).select("name", col("o.name"));
+    let joined = Query::table("notes").alias("n").planned().filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").planned().filter(col("o.id").eq(col("n.owner")))).select("name", col("o.name"));
     let (answer, cost, ways) = asked(&db, joined, &[]);
     assert_eq!(answer.unwrap().rows.len(), 50);
     assert_eq!((cost, ways), ((50, 100), vec![by("notes_owner_day"), r#""owners" by its primary key"#.to_string()]));
     // The outer side named, the inner chosen; and the other way round.
-    let joined = Query::table("owners").alias("o").key([3]).join(Query::table("notes").alias("n").filter(col("n.owner").eq(col("o.id")).and(col("n.day").lt(5))));
+    let joined = Query::table("owners").alias("o").key([3]).join(Query::table("notes").alias("n").planned().filter(col("n.owner").eq(col("o.id")).and(col("n.day").lt(5))));
     let (answer, cost, ways) = asked(&db, joined, &[]);
     assert_eq!(answer.unwrap().rows.len(), 5);
     assert_eq!((cost, ways), ((5, 6), vec![by("notes_owner_day")]));
     // A subquery that reads the outer row.
-    let with_notes = Query::table("owners").filter(exists(Query::table("notes").filter(col("notes.owner").eq(col("owners.id")).and(col("notes.day").eq(0)))));
+    let with_notes = Query::table("owners").planned().filter(exists(Query::table("notes").planned().filter(col("notes.owner").eq(col("owners.id")).and(col("notes.day").eq(0)))));
     let (answer, cost, ways) = asked(&db, with_notes, &[]);
     assert_eq!(answer.unwrap().rows.len(), 20);
     assert_eq!((cost, ways), ((20, 40), vec![r#""owners" by the whole table"#.to_string(), by("notes_owner_day")]));
     // An outer row whose key is NULL matches nothing, and reads nothing.
-    let orphans = Query::table("notes").alias("n").filter(col("n.id").lt(8)).left_join(Query::table("owners").alias("o").filter(col("o.id").eq(col("n.category")))).select("name", col("o.name"));
+    let orphans = Query::table("notes").alias("n").planned().filter(col("n.id").lt(8)).left_join(Query::table("owners").alias("o").planned().filter(col("o.id").eq(col("n.category")))).select("name", col("o.name"));
     let (answer, cost, _) = asked(&db, orphans, &[]);
     let rows = answer.unwrap().rows;
     assert_eq!((rows.len(), rows[0][0].clone(), cost), (8, Value::Null, (0, 8 + 6)));
     // A join that could fail on a row keeps the outer query on the whole
     // table, where it fails or not as it always did: here the inner
     // filter adds to a column.
-    let failing = Query::table("notes").alias("n").filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").filter(col("o.id").add(0).eq(col("n.owner"))));
+    let failing = Query::table("notes").alias("n").planned().filter(col("n.owner").eq(3)).join(Query::table("owners").alias("o").planned().filter(col("o.id").add(0).eq(col("n.owner"))));
     let (_, _, ways) = asked(&db, failing, &[]);
     assert_eq!(ways[0], WHOLE);
 }
@@ -1243,17 +1243,17 @@ fn a_join_and_a_subquery_are_each_looked_up_by_their_own_filter() {
 fn an_update_and_a_delete_find_their_rows_as_a_query_does() {
     // R-W14
     let (_engine, db) = notes();
-    let update = Update::table("notes").filter(col("owner").eq(3).and(col("day").lt(10))).set("title", "seen").returning(["id"]);
+    let update = Update::table("notes").planned().filter(col("owner").eq(3).and(col("day").lt(10))).set("title", "seen").returning(["id"]);
     let read = write_both_ways(&db, &Write::Update(update), &[]);
     assert_eq!((read.entries, read.rows), (10, 20), "ten rows found through the index, and each read again to be changed");
     assert_eq!(read.chosen, vec![Chosen { table: "notes".into(), way: Way::Index("notes_owner_day".into()) }]);
-    let delete = Delete::from("notes").filter(col("id").ge(990)).returning_all();
+    let delete = Delete::from("notes").planned().filter(col("id").ge(990)).returning_all();
     let read = write_both_ways(&db, &Write::Delete(delete), &[]);
     assert_eq!(read.chosen, vec![Chosen { table: "notes".into(), way: Way::Primary }]);
     assert!(read.rows < 100, "{read:?}");
     // A batch leased in some order is sorted by the update itself: its
     // rows are found by range, and the index's own order is not read.
-    let lease = Update::rows(Query::table("notes").filter(col("owner").eq(3)).order_by(col("day")).limit(5)).set("title", "leased").returning(["id"]);
+    let lease = Update::rows(Query::table("notes").planned().filter(col("owner").eq(3)).order_by(col("day")).limit(5)).set("title", "leased").returning(["id"]);
     let read = write_both_ways(&db, &Write::Update(lease), &[]);
     assert_eq!(read.chosen, vec![Chosen { table: "notes".into(), way: Way::Index("notes_owner_day".into()) }]);
     assert_eq!(read.entries, 50);
@@ -1275,9 +1275,9 @@ fn rows_that_tie_in_an_ordered_write_keep_the_order_they_were_found_in() {
         answer.unwrap().rows.iter().map(|row| if let Value::Int(id) = row[0] { id } else { panic!() }).collect::<Vec<i64>>()
     };
     let expected: Vec<i64> = (180..200).chain(160..180).chain(140..160).chain(120..130).collect();
-    let update = Update::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).set("title", "seen").returning(["id"]);
+    let update = Update::rows(Query::table("notes").planned().filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).set("title", "seen").returning(["id"]);
     assert_eq!(ids(Write::Update(update)), expected);
-    let delete = Delete::rows(Query::table("notes").filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).returning(["id"]);
+    let delete = Delete::rows(Query::table("notes").planned().filter(col("id").lt(200)).order_by(col("day").desc()).limit(70)).returning(["id"]);
     assert_eq!(ids(Write::Delete(delete)), expected);
 }
 
@@ -1295,12 +1295,12 @@ fn an_index_range_wider_than_a_quarter_of_the_table_is_given_up() {
         rows.push(insert);
     }
     let (_engine, db) = database(vec![table], rows);
-    assert_eq!(read(&db, Query::table("notes").filter(col("kind").eq(3))), (500, 500, 500));
-    assert_eq!(way(&db, Query::table("notes").filter(col("kind").eq(3))), by("notes_kind"));
+    assert_eq!(read(&db, Query::table("notes").planned().filter(col("kind").eq(3))), (500, 500, 500));
+    assert_eq!(way(&db, Query::table("notes").planned().filter(col("kind").eq(3))), by("notes_kind"));
     // 3,000 of 6,000: the entries are read up to a quarter of the table
     // and one more, then every row.
-    assert_eq!(read(&db, Query::table("notes").filter(col("kind").eq(0))), (1_501, 6_000, 3_000));
-    assert_eq!(way(&db, Query::table("notes").filter(col("kind").eq(0))), WHOLE);
+    assert_eq!(read(&db, Query::table("notes").planned().filter(col("kind").eq(0))), (1_501, 6_000, 3_000));
+    assert_eq!(way(&db, Query::table("notes").planned().filter(col("kind").eq(0))), WHOLE);
 }
 
 #[test]
@@ -1320,14 +1320,14 @@ fn a_way_in_that_is_named_is_read_as_named() {
     assert_eq!(ask(&named, true), (50, 50, 1, vec![]));
     let named = Query::table("notes").range(KeyRange::new(Bound::included([0]), Bound::Unbounded)).filter(col("owner").eq(3));
     assert_eq!(ask(&named, true), (0, 1_000, 50, vec![]));
-    let named = Query::table("notes").reverse().filter(col("owner").eq(3));
+    let named = Query::table("notes").planned().reverse().filter(col("owner").eq(3));
     assert_eq!(ask(&named, true), (0, 1_000, 50, vec![]));
     // The whole table, asked for by name.
     let whole = Query::table("notes").whole().filter(col("owner").eq(3));
     assert_eq!(ask(&whole, true), (0, 1_000, 50, vec![]));
     assert_eq!(ask(&whole.clone().order_by(col("day")).limit(10), true), (0, 1_000, 10, vec![]));
     // And for every query, where choosing is turned off.
-    let untuned = Query::table("notes").filter(col("owner").eq(3));
+    let untuned = Query::table("notes").planned().filter(col("owner").eq(3));
     assert_eq!(ask(&untuned, false), (0, 1_000, 50, vec![]));
     assert_eq!(ask(&untuned, true), (50, 50, 50, vec![Chosen { table: "notes".into(), way: Way::Index("notes_owner_day".into()) }]));
 }
@@ -1336,7 +1336,7 @@ fn a_way_in_that_is_named_is_read_as_named() {
 fn the_choice_is_made_from_the_tables_as_they_are_when_the_statement_runs() {
     // R-Q23
     let (_engine, db) = notes();
-    let by_title = Query::table("notes").filter(col("title").eq(param(0)));
+    let by_title = Query::table("notes").planned().filter(col("title").eq(param(0)));
     let value = [Value::Text("Note 7".into())];
     assert_eq!(asked(&db, by_title.clone(), &value).1, (0, 1_000));
     let ddl = |ddl: Ddl| {

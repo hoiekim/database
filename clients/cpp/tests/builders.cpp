@@ -2,7 +2,7 @@
 //
 // Each request here is written with this client's builders the way
 // protocol/tests/vectors.rs writes it with the Rust ones, and must come
-// out as the same bytes: so `Query::table(..).filter(..).filter(..)`,
+// out as the same bytes: so `Query::table(..).planned().filter(..).filter(..)`,
 // `KeyRange::within`, `returning` and the rest mean the same in both.
 
 #include <algorithm>
@@ -83,7 +83,7 @@ Query sample_query() {
         .select("n", count().distinct())
         .select("score", when(col("x").gt(1), col("x") * 2 + 1, null()).cast(Type::Float))
         .select("j", col("doc").json_text({"a", 0}))
-        .select("s", scalar(Query::table("t").select("m", max(col("v")))))
+        .select("s", scalar(Query::table("t").planned().select("m", max(col("v")))))
         .distinct()
         .with_total();
 }
@@ -150,7 +150,7 @@ static_assert(!std::is_constructible_v<Value, int*>);
 }  // namespace
 
 TEST(queries) {
-    query("table", Query::table("mails"));
+    query("table", Query::table("mails").planned());
     query("key", Query::table("mails").key({7}));
     query("keys", Query::table("mails").keys({{1, "a"}, {2, "b"}}));
     query("range", Query::table("mails").range(KeyRange::new_(Bound::excluded({10}), Bound::unbounded())).limit(50));
@@ -160,7 +160,7 @@ TEST(queries) {
                                                                  KeyRange::new_(Bound::included({1, 2}), Bound::excluded({3})).nulls()}));
     query("sample", sample_query());
     query("row", Query::row().select("taken", exists(Query::table("t").key({1}))).select("at", now()));
-    query("columns", Query::table("mails").alias("m").columns({"m.subject", "date"}));
+    query("columns", Query::table("mails").alias("m").planned().columns({"m.subject", "date"}));
     query("ancestors", Query::table("pages").ancestors({{9}}, "parent_id"));
     query("descendants", Query::table("pages")
                              .descendants({{1}, {2}}, "parent_id", "pages_parent")
@@ -169,11 +169,11 @@ TEST(queries) {
                              .max_depth(5)
                              .select("d", depth()));
     query("search", Query::table("mails").search("mails_search", {1}, "hello world").match_prefix().order_by(rank().desc()));
-    query("order", Query::table("t").order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last()));
+    query("order", Query::table("t").planned().order_by(col("a")).order_by(col("b").desc()).order_by(col("c").asc().nulls_first()).order_by(col("d").desc().nulls_last()));
 }
 
 TEST(every_expression) {
-    query("every_expression", Query::table("t")
+    query("every_expression", Query::table("t").planned()
                                   .select("value", val("x"))
                                   .select("column", col("a"))
                                   .select("qualified", col("t.a"))
@@ -187,7 +187,7 @@ TEST(every_expression) {
                                   .select("is_null", col("a").is_null())
                                   .select("is_not_null", col("a").is_not_null())
                                   .select("in", col("a").in_list(Value::List{"x", "y"}))
-                                  .select("not_in", col("a").not_in_list(list_of(Query::table("u").columns({"a"}))))
+                                  .select("not_in", col("a").not_in_list(list_of(Query::table("u").planned().columns({"a"}))))
                                   .select("like", col("a").like("a\\%%"))
                                   .select("not_like", col("a").not_like("_"))
                                   .select("ilike", col("a").ilike("%A%"))
@@ -213,7 +213,7 @@ TEST(every_function_and_operator) {
     for (const auto& [number, name] : functions) every = every.select(name, call(static_cast<Func>(number), {col("a")}));
     query("every_function", every);
 
-    every = Query::table("t");
+    every = Query::table("t").planned();
     for (const auto& [op, name] : COMPARISONS) every = every.select(name, Expr(ast::Expr{ast::Cmp{op, col("a").node(), val(1).node()}}));
     for (const auto& [op, name] : ARITHMETIC) every = every.select(name, Expr(ast::Expr{ast::Arith{op, col("a").node(), val(2).node()}}));
     for (const auto& [func, name] : AGGREGATES) every = every.select(name, Expr(ast::Expr{ast::Agg{func, col("a").node(), nullptr, false}}));
@@ -243,11 +243,11 @@ TEST(a_number_past_its_fields_width_is_refused) {
     CHECK_THROWS(std::out_of_range, encode(walk.max_depth(-1)));
     CHECK_THROWS(std::out_of_range, encode(walk.max_depth(std::int64_t{1} << 32)));
     encode(walk.max_depth((std::int64_t{1} << 32) - 1));
-    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a").cast(Type::decimal(300, 2)))));
-    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a") + seconds(1e13))));
-    CHECK_THROWS(std::out_of_range, encode(Query::table("t").select("x", col("a") + days(110'000'000))));
-    CHECK_THROWS(std::out_of_range, encode(Query::table("t").offset(-1)));
-    CHECK_THROWS(std::out_of_range, encode(Query::table("t").limit(-1)));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").planned().select("x", col("a").cast(Type::decimal(300, 2)))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").planned().select("x", col("a") + seconds(1e13))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").planned().select("x", col("a") + days(110'000'000))));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").planned().offset(-1)));
+    CHECK_THROWS(std::out_of_range, encode(Query::table("t").planned().limit(-1)));
 }
 
 TEST(writes) {
@@ -266,7 +266,7 @@ TEST(writes) {
     });
     check::part("set", [] { same("insert.set", rq::Insert{Insert::into("users").set("username", "ann").set("age", 30).returning({"id", "created"}).spec()}); });
     check::part("from_query", [] {
-        same("insert.from_query", rq::Insert{Insert::into("t").columns({"a"}).from_query(Query::table("s").columns({"a"})).on_conflict_do_nothing().spec()});
+        same("insert.from_query", rq::Insert{Insert::into("t").columns({"a"}).from_query(Query::table("s").planned().columns({"a"})).on_conflict_do_nothing().spec()});
     });
     check::part("do_nothing_on",
                 [] { same("insert.do_nothing_on", rq::Insert{Insert::into("t").set("a", 1).on_conflict_do_nothing_on("t_a").returning_all().spec()}); });
@@ -289,7 +289,7 @@ TEST(writes) {
 }
 
 TEST(a_builder_is_not_changed_by_what_is_built_from_it) {
-    Query base = Query::table("t").filter(col("a").eq(1));
+    Query base = Query::table("t").planned().filter(col("a").eq(1));
     Query narrowed = base.filter(col("b").eq(2)).limit(1);
     CHECK(!base.spec().limit.has_value());
     CHECK(std::holds_alternative<ast::Cmp>(base.spec().filter->node));
@@ -351,7 +351,7 @@ TEST(prepared_statements_come_out_as_the_protocol_writes_them) {
         CHECK(run.statement != nullptr);
         CHECK_EQ(encoded(run.statement->request), encoded(keyed_by_param()));
         CHECK_EQ(run.params.size(), std::size_t{1});
-        CHECK(Prepared(Query::table("t")).id() != prepared.id());
+        CHECK(Prepared(Query::table("t").planned()).id() != prepared.id());
     });
     check::part("a prepared statement with nothing in it", [] {
         CHECK_THROWS(std::invalid_argument, codec::encode_request(rq::Explain{nullptr}, 0));

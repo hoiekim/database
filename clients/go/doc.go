@@ -11,7 +11,7 @@ package database
 
 // Version is this client's version, which it gives the server in its
 // greeting.
-const Version = "0.1.9"
+const Version = "0.2.0"
 
 // ProtocolVersion is the version of the protocol this client speaks.
 const ProtocolVersion = 11

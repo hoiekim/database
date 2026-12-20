@@ -17,7 +17,7 @@ Client db = here.database("shop");          // a Client of clients/cpp; the data
 db.create_table_if_not_exists(
     TableDef("items").column(ColumnDef("id", Type::Int)).column(ColumnDef("name", Type::Text)).primary_key({"id"}));
 db.insert(Insert::into("items").set("id", 1).set("name", "nut"));
-Rows items = db.query(Query::table("items"));
+Rows items = db.query(Query::table("items").whole());
 here.close();
 ```
 
@@ -116,11 +116,11 @@ Or, without a checkout, from a release: the source from its tag,
 ```cmake
 include(FetchContent)
 FetchContent_Declare(hoie_database_c
-    URL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.9/hoie-database-embedded-0.1.9-linux-x64-gnu.tar.gz)
+    URL https://github.com/hoiekim/database/releases/download/embedded-c-v0.2.0/hoie-database-embedded-0.2.0-linux-x64-gnu.tar.gz)
 FetchContent_MakeAvailable(hoie_database_c)
 set(HOIE_DATABASE_EMBEDDED_LIBRARY ${hoie_database_c_SOURCE_DIR}/lib/libhoie_database_embedded.a CACHE FILEPATH "")
 FetchContent_Declare(hoie_database
-    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.1.9.tar.gz
+    URL https://github.com/hoiekim/database/archive/refs/tags/cpp-v0.2.0.tar.gz
     SOURCE_SUBDIR bindings/cpp)
 FetchContent_MakeAvailable(hoie_database)
 target_link_libraries(app PRIVATE hoie::database_embedded)

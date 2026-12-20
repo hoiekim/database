@@ -272,19 +272,65 @@ private:
     ast::KeyRangeSpec spec_;
 };
 
+class Query;
+
+/// A table named by `Query::table` before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `ancestors`,
+/// `descendants`, `search`, `whole`, or `planned`), preventing accidental
+/// unindexed full-table scans at compile time.
+class TableQuery {
+public:
+    explicit TableQuery(std::string table, std::optional<std::string> alias = std::nullopt)
+        : table_(std::move(table)), alias_(std::move(alias)) {}
+
+    TableQuery alias(std::string_view alias) const;
+    /// The row with this primary key.
+    Query key(std::vector<Expr> key) const;
+    /// The rows with these primary keys, in the order given.
+    Query keys(std::vector<std::vector<Expr>> keys) const;
+    /// Rows whose primary key is in the range.
+    Query range(const KeyRange& range) const;
+    /// Rows through an index, in its order.
+    Query index(std::string_view index, const KeyRange& range) const;
+    /// Rows through an index, one range after another: `IN` over a key.
+    Query index_ranges(std::string_view index, std::vector<KeyRange> ranges) const;
+    /// The rows above the start rows: each one's parent, grandparent, and
+    /// so on. `parent` is the column holding the parent's primary key.
+    Query ancestors(std::vector<std::vector<Expr>> start, std::string_view parent) const;
+    /// The rows below the start rows. `index` is an index whose first key
+    /// is the `parent` column.
+    Query descendants(std::vector<std::vector<Expr>> start, std::string_view parent, std::string_view index) const;
+    /// Rows whose indexed text holds every word of `query`.
+    Query search(std::string_view index, std::vector<Expr> prefix, const Expr& query) const;
+    /// Every row, read from the table itself in primary key order,
+    /// whatever the filter: the server chooses no other way in.
+    Query whole() const;
+    /// Leaves the way in to the server, which reads a range of the primary
+    /// key or of an index where the filter proves the answer is the same,
+    /// and otherwise scans the whole table.
+    Query planned() const;
+
+private:
+    std::string table_;
+    std::optional<std::string> alias_;
+};
+
 /// A read as the client states it. A query names its way in (the primary
 /// key, one index, a tree walk or a full-text search) and the range of
 /// keys to read; the server reads those rows in key order and applies the
 /// rest in a fixed sequence: joins, `each`, filter, grouping, sort,
-/// offset and limit, select. A query that names no way in
-/// (`Query::table` as it stands) is given a range by the server where its
-/// filter is one, and answers the same either way.
+/// offset and limit, select. A query that says `planned` is given a range
+/// by the server where its filter is one, and answers the same either way.
 class Query {
 public:
     explicit Query(ast::QuerySpec spec) : spec_(std::move(spec)) {}
 
-    /// Every row of a table, in primary key order, until narrowed.
-    static Query table(std::string_view name);
+    /// Starts a query against `name`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `index_ranges`, `ancestors`, `descendants`,
+    /// `search`, `whole`, or `planned`) to obtain a `Query`.
+    static TableQuery table(std::string_view name);
     /// One row of no table, to compute what needs none.
     static Query row();
 
@@ -394,6 +440,32 @@ private:
     ast::InsertSpec spec_;
 };
 
+class Update;
+
+/// A table named by `Update::table` before a way in is chosen.
+///
+/// Cannot be assigned or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `whole`, or
+/// `planned`).
+class TableUpdate {
+public:
+    explicit TableUpdate(std::string table, std::optional<std::string> alias = std::nullopt)
+        : table_(std::move(table)), alias_(std::move(alias)) {}
+
+    TableUpdate alias(std::string_view alias) const;
+    Update key(std::vector<Expr> key) const;
+    Update keys(std::vector<std::vector<Expr>> keys) const;
+    Update range(const KeyRange& range) const;
+    Update index(std::string_view index, const KeyRange& range) const;
+    Update index_ranges(std::string_view index, std::vector<KeyRange> ranges) const;
+    Update whole() const;
+    Update planned() const;
+
+private:
+    std::string table_;
+    std::optional<std::string> alias_;
+};
+
 /// Changes the rows a query finds. The query's table is the one updated;
 /// its joins only help choose rows and supply values.
 class Update {
@@ -401,9 +473,10 @@ public:
     explicit Update(ast::UpdateSpec spec) : spec_(std::move(spec)) {}
 
     static Update rows(const Query& rows);
-    /// Every row of the table, until narrowed with `key`, `index` or
-    /// `filter`.
-    static Update table(std::string_view name);
+    /// Starts an update against `name`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `index_ranges`, `whole`, or `planned`) to obtain
+    /// an `Update`.
+    static TableUpdate table(std::string_view name);
     Update key(std::vector<Expr> key) const;
     Update range(const KeyRange& range) const;
     Update index(std::string_view index, const KeyRange& range) const;
@@ -419,13 +492,42 @@ private:
     ast::UpdateSpec spec_;
 };
 
+class Delete;
+
+/// A table named by `Delete::from` before a way in is chosen.
+///
+/// Cannot be filtered or executed until an access method is selected
+/// (`key`, `keys`, `range`, `index`, `index_ranges`, `whole`, or
+/// `planned`).
+class TableDelete {
+public:
+    explicit TableDelete(std::string table, std::optional<std::string> alias = std::nullopt)
+        : table_(std::move(table)), alias_(std::move(alias)) {}
+
+    TableDelete alias(std::string_view alias) const;
+    Delete key(std::vector<Expr> key) const;
+    Delete keys(std::vector<std::vector<Expr>> keys) const;
+    Delete range(const KeyRange& range) const;
+    Delete index(std::string_view index, const KeyRange& range) const;
+    Delete index_ranges(std::string_view index, std::vector<KeyRange> ranges) const;
+    Delete whole() const;
+    Delete planned() const;
+
+private:
+    std::string table_;
+    std::optional<std::string> alias_;
+};
+
 /// Removes the rows a query finds from the query's table.
 class Delete {
 public:
     explicit Delete(ast::DeleteSpec spec) : spec_(std::move(spec)) {}
 
     static Delete rows(const Query& rows);
-    static Delete from(std::string_view table);
+    /// Starts a delete against `table`. Choose a way in (`key`, `keys`,
+    /// `range`, `index`, `index_ranges`, `whole`, or `planned`) to obtain
+    /// a `Delete`.
+    static TableDelete from(std::string_view table);
     Delete key(std::vector<Expr> key) const;
     Delete range(const KeyRange& range) const;
     Delete index(std::string_view index, const KeyRange& range) const;

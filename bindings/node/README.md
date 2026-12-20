@@ -22,7 +22,7 @@ await db.createTableIfNotExists(
   new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("name", Type.Text)).primaryKey(["id"]),
 );
 await db.insert(Insert.into("items").set("id", 1).set("name", "nut"));
-const items = await db.query(Query.table("items"));
+const items = await db.query(Query.table("items").whole());
 
 await here.close();
 ```

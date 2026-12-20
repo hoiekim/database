@@ -12,7 +12,7 @@ it is answered. Java 17 or later.
 <dependency>
   <groupId>kim.hoie</groupId>
   <artifactId>database</artifactId>
-  <version>0.1.9</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -27,7 +27,7 @@ try (Embedded here = Embedded.open(Path.of("data"))) {   // the directory a serv
     db.createTableIfNotExists(new TableDef("items").column(new ColumnDef("id", Type.INT))
             .column(new ColumnDef("name", Type.TEXT)).primaryKey(List.of("id")));
     db.insert(Insert.into("items").set("id", 1).set("name", "nut"));
-    Rows items = db.query(Query.table("items"));
+    Rows items = db.query(Query.table("items").whole());
 }
 ```
 

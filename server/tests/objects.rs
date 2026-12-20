@@ -272,7 +272,7 @@ async fn a_server_keeps_its_archive_in_a_store() -> DbResult<()> {
         db.insert(Insert::into("orders").set("id", id).set("item", "tea")).await?;
     }
     admin.admin().checkpoint().await?;
-    db.delete(Delete::from("orders").filter(col("id").ge(5))).await?;
+    db.delete(Delete::from("orders").whole().filter(col("id").ge(5))).await?;
     admin.admin().checkpoint().await?;
     let listed = admin.admin().archive("shop", true).await?;
     assert!(listed.contains("whole: 1 bases"), "{listed}");
@@ -293,8 +293,8 @@ async fn a_server_keeps_its_archive_in_a_store() -> DbResult<()> {
 
     // The moment before the delete, beside the database as it is.
     admin.admin().recover("shop", before, "then", false, PASSWORD).await?;
-    assert_eq!(server.client("then").await.query(Query::table("orders")).await?.len(), 10);
-    assert_eq!(db.query(Query::table("orders")).await?.len(), 5);
+    assert_eq!(server.client("then").await.query(Query::table("orders").whole()).await?.len(), 10);
+    assert_eq!(db.query(Query::table("orders").whole()).await?.len(), 5);
 
     // Dropped, it is in the store to its last commit.
     db.insert(Insert::into("orders").set("id", 99).set("item", "milk")).await?;
@@ -302,7 +302,7 @@ async fn a_server_keeps_its_archive_in_a_store() -> DbResult<()> {
     admin.admin().drop_database("shop").await?;
     admin.admin().recover(&history, Moment::End, "shop", false, PASSWORD).await?;
     let back = Client::connect_url(&server.url("shop")).await?;
-    assert_eq!(back.query(Query::table("orders")).await?.len(), 6);
+    assert_eq!(back.query(Query::table("orders").whole()).await?.len(), 6);
 
     // And a database larger than one part of an upload: its base goes
     // in several, and comes back the same.
@@ -316,7 +316,7 @@ async fn a_server_keeps_its_archive_in_a_store() -> DbResult<()> {
     assert!(admin.admin().archive("big", false).await?.contains("whole"));
     admin.admin().recover("big", Moment::End, "big-again", false, PASSWORD).await?;
     let again = server.client("big-again").await;
-    assert_eq!(again.query(Query::table("blobs")).await?.len(), 400);
+    assert_eq!(again.query(Query::table("blobs").whole()).await?.len(), 400);
     Ok(())
 }
 

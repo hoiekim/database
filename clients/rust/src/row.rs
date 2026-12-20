@@ -170,7 +170,7 @@ impl Row {
 ///         Ok(User { id: row.take("id")?, name: row.take("name")? })
 ///     }
 /// }
-/// let users: Vec<User> = db.query(Query::table("users")).await?.map()?;
+/// let users: Vec<User> = db.query(Query::table("users").whole()).await?.map()?;
 /// ```
 pub trait FromRow: Sized {
     fn from_row(row: Row) -> DbResult<Self>;

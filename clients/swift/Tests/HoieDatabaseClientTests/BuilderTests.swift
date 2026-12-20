@@ -2,7 +2,7 @@
 //
 // Each request here is written with this client's builders the way
 // `protocol/tests/vectors.rs` writes it with the Rust ones, and must come
-// out as the same bytes: so `Query.table(..).filter(..).filter(..)`,
+// out as the same bytes: so `Query.table(..).planned().filter(..).filter(..)`,
 // `KeyRange.within`, `returning` and the rest mean the same in both.
 
 import Foundation
@@ -43,7 +43,7 @@ func sampleQuery() -> Query {
         .select("n", count().distinct())
         .select("score", when(col("x").gt(1), col("x").mul(2).add(1), null()).cast(.float))
         .select("j", col("doc").jsonText(["a", 0]))
-        .select("s", scalar(Query.table("t").select("m", maxOf(col("v")))))
+        .select("s", scalar(Query.table("t").planned().select("m", maxOf(col("v")))))
         .distinct()
         .withTotal()
 }
@@ -106,7 +106,7 @@ final class BuilderTests: XCTestCase {
     }
 
     func testQueries() throws {
-        try query("table", Query.table("mails"))
+        try query("table", Query.table("mails").planned())
         try query("key", Query.table("mails").key([7]))
         try query("keys", Query.table("mails").keys([[1, "a"], [2, "b"]]))
         try query("range", Query.table("mails").range(KeyRange(lower: Bound.excluded([10]), upper: Bound.unbounded)).limit(50))
@@ -122,7 +122,7 @@ final class BuilderTests: XCTestCase {
         )
         try query("sample", sampleQuery())
         try query("row", Query.row().select("taken", exists(Query.table("t").key([1]))).select("at", now()))
-        try query("columns", Query.table("mails").alias("m").columns(["m.subject", "date"]))
+        try query("columns", Query.table("mails").alias("m").planned().columns(["m.subject", "date"]))
         try query("ancestors", Query.table("pages").ancestors([[9]], parent: "parent_id"))
         try query(
             "descendants",
@@ -136,13 +136,13 @@ final class BuilderTests: XCTestCase {
         try query("search", Query.table("mails").search("mails_search", prefix: [1], query: "hello world").matchPrefix().orderBy(rank().desc()))
         try query(
             "order",
-            Query.table("t").orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst()).orderBy(col("d").desc().nullsLast())
+            Query.table("t").planned().orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst()).orderBy(col("d").desc().nullsLast())
         )
     }
 
     func testEveryExpression() throws {
         let fiveMinutes = try minutes(5)
-        let every = Query.table("t")
+        let every = Query.table("t").planned()
             .select("value", val("x"))
             .select("column", col("a"))
             .select("qualified", col("t.a"))
@@ -156,7 +156,7 @@ final class BuilderTests: XCTestCase {
             .select("is_null", col("a").isNull())
             .select("is_not_null", col("a").isNotNull())
             .select("in", col("a").inList(["x", "y"]))
-            .select("not_in", col("a").notInList(listOf(Query.table("u").columns(["a"]))))
+            .select("not_in", col("a").notInList(listOf(Query.table("u").planned().columns(["a"]))))
             .select("like", col("a").like("a\\%%"))
             .select("not_like", col("a").notLike("_"))
             .select("ilike", col("a").ilike("%A%"))
@@ -187,7 +187,7 @@ final class BuilderTests: XCTestCase {
         }
         try query("every_function", every)
 
-        every = Query.table("t")
+        every = Query.table("t").planned()
         for op in CmpOp.allCases {
             every = every.select(snake(String(describing: op)), Expr(.cmp(op, col("a").node, val(1).node)))
         }
@@ -253,7 +253,7 @@ final class BuilderTests: XCTestCase {
             )
         )
         try same("insert.set", .insert(Insert.into("users").set("username", "ann").set("age", 30).returning(["id", "created"]).spec))
-        try same("insert.from_query", .insert(Insert.into("t").columns(["a"]).fromQuery(Query.table("s").columns(["a"])).onConflictDoNothing().spec))
+        try same("insert.from_query", .insert(Insert.into("t").columns(["a"]).fromQuery(Query.table("s").planned().columns(["a"])).onConflictDoNothing().spec))
         try same("insert.do_nothing_on", .insert(Insert.into("t").set("a", 1).onConflictDoNothingOn("t_a").returningAll().spec))
         try same("insert.empty", .insert(Insert.into("t").spec))
         try same("update.rows", .update(Update.rows(sampleQuery()).set("hits", col("hits") + 1).returning(["hits"]).returningExpr("was", old("hits")).spec))
@@ -275,7 +275,7 @@ final class BuilderTests: XCTestCase {
     /// A second filter is ANDed to the first, in a new query: the one it
     /// was built from keeps its own.
     func testFiltersAddUpInANewQuery() {
-        let base = Query.table("t").filter(col("a").eq(1))
+        let base = Query.table("t").planned().filter(col("a").eq(1))
         let narrowed = base.filter(col("b").eq(2)).limit(1)
         XCTAssertNil(base.spec.limit)
         XCTAssertEqual(base.spec.filter, col("a").eq(1).node)

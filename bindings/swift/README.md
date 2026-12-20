@@ -14,7 +14,7 @@ directory held here is reached by none; on macOS nothing is needed.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/hoiekim/database", from: "0.1.9"),
+    .package(url: "https://github.com/hoiekim/database", from: "0.2.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -36,7 +36,7 @@ try db.createTableIfNotExists(
     TableDef("items").column(ColumnDef("id", .int)).column(ColumnDef("name", .text)).primaryKey(["id"])
 )
 _ = try db.insert(Insert.into("items").set("id", 1).set("name", "nut"))
-let items = try db.query(Query.table("items"))
+let items = try db.query(Query.table("items").whole())
 ```
 
 `HoieDatabase` exports everything `HoieDatabaseClient` does, and
@@ -72,8 +72,8 @@ Each release has the library built, for Linux (x86-64 and arm64, glibc
 directory holds the static library alone:
 
 ```sh
-curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.1.9/hoie-database-embedded-0.1.9-linux-x64-gnu.tar.gz | tar -xz
-swift build -Xlinker -L$PWD/hoie-database-embedded-0.1.9-linux-x64-gnu/lib
+curl -fsSL https://github.com/hoiekim/database/releases/download/embedded-c-v0.2.0/hoie-database-embedded-0.2.0-linux-x64-gnu.tar.gz | tar -xz
+swift build -Xlinker -L$PWD/hoie-database-embedded-0.2.0-linux-x64-gnu/lib
 ```
 
 The platforms are `linux-x64-gnu`, `linux-arm64-gnu`, `darwin-arm64` and

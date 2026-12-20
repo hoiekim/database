@@ -114,7 +114,7 @@ func act(action, path string) error {
 				return err
 			}
 		}
-		if _, err := db.Query(ctx, database.QueryTable("items").Filter(database.Col("id").Eq(3))); err != nil {
+		if _, err := db.Query(ctx, database.QueryTable("items").Planned().Filter(database.Col("id").Eq(3))); err != nil {
 			return err
 		}
 		return here.Close()
@@ -202,7 +202,7 @@ func accounts() database.TableDef {
 
 func balances(t testing.TB, db *database.Client) []any {
 	t.Helper()
-	rows, err := db.Query(ctx, database.QueryTable("accounts"))
+	rows, err := db.Query(ctx, database.QueryTable("accounts").Planned())
 	must(t, err)
 	return rows.Column("balance")
 }
@@ -322,7 +322,7 @@ func TestADatabaseThatWasDroppedIsGoneForThoseWhoHeldIt(t *testing.T) {
 	admin, err := here.Admin(ctx)
 	must(t, err)
 	must(t, admin.Admin().DropDatabase(ctx, "shop"))
-	_, err = db.Query(ctx, database.QueryTable("accounts"))
+	_, err = db.Query(ctx, database.QueryTable("accounts").Planned())
 	code(t, database.CodeUnavailable, err)
 	// Asked for again, it is a new one.
 	again, err := here.Database(ctx, "shop")

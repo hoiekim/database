@@ -133,7 +133,7 @@ async fn nothing_acknowledged_is_lost_when_the_server_is_killed() -> DbResult<()
 
         // What earlier rounds committed is all here, and whole.
         let committed = acknowledged.lock().unwrap().clone();
-        let batches = db.query(Query::table("batches")).await?;
+        let batches = db.query(Query::table("batches").whole()).await?;
         let stored: std::collections::HashMap<i64, i64> = batches.iter().map(|r| (r.get("batch").unwrap(), r.get("rows").unwrap())).collect();
         for (batch, rows) in &committed {
             assert_eq!(stored.get(batch), Some(rows), "round {round}: batch {batch} was acknowledged and is gone");
@@ -193,7 +193,7 @@ async fn nothing_acknowledged_is_lost_when_the_server_is_killed() -> DbResult<()
     // A last start, to check the final round's commits.
     let server = Process::start(&dir, 8).await;
     let db = server.connect("test").await?;
-    let stored: std::collections::HashSet<i64> = db.query(Query::table("batches").columns(["batch"])).await?.column::<i64>()?.into_iter().collect();
+    let stored: std::collections::HashSet<i64> = db.query(Query::table("batches").whole().columns(["batch"])).await?.column::<i64>()?.into_iter().collect();
     for (batch, _) in acknowledged.lock().unwrap().iter() {
         assert!(stored.contains(batch), "batch {batch} was acknowledged and is gone");
     }
@@ -225,7 +225,7 @@ async fn memory_stays_bounded_while_data_grows() -> DbResult<()> {
     }
     db.admin().checkpoint().await?;
     // Read it all back, in index order and by key.
-    let total: i64 = db.query_one(Query::table("entries").select("n", count())).await?.get("n")?;
+    let total: i64 = db.query_one(Query::table("entries").whole().select("n", count())).await?.get("n")?;
     assert_eq!(total, 100_000);
     for chunk in (0..500i64).step_by(7) {
         let rows = db.query(Query::table("entries").index("entries_batch", KeyRange::eq([chunk]))).await?;
@@ -256,14 +256,14 @@ async fn a_volatile_table_starts_empty_and_costs_no_log() -> DbResult<()> {
         db.insert(Insert::into("throttle").set("key", format!("k{}", n % 50)).set("hits", 1).on_conflict_update(PRIMARY).update("hits", col("hits") + 1).returning(["hits"])).await?;
     }
     assert_eq!(log(), before, "writes to a volatile table are not logged");
-    assert_eq!(db.query(Query::table("throttle")).await?.len(), 50);
+    assert_eq!(db.query(Query::table("throttle").whole()).await?.len(), 50);
     assert_eq!(db.get("throttle", ["k7"]).await?.unwrap().get::<i64>("hits")?, 10);
 
     server.kill();
     let server = Process::start(&dir, 8).await;
     let db = server.connect("test").await?;
-    assert_eq!(db.query(Query::table("throttle")).await?.len(), 0);
-    assert_eq!(db.query(Query::table("kept")).await?.len(), 1);
+    assert_eq!(db.query(Query::table("throttle").whole()).await?.len(), 0);
+    assert_eq!(db.query(Query::table("kept").whole()).await?.len(), 1);
     db.insert(Insert::into("throttle").set("key", "k1").set("hits", 1)).await?;
     db.admin().check().await?;
     Ok(())
@@ -305,7 +305,7 @@ async fn a_bit_flipped_in_either_copy_of_the_header_at_rest_loses_no_commit() ->
         flip(&dir.path().join("test.db"), copy * 8192 + 100);
         let server = TestServer::start_with(dir, |config| config.sync = true).await;
         let db = Client::connect_url(&server.url("test")).await?;
-        assert_eq!(db.query(Query::table("entries")).await?.len(), 100, "after one bit flipped in copy {copy} of the header");
+        assert_eq!(db.query(Query::table("entries").whole()).await?.len(), 100, "after one bit flipped in copy {copy} of the header");
         let report = db.admin().check().await?;
         assert!(report.contains("table entries: 100 rows"), "{report}");
         db.close();

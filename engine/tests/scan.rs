@@ -466,7 +466,7 @@ impl Gen<'_> {
     }
 
     fn query(&mut self, rng: &mut Rng, last: i64) -> Query {
-        let mut q = Query::table("t");
+        let mut q = Query::table("t").planned();
         if let Some(alias) = self.alias {
             q = q.alias(alias);
         }
@@ -475,7 +475,7 @@ impl Gen<'_> {
             0..=7 => q.whole(),
             8..=10 => q.range(KeyRange::new(Bound::Included(key(rng)), Bound::Excluded(key(rng)))),
             11 => q.range(KeyRange::new(Bound::Excluded(key(rng)), Bound::Unbounded)).range(KeyRange::new(Bound::Unbounded, Bound::Included(key(rng)))),
-            12 => q.whole().join(Query::table("u").filter(Expr::Column(Some("u".into()), "i".into()).eq(Expr::Column(Some(self.alias.unwrap_or("t").into()), "i".into())))),
+            12 => q.whole().join(Query::table("u").planned().filter(Expr::Column(Some("u".into()), "i".into()).eq(Expr::Column(Some(self.alias.unwrap_or("t").into()), "i".into())))),
             13 if rng.chance(2) => q.each("tag", col("tags")),
             13 => q.reverse(),
             14 => q.index("t_i", KeyRange::all()),
@@ -557,7 +557,7 @@ fn a_query_that_counts_or_groups_answers_as_the_executor_does_whichever_reads_it
             _ => 30 + rng.below(300),
         };
         let shape = make(&mut rng, &db, rows);
-        let last = db.begin_read().query(&Query::table("t").select("last", max(col("id"))), None).unwrap().rows[0][0].clone();
+        let last = db.begin_read().query(&Query::table("t").planned().select("last", max(col("id"))), None).unwrap().rows[0][0].clone();
         let last = if let Value::Int(last) = last { last } else { 0 };
         for _ in 0..120 {
             let mut gen = Gen { shape: &shape, alias: rng.chance(4).then_some("a"), params: Vec::new() };
@@ -616,7 +616,7 @@ fn lines(rows: i64) -> (Engine, Arc<Database>) {
 
 /// The query of `lines` that the tests below vary.
 fn summed() -> Query {
-    Query::table("lines")
+    Query::table("lines").planned()
         .filter(col("shipped").le(Value::Date(89)))
         .group_by([col("flag")])
         .select("flag", col("flag"))
@@ -666,7 +666,7 @@ fn a_table_read_in_runs_adds_up_the_same_by_however_many_threads() {
         tx.insert(&row, None).unwrap();
     }
     tx.commit().unwrap();
-    let q = Query::table("lines")
+    let q = Query::table("lines").planned()
         .filter(col("pieces").lt(45))
         .group_by([col("flag")])
         .select("flag", col("flag"))
@@ -737,7 +737,7 @@ fn a_sum_of_integers_past_the_greatest_on_its_way_is_said_so_of_a_table_read_in_
         tx.commit().unwrap();
         let small = values.iter().all(|(_, value)| value.abs() < 100);
         for grouped in [false, true] {
-            let q = Query::table("t").select("sum", sum(col("n"))).select("n", count());
+            let q = Query::table("t").planned().select("sum", sum(col("n"))).select("n", count());
             let q = if grouped { q.group_by([col("third")]).select("third", col("third")).order_by(col("third")) } else { q };
             // Each third of the table is a group of its own then, and
             // is added up by itself.
@@ -809,7 +809,7 @@ fn floats_side_by_side_are_each_read_however_many_there_are() {
     // All seven, then some of them with others between that the query
     // does not read.
     for read in [&names[..], &["a", "c", "d", "g"], &["f"], &["b", "c", "d", "e", "f"]] {
-        let mut q = Query::table("wide");
+        let mut q = Query::table("wide").planned();
         for name in read {
             q = q.select(name, sum(col(name)));
         }
@@ -846,18 +846,18 @@ fn a_value_kept_outside_its_row_is_the_executor_s_to_read() {
     tx.commit().unwrap();
     // The two long notes are one group: by their text, not by where
     // each is kept.
-    let q = Query::table("lines").filter(col("id").ge(100)).group_by([col("note")]).select("n", count()).select("note", col("note"));
+    let q = Query::table("lines").planned().filter(col("id").ge(100)).group_by([col("note")]).select("n", count()).select("note", col("note"));
     let (answer, by_scan) = both_ways(&db, &q, &[]);
     assert!(!by_scan, "a group column kept outside its row is not read where the row lies");
     assert_eq!(answer.unwrap().rows, vec![vec![Value::Int(2), Value::Text(long)]]);
     // A column before the note is read without coming to it, and one
     // after it by stepping over it.
     for (column, by) in [("id", true), ("quantity", true)] {
-        let q = Query::table("lines").select("n", count()).select("most", max(col(column)));
+        let q = Query::table("lines").planned().select("n", count()).select("most", max(col(column)));
         assert_eq!(both_ways(&db, &q, &[]).1, by, "{column}");
     }
     // Whether the note is there is read from the row; nothing more is.
-    let q = Query::table("lines").select("n", Expr::Agg { func: AggFunc::Count, arg: Some(Box::new(col("note"))), filter: None, distinct: false });
+    let q = Query::table("lines").planned().select("n", Expr::Agg { func: AggFunc::Count, arg: Some(Box::new(col("note"))), filter: None, distinct: false });
     let (answer, by_scan) = both_ways(&db, &q, &[]);
     assert!(by_scan);
     assert_eq!(answer.unwrap().rows, vec![vec![Value::Int(2)]]);
@@ -871,11 +871,11 @@ fn a_row_written_before_a_column_was_added_is_the_executor_s_to_read() {
     tx.ddl(&Ddl::AddColumn { table: "lines".into(), column: ColumnDef::new("weight", Type::Int).default(3), if_not_exists: false }, None).unwrap();
     tx.insert(&Insert::into("lines").columns(["id", "quantity", "price", "flag", "shipped", "weight"]).values([Value::Int(50), Value::Float(1.0), Value::Float(1.0), Value::Text("A".into()), Value::Date(1), Value::Int(10)]), None).unwrap();
     tx.commit().unwrap();
-    let (answer, by_scan) = both_ways(&db, &Query::table("lines").select("weight", sum(col("weight"))), &[]);
+    let (answer, by_scan) = both_ways(&db, &Query::table("lines").planned().select("weight", sum(col("weight"))), &[]);
     assert!(!by_scan, "the rows that have no such column are read as what the column was added with");
     assert_eq!(answer.unwrap().rows, vec![vec![Value::Int(20 * 3 + 10)]]);
     // What the rows all have is read where they lie.
-    assert!(both_ways(&db, &Query::table("lines").select("pieces", sum(col("pieces"))), &[]).1);
+    assert!(both_ways(&db, &Query::table("lines").planned().select("pieces", sum(col("pieces"))), &[]).1);
 }
 
 #[test]
@@ -952,7 +952,7 @@ fn lineitem(db: &Arc<Database>, rows: i64) {
 /// status, with its sums and averages.
 fn pricing_summary() -> Query {
     let discounted = || col("l_extendedprice").mul(val(1).sub(col("l_discount")));
-    Query::table("lineitem")
+    Query::table("lineitem").planned()
         .filter(col("l_shipdate").le(Value::Date(10_471)))
         .group_by([col("l_returnflag"), col("l_linestatus")])
         .select("l_returnflag", col("l_returnflag"))
@@ -973,7 +973,7 @@ fn pricing_summary() -> Query {
 /// to.
 fn forecast_revenue() -> Query {
     let year = col("l_shipdate").ge(Value::Date(8_766)).and(col("l_shipdate").lt(Value::Date(9_131)));
-    Query::table("lineitem").filter(year.and(col("l_discount").ge(0.05)).and(col("l_discount").le(0.07)).and(col("l_quantity").lt(24))).select("revenue", sum(col("l_extendedprice").mul(col("l_discount"))))
+    Query::table("lineitem").planned().filter(year.and(col("l_discount").ge(0.05)).and(col("l_discount").le(0.07)).and(col("l_quantity").lt(24))).select("revenue", sum(col("l_extendedprice").mul(col("l_discount"))))
 }
 
 /// How fast the two queries read a table of `SCAN_ROWS` lines (six

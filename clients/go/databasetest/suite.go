@@ -255,7 +255,7 @@ var schema = []test{
 		e.must(db.DropTable(ctx, "orders"))
 		e.must(db.DropTableIfExists(ctx, "orders"))
 		e.code(database.CodeNotFound, db.DropTable(ctx, "orders"))
-		_, err = db.Query(ctx, database.QueryTable("orders"))
+		_, err = db.Query(ctx, database.QueryTable("orders").Planned())
 		e.code(database.CodeNotFound, err)
 	}},
 	{"SummaryIndexesAreMadeWithATableAndOnOneDescribedAndKeptByEveryWrite", func(e *env) {
@@ -367,7 +367,7 @@ var values = []test{
 		third := []any{3, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil}
 		e.rows(db.Insert(ctx, database.InsertInto("things").Columns(columns...).Values(first...).Values(second...).Values(third...)))
 
-		rows := e.rows(db.Query(ctx, database.QueryTable("things")))
+		rows := e.rows(db.Query(ctx, database.QueryTable("things").Planned()))
 		e.same(rows.Columns, columns)
 		e.same(rows.Affected, uint64(3))
 		one, two, three := rows.At(0), rows.At(1), rows.At(2)
@@ -406,11 +406,11 @@ var values = []test{
 
 		// Values as keys and in expressions.
 		e.same(e.found(db.Get(ctx, "things", 1)).Get("uid"), uid)
-		found := e.rows(db.Query(ctx, database.QueryTable("things").Filter(database.Col("at").Eq(at)).Select("id", database.Col("id"))))
+		found := e.rows(db.Query(ctx, database.QueryTable("things").Planned().Filter(database.Col("at").Eq(at)).Select("id", database.Col("id"))))
 		e.same(found.ColumnAt(0), ints(1))
-		found = e.rows(db.Query(ctx, database.QueryTable("things").Filter(database.Col("money").Gt(database.MustDecimal("5.001"))).Select("id", database.Col("id"))))
+		found = e.rows(db.Query(ctx, database.QueryTable("things").Planned().Filter(database.Col("money").Gt(database.MustDecimal("5.001"))).Select("id", database.Col("id"))))
 		e.same(found.ColumnAt(0), ints(1))
-		found = e.rows(db.Query(ctx, database.QueryTable("things").Filter(database.Col("doc").JSONText("ab", 3, "k").Eq("v")).Select("id", database.Col("id"))))
+		found = e.rows(db.Query(ctx, database.QueryTable("things").Planned().Filter(database.Col("doc").JSONText("ab", 3, "k").Eq("v")).Select("id", database.Col("id"))))
 		e.same(found.ColumnAt(0), ints(1))
 
 		// The ends of what the database holds come back as they went.
@@ -474,14 +474,14 @@ var statements = []test{
 		skipped := e.rows(db.Insert(ctx, database.InsertInto("users").Set("name", "bob").OnConflictDoNothing()))
 		e.same([]any{skipped.Affected, skipped.Len()}, []any{uint64(0), 0})
 		copied := e.rows(db.Insert(ctx, database.InsertInto("users").Columns("name", "age").FromQuery(
-			database.QueryTable("users").Select("name", database.Concat(database.Col("name"), "2")).Select("age", database.Col("age")))))
+			database.QueryTable("users").Planned().Select("name", database.Concat(database.Col("name"), "2")).Select("age", database.Col("age")))))
 		e.same(copied.Affected, uint64(3))
 
 		// Compare-and-swap: the count is the answer.
 		swap := database.UpdateTable("users").Key(1).Filter(database.Col("age").Eq(0)).Set("age", database.Col("age").Add(1)).Returning("age").ReturningExpr("was", database.Old("age"))
 		e.same(e.row(e.rows(db.Update(ctx, swap)).One()).Map(), map[string]any{"age": int64(1), "was": int64(0)})
 		e.same(e.rows(db.Update(ctx, swap)).Affected, uint64(0))
-		raised := e.rows(db.Update(ctx, database.UpdateTable("users").Filter(database.Col("age").Ge(30)).Set("age", database.Col("age").Add(100))))
+		raised := e.rows(db.Update(ctx, database.UpdateTable("users").Planned().Filter(database.Col("age").Ge(30)).Set("age", database.Col("age").Add(100))))
 		e.same(raised.Affected, uint64(4))
 
 		gone := e.rows(db.Delete(ctx, database.DeleteFrom("users").Key(3).Returning("name")))
@@ -489,8 +489,8 @@ var statements = []test{
 		if _, ok, err := db.Get(ctx, "users", 3); err != nil || ok {
 			e.Fatalf("the deleted row is still there (%v)", err)
 		}
-		e.same(e.rows(db.Delete(ctx, database.DeleteFrom("users").Filter(database.Col("name").Like("%2")))).Affected, uint64(3))
-		e.same(e.rows(db.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann", "bob"})
+		e.same(e.rows(db.Delete(ctx, database.DeleteFrom("users").Planned().Filter(database.Col("name").Like("%2")))).Affected, uint64(3))
+		e.same(e.rows(db.Query(ctx, database.QueryTable("users").Planned())).Column("name"), []any{"ann", "bob"})
 	}),
 	withShop("AQueryWithARangeAJoinAFilterAndAggregates", func(e *env) {
 		db := e.db
@@ -515,7 +515,7 @@ var statements = []test{
 		e.same(backwards.Column("day"), days(1, 1))
 
 		// Two users' orders joined to their users, filtered, grouped, counted.
-		report := e.rows(db.Query(ctx, database.QueryTable("orders").
+		report := e.rows(db.Query(ctx, database.QueryTable("orders").Planned().
 			Alias("o").
 			IndexRanges("orders_user_day", database.KeyEq(1), database.KeyEq(3)).
 			Join(database.QueryTable("users").Alias("u").Key(database.Col("o.user_id")).Filter(database.Col("u.age").Ge(30))).
@@ -542,7 +542,7 @@ var statements = []test{
 		// A left join keeps the rows without a match; a subquery reads the enclosing row.
 		e.rows(db.Insert(ctx, database.InsertInto("users").Set("name", "dee")))
 		ofUser := database.QueryTable("orders").Index("orders_user_day", database.KeyEq(database.Col("u.id")))
-		counted := e.rows(db.Query(ctx, database.QueryTable("users").
+		counted := e.rows(db.Query(ctx, database.QueryTable("users").Planned().
 			Alias("u").
 			LeftJoin(ofUser.Alias("o").Limit(1)).
 			Select("name", database.Col("u.name")).
@@ -552,7 +552,7 @@ var statements = []test{
 		e.same(counted.Maps()[0], map[string]any{"name": "ann", "latest": database.NewDate(2026, 1, 10), "orders": int64(10), "any": true})
 		e.same(counted.Maps()[3], map[string]any{"name": "dee", "latest": nil, "orders": int64(0), "any": false})
 
-		paged := e.rows(db.Query(ctx, database.QueryTable("orders").Filter(database.Col("paid")).OrderBy(database.Col("amount").Desc()).OrderBy(database.Col("day")).Offset(2).Limit(3).WithTotal().Columns("amount")))
+		paged := e.rows(db.Query(ctx, database.QueryTable("orders").Planned().Filter(database.Col("paid")).OrderBy(database.Col("amount").Desc()).OrderBy(database.Col("day")).Offset(2).Limit(3).WithTotal().Columns("amount")))
 		if paged.Len() != 3 || paged.Affected != 3 || paged.Total == nil || *paged.Total != 15 {
 			e.Fatalf("a page of %d rows, %d affected, of %v", paged.Len(), paged.Affected, paged.Total)
 		}
@@ -564,7 +564,7 @@ var statements = []test{
 		}
 		_, err := db.QueryOne(ctx, database.QueryTable("users").Key(99))
 		e.code(database.CodeNotFound, err)
-		_, err = db.QueryOne(ctx, database.QueryTable("users"))
+		_, err = db.QueryOne(ctx, database.QueryTable("users").Planned())
 		e.code(database.CodeInvalidRequest, err)
 	}),
 	withShop("TreesAndFullTextSearch", func(e *env) {
@@ -617,7 +617,7 @@ var statements = []test{
 			}
 			e.rows(db.Insert(ctx, insert))
 		}
-		rows := e.rows(db.Query(ctx, database.QueryTable("big")))
+		rows := e.rows(db.Query(ctx, database.QueryTable("big").Planned()))
 		e.same([]any{rows.Len(), rows.Affected}, []any{48, uint64(48)})
 		for _, row := range rows.All() {
 			if row.Get("body") != fmt.Sprintf("%d:%s", row.Get("id"), body) {
@@ -655,17 +655,17 @@ var statements = []test{
 		orphan := database.InsertInto("orders").Set("user_id", 99).Set("day", database.NewDate(2026, 1, 1)).Set("amount", 1)
 		e.same(e.code(database.CodeForeignKeyViolation, insert(orphan)).Constraint, "orders_user_id_fkey")
 		e.code(database.CodeTypeMismatch, insert(database.InsertInto("users").Set("name", 5)))
-		e.code(database.CodeTypeMismatch, query(database.QueryTable("users").Filter(database.Col("name").Eq(5))))
-		e.code(database.CodeNotFound, query(database.QueryTable("nothing")))
+		e.code(database.CodeTypeMismatch, query(database.QueryTable("users").Planned().Filter(database.Col("name").Eq(5))))
+		e.code(database.CodeNotFound, query(database.QueryTable("nothing").Planned()))
 		e.code(database.CodeNotFound, query(database.QueryTable("users").Index("no_such_index", database.AllKeys())))
 		e.code(database.CodeArithmetic, query(database.QueryRow().Select("x", database.Val(1).Div(0))))
 		e.code(database.CodeOutOfRange, insert(database.InsertInto("orders").Set("user_id", 1).Set("day", database.NewDate(2026, 1, 1)).Set("amount", database.MustDecimal("1e14"))))
 		// An error is an answer: the connection carries on, and nothing was written.
-		e.same(e.rows(db.Query(ctx, database.QueryTable("users"))).Column("name"), []any{"ann"})
+		e.same(e.rows(db.Query(ctx, database.QueryTable("users").Planned())).Column("name"), []any{"ann"})
 		// A delete takes its children with it, as the foreign key says.
 		e.must(insert(database.InsertInto("orders").Set("user_id", 1).Set("day", database.NewDate(2026, 1, 1)).Set("amount", 1)))
 		e.same(e.rows(db.Delete(ctx, database.DeleteFrom("users").Key(1))).Affected, uint64(1))
-		e.same(e.rows(db.Query(ctx, database.QueryTable("orders"))).Len(), 0)
+		e.same(e.rows(db.Query(ctx, database.QueryTable("orders").Planned())).Len(), 0)
 	}),
 }
 

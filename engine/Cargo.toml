@@ -18,5 +18,5 @@ include = ["/src", "/LICENSE"]
 cluster = ["database-protocol/cluster"]
 
 [dependencies]
-database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.1.9" }
+database-protocol = { package = "hoie-database-protocol", path = "../protocol", version = "0.2.0" }
 crc32fast.workspace = true

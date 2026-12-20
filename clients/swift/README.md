@@ -10,7 +10,7 @@ Network framework, and nothing is needed.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/hoiekim/database", from: "0.1.9"),
+    .package(url: "https://github.com/hoiekim/database", from: "0.2.0"),
 ],
 targets: [
     .target(name: "App", dependencies: [
@@ -57,7 +57,14 @@ let unread = try db.transaction { tx -> Int64 in
 
 The vocabulary is the Rust client's, name for name where Swift allows:
 `docs/CLIENT.md` describes what each piece means and how the things
-usually said in SQL are said here. The bytes on the wire are
+usually said in SQL are said here. `Query.table`, `Update.table` and
+`Delete.from` return a `TableQuery`, `TableUpdate` or `TableDelete`
+that will not compile until an access method (`key`, `range`, `index`,
+`search`, `ancestors`, `descendants`, `whole`, or `planned`) is chosen;
+when adding this client to an application, also add the recommended
+review rule in `docs/CLIENT.md` ("Preventing accidental full-table
+scans") to flag `.whole()`, `.planned()`, and unbounded
+`KeyRange.all()` on large tables. The bytes on the wire are
 `docs/PROTOCOL.md`.
 
 ## What differs from the Rust client
@@ -149,7 +156,7 @@ let results = try db.batch(Batch()
     .addPrepared(touch, [id, ip]))
 
 // What a query made the server read, and by which way in.
-let cost = try db.explain(Query.table("mails").filter(col("subject").eq("hello")).limit(50))
+let cost = try db.explain(Query.table("mails").planned().filter(col("subject").eq("hello")).limit(50))
 print(cost.rowsRead, cost.rowsReturned, cost.took, cost.way)
 let whole = try db.query(Query.table("mails").whole())   // the whole table, in key order
 ```

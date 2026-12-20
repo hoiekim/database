@@ -39,7 +39,7 @@ TableDef accounts() {
 }
 
 std::vector<Value> balances(Client& db) {
-    return db.query(Query::table("accounts")).column("balance");
+    return db.query(Query::table("accounts").planned()).column("balance");
 }
 
 template <class F>
@@ -101,7 +101,7 @@ int elsewhere(const std::string& what, const std::string& path) {
             Client db = logged.database("shop");
             db.create_table(TableDef("items").column(ColumnDef("id", Type::Int)).primary_key({"id"}));
             for (int id = 1; id <= 10; ++id) db.insert(Insert::into("items").set("id", id));
-            db.query(Query::table("items").filter(col("id").eq(3)));
+            db.query(Query::table("items").planned().filter(col("id").eq(3)));
             logged.close();
             return 0;
         }
@@ -260,7 +260,7 @@ TEST(a_database_that_was_dropped_is_gone_for_those_who_held_it) {
     Client db = here.database("shop");
     db.create_table(accounts());
     here.admin().admin().drop_database("shop");
-    CODE(Unavailable, db.query(Query::table("accounts")));
+    CODE(Unavailable, db.query(Query::table("accounts").planned()));
     // Asked for again, it is a new one.
     CHECK(here.database("shop").describe().empty());
     here.close();

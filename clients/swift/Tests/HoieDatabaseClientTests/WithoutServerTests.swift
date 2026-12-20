@@ -963,8 +963,8 @@ final class ScriptedTests: XCTestCase {
         }
         let db = try scriptedClient(transport)
         try db.exclusive { tx in
-            _ = try tx.query(Query.table("t"))
-            _ = try tx.query(Query.table("t"))
+            _ = try tx.query(Query.table("t").planned())
+            _ = try tx.query(Query.table("t").planned())
         }
         try db.read { tx in
             _ = try tx.execute(Prepared(byKey()), [1])
@@ -985,8 +985,8 @@ final class ScriptedTests: XCTestCase {
         }
         let db = try scriptedClient(transport)
         try db.exclusive { tx in
-            XCTAssertThrowsError(try tx.query(Query.table("t").filter(col("a").eq(Value.json(.double(Double.nan))))))
-            _ = try tx.query(Query.table("t"))
+            XCTAssertThrowsError(try tx.query(Query.table("t").planned().filter(col("a").eq(Value.json(.double(Double.nan))))))
+            _ = try tx.query(Query.table("t").planned())
         }
         XCTAssertEqual(transport.sent, ["begin 1 query", "commit"])
     }
@@ -1008,8 +1008,8 @@ final class ScriptedTests: XCTestCase {
         func run() throws -> [UInt8] {
             let before = writers.transport.begun.count
             try db.transaction { tx in
-                _ = try tx.query(Query.table("t"))
-                _ = try tx.query(Query.table("t"))
+                _ = try tx.query(Query.table("t").planned())
+                _ = try tx.query(Query.table("t").planned())
             }
             return Array(writers.transport.begun[before...])
         }
@@ -1038,7 +1038,7 @@ final class ScriptedTests: XCTestCase {
             let writers = Writers()
             let db = try scriptedClient(writers.transport, optimisticRuns: runs)
             try db.transaction { tx in
-                _ = try tx.query(Query.table("t"))
+                _ = try tx.query(Query.table("t").planned())
             }
             XCTAssertEqual(writers.transport.begun, expected, "\(runs)")
         }
@@ -1075,8 +1075,8 @@ final class ScriptedTests: XCTestCase {
         var runs = 0
         func work(_ tx: Transaction) throws -> Int {
             runs += 1
-            _ = try tx.query(Query.table("t"))
-            _ = try tx.query(Query.table("t"))
+            _ = try tx.query(Query.table("t").planned())
+            _ = try tx.query(Query.table("t").planned())
             return runs
         }
 
@@ -1116,7 +1116,7 @@ final class ScriptedTests: XCTestCase {
         let db = try scriptedClient(transport)
         XCTAssertEqual(try db.batch(Batch()), [])
         let batch = Batch()
-            .add(Query.table("t"))
+            .add(Query.table("t").planned())
             .add(Update.table("t").key([1]).set("a", 2))
             .expect(2)
         let results = try db.batch(batch)

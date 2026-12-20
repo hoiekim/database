@@ -22,6 +22,9 @@ import {
   PRIMARY,
   Query,
   TableDef,
+  TableDelete,
+  TableQuery,
+  TableUpdate,
   Type,
   Update,
   Uuid,
@@ -83,7 +86,7 @@ function sampleQuery(): Query {
     .select("n", count().distinct())
     .select("score", when(col("x").gt(1), col("x").mul(2).add(1), NULL).cast(Type.Float))
     .select("j", col("doc").jsonText(["a", 0]))
-    .select("s", scalar(Query.table("t").select("m", max(col("v")))))
+    .select("s", scalar(Query.table("t").planned().select("m", max(col("v")))))
     .distinct()
     .withTotal();
 }
@@ -142,7 +145,7 @@ function sampleTable(): TableDef {
 
 test("queries", () => {
   const one = new Uuid(new Uint8Array(16).fill(1));
-  query("table", Query.table("mails"));
+  query("table", Query.table("mails").planned());
   query("key", Query.table("mails").key([7]));
   query(
     "keys",
@@ -164,20 +167,21 @@ test("queries", () => {
   );
   query("sample", sampleQuery());
   query("row", Query.row().select("taken", exists(Query.table("t").key([1]))).select("at", now()));
-  query("columns", Query.table("mails").alias("m").columns(["m.subject", "date"]));
+  query("columns", Query.table("mails").alias("m").planned().columns(["m.subject", "date"]));
   query("ancestors", Query.table("pages").ancestors([[9]], "parent_id"));
   query(
     "descendants",
     Query.table("pages").descendants([[1], [2]], "parent_id", "pages_parent").prune(col("deleted_at").isNull()).stopAt(col("id").eq(9)).maxDepth(5).select("d", depth()),
   );
   query("search", Query.table("mails").search("mails_search", [1], "hello world").matchPrefix().orderBy(rank().desc()));
-  query("order", Query.table("t").orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst()).orderBy(col("d").desc().nullsLast()));
+  query("order", Query.table("t").planned().orderBy(col("a")).orderBy(col("b").desc()).orderBy(col("c").asc().nullsFirst()).orderBy(col("d").desc().nullsLast()));
 });
 
 test("every expression", () => {
   query(
     "every_expression",
     Query.table("t")
+      .planned()
       .select("value", val("x"))
       .select("column", col("a"))
       .select("qualified", col("t.a"))
@@ -191,7 +195,7 @@ test("every expression", () => {
       .select("is_null", col("a").isNull())
       .select("is_not_null", col("a").isNotNull())
       .select("in", col("a").inList(["x", "y"]))
-      .select("not_in", col("a").notInList(listOf(Query.table("u").columns(["a"]))))
+      .select("not_in", col("a").notInList(listOf(Query.table("u").planned().columns(["a"]))))
       .select("like", col("a").like("a\\%%"))
       .select("not_like", col("a").notLike("_"))
       .select("ilike", col("a").ilike("%A%"))
@@ -220,7 +224,7 @@ test("every function and operator", () => {
   let every = Query.row();
   for (const name of Object.keys(tables.FUNCS) as ast.Func[]) every = every.select(name, call(name, [col("a")]));
   query("every_function", every);
-  every = Query.table("t");
+  every = Query.table("t").planned();
   const a = col("a").node;
   for (const op of Object.keys(tables.CMP_OPS) as ast.CmpOp[]) every = every.select(op, new Expr({ kind: "cmp", op, left: a, right: val(1).node }));
   for (const op of Object.keys(tables.ARITH_OPS) as ast.ArithOp[]) every = every.select(op, new Expr({ kind: "arith", op, left: a, right: val(2).node }));
@@ -255,10 +259,10 @@ test("a number past its field's width is refused, not wrapped", () => {
   const walk = Query.table("t").ancestors([[1]], "parent");
   for (const depth of [-1, 2 ** 32, 1.5]) assert.throws(() => encode(walk.maxDepth(depth)), RangeError, String(depth));
   encode(walk.maxDepth(2 ** 32 - 1));
-  assert.throws(() => encode(Query.table("t").select("x", col("a").cast(Type.decimal(300, 2)))), RangeError);
+  assert.throws(() => encode(Query.table("t").planned().select("x", col("a").cast(Type.decimal(300, 2)))), RangeError);
   // The same for values handed over as plain data.
-  assert.throws(() => encode(Query.table("t").filter(new Expr({ kind: "value", value: { kind: "int", value: 2n ** 63n } }))), RangeError);
-  assert.throws(() => encode(Query.table("t").filter(new Expr({ kind: "value", value: { kind: "decimal", mantissa: 2n ** 127n, scale: 0 } }))), RangeError);
+  assert.throws(() => encode(Query.table("t").planned().filter(new Expr({ kind: "value", value: { kind: "int", value: 2n ** 63n } }))), RangeError);
+  assert.throws(() => encode(Query.table("t").planned().filter(new Expr({ kind: "value", value: { kind: "decimal", mantissa: 2n ** 127n, scale: 0 } }))), RangeError);
 });
 
 test("writes", () => {
@@ -276,7 +280,7 @@ test("writes", () => {
       .returningExpr("old_b", old("b")).spec,
   });
   same("insert.set", { kind: "insert", insert: Insert.into("users").set("username", "ann").set("age", 30).returning(["id", "created"]).spec });
-  same("insert.from_query", { kind: "insert", insert: Insert.into("t").columns(["a"]).fromQuery(Query.table("s").columns(["a"])).onConflictDoNothing().spec });
+  same("insert.from_query", { kind: "insert", insert: Insert.into("t").columns(["a"]).fromQuery(Query.table("s").planned().columns(["a"])).onConflictDoNothing().spec });
   same("insert.do_nothing_on", { kind: "insert", insert: Insert.into("t").set("a", 1).onConflictDoNothingOn("t_a").returningAll().spec });
   same("insert.empty", { kind: "insert", insert: Insert.into("t").spec });
   same("update.rows", { kind: "update", update: Update.rows(sampleQuery()).set("hits", col("hits").add(1)).returning(["hits"]).returningExpr("was", old("hits")).spec });
@@ -301,7 +305,7 @@ test("a column keeps a start of a whole number of bytes, within 32 bits", () => 
 });
 
 test("a builder is not changed by what is built from it", () => {
-  const base = Query.table("t").filter(col("a").eq(1));
+  const base = Query.table("t").planned().filter(col("a").eq(1));
   const narrowed = base.filter(col("b").eq(2)).limit(1);
   assert.equal(base.spec.limit, null);
   assert.equal(base.spec.filter?.kind, "cmp");
@@ -309,6 +313,55 @@ test("a builder is not changed by what is built from it", () => {
   const insert = Insert.into("t").set("a", 1);
   insert.set("b", 2);
   assert.deepEqual(insert.spec.columns, ["a"]);
+});
+
+test("TableQuery, TableUpdate and TableDelete require an access method", () => {
+  const tq = Query.table("t");
+  const tu = Update.table("t");
+  const td = Delete.from("t");
+  assert.ok(tq instanceof TableQuery);
+  assert.ok(tu instanceof TableUpdate);
+  assert.ok(td instanceof TableDelete);
+
+  // Type-level guard: unchosen builders have no filter/set/returning and are not Query/Update/Delete.
+  // @ts-expect-error TableQuery cannot be filtered before choosing an access method
+  void (() => tq.filter(col("a").eq(1)));
+  // @ts-expect-error TableUpdate cannot call set before choosing an access method
+  void (() => tu.set("a", 1));
+  // @ts-expect-error TableUpdate cannot be filtered before choosing an access method
+  void (() => tu.filter(col("a").eq(1)));
+  // @ts-expect-error TableDelete cannot be filtered before choosing an access method
+  void (() => td.filter(col("a").eq(1)));
+  // @ts-expect-error TableQuery is not a Query
+  void ((_: Query) => {})(tq);
+  // @ts-expect-error TableUpdate is not an Update
+  void ((_: Update) => {})(tu);
+  // @ts-expect-error TableDelete is not a Delete
+  void ((_: Delete) => {})(td);
+
+  // Runtime guard: unchosen builders have no filter/set and are rejected by consumers.
+  assert.equal("filter" in tq, false);
+  assert.equal("set" in tu, false);
+  assert.equal("filter" in tu, false);
+  assert.equal("filter" in td, false);
+  assert.throws(() => scalar(tq as never), TypeError);
+  assert.throws(() => exists(tq as never), TypeError);
+  assert.throws(() => listOf(tq as never), TypeError);
+  assert.throws(() => Update.rows(tq as never), TypeError);
+  assert.throws(() => Delete.rows(tq as never), TypeError);
+  assert.throws(() => Insert.into("x").fromQuery(tq as never), TypeError);
+
+  // All access methods produce the corresponding executable builder.
+  assert.ok(tq.alias("a").whole() instanceof Query);
+  assert.ok(tq.alias("a").planned() instanceof Query);
+  assert.ok(tu.alias("a").whole() instanceof Update);
+  assert.ok(tu.alias("a").planned() instanceof Update);
+  assert.ok(tu.keys([[1], [2]]) instanceof Update);
+  assert.ok(tu.indexRanges("i", [KeyRange.eq([1])]) instanceof Update);
+  assert.ok(td.alias("a").whole() instanceof Delete);
+  assert.ok(td.alias("a").planned() instanceof Delete);
+  assert.ok(td.keys([[1], [2]]) instanceof Delete);
+  assert.ok(td.indexRanges("i", [KeyRange.eq([1])]) instanceof Delete);
 });
 
 test("schema", () => {
