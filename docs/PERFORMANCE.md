@@ -3415,6 +3415,49 @@ and 40,160 requests a second with one shard, 40,333 and 43,729 with
 two, 39,894 and 40,846 with four, 33,506 and 41,123 with eight. The
 machine, not the number of writers, sets that rate.
 
+### A server added under load
+
+`what_a_server_added_costs` in `server/tests/cluster.rs`: a database
+of eight shards on three servers, each a process on the 4-core machine
+of "Against rqlite" with the archive a directory on its disk, and one
+writer to each shard all the while, rows of 100 bytes. The shards are
+first where they were asked for, most of them on one server; the
+servers give until no shard has changed servers for twenty seconds,
+and a fourth server is then started. Every server looks at what it
+answers every five seconds, as it does unless told otherwise
+(`DATABASE_BALANCE_SECONDS`). Five runs:
+
+| | |
+|---|---:|
+| Rows answered a second, by the three | 6,798 to 7,759 |
+| The fourth given its first shard, after it starts | 0.1 to 5.0 s |
+| The fourth answering a fifth of the rows | 9.9 to 14.7 s (10.0 in the middle) |
+| Shards it has at the end, of the eight | 2 in every run |
+| Times a shard changed servers once it was there | 2 in every run: the two it was given |
+| Longest a shard it was given took no write | 24 to 42 ms |
+| Longest a shard left where it was took no write | 7 to 25 ms |
+| Rows answered and not there afterwards | 0, of about 700,000 a run |
+
+G7 asks that a server added take its share of the load within a
+minute, and that no shard refuse writes for more than a second while
+it moves. Two of the eight shards is the fourth server's share by
+count; the rows it answers are a fifth and not a quarter, because a
+shard's writer here waits for each commit, and the fourth server's
+shards are no faster for its having fewer. A shard that moves refuses
+writes for as long as what was written since its pages went to the
+archive takes to go too, and the other server takes it up: tens of
+milliseconds, with the archive on the same disk. In an object store
+that taking up is a few dozen requests made one after another ("What a
+cluster costs"), which at 20 ms a request is about a second; that was
+not run.
+
+Before the fourth server starts, the three move shards among
+themselves, the busiest one at a time, each waiting for the server it
+gave to to say what it answers: they have stopped 40 to 50 s after the
+load begins, the last twenty of them with no shard moving. They end
+where no server answers a tenth more than the average, with three,
+three and two of the eight in every run.
+
 ### A query that reads a whole table
 
 What phase 5 of `SCALING.md` has built so far of its scans: a query

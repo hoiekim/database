@@ -2036,10 +2036,37 @@ lines then exist, and which to keep is a person's decision.
 **Scaling is stopping and starting servers.** A server that stops
 lets go of everything, so no database is tied to a server that is
 going; a server that starts has nothing, and is the one with the
-fewest. The router places by count, with no measure of load: a
-database that is busy stays where it woke until its server stops or
-it is let go by hand. That is crude, and it is what can be had
-without the servers reporting to each other.
+fewest. A router places a database that no server has by count.
+
+**And servers give away what they are asked too much of**
+(`cluster::balancing`). Every few seconds (`DATABASE_BALANCE_SECONDS`)
+a server counts how many requests each of its databases was asked
+since it last looked, and says in its file how many it answers a
+second, where that has changed by an eighth; under ten a second it
+says none, and a server asked under two hundred reads nothing of the
+others. The server that answers the most, where that is a tenth more
+than the servers do on average, gives the one that answers the fewest
+its busiest databases (`to_give`): each that leaves what it has given
+nearer to what takes it down to the average, and the other no further
+up than that. Only the busiest gives, so two do not give to one server
+at once and take it past the average between them; and it gives
+nothing more until the server it gave to has said what it answers
+since (`waits`), so what it gives is never given back at the next
+look. Giving is letting go (`let_go_to`): the database's pages go to
+the archive first, while it answers; then it is held, what was written
+meanwhile goes too, and the record gives it to the other server in the
+same write that frees it. A client that greets this server for it in
+between is sent there, so it is not taken up here again; and the
+server it is given to is asked for it at once. A writer in the middle
+of a transaction is waited for 200 ms and no longer: the database
+stays, and is looked at again.
+
+What is measured is requests, not processor: a server's own count,
+with nothing to read from the system. A request that costs much more
+than another counts the same, and a server that clients are slow to
+reach counts what they get through. A server that is not told to look
+(`DATABASE_BALANCE_SECONDS=0`) says nothing of what it answers, and is
+neither given databases nor counted in the average.
 
 The count is each server's own word: the file a server says it is
 there with also says how many databases it has, written again when

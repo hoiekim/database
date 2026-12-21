@@ -968,21 +968,45 @@ key ranges uses every core of one database as well as data split into
 *For G7, and G5.*
 
 **Servers say what they carry.** The file each server keeps in the
-catalog says, as now, how many databases it has. It will also say, for
-each shard it is primary of, the shard's size and its rates of requests
-and commits, and the server's own cores, memory and disk budget.
+catalog says how many databases it has, and how many requests a second
+it answers, where that has changed by an eighth since it last said;
+under ten it says none. As first written it was also to say each
+shard's size and rate of commits, and its cores, memory and disk
+budget. Requests are what placement turned out to need, and a server's
+own count, with nothing to read from the system; the rest is not said
+until something reads it.
 
-**Placement by load.** A shard goes to the server with the most room
-for its measured load, with a margin so that shards do not move back and
-forth. A shard's primary and followers are on different servers, and in
-different zones where servers say theirs.
+**Placement by load.** The server that answers the most requests, where
+that is a tenth more than the servers do on average, gives the one
+that answers the fewest its busiest databases: each one that leaves
+what it has given nearer to what takes it down to the average, and the
+other no further up than that. Only the busiest gives, so two servers
+do not give to one at once and take it past the average between them;
+and it gives nothing more until the server it gave to has said what it
+answers since, so nothing is given back and forth. A server asked
+under two hundred requests a second gives nothing and reads nothing of
+the others for this. As first written a shard was to go to the server
+with the most room for its measured load: with requests the only
+measure, room is how far a server is below the average, which is what
+is built. A shard's primary and followers are on different servers;
+zones are not built.
 
-**Moving a shard.** A follower is added on the server it moves to,
-which needs only the log, since the pages are in the store. The
-primary's role is then handed over: the old primary is held
-(`Database::hold`), the follower takes over as in section 4 without
-waiting for a timeout, and the old copy is dropped. The shard refuses
-writes only for the handover, which G7 bounds at 1 s.
+**Moving a shard.** As built, a shard that is given is let go to the
+archive and taken up by the server it is given to, as any database
+that changes servers is (section 3), which copies no page: its pages
+go to the archive while it answers; then it is held (`Database::hold`),
+what was written meanwhile goes too, and the record gives it to the
+other server in the same write that frees it, so a client that greets
+the old server in between is sent on and nothing takes it up there
+again. Measured on one machine with the archive a local directory, it
+refuses writes for 24 to 42 ms (`PERFORMANCE.md`, "A server added under
+load"), where G7 asks for under a second. In an object store the
+taking up is a few dozen requests made one after another ("What a
+cluster costs"), so at 20 ms a request a move would take about a
+second: not shown against a store. As first written a follower was to
+be added on the server it moves to, which already has the log, and to
+take over as in section 4 without waiting for a timeout: no archive in
+the way, and still the way to take a move in a store under a second.
 
 **Splitting a shard.** A shard with *d* bits splits into two with
 *d* + 1:
@@ -1194,6 +1218,19 @@ warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
 database on three servers"), which is G5's disk. Not built: shards
 skipped, shards read where they sleep. Not shown: the total over
 servers, TPC-H's other queries, and any of them against DuckDB.
+
+**Phase 6, as built so far.** Section 7's placement by load: servers
+say how many requests a second they answer, and the busiest gives the
+least busy its busiest databases (R-O27). Measured on one machine,
+every server a process (`PERFORMANCE.md`, "A server added under
+load"): a fourth server added to three under a write load on a
+database of eight shards is given its first shard 0.1 to 5.0 s after
+it starts, answers a fifth of the rows in 9.9 to 14.7 s, which is
+G7's share within a minute, and ends with two of the eight; each of
+the two shards that move refuses writes for 24 to 42 ms, where G7
+asks under a second, and no shard moves more than once. In an object
+store a move is not shown under a second (section 7). Not built: the
+split, moves by a follower that takes over, and zones.
 
 What the first figures say for the phases after:
 

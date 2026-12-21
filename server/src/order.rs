@@ -361,7 +361,7 @@ impl Peers {
         Ok(client.clone())
     }
 
-    fn forget(&self, name: &str) {
+    pub(crate) fn forget(&self, name: &str) {
         if let Some((_, client)) = self.clients.lock().unwrap().remove(name) {
             client.close();
         }

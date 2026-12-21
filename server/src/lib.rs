@@ -251,6 +251,13 @@ pub struct ClusterConfig {
     /// them: 3 where the cluster has that many, or 1 for its own only.
     #[cfg(feature = "cluster")]
     pub copies: u8,
+    /// How often this server looks at how many requests a second it
+    /// answers, says so to the cluster where that has changed, and
+    /// gives some of its databases to the server that answers the
+    /// fewest where it answers far more than the others. Zero: never,
+    /// and what it says it answers is nothing.
+    #[cfg(feature = "cluster")]
+    pub balance: Duration,
 }
 
 impl ClusterConfig {
@@ -268,6 +275,8 @@ impl ClusterConfig {
             lead_after: Duration::from_secs(3),
             #[cfg(feature = "cluster")]
             copies: 3,
+            #[cfg(feature = "cluster")]
+            balance: Duration::from_secs(5),
         }
     }
 }

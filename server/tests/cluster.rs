@@ -45,6 +45,9 @@ struct Shared {
     lock_wait: Option<Duration>,
     /// See `SETTLE_AFTER`.
     settle_after: Duration,
+    /// How often these servers look whether another has far less to
+    /// do, and give it databases: never, unless a test is of that.
+    balance: Duration,
     #[cfg(feature = "objects")]
     store: common::store::Store,
 }
@@ -63,6 +66,7 @@ impl Shared {
             warm,
             lock_wait: None,
             settle_after: Duration::from_secs(10),
+            balance: Duration::ZERO,
             #[cfg(feature = "objects")]
             store: common::store::Store::new(),
         }
@@ -116,13 +120,13 @@ impl Shared {
     }
 
     async fn node_on(&self, dir: TempDir, port: u16, idle: Duration) -> TestServer {
-        let (archive, cluster, warm, objects, lock_wait, settle_after) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after);
+        let (archive, cluster, warm, objects, lock_wait, settle_after, balance) = (self.archive(), self.cluster(), self.warm, self.objects(), self.lock_wait, self.settle_after, self.balance);
         TestServer::start_with(dir, move |config| {
             config.lock_wait = lock_wait.unwrap_or(config.lock_wait);
             config.objects = objects;
             config.listen = ([127, 0, 0, 1], port).into();
             config.archive = Some(archive);
-            config.cluster = Some(ClusterConfig { idle, warm, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
+            config.cluster = Some(ClusterConfig { idle, warm, settle_after, balance, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{port}")) });
         })
         .await
     }
@@ -626,6 +630,7 @@ impl Process {
             .env("DATABASE_CLUSTER", shared.cluster())
             .env("DATABASE_NODE", format!("127.0.0.1:{port}"))
             .env("DATABASE_IDLE_SECONDS", "0")
+            .env("DATABASE_BALANCE_SECONDS", shared.balance.as_secs().to_string())
             .env_remove("DATABASE_SOCKET")
             .env_remove("DATABASE_TLS_CERT")
             .env_remove("DATABASE_TLS_KEY")
@@ -929,6 +934,86 @@ async fn what_a_cluster_costs() -> DbResult<()> {
     Ok(())
 }
 
+// R-O27. A server that is asked far more than another gives it
+// databases until the two are asked about as much, and none is given
+// back: also where the other is slow to say what it answers once it
+// has them. Every write that was answered is there afterwards,
+// wherever its database was when it was made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    let first = shared.node(Duration::ZERO).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let administrator = admin(&router).await;
+    // Four databases, all on the one server there is, and each written
+    // to all the while: a few hundred rows a second.
+    let names = ["one", "two", "three", "four"];
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let mut writing = Vec::new();
+    for name in names {
+        administrator.admin().create_database(name, PASSWORD).await?;
+        let db = Client::connect_url(&url(&router, name)).await?;
+        db.create_table(events()).await?;
+        let (stop, answered) = (stop.clone(), answered.clone());
+        writing.push(tokio::spawn(async move {
+            let mut id = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                id += 1;
+                // Not answered, it may be there or not: its number is
+                // not used again.
+                if db.insert(Insert::into("events").set("id", id)).await.is_ok() {
+                    answered.lock().unwrap().push((name, id));
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }));
+    }
+    let held = |node: &TestServer| names.iter().filter(|name| catalog.read(name).unwrap().is_some_and(|record| record.loaded && record.node == at(node))).count();
+    // With no server to give them to, it keeps them.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(held(&first), 4);
+    // A second server, which looks at what it answers every two
+    // seconds where the first does four times a second, is given two
+    // of the four, and no more while it has yet to say so.
+    shared.balance = Duration::from_secs(2);
+    let second = shared.node(Duration::ZERO).await;
+    let places = || names.map(|name| catalog.read(name).unwrap().map(|record| (record.node, record.epoch)));
+    let mut settled = None;
+    for _ in 0..1_500 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(held(&second) <= 2, "the second server was given {} of the four", held(&second));
+        if held(&first) == 2 && held(&second) == 2 {
+            settled = Some(places());
+            break;
+        }
+    }
+    let settled = settled.expect("each server to have two of the databases within fifteen seconds");
+    // And there they stay, for as long as the second takes to say what
+    // it answers twice over: neither gives one back.
+    for _ in 0..500 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(held(&second) <= 2, "the second server was given {} of the four", held(&second));
+    }
+    assert_eq!(places(), settled);
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    let answered = answered.lock().unwrap().clone();
+    assert!(answered.len() > 400, "{} writes were answered", answered.len());
+    for name in names {
+        let db = Client::connect_url(&url(&router, name)).await?;
+        let there = again(true, || ids(&db)).await?;
+        let lost: Vec<i64> = answered.iter().filter(|(of, id)| *of == name && !there.contains(id)).map(|(_, id)| *id).collect();
+        assert!(lost.is_empty(), "{name}: answered and not there: {lost:?}");
+    }
+    drop((first, second));
+    Ok(())
+}
+
 // R-O23. A database let go by one server is taken up by another without
 // being copied: it answers from the pages it is asked for, and what the
 // first server may still do is nothing to it. Taken back by force, as
@@ -1144,6 +1229,226 @@ async fn what_a_takeover_costs() -> DbResult<()> {
     let mut took = takeovers(8, 1000, 8).await?;
     took.sort();
     println!("writes again after {:?} at the least, {:?} in the middle, {:?} at the most, of {} servers killed", took[0], took[took.len() / 2], took[took.len() - 1], took.len());
+    Ok(())
+}
+
+// R-O27. A database is given to the server that answers the fewest
+// requests, whatever the number of databases it has: one that has more
+// of them, none asked anything, before one that has fewer and is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_is_given_to_the_server_that_answers_the_fewest() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.balance = Duration::from_millis(250);
+    let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let [busy, quiet, steady] = [&servers[0], &servers[1], &servers[2]];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    let made_on = |server: &TestServer, name: &'static str| {
+        let (port, through) = (server.port, url(&router, name));
+        async move {
+            Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{port}")).await?.admin().create_database(name, PASSWORD).await?;
+            let db = Client::connect_url(&through).await?;
+            db.create_table(events()).await?;
+            Ok::<_, DbError>(db)
+        }
+    };
+    // Three that nobody asks anything, and one asked now and then.
+    for name in ["quiet-0", "quiet-1", "quiet-2"] {
+        made_on(quiet, name).await?;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let write = |db: Client, name: &'static str, pause: Duration| {
+        let (stop, answered) = (stop.clone(), answered.clone());
+        tokio::spawn(async move {
+            let mut id = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                id += 1;
+                if db.insert(Insert::into("events").set("id", id)).await.is_ok() {
+                    answered.lock().unwrap().push((name, id));
+                }
+                tokio::time::sleep(pause).await;
+            }
+        })
+    };
+    let mut writing = vec![write(made_on(steady, "steady").await?, "steady", Duration::from_millis(10))];
+    until("the server asked now and then to say so", || catalog.rates().unwrap().iter().any(|(node, rate)| *node == at(steady) && *rate > 0)).await;
+    // And two that are asked all the while, on the third server.
+    for name in ["one", "two"] {
+        writing.push(write(made_on(busy, name).await?, name, Duration::from_millis(1)));
+    }
+    // Which server the record gives each to, whether or not that one
+    // has finished taking it up, which in a slow store takes a while.
+    let node_of = |name: &str| catalog.read(name).unwrap().map(|record| record.node).unwrap_or_default();
+    // Once each server has said what it answers, a look or two: within
+    // fifteen seconds, on a machine that runs other tests besides.
+    let away = || ["one", "two"].iter().any(|name| !node_of(name).is_empty() && node_of(name) != at(busy));
+    for _ in 0..1_500 {
+        if away() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(away(), "neither of the two was given away in fifteen seconds: {:?}; servers {:?}, {:?}, {:?}; {:?}", ["one", "two"].map(|name| catalog.read(name).unwrap().map(|record| (record.node, record.loaded, record.last, record.epoch))), at(busy), at(quiet), at(steady), catalog.rates().unwrap());
+    let given: Vec<String> = ["one", "two"].iter().map(|name| node_of(name)).filter(|node| *node != at(busy)).collect();
+    assert_eq!(given, [at(quiet)], "given to the server that answers the fewest, which has the most databases");
+    assert_eq!(node_of("steady"), at(steady));
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    let answered = answered.lock().unwrap().clone();
+    for name in ["one", "two", "steady"] {
+        // Asked again for as long as a slow store keeps it on its way.
+        let mut there = None;
+        for _ in 0..60 {
+            if let Ok(Ok(rows)) = tokio::time::timeout(Duration::from_secs(5), async { ids(&Client::connect_url(&url(&router, name)).await?).await }).await {
+                there = Some(rows);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let there = there.unwrap_or_else(|| panic!("{name} could not be read for a minute"));
+        let lost: Vec<i64> = answered.iter().filter(|(of, id)| *of == name && !there.contains(id)).map(|(_, id)| *id).collect();
+        assert!(lost.is_empty(), "{name}: answered and not there: {lost:?}");
+    }
+    Ok(())
+}
+
+/// Not a test: what a server added to a cluster at work is given, how
+/// soon, and how long a shard that is given to it takes no writes.
+/// `docs/PERFORMANCE.md`, "A server added under load", has a run of it.
+///
+/// ```sh
+/// cargo test --release -p hoie-database --features cluster --test cluster what_a_server_added_costs -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, run by hand"]
+async fn what_a_server_added_costs() -> DbResult<()> {
+    use std::time::Instant;
+    const SHARDS: u32 = 8;
+    let mut shared = Shared::new();
+    // As a server is set unless it is told otherwise.
+    shared.balance = Duration::from_secs(5);
+    let dirs: Vec<TempDir> = (0..4).map(|_| TempDir::new()).collect();
+    let ports: Vec<u16> = (0..4).map(|_| free_port()).collect();
+    let mut servers = Vec::new();
+    for n in 0..3 {
+        servers.push(Process::start(&shared, dirs[n].path(), ports[n]).await);
+    }
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, SHARDS).await?;
+    let shop = Client::connect_url(&format!("{}?connect_timeout=2&pool={}", url(&router, "shop"), SHARDS + 2)).await?;
+    shop.create_sharded_table(TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"]), ["id"]).await?;
+    // One writer to each shard, all the while, and when each of its
+    // rows was answered.
+    let began = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered: Vec<Arc<Mutex<Vec<(i64, Duration)>>>> = (0..SHARDS).map(|_| Arc::default()).collect();
+    let mut writing = Vec::new();
+    for shard in 0..SHARDS {
+        let (shop, stop, answered) = (shop.clone(), stop.clone(), answered[shard as usize].clone());
+        let body = "x".repeat(100);
+        writing.push(tokio::spawn(async move {
+            let mut id = 0i64;
+            while !stop.load(Ordering::Relaxed) {
+                id = (id + 1..).find(|id| hoie_database::shard_of(&[Value::Int(*id)], SHARDS) == shard).unwrap();
+                match shop.insert(Insert::into("notes").set("id", id).set("body", body.as_str())).await {
+                    Ok(_) => answered.lock().unwrap().push((id, began.elapsed())),
+                    // Not answered: it may be there or not.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                }
+            }
+        }));
+    }
+    let node_of = |shard: u32| catalog.read(&format!("shop--{shard}")).unwrap().filter(|record| record.loaded).map(|record| record.node).unwrap_or_default();
+    let at = |n: usize| format!("127.0.0.1:{}", ports[n]);
+    // Rows answered in the last second: in all, and in the shards a
+    // server has now.
+    let lately = |node: &str| {
+        let since = began.elapsed().saturating_sub(Duration::from_secs(1));
+        let (mut all, mut its) = (0usize, 0usize);
+        for shard in 0..SHARDS {
+            let rows = answered[shard as usize].lock().unwrap().iter().rev().take_while(|(_, at)| *at > since).count();
+            all += rows;
+            if node_of(shard) == node {
+                its += rows;
+            }
+        }
+        (all, its)
+    };
+    // Until the three have what they keep: the shards are where they
+    // were first asked for, which may be most of them on one server,
+    // and that one gives until no shard has changed servers for four
+    // looks.
+    let places = || (0..SHARDS).map(node_of).collect::<Vec<String>>();
+    let count = |places: &[String]| (0..4).map(|n| places.iter().filter(|node| **node == at(n)).count()).collect::<Vec<_>>();
+    println!("as they were first asked for, the servers have {:?} of the {SHARDS} shards", &count(&places())[..3]);
+    let (mut before, mut since) = (places(), Instant::now());
+    while since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = places();
+        if now != before {
+            (before, since) = (now, Instant::now());
+        }
+        assert!(began.elapsed() < Duration::from_secs(300), "the shards are still changing servers after five minutes: {:?}", count(&before));
+    }
+    println!("after {:.0} s they have {:?}, and answer {} rows a second between them", began.elapsed().as_secs_f64(), &count(&before)[..3], lately("").0);
+    // The fourth.
+    let (added, added_at) = (Instant::now(), began.elapsed());
+    servers.push(Process::start(&shared, dirs[3].path(), ports[3]).await);
+    println!("a fourth server answers {:?} after it was started", added.elapsed());
+    let (mut given, mut shared_at) = (None, None);
+    // Each time a shard is seen on another server than at the last look.
+    let (mut moves, mut last) = (0usize, before.clone());
+    for tick in 0..600 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = places();
+        moves += now.iter().zip(&last).filter(|(now, then)| now != then && !now.is_empty()).count();
+        if now.iter().all(|node| !node.is_empty()) {
+            last = now;
+        }
+        let (all, its) = lately(&at(3));
+        let has = (0..SHARDS).filter(|shard| node_of(*shard) == at(3)).count();
+        if given.is_none() && has > 0 {
+            given = Some(added.elapsed());
+        }
+        // Its share is a quarter: four fifths of that.
+        if shared_at.is_none() && its * 5 >= all {
+            shared_at = Some(added.elapsed());
+        }
+        if tick % 50 == 49 {
+            println!("  {:>2} s after: it has {has} shards, and {its} of the {all} rows answered in the last second are in them", (tick + 1) / 10);
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    for writer in writing {
+        writer.await.unwrap();
+    }
+    println!("it is given its first shard after {given:?}, and has a fifth of the rows answered after {shared_at:?}");
+    let after = places();
+    println!("the four servers have {:?} of the shards, which changed servers {moves} times", count(&after));
+    // The longest a shard went with no row answered, from when the
+    // server was added: of those that were given to another server,
+    // and of those that were not.
+    let mut longest = [Vec::new(), Vec::new()];
+    for shard in 0..SHARDS as usize {
+        let times: Vec<Duration> = answered[shard].lock().unwrap().iter().map(|(_, at)| *at).filter(|at| *at >= added_at).collect();
+        let gap = times.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or_default();
+        longest[usize::from(before[shard] == after[shard])].push(gap);
+    }
+    for (what, gaps) in ["given to another server", "left where they were"].iter().zip(&mut longest) {
+        gaps.sort();
+        println!("shards {what}: {}; the longest each took no write: {gaps:?}", gaps.len());
+    }
+    // Every row that was answered is there.
+    let there: BTreeSet<i64> = column::<i64>(&again(true, || shop.query(Query::table("notes").whole().select("id", col("id")))).await?, "id").into_iter().collect();
+    let all: Vec<i64> = answered.iter().flat_map(|rows| rows.lock().unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>()).collect();
+    let lost = all.iter().filter(|id| !there.contains(id)).count();
+    println!("{} rows were answered, and {lost} of them are not there", all.len());
+    assert_eq!(lost, 0);
+    drop(servers);
     Ok(())
 }
 

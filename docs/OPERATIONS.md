@@ -309,6 +309,7 @@ database detach <name>               let a database go from this server
 | `DATABASE_IDLE_SECONDS` | `300` | how long a database may have no request before it goes back to the archive; `0`: never by itself. Not under 30: see "What an application sees" |
 | `DATABASE_WARM_MB` | `1024` | how much of the databases it has let go a server keeps the files of, on its own volume, to have them back at once; `0`: none |
 | `DATABASE_PAGES_MB` | `0` | how much of its databases' pages a server keeps on its own volume, of those the archive holds too: past that, the pages not read lately are let go, and read from the archive when next asked for (see "A database larger than its server"); `0`: all of them |
+| `DATABASE_BALANCE_SECONDS` | `5` | how often a server counts the requests it answers, says so in the catalog, and gives some of its databases to the server that answers the fewest where it answers far more than the others ("Servers spread what they are asked by themselves"); `0`: never, and nothing is given to it for answering few |
 | `DATABASE_COPIES` | `3` | on how many servers the log of each part of a sharded database is kept, where the cluster has three or more when the database is made: the server that has the part and two others ("Its log on three servers"). `1`: on its own only, as any database's. It is read by the server that makes the database, and holds for that database from then on |
 
 A server built without the feature and given `DATABASE_CLUSTER` does
@@ -483,6 +484,19 @@ brought in.
 its connections are told `Unavailable` at their next request, connect
 again, and it wakes on the server with the fewest. That is also how
 one is moved off a busy server by hand.
+
+**Servers spread what they are asked by themselves.** Every few seconds
+(`DATABASE_BALANCE_SECONDS`, 5) a server counts the requests it
+answers and says so in the catalog; the one that answers the most,
+where that is a tenth more than the servers do on average, gives some
+of its busiest databases to the one that answers the fewest. A server
+added to a cluster at work is so given its share. A database that is
+given refuses writes for tens of milliseconds as it changes servers,
+and its clients connect again by themselves, as when one is detached
+(`PERFORMANCE.md`, "A server added under load"). A server asked fewer
+than two hundred requests a second gives nothing away and reads
+nothing of the others. `DATABASE_BALANCE_SECONDS=0` stops a server
+from giving or being given anything for its load.
 
 ### A sharded database
 

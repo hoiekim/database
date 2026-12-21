@@ -61,6 +61,7 @@
 //! | `DATABASE_WARM_MB` | `1024` | with a cluster: how much of the databases it has let go a server keeps the files of, to have them back at once |
 //! | `DATABASE_PAGES_MB` | `0` | with a cluster: how much of its databases' pages a server keeps on its disk, of those the archive holds too; the rest are read from the archive when asked for. `0`: all of them |
 //! | `DATABASE_COPIES` | `3` | with a cluster: on how many servers the log of each part of a sharded database made by this server is kept, where the cluster has three; `1`: on its own only |
+//! | `DATABASE_BALANCE_SECONDS` | `5` | with a cluster: how often a server looks at how many requests a second it answers, says so to the cluster, and gives some of its databases to the server that answers the fewest where it answers far more than the others; `0` never |
 //!
 //! The other commands connect to `DATABASE_HOST` (default `127.0.0.1`) on
 //! the port of `DATABASE_LISTEN`, or through `DATABASE_SOCKET` if that is
@@ -221,6 +222,9 @@ async fn serve() -> Result<(), String> {
                 Some("1") => 1,
                 Some(_) => return Err("DATABASE_COPIES is 3, or 1: the log of a sharded database's part is kept on three servers, or on its own only".to_string()),
             };
+            if let Some(seconds) = env("DATABASE_BALANCE_SECONDS") {
+                cluster.balance = std::time::Duration::from_secs(seconds.parse().map_err(|_| "DATABASE_BALANCE_SECONDS is not a number of seconds; 0 gives no database to another server for what it is asked".to_string())?);
+            }
         }
         config.cluster = Some(cluster);
     }

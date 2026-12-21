@@ -377,9 +377,18 @@ impl Catalog {
 
     /// Says that a server takes databases, by the address it is reached
     /// at, and how many it has: what a router places a database by,
-    /// without reading every database's record to count them.
-    pub fn register(&self, node: &str, held: usize) -> io::Result<()> {
-        let text = format!("{node}\n{held}\n");
+    /// without reading every database's record to count them. And how
+    /// many requests a second it answers, which is what a server that
+    /// answers many more gives it databases by (`to_give`).
+    ///
+    /// A server that does not look at what it answers says nothing of
+    /// it (`rate` is `None`), and is neither given databases for having
+    /// little to do nor counted in what the others answer on average.
+    pub fn register(&self, node: &str, held: usize, rate: Option<u64>) -> io::Result<()> {
+        let text = match rate {
+            Some(rate) => format!("{node}\n{held}\n{rate}\n"),
+            None => format!("{node}\n{held}\n"),
+        };
         match &self.shelf {
             // Whole or not at all: a router that reads it while it is
             // written again must not find a server missing. A name that
@@ -406,6 +415,20 @@ impl Catalog {
     /// The servers that take databases, and how many each said it has,
     /// in the order of their addresses.
     pub fn loads(&self) -> io::Result<Vec<(String, usize)>> {
+        Ok(self.said()?.into_iter().map(|(node, held, _)| (node, held)).collect())
+    }
+
+    /// The servers that take databases and say how many requests a
+    /// second they answer, and how many each said, in the order of
+    /// their addresses.
+    pub fn rates(&self) -> io::Result<Vec<(String, u64)>> {
+        Ok(self.said()?.into_iter().filter_map(|(node, _, rate)| Some((node, rate?))).collect())
+    }
+
+    /// What each server that takes databases said of itself: its
+    /// address, how many it has and how many requests a second it
+    /// answers, where it says. In the order of their addresses.
+    fn said(&self) -> io::Result<Vec<(String, usize, Option<u64>)>> {
         let texts: Vec<String> = match &self.shelf {
             Shelf::Dir(dir) => std::fs::read_dir(dir.join("nodes"))?.flatten().filter(|entry| !entry.file_name().to_string_lossy().starts_with('.')).filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).collect(),
             #[cfg(feature = "objects")]
@@ -419,16 +442,16 @@ impl Catalog {
                 texts
             }
         };
-        let mut loads: Vec<(String, usize)> = texts
+        let mut said: Vec<(String, usize, Option<u64>)> = texts
             .iter()
             .filter_map(|text| {
                 let mut lines = text.lines();
                 let node = lines.next().filter(|node| !node.is_empty())?;
-                Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0)))
+                Some((node.to_string(), lines.next().and_then(|held| held.parse().ok()).unwrap_or(0), lines.next().and_then(|rate| rate.parse().ok())))
             })
             .collect();
-        loads.sort_unstable();
-        Ok(loads)
+        said.sort_unstable();
+        Ok(said)
     }
 
     /// The servers that take databases, in the order of their addresses.
@@ -469,6 +492,13 @@ pub(crate) struct Cluster {
     pub(crate) orders: Arc<tokio::sync::Notify>,
     /// The task that writes it, to be waited for when the server stops.
     saying: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// How often this server looks at what it answers, and whether
+    /// another has far less to do (`balancing`). Zero: never.
+    balance: Duration,
+    /// How many requests a second this server answers, as it last said.
+    rate: AtomicU64,
+    /// The task that looks.
+    balancing: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The task that finishes what is left in the orders this server
     /// has (`order::sweeping`).
     sweeping: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -589,6 +619,9 @@ impl Cluster {
             changed: Arc::new(tokio::sync::Notify::new()),
             orders: Arc::new(tokio::sync::Notify::new()),
             saying: Mutex::new(None),
+            balance: config.balance,
+            rate: AtomicU64::new(0),
+            balancing: Mutex::new(None),
             sweeping: Mutex::new(None),
             peers: Default::default(),
             turned: Mutex::new(HashMap::new()),
@@ -948,16 +981,235 @@ pub(crate) async fn detach(state: &Arc<State>, name: &str) -> DbResult<()> {
     .await?
 }
 
+/// How long a database that is being given to another server waits for
+/// a writer in the middle of a transaction.
+const GIVE_WAIT: Duration = Duration::from_millis(200);
+/// Fewer requests a second than this are said as none: a server that is
+/// asked something now and then writes nothing to the catalog for it.
+const WORTH_SAYING: u64 = 10;
+/// A server that answers fewer requests a second than this gives no
+/// database away for having more to do than another.
+const WORTH_BALANCING: u64 = 200;
+/// How many databases a server gives away at one look, at the most.
+const GIVEN_AT_ONCE: usize = 4;
+
+/// Which of its databases the server `me` gives away, and to which
+/// server, if any: `rates` is how many requests a second each server
+/// of the cluster answers, this one among them, and `mine` how many
+/// each of this server's databases is asked.
+///
+/// The server that answers the most gives, where that is a tenth more
+/// than the servers do on average, to the one that answers the fewest:
+/// one at a time, so that no two give to the same server at once and
+/// take it past the average between them. What it should give is what
+/// takes it down to the average and the other no further up than that.
+/// It gives its busiest databases first, each one that leaves what it
+/// has given nearer to that than it was. So each one given leaves both
+/// servers nearer the average, and none is given back at the next look.
+pub(crate) fn to_give(me: &str, rates: &[(String, u64)], mine: &[(String, u64)]) -> Option<(String, Vec<String>)> {
+    let (busiest, own) = rates.iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)))?;
+    let mean = rates.iter().map(|(_, rate)| rate).sum::<u64>() / rates.len() as u64;
+    if busiest != me || *own < WORTH_BALANCING || *own * 10 <= mean * 11 {
+        return None;
+    }
+    let (least, has) = rates.iter().filter(|(node, _)| node != me).min_by_key(|(node, rate)| (*rate, node.as_str()))?;
+    let most = (own - mean).min(mean.saturating_sub(*has));
+    let mut asked: Vec<&(String, u64)> = mine.iter().filter(|(_, rate)| *rate > 0).collect();
+    asked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let (mut given, mut names) = (0, Vec::new());
+    for (name, rate) in asked {
+        // Past what it should give by less than half of this one.
+        if 2 * (given + rate).saturating_sub(most) < *rate && names.len() < GIVEN_AT_ONCE {
+            given += rate;
+            names.push(name.clone());
+        }
+    }
+    (!names.is_empty()).then(|| (least.clone(), names))
+}
+
+/// What a server that answers `rate` requests a second says of it, where
+/// it last said `said`: nothing, unless that is an eighth more or less.
+/// Under `WORTH_SAYING` it is none.
+pub(crate) fn to_say(rate: u64, said: u64) -> Option<u64> {
+    let rate = if rate < WORTH_SAYING { 0 } else { rate };
+    (rate.abs_diff(said) * 8 >= rate.max(said) && rate != said).then_some(rate)
+}
+
+/// How long a server that gave databases waits at the most for the one
+/// it gave them to to say what it answers since: one that says nothing
+/// for so long is stopped or cut off, and is passed over while it does
+/// not take a connection.
+const WAIT_MOST: Duration = Duration::from_secs(60);
+
+/// The server a database was last given to, what it had said it answers
+/// then, and when.
+#[derive(Clone)]
+pub(crate) struct Given {
+    to: String,
+    said: u64,
+    at: std::time::Instant,
+}
+
+/// Whether a server that was given databases has yet to say what it
+/// answers since: it is listed in `rates`, says what it said then, and
+/// has not been waited for longer than `WAIT_MOST`.
+pub(crate) fn waits(given: &Option<Given>, rates: &[(String, u64)]) -> bool {
+    given.as_ref().is_some_and(|given| given.at.elapsed() < WAIT_MOST && rates.iter().any(|(node, rate)| *node == given.to && *rate == given.said))
+}
+
+/// What a server that answers `rate` requests a second, of which
+/// `mine` are each of its databases', gives now, and to which server,
+/// as the catalog has the others: nothing while it waits for the last
+/// it gave to (`waits`), which it stops waiting for once that one has
+/// said. A server that does not take a connection is passed over: one
+/// that was killed is listed still.
+fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>) -> Option<(String, Vec<String>, u64)> {
+    let mut rates = catalog.rates().ok()?;
+    if waits(given, &rates) {
+        return None;
+    }
+    *given = None;
+    // This server as it is now, whatever it last said.
+    rates.iter_mut().find(|(node, _)| node == me)?.1 = rate;
+    for _ in 0..3 {
+        let (to, names) = to_give(me, &rates, mine)?;
+        let said = rates.iter().find(|(node, _)| *node == to).map_or(0, |(_, rate)| *rate);
+        if reachable(&to) {
+            return Some((to, names, said));
+        }
+        rates.retain(|(node, _)| *node != to);
+    }
+    None
+}
+
+/// Whether a server of the cluster takes a connection now: a database
+/// given to one that does not is served by nobody until a router has
+/// seen as much and given it to another.
+fn reachable(node: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    node.to_socket_addrs().ok().and_then(|mut addresses| addresses.next()).is_some_and(|address| std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok())
+}
+
+/// At each look, for as long as the server runs: how many requests a
+/// second each of its databases was asked since the last, and so how
+/// many the server answers, which it says to the cluster where that
+/// has changed by an eighth or more. And where it answers far more
+/// than the others, some of its databases are given to the server
+/// that answers the fewest (`to_give`, `give`).
+///
+/// A server that has little to do reads nothing of the others for
+/// this, and writes nothing: a cluster nobody uses costs nothing.
+fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
+    let every = state.cluster.as_ref().expect("a server in a cluster").balance;
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        // How many requests each database had had at the last look.
+        let mut seen: HashMap<String, u64> = HashMap::new();
+        let mut looked = std::time::Instant::now();
+        // The server last given a database: nothing more is given
+        // until it has said what it answers since, or it was given
+        // more than it should have.
+        let mut given: Option<Given> = None;
+        loop {
+            tokio::time::sleep(every).await;
+            let Some(state) = state.upgrade() else { return };
+            let Some(cluster) = &state.cluster else { return };
+            if cluster.stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            let took = (looked.elapsed().as_millis() as u64).max(1);
+            looked = std::time::Instant::now();
+            let now: HashMap<String, u64> = cluster.uses.lock().unwrap().iter().map(|(name, activity)| (name.clone(), activity.requests.load(Ordering::Relaxed))).collect();
+            // One that was not here at the last look is asked nothing
+            // yet, as far as this knows.
+            let mine: Vec<(String, u64)> = now.iter().map(|(name, had)| (name.clone(), seen.get(name).map_or(0, |before| had.saturating_sub(*before) * 1000 / took))).collect();
+            seen = now;
+            let rate = mine.iter().map(|(_, rate)| rate).sum::<u64>();
+            if let Some(rate) = to_say(rate, cluster.rate.load(Ordering::Relaxed)) {
+                cluster.rate.store(rate, Ordering::Relaxed);
+                cluster.changed.notify_one();
+            }
+            let rate = cluster.rate.load(Ordering::Relaxed);
+            if rate < WORTH_BALANCING {
+                continue;
+            }
+            // An order stays where it is: it is asked by its shards'
+            // servers, and little.
+            let movable: Vec<(String, u64)> = mine.into_iter().filter(|(name, _)| !database_engine::engine::sharded_of(name).is_some_and(|database| *name == database_engine::engine::order_name(database))).collect();
+            let (catalog, me) = (cluster.catalog.clone(), cluster.node.clone());
+            let Ok((waiting, chosen)) = blocking(move || {
+                let chosen = choose(&catalog, &me, rate, &movable, &mut given);
+                (given, chosen)
+            })
+            .await
+            else {
+                given = None;
+                continue;
+            };
+            given = waiting;
+            let Some((to, names, said)) = chosen else { continue };
+            for name in names {
+                match give(&state, &name, &to).await {
+                    Ok(()) => {
+                        eprintln!("database: cluster: {name:?} is given to {to}, which has less to do");
+                        given = Some(Given { to: to.clone(), said, at: std::time::Instant::now() });
+                    }
+                    // In the middle of a transaction, or gone meanwhile:
+                    // it stays, and is looked at again.
+                    Err(e) if matches!(e.code, ErrorCode::LockTimeout | ErrorCode::NotFound) => {}
+                    Err(e) => eprintln!("database: cluster: {name:?} could not be given to {to}: {}", e.message),
+                }
+            }
+        }
+    })
+}
+
+/// Gives the named database to the server `to`: it is let go as
+/// `detach` lets it go, with a record that gives it to `to`, and is
+/// asked for there at once, so that it is awake when its clients come
+/// to it.
+///
+/// Its pages go to the archive first, while it still answers. What is
+/// left for when it does not is what was written meanwhile, and it
+/// refuses writes for as long as that and the other server's taking it
+/// up take.
+pub(crate) async fn give(state: &Arc<State>, name: &str, to: &str) -> DbResult<()> {
+    let cluster = state.cluster.as_ref().expect("asked only of a server in a cluster");
+    {
+        let _turn = cluster.turn(name).await;
+        let (work, asked, target) = (state.clone(), name.to_string(), to.to_string());
+        blocking(move || {
+            work.engine.database(&asked).and_then(|db| db.checkpoint().map(drop)).map_err(|e| e.into_db())?;
+            let gone = let_go_to(&work, &asked, true, false, Some(&target));
+            crate::memory::settle_again();
+            gone
+        })
+        .await??;
+    }
+    cluster.peers.forget(name);
+    let _ = cluster.peers.ask(state, name, &database_protocol::message::Request::Ping, 1).await;
+    Ok(())
+}
+
 /// `detach`, by whoever has the database's turn. With `record` false
 /// the cluster's record is left as it is: for a copy that the record
 /// does not give to this server. With `warm` false its file is not kept
 /// here, and whichever server has the fewest databases is given it
 /// when it is next asked for.
 fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<()> {
+    let_go_to(state, name, record, warm, None)
+}
+
+/// `let_go`, and with `to` the record gives the database to that server,
+/// to be taken up there when it is next asked for. A writer
+/// in the middle of a transaction is then waited for no longer than a
+/// moment, since the database refuses every other write meanwhile: it
+/// stays here, to be given another time.
+fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Option<&str>) -> DbResult<()> {
     let cluster = state.cluster.as_ref().unwrap();
     let db = state.engine.database(name).map_err(|e| e.into_db())?;
     // No write from here on: what the archive is handed is all of it.
-    let version = db.hold(state.config.lock_wait).map_err(|e| e.into_db())?;
+    let version = db.hold(if to.is_some() { GIVE_WAIT.min(state.config.lock_wait) } else { state.config.lock_wait }).map_err(|e| e.into_db())?;
     // One that another server took over is handed over as it is,
     // without the servers that kept its log, which keep another's now.
     // Not with a commit on its way to them, though: its client would
@@ -1015,7 +1267,13 @@ fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<
     }
     match cluster.catalog.read(name).map_err(io_error)? {
         Some(now) if now.node == cluster.node => {
-            let free = Record { epoch: now.epoch + 1, node: String::new(), loaded: false, history, note, dropped: false, roles, last: if keep { cluster.node.clone() } else { String::new() }, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term };
+            // Given to a server, it is that one's from here on: one that
+            // greets this server for it meanwhile is sent there, and
+            // does not have it taken up here again. As a router gives a
+            // database (`route::placed`): if that server does not take
+            // it up, a router gives it to another.
+            let last = if keep { cluster.node.clone() } else { String::new() };
+            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -1388,9 +1646,11 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
         }
     }
     note_local(state)?;
-    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len()).map_err(io_error)?;
-    // From here on, how many it has is said again whenever that changes:
-    // by one task, so that what is written last is what is true last.
+    let rate = || Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
+    cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate()).map_err(io_error)?;
+    // From here on, how many it has is said again whenever that changes,
+    // and how much it answers: by one task, so that what is written
+    // last is what is true last.
     let held = state.clone();
     let (changed, state) = (cluster.changed.clone(), Arc::downgrade(state));
     let saying = tokio::spawn(async move {
@@ -1403,11 +1663,15 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
             if cluster.stopping.load(Ordering::Relaxed) {
                 return;
             }
+            let rate = Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
             let (catalog, node, has) = (cluster.catalog.clone(), cluster.node.clone(), cluster.uses.lock().unwrap().len());
-            let _ = blocking(move || catalog.register(&node, has)).await;
+            let _ = blocking(move || catalog.register(&node, has, rate)).await;
         }
     });
     *cluster.saying.lock().unwrap() = Some(saying);
+    if !cluster.balance.is_zero() {
+        *cluster.balancing.lock().unwrap() = Some(balancing(&held));
+    }
     *cluster.sweeping.lock().unwrap() = Some(crate::order::sweeping(&held));
     // The databases it has whose log others keep too, and the copies
     // it keeps for others.
@@ -1512,6 +1776,13 @@ pub(crate) async fn end(state: &Arc<State>) {
     let saying = cluster.saying.lock().unwrap().take();
     if let Some(saying) = saying {
         let _ = saying.await;
+    }
+    // Nor does it give anything to another server from here on: what
+    // it has is let go below, to whoever is asked for it next.
+    let balancing = cluster.balancing.lock().unwrap().take();
+    if let Some(balancing) = balancing {
+        balancing.abort();
+        let _ = balancing.await;
     }
     // Nor does it carry on with other servers' transactions.
     let sweeping = cluster.sweeping.lock().unwrap().take();
@@ -1855,15 +2126,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // R-O27: the server that answers the most, where that is far more
+    // than the others do on average, gives the one that answers the
+    // fewest what brings them both nearest to the average; and nothing
+    // where it is not the busiest, or not far above, or has little to do.
+    #[test]
+    fn the_busiest_server_gives_what_brings_it_and_the_other_nearest_to_the_average() {
+        let of = |list: &[(&str, u64)]| list.iter().map(|(name, rate)| (name.to_string(), *rate)).collect::<Vec<_>>();
+        let given = |rates: &[(&str, u64)], mine: &[(&str, u64)]| to_give("x", &of(rates), &of(mine)).map(|(to, names)| (to, names.join(" ")));
+        let to = |node: &str, names: &str| Some((node.to_string(), names.to_string()));
+        let mine = [("a", 400), ("b", 300), ("c", 200), ("d", 100), ("idle", 0)];
+        // Alone, or not a tenth above the average, or not listed.
+        assert_eq!(given(&[("x", 1_000)], &mine), None);
+        assert_eq!(given(&[("x", 1_000), ("y", 820)], &mine), None);
+        assert_eq!(given(&[("w", 1_000), ("y", 0)], &mine), None);
+        // A tenth above it: what it should give is 90, and the one that
+        // is asked 100 takes it nearest to that. And 150, which 200
+        // takes it nearer to than 100 would.
+        assert_eq!(given(&[("x", 1_000), ("y", 819)], &mine), to("y", "d"));
+        assert_eq!(given(&[("x", 1_100), ("y", 900)], &mine), None);
+        assert_eq!(given(&[("x", 1_000), ("y", 700)], &mine), to("y", "c"));
+        // The busiest first, each that leaves what is given nearer to
+        // what should be: 500 here, which the first and the last make.
+        assert_eq!(given(&[("x", 1_000), ("y", 0)], &mine), to("y", "a d"));
+        // One that takes it past by less than half of itself is given,
+        // and one that takes it past by half is not.
+        assert_eq!(given(&[("x", 1_000), ("y", 200)], &[("a", 600), ("b", 400)]), to("y", "a"));
+        assert_eq!(given(&[("x", 1_000), ("y", 200)], &[("a", 800), ("b", 200)]), to("y", "b"));
+        // To the one that answers the fewest, and of two that do, the
+        // first by its address.
+        assert_eq!(given(&[("w", 500), ("x", 1_000), ("y", 100), ("z", 300)], &mine), to("y", "a"));
+        assert_eq!(given(&[("w", 0), ("x", 1_000), ("y", 0)], &mine), to("w", "a"));
+        // Not the busiest, however far above: the busiest gives first,
+        // and this one at a later look if it still should. Of two as
+        // busy, the first by its address.
+        assert_eq!(given(&[("w", 1_200), ("x", 1_000), ("y", 0)], &mine), None);
+        assert_eq!(given(&[("w", 1_000), ("x", 1_000), ("y", 0)], &mine), None);
+        assert_eq!(given(&[("x", 1_000), ("y", 0), ("z", 1_000)], &mine), to("y", "a"));
+        // Several far above, and shards as coarse as the share each is
+        // short of: the busiest gives all it should, alone.
+        assert_eq!(given(&[("v", 2_000), ("w", 2_000), ("x", 2_800), ("y", 0)], &[("a", 700), ("b", 700), ("c", 700), ("d", 700)]), to("y", "a b"));
+        // What leaves this one at the average, where the other could
+        // take more: 500 here, though the other is short of 800. And
+        // what takes the other to it, where this one could give more:
+        // 300, which the busiest takes it nearest to.
+        assert_eq!(given(&[("x", 1_500), ("y", 200), ("z", 1_300)], &mine), to("y", "a d"));
+        assert_eq!(given(&[("w", 1_000), ("x", 1_500), ("y", 800)], &mine), to("y", "a"));
+        // A server that has little to do gives nothing, however much
+        // less another has.
+        assert_eq!(given(&[("x", 199), ("y", 0)], &[("a", 100), ("b", 99)]), None);
+        assert_eq!(given(&[("x", 200), ("y", 0)], &[("a", 100), ("b", 100)]), to("y", "a"));
+        // No more than four at one look.
+        let many: Vec<(String, u64)> = (0..40).map(|n| (format!("d{n:02}"), 10)).collect();
+        assert_eq!(to_give("x", &of(&[("x", 400), ("y", 0)]), &many), Some(("y".to_string(), vec!["d00".to_string(), "d01".to_string(), "d02".to_string(), "d03".to_string()])));
+    }
+
+    // R-O27: a server that gave databases gives none until the one it
+    // gave them to has said what it answers since.
+    #[test]
+    fn nothing_more_is_given_until_the_server_given_to_has_said_what_it_answers() {
+        let rates = |list: &[(&str, u64)]| list.iter().map(|(name, rate)| (name.to_string(), *rate)).collect::<Vec<_>>();
+        let given = Some(Given { to: "y".to_string(), said: 40, at: std::time::Instant::now() });
+        assert!(!waits(&None, &rates(&[("x", 900), ("y", 40)])));
+        assert!(waits(&given, &rates(&[("x", 900), ("y", 40)])));
+        assert!(!waits(&given, &rates(&[("x", 900), ("y", 400)])));
+        assert!(!waits(&given, &rates(&[("x", 900), ("y", 0)])));
+        // Gone from the cluster, or no longer saying.
+        assert!(!waits(&given, &rates(&[("x", 900)])));
+        // Saying nothing for a minute, as one that was killed does.
+        let long = std::time::Instant::now().checked_sub(WAIT_MOST + Duration::from_millis(10));
+        assert!(!waits(&long.map(|at| Given { at, ..given.clone().unwrap() }), &rates(&[("x", 900), ("y", 40)])));
+        let nearly = std::time::Instant::now().checked_sub(WAIT_MOST - Duration::from_secs(1));
+        assert!(waits(&nearly.map(|at| Given { at, ..given.clone().unwrap() }), &rates(&[("x", 900), ("y", 40)])));
+    }
+
+    // R-O27: a server that does not take a connection, as one that was
+    // killed and is listed still, is passed over for the next that
+    // answers fewest; and one that gave waits for its word.
+    #[test]
+    fn a_server_that_takes_no_connection_is_given_nothing() {
+        let dir = place();
+        let catalog = Catalog::open(dir.join("cluster")).unwrap();
+        let listening = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (dead, alive) = (free(), listening.local_addr().unwrap().to_string());
+        catalog.register("me:1", 4, Some(1_000)).unwrap();
+        catalog.register(&dead, 0, Some(0)).unwrap();
+        catalog.register(&alive, 0, Some(10)).unwrap();
+        let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
+        let mut given = None;
+        let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given).unwrap();
+        // Worked out again without it: half of what is between the two.
+        assert_eq!((to.as_str(), names, said), (alive.as_str(), vec!["a".to_string(), "b".to_string()], 10));
+        // Waited for, until it says; and then given more, if that is
+        // still due.
+        given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given), None);
+        assert!(given.is_some());
+        catalog.register(&alive, 1, Some(20)).unwrap();
+        assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given).is_some());
+        assert!(given.is_none());
+        // None that answers: nothing given.
+        drop(listening);
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O27, R-O17: a server says what it answers only where that has
+    // changed by an eighth, and a server that is asked little says
+    // nothing: a cluster nobody uses writes nothing to its catalog.
+    #[test]
+    fn a_server_says_what_it_answers_only_where_that_has_changed_by_an_eighth() {
+        assert_eq!(to_say(0, 0), None);
+        assert_eq!(to_say(9, 0), None);
+        assert_eq!(to_say(10, 0), Some(10));
+        assert_eq!(to_say(9, 40), Some(0));
+        assert_eq!(to_say(800, 800), None);
+        assert_eq!(to_say(800, 701), None);
+        assert_eq!(to_say(800, 700), Some(800));
+        assert_eq!(to_say(700, 800), Some(700));
+        assert_eq!(to_say(701, 800), None);
+    }
+
     #[test]
     fn servers_are_listed_by_the_address_they_gave() {
         let (catalog, dir) = catalog();
-        catalog.register("database-1.nodes:5454", 0).unwrap();
-        catalog.register("[::1]:5454", 3).unwrap();
+        catalog.register("database-1.nodes:5454", 0, Some(0)).unwrap();
+        catalog.register("[::1]:5454", 3, Some(1_250)).unwrap();
         assert_eq!(catalog.nodes().unwrap(), ["[::1]:5454", "database-1.nodes:5454"]);
         assert_eq!(catalog.loads().unwrap(), [("[::1]:5454".to_string(), 3), ("database-1.nodes:5454".to_string(), 0)]);
-        catalog.register("[::1]:5454", 4).unwrap();
+        assert_eq!(catalog.rates().unwrap(), [("[::1]:5454".to_string(), 1_250), ("database-1.nodes:5454".to_string(), 0)]);
+        catalog.register("[::1]:5454", 4, Some(70)).unwrap();
         assert_eq!(catalog.loads().unwrap()[0].1, 4);
+        assert_eq!(catalog.rates().unwrap()[0].1, 70);
+        // One that says nothing of what it answers is listed, and not
+        // among those that say.
+        catalog.register("[::1]:5454", 4, None).unwrap();
+        assert_eq!(catalog.loads().unwrap()[0], ("[::1]:5454".to_string(), 4));
+        assert_eq!(catalog.rates().unwrap(), [("database-1.nodes:5454".to_string(), 0)]);
         catalog.unregister("[::1]:5454");
         assert_eq!(catalog.nodes().unwrap(), ["database-1.nodes:5454"]);
         let _ = std::fs::remove_dir_all(&dir);
