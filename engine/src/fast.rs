@@ -1571,6 +1571,8 @@ pub(crate) fn groups(ctx: &Ctx, q: &Query, table: &Table, alias: &str, chosen: O
         }
         (None, Access::Primary { ranges, reverse: false }) => {
             for range in ranges {
+                #[cfg(feature = "cluster")]
+                exec::own_range(ctx, outer, table, range)?;
                 spans.extend(exec::range_bytes(ctx, outer, range, exec::pk_parts(table))?);
             }
             None

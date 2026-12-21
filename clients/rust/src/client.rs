@@ -1347,6 +1347,20 @@ impl Admin<'_> {
         ok(self.call(AdminRequest::CreateSharded { name: name.into(), password: password.into(), shards, if_not_exists: true }).await?)
     }
 
+    /// Asks a server of a cluster to make database `name` sharded where it
+    /// is, of at least `shards` shards, with nothing copied and writes
+    /// refused only for moments (`docs/SCALING.md`, section 7). A database
+    /// that is not sharded names each of its tables in `tables` with the
+    /// columns it is split by, the first of its primary key, or none for
+    /// a reference table; a table that may not be what that makes it is
+    /// refused by name, and nothing is changed. Of a sharded database,
+    /// `tables` is empty, and shards are split until there are `shards`.
+    #[cfg(feature = "cluster")]
+    pub async fn shard_database(&self, name: &str, shards: u32, tables: &[(&str, &[&str])]) -> DbResult<()> {
+        let tables = tables.iter().map(|(table, columns)| (table.to_string(), columns.iter().map(|column| column.to_string()).collect())).collect();
+        ok(self.call(AdminRequest::Shard { name: name.into(), shards, tables }).await?)
+    }
+
     /// Writes a dump of the named databases, or of all of them when none
     /// is named, to `out`. The dump is each database as of one moment,
     /// taken without stopping writers. Returns the bytes written.

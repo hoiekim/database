@@ -3458,6 +3458,43 @@ load begins, the last twenty of them with no shard moving. They end
 where no server answers a tenth more than the average, with three,
 three and two of the eight in every run.
 
+### Growing in place
+
+How long writes wait while a server on its own joins a cluster, and
+while a database of the cluster is made sharded where it is
+(`OPERATIONS.md`, "From one process to a sharded database"), by the
+size of the database: `what_joining_a_cluster_costs` and
+`what_sharding_in_place_costs` in `server/tests/cluster.rs`, which say
+how to run them. Release builds on the 4-core machine of "Against
+rqlite", the archive a directory on its disk, rows of 1,000 bytes
+loaded first and then one writer of single-row inserts that waits for
+each answer, three runs at each size. The time is the longest between
+two answered writes from when the step begins; every answered write
+was there afterwards, in every run.
+
+| | 10 MB | 1 GB |
+|---|---:|---:|
+| A server on its own restarted as one of a cluster, on its directory | 13 to 14 ms | 26 to 27 ms |
+| The same, killed 100 ms after it starts, as it hands the archive its pages, and started again | 19 to 21 ms | 32 ms |
+| A database of the cluster made sharded where it is, of four shards: longest without a write | 103 to 134 ms | 103 to 221 ms |
+| The same: how long it takes | 0.78 to 0.84 s | 30.1 to 30.2 s |
+
+The sharding runs two servers in the test's process; the joining runs
+each server as a process, and the time includes the old one stopping
+and the new one starting. A split's time grows with the shard's size,
+since each half removes the other's rows before the split is made, but
+writes wait only for its last commits to be handed over.
+
+As first built, both grew with the size: the server joining answered
+nothing for 1.07 to 1.26 s at 1 GB, since the first checkpoint gave the
+archive every page as the database was opened, and then held a lock
+that the server's noting of the database waited for; and writes waited
+1.29 to 1.39 s for the first split at 1 GB, for the shard's log read
+again from its start at each catching up, for the halves and the shard
+dropped while the shard was held, and for a page cache rebuilt whole
+under its lock for each database dropped. Each is done otherwise now
+(`SCALING.md`, section 7).
+
 ### A query that reads a whole table
 
 What phase 5 of `SCALING.md` has built so far of its scans: a query

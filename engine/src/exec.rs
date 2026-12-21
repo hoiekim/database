@@ -253,6 +253,45 @@ impl Spare {
     }
 }
 
+/// Fails where `range`, a run of keys of `table`'s primary key or of an
+/// index that begins with its shard key, gives each column of the shard
+/// key one value at both its ends, and that key is another shard's: a
+/// statement sent here by a map from before this shard was split, which
+/// would find none of the rows it is for and say so as if there were
+/// none. It is refused as an insert of another shard's row is
+/// (`Tx::own`), and its sender reads the map again.
+#[cfg(feature = "cluster")]
+pub(crate) fn own_range(ctx: &Ctx, scope: &Scope, table: &Table, range: &KeyRange) -> Result<()> {
+    let shard = &ctx.catalog.shard;
+    let Some(key) = shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return Ok(()) };
+    let (Bound::Included(lower) | Bound::Excluded(lower), Bound::Included(upper) | Bound::Excluded(upper)) = (&range.lower, &range.upper) else { return Ok(()) };
+    if lower.len() < key || upper.len() < key {
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(key);
+    for ((i, lower), upper) in table.pk.iter().zip(lower).zip(upper).take(key) {
+        let ty = &table.cols[*i].def.ty;
+        let (Some(lower), Some(upper)) = (database_protocol::shard::stored(ty, &eval(ctx, scope, lower)?), database_protocol::shard::stored(ty, &eval(ctx, scope, upper)?)) else { return Ok(()) };
+        if lower != upper {
+            return Ok(());
+        }
+        values.push(lower);
+    }
+    if database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&values)) {
+        return Ok(());
+    }
+    Err(Error::db(ErrorCode::WrongShard, format!("rows of table {:?} with this shard key are not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)))
+}
+
+/// Whether index `i` of `table` begins with the columns of its shard
+/// key, as an index a shard map routes by does (`Split::leading`).
+#[cfg(feature = "cluster")]
+fn leads(ctx: &Ctx, table: &Table, i: usize) -> bool {
+    let Some(key) = ctx.catalog.shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return false };
+    let keys = &table.indexes[i].def.keys;
+    keys.len() >= key && table.pk.iter().take(key).zip(keys).all(|(column, k)| !k.each && matches!(&k.expr, Expr::Column(None, name) if *name == table.cols[*column].def.name))
+}
+
 /// Reads the rows an access path names, in its order.
 fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, on_hit: &mut dyn FnMut(&Hit) -> Result<bool>) -> Result<bool> {
     // What a part of an entry of the order reads is noted: the runs of
@@ -266,6 +305,8 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             let parts = pk_parts(table);
             let mut spare = Spare::default();
             for range in ranges {
+                #[cfg(feature = "cluster")]
+                own_range(ctx, outer, table, range)?;
                 let Some((start, end)) = range_bytes(ctx, outer, range, parts)? else { continue };
                 #[cfg(feature = "cluster")]
                 ctx.reads(|| crate::aside::Span { table: table.id, tree: 0, start: start.clone().unwrap_or_default(), end: end.clone() })?;
@@ -295,7 +336,13 @@ fn scan(ctx: &Ctx, table: &Table, alias: &str, access: &Access, outer: &Scope, o
             // item: give each row once.
             let mut seen = table.indexes[i].def.keys.iter().any(|k| k.each).then(HashSet::new);
             let mut spare = Spare::default();
+            #[cfg(feature = "cluster")]
+            let leads = leads(ctx, table, i);
             for range in ranges {
+                #[cfg(feature = "cluster")]
+                if leads {
+                    own_range(ctx, outer, table, range)?;
+                }
                 let Some((start, end)) = range_bytes(ctx, outer, range, &parts)? else { continue };
                 let done = walk_range(ctx, table.index_roots[i], start.as_deref(), end.as_deref(), *reverse, &mut |key, value| {
                     ctx.cost.entry();

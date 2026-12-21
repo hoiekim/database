@@ -791,6 +791,23 @@ impl Engine {
     /// is refused, since the commits in it would be lost.
     #[cfg(feature = "cluster")]
     pub fn take_up_with(&self, history: &str, name: &str, copy: Option<&Path>) -> Result<bool> {
+        self.take_up_from(history, name, copy, None)
+    }
+
+    /// `take_up`, as of the checkpoint that log file `upto` follows and
+    /// with none of the log after it: the database as it was then, as a
+    /// new history that carries `history` on from there. False, with
+    /// nothing made, if the archive does not hold the pages of that
+    /// checkpoint itself. For a shard that is split (`docs/SCALING.md`,
+    /// section 7): whoever splits it gives each half what was committed
+    /// since (`read_log_since`, `Tx::replay_held`).
+    #[cfg(feature = "cluster")]
+    pub fn take_up_at(&self, history: &str, name: &str, upto: u64) -> Result<bool> {
+        self.take_up_from(history, name, None, Some(upto))
+    }
+
+    #[cfg(feature = "cluster")]
+    fn take_up_from(&self, history: &str, name: &str, copy: Option<&Path>, upto: Option<u64>) -> Result<bool> {
         use crate::cached::Cached;
         use crate::layer::Pages;
         let archive = self.archive()?.clone();
@@ -801,7 +818,8 @@ impl Engine {
         if self.inner.databases().contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
-        let Some(pages) = Pages::open(&archive, history, None)? else { return Ok(false) };
+        let Some(pages) = Pages::open(&archive, history, upto)?.filter(|pages| upto.is_none_or(|upto| pages.generation == upto)) else { return Ok(false) };
+        let with_log = upto.is_none();
         // Opened once for all of this: in an object store each layer
         // is a request every time.
         let pages = Arc::new(pages);
@@ -832,7 +850,11 @@ impl Engine {
             // it has the file whole, and else the copy's.
             let listing = archive.list(history)?;
             let (mut generation, mut commits) = (meta.wal_gen, 0u64);
+            // As of that checkpoint: what follows is the caller's.
             loop {
+                if !with_log {
+                    break;
+                }
                 let out = wal::wal_path(dir, &temp, generation);
                 let kept = copy.map(|copy| copy.join(format!("wal-{generation}"))).filter(|path| vfs.exists(path));
                 if listing.logs.binary_search(&generation).is_ok() {
@@ -943,6 +965,58 @@ impl Engine {
         Ok(true)
     }
 
+    /// Reads the commits of database `name`'s log, whose history is
+    /// `history`, after position `end` of log file `generation` and on to
+    /// the last that is whole: from the data directory where this server
+    /// has the file, and from the archive where it has let it go. Calls
+    /// `on_commit` with each and the log file it is in.
+    #[cfg(feature = "cluster")]
+    pub fn read_log_since(&self, name: &str, history: &str, generation: u64, end: u64, on_commit: &mut dyn FnMut(u64, wal::Commit) -> Result<()>) -> Result<()> {
+        let archive = self.archive()?.clone();
+        let Some((_, uuid)) = archive::parse_history(history) else { return Err(Error::db(ErrorCode::InvalidRequest, format!("{history:?} is not a history"))) };
+        let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
+        // The file read, where the commits read of it end, and whether
+        // it is read again for what was written to it after it was read.
+        let (mut at, mut after, mut again) = (generation, end, false);
+        loop {
+            // Read from where what was read of it ends.
+            let from = after.max(wal::FIRST_RECORD);
+            let mut on = |commit: wal::Commit| {
+                if commit.end <= after {
+                    return Ok(());
+                }
+                after = commit.end;
+                on_commit(at, commit)
+            };
+            let read = if vfs.exists(&wal::wal_path(dir, name, at)) {
+                match wal::replay_from(vfs, dir, name, &uuid, at, from, &mut on) {
+                    // Let go to the archive meanwhile.
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => archive.read_log_from(history, &uuid, at, from, &mut on)?,
+                    read => read?,
+                }
+            } else if archive.list(history)?.logs.binary_search(&at).is_ok() {
+                archive.read_log_from(history, &uuid, at, from, &mut on)?
+            } else {
+                return Ok(());
+            };
+            // A file that is not sealed is the one written now, or the
+            // last: nothing follows it yet. Once the next is begun,
+            // nothing is written to it again, and it is read once more
+            // for what it was given while it was read: a read ends where
+            // the file ended when it began.
+            if read.sealed == 0 {
+                if !vfs.exists(&wal::wal_path(dir, name, at + 1)) {
+                    return Ok(());
+                }
+                if !again {
+                    again = true;
+                    continue;
+                }
+            }
+            (at, after, again) = (at + 1, 0, false);
+        }
+    }
+
     /// Has back a database this server let go of and kept the file of
     /// (`detach_database`), as it was then. The caller knows that no
     /// server has had it since. False if no file was kept.
@@ -995,7 +1069,7 @@ impl Engine {
     /// The history a database is being archived as, if it is.
     #[cfg(feature = "cluster")]
     pub fn history_of(&self, name: &str) -> Option<String> {
-        self.database(name).ok()?.archive_progress().map(|(history, _)| history)
+        self.database(name).ok()?.archive_history().map(str::to_string)
     }
 
     /// Notes that a history has ended, by its name: one a database was

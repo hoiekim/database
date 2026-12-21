@@ -1009,18 +1009,77 @@ take over as in section 4 without waiting for a timeout: no archive in
 the way, and still the way to take a move in a store under a second.
 
 **Splitting a shard.** A shard with *d* bits splits into two with
-*d* + 1:
+*d* + 1, on the server that has it (`server/src/split.rs`):
 
-1. At one place in the order, the shard checkpoints and the map's
-   version changes. From then on each half refuses keys that are the
-   other's.
-2. The new half starts from the layers as of that checkpoint, with no
-   bytes copied, since layers never change. Requests for its keys wait
-   until that checkpoint's layer is written.
-3. Each half removes the other's rows, in the background.
+1. The shard checkpoints, and both halves are taken up from the
+   archive's pages as of that checkpoint (`Engine::take_up_at`), each
+   told the shard it is now and its bits. No page is copied: a half
+   reads the shard's layers as any server that takes a database up does,
+   and its history carries the shard's on.
+2. Each half removes the other's rows, two thousand to a transaction,
+   and is given what the shard committed since the checkpoint, from the
+   shard's log (`Engine::read_log_since`), but for the rows of the other
+   half's keys (`Tx::replay_held`), up to a thousand of the shard's
+   commits to one transaction of its own. This is done again while the
+   shard goes on taking writes, until what is left is under 64 commits,
+   or no fewer than the time before.
+3. Once no transaction across shards the shard voted on is waiting for
+   its outcome, the shard is held (`Database::hold`), the halves are
+   given its last commits, and one write of the database's record is the
+   split: the halves' bits, the map's next version, and the histories the
+   halves' records are to name. Writes wait only for this step. Until the
+   record is written the shard answers as before, and a split that stops
+   on the way leaves the database as it was; from then on a client that
+   sends a key to the shard that no longer holds it is told `WrongShard`
+   and reads the map again.
+4. The halves' records are written, by the server that split the shard
+   or by whichever server is first asked for a half, the shard's file
+   goes, and placement may give either half to another server.
 
-The disk for the rows that moved is counted twice until step 3 ends. A
-shard splits alone, so a large or busy one splits without the others.
+As first written the halves were to start from the map's change and
+remove the other's rows afterwards. As built the removing comes before
+it, so the time a split takes grows with the shard's size, and the time
+writes wait does not. The disk for the rows that moved is counted twice
+until each half has removed the other's. A shard splits alone, so a
+large or busy one splits without the others. Merging two shards into
+one is not built.
+
+**Making a database sharded where it is.** A database that is not
+sharded is made one without a dump (`database shard`, `Admin` 25 in
+`PROTOCOL.md`). Each of its tables is given the columns it is split by,
+the first of its primary key, or none for a reference table; a table
+that breaks a rule of section 1 is refused by name, with nothing
+changed. The database then becomes a sharded database of one shard under
+the same name and address, made as a split makes a half: shard 0 taken
+up from the archive's pages of a checkpoint of the database and told its
+tables' keys, the database's order made, shard 0 given what the database
+committed since, the database held for its last commits, and one write
+of the record that makes it sharded. Then its shards are split, the one
+of fewest bits first, one at a time, until it has as many as were asked.
+Asked again after a server was killed in the middle, it carries on from
+where the database is.
+
+**A server on its own joins a cluster.** A server that was on its own
+is started again as a server of a cluster with its directory as it is
+(`OPERATIONS.md`, "From one process to a sharded database"). Each of
+its databases is entered in the catalog as its own, with no dump and no
+restore; its first checkpoint hands the archive every page it has, and
+its log goes there as it is written, while it serves. Its data file is
+then the cache of the archive's pages that the database's server keeps
+(section 3), one that holds every page. A database whose name the
+cluster has, or had, is not served: it is handed to the archive whole,
+under its own history, from where `database recover` restores it under
+another name.
+
+**What stays one-way.** A sharded database does not become one that is
+not, and its shards are not merged: its rows are read out and written
+to a new database. A server of a cluster does not become a server on
+its own with its directory as it is: one that stops hands its databases
+to the archive, and a server on its own started on its directory has
+none of them. A database leaves the cluster by `database recover
+<name>` on a server on its own whose `DATABASE_ARCHIVE` is the
+cluster's, built with the `cluster` feature, which restores every page
+of it from the archive; or by a dump.
 
 **Many shards per server.** Each busy database can now hold up to 4 MB
 of committed pages waiting for their checkpoint, and as much again while
@@ -1229,8 +1288,16 @@ it starts, answers a fifth of the rows in 9.9 to 14.7 s, which is
 G7's share within a minute, and ends with two of the eight; each of
 the two shards that move refuses writes for 24 to 42 ms, where G7
 asks under a second, and no shard moves more than once. In an object
-store a move is not shown under a second (section 7). Not built: the
-split, moves by a follower that takes over, and zones.
+store a move is not shown under a second (section 7). And growing in
+place (section 7): a server on its own joins a cluster with its
+directory as it is (R-O28), and a database of the cluster is made
+sharded where it is and its shards split (R-O29), with every answered
+commit kept, also with a server killed in the middle. Writes wait 13
+to 27 ms for the join and at most 103 to 221 ms for each split, at 10
+MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). Splits are asked
+for (`database shard`), and not made by placement for a shard's size or
+load. Not built: moves by a follower that takes over, merging shards,
+and zones.
 
 What the first figures say for the phases after:
 
@@ -1373,9 +1440,6 @@ What they say now stays true until the phase that changes it:
 - **Connections:** a client keeps a pool per shard it uses. One
   connection per server, carrying requests for every shard on it, would
   take fewer, at the cost of a change to the protocol.
-- **Making a database sharded after it was created.** Today's route is
-  a dump into a new sharded database. One made in place would split it
-  as section 7 splits a shard.
 - **The protocol.** New requests, answers and errors, and a new version,
   numbered when each phase is built, against what `main` has then.
 

@@ -252,6 +252,10 @@ pub struct Database {
     /// `tidy_archive_if`.
     #[cfg(feature = "cluster")]
     tidies: std::sync::OnceLock<Tidies>,
+    /// Set while nothing is to be removed from the archive whatever
+    /// `tidies` says: see `keep_archive`.
+    #[cfg(feature = "cluster")]
+    keeping: AtomicBool,
 }
 
 pub(crate) fn data_path(dir: &Path, name: &str) -> PathBuf {
@@ -557,6 +561,15 @@ impl Database {
             let capture = db.store.capture(version, &latest.catalog.encode(), next_generation)?;
             db.store.write_checkpoint(capture)?;
         }
+        // A base is every page of the file, and takes as long to give
+        // the archive as the file is large: the first checkpoint gives
+        // it, as soon as the checkpointer looks, while the database is
+        // served. The log stays here until the archive has it.
+        #[cfg(feature = "cluster")]
+        if db.base_due.load(Ordering::Relaxed) {
+            *held(&db.archive_failed) = Some((Instant::now(), Duration::ZERO));
+            return Ok(db);
+        }
         db.settle_logs(next_generation, false)?;
         Ok(db)
     }
@@ -668,6 +681,15 @@ impl Database {
     /// database is given to after that file was written, whoever
     /// carries the history on later finds that file, and reads it and
     /// not what goes. Once, for as long as the database is open.
+    /// While `keep` is set, removes nothing from the archive, whoever
+    /// would allow it: for a database that is made into others from
+    /// what the archive holds of one of its checkpoints (a shard split,
+    /// a database made sharded), which read those files for a while.
+    #[cfg(feature = "cluster")]
+    pub fn keep_archive(&self, keep: bool) {
+        self.keeping.store(keep, Ordering::Relaxed);
+    }
+
     #[cfg(feature = "cluster")]
     pub fn tidy_archive_if(&self, ask: Tidies) {
         let _ = self.tidies.set(ask);
@@ -675,7 +697,7 @@ impl Database {
 
     #[cfg(feature = "cluster")]
     fn may_tidy(&self) -> bool {
-        self.tidies.get().is_none_or(|ask| ask())
+        !self.keeping.load(Ordering::Relaxed) && self.tidies.get().is_none_or(|ask| ask())
     }
 
     /// Whether a commit waits for another server as well as this disk.
@@ -741,6 +763,8 @@ impl Database {
             base_due: AtomicBool::new(false),
             #[cfg(feature = "cluster")]
             tidies: std::sync::OnceLock::new(),
+            #[cfg(feature = "cluster")]
+            keeping: AtomicBool::new(false),
         })
     }
 
@@ -807,6 +831,15 @@ impl Database {
     #[cfg(feature = "cluster")]
     pub fn release(&self) {
         self.held.store(false, Ordering::Relaxed);
+    }
+
+    /// Makes a checkpoint and says the log file that follows it, if the
+    /// archive holds its pages: what a shard that is split is made from.
+    #[cfg(feature = "cluster")]
+    pub fn checkpoint_layered(self: &Arc<Self>) -> Result<Option<u64>> {
+        self.checkpoint()?;
+        let generation = self.checkpointed().wal_gen;
+        Ok(self.cached.get().and_then(|cached| cached.layered()).filter(|layered| *layered == generation))
     }
 
     #[cfg(feature = "cluster")]
@@ -1658,6 +1691,15 @@ impl Database {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The database's history in the archive, which is set when the
+    /// database is opened: read without waiting for a checkpoint that
+    /// is handing the archive a base meanwhile, as `archive_progress`
+    /// waits.
+    #[cfg(feature = "cluster")]
+    pub fn archive_history(&self) -> Option<&str> {
+        self.archiving.as_ref().map(|archiving| archiving.history.as_str())
     }
 
     /// The database's history in the archive, and how its archiving

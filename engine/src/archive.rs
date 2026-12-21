@@ -163,6 +163,10 @@ pub struct Listing {
     /// begins at, if it was taken up from another's pages.
     #[cfg(feature = "cluster")]
     pub from: Option<(u64, String)>,
+    /// The histories that carry this one on and have yet to say they need
+    /// it no more: two, of a shard that was split (`layer.rs`).
+    #[cfg(feature = "cluster")]
+    pub carried: Vec<String>,
 }
 
 impl Listing {
@@ -295,6 +299,8 @@ impl Archive {
                     listing.layers.push(layer);
                 } else if let Some(from) = crate::layer::parse_from(&file) {
                     listing.from = Some(from);
+                } else if let Some(child) = file.strip_prefix(crate::layer::CARRIED).filter(|child| parse_history(child).is_some()) {
+                    listing.carried.push(child.to_string());
                 }
             }
         }
@@ -573,11 +579,17 @@ impl Archive {
 
     /// Reads an archived log file, calling `on_commit` with each commit.
     pub fn read_log(&self, history: &str, uuid: &[u8; 16], generation: u64, on_commit: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+        self.read_log_from(history, uuid, generation, wal::FIRST_RECORD, on_commit)
+    }
+
+    /// `read_log`, from byte `from` of the file on: see
+    /// `wal::replay_file_from`.
+    pub fn read_log_from(&self, history: &str, uuid: &[u8; 16], generation: u64, from: u64, on_commit: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
         let file = self.open(history, &log_file(generation))?;
         // As the file it was copied from, where it is kept packed.
         #[cfg(feature = "cluster")]
         let file = crate::packed::unpacked(file)?;
-        wal::replay_file(&*file, uuid, generation, on_commit)
+        wal::replay_file_from(&*file, uuid, generation, from, on_commit)
     }
 
     /// Copies the first `len` bytes of an archived log file to `out`.

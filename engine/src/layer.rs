@@ -109,6 +109,10 @@ pub(crate) fn parse_layer(file: &str) -> Option<Named> {
     (parts.next().is_none() && to >= from).then_some((from, to, pages))
 }
 
+/// What a history's directory holds of each history that carries it on:
+/// a file of no bytes, named for the other.
+pub(crate) const CARRIED: &str = "carried-";
+
 fn from_file(generation: u64, history: &str) -> String {
     format!("from-{generation:010}-{history}")
 }
@@ -296,7 +300,12 @@ impl Archive {
     /// Notes that `history` carries on `parent` from its log file
     /// `generation`: its pages are that history's as of then, under
     /// whatever layers it comes to have of its own.
+    ///
+    /// And notes in `parent` that `history` carries it on, so that it is
+    /// not ended while it does (`end_parents`): a shard that is split is
+    /// carried on by its two halves.
     pub fn put_from(&self, history: &str, generation: u64, parent: &str) -> Result<()> {
+        self.put(parent, &format!("{CARRIED}{history}"), &mut |_| Ok(()))?;
         self.put(history, &from_file(generation, parent), &mut |_| Ok(()))
     }
 
@@ -304,11 +313,23 @@ impl Archive {
     /// needs no more once it has a base of its own: they then go when
     /// they are as old as the archive keeps. What cannot be marked now
     /// stays, and is marked with the next base.
+    ///
+    /// One that another history still carries on is not ended: the last
+    /// to need it no more ends it (`put_from`).
     pub fn end_parents(&self, history: &str, time: i64) {
         let mut history = history.to_string();
         for _ in 0..64 {
             let Ok(listing) = self.list(&history) else { return };
             let Some((_, parent)) = listing.from else { return };
+            let carried = format!("{CARRIED}{history}");
+            let dir = self.history_dir(&parent);
+            if self.vfs().exists(&dir.join(&carried)) && (self.vfs().remove(&dir.join(&carried)).is_err() || self.vfs().sync_dir(&dir).is_err()) {
+                return;
+            }
+            match self.list(&parent) {
+                Ok(listing) if listing.carried.is_empty() => {}
+                _ => return,
+            }
             if !matches!(self.ended(&parent), Ok(Some(_))) && self.end(&parent, time).is_err() {
                 return;
             }

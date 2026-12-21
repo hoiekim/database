@@ -223,6 +223,17 @@ pub enum Shard {
     /// the database over asks. `history` is the history whose log is
     /// meant (`docs/PROTOCOL.md`, "Copies of a log").
     Follow { name: String, term: u64, history: String, ask: Follow },
+    /// To a database of a cluster that is not sharded, from a server of
+    /// its cluster: makes it a sharded database of one shard where it
+    /// is, under its name, each table split by the columns `tables`
+    /// gives it, the first of its primary key, or a reference table
+    /// where it gives none (`docs/SCALING.md`, section 7).
+    Make { tables: Vec<(String, Vec<String>)> },
+    /// To a shard, from a server of its cluster: split it in two where
+    /// it is, `number` and `number + 2^bits`, if it holds `bits` bits
+    /// still; if it holds more, it was split already, and is not split
+    /// again (section 7).
+    Split { number: u32, bits: u8 },
 }
 
 /// What a server that keeps a copy of a database's log is asked.
@@ -372,6 +383,17 @@ pub enum Admin {
     /// in a build with `cluster`.
     #[cfg(feature = "cluster")]
     CreateSharded { name: String, password: String, shards: u32, if_not_exists: bool },
+    /// To a server that is one of a cluster: makes database `name` a
+    /// sharded database of at least `shards` shards where it is. One that
+    /// is not sharded is first made one of one shard, each of its tables
+    /// split by the columns `tables` gives it, the first of its primary
+    /// key, or a reference table where it gives none; every table is
+    /// named. A shard is then split until there are `shards`, one at a
+    /// time, the one of fewest bits first. Of a sharded database, only
+    /// that: `tables` is then empty. From version 11, and only in a build
+    /// with `cluster`.
+    #[cfg(feature = "cluster")]
+    Shard { name: String, shards: u32, tables: Vec<(String, Vec<String>)> },
 }
 
 /// A moment of a database's history: what `Admin::Recover` restores.
@@ -631,6 +653,15 @@ fn put_request(w: &mut Writer, request: &Request) {
                         }
                     }
                 }
+                Shard::Make { tables } => {
+                    w.u8(10);
+                    put_keys(w, tables);
+                }
+                Shard::Split { number, bits } => {
+                    w.u8(11);
+                    w.varint(u64::from(*number));
+                    w.u8(*bits);
+                }
             }
         }
     }
@@ -728,6 +759,8 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
                     other => return Err(DbError::invalid(format!("no request to a copy of a log is numbered {other}"))),
                 },
             },
+            10 => Shard::Make { tables: get_keys(r)? },
+            11 => Shard::Split { number: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard numbered past what a u32 counts"))?, bits: r.u8()? },
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
@@ -899,7 +932,44 @@ fn put_admin(w: &mut Writer, admin: &Admin) {
             w.varint(u64::from(*shards));
             w.bool(*if_not_exists);
         }
+        #[cfg(feature = "cluster")]
+        Admin::Shard { name, shards, tables } => {
+            w.u8(25);
+            w.str(name);
+            w.varint(u64::from(*shards));
+            put_keys(w, tables);
+        }
     }
+}
+
+/// Tables and the columns each is split by: a count, then for each its
+/// name and a count of column names, then those.
+#[cfg(feature = "cluster")]
+fn put_keys(w: &mut Writer, tables: &[(String, Vec<String>)]) {
+    w.varint(tables.len() as u64);
+    for (table, columns) in tables {
+        w.str(table);
+        w.varint(columns.len() as u64);
+        for column in columns {
+            w.str(column);
+        }
+    }
+}
+
+#[cfg(feature = "cluster")]
+fn get_keys(r: &mut Reader) -> DbResult<Vec<(String, Vec<String>)>> {
+    let n = r.count()?;
+    let mut tables = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        let table = r.str()?;
+        let m = r.count()?;
+        let mut columns = Vec::with_capacity(m.min(64));
+        for _ in 0..m {
+            columns.push(r.str()?);
+        }
+        tables.push((table, columns));
+    }
+    Ok(tables)
 }
 
 fn get_admin(r: &mut Reader) -> DbResult<Admin> {
@@ -950,6 +1020,12 @@ fn get_admin(r: &mut Reader) -> DbResult<Admin> {
             password: r.str()?,
             shards: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a sharded database of more shards than a u32 counts"))?,
             if_not_exists: r.bool()?,
+        },
+        #[cfg(feature = "cluster")]
+        25 => Admin::Shard {
+            name: r.str()?,
+            shards: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a sharded database of more shards than a u32 counts"))?,
+            tables: get_keys(r)?,
         },
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown admin request")),
     })
@@ -1286,6 +1362,10 @@ mod tests {
                 Request::Shard(Shard::Follow { name: "shop--order".into(), term: 4, history: "h".into(), ask: Follow::Promise }),
                 Request::Shard(Shard::Follow { name: "a".into(), term: 0, history: "h".into(), ask: Follow::Fetch { generation: 7, offset: 0, most: 1 << 20 } }),
                 Request::Shard(Shard::Follow { name: "a".into(), term: 1, history: "h".into(), ask: Follow::Forget { generation: 9 } }),
+                Request::Admin(Admin::Shard { name: "shop".into(), shards: 4, tables: vec![("accounts".into(), vec!["id".into()]), ("items".into(), Vec::new())] }),
+                Request::Admin(Admin::Shard { name: "shop".into(), shards: u32::MAX, tables: Vec::new() }),
+                Request::Shard(Shard::Make { tables: vec![("orders".into(), vec!["customer".into(), "n".into()])] }),
+                Request::Shard(Shard::Split { number: 1023, bits: 9 }),
             ])
             .collect();
         for request in requests {
@@ -1317,6 +1397,18 @@ mod tests {
         let mut large = bytes[..12].to_vec();
         large.extend([0xff, 0xff, 0xff, 0xff, 0x7f, 0x01]);
         assert!(decode_request(&large).is_err());
+        // Made sharded where it is.
+        let tables = vec![("accounts".to_string(), vec!["id".to_string()]), ("items".to_string(), Vec::new())];
+        let keys = [&[0x02, 0x08][..], b"accounts", &[0x01, 0x02, b'i', b'd', 0x05], b"items", &[0x00]].concat();
+        let shard = Request::Admin(Admin::Shard { name: "shop".into(), shards: 4, tables: tables.clone() });
+        let bytes = [&[0xe8, 0x07, 0x12, 0x19, 0x04][..], b"shop", &[0x04], &keys].concat();
+        assert_eq!(encode_request(&shard, 1000), bytes);
+        let make = Request::Shard(Shard::Make { tables });
+        assert_eq!(encode_request(&make, 1000), [&[0xe8, 0x07, 0x17, 0x0a][..], &keys].concat());
+        let split = Request::Shard(Shard::Split { number: 3, bits: 2 });
+        assert_eq!(encode_request(&split, 1000), [0xe8, 0x07, 0x17, 0x0b, 0x03, 0x02]);
+        // A shard numbered past what a u32 holds is refused, not cut.
+        assert!(decode_request(&[0xe8, 0x07, 0x17, 0x0b, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x02]).is_err());
     }
 
     #[cfg(feature = "cluster")]

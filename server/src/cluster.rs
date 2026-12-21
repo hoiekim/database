@@ -92,6 +92,10 @@ pub struct Record {
     /// The term its server has it in: one that would take it over asks
     /// the copies to promise a higher one.
     pub term: u64,
+    /// For a sharded database whose shard was split: each half's number,
+    /// and the history its record is to name, until it does
+    /// (`split::finish_split`).
+    pub split: Vec<(u32, String)>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -117,6 +121,9 @@ impl Record {
             for follower in &self.followers {
                 text.push_str(&format!("follower {follower}\n"));
             }
+        }
+        for (number, history) in &self.split {
+            text.push_str(&format!("split {number} {history}\n"));
         }
         text
     }
@@ -164,6 +171,11 @@ impl Record {
                 }
                 "follower" => {
                     record.followers.push(value.to_string());
+                    continue;
+                }
+                "split" => {
+                    let (number, history) = value.split_once(' ')?;
+                    record.split.push((number.parse().ok()?, history.to_string()));
                     continue;
                 }
                 // What a later build wrote, and this one does not need.
@@ -538,7 +550,7 @@ impl Turns {
     }
 }
 
-fn io_error(e: io::Error) -> DbError {
+pub(crate) fn io_error(e: io::Error) -> DbError {
     DbError::new(ErrorCode::Io, format!("the cluster's catalog: {e}"))
 }
 
@@ -546,7 +558,7 @@ fn elsewhere(name: &str, node: &str) -> DbError {
     DbError::new(ErrorCode::Unavailable, format!("database {name:?} is at another server of the cluster ({node}); reconnect"))
 }
 
-async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> DbResult<T> {
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> DbResult<T> {
     tokio::task::spawn_blocking(work).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))
 }
 
@@ -574,7 +586,7 @@ impl Activity {
 }
 
 /// The turn to attach or detach one database, given up when dropped.
-struct Turn<'a> {
+pub(crate) struct Turn<'a> {
     cluster: &'a Cluster,
     name: String,
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
@@ -651,6 +663,19 @@ impl Cluster {
         Arriving { state: state.clone(), name: name.to_string() }
     }
 
+    /// Answers nobody from `name` from here on, as if it were taken over,
+    /// and closes its connections: a shard of this server's that was
+    /// split.
+    pub(crate) fn depose(&self, name: &str) {
+        self.deposed.lock().unwrap().insert(name.to_string());
+        self.gone(name);
+    }
+
+    /// `depose` given up.
+    pub(crate) fn undepose(&self, name: &str) {
+        self.deposed.lock().unwrap().remove(name);
+    }
+
     /// Whether this server is taking `name` up: see `arrive`.
     pub(crate) fn is_arriving(&self, name: &str) -> bool {
         self.arriving.lock().unwrap().contains_key(name)
@@ -658,7 +683,7 @@ impl Cluster {
 
     /// Waits for the turn to attach or detach `name`. An entry is kept
     /// for a name only while somebody has its turn or waits for it.
-    async fn turn(&self, name: &str) -> Turn<'_> {
+    pub(crate) async fn turn(&self, name: &str) -> Turn<'_> {
         let lock = self.turns.lock().unwrap().entry(name.to_string()).or_default().clone();
         let held = lock.clone().lock_owned().await;
         Turn { cluster: self, name: name.to_string(), lock: Some(lock), held: Some(held) }
@@ -861,6 +886,11 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
         let state = work;
         let unknown = || if greeting { denied() } else { DbError::not_found(format!("no database {name:?}")) };
         let cluster = state.cluster.as_ref().unwrap();
+        // A half of a shard that was split, whose record the database's
+        // has yet to give the history it is now.
+        if let Some(database) = database_engine::engine::sharded_of(&name) {
+            crate::split::finish_split(cluster, database)?;
+        }
         // Until the record gives the database to this server.
         let mut record = None;
         for _ in 0..16 {
@@ -1196,7 +1226,7 @@ pub(crate) async fn give(state: &Arc<State>, name: &str, to: &str) -> DbResult<(
 /// does not give to this server. With `warm` false its file is not kept
 /// here, and whichever server has the fewest databases is given it
 /// when it is next asked for.
-fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<()> {
+pub(crate) fn let_go(state: &Arc<State>, name: &str, record: bool, warm: bool) -> DbResult<()> {
     let_go_to(state, name, record, warm, None)
 }
 
@@ -1273,7 +1303,7 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
             // database (`route::placed`): if that server does not take
             // it up, a router gives it to another.
             let last = if keep { cluster.node.clone() } else { String::new() };
-            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term };
+            let free = Record { epoch: now.epoch + 1, node: to.unwrap_or_default().to_string(), loaded: false, history, note, dropped: false, roles, last, shards: Vec::new(), map: 0, copies: now.copies, followers: now.followers.clone(), term: now.term, split: Vec::new() };
             // Refused only if it was taken by force meanwhile: then the
             // record is the taker's.
             let _ = cluster.catalog.swap(name, now.epoch, &free).map_err(io_error)?;
@@ -1281,6 +1311,25 @@ fn let_go_to(state: &Arc<State>, name: &str, record: bool, warm: bool, to: Optio
         _ => {}
     }
     Ok(())
+}
+
+/// Lets the held shard `name` go from this server once it was split: its
+/// last commits to the archive, under its own history, which its halves
+/// carry on, and its files from here. Nobody was answered from it since
+/// the split (`Cluster::depose`); from here on its name is the half's.
+pub(crate) fn let_go_held(state: &Arc<State>, name: &str) {
+    let cluster = state.cluster.as_ref().unwrap();
+    if let Ok(db) = state.engine.database(name) {
+        if let Err(e) = state.engine.detach_database(&db, false) {
+            eprintln!("database: cluster: the shard {name:?} was split, and its file could not be let go: {e}");
+        }
+        // What a database lets go of when it is dropped grows with its
+        // size: not while the halves wait to be taken up.
+        std::thread::spawn(move || drop(db));
+    }
+    state.gates.lock().unwrap().remove(name);
+    cluster.following.stop(name);
+    cluster.undepose(name);
 }
 
 /// Where the history of a kept file is noted: the file is the database
@@ -1373,7 +1422,7 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
     let now = cluster.catalog.newest(name).map_err(io_error)?;
     // What the record says of where its log is kept stays as it is.
     let (copies, followers, term) = now.as_ref().filter(|now| !now.dropped).map_or((0, Vec::new(), 0), |now| (now.copies, now.followers.clone(), now.term));
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: true, history: history.clone(), note: note.clone(), dropped: false, roles: roles.clone(), last: String::new(), shards: Vec::new(), map: 0, copies, followers, term, split: Vec::new() };
     // The one here is not the cluster's: it goes. If it carries on the
     // history the cluster's record names (this server was away while
     // the database was taken from it, and nobody has restored it
@@ -1433,13 +1482,19 @@ pub(crate) fn claim(state: &Arc<State>, name: &str) -> DbResult<bool> {
     // where the cluster has that many when the part is made.
     // The log of a sharded database's part is kept on three servers,
     // where there are three and this server was not told otherwise.
-    let copies = if cluster.copies >= 3 && database_engine::engine::sharded_of(name).is_some() && cluster.catalog.nodes().map_err(io_error)?.len() >= 3 { 3 } else { 0 };
-    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0, copies, followers: Vec::new(), term: 0 };
+    let copies = if database_engine::engine::sharded_of(name).is_some() && copies_for(cluster)? { 3 } else { 0 };
+    let mine = Record { epoch: 0, node: cluster.node.clone(), loaded: false, history: String::new(), note: Vec::new(), dropped: false, roles: Vec::new(), last: String::new(), shards: Vec::new(), map: 0, copies, followers: Vec::new(), term: 0, split: Vec::new() };
     cluster.catalog.swap(name, now.map_or(0, |dropped| dropped.epoch), &mine).map_err(io_error)
 }
 
 /// The most shards a sharded database is made with.
 pub const MOST_SHARDS: u32 = 1024;
+
+/// Whether a part of a sharded database made now has its log on three
+/// servers: where this server is told so, and the cluster has three.
+pub(crate) fn copies_for(cluster: &Cluster) -> DbResult<bool> {
+    Ok(cluster.copies >= 3 && cluster.catalog.nodes().map_err(io_error)?.len() >= 3)
+}
 
 /// Makes the sharded database `name` of `shards` shards on this server:
 /// its record, which holds the shard map, then each shard and the order,
@@ -1621,13 +1676,23 @@ pub(crate) fn set_password_elsewhere(state: &Arc<State>, name: &str, password: &
 
 /// When the server starts: every database in its directory is this
 /// server's by the record, or is entered as such if the cluster has
-/// none of that name, or else is a copy the cluster has moved on from
-/// (taken by force while this server was away). Such a copy is not
+/// none of that name (a server on its own that joins a cluster with
+/// its directory as it is), or else is a copy the cluster has moved on
+/// from (taken by force while this server was away), or one of a name
+/// the cluster had before this server joined. Such a copy is not
 /// served. Its log goes to the archive, where its history stays, to be
 /// looked at and restored from by hand, and its files go from here.
 pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
     let cluster = state.cluster.as_ref().unwrap();
     for name in state.engine.names() {
+        // What a split this server was making when it stopped left: a
+        // half its database's map has no shard for.
+        if crate::split::leftover(cluster, &name)? {
+            if let Ok(db) = state.engine.database(&name) {
+                state.engine.abandon_database(&db).map_err(|e| e.into_db())?;
+            }
+            continue;
+        }
         let stale = match cluster.catalog.read(&name).map_err(io_error)? {
             Some(now) => now.node != cluster.node,
             None => false,
@@ -1640,8 +1705,8 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
                 db.tidy_archive_if(Arc::new(|| false));
             }
             match let_go(state, &name, false, true) {
-                Ok(()) => eprintln!("database: cluster: {name:?} was given to another server while this one was away, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
-                Err(e) => return Err(DbError::new(e.code, format!("{name:?} was given to another server while this one was away, and the copy here could not be handed to the archive: {}", e.message))),
+                Ok(()) => eprintln!("database: cluster: the cluster has, or had, a database {name:?} on another server, given to it while this one was away or there before this one joined, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
+                Err(e) => return Err(DbError::new(e.code, format!("the cluster has, or had, a database {name:?} on another server, and the copy here could not be handed to the archive: {}", e.message))),
             }
         }
     }

@@ -678,13 +678,25 @@ pub struct Commit<'a> {
 /// be there, so it is returned as the error it is, and the caller must
 /// not go on to delete the file.
 pub fn replay(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+    replay_from(vfs, dir, name, uuid, generation, HEADER_LEN, on_record)
+}
+
+/// `replay`, from byte `from` of the file on: see `replay_file_from`.
+pub fn replay_from(vfs: &dyn Vfs, dir: &Path, name: &str, uuid: &[u8; 16], generation: u64, from: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
     let file = vfs.open(&wal_path(dir, name, generation), false)?;
-    replay_file(&*file, uuid, generation, on_record)
+    replay_file_from(&*file, uuid, generation, from, on_record)
 }
 
 /// `replay`, of a log file under whatever name it was opened by: a copy
 /// of one reads as the file it was copied from.
 pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
+    replay_file_from(file, uuid, generation, HEADER_LEN, on_record)
+}
+
+/// `replay_file`, from byte `from` on, where a record of the file ends
+/// (a commit's `end`): the records before it are not read, and where
+/// the file before ended (`after`) is not known, and said as 0.
+pub fn replay_file_from(file: &dyn File, uuid: &[u8; 16], generation: u64, from: u64, on_record: &mut dyn FnMut(Commit) -> Result<()>) -> Result<Replayed> {
     let len = file.len()?;
     let nothing = |end| Replayed { end, at: 0, after: 0, sealed: 0 };
     let mut head = vec![0u8; HEADER_LEN as usize];
@@ -698,10 +710,10 @@ pub fn replay_file(file: &dyn File, uuid: &[u8; 16], generation: u64, on_record:
         let whole = head[..8] == MAGIC[..] && crc32fast::hash(&head[..32]).to_le_bytes() == head[32..];
         return Ok(nothing(if whole { End::Clean } else { End::Torn }));
     }
-    let mut offset = HEADER_LEN;
+    let mut offset = from.clamp(HEADER_LEN, len);
     let mut after = 0;
     // Where the records end, and the seal after them if there is one.
-    let (mut at, mut sealed) = (HEADER_LEN, 0);
+    let (mut at, mut sealed) = (offset, 0);
     loop {
         let ended = |end| Replayed { end, at, after, sealed };
         if offset == len {

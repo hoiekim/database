@@ -2546,6 +2546,14 @@ impl Session {
                 Ok(vec![Response::Ok])
             }
             #[cfg(feature = "cluster")]
+            Admin::Shard { name, shards, tables } => {
+                if state.cluster.is_none() {
+                    return Err(DbError::invalid("a database is sharded in a cluster: this server was started without DATABASE_CLUSTER"));
+                }
+                crate::split::shard(&state, &name, shards, tables).await?;
+                Ok(vec![Response::Ok])
+            }
+            #[cfg(feature = "cluster")]
             Admin::CreateSharded { name, password, shards, if_not_exists } => {
                 if state.cluster.is_none() {
                     return Err(DbError::invalid("a sharded database is made in a cluster: this server was started without DATABASE_CLUSTER"));

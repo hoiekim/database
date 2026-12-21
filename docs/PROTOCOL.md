@@ -519,7 +519,7 @@ errors the name of what was broken and its table.
 | 22 | Conflict | An optimistic transaction was told something that a commit made beside it has since changed. Nothing of it took effect |
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
-| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds: the sender's shard map is older than the shard's. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value): the sender's shard map is older than the shard's, as after a split. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
 | 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
@@ -1010,6 +1010,7 @@ database's own password is answered `AccessDenied`.
 | 22 | Attach | `name str, force bool` | `Ok`. From version 9 (see "A cluster") |
 | 23 | Detach | `name str` | `Ok`. From version 9 |
 | 24 | CreateSharded | `name str, password str, shards varint, if_not_exists bool` | `Ok`. From version 11 (see "A cluster") |
+| 25 | Shard | `name str, shards varint, tables list(Keys)`, where `Keys` is `table str, columns list(str)` | `Ok`, once the database has at least `shards` shards. From version 11 (see "Making a database sharded where it is") |
 
 `Checkpoint`, `Check` and `Stats` are about the connection's own
 database, or about every database on an administering connection.
@@ -1312,9 +1313,11 @@ Tag 23, then a `u8` that says what is asked:
 | 7 | Seal | | a shard, in a transaction begun by 6 | `Chunk`: a ticket of 16 bytes |
 | 8 | Commit | `parts list(shard varint, ticket bytes)` | the database | `Ok`, or the error that kept it from committing; either way the transaction has ended |
 | 9 | Follow | `name str, term varint, history str, ask` | a server, by a server, on a connection to no database | `Chunk`: see "Copies of a log" |
+| 10 | Make | `tables list(Keys)`, as `Admin` 25 has them | a database that is not sharded, by a server | `Ok`, once it is a sharded database of one shard: see "Making a database sharded where it is" |
+| 11 | Split | `number varint, bits u8` | a shard, by a server | `Ok`, once shard `number`, of `bits` bits, is split in two, or is split already |
 
 `opt(zigzag)` is a `bool` and, when it is true, a `zigzag`. Tags 3, 4,
-5 and 9 are answered only on a connection that greeted with the
+5, 9, 10 and 11 are answered only on a connection that greeted with the
 administrator's password: they are what the servers of a cluster ask one
 another (see "Between the servers of a cluster"). A request asked of
 the wrong one of a database and a shard is `InvalidRequest`.
@@ -1520,6 +1523,38 @@ e8 07 17 09 07 73 68 6f 70 2d 2d 30 03 01 68 05 09 Forget: the files before 9
 03 01 68 07 83 20                                  the answer's bytes: promised 3, "h", file 7, 4099 bytes
 ```
 
+### Making a database sharded where it is
+
+`Admin` 25 asks a server of a cluster to make a database sharded where
+it is, with nothing copied and writes refused only for moments
+(`SCALING.md`, section 7). Of a database that is not sharded, `tables`
+names each of its tables with the columns it is to be split by, the
+first columns of its primary key in their order, or none for a
+reference table. The server asks the server that has the database
+`Shard::Make`, which makes it a sharded database of one shard, shard 0,
+under the same name. Then it asks the server that has the shard of the
+fewest bits, the lowest-numbered of them, `Shard::Split` with its number
+and its bits, one shard at a time, until the database has at least
+`shards`. Of a sharded database `tables` is empty, and only the splits
+are asked.
+
+It is answered `Ok` once the database has at least `shards` shards; one
+that has that many already is answered `Ok` with nothing changed, as is
+a `Split` of a shard that has more bits than it says. A request asked
+again after its connection broke carries on from where the database is.
+It is refused, with nothing changed:
+
+- `NotFound`: there is no such database.
+- `InvalidRequest`: `shards` is not from 1 to 1024; or a table of the
+  database is not named, a table named is not one of the database's, a
+  table is split by columns that are not the first of its primary key,
+  or a table is not what a table of a sharded database may be ("A
+  sharded database"), the message naming the table; or `tables` names
+  tables of a database that is sharded already.
+- `Unavailable`: the database changed while it was being made sharded or
+  split, or the archive does not yet hold the pages of its last
+  checkpoint. Asked again, it carries on.
+
 ## Broken connections
 
 A connection is **broken** from the moment a request is sent until the
@@ -1581,7 +1616,7 @@ takes nothing away:
 | 8 | The admin requests `Base` (18), `Archive` (19) and `Recover` (20) |
 | 9 | The admin requests `Hold` (21), `Attach` (22) and `Detach` (23) |
 | 10 | The index kind `Summary` (2) (see "Definitions") |
-| 11 | The admin request `CreateSharded` (24) and the request `Shard` (23), with what it carries (see "A sharded database") |
+| 11 | The admin requests `CreateSharded` (24) and `Shard` (25), and the request `Shard` (23), with what it carries (see "A sharded database") |
 
 **What the server does today.** It speaks versions 2 to 11. It answers a
 `Hello` that names a version in that range with its own, 11, and refuses
@@ -1974,6 +2009,23 @@ e8 07           timeout_ms: 1000
 01              if_not_exists: true
 ```
 
+The database `shop`, not sharded, made sharded where it is, of four
+shards, its table `accounts` split by its column `id` and its table
+`items` a reference table:
+
+```text
+e8 07                            timeout_ms: 1000
+12                               Admin
+19                               Shard
+04 73 68 6f 70                   name: "shop"
+04                               shards: 4
+02                               tables: two
+08 61 63 63 6f 75 6e 74 73         "accounts"
+01 02 69 64                        split by one column, "id"
+05 69 74 65 6d 73                  "items"
+00                                 split by none: a reference table
+```
+
 The table `orders`, of two int columns that are its primary key, split
 by the first of them:
 `TableDef::new("orders").column(ColumnDef::new("customer", Type::Int)).column(ColumnDef::new("n", Type::Int)).primary_key(["customer", "n"])`.
@@ -2028,4 +2080,8 @@ e8 07 17 03                                        Run
    03 01 02 03                                       part: three bytes
 e8 07 17 04 07 01                                  Decide: the entry at 7 commits
 e8 07 17 05 06 72 65 61 64 65 72 09 ...            As "reader": a Query follows, as a request without timeout_ms
+e8 07 17 0a 02                                     Make, the tables of two:
+   08 61 63 63 6f 75 6e 74 73 01 02 69 64            "accounts", split by "id"
+   05 69 74 65 6d 73 00                              "items", a reference table
+e8 07 17 0b 03 02                                  Split shard 3, of 2 bits
 ```

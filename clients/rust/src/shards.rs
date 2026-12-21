@@ -12,9 +12,11 @@
 //! any database. Whatever names no one shard still goes to a server
 //! that answers for the whole database.
 //!
-//! A shard that is sent a row that is not its own refuses it
-//! (`ErrorCode::WrongShard`): the map changed. The client reads the map
-//! again, and the statement goes by the long way that once.
+//! A shard that is sent a row that is not its own, or a statement for
+//! rows by a key that is not its own, refuses it
+//! (`ErrorCode::WrongShard`): the map changed, as a split changes it. The
+//! client reads the map again, and the statement goes by the long way
+//! that once.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};

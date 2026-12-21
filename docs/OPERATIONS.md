@@ -36,6 +36,9 @@ database attach <name> [--force]     have a database of the cluster on this serv
 database detach <name>               let one go from this server, to the cluster's archive
 database where                       every database of the cluster, and where it is
 database create --shards <n> <name>  a database split into n shards (see "A sharded database")
+database shard --shards <n> [--key <table>=<columns>]... [--reference <table>]... <name>
+                                     make a database sharded where it is, or split its shards
+                                     until it has n (see "From one process to a sharded database")
 ```
 
 ## The server
@@ -884,6 +887,82 @@ whole cluster dump each server, or attach what is asleep first.
   scales a StatefulSet as written, that a `ReadWriteMany` claim binds
   and is writable by the user the pods run as, is taken from
   Kubernetes' documentation.
+
+## From one process to a sharded database
+
+An application can begin with its database in its own process and end
+with it sharded over a cluster, with no dump at any step: each step
+keeps the data where it is. Measured on one machine, with a writer of
+single-row inserts at each step (`PERFORMANCE.md`, "Growing in place").
+
+**1. In the application's process.** `Embedded::open("./data")`, or the
+packages in `bindings/` for Node and Python, holds the directory
+(`DESIGN.md`, "In the application's own process").
+
+**2. A server.** One process has a directory at a time: the application
+lets go of it, and a server is started on it. The application connects
+to the server with the client it used, by the address in place of the
+directory. Its databases are as it left them, each with the password it
+was made with (`database password <name>` sets another).
+
+```sh
+DATABASE_DATA=./data DATABASE_ADMIN_PASSWORD=... database serve
+```
+
+**3. A server of a cluster.** The server is stopped and started again
+on the same directory, built with the `cluster` feature and given the
+cluster's settings ("A cluster"). Each of its databases is entered in
+the catalog as its own: none is dumped, restored or copied before it is
+served. Its first checkpoint gives the archive every page while the
+server answers, and from then on its data file is the cache of the
+archive's pages that a server of a cluster keeps. Writes wait only for
+the restart: no write was answered for 13 to 14 ms at 10 MB and 26 to
+27 ms at 1 GB, and 19 to 32 ms where the server was killed as it handed
+the archive its pages and started again. A database whose name the cluster has, or had, is
+not served: it goes to the archive whole, under its own history, which
+the server's log names, and `database recover <history> --as <name>`
+has it back under another name. More servers join with empty
+directories, a router is started (`database route`), and applications
+connect through the router; one that kept the server's address is still
+answered there.
+
+```sh
+DATABASE_DATA=./data DATABASE_ADMIN_PASSWORD=... \
+DATABASE_CLUSTER=/mnt/cluster DATABASE_ARCHIVE=/mnt/archive \
+DATABASE_NODE=10.0.0.1:5454 database serve
+```
+
+**4. A sharded database.** A database of the cluster is made sharded
+where it is, under its name and at its address, by naming each of its
+tables with the columns it is split by (the first of its primary key)
+or as a reference table, whole on every shard:
+
+```sh
+database shard --shards 4 --key accounts=id --key orders=customer --reference items shop
+```
+
+A table that breaks a rule of a sharded database is refused by name,
+with nothing changed: a table left out, a key that is not the first
+columns of its primary key, a unique index that does not begin with
+the key, a foreign key to a table split another way, a reference table
+with an `auto_increment` column ("A sharded database", and `SCALING.md`,
+section 1). Otherwise the database becomes one of one shard, `shop--0`,
+made from the archive's pages of a checkpoint, with no page copied;
+then its shards are split one at a time until there are four
+(`SCALING.md`, section 7). Writes wait only while each is handed over:
+no write was answered for at most 103 to 134 ms at 10 MB and 103 to 221
+ms at 1 GB, which was made of four shards in 30 s. Asked again after a server was killed in the middle, it
+carries on from where the database is; asked again with more shards,
+`database shard --shards 8 shop`, it splits on.
+
+**What stays one-way.** A sharded database does not become one that is
+not, nor are its shards merged: its rows are read out into a new
+database. A server of a cluster does not become a server on its own
+with its directory as it is: stopped, it hands its databases to the
+archive, and a server on its own started on its directory has none of
+them. A database leaves the cluster by `database recover <name>` on a
+server on its own whose `DATABASE_ARCHIVE` is the cluster's, built with
+the `cluster` feature, which restores every page of it, or by a dump.
 
 ## Roles
 

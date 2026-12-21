@@ -486,12 +486,39 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
         #[cfg(feature = "cluster")]
         "detach" => admin().await?.admin().detach(&one_name(&args, "detach <name>")?).await.map_err(text),
         #[cfg(feature = "cluster")]
+        "shard" => {
+            const USAGE: &str = "shard --shards <n> [--key <table>=<column>[,<column>...]]... [--reference <table>]... <name>";
+            let shards = take_option(&mut args, "--shards").ok_or_else(|| format!("usage: database {USAGE}"))?;
+            let shards: u32 = shards.parse().map_err(|_| format!("--shards {shards}: a number of shards"))?;
+            // The columns each table is split by, none for a reference
+            // table, in the order given.
+            let mut tables: Vec<(String, Vec<&str>)> = Vec::new();
+            let (mut keys, mut references) = (Vec::new(), Vec::new());
+            while let Some(key) = take_option(&mut args, "--key") {
+                keys.push(key);
+            }
+            while let Some(table) = take_option(&mut args, "--reference") {
+                references.push(table);
+            }
+            for key in &keys {
+                let Some((table, columns)) = key.split_once('=').filter(|(table, columns)| !table.is_empty() && !columns.is_empty()) else {
+                    return Err(format!("--key {key}: a table and the columns it is split by, as orders=customer or lines=customer,order"));
+                };
+                tables.push((table.to_string(), columns.split(',').collect()));
+            }
+            tables.extend(references.into_iter().map(|table| (table, Vec::new())));
+            let name = one_name(&args, USAGE)?;
+            let tables: Vec<(&str, &[&str])> = tables.iter().map(|(table, columns)| (table.as_str(), columns.as_slice())).collect();
+            admin().await?.admin().shard_database(&name, shards, &tables).await.map_err(text)
+        }
+        #[cfg(feature = "cluster")]
         "where" => {
             let cluster = env("DATABASE_CLUSTER").ok_or_else(|| "DATABASE_CLUSTER is not set: the directory the cluster's servers share".to_string())?;
             let catalog = hoie_database::cluster::Catalog::at(std::path::Path::new(&cluster), None).map_err(|e| e.to_string())?;
             for (name, record) in catalog.all().map_err(|e| e.to_string())? {
                 if record.sharded() {
-                    println!("{name}\tsharded, {} shards, map version {}", record.shards.len(), record.map);
+                    let shards = record.shards.iter().enumerate().filter(|(number, bits)| (*number as u64) < 1u64 << **bits).count();
+                    println!("{name}\tsharded, {shards} shards, map version {}", record.map);
                     continue;
                 }
                 // The servers that keep its log beside the one that has it.
@@ -505,7 +532,7 @@ async fn run(command: &str, mut args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         #[cfg(not(feature = "cluster"))]
-        "move" | "route" | "attach" | "detach" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
+        "move" | "route" | "attach" | "detach" | "shard" | "where" => Err(format!("`database {command}` is in a build with the cluster feature: cargo build --release -p hoie-database --features cluster")),
         _ => Err("usage: database serve | ping | create [--shards <n>] <name> | drop <name> | password <name> | list | role ... | dump [name...] | restore [--replace] | check | checkpoint | stats | base [name...] | archive [name] [--commits] | recover <name> [--to <moment>] [--as <name>] [--replace]".to_string()),
     }
 }

@@ -2228,6 +2228,92 @@ column of a split table is dealt in strides, each shard its own
 numbers, so that they are unique across the database with no shard
 asking another.
 
+## Growing in place (`server/src/split.rs`)
+
+A shard is split in two, and a database made sharded, where it is:
+from the archive's pages and the database's own log, with no page
+copied and no dump (`SCALING.md`, section 7).
+
+**A split** is run by the server that has the shard, in its turn for
+the shard (`Cluster::turn`), on a blocking thread:
+
+1. The shard checkpoints (`Database::checkpoint_layered`), and is told
+   to keep everything in the archive until it is done
+   (`keep_archive`). Both halves are taken up from that checkpoint's
+   layers (`Engine::take_up_at`), under numbers no shard can have while
+   this one holds their keys, and each is told the shard it is to be
+   and its bits (`Tx::set_shard`). A half's history carries the
+   shard's on, and the shard's history notes each half that does
+   (`carried-<history>` beside its layers), so that it is not ended
+   while either needs it (`end_parents`).
+2. Each half removes the other's rows, 2,000 to a transaction
+   (`Tx::remove_foreign`), and is given what the shard committed since
+   the checkpoint, read from where the last read ended
+   (`Engine::read_log_since`), up to a thousand of the shard's commits
+   in one transaction of its own, but for the rows of the other half's
+   keys (`Tx::replay_held`: a row is given where the half holds its
+   key, a change or removal where it holds the row). That is done until
+   fewer than 64 commits were left, or no fewer than the time before;
+   the shard and the halves checkpoint, and it is done once more.
+3. Once the shard has voted on no transaction across shards that waits
+   for its outcome, it is held (`Database::hold`), the halves are given
+   its last commits, and they go to the archive whole
+   (`detach_database`). One swap of the database's record is the split:
+   both halves' bits, the map's next version, and `split <number>
+   <history>` for each half. Until then the shard answers as before,
+   and a split given up abandons the halves and lets the shard go on.
+4. The halves' records are written from the database's
+   (`finish_split`), by the splitter or by whichever server is first
+   asked for a half (`attach`); the shard's file goes
+   (`let_go_held`); the halves are taken up here, from where placement
+   may give one away. What a database that was held, or a half that
+   removed rows, lets go of when it is dropped grows with its size, and
+   is dropped on a thread of its own.
+
+`Shard::Split` names the shard's bits: asked again after it was split,
+by a request that was retried or one that ran on after its client
+left, a shard that has more is not split again. A server that starts
+with a half its database's map has no shard for, left by a split it
+was making when it stopped, drops it (`leftover`).
+
+A client, or a server that answers for the whole database, may send a
+statement by the map as it was before a split. A shard refuses a row
+that is not its own (`Tx::own`), and a statement that names rows by a
+shard key that is not its own: one whose primary-key ranges, or those
+of an index that begins with the shard key, fix the key to one value
+(`exec::own_range`). Taken for its own, such a statement would find no
+row and say so, and an answered removal would leave its row where it
+was. The sender is told `WrongShard`, reads the map again, and sends
+the statement where the map now says.
+
+A log file is read while it is written: a read ends where the file
+ended when the read began, and once the next file is begun, nothing
+more is written to it, so it is read once more before the next
+(`read_log_since`).
+
+**A database made sharded** (`Shard::Make`, on the server that has it)
+is split's first step with one half: shard 0, taken up from a
+checkpoint under the local name `<name>--1`, told its tables' keys and
+checked as any sharded database's tables are
+(`Tx::check_shard_tables`), with nothing changed where one is refused.
+Its order is made, it is caught up, the database is held for its last
+commits, and shard 0's record and then the database's, now sharded of
+one shard with map version 1, are written; the database's file goes.
+An order left by a making that was given up is dropped before the next
+(`leftover` at a start, and `make_here`). `split::shard` then asks
+`Shard::Split` of the shard of fewest bits, one at a time, until the
+database has as many as were asked.
+
+**A server on its own that joins a cluster** needs nothing of its own:
+`begin` enters each database it has in the catalog as its own
+(`note_local`), and one whose name the cluster has, or had, is handed
+to the archive whole instead of being served. What would make writes
+wait for the size of the databases is left to the background: the
+archive's first base of a whole data file is given by the first
+checkpoint, as soon as the checkpointer looks (`Database::open`), and
+the name of a database's history is read without the lock that the
+checkpoint holds meanwhile (`Database::archive_history`).
+
 ## Copies of a log (`server/src/follow.rs`)
 
 Behind `cluster`, and only for a database whose record names

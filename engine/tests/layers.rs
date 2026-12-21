@@ -752,3 +752,61 @@ fn layers_that_hold_a_database_several_times_over_are_put_together_into_one() {
     assert!(held > u64::from(pages) * 3 / 2 && held < 2_048, "{held} pages in the layers of a data file of {pages}");
     assert_eq!(together_at(Some(at)), at, "a server that was stopped before the checkpoint put them together at another");
 }
+
+// A log read on from a checkpoint while it is written to, as a split
+// catches a shard's halves up (`Engine::read_log_since`): what the file
+// read is given while it is read, past the room it had when the read
+// began, and the file begun after it, are read too, each commit once.
+#[test]
+fn a_log_read_while_it_is_written_to_and_begun_again_is_read_whole() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(31), Model::new());
+    let engine = server(&vfs, "/a", 0);
+    let db = create(&engine);
+    add(&db, &mut model, &mut rng, 10);
+    db.checkpoint().unwrap();
+    let history = engine.history_of("test").unwrap();
+    let generation = *hoie_database_engine::wal::list_logs(&vfs, Path::new("/a"), "test").unwrap().last().unwrap();
+    add(&db, &mut model, &mut rng, 10);
+    let mut ends = Vec::new();
+    engine
+        .read_log_since("test", &history, generation, 0, &mut |at, commit| {
+            if ends.is_empty() {
+                add(&db, &mut model, &mut rng, 5_000);
+                db.checkpoint().unwrap();
+                add(&db, &mut model, &mut rng, 10);
+            }
+            ends.push((at, commit.end));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ends.len(), 1 + 500 + 1);
+    assert!(ends.windows(2).all(|pair| pair[0] < pair[1]), "each commit once, in order");
+    assert_eq!(ends.last().unwrap().0, generation + 1);
+}
+
+// A history that two carry on, as the halves of a split shard carry the
+// shard's, is ended once neither needs it, and not before: each notes
+// in it that it carries it (`carried-`), and the last to have a base of
+// its own ends it.
+#[test]
+fn a_history_two_carry_on_is_ended_once_neither_needs_it() {
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(37), Model::new());
+    let engine = server(&vfs, "/a", 0);
+    let db = create(&engine);
+    add(&db, &mut model, &mut rng, 300);
+    let at = db.checkpoint_layered().unwrap().expect("the archive has the checkpoint's pages");
+    let history = engine.history_of("test").unwrap();
+    for half in ["left", "right"] {
+        assert!(engine.take_up_at(&history, half, at).unwrap());
+    }
+    db.hold(WAIT).unwrap();
+    engine.detach_database(&db, false).unwrap();
+    let ended = || archive_of(&vfs).ended(&history).unwrap().is_some();
+    assert!(!ended());
+    engine.database("left").unwrap().base_copy().unwrap();
+    assert!(!ended(), "the other half carries it still");
+    engine.database("right").unwrap().base_copy().unwrap();
+    assert!(ended(), "neither needs it");
+}

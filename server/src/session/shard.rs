@@ -286,6 +286,21 @@ impl Session {
                 Ok(vec![Response::Text(database_protocol::shard::Map::text(shard.map, &[shard.bits], &keys))])
             }
             Shard::Follow { .. } => unreachable!("answered before a database is asked for"),
+            Shard::Make { tables } => {
+                self.among_servers()?;
+                let name = { self.database()?; self.name.clone() };
+                crate::split::make(&self.state, &name, tables).await?;
+                Ok(vec![Response::Ok])
+            }
+            Shard::Split { number, bits } => {
+                self.among_servers()?;
+                let name = { self.database()?; self.name.clone() };
+                let Some(database) = database_engine::engine::sharded_of(&name).filter(|database| name == database_engine::engine::shard_name(database, number)) else {
+                    return Err(DbError::invalid(format!("{name:?} is not shard {number} of a sharded database")));
+                };
+                crate::split::split(&self.state, &database.to_string(), number, bits).await?;
+                Ok(vec![Response::Ok])
+            }
             Shard::CreateTable { .. } => Err(DbError::invalid("a table that is split is made in a sharded database: connect to the database, not to its shard")),
             Shard::Commit { .. } => Err(DbError::invalid("a transaction across shards is committed by its sharded database: connect to the database, not to its shard")),
             Shard::Begin { at } => {

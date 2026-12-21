@@ -23,6 +23,8 @@ mod order;
 pub mod route;
 #[cfg(feature = "cluster")]
 mod shards;
+#[cfg(feature = "cluster")]
+mod split;
 #[cfg(feature = "objects")]
 pub mod objects;
 mod embedded;

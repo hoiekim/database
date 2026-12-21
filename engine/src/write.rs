@@ -106,6 +106,11 @@ pub struct Tx {
     /// written, which its vote sets aside.
     #[cfg(feature = "cluster")]
     watch: Option<Box<crate::aside::Watch>>,
+    /// Set while what another shard's log holds is replayed into this
+    /// one, the half of it a split leaves here (`replay_held`): a row
+    /// that is another shard's is passed over.
+    #[cfg(feature = "cluster")]
+    held_only: bool,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -428,7 +433,7 @@ fn unique_holder(ctx: &Ctx, table: &Table, i: usize, entry: &Entry, own_pk: &[u8
 
 impl Tx {
     pub fn new(writer: Writer, catalog: Catalog, now: i64) -> Tx {
-        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, #[cfg(feature = "cluster")] watch: None }
+        Tx { writer, catalog, log: Encoder::new(), now, deadline: None, logging: true, keep: false, tape: Tape::default(), params: Vec::new(), cost: Cost::default(), plan: true, created: Vec::new(), role: None, #[cfg(feature = "cluster")] watch: None, #[cfg(feature = "cluster")] held_only: false }
     }
 
     pub fn ctx(&self) -> Ctx<'_> {
@@ -2138,6 +2143,96 @@ impl Tx {
     /// Applies one transaction's log record. The record was written by
     /// this code from changes that had passed every check, so nothing is
     /// checked again.
+    /// `replay`, of what another shard's log holds, keeping only what is
+    /// this shard's: the rows whose shard key it holds, and everything
+    /// that is not a row. For the halves of a shard that is split
+    /// (`docs/SCALING.md`, section 7), each of which is given what the
+    /// shard committed after the checkpoint it was made from.
+    #[cfg(feature = "cluster")]
+    pub fn replay_held(&mut self, record: &[u8]) -> Result<()> {
+        self.held_only = true;
+        let replayed = self.replay(record);
+        self.held_only = false;
+        replayed
+    }
+
+    /// Whether this shard holds a row of table `name` with these values:
+    /// one of a reference table it does.
+    #[cfg(feature = "cluster")]
+    fn holds_row(&self, name: &str, values: &[Value]) -> Result<bool> {
+        let table = self.table(name)?;
+        let shard = &self.catalog.shard;
+        let Some(key) = shard.keys.get(&table.id).filter(|key| **key > 0) else { return Ok(true) };
+        let key: Vec<Value> = table.pk.iter().take(*key as usize).map(|i| values[*i].clone()).collect();
+        Ok(database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&key)))
+    }
+
+    /// `holds_row`, of the row with primary key `pk` here: false where
+    /// there is none, as there is none of another shard's once it has
+    /// been removed (`remove_foreign`).
+    #[cfg(feature = "cluster")]
+    fn holds_pk(&self, name: &str, pk: &[u8]) -> Result<bool> {
+        let table = self.table(name)?;
+        let Some(row) = fetch(&self.ctx(), &table, pk)? else { return Ok(false) };
+        let values = {
+            let ctx = self.ctx();
+            let frame = Frame { alias: name, table: &table, row: Some(&row) };
+            (0..table.cols.len()).map(|i| if table.pk.contains(&i) { frame_value(&ctx, &frame, i) } else { Ok(Value::Null) }).collect::<Result<Vec<_>>>()?
+        };
+        self.holds_row(name, &values)
+    }
+
+    /// Removes up to `most` rows that are not this shard's, of the tables
+    /// split by a key, from where `from` says the last call stopped in
+    /// each: what a half of a split shard holds of the other's. Returns
+    /// how many it removed; none once there are none.
+    #[cfg(feature = "cluster")]
+    pub fn remove_foreign(&mut self, most: usize, from: &mut std::collections::HashMap<u32, Vec<u8>>) -> Result<usize> {
+        let ids: Vec<u32> = self.catalog.shard.keys.iter().filter(|(_, key)| **key > 0).map(|(id, _)| *id).collect();
+        let mut removed = 0;
+        for id in ids {
+            let Some(name) = self.catalog.table_by_id(id).map(|table| table.name.clone()) else { continue };
+            let mut foreign = Vec::new();
+            {
+                let table = self.table(&name)?;
+                let ctx = self.ctx();
+                let mut cursor = Cursor::new(ctx.pages, table.root);
+                match from.get(&id) {
+                    Some(after) => cursor.seek(after)?,
+                    None => cursor.first()?,
+                }
+                // The last row looked at, which a later call goes on after.
+                let mut seen = None;
+                while let (Some(pk), Some(value)) = (cursor.key(), cursor.value()) {
+                    if removed + foreign.len() >= most {
+                        break;
+                    }
+                    if from.get(&id).is_none_or(|after| pk != after.as_slice()) {
+                        let row = Row::parse(value.to_vec())?;
+                        let frame = Frame { alias: &name, table: &table, row: Some(&row) };
+                        let values = (0..table.cols.len()).map(|i| if table.pk.contains(&i) { frame_value(&ctx, &frame, i) } else { Ok(Value::Null) }).collect::<Result<Vec<_>>>()?;
+                        if !self.holds_row(&name, &values)? {
+                            foreign.push(pk.to_vec());
+                        }
+                    }
+                    seen = Some(pk.to_vec());
+                    cursor.next()?;
+                }
+                if let Some(seen) = seen {
+                    from.insert(id, seen);
+                }
+            }
+            for pk in &foreign {
+                self.apply_delete(&name, pk)?;
+            }
+            removed += foreign.len();
+            if removed >= most {
+                break;
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn replay(&mut self, record: &[u8]) -> Result<()> {
         let bad = |e: DbError| Error::corrupt(format!("a log record is damaged: {}", e.message));
         let mut r = Reader::new(record);
@@ -2154,6 +2249,10 @@ impl Tx {
                             _ => codec::get_value(&mut r).map_err(bad)?,
                         });
                     }
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_row(&name, &values)? {
+                        continue;
+                    }
                     self.apply_insert(&name, &values)?;
                 }
                 OP_UPDATE => {
@@ -2164,11 +2263,19 @@ impl Tx {
                     for _ in 0..n {
                         changes.push((r.varint().map_err(bad)? as usize, codec::get_value(&mut r).map_err(bad)?));
                     }
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                        continue;
+                    }
                     self.apply_update(&name, &pk, &changes)?;
                 }
                 OP_DELETE => {
                     let name = table_name(self, r.u32().map_err(bad)?)?;
                     let pk = r.bytes().map_err(bad)?.to_vec();
+                    #[cfg(feature = "cluster")]
+                    if self.held_only && !self.holds_pk(&name, &pk)? {
+                        continue;
+                    }
                     self.apply_delete(&name, &pk)?;
                 }
                 OP_CREATE_TABLE => self.create_table(&codec::get_table(&mut r).map_err(bad)?, false)?,
@@ -2209,11 +2316,15 @@ impl Tx {
                 OP_SHARD => {
                     let shard = Arc::make_mut(&mut self.catalog.shard);
                     match r.u8().map_err(bad)? {
+                        // A half of a split is the shard it is, whatever
+                        // the shard it was split from said it was.
+                        1 if self.held_only => (_, _) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
                         1 => (shard.number, shard.bits) = (r.u32().map_err(bad)?, r.u8().map_err(bad)?),
                         2 => {
                             let table = r.u32().map_err(bad)?;
                             shard.keys.insert(table, r.varint().map_err(bad)? as u32);
                         }
+                        3 if self.held_only => _ = r.varint().map_err(bad)?,
                         3 => shard.map = r.varint().map_err(bad)?,
                         other => return Err(Error::corrupt(format!("a log record holds an unknown change {other} to a shard"))),
                     }
