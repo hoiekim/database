@@ -44,6 +44,25 @@ pub(crate) fn exists(bits: &[u8], number: u32) -> bool {
     bits.get(number as usize).is_some_and(|held| u64::from(number) < 1u64 << held)
 }
 
+/// Keeps everything in the archive of the database it was made for, as
+/// a split or a making of a sharded database needs from the checkpoint
+/// it is made from on (`Database::keep_archive`): until it is dropped,
+/// on whatever way out, given up or done.
+struct Keeping(Arc<database_engine::db::Database>);
+
+impl Keeping {
+    fn new(db: &Arc<database_engine::db::Database>) -> Keeping {
+        db.keep_archive(true);
+        Keeping(db.clone())
+    }
+}
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        self.0.keep_archive(false);
+    }
+}
+
 /// Splits shard `number` of the sharded database `database`, which this
 /// server has; and takes up both halves here, from where the balancing
 /// of the cluster may give one to another server.
@@ -90,7 +109,7 @@ fn split_here(state: &Arc<State>, database: &str, number: u32, expected: u8) -> 
     let history = engine.history_of(&name).ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("{name:?} has no history in the archive")))?;
     // Every checkpoint's pages stay in the archive until this is done:
     // the halves are made from one of them.
-    old.keep_archive(true);
+    let _keeping = Keeping::new(&old);
     let at = old.checkpoint_layered().map_err(|e| e.into_db())?.ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("the archive does not hold the pages of {name:?}'s last checkpoint: it is split once it does")))?;
     // Made under numbers no shard can have while this one holds the keys
     // they would: the sibling's own, and the one after it. One left by a
@@ -193,7 +212,6 @@ fn split_here(state: &Arc<State>, database: &str, number: u32, expected: u8) -> 
             for db in made {
                 let _ = engine.abandon_database(&db);
             }
-            old.keep_archive(false);
             return Err(e);
         }
     };
@@ -264,7 +282,7 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
     }
     let db = engine.database(name).map_err(|_| DbError::new(ErrorCode::Unavailable, format!("{name:?} is not on this server")))?;
     let history = engine.history_of(name).ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("{name:?} has no history in the archive")))?;
-    db.keep_archive(true);
+    let _keeping = Keeping::new(&db);
     let at = db.checkpoint_layered().map_err(|e| e.into_db())?.ok_or_else(|| DbError::new(ErrorCode::Unavailable, format!("the archive does not hold the pages of {name:?}'s last checkpoint: it is sharded once it does")))?;
     // The shard is made under the number of the half a split of it would
     // make, which no shard has while it is the only one.
@@ -355,7 +373,6 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
     })();
     if let Err(e) = outcome {
         let _ = engine.abandon_database(&made);
-        db.keep_archive(false);
         return Err(e);
     }
     // The database's file goes: what it holds is in the shard, and in the
