@@ -2663,8 +2663,10 @@ turn; on every workload the three builds' ranges overlap, so no
 difference is claimed in either direction. The memory is what `bench/`
 reads before its first request.
 
-A build with the feature, run as a server on its own, is 326 kB
-larger. What it does more for each request is nothing, and for each
+A build with the feature, run as a server on its own, was 326 kB
+larger then. With what the phases of `SCALING.md` have added to it
+since, it is 1.9 MB larger: 5,136,472 B against 3,214,456 B. What it
+does more for each request is nothing, and for each
 writer one read of a flag. A connection's task is the size it was
 (`a_connection_s_task_stays_small`): what a cluster awaits is behind a
 pointer.
@@ -2686,19 +2688,25 @@ shortest request there is: one more pass through the loopback and one
 copy. Between pods it is one more hop of the cluster's network, which
 this does not measure.
 
-Waking a database, from the connection to the first row:
+Waking a database, from the connection to the first row. These and
+what follows of waking were measured again once a layer's pages were
+packed (`DESIGN.md`, "Pages in the archive"), on the same machine:
 
 | Data file | from the file its server kept | from the archive, on a server that has none of it |
 |---:|---:|---:|
-| 1 MB | 4.9 ms | 6.0 ms |
-| 98 MB | 5.0 ms | 4.9 ms |
-| 980 MB | 5.0 ms | 7.8 ms |
-| 4,335 MB | | 15.2 ms |
+| 1 MB | 3.6 ms | 4.5 ms |
+| 98 MB | 3.8 ms | 5.3 ms |
+| 980 MB | 4.2 ms | 6.2 ms |
+| 4,783 MB | 5.3 ms | 10.6 ms |
 
-And letting one go: 3 to 4 ms whatever its size, kept or not; but the
-first time after a load, up to 0.1 s for a hundred megabytes, 0.7 s for
-a gigabyte and 8.7 s for four, which is the checkpoint that hands the
-archive the pages the load wrote last.
+And letting one go: 2 to 4 ms whatever its size, kept or not; but the
+first time after a load, up to 0.06 s for a hundred megabytes, 0.3 s
+for a gigabyte and 1.2 s for more than four, which is the checkpoint
+that hands the archive the pages the load wrote last. That took 8.7 s
+for four gigabytes before a layer's pages were packed. The rows here
+are a kilobyte of one letter, and a page of them packs to a few
+hundred bytes, so what this run writes to the archive and reads from
+it is far less than it would be of rows that differ.
 
 From the kept file the cost is three records written to the catalog,
 a rename and the opening of the file. From the archive it is those,
@@ -2712,20 +2720,20 @@ copied from it whole: 14 ms for a megabyte, 461 ms for a hundred and
 history that carried it on.
 
 What is not here when a database wakes is read when it is asked for.
-After waking on a server that had none of it, the four gigabytes:
+After waking on a server that had none of it, the largest of them:
 
 | | time | on the server's volume afterwards |
 |---|---:|---:|
-| Woken, and one row read | 15 ms | 0 MB |
-| 2,000 rows by their keys, from all over it, the first time | 0.08 ms each | 28 MB |
+| Woken, and one row read | 11 ms | 0 MB |
+| 2,000 rows by their keys, from all over it, the first time | 0.09 ms each | 28 MB |
 | The same rows again | 0.05 ms each | 28 MB |
-| Every row counted | 6.6 s | 4,335 MB |
+| Every row counted | 5.4 s | 4,783 MB |
 
 **A database larger than its server.** The same, on servers told to
 keep 400 MB of their databases' pages (`DATABASE_PAGES_MB=400`), a
-tenth of the database: woken and a row read in 15 ms with nothing on
-the volume; the 2,000 rows at 0.07 ms each the first time and 0.05 ms
-again, with 28 MB on the volume; every row counted in 11.4 s, with 398
+twelfth of the database: woken and a row read in 11 ms with nothing on
+the volume; the 2,000 rows at 0.09 ms each the first time and 0.05 ms
+again, with 28 MB on the volume; every row counted in 10.3 s, with 398
 MB on the volume at the end. The count reads every page from the
 archive once and lets go of what it read before, so it takes about
 twice what it takes a server that keeps them all. The archive here is
@@ -2747,22 +2755,37 @@ stand-in store of the tests (`what_a_cluster_costs`, built with
 
 | | Requests of the store | And the database's bytes |
 |---|---:|---|
-| A database created, connected to, and answered | 33 | its first base written |
+| A database created, connected to, and answered | 34 | its first base written |
 | A connection to a database that is awake | 2 | none |
 | A request to a database that is awake | 0 | none |
-| A database let go | 10 or 11 | the last of its log written |
-| Woken from the file its server kept | 17 | none, at any size |
-| Woken from the archive, 1 MB | 25 | read once, written once |
-| Woken from the archive, 98 MB | 55 | read once, written once, 8 MB a request |
+| A database let go | 9 or 10 | the last of its log written |
+| Woken from the file its server kept | 18 | none, at any size |
+| Woken from the archive, 1 MB | 39 | the pages its first request reads |
+| Woken from the archive, 98 MB | 61 | the same |
 
 A wake's requests are made one after another, so its time is their
 number times what the store takes. At 20 ms a request, a database
-woken from its kept file is back in about a third of a second, and a
-small one from the archive in half a second: where a directory has
-them back in 9 and 14 ms. That is the price of servers that share
-nothing, and it is paid only by the connection that wakes a database:
-a database that is awake asks the store for nothing as it serves, and
+woken from its kept file is back in about a third of a second, and one
+woken from the archive in about a second: where a directory has them
+back in 4 and 5 ms. That is the price of servers that share nothing,
+and it is paid only by the connection that wakes a database: a
+database that is awake asks the store for nothing as it serves, and
 its log goes to the archive at checkpoints as it does to a directory.
+
+A wake from the archive copies nothing, so its requests do not grow
+with the database. They grow with what there is to open: the wake
+lists each history the database was carried on through, and asks for
+each of their layers, a request each, once to take the database up
+and once more as the database it then is. Each of the five wakes
+measured carries on the one before, and the larger database had twelve
+layers from its load: that is why it takes 61 where the smaller takes
+39. A history holds a few dozen layers at the most (`DESIGN.md`,
+"Pages in the archive"), and a base ends the chain of histories.
+Before the archive held pages, a database was copied when it woke: 25
+requests for the megabyte and 55 for the 98, one for every 8 MB read
+and one for every 8 MB written, and more with every megabyte. So a
+small database now takes more requests to wake from the archive than
+it did, and a large one fewer.
 
 Placing a database used to read every database's record, to count
 what each server had: unnoticed in a directory, and with a store 46
@@ -2772,27 +2795,29 @@ record, and a router reads those: the count above does not grow with
 the cluster.
 
 Against the stand-in, in the same process, with nothing to wait for
-but the hashing of what is sent: 19 ms to wake 1 MB from the archive
-and 1.0 s to wake 98 MB, against 14 ms and 461 ms with a directory.
-The second is the cost of signing: every body sent is hashed with
-SHA-256, by code that is written for size and does about 250 MB a
-second.
+but the hashing of what is sent: 6 ms to wake 1 MB from the archive
+and 11 ms to wake 98 MB, against 4.5 and 5.3 ms with a directory. A
+wake sends nothing of the database's, so it has no body of that size
+to sign. A checkpoint does: every body sent is hashed with SHA-256,
+by code that is written for size and does about 250 MB a second, and
+that is paid on what the pages pack to.
 
 The builds, by `cargo build --release --locked -p hoie-database`:
 
 | Features | Server binary |
 |---|---:|
-| none | 3,207,872 B |
-| `objects` | 3,301,048 B |
-| `cluster` | 3,569,800 B |
-| `cluster,objects` | 3,673,640 B |
-| `tls,cluster` | 5,371,608 B |
-| `tls,cluster,objects` | 5,492,504 B |
+| none | 3,214,456 B |
+| `objects` | 3,309,712 B |
+| `cluster` | 5,136,472 B |
+| `cluster,objects` | 5,240,704 B |
+| `tls,cluster` | 7,157,288 B |
+| `tls,cluster,objects` | 7,266,216 B |
 
-A build without the feature is 1.2 kB larger than before it existed:
-the words it refuses an `s3://` place with. The feature is about 93 kB
-without TLS and 121 kB with: the requests, their signing, and reading
-the answers. It adds no dependency.
+A build without the feature was 1.2 kB larger than before it existed:
+the words it refuses an `s3://` place with. The feature is about 95 kB
+on a server of its own, 104 kB in a cluster's and 109 kB with TLS: the
+requests, their signing, and reading the answers. It adds no
+dependency.
 
 ### Against what a serverless database is asked for
 
@@ -3263,7 +3288,7 @@ after every run.
 | Stock-Level | 3.2 ms, 7.4 ms | 3.8 ms, 8.8 ms | 17.4 ms, 207.9 ms | |
 | Memory of a server when idle | 2.5 MB | 2.6 MB | 352.2 MB | 1/135 |
 | Most memory a server held | 98.1 MB | 98.8 MB | 1,766.6 MB | 1/18 |
-| Binary | 5,134,304 B | the same | 355,408,456 B, and libraries | 1/69 |
+| Binary | 5,136,472 B | the same | 355,408,456 B, and libraries | 1/69 |
 
 G3 asks for twice CockroachDB's New-Orders a minute for each busy
 core, on the same machines and number of servers: here it is 15 times,

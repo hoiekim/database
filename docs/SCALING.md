@@ -1154,10 +1154,14 @@ cache of them under `DATABASE_PAGES_MB`; a database taken up by
 another server as a history that carries the old one on, with no page
 copied (`DESIGN.md`, "Pages in the archive"). Measured
 (`PERFORMANCE.md`, "What a cluster costs"): a database woken on a
-server that has none of it answers its first request in 5 to 15 ms
-from a megabyte to 4.3 GB, where it took 3.7 s at a gigabyte; one of
-4.3 GB is served by servers that keep 400 MB of it. G1's terabyte was
-not run, for want of the disk. Compressed pages are phase 5's.
+server that has none of it answers its first request in 5 to 11 ms
+from a megabyte to 4.8 GB, where it took 3.7 s at a gigabyte; one of
+4.8 GB is served by servers that keep 400 MB of it. G1's terabyte was
+not run, for want of the disk. In an object store a wake is 39 to 61
+requests of it, made one after another, so about a second where a
+request takes 20 ms: G1's half a second is met with the archive in a
+directory, and not shown against a store. Compressed pages are phase
+5's.
 
 **Phase 4, as built.** Section 4, as it now reads, which is not Raft's
 log: a server that takes a shard over begins a history of its own, so

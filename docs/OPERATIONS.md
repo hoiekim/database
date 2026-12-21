@@ -686,7 +686,7 @@ commits the archive has only in its log) is copied as before.
 - **A database that was asleep** is woken by its first connection,
   which waits for it: a few milliseconds whatever its size, on the
   server that let it go and kept its file and on any other, measured
-  here at 5 to 15 ms from a megabyte to four gigabytes (`PERFORMANCE.md`,
+  here at 4 to 11 ms from a megabyte to five gigabytes (`PERFORMANCE.md`,
   "What a cluster costs"). On another server its pages are then read
   from the archive as they are asked for, so its first requests there
   are slower than its later ones ("A database larger than its
