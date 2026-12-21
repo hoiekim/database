@@ -513,6 +513,100 @@ fn a_history_its_last_server_adds_to_meanwhile_is_taken_up_as_of_one_checkpoint(
     }
 }
 
+/// A file system that counts the layers of one history opened to be
+/// read.
+struct Counting {
+    vfs: MemVfs,
+    history: String,
+    layers_opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Vfs for Counting {
+    fn open(&self, path: &Path, create: bool) -> std::io::Result<Arc<dyn hoie_database_engine::vfs::File>> {
+        if !create && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("layer-")) && path.parent().is_some_and(|dir| dir.ends_with(&self.history)) {
+            self.layers_opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.vfs.open(path, create)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.vfs.remove(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.vfs.exists(path)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.vfs.list(dir)
+    }
+    fn list_dirs(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.vfs.list_dirs(dir)
+    }
+    fn remove_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.remove_dir(dir)
+    }
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.create_dir_all(dir)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.vfs.sync_dir(dir)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.vfs.rename(from, to)
+    }
+}
+
+// R-O23: a server that takes a database up opens each layer of the
+// history it carries on once to do so, and once more for each database
+// opened on them: the one it then has, and before it the one that
+// applies a copy of the log, where there is one. In an object store
+// each is a request every time.
+#[test]
+fn a_database_is_taken_up_with_each_layer_of_the_archive_opened_once() {
+    for with_log in [false, true] {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(31), Model::new());
+        let first = server(&vfs, "/a", 0);
+        let db = create(&first);
+        for _ in 0..5 {
+            add(&db, &mut model, &mut rng, 100);
+            db.checkpoint().unwrap();
+        }
+        let history = first.history_of("test").unwrap();
+        let copy = Path::new("/copy");
+        if with_log {
+            // Commits the archive has no pages of, and a copy of the
+            // log that holds them, as a follower keeps one.
+            add(&db, &mut model, &mut rng, 30);
+            vfs.create_dir_all(copy).unwrap();
+            for file in vfs.list(Path::new("/a")).unwrap() {
+                if let Some(generation) = file.strip_prefix("test.wal-").and_then(|n| n.parse::<u64>().ok()) {
+                    let from = vfs.open(&Path::new("/a").join(&file), false).unwrap();
+                    let mut bytes = vec![0u8; from.len().unwrap() as usize];
+                    hoie_database_engine::vfs::read_exact_at(&*from, &mut bytes, 0).unwrap();
+                    vfs.open(&copy.join(format!("wal-{generation}")), true).unwrap().write_at(&bytes, 0).unwrap();
+                }
+            }
+        } else {
+            assert_eq!(first.detach_database(&db, false).unwrap(), history);
+        }
+        let layers = archive_of(&vfs).list(&history).unwrap().layers.len();
+        assert!(layers >= 5, "{layers} layers");
+        let layers_opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut options = layered(0);
+        options.archive_vfs = Some(Arc::new(Counting { vfs: vfs.clone(), history: history.clone(), layers_opened: layers_opened.clone() }));
+        let second = Engine::open_with(Arc::new(vfs.clone()), Path::new("/b"), options, None).expect("the engine starts");
+        assert!(second.take_up_with(&history, "test", with_log.then_some(copy)).unwrap());
+        let opened = layers_opened.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(opened, layers * 2, "with a copy of its log: {with_log}");
+        // And not again for all that is then read from it; but for
+        // the database that had a copy of the log applied, which was
+        // opened with what the other had brought, and reads the
+        // archive now for the first time.
+        let taken = second.database("test").unwrap();
+        verify(&taken, &model);
+        assert_eq!(layers_opened.load(std::sync::atomic::Ordering::Relaxed), layers * if with_log { 3 } else { 2 }, "with a copy of its log: {with_log}");
+    }
+}
+
 // R-O23: a server that gives the archive its pages keeps its log files
 // there packed, and one that does not keeps them as they were written.
 // Either way they are read as the log that was written.

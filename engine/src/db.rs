@@ -621,11 +621,17 @@ impl Database {
         // One that is being built from the archive reads the history it
         // is built from, as it was told when it was opened.
         if let Some(archiving) = &self.archiving {
-            if cached.history().as_deref() != Some(archiving.history.as_str()) {
-                cached.set_history(&archiving.history)?;
-            }
             let (from, of) = (archiving.archive.clone(), archiving.history.clone());
-            cached.read_from(Box::new(move || crate::layer::Pages::open(&from, &of, None)));
+            let source: crate::cached::Source = Box::new(move || crate::layer::Pages::open(&from, &of, None));
+            if cached.history().as_deref() == Some(archiving.history.as_str()) {
+                // What was opened of this history to open the database
+                // is what that gives, and is kept: in an object store
+                // each of its layers is a request every time.
+                cached.read_on_from(source);
+            } else {
+                cached.set_history(&archiving.history)?;
+                cached.read_from(source);
+            }
         }
         let _ = self.cached.set(cached);
         Ok(())

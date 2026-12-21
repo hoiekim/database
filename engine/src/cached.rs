@@ -298,6 +298,20 @@ impl Cached {
         *self.pages.write().unwrap() = None;
     }
 
+    /// The same, where that is where they are read from already: what
+    /// is opened of it stays.
+    pub fn read_on_from(&self, source: Source) {
+        *self.source.lock().unwrap() = Some(source);
+    }
+
+    /// The same, by whoever has just opened them there: `pages` is
+    /// what `source` gives now, and is not asked for again until what
+    /// the archive holds changes.
+    pub fn read_from_opened(&self, source: Source, pages: Arc<Pages>) {
+        *self.source.lock().unwrap() = Some(source);
+        *self.pages.write().unwrap() = Some(pages);
+    }
+
     /// The newest checkpoint whose pages the archive is known to hold
     /// all of, by the log file that follows it.
     pub fn layered(&self) -> Option<u64> {

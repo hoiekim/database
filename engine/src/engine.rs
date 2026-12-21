@@ -802,6 +802,9 @@ impl Engine {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
         let Some(pages) = Pages::open(&archive, history, None)? else { return Ok(false) };
+        // Opened once for all of this: in an object store each layer
+        // is a request every time.
+        let pages = Arc::new(pages);
         let (vfs, dir) = (&*self.inner.vfs, &self.inner.dir);
         let temp = format!("{name}{RECOVERING}");
         let sweep = || -> Result<()> {
@@ -821,7 +824,7 @@ impl Engine {
             // opened: a server that still writes the history, not
             // knowing it is being carried on, may add to it meanwhile.
             let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
-            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
+            cached.read_from_opened(Box::new(move || Pages::open(&from, &of, Some(upto))), pages.clone());
             cached.forget_all(u64::from(pages.pages))?;
             // The header is the first of it here.
             let mut meta = Store::peek(&*cached)?;
@@ -898,7 +901,7 @@ impl Engine {
             let file = vfs.open(&data_path(dir, &temp), false)?;
             let cached = Cached::open(vfs, dir, &temp, file, budget)?;
             let (from, of, upto) = (archive.clone(), history.to_string(), pages.generation);
-            cached.read_from(Box::new(move || Pages::open(&from, &of, Some(upto))));
+            cached.read_from_opened(Box::new(move || Pages::open(&from, &of, Some(upto))), pages.clone());
             // What the log changed is in no layer yet, and stays here
             // until it is.
             cached.keep(&changed);

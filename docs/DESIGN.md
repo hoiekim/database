@@ -754,6 +754,9 @@ header is brought, given a uuid of its own (`Store::rebrand`), and
 written to the archive as the first layer of the new history, beside
 a file that names the history it carries on and where. Its pages are
 its own layers' and, under them, the old history's as of that point.
+The old history's layers are opened once for all of that, and once
+more by the database it then is, when it first reads a page that is
+not here: in an object store each opening of a layer is a request.
 So the invariant of the archive stands, that a database on another
 server is another history: whatever the server that had it may still
 write to the old one is not read. A history that has commits in its
