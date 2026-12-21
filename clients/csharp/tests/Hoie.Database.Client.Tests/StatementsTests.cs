@@ -74,6 +74,19 @@ public class StatementsTests
             Bytes(new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, true))));
 
     [Fact]
+    public void ADatabaseIsMadeShardedWhereItIsAsTheProtocolWritesIt()
+    {
+        // Not sharded: its table accounts split by its column id, its table items a reference table.
+        Assert.Equal(
+            Unspaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"),
+            Bytes(new Request.Admin(new AdminRequest.Shard("shop", 4, [("accounts", ["id"]), ("items", [])]))));
+        // Sharded already: no tables.
+        Assert.Equal(
+            Unspaced("e8 07 12 19 04 73 68 6f 70 08 00"),
+            Bytes(new Request.Admin(new AdminRequest.Shard("shop", 8, []))));
+    }
+
+    [Fact]
     public void TheTablesOfAShardedDatabaseAreMadeAsTheProtocolWritesThem()
     {
         // Split by the first column of its primary key.
@@ -132,6 +145,8 @@ public class StatementsTests
             new Request.Admin(new AdminRequest.Attach("a", true)),
             new Request.Admin(new AdminRequest.Detach("a")),
             new Request.Admin(new AdminRequest.CreateSharded("a", "pw", 1024, false)),
+            new Request.Admin(new AdminRequest.Shard("a", 1024, [("t", ["a", "b"]), ("u", [])])),
+            new Request.Admin(new AdminRequest.Shard("a", 2, [])),
             new Request.Shard(new ShardRequest.CreateTable(new TableDef("t").Column(new ColumnDef("a", ColumnType.Int)).PrimaryKey(["a"]).Spec, 1, false)),
             new Request.Shard(new ShardRequest.CreateTable(new TableDef("t").Column(new ColumnDef("a", ColumnType.Int)).PrimaryKey(["a"]).Spec, 0, true)),
         ];

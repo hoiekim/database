@@ -339,8 +339,9 @@ cluster").
 and `restore(replace:from:)`; `base`, `archive` and
 `recover(from:to:target:replace:password:)` for a server with an
 archive (`docs/OPERATIONS.md`, "Restoring to a moment"); `hold`, which
-`moveDatabase(_:from:to:)` uses; and `attach`, `detach` and
-`createShardedDatabase(_:password:shards:)` for a server
+`moveDatabase(_:from:to:)` uses; and `attach`, `detach`,
+`createShardedDatabase(_:password:shards:)` and
+`shardDatabase(_:shards:tables:)` for a server
 of a cluster. All but `checkpoint`, `check`, `stats` and a dump of the
 connection's own database need the administrator's password (`Client.connect("database://<admin password>@host")`). A dump
 is handed to a closure piece by piece, and a restore reads pieces from
@@ -383,6 +384,15 @@ let shop = try Client.connect("database://shop:<password>@router:5454")
 try shop.createShardedTable(orders, key: ["customer"])   // split by the first column of its primary key
 try shop.createReferenceTable(items)                     // copied whole into every shard
 ```
+
+`shardDatabase(_:shards:tables:)` makes a database sharded where it is,
+of at least `shards` shards, with nothing copied and writes refused
+only for moments. Of one that is not sharded, `tables` names each of
+its tables with the columns it is split by, the first of its primary
+key, or none for a reference table, as in
+`[("accounts", ["id"]), ("items", [])]`; of one that is sharded
+already, `tables` is empty, and its shards are split until there are
+`shards`.
 
 ## Roles
 

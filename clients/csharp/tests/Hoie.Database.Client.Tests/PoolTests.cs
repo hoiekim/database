@@ -689,6 +689,8 @@ public sealed class PoolTests
         await db.CreateReferenceTableAsync(items);
         await db.Admin.CreateShardedDatabaseAsync("shop", "pw", 64);
         await db.Admin.CreateShardedDatabaseIfNotExistsAsync("shop", "pw", 64);
+        await db.Admin.ShardDatabaseAsync("shop", 4, [("accounts", ["id"]), ("items", [])]);
+        await db.Admin.ShardDatabaseAsync("shop", 8, []);
         Request[] expected =
         [
             new Request.Shard(new ShardRequest.CreateTable(orders.Spec, 1, false)),
@@ -696,6 +698,8 @@ public sealed class PoolTests
             new Request.Shard(new ShardRequest.CreateTable(items.Spec, 0, false)),
             new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, false)),
             new Request.Admin(new AdminRequest.CreateSharded("shop", "pw", 64, true)),
+            new Request.Admin(new AdminRequest.Shard("shop", 4, [("accounts", ["id"]), ("items", [])])),
+            new Request.Admin(new AdminRequest.Shard("shop", 8, [])),
         ];
         Assert.Equal(expected.Select(r => Describe.Hex(Codec.EncodeRequest(r))), opened.Single().Requests.Select(r => Describe.Hex(Codec.EncodeRequest(r))));
 
@@ -706,6 +710,7 @@ public sealed class PoolTests
         await Check.CodeAsync(ErrorCode.InvalidRequest, () => unopened.CreateShardedTableAsync(orders, ["customer", "n", "item"]));
         await Check.CodeAsync(ErrorCode.InvalidRequest, () => unopened.CreateShardedTableAsync(orders, []));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => unopened.Admin.CreateShardedDatabaseAsync("shop", "pw", -1));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => unopened.Admin.ShardDatabaseAsync("shop", -1, []));
         Assert.Empty(none);
     }
 }

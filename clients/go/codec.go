@@ -1247,6 +1247,7 @@ const (
 	adminAttach
 	adminDetach
 	adminCreateSharded
+	adminShard
 )
 
 // The response tags.
@@ -1526,6 +1527,19 @@ func createShardedRequest(name, password string, shards uint32, ifNotExists bool
 		w.text(password)
 		w.varint(uint64(shards))
 		w.flag(ifNotExists)
+	})
+}
+
+// shardDatabaseRequest makes a database sharded where it is: tables in
+// the order the caller gave them, each with the columns it is split by.
+func shardDatabaseRequest(name string, shards uint32, tables []ShardKey) request {
+	return adminRequest(adminShard, func(w *writer) {
+		w.text(name)
+		w.varint(uint64(shards))
+		putList(w, tables, func(w *writer, t ShardKey) {
+			w.text(t.Table)
+			w.texts(t.Columns)
+		})
 	})
 }
 

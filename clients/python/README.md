@@ -389,6 +389,20 @@ run as the only writer after conflicts and is refused so, it runs the
 work beside other writers again, up to 24 runs in all, and then raises
 the last conflict.
 
+`shard_database(name, shards, tables)` makes a database sharded where
+it is, of at least `shards` shards, with nothing copied and writes
+refused only for moments (`docs/SCALING.md`, section 7). Of a database
+that is not sharded, `tables` names each of its tables with the
+columns it is split by, the first of its primary key, or none for a
+reference table; a table that may not be that is refused by name, and
+nothing is changed. Of a sharded database, `tables` is left out, and
+shards are split until there are `shards`:
+
+```python
+admin.admin.shard_database("shop", 4, {"accounts": ["id"], "items": []})   # accounts split by id, items a reference table
+admin.admin.shard_database("shop", 8)                                       # sharded already: its shards split until there are 8
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:

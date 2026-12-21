@@ -150,12 +150,18 @@ test("the requests of a sharded database", () => {
   const table = (def: TableDef, key: number, ifNotExists: boolean): string => encoded({ kind: "shard", shard: { kind: "create_table", def: def.spec, key, ifNotExists } });
   assert.equal(table(ORDERS, 1, false), bytes(`e8 07 17 02 ${ORDERS_DEF} 01 00`));
   assert.equal(table(ITEMS, 0, true), bytes(`e8 07 17 02 ${ITEMS_DEF} 00 01`));
+  const sharded = (shards: number, tables: [string, string[]][]): string => encoded({ kind: "admin", admin: { kind: "shard", name: "shop", shards, tables } });
+  assert.equal(sharded(4, [["accounts", ["id"]], ["items", []]]), bytes("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"));
+  // A sharded database names no tables.
+  assert.equal(sharded(8, []), bytes("e8 07 12 19 04 73 68 6f 70 08 00"));
   // A count of shards, or of a shard key's columns, is one the wire's 32 bits hold.
   for (const n of [-1, 1.5, 2 ** 32, NaN]) {
     assert.throws(() => created(n), RangeError, String(n));
     assert.throws(() => table(ORDERS, n, false), RangeError, String(n));
+    assert.throws(() => sharded(n, []), RangeError, String(n));
   }
   assert.equal(created(2 ** 32 - 1), bytes("e8 07 12 18 04 73 68 6f 70 02 70 77 ff ff ff ff 0f 01"));
+  assert.equal(sharded(2 ** 32 - 1, []), bytes("e8 07 12 19 04 73 68 6f 70 ff ff ff ff 0f 00"));
 });
 
 test("a sharded database and its tables as the client asks for them, and the shard key it refuses", async () => {
@@ -180,14 +186,21 @@ test("a sharded database and its tables as the client asks for them, and the sha
   await db.createShardedTable(ORDERS, ["customer"]);
   await db.createShardedTable(ORDERS.spec, ["customer", "n"]);
   await db.createReferenceTable(ITEMS);
+  await db.admin.shardDatabase("shop", 4, [["accounts", ["id"]], ["items", []]]);
+  await db.admin.shardDatabase("shop", 4, new Map([["accounts", ["id"]], ["items", []]]));
+  await db.admin.shardDatabase("shop", 8);
   // After the greeting, each with the minute the client gives a statement.
   const minute = "e0 d4 03";
+  const shardedWhereItIs = "12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00";
   assert.deepEqual(written.slice(1), [
     bytes(`${minute} 12 18 04 73 68 6f 70 02 70 77 40 00`),
     bytes(`${minute} 12 18 04 73 68 6f 70 02 70 77 40 01`),
     bytes(`${minute} 17 02 ${ORDERS_DEF} 01 00`),
     bytes(`${minute} 17 02 ${ORDERS_DEF} 02 00`),
     bytes(`${minute} 17 02 ${ITEMS_DEF} 00 00`),
+    bytes(`${minute} ${shardedWhereItIs}`),
+    bytes(`${minute} ${shardedWhereItIs}`),
+    bytes(`${minute} 12 19 04 73 68 6f 70 08 00`),
   ]);
 
   // A shard key is the first columns of the primary key, one at least.
@@ -208,8 +221,10 @@ test("a sharded database and its tables as the client asks for them, and the sha
   }
   // A list of names: a string would be spread into its letters.
   await assert.rejects(db.createShardedTable(new TableDef("t").column(new ColumnDef("c", Type.Int)).primaryKey(["c"]), "c" as never), TypeError);
+  await assert.rejects(db.admin.shardDatabase("shop", 4, "accounts" as never), TypeError);
+  await assert.rejects(db.admin.shardDatabase("shop", 4, [["accounts", "id"]] as never), TypeError);
   // None of them was sent.
-  assert.equal(written.length, 6);
+  assert.equal(written.length, 9);
   db.close();
 });
 

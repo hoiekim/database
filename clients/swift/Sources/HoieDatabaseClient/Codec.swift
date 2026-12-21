@@ -1310,6 +1310,15 @@ private func putAdmin(_ w: Writer, _ a: AdminRequest) {
         w.text(password)
         w.varint(UInt64(shards))
         w.flag(ifNotExists)
+    case .shard(let name, let shards, let tables):
+        w.u8(25)
+        w.text(name)
+        w.varint(UInt64(shards))
+        w.varint(UInt64(tables.count))
+        for keys in tables {
+            w.text(keys.table)
+            w.texts(keys.columns)
+        }
     }
 }
 

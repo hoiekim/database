@@ -432,9 +432,16 @@ A cluster can hold a sharded database: one database, at one URL, whose
 tables are split over several servers (`docs/CLIENT.md`, "A sharded
 database"). `CreateShardedDatabaseAsync(name, password, shards)` makes
 one of `shards` shards, a power of two from 1 to 1024, and
-`CreateShardedDatabaseIfNotExistsAsync` makes it unless it exists. A
-client connects to it by its name, as to any database, and makes each
-table by saying how it is split; `CreateTableAsync` is refused there.
+`CreateShardedDatabaseIfNotExistsAsync` makes it unless it exists.
+`ShardDatabaseAsync(name, shards, tables)` makes a database sharded
+where it is, of at least `shards` shards, with nothing copied and writes
+refused only for moments: of one that is not sharded, `tables` names
+each of its tables with the columns it is split by, the first of its
+primary key, or none for a reference table; of one that is sharded
+already, `tables` is empty, and its shards are split until there are
+`shards`. A client connects to it by its name, as to any database, and
+makes each table by saying how it is split; `CreateTableAsync` is
+refused there.
 
 ```cs
 // admin: a client with the administrator's password. orders, items: each a TableDef.

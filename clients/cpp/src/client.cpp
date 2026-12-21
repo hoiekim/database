@@ -935,6 +935,10 @@ void Admin::create_sharded_database_if_not_exists(std::string_view name, std::st
     ok(call({rq::CreateSharded{std::string(name), std::string(password), shards, true}}));
 }
 
+void Admin::shard_database(std::string_view name, std::uint32_t shards, const std::vector<std::pair<std::string, std::vector<std::string>>>& tables) {
+    ok(call({rq::ShardDatabase{std::string(name), shards, tables}}));
+}
+
 // -------------------------------------------------------------------- held
 
 Held::Held(detail::Lease lease, std::string name) : lease_(std::make_unique<detail::Lease>(std::move(lease))), name_(std::move(name)) {}

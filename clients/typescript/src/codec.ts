@@ -1121,6 +1121,14 @@ function putAdmin(w: Writer, a: ast.AdminRequest): void {
       w.text(a.password);
       w.varint(fits(a.shards, 0xffff_ffff));
       return w.flag(a.ifNotExists);
+    case "shard":
+      w.u8(25);
+      w.text(a.name);
+      w.varint(fits(a.shards, 0xffff_ffff));
+      return w.list(a.tables, (w, [table, columns]) => {
+        w.text(table);
+        w.texts(columns);
+      });
   }
 }
 

@@ -1331,6 +1331,15 @@ void put_admin(Writer& w, const request::Admin& admin) {
             w.varint(a.shards);
             w.flag(a.if_not_exists);
         }
+        void operator()(const request::ShardDatabase& a) const {
+            w.text(a.name);
+            w.varint(a.shards);
+            w.varint(a.tables.size());
+            for (const auto& [table, columns] : a.tables) {
+                w.text(table);
+                w.texts(columns);
+            }
+        }
     };
     std::visit(Visitor{w}, admin.action);
 }

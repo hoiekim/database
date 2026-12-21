@@ -352,7 +352,13 @@ export type AdminRequest =
   | { kind: "attach"; name: string; force: boolean }
   | { kind: "detach"; name: string }
   /** A database of `shards` shards: a power of two from 1 to 1024. */
-  | { kind: "create_sharded"; name: string; password: string; shards: number; ifNotExists: boolean };
+  | { kind: "create_sharded"; name: string; password: string; shards: number; ifNotExists: boolean }
+  /**
+   * Database `name` made sharded where it is, of at least `shards`
+   * shards. Each table with the columns it is split by, none for a
+   * reference table, in the order given; none of a sharded database.
+   */
+  | { kind: "shard"; name: string; shards: number; tables: [string, string[]][] };
 
 /**
  * What a sharded database is asked. The protocol has more under this

@@ -158,6 +158,10 @@ const (
 	itemsTable = "05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00"
 )
 
+// docs/PROTOCOL.md's database shop made sharded where it is, of four
+// shards: accounts split by its column id, items a reference table.
+const shardedWhereItIs = "e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"
+
 func ordersAndItems() (TableDef, TableDef) {
 	orders := NewTable("orders").Column(NewColumn("customer", TypeInt)).Column(NewColumn("n", TypeInt)).PrimaryKey("customer", "n")
 	return orders, NewTable("items").Column(NewColumn("id", TypeInt)).PrimaryKey("id")
@@ -168,6 +172,9 @@ func TestTheRequestsOfVersion11AreTheDocumentsBytes(t *testing.T) {
 	sameBytes(t, "a sharded database", encoded(t, createShardedRequest("shop", "pw", 64, true)), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"))
 	sameBytes(t, "a table split by the first column of its key", encoded(t, shardCreateTableRequest(orders.spec, 1, false)), spaced("e8 07 17 02 "+ordersTable+" 01 00"))
 	sameBytes(t, "a reference table", encoded(t, shardCreateTableRequest(items.spec, 0, true)), spaced("e8 07 17 02 "+itemsTable+" 00 01"))
+	sameBytes(t, "a database made sharded where it is", encoded(t, shardDatabaseRequest("shop", 4, []ShardKey{{"accounts", []string{"id"}}, {"items", nil}})), spaced(shardedWhereItIs))
+	sameBytes(t, "a sharded database, its shards split", encoded(t, shardDatabaseRequest("shop", 8, nil)), spaced("e8 07 12 19 04 73 68 6f 70 08 00"))
+	sameBytes(t, "the most shards a request counts", encoded(t, shardDatabaseRequest("shop", 1<<32-1, nil)), spaced("e8 07 12 19 04 73 68 6f 70 ff ff ff ff 0f 00"))
 }
 
 func TestRightsAreNamedAsTheServerNamesThem(t *testing.T) {
@@ -873,7 +880,8 @@ func TestAClientCountsConflictsAsTheRustClientDoes(t *testing.T) {
 // What each method sends: a sharded database, made unless it exists
 // where the method says so; a table with as many columns of shard key as
 // it was given, and a reference table with none, neither of them made
-// unless it exists.
+// unless it exists; and a database made sharded where it is, with its
+// tables in the order given, or with none when it is sharded already.
 func TestAShardedDatabaseIsMadeAndItsTablesSayHowTheyAreSplit(t *testing.T) {
 	p := &played{answer: always(okAnswer)}
 	db := p.client(t)
@@ -885,14 +893,18 @@ func TestAShardedDatabaseIsMadeAndItsTablesSayHowTheyAreSplit(t *testing.T) {
 		db.CreateShardedTable(ctx, orders, "customer"),
 		db.CreateShardedTable(ctx, orders, "customer", "n"),
 		db.CreateReferenceTable(ctx, items),
+		db.Admin().ShardDatabase(ctx, "shop", 4, ShardKey{"accounts", []string{"id"}}, ShardKey{Table: "items"}),
+		db.Admin().ShardDatabase(ctx, "shop", 8),
 	} {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
 	sharded := "12 18 04 73 68 6f 70 02 70 77 40"
+	// Without the time limit the examples give.
+	whereItIs := strings.TrimPrefix(shardedWhereItIs, "e8 07 ")
 	var want []string
-	for _, request := range []string{sharded + " 00", sharded + " 01", "17 02 " + ordersTable + " 01 00", "17 02 " + ordersTable + " 02 00", "17 02 " + itemsTable + " 00 00"} {
+	for _, request := range []string{sharded + " 00", sharded + " 01", "17 02 " + ordersTable + " 01 00", "17 02 " + ordersTable + " 02 00", "17 02 " + itemsTable + " 00 00", whereItIs, "12 19 04 73 68 6f 70 08 00"} {
 		want = append(want, hex.EncodeToString(spaced(request)))
 	}
 	sameRequests(t, p, want...)

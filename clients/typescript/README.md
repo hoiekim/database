@@ -411,6 +411,20 @@ so, it runs `work` beside the other writers again for as long as it
 conflicts, up to 24 runs in all, and then rejects with the last
 `Conflict`.
 
+`shardDatabase(name, shards, tables)` makes a database sharded where it
+is, of at least `shards` shards, with nothing copied and writes refused
+only for moments (`docs/SCALING.md`, section 7). Of a database that is
+not sharded, `tables` names each of its tables with the columns it is
+split by, the first of its primary key, or none for a reference table;
+a table that may not be that is refused by name, and nothing is
+changed. Of a sharded database, `tables` is left out, and shards are
+split until there are `shards`:
+
+```ts
+await admin.admin.shardDatabase("shop", 4, [["accounts", ["id"]], ["items", []]]);   // accounts split by id, items a reference table
+await admin.admin.shardDatabase("shop", 8);                                         // sharded already: its shards split until there are 8
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:

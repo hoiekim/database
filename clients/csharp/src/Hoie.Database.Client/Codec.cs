@@ -1409,6 +1409,16 @@ internal static class Codec
                 w.Varint(c.Shards);
                 w.Flag(c.IfNotExists);
                 break;
+            case AdminRequest.Shard c:
+                w.U8(25);
+                w.Text(c.Name);
+                w.Varint(c.Shards);
+                w.List(c.Tables, static (w, keys) =>
+                {
+                    w.Text(keys.Table);
+                    w.Texts(keys.Columns);
+                });
+                break;
             default:
                 throw new ArgumentException($"{a} is not an administrative request the wire carries");
         }

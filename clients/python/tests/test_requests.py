@@ -38,8 +38,10 @@ from .test_serial import HELLO, answer, tag
 
 KEYED = bytes.fromhex("09 01 74 00 01 00 01 01 01 16 00 01 01 16 00 00 00 00 00 00 00 00 00 00 00 00 00")
 # Of "Requests of version 11, byte by byte": the request for the database
-# ``shop``, and the tables ``orders`` and ``items`` as a request holds them.
+# ``shop``, the one making it sharded where it is, and the tables
+# ``orders`` and ``items`` as a request holds them.
 SHOP = bytes.fromhex("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01")
+SHOP_SHARDED = bytes.fromhex("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00")
 ORDERS = bytes.fromhex("06 6f 72 64 65 72 73 02 08 63 75 73 74 6f 6d 65 72 02 00 00 00 01 6e 02 00 00 00 02 08 63 75 73 74 6f 6d 65 72 01 6e 00 00 00 00")
 ITEMS = bytes.fromhex("05 69 74 65 6d 73 01 02 69 64 02 00 00 00 01 02 69 64 00 00 00 00")
 
@@ -173,6 +175,10 @@ class Administration(unittest.TestCase):
         # "Requests of version 11, byte by byte".
         self.assertEqual(self.admin(codec.CREATE_SHARDED, "shop", "pw", 64, True), SHOP)
         self.assertEqual(self.admin(codec.CREATE_SHARDED, "a", "p", 1024, False), hexed("e8 07 12 18 01 61 01 70 80 08 00"))
+        self.assertEqual(self.admin(codec.SHARD_DATABASE, "shop", 4, (("accounts", ("id",)), ("items", ()))), SHOP_SHARDED)
+        # A sharded database names no tables.
+        self.assertEqual(self.admin(codec.SHARD_DATABASE, "shop", 8, ()), hexed("e8 07 12 19 04 73 68 6f 70 08 00"))
+        self.assertEqual(self.admin(codec.SHARD_DATABASE, "a", (1 << 32) - 1, ()), hexed("e8 07 12 19 01 61 ff ff ff ff 0f 00"))
 
 
 def orders() -> TableDef:
@@ -200,6 +206,13 @@ class Sharded(unittest.TestCase):
         self.db.admin.create_sharded_database_if_not_exists("shop", "pw", 64)
         self.db.admin.create_sharded_database("shop", "pw", 2)
         self.assertEqual(self.sent, [SHOP, hexed("e8 07 12 18 04 73 68 6f 70 02 70 77 02 00")])
+
+    def test_a_database_is_made_sharded_where_it_is(self) -> None:
+        self.db.admin.shard_database("shop", 4, [("accounts", ["id"]), ("items", [])])
+        self.db.admin.shard_database("shop", 4, {"accounts": ("id",), "items": ()})
+        # A sharded database names no tables: its shards are split.
+        self.db.admin.shard_database("shop", 8)
+        self.assertEqual(self.sent, [SHOP_SHARDED, SHOP_SHARDED, hexed("e8 07 12 19 04 73 68 6f 70 08 00")])
 
     def test_a_table_is_split_by_the_first_columns_of_its_primary_key(self) -> None:
         self.db.create_sharded_table(orders(), ["customer"])
@@ -343,9 +356,17 @@ class RefusedBeforeSending(unittest.TestCase):
         for wrong in (-1, 1 << 32):
             with self.assertRaises(ValueError):
                 client.admin.create_sharded_database("shop", "pw", wrong)
+            with self.assertRaises(ValueError):
+                client.admin.shard_database("shop", wrong)
         for wrong in ("2", 2.0, True):
             with self.assertRaises(TypeError):
                 client.admin.create_sharded_database_if_not_exists("shop", "pw", wrong)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                client.admin.shard_database("shop", wrong)  # type: ignore[arg-type]
+        # A string is not taken for a list of tables, or of columns.
+        for tables in ("accounts", [("accounts", "id")], {"accounts": "id"}, [(1, ["id"])]):
+            with self.assertRaises(TypeError):
+                client.admin.shard_database("shop", 4, tables)  # type: ignore[arg-type]
 
     def test_a_shard_key_is_the_first_columns_of_the_primary_key(self) -> None:
         sent: List[bytes] = []

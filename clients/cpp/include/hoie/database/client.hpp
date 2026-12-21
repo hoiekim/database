@@ -705,6 +705,15 @@ public:
     /// The same, unless a database of that name exists, which is left as
     /// it is.
     void create_sharded_database_if_not_exists(std::string_view name, std::string_view password, std::uint32_t shards);
+    /// Asks a server of a cluster to make database `name` sharded where it
+    /// is, of at least `shards` shards, with nothing copied and writes
+    /// refused only for moments. A database that is not sharded names each
+    /// of its tables in `tables` with the columns it is split by, the first
+    /// of its primary key, or none for a reference table; a table that may
+    /// not be what that makes it is refused by name, and nothing is
+    /// changed. Of a sharded database, `tables` is empty, and shards are
+    /// split until there are `shards`.
+    void shard_database(std::string_view name, std::uint32_t shards, const std::vector<std::pair<std::string, std::vector<std::string>>>& tables);
 
 private:
     codec::Response call(codec::request::Admin action);

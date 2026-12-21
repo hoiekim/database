@@ -445,6 +445,16 @@ db.createReferenceTable(items);                                   // copied whol
 - `createShardedDatabase` is asked of a server of the cluster, with the
   administrator's password. `createShardedDatabaseIfNotExists` leaves a
   database of that name as it is.
+- `shardDatabase(name, shards, tables)` makes a database sharded where
+  it is, of at least `shards` shards, with nothing copied and writes
+  refused only for moments (`docs/SCALING.md`, section 7). Of a database
+  that is not sharded, each `ShardKey` of `tables` names one of its
+  tables with the columns it is split by, the first of its primary key,
+  or none for a reference table: `List.of(new ShardKey("accounts",
+  List.of("id")), new ShardKey("items", List.of()))`. A table that may
+  not be that is refused by name, and nothing is changed. Of a sharded
+  database, `shardDatabase(name, shards)` splits shards until there are
+  `shards`.
 - `createShardedTable(table, keyColumns)` takes the table's shard key:
   the first column of its primary key, or the first several. Other
   columns, or none, throw `DbException` with `ErrorCode.INVALID_REQUEST`

@@ -639,6 +639,14 @@ namespace Hoie.Database.Client.Ast
 
         /// <summary>Makes a sharded database of <c>Shards</c> shards, a power of two from 1 to 1024.</summary>
         public sealed record CreateSharded(string Name, string Password, uint Shards, bool IfNotExists) : AdminRequest;
+
+        /// <summary>
+        /// Makes a database sharded where it is, of at least <c>Shards</c>
+        /// shards. <c>Tables</c> names each table of a database that is not
+        /// sharded with the columns it is split by, none for a reference
+        /// table; of a sharded database it is empty.
+        /// </summary>
+        public sealed record Shard(string Name, uint Shards, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Tables) : AdminRequest;
     }
 
     /// <summary>What a sharded database is asked.</summary>

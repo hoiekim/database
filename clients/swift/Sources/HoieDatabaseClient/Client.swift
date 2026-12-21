@@ -1322,6 +1322,18 @@ public struct Admin {
         try expectOk(call(.createSharded(name, password: password, shards: shards, ifNotExists: true)))
     }
 
+    /// Asks a server of a cluster to make database `name` sharded where it
+    /// is, of at least `shards` shards, with nothing copied and writes
+    /// refused only for moments. A database that is not sharded names
+    /// each of its tables in `tables` with the columns it is split by, the
+    /// first of its primary key, or none for a reference table; a table
+    /// that may not be what that makes it is refused by name, and nothing
+    /// is changed. Of a sharded database, `tables` is empty, and shards
+    /// are split until there are `shards`.
+    public func shardDatabase(_ name: String, shards: UInt32, tables: [(String, [String])]) throws {
+        try expectOk(call(.shard(name, shards: shards, tables: tables.map { ShardKeys(table: $0.0, columns: $0.1) })))
+    }
+
     /// Hands a dump of the named databases, or of all of them when none is
     /// named, to `sink` piece by piece. The dump is each database as of
     /// one moment, taken without stopping writers. Returns the bytes

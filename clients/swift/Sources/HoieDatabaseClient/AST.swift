@@ -643,6 +643,17 @@ enum AdminRequest: Equatable {
     case attach(String, force: Bool)
     case detach(String)
     case createSharded(String, password: String, shards: UInt32, ifNotExists: Bool)
+    /// Makes a database sharded where it is, of at least `shards` shards.
+    /// `tables` names each table of a database that is not sharded, empty
+    /// for one that is sharded already.
+    case shard(String, shards: UInt32, tables: [ShardKeys])
+}
+
+/// A table of a database made sharded where it is, with the columns it is
+/// split by: none for a reference table.
+struct ShardKeys: Equatable {
+    var table: String
+    var columns: [String]
 }
 
 /// What a sharded database is asked beside what any database is. Of the

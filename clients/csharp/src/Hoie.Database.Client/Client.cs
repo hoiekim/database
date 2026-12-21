@@ -1212,6 +1212,29 @@ public sealed class Admin
         Db.Ok(await CallAsync(new AdminRequest.CreateSharded(name, password, (uint)shards, ifNotExists), cancellationToken).ConfigureAwait(false));
     }
 
+    /// <summary>
+    /// Asks a server of a cluster to make database <paramref name="name"/>
+    /// sharded where it is, of at least <paramref name="shards"/> shards,
+    /// with nothing copied and writes refused only for moments. A database
+    /// that is not sharded names each of its tables in
+    /// <paramref name="tables"/> with the columns it is split by, the first
+    /// of its primary key, or none for a reference table; a table that may
+    /// not be what that makes it is refused by name, and nothing is changed.
+    /// Of a sharded database, <paramref name="tables"/> is empty, and shards
+    /// are split until there are <paramref name="shards"/>.
+    /// </summary>
+    public async Task ShardDatabaseAsync(string name, int shards, IEnumerable<(string Table, IEnumerable<string> Columns)> tables, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(tables);
+        if (shards < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(shards), $"{shards} is not a number of shards");
+        }
+        (string, IReadOnlyList<string>)[] keys = tables.Select(t => (t.Table, (IReadOnlyList<string>)t.Columns.ToArray())).ToArray();
+        Db.Ok(await CallAsync(new AdminRequest.Shard(name, (uint)shards, keys), cancellationToken).ConfigureAwait(false));
+    }
+
     /// <summary>Removes a database and its files.</summary>
     public async Task DropDatabaseAsync(string name, CancellationToken cancellationToken = default) =>
         Db.Ok(await CallAsync(new AdminRequest.DropDatabase(name, false), cancellationToken).ConfigureAwait(false));

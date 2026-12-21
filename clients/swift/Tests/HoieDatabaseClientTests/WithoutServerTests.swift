@@ -154,6 +154,14 @@ final class RequestBytesTests: XCTestCase {
         try same(.shard(.createTable(referenceItems().spec, key: 0, ifNotExists: true)), "e8 07 17 02 " + referenceItemsHex + " 00 01")
         // A number of shards past one byte is a varint, as every count is.
         try same(.admin(.createSharded("a", password: "", shards: 1024, ifNotExists: false)), "e8 07 12 18 01 61 00 80 08 00")
+        // Made sharded where it is: a table split by a column, and a
+        // reference table, split by none.
+        try same(
+            .admin(.shard("shop", shards: 4, tables: [ShardKeys(table: "accounts", columns: ["id"]), ShardKeys(table: "items", columns: [])])),
+            "e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"
+        )
+        // Sharded already: no tables.
+        try same(.admin(.shard("shop", shards: 8, tables: [])), "e8 07 12 19 04 73 68 6f 70 08 00")
     }
 }
 
@@ -1158,12 +1166,16 @@ final class ScriptedTests: XCTestCase {
         try db.createReferenceTable(referenceItems())
         try db.admin.createShardedDatabase("shop", password: "pw", shards: 64)
         try db.admin.createShardedDatabaseIfNotExists("shop", password: "pw", shards: 64)
+        try db.admin.shardDatabase("shop", shards: 4, tables: [("accounts", ["id"]), ("items", [])])
+        try db.admin.shardDatabase("shop", shards: 8, tables: [])
         XCTAssertEqual(transport.requests.map { hex($0) }, [
             spaced("e8 07 17 02 " + splitOrdersHex + " 01 00"),
             spaced("e8 07 17 02 " + splitOrdersHex + " 02 00"),
             spaced("e8 07 17 02 " + referenceItemsHex + " 00 00"),
             spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 00"),
             spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01"),
+            spaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"),
+            spaced("e8 07 12 19 04 73 68 6f 70 08 00"),
         ])
     }
 }

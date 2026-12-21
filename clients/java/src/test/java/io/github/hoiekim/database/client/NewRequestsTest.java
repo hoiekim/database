@@ -159,7 +159,21 @@ class NewRequestsTest {
                 encoded(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, ORDERS.spec(), 1L, false)));
         assertEquals("e807" + "17" + "02" + ITEMS_HEX + "00" + "01",
                 encoded(new Request(Codec.SHARD, Codec.SHARD_CREATE_TABLE, ITEMS.spec(), 0L, true)));
+        assertEquals("e807" + SHOP_SHARDED_HEX, encoded(new Request(Codec.ADMIN, Codec.SHARD_DATABASE, "shop", 4L,
+                List.of(new ShardKey("accounts", List.of("id")), new ShardKey("items", List.of())))));
+        // A sharded database names no tables.
+        assertEquals("e807" + "12" + "19" + "0473686f70" + "08" + "00",
+                encoded(new Request(Codec.ADMIN, Codec.SHARD_DATABASE, "shop", 8L, List.of())));
+        assertEquals("e807" + "12" + "19" + "0473686f70" + "ffffffff0f" + "00",
+                encoded(new Request(Codec.ADMIN, Codec.SHARD_DATABASE, "shop", 0xFFFF_FFFFL, List.of())));
     }
+
+    /**
+     * PROTOCOL.md's database {@code shop} made sharded where it is, of four shards:
+     * {@code accounts} split by {@code id}, {@code items} a reference table.
+     */
+    static final String SHOP_SHARDED_HEX = "12" + "19" + "0473686f70" + "04" + "02" + "086163636f756e7473" + "01" + "026964"
+            + "056974656d73" + "00";
 
     /** A payload after its {@code timeout_ms}: the request alone. */
     static String request(Sent sent) {
@@ -177,12 +191,16 @@ class NewRequestsTest {
             db.createShardedTable(ORDERS, List.of("customer"));
             db.createShardedTable(ORDERS, List.of("customer", "n"));
             db.createReferenceTable(ITEMS);
+            db.admin().shardDatabase("shop", 4, List.of(new ShardKey("accounts", List.of("id")), new ShardKey("items", List.of())));
+            db.admin().shardDatabase("shop", 8);
             assertEquals(List.of(
                     "12" + "18" + "0473686f70" + "027077" + "40" + "01",
                     "12" + "18" + "0473686f70" + "027077" + "8008" + "00",
                     "17" + "02" + ORDERS_HEX + "01" + "00",
                     "17" + "02" + ORDERS_HEX + "02" + "00",
-                    "17" + "02" + ITEMS_HEX + "00" + "00"), sent.stream().map(NewRequestsTest::request).toList());
+                    "17" + "02" + ITEMS_HEX + "00" + "00",
+                    SHOP_SHARDED_HEX,
+                    "12" + "19" + "0473686f70" + "08" + "00"), sent.stream().map(NewRequestsTest::request).toList());
         }
         // The error a shard answers is thrown with its code, and the connection is kept.
         try (Client db = scripted(new ArrayList<>(), request -> frames(error(ErrorCode.WRONG_SHARD)))) {
@@ -240,6 +258,11 @@ class NewRequestsTest {
                     keyless.message());
             // A count of shards that its field cannot hold is refused when the request is written.
             assertThrows(IllegalArgumentException.class, () -> db.admin().createShardedDatabase("shop", "pw", -1));
+            assertThrows(IllegalArgumentException.class, () -> db.admin().shardDatabase("shop", -1));
+            // A table and its columns are named.
+            assertThrows(NullPointerException.class, () -> new ShardKey(null, List.of()));
+            assertThrows(NullPointerException.class, () -> new ShardKey("items", null));
+            assertThrows(NullPointerException.class, () -> db.admin().shardDatabase("shop", 4, null));
             assertEquals(List.of(), sent, "nothing was sent");
             assertEquals(1, db.pool.idle().size(), "and the connection is kept");
         }

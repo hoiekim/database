@@ -966,6 +966,8 @@ CREATE_DATABASE, DROP_DATABASE, SET_PASSWORD, LIST_DATABASES, CHECKPOINT, CHECK,
 DUMP, RESTORE_BEGIN, RESTORE_CHUNK, RESTORE_END = 8, 9, 10, 11
 CREATE_ROLE, DROP_ROLE, SET_ROLE_PASSWORD, GRANT, REVOKE, LIST_ROLES = 12, 13, 14, 15, 16, 17
 BASE, ARCHIVE, RECOVER, HOLD, ATTACH, DETACH, CREATE_SHARDED = 18, 19, 20, 21, 22, 23, 24
+#: The admin request ``Shard``, named apart from the request ``SHARD``.
+SHARD_DATABASE = 25
 
 #: A recovery's moment: the end of the history, a time, or a position.
 MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
@@ -1088,6 +1090,16 @@ def _put_admin(w: Writer, sub: int, args: Sequence[Any]) -> None:
         w.text(password)
         w.varint(_fits(shards, 0xFFFF_FFFF))
         w.flag(if_not_exists)
+    elif sub == SHARD_DATABASE:
+        # ``tables`` is pairs of a table's name and the columns it is
+        # split by, none for a reference table, in the caller's order.
+        name, shards, tables = args
+        w.text(name)
+        w.varint(_fits(shards, 0xFFFF_FFFF))
+        w.varint(len(tables))
+        for table, columns in tables:
+            w.text(table)
+            w.texts(columns)
     else:
         raise ValueError(f"no admin request has the tag {sub}")
 

@@ -7,7 +7,7 @@ import enum
 import itertools
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Sequence, Tuple, TypeVar, Union, overload
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar, Union, overload
 
 from . import ast, codec
 from .builders import ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, _column, _index, _table
@@ -1153,6 +1153,23 @@ def _shards(shards: Any) -> int:
     return shards
 
 
+def _keys(tables: Any) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """The tables ``Admin.shard_database`` names, each with its columns,
+    from a dict or from (name, columns) pairs. A string, of tables or of
+    columns, is refused, as it would be taken for a list of its
+    characters."""
+    pairs = tables.items() if isinstance(tables, Mapping) else _list(tables, "tables, each (name, columns)")
+    keys = []
+    for table, columns in pairs:
+        if not isinstance(table, str):
+            raise TypeError(f"expected a table's name, got {table!r}")
+        names = _list(columns, f"column names of table {table!r}")
+        if not all(isinstance(column, str) for column in names):
+            raise TypeError(f"expected the column names of table {table!r}, got {names!r}")
+        keys.append((table, names))
+    return tuple(keys)
+
+
 class Admin:
     """Server-wide operations. See ``Client.admin``."""
 
@@ -1281,6 +1298,20 @@ class Admin:
 
     def create_sharded_database_if_not_exists(self, name: str, password: str, shards: int) -> None:
         _ok(self._call(codec.CREATE_SHARDED, name, password, _shards(shards), True))
+
+    def shard_database(self, name: str, shards: int, tables: Union[Mapping[str, Iterable[str]], Iterable[Tuple[str, Iterable[str]]]] = ()) -> None:
+        """Asks a server of a cluster to make database ``name`` sharded
+        where it is, of at least ``shards`` shards, with nothing copied
+        and writes refused only for moments (``docs/SCALING.md``, section
+        7). A database that is not sharded names each of its tables in
+        ``tables`` with the columns it is split by, the first of its
+        primary key, or none for a reference table: a dict, such as
+        ``{"accounts": ["id"], "items": []}``, or (name, columns) pairs,
+        sent in their order. A table that may not be what that makes it
+        is refused by name, and nothing is changed. Of a sharded
+        database, ``tables`` is empty, and shards are split until there
+        are ``shards``."""
+        _ok(self._call(codec.SHARD_DATABASE, name, _shards(shards), _keys(tables)))
 
     def dump(self, out: Sink, databases: Sequence[str] = ()) -> int:
         """Writes a dump of the named databases, or of all of them when

@@ -1003,6 +1003,27 @@ func (a *Admin) CreateShardedDatabaseIfNotExists(ctx context.Context, name, pass
 	return ok(a.client.call(ctx, createShardedRequest(name, password, shards, true)))
 }
 
+// ShardKey is a table of a database that Admin.ShardDatabase makes
+// sharded, with the columns it is split by: the first columns of its
+// primary key, in their order, or none for a reference table.
+type ShardKey struct {
+	Table   string
+	Columns []string
+}
+
+// ShardDatabase asks a server of a cluster to make database name sharded
+// where it is, of at least shards shards, with nothing copied and writes
+// refused only for moments (docs/SCALING.md, section 7). A database that
+// is not sharded names each of its tables in tables with the columns it
+// is split by, the first of its primary key, or none for a reference
+// table, sent in the order given; a table that may not be what that
+// makes it is refused by name, and nothing is changed. Of a sharded
+// database, tables is empty, and shards are split until there are
+// shards.
+func (a *Admin) ShardDatabase(ctx context.Context, name string, shards uint32, tables ...ShardKey) error {
+	return ok(a.client.call(ctx, shardDatabaseRequest(name, shards, tables)))
+}
+
 // DropDatabase removes a database and its files.
 func (a *Admin) DropDatabase(ctx context.Context, name string) error {
 	return ok(a.client.call(ctx, dropDatabaseRequest(name, false)))

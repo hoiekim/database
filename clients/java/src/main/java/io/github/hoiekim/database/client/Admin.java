@@ -53,6 +53,29 @@ public final class Admin {
                 (long) shards, ifNotExists));
     }
 
+    /**
+     * Asks a server of a cluster to make database {@code name} sharded where
+     * it is, of at least {@code shards} shards, with nothing copied and
+     * writes refused only for moments ({@code docs/SCALING.md}, section 7).
+     * A database that is not sharded names each of its tables in
+     * {@code tables} with the columns it is split by, the first of its
+     * primary key, or none for a reference table, sent in the list's order;
+     * a table that may not be what that makes it is refused by name, and
+     * nothing is changed. Of a sharded database, {@code tables} is empty,
+     * and shards are split until there are {@code shards}.
+     */
+    public void shardDatabase(String name, int shards, List<ShardKey> tables) {
+        Db.ok(call(Codec.SHARD_DATABASE, Objects.requireNonNull(name, "name"), (long) shards, List.copyOf(tables)));
+    }
+
+    /**
+     * Splits the shards of a sharded database until there are
+     * {@code shards}: {@link #shardDatabase(String, int, List)} with no tables.
+     */
+    public void shardDatabase(String name, int shards) {
+        shardDatabase(name, shards, List.of());
+    }
+
     /** Removes a database and its files. */
     public void dropDatabase(String name) {
         Db.ok(call(Codec.DROP_DATABASE, name, false));

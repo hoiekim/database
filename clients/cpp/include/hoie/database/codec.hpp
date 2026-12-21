@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -291,9 +292,20 @@ struct CreateSharded {
     std::uint32_t shards = 0;
     bool if_not_exists = false;
 };
+/// Makes a database sharded where it is: `Shard` of docs/PROTOCOL.md's
+/// administrative requests.
+struct ShardDatabase {
+    std::string name;
+    /// How many shards the database has at least once it is answered.
+    std::uint32_t shards = 0;
+    /// Each table of a database that is not sharded, in the order given,
+    /// with the columns it is split by; none for a reference table. Empty
+    /// for a database that is sharded already.
+    std::vector<std::pair<std::string, std::vector<std::string>>> tables;
+};
 struct Admin {
     std::variant<CreateDatabase, DropDatabase, SetPassword, ListDatabases, Checkpoint, Check, Stats, Dump, RestoreBegin, RestoreChunk, RestoreEnd,
-                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded>
+                 CreateRole, DropRole, SetRolePassword, Grant, Revoke, ListRoles, Base, Archive, Recover, Hold, Attach, Detach, CreateSharded, ShardDatabase>
         action;
 };
 /// What a sharded database is asked that another database is not. Of the

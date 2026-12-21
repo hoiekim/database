@@ -1233,6 +1233,21 @@ export class Admin {
   }
 
   /**
+   * Asks a server of a cluster to make database `name` sharded where it
+   * is, of at least `shards` shards, with nothing copied and writes
+   * refused only for moments (`docs/SCALING.md`, section 7). A database
+   * that is not sharded names each of its tables in `tables` with the
+   * columns it is split by, the first of its primary key, or none for a
+   * reference table: `[["accounts", ["id"]], ["items", []]]`, or a `Map`
+   * of the same. A table that may not be what that makes it is refused
+   * by name, and nothing is changed. Of a sharded database, `tables` is
+   * empty, and shards are split until there are `shards`.
+   */
+  async shardDatabase(name: string, shards: number, tables: Iterable<readonly [string, Iterable<string>]> = []): Promise<void> {
+    ok(await this.call({ kind: "shard", name, shards, tables: keys(tables) }));
+  }
+
+  /**
    * Hands a dump of the named databases, or of all of them when none is
    * named, to `write`, piece by piece. The dump is each database as of
    * one moment, taken without stopping writers. Returns the bytes written.
@@ -1303,6 +1318,26 @@ function names(databases: Iterable<string>): string[] {
   return Array.from(databases, (name) => {
     if (typeof name !== "string") throw new TypeError("a database's name is a string");
     return name;
+  });
+}
+
+/** The tables `Admin.shardDatabase` names, each with its columns. A string, of tables or of columns, would be taken letter by letter. */
+function keys(tables: Iterable<readonly [string, Iterable<string>]>): [string, string[]][] {
+  if (typeof tables === "string" || tables === null || typeof (tables as Iterable<unknown>)?.[Symbol.iterator] !== "function") {
+    throw new TypeError("expected a list of tables, each [name, columns]");
+  }
+  return Array.from(tables, ([table, columns]) => {
+    if (typeof table !== "string") throw new TypeError("a table's name is a string");
+    if (typeof columns === "string" || columns === null || typeof (columns as Iterable<unknown>)?.[Symbol.iterator] !== "function") {
+      throw new TypeError(`expected a list of column names for table ${JSON.stringify(table)}`);
+    }
+    return [
+      table,
+      Array.from(columns, (column) => {
+        if (typeof column !== "string") throw new TypeError("a column's name is a string");
+        return column;
+      }),
+    ];
   });
 }
 

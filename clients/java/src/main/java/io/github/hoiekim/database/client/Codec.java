@@ -116,6 +116,8 @@ final class Codec {
             CHECK = 6, STATS = 7, DUMP = 8, RESTORE_BEGIN = 9, RESTORE_CHUNK = 10, RESTORE_END = 11, CREATE_ROLE = 12,
             DROP_ROLE = 13, SET_ROLE_PASSWORD = 14, GRANT = 15, REVOKE = 16, LIST_ROLES = 17, BASE = 18, ARCHIVE = 19,
             RECOVER = 20, HOLD = 21, ATTACH = 22, DETACH = 23, CREATE_SHARDED = 24;
+    /** The admin request {@code Shard}, named apart from the request {@link #SHARD}. */
+    static final int SHARD_DATABASE = 25;
 
     /** Under {@link #SHARD}: a table of a sharded database, made with how it is split. */
     static final int SHARD_CREATE_TABLE = 2;
@@ -1399,6 +1401,17 @@ final class Codec {
                 w.text((String) args[2]);
                 w.varint((Long) args[3]);
                 w.flag((Boolean) args[4]);
+            }
+            case SHARD_DATABASE -> {
+                // The tables in the order the caller gave them.
+                w.text((String) args[1]);
+                w.varint((Long) args[2]);
+                List<ShardKey> tables = (List<ShardKey>) args[3];
+                w.varint(tables.size());
+                for (ShardKey t : tables) {
+                    w.text(t.table());
+                    w.texts(t.columns());
+                }
             }
             default -> throw new IllegalArgumentException("no admin request has the tag " + sub);
         }

@@ -411,6 +411,23 @@ gone over to running `work` as the only writer and is refused so, it
 runs it beside the other writers again, up to 24 runs in all, and then
 returns the last `CodeConflict`.
 
+`Admin().ShardDatabase(ctx, name, shards, tables...)` makes a database
+sharded where it is, of at least `shards` shards, with nothing copied
+and writes refused only for moments (`docs/SCALING.md`, section 7). Of
+a database that is not sharded, each `ShardKey` of `tables` names one
+of its tables with the columns it is split by, the first of its
+primary key, or none for a reference table; a table that may not be
+that is refused by name, and nothing is changed. Of a sharded
+database, `tables` is left out, and shards are split until there are
+`shards`:
+
+```go
+accounts := database.ShardKey{Table: "accounts", Columns: []string{"id"}} // split by its column id
+items := database.ShardKey{Table: "items"}                                 // a reference table
+err := admin.Admin().ShardDatabase(ctx, "shop", 4, accounts, items)
+err = admin.Admin().ShardDatabase(ctx, "shop", 8) // sharded already: its shards split until there are 8
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:

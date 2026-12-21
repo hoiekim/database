@@ -443,6 +443,18 @@ throws a `DbError` of code `InvalidRequest` before anything is sent.
 that is another shard's: only a client connected to a shard by the
 shard's own name (`shop--0`) can be told so.
 
+`admin.admin().shard_database(name, shards, tables)` makes a database
+sharded where it is, of at least `shards` shards, with nothing copied
+and writes refused only for moments. Of one that is not sharded,
+`tables` names each of its tables with the columns it is split by, the
+first of its primary key, or none for a reference table; of one that is
+sharded already, `tables` is empty, and its shards are split until there
+are `shards`:
+
+```cpp
+admin.admin().shard_database("shop", 4, {{"accounts", {"id"}}, {"items", {}}});
+```
+
 ## Roles
 
 A role of a database has a password of its own and rights on tables:

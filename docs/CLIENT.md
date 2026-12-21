@@ -1078,7 +1078,7 @@ A cluster can hold one database on several servers: a **sharded
 database**, whose tables are split into **shards** by a key
 (`SCALING.md`). To an application it is one database, at one URL, with
 the same requests; what differs is said here. The server is built with
-its `cluster` feature, and so is the Rust client for the three requests
+its `cluster` feature, and so is the Rust client for the four requests
 below; the other clients have them with no feature to turn on.
 
 ```rust
@@ -1086,6 +1086,11 @@ admin.admin().create_sharded_database("shop", "password", 16).await?;   // 16 sh
 let db = Client::connect_url("database://shop:password@router/shop").await?;
 db.create_sharded_table(orders, ["customer"]).await?;   // split by the first column of its primary key
 db.create_reference_table(items).await?;                // copied whole into every shard
+
+// Or a database that is not sharded, made sharded where it is, with no dump:
+// each of its tables split by the first columns of its primary key, or a
+// reference table; then its shards split until it has four.
+admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &[])]).await?;
 ```
 
 - **A table says how it is split when it is made.** Its **shard key**
@@ -1149,10 +1154,11 @@ a statement makes one round trip, as on any database. The TypeScript,
 Python, Go, Java, C#, Swift and C++ clients send every statement to
 the server they are connected to, which sends it on: one round trip
 more inside the cluster, and nothing else differs. Their names for the
-three requests: `createShardedDatabase`, `createShardedTable` and
-`createReferenceTable` in TypeScript, Java and Swift,
-`CreateShardedDatabase`, `CreateShardedTable` and `CreateReferenceTable`
-in Go (`...Async` in C#), and the Rust names in Python and C++.
+four requests: `createShardedDatabase`, `createShardedTable`,
+`createReferenceTable` and `shardDatabase` in TypeScript, Java and
+Swift, `CreateShardedDatabase`, `CreateShardedTable`,
+`CreateReferenceTable` and `ShardDatabase` in Go (`...Async` in C#),
+and the Rust names in Python and C++.
 
 ## Not here
 

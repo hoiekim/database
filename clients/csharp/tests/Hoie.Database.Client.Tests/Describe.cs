@@ -414,6 +414,7 @@ internal static class Describe
                 22 => new AdminRequest.Attach(r.Text(), r.Flag()),
                 23 => new AdminRequest.Detach(r.Text()),
                 24 => new AdminRequest.CreateSharded(r.Text(), r.Text(), checked((uint)r.Varint()), r.Flag()),
+                25 => new AdminRequest.Shard(r.Text(), checked((uint)r.Varint()), r.List(static r => (r.Text(), (IReadOnlyList<string>)r.Texts()))),
                 _ => throw new ProtocolException("unknown administrative request"),
             }),
             19 => new Ast.Request.Prepared(r.Varint(), r.Flag() ? GetRequest(r) : null, r.List(Codec.GetValue)),

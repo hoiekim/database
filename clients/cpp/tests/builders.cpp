@@ -470,6 +470,12 @@ Client noted(const std::shared_ptr<std::vector<std::string>>& sent, const std::s
 TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
     check::part("the database",
                 [] { CHECK_EQ(encoded(rq::Admin{rq::CreateSharded{"shop", "pw", 64, true}}), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 01")); });
+    check::part("a database made sharded where it is", [] {
+        CHECK_EQ(encoded(rq::Admin{rq::ShardDatabase{"shop", 4, {{"accounts", {"id"}}, {"items", {}}}}}),
+                 spaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"));
+    });
+    check::part("a sharded database split further",
+                [] { CHECK_EQ(encoded(rq::Admin{rq::ShardDatabase{"shop", 8, {}}}), spaced("e8 07 12 19 04 73 68 6f 70 08 00")); });
     check::part("a table split by a key", [] {
         CHECK_EQ(encoded(rq::Shard{{orders_by_customer().spec(), 1, false}}), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
     });
@@ -482,17 +488,21 @@ TEST(the_methods_for_a_sharded_database_send_what_the_protocol_writes) {
     Client db = noted(sent, opened);
     db.admin().create_sharded_database("shop", "pw", 64);
     db.admin().create_sharded_database_if_not_exists("shop", "pw", 1024);
+    db.admin().shard_database("shop", 4, {{"accounts", {"id"}}, {"items", {}}});
+    db.admin().shard_database("shop", 8, {});
     // The shard key is sent as how many of the primary key's first
     // columns it is.
     db.create_sharded_table(orders_by_customer(), {"customer"});
     db.create_sharded_table(orders_by_customer(), {"customer", "n"});
     db.create_reference_table(items());
-    CHECK_EQ(sent->size(), std::size_t{5});
+    CHECK_EQ(sent->size(), std::size_t{7});
     CHECK_EQ(sent->at(0), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 40 00"));
     CHECK_EQ(sent->at(1), spaced("e8 07 12 18 04 73 68 6f 70 02 70 77 80 08 01"));
-    CHECK_EQ(sent->at(2), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
-    CHECK_EQ(sent->at(3), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 02 00"));
-    CHECK_EQ(sent->at(4), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 00"));
+    CHECK_EQ(sent->at(2), spaced("e8 07 12 19 04 73 68 6f 70 04 02 08 61 63 63 6f 75 6e 74 73 01 02 69 64 05 69 74 65 6d 73 00"));
+    CHECK_EQ(sent->at(3), spaced("e8 07 12 19 04 73 68 6f 70 08 00"));
+    CHECK_EQ(sent->at(4), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
+    CHECK_EQ(sent->at(5), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 02 00"));
+    CHECK_EQ(sent->at(6), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 00"));
 }
 
 TEST(a_shard_key_that_is_not_the_first_columns_of_the_primary_key_is_refused_before_it_is_sent) {
