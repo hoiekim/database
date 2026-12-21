@@ -1083,7 +1083,10 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
     let catalog = shared.catalog();
     let administrator = admin(&router).await;
     // Four databases, all on the one server there is, and each written
-    // to all the while: a few hundred rows a second.
+    // to all the while at one pace, about 80 rows a second, wherever it
+    // is: a database a server has just taken up from a store answers
+    // slower for a while, and so would be asked less, and its server
+    // given more.
     let names = ["one", "two", "three", "four"];
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new(Mutex::new(Vec::new()));
@@ -1094,7 +1097,7 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
         db.create_table(events()).await?;
         let (stop, answered) = (stop.clone(), answered.clone());
         writing.push(tokio::spawn(async move {
-            let mut id = 0i64;
+            let (mut id, mut next) = (0i64, tokio::time::Instant::now());
             while !stop.load(Ordering::Relaxed) {
                 id += 1;
                 // Not answered, it may be there or not: its number is
@@ -1102,7 +1105,8 @@ async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<(
                 if db.insert(Insert::into("events").set("id", id)).await.is_ok() {
                     answered.lock().unwrap().push((name, id));
                 }
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                next += Duration::from_millis(12);
+                tokio::time::sleep_until(next).await;
             }
         }));
     }

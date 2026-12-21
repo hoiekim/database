@@ -2052,7 +2052,9 @@ up than that. Only the busiest gives, so two do not give to one server
 at once and take it past the average between them; and it gives
 nothing more until the server it gave to has said what it answers
 since (`waits`), so what it gives is never given back at the next
-look. Giving is letting go (`let_go_to`): the database's pages go to
+look. Nor does the server it gave to give it away for a minute
+(`Cluster::came`, `staying`): what the two say they answer lags, and
+the one given a database may read as the busier for a moment. Giving is letting go (`let_go_to`): the database's pages go to
 the archive first, while it answers; then it is held, what was written
 meanwhile goes too, and the record gives it to the other server in the
 same write that frees it. A client that greets this server for it in

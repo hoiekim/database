@@ -495,6 +495,11 @@ pub(crate) struct Cluster {
     arriving: Mutex<HashMap<String, usize>>,
     /// The use made of each database this server has.
     uses: Mutex<HashMap<String, Arc<Activity>>>,
+    /// The databases another server gave this one (`give`), and when it
+    /// took each up: none of them is given away again for `WAIT_MOST`,
+    /// so that what the servers say they answer, which lags, does not
+    /// have a database given back.
+    came: Mutex<HashMap<String, std::time::Instant>>,
     stopping: AtomicBool,
     /// Told when this server has one database more or fewer: what it
     /// says of itself in the catalog is then written again (`begin`).
@@ -627,6 +632,7 @@ impl Cluster {
             deposed: Mutex::default(),
             arriving: Mutex::default(),
             uses: Mutex::new(HashMap::new()),
+            came: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
             changed: Arc::new(tokio::sync::Notify::new()),
             orders: Arc::new(tokio::sync::Notify::new()),
@@ -956,6 +962,7 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             }
         };
         let loaded = Record { epoch: record.epoch + 1, loaded: true, history, followers, ..record.clone() };
+        let given = record.node == cluster.node && !record.loaded;
         if !cluster.catalog.swap(&name, record.epoch, &loaded).map_err(io_error)? {
             // Taken away meanwhile, which only force does: the copy made
             // here was written to by nobody, and read by nobody. Only
@@ -973,6 +980,9 @@ pub(crate) async fn attach(state: &Arc<State>, name: &str, greeting: bool, force
             }
             let _ = state.access.lock().unwrap().remove(&name);
             return Err(DbError::new(ErrorCode::Unavailable, format!("database {name:?} was given to another server meanwhile; reconnect")));
+        }
+        if given {
+            cluster.came.lock().unwrap().insert(name.clone(), std::time::Instant::now());
         }
         // What it was restored from is carried on under the new history.
         // Taken by force, the old one is another server's still, to be
@@ -1071,6 +1081,13 @@ pub(crate) fn to_say(rate: u64, said: u64) -> Option<u64> {
 /// not take a connection.
 const WAIT_MOST: Duration = Duration::from_secs(60);
 
+/// The databases of `mine` that may be given away: not an order, which
+/// is asked by its shards' servers and little, and not one this server
+/// was given within `WAIT_MOST` (`came`).
+fn staying(mine: Vec<(String, u64)>, came: &HashMap<String, std::time::Instant>) -> Vec<(String, u64)> {
+    mine.into_iter().filter(|(name, _)| !database_engine::engine::sharded_of(name).is_some_and(|database| *name == database_engine::engine::order_name(database)) && !came.get(name).is_some_and(|at| at.elapsed() < WAIT_MOST)).collect()
+}
+
 /// The server a database was last given to, what it had said it answers
 /// then, and when.
 #[derive(Clone)]
@@ -1164,8 +1181,13 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 continue;
             }
             // An order stays where it is: it is asked by its shards'
-            // servers, and little.
-            let movable: Vec<(String, u64)> = mine.into_iter().filter(|(name, _)| !database_engine::engine::sharded_of(name).is_some_and(|database| *name == database_engine::engine::order_name(database))).collect();
+            // servers, and little. So does a database given to this
+            // server a moment ago.
+            let movable = {
+                let mut came = cluster.came.lock().unwrap();
+                came.retain(|_, at| at.elapsed() < WAIT_MOST);
+                staying(mine, &came)
+            };
             let (catalog, me) = (cluster.catalog.clone(), cluster.node.clone());
             let Ok((waiting, chosen)) = blocking(move || {
                 let chosen = choose(&catalog, &me, rate, &movable, &mut given);
@@ -2268,6 +2290,18 @@ mod tests {
     // R-O27: a server that does not take a connection, as one that was
     // killed and is listed still, is passed over for the next that
     // answers fewest; and one that gave waits for its word.
+    #[test]
+    fn a_database_given_to_a_server_a_moment_ago_is_not_given_again() {
+        let mine = vec![("one".to_string(), 300), ("shop--order".to_string(), 50), ("two".to_string(), 200)];
+        let mut came = HashMap::new();
+        let all = [("one".to_string(), 300), ("two".to_string(), 200)];
+        assert_eq!(staying(mine.clone(), &came), all, "an order stays");
+        came.insert("one".to_string(), std::time::Instant::now());
+        assert_eq!(staying(mine.clone(), &came), [("two".to_string(), 200)]);
+        came.insert("one".to_string(), std::time::Instant::now().checked_sub(WAIT_MOST + Duration::from_secs(1)).expect("a clock that has run a minute"));
+        assert_eq!(staying(mine, &came), all, "and is given again a minute on");
+    }
+
     #[test]
     fn a_server_that_takes_no_connection_is_given_nothing() {
         let dir = place();
