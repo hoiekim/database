@@ -238,10 +238,10 @@ fn layers_are_put_together_as_they_pile_up() {
     let history = first.history_of("test").unwrap();
     let layers = archive_of(&vfs).list(&history).unwrap().layers;
     assert!(layers.len() < 24, "70 checkpoints left {} layers: {layers:?}", layers.len());
-    assert!(layers.iter().any(|(from, to)| to - from >= 15), "{layers:?}");
+    assert!(layers.iter().any(|(from, to, _)| to - from >= 15), "{layers:?}");
     // From the first of them on: a history with a base of its own
     // keeps none of its layers apart.
-    assert!(layers.first().is_some_and(|(from, to)| to - from >= 15), "{layers:?}");
+    assert!(layers.first().is_some_and(|(from, to, _)| to - from >= 15), "{layers:?}");
     let handed = first.detach_database(&db, false).unwrap();
     drop(db);
     let second = server(&vfs, "/b", 0);
@@ -301,7 +301,7 @@ fn a_history_carried_on_is_restored_to_its_first_moments_after_its_layers_are_pu
         }
         let listing = archive_of(&vfs).list(&carried).unwrap();
         assert!(listing.bases.is_empty(), "{listing:?}");
-        assert!(listing.layers.iter().any(|(from, to)| to - from >= 15) && listing.layers.len() < 24, "{:?}", listing.layers);
+        assert!(listing.layers.iter().any(|(from, to, _)| to - from >= 15) && listing.layers.len() < 24, "{:?}", listing.layers);
         for (n, (then, (generation, offset))) in early.iter().enumerate() {
             let name = format!("then{n}");
             second.recover_database(&carried, Moment::Position { generation: *generation, offset: *offset }, &name, false).unwrap_or_else(|e| panic!("with a copy of the log: {with_a_copy_of_the_log}: {e}"));
@@ -330,7 +330,7 @@ fn a_history_with_commits_after_its_pages_is_restored_whole() {
     add(&db, &mut model, &mut rng, 10);
     let archive = archive_of(&vfs);
     let listing = archive.list(&history).unwrap();
-    let newest = listing.layers.last().map_or(0, |(_, to)| *to).max(*listing.bases.last().unwrap());
+    let newest = listing.layers.last().map_or(0, |(_, to, _)| *to).max(*listing.bases.last().unwrap());
     // Whatever the archive holds, a history that is another's is taken
     // up only when its log ends with its pages.
     let second = server(&vfs, "/b", 0);
@@ -511,4 +511,150 @@ fn a_history_its_last_server_adds_to_meanwhile_is_taken_up_as_of_one_checkpoint(
         verify(&db, &model);
         db.check().unwrap();
     }
+}
+
+// R-O23: a server that gives the archive its pages keeps its log files
+// there packed, and one that does not keeps them as they were written.
+// Either way they are read as the log that was written.
+#[test]
+fn log_files_are_kept_packed_in_the_archive_of_a_server_that_keeps_its_pages_there() {
+    // How many bytes the archive's log files take, and the commits
+    // read from them.
+    let archived = |layers: bool| {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(29), Model::new());
+        let mut options = layered(0);
+        if !layers {
+            options.db.layers = None;
+        }
+        let engine = Engine::open_with(Arc::new(vfs.clone()), Path::new("/a"), options, None).expect("the engine starts");
+        let db = create(&engine);
+        for _ in 0..3 {
+            add(&db, &mut model, &mut rng, 300);
+            db.checkpoint().unwrap();
+        }
+        let history = histories(&vfs).pop().unwrap();
+        let (archive, uuid) = (archive_of(&vfs), parse_history(&history).unwrap().1);
+        let logs = archive.list(&history).unwrap().logs;
+        assert!(logs.len() >= 3, "{logs:?}");
+        let (mut bytes, mut commits) = (0, Vec::new());
+        for generation in logs {
+            let file = vfs.open(&Path::new(ARCHIVE).join(&history).join(format!("wal-{generation:010}")), false).unwrap();
+            let mut first = [0u8; 8];
+            file.read_at(&mut first, 0).unwrap();
+            assert_eq!(&first == b"dbpacked", layers, "log file {generation} begins with {first:?}");
+            bytes += file.len().unwrap();
+            let read = archive
+                .read_log(&history, &uuid, generation, &mut |commit| {
+                    commits.push((generation, commit.end, commit.changes.len()));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(read.sealed != 0, "log file {generation} is read to its seal");
+        }
+        (bytes, commits)
+    };
+    let (packed, plain) = (archived(true), archived(false));
+    assert!(plain.1.len() >= 90, "{} commits", plain.1.len());
+    assert_eq!(packed.1, plain.1);
+    assert!(packed.0 < plain.0 * 9 / 10, "{} bytes packed, of {}", packed.0, plain.0);
+}
+
+/// Writes again the rows of `model` that are the `part`th of `of`
+/// parts of them by their keys, in transactions of fifty.
+fn rewrite(db: &Arc<Database>, model: &mut Model, rng: &mut Rng, part: usize, of: usize) {
+    let ids: Vec<i64> = model.keys().copied().collect();
+    let part = &ids[ids.len() * (part % of) / of..ids.len() * (part % of + 1) / of];
+    for some in part.chunks(50) {
+        let mut txn = db.begin_write(WAIT, false).unwrap();
+        for id in some {
+            let item = random_item(rng, *id);
+            txn.delete(&Delete::from("items").key([*id]), None).unwrap();
+            txn.insert(&insert_of(*id, &item), None).unwrap();
+            model.insert(*id, item);
+        }
+        txn.commit().unwrap();
+    }
+}
+
+// R-O23: a database that is written over and over does not come to be
+// in the archive many times. Its layers are put together into one, each
+// page once, when they hold half as many pages again as it has and not
+// before, long before there are sixteen of them: at the same checkpoint
+// whether or not its server was stopped meanwhile.
+#[test]
+fn layers_that_hold_a_database_several_times_over_are_put_together_into_one() {
+    // How many checkpoints there were when the layers were put
+    // together, with the server stopped and started again before the
+    // checkpoint of that number, if one is given.
+    let together_at = |stopped_before: Option<usize>| {
+        let vfs = MemVfs::new();
+        let (mut rng, mut model) = (Rng::new(41), Model::new());
+        let mut first = server(&vfs, "/a", 0);
+        let mut db = create(&first);
+        add(&db, &mut model, &mut rng, 4_000);
+        db.checkpoint().unwrap();
+        let history = first.history_of("test").unwrap();
+        let archive = archive_of(&vfs);
+        let mut before = 0;
+        for checkpoint in 2..16 {
+            if stopped_before == Some(checkpoint) {
+                drop(db);
+                drop(first);
+                first = server(&vfs, "/a", 0);
+                db = first.database("test").unwrap();
+            }
+            // A quarter of it at a time.
+            rewrite(&db, &mut model, &mut rng, checkpoint, 4);
+            db.checkpoint().unwrap();
+            let layers = archive.list(&history).unwrap().layers;
+            let held: u64 = layers.iter().map(|(_, _, held)| *held).sum();
+            let pages = u64::from(Pages::open(&archive, &history, None).unwrap().unwrap().pages);
+            if layers.iter().any(|(from, to, _)| to > from) {
+                // One layer, of every checkpoint so far, with each
+                // page once: no more of them than the data file has.
+                assert_eq!(layers.len(), 1, "{layers:?}");
+                assert!(held <= pages, "{held} pages in the layer of a data file of {pages}");
+                // Not before they held the database once and more than
+                // a quarter over, to which this checkpoint added.
+                assert!(before >= 2_048 && before > pages * 5 / 4, "put together when they held {before} pages, of a data file of {pages}");
+                // And it is the database: taken up from it elsewhere.
+                rewrite(&db, &mut model, &mut rng, 0, 4);
+                let handed = first.detach_database(&db, false).unwrap();
+                drop(db);
+                let second = server(&vfs, "/b", 0);
+                assert!(second.take_up(&handed, "test").unwrap());
+                let taken = second.database("test").unwrap();
+                verify(&taken, &model);
+                taken.check().unwrap();
+                return checkpoint;
+            }
+            // Until then they hold less than half as much again as the
+            // data file.
+            assert!(held <= pages * 3 / 2, "{held} pages in layers, of a data file of {pages}, and not put together");
+            before = held;
+        }
+        panic!("fourteen checkpoints that wrote a quarter of the database each left all of them in the archive");
+    };
+    let at = together_at(None);
+    assert!(at > 2, "put together at the checkpoint numbered {at}");
+    // A small database's layers are left as they are, though it is
+    // written all over as often: what they hold twice is not worth
+    // the writing of it again.
+    let vfs = MemVfs::new();
+    let (mut rng, mut model) = (Rng::new(43), Model::new());
+    let small = server(&vfs, "/a", 0);
+    let db = create(&small);
+    add(&db, &mut model, &mut rng, 60);
+    for _ in 0..8 {
+        rewrite(&db, &mut model, &mut rng, 0, 1);
+        db.checkpoint().unwrap();
+    }
+    let history = small.history_of("test").unwrap();
+    let archive = archive_of(&vfs);
+    let (layers, pages) = (archive.list(&history).unwrap().layers, Pages::open(&archive, &history, None).unwrap().unwrap().pages);
+    assert!(layers.len() >= 8 && layers.iter().all(|(from, to, _)| from == to), "{layers:?}");
+    let held: u64 = layers.iter().map(|(_, _, held)| *held).sum();
+    assert!(held > u64::from(pages) * 3 / 2 && held < 2_048, "{held} pages in the layers of a data file of {pages}");
+    assert_eq!(together_at(Some(at)), at, "a server that was stopped before the checkpoint put them together at another");
 }

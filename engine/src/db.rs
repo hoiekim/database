@@ -1412,7 +1412,7 @@ impl Database {
                     // from its first layer.
                     #[cfg(feature = "cluster")]
                     if progress.base.is_none() && listing.from.is_some() {
-                        progress.base_time = listing.layers.first().and_then(|(from, to)| archive.layer(history, *from, *to).ok()).map_or_else(|| self.moment.load(Ordering::Relaxed), |layer| layer.time);
+                        progress.base_time = listing.layers.first().and_then(|first| archive.layer(history, *first).ok()).map_or_else(|| self.moment.load(Ordering::Relaxed), |layer| layer.time);
                     }
                     progress.chain = listing.next().map_or(Chain::Broken, |next| Chain::Next(progress.known.take().map_or(next, |known| known.min(next))));
                 }
@@ -1568,7 +1568,7 @@ impl Database {
                 progress.layers_written += 1;
                 // Put together as they pile up. What cannot be now is
                 // at the next checkpoint: the layers read as they are.
-                let _ = archive.merge_layers(history, &|| self.may_tidy());
+                let _ = archive.merge_layers(history, meta.next_page, &|| self.may_tidy());
             }
         }
         if !keep.is_zero() && refused.is_none() && progress.chain == Chain::Next(generation) {

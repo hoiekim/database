@@ -27,6 +27,8 @@ pub mod keys;
 pub mod layer;
 mod near;
 pub mod pack;
+#[cfg(feature = "cluster")]
+mod packed;
 pub mod page;
 pub mod plan;
 pub mod row;

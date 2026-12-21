@@ -668,6 +668,14 @@ volume is only there to be read fast.
 - **`database stats`** says of each such database how many of its
   pages are on the server, how many were read from the archive and how
   many were let go, since it was opened.
+- **What the archive takes.** A layer's pages are packed, and a
+  database's layers are written again as one, each page once, when
+  they hold more than one and a half times its pages. Its log files
+  are packed too. So the archive holds a database's pages one and a
+  half times over at the most, at about 0.6 of their bytes, and its
+  log at about three quarters (`PERFORMANCE.md`, "A sharded database
+  on three servers", has a run). The data file on a server's volume
+  is not packed.
 
 A database that was restored from the archive whole (`database
 recover`, `attach --force`, or a history whose server died with
@@ -1502,10 +1510,14 @@ costs availability and not commits.
                           server has, and `state`: whose log it is and what it has promised
 ```
 
-In a cluster a history also holds `layer-<n>-<m>` files, the pages
-that the checkpoints before log files `n` to `m` wrote, and may hold a
-file `from-<n>-<history>`, which says that it carries on that history's
-pages from its log file `n` ("A database larger than its server"). A
+In a cluster a history also holds `layer-<n>-<m>-<pages>` files, the
+pages that the checkpoints before log files `n` to `m` wrote and how
+many they are, and may hold a file `from-<n>-<history>`, which says
+that it carries on that history's pages from its log file `n` ("A
+database larger than its server"). The pages in a layer are packed,
+and so are the log files beside them: such an archive is read by a
+build with `cluster`, and its `wal-<n>` files are not the bytes of the
+log files they were copied from. A
 data file may then be shorter on disk than `ls -l` says: the pages that
 are not on this server are holes in it (`du` shows what it takes). It
 is not a database without its `.pages` file and the archive, so in a

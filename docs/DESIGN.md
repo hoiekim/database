@@ -637,7 +637,7 @@ table as it stood at commits made before the kill. `faults.rs` itself
 runs a second time with an archive on the failing disk
 (`faults_archived.rs`).
 
-### Pages in the archive (`layer.rs`, `cached.rs`)
+### Pages in the archive (`layer.rs`, `cached.rs`, `packed.rs`)
 
 Only in a build with `cluster`, and only for an engine told to
 (`Options::layers`, which a server of a cluster sets). The archive of
@@ -651,14 +651,59 @@ also given the pages themselves.
 data file passes through `Cached`, which stands between the store and
 the file and notes the number of each page written. When a checkpoint
 has handed its log files to the archive, the pages noted since the
-last layer are written there as one file: their numbers, ascending and
-under a checksum, then the pages. A base and the layers after it are
-every page as of each of those checkpoints, and a page is read from
-the newest layer that holds it, or from the base (`Pages`). Sixteen
-layers of a kind in a row are written again as one and removed, so a
-history holds a few dozen however long it runs, and whoever opens it
-reads that many indexes: four bytes for each page changed since the
-base, and no page.
+last layer are written there as one file: the pages, then their
+numbers, ascending and under a checksum. A base and the layers after
+it are every page as of each of those checkpoints, and a page is read
+from the newest layer that holds it, or from the base (`Pages`).
+Sixteen layers of a kind in a row are written again as one and
+removed, so a history holds a few dozen however long it runs, and
+whoever opens it reads that many indexes: six bytes for each page
+changed since the base, and no page.
+
+**A layer's pages are packed, each by itself**, by the packing a large
+value gets (`pack.rs`): one page is then read without the others. A
+page is about two thirds full and what fills it repeats, so packed it
+takes 0.6 of its bytes, measured on the pages of the TPC-C run in
+`PERFORMANCE.md` ("A sharded database on three servers"), at 630 MB a
+second to pack and 1,100 to unpack on that machine. A page that
+packing does not save a sixteenth of is kept as it is. So a layer is
+its pages, each as long as it packed to; then their numbers and how
+many bytes each takes; and a checksum of those and of the layer's
+head. They follow the pages because a page's length is known once it
+is packed, and a layer is written from its first byte to its last, as
+an object store takes it. Whoever opens a layer reads its head and its
+end, and adds lengths up to find a page. A packed page that does not
+unpack is said to be damaged where it is read: what comes of it would
+not be a page for the page's own checksum to speak of. The data file
+on the server's disk is not packed: its pages are written where they
+lie, each at the place its number gives.
+
+**Layers that hold the database half over again are put together into
+one.** A layer of sixteen checkpoints holds a page once for the
+sixteen, but a page that every checkpoint writes is in every such
+layer, and under TPC-C a shard came to be in the archive nearly twice.
+A layer's name says how many pages it holds, so a checkpoint knows from
+the names it lists anyway how many the history's layers hold between
+them, a page counted once for each layer that has it; nothing is read
+for it, and nothing is kept from one checkpoint to the next. Once that
+is more than one and a half times the pages the data file has, and 16
+MiB of pages, all are written again as one, each page as the newest
+layer that has it keeps it, with nothing unpacked. The archive's pages
+then take one and a half times the database at most. What that costs
+is writing: each page a checkpoint gives the archive is copied there
+twice more, at the worst, where every page is written equally often.
+
+**The log files of such an archive are packed as well** (`packed.rs`),
+in blocks of 64 KiB, each by itself, with what says where the blocks
+are at the file's end, as in a layer. With the pages in layers the log
+is the larger part of what the archive holds, and it is read only to
+restore a database or to carry a history on; packed it takes three
+quarters of its bytes. Whoever reads a log file from the archive is
+given it as the file it was copied from (`packed::unpacked`), so what
+replays one or copies it back reads as before. Only an engine told to
+keep its pages in layers writes its log files so: its archive is one
+that a build without `cluster` cannot use anyway. Any build with
+`cluster` reads both, and tells them apart by their first eight bytes.
 
 **A page noted as changed is one until a layer that holds it is in
 the archive whole.** A page written while a layer is being copied is
@@ -730,7 +775,7 @@ the history never had. And the first layer is not put together with
 those after it (`Archive::merge_layers`): over the old history's
 pages it is the database as the new history began, which a restore to
 any moment of it starts from and then applies its log to. Put together
-with fifteen more, it would be the database sixteen checkpoints on.
+with those after it, it would be the database as of the last of them.
 
 **What carries a history on reads the files it found.** The old
 history's pages are read as of one checkpoint, fixed when the new one

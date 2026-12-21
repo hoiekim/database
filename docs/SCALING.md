@@ -332,10 +332,11 @@ knows which pages changed, and writes them to the data file at the
 checkpoint, or earlier when there are too many (`DESIGN.md`,
 "Checkpoints and recovery"). In a cluster, each checkpoint also writes
 the pages that changed since the one before to the archive, as one
-object: the pages, each with its number, and an index of which pages
-the object holds. A base followed by its layers, in order, is every page of
-the shard as of each checkpoint. A page is read from the newest layer
-that holds it, or else from the base.
+object: the pages, each packed by itself (section 6), and after them
+an index of which pages the object holds and where each lies. A base
+followed by its layers, in order, is every page of the shard as of
+each checkpoint. A page is read from the newest layer that holds it,
+or else from the base.
 
 **A shard's data file becomes a cache.** A shard taken up on a server
 starts with no pages. A page is read from the object store the first
@@ -350,7 +351,7 @@ bounded by the object store, and a server's disk by its budget.
 let go ends with a checkpoint whose layer is written. A server that
 takes it up reads the layers' indexes and nothing else before the
 first request: within 500 ms whatever the shard's size (G1). What it
-reads is four bytes for each page changed since the newest base, so
+reads is six bytes for each page changed since the newest base, so
 the bound is on that and not on the shard: a history that has gone
 long without a base, on a shard most of which has changed, takes
 longer, and the remedy is the base.
@@ -361,7 +362,15 @@ shard up reads every index. So sixteen layers of a kind in a row are
 written again as one, which holds each page once, and removed: a
 history then holds a few dozen however long it runs, and each page is
 written to the archive a few times over, not once for every sixteen
-checkpoints. A base is still made by the server that has the shard,
+checkpoints. That bounds how many layers there are, and not what they
+hold: a page that every checkpoint writes is in every layer of
+sixteen, and under TPC-C a shard's layers came to hold it nearly
+twice. So once a shard's layers hold more than one and a half times
+the pages it has, they are all written again as one, each page once.
+Each layer's name says how many pages it holds, so nothing is read to
+know. The pages then take at most one and a half times the shard in
+the store, for at most two more copies of each page a checkpoint
+writes. A base is still made by the server that has the shard,
 from its own file, when the newest is as old as the archive keeps
 (`DATABASE_ARCHIVE_DAYS`); making one from the last base and the
 layers after it, in the store and away from any server, as first
@@ -935,11 +944,24 @@ key ranges uses every core of one database as well as data split into
   sleeping tenants does not wake 10,000 shards.
 - **One moment for the whole query** when asked, through the order
   (section 5). Without it, each shard is read at its newest commit.
-- **Compressed pages** in layers and in the local cache. The study
-  measured 8 KiB pages compressed by zstd to about 376 MB from 848 MB,
-  a ratio of about 2.3. That is what brings disk per row near the
-  comparators' (G5). A compression library is a dependency, and would
-  be in a cluster build only ("Open questions").
+- **Packed pages and a packed log in the archive.** A layer's pages
+  are packed, each by itself, by the packing the engine has for large
+  values (`pack.rs`), and so are the archive's log files, in blocks of
+  64 KiB. On TPC-C's pages that is a ratio of 1.7, packed at 630 MB a
+  second, and on its log of 1.35, at 230. With a shard's layers
+  written again as one once they hold it half over again (section 3),
+  it brings the disk of three servers under CockroachDB's (G5;
+  `PERFORMANCE.md`, "A sharded database on three servers"). As first
+  written this was zstd,
+  in layers and in the local cache, on the study's figure of 848 MB
+  compressed to 376 MB, a ratio of 2.3. A general compressor does do
+  better on these pages (zlib's deflate about 2.0 on the same ones),
+  but it is a dependency in every cluster build, and the goal is met
+  without one. And the local cache is not packed: a data file is pages
+  at the places their numbers give, written in place, and packed pages
+  of different lengths would need a map from page to place and the
+  room management that goes with one, which is another storage layout
+  ("Open questions").
 
 ### 7. Placement and growth
 
@@ -1048,7 +1070,7 @@ The names here are to be settled in each phase.
 | Code, binary, idle memory | nothing (G9) | the cluster build's; measured in each phase | the same |
 | A commit on one shard | nothing | one round trip to a follower (section 4) | the same |
 | A transaction across shards | | | the order's commit, two round trips to each shard, each shard's vote written to a majority, and the outcome's record on each; each shard runs its part once, and holds the rows it touches, not its turn, until the outcome (section 5) |
-| Disk | nothing | pages once in the object store, a cache on the server, the log on three servers until its layer is written | the same |
+| Disk | nothing | pages in the object store, packed, at most one and a half times over; a cache on the server; the log on three servers until its layer is written, and packed in the archive | the same |
 | A server lost | | writes again elsewhere within 10 s | the same; shards with an entry in flight with it wait as long |
 
 ## How it is measured
@@ -1094,7 +1116,7 @@ without those after it.
 | 2 | **Transactions** (section 5): optimistic transactions across shards, and reads at one moment | TPC-C runs and its consistency conditions hold; G3 measured at one copy |
 | 3 | **Pages in the object store** (section 3): layers, the data file as a cache, cheap moves and reading shards that sleep | G1 met |
 | 4 | **Copies** (section 4): the replicated log and failover | G4 met; G3 and G5 measured at three copies |
-| 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, compressed pages | G6 met; G5's disk |
+| 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, packed pages and log | G6 met; G5's disk |
 | 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8's cost of a read on one shard in every client |
 
 **Phase 0, as built.** `bench --tpcc` runs TPC-C at its standard mix
@@ -1160,8 +1182,13 @@ million rows at 18.6 to 21.0M rows a second on one core and 68 to 79M
 on four, where the executor reads 0.7 to 0.8M, and its sixth at 20.0
 to 22.4M and 77 to 81M against 2.4 to 2.5M (`PERFORMANCE.md`, "A query
 that reads a whole table"). That is G6's figure for a core, at its
-edge, on each core of one server. Not built: shards skipped, shards
-read where they sleep, compressed pages. Not shown: the total over
+edge, on each core of one server. And what the archive holds is
+packed, a layer's pages and the log files, with a shard's layers put
+together when they hold it half over again (R-O23): three servers
+under TPC-C then hold 0.94 of CockroachDB's bytes for the same
+warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
+database on three servers"), which is G5's disk. Not built: shards
+skipped, shards read where they sleep. Not shown: the total over
 servers, TPC-H's other queries, and any of them against DuckDB.
 
 What the first figures say for the phases after:
@@ -1182,8 +1209,8 @@ What the first figures say for the phases after:
   where G3 asks for 2 on three servers; with memory a 22nd of its at
   most and a 119th idle, and a binary a 109th, where G5 asks for a
   quarter, a tenth and a tenth. CockroachDB's rows take 0.37 of the
-  disk, 0.77 with its log: G5's disk is not met, and waits for
-  compressed pages (phase 5).
+  disk, 0.77 with its log, one node each: G5's disk was not met then,
+  and is on three servers since phase 5 packed what the archive holds.
 - **Against Postgres** it does 0.65 of the New-Orders, because the
   write turn is held four fifths of the time and half of that runs
   forks again: a fork is taken as it stands only if nothing at all was
@@ -1202,7 +1229,7 @@ one, "a majority" in section 5 is the shard's own disk, and a server
 that dies while an entry is in flight with it holds the rows that
 entry's other shards set aside until it is back, as it holds its own
 databases. Phase 5's scans touch only the engine and can be built
-beside the others; its compressed pages need phase 3.
+beside the others; its packed pages need phase 3.
 
 ## What changes in the other documents
 
@@ -1294,8 +1321,11 @@ What they say now stays true until the phase that changes it:
   since: open.
 - **The default for a query across shards outside a transaction:** each
   shard at its newest commit, or one moment through the order.
-- **Compression:** which algorithm, and whether a library is worth its
-  place in a cluster build against code of this project's own.
+- **Compression:** the engine's own packing meets G5 for the archive's
+  pages and log (section 6). Open: whether a general compressor's 2.0
+  on the same pages, against 1.7, is worth a library in a cluster
+  build; and pages packed on a server's own disk, which needs a data
+  file that is not pages at their places.
 - **A row format for scans**: columns stored apart, for data no longer
   written, against the measured gap to Parquet (848 MB against 146 MB
   with zstd).

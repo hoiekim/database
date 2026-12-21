@@ -2703,7 +2703,7 @@ archive the pages the load wrote last.
 From the kept file the cost is three records written to the catalog,
 a rename and the opening of the file. From the archive it is those,
 and the reading of what says which of the archive's files hold which
-pages: four bytes for each page written since the database's last
+pages: six bytes for each page written since the database's last
 base, and no page (`DESIGN.md`, "Pages in the archive"). Neither grows
 with the database, where G1 of `SCALING.md` asks for half a second
 whatever the size. Before the archive held pages, a database was
@@ -3086,9 +3086,11 @@ every core, at 2,077 New-Orders a minute for each it keeps busy: 8.7
 times fewer than this server, where the design asks for at least 2 on
 three servers (G3). Its memory, idle and at its most, is 119 and 22
 times this server's, and its binary 109 times, where the design asks
-for 10, 4 and 10 (G5). Its disk is the one figure it wins: 0.37 of
-this server's for its rows, and 0.77 with its log, where the design
-asks for no more than its (G5); compressed pages are phase 5.
+for 10, 4 and 10 (G5). Its disk is the one figure it wins here: 0.37
+of this server's for its rows, and 0.77 with its log. The design asks
+for no more than its on three servers (G5), where what the archive
+holds is packed: there the cluster holds 0.94 of its bytes ("A sharded
+database on three servers").
 
 **YCSB**, 100,000 records of ten fields of 100 bytes, 100,000 requests
 a workload from 16 connections, records chosen by YCSB's Zipfian
@@ -3261,13 +3263,15 @@ after every run.
 | Stock-Level | 3.2 ms, 7.4 ms | 3.8 ms, 8.8 ms | 17.4 ms, 207.9 ms | |
 | Memory of a server when idle | 2.5 MB | 2.6 MB | 352.2 MB | 1/135 |
 | Most memory a server held | 98.1 MB | 98.8 MB | 1,766.6 MB | 1/18 |
-| Binary | 4,910,056 B | the same | 355,408,456 B, and libraries | 1/72 |
+| Binary | 5,134,304 B | the same | 355,408,456 B, and libraries | 1/69 |
 
 G3 asks for twice CockroachDB's New-Orders a minute for each busy
 core, on the same machines and number of servers: here it is 15 times,
 with the log on three servers, and 11 times in all. G5 asks for a
 quarter of its memory under load, a tenth idle and a tenth of its
-binary: an 18th, a 135th and a 72nd. The other comparator G3 names,
+binary: an 18th, a 135th and a 69th (the binary as it is built now,
+with `cluster`; the runs were made with one of 4,910,056 B). The
+other comparator G3 names,
 TiDB, was not run: the benchmark has no client for MySQL's protocol.
 
 **What three copies cost.** Kept on three servers, the log costs a
@@ -3279,23 +3283,47 @@ figure with one copy is what it was before pages and copies were
 built: 65,287 New-Orders a minute then, in a run of 15 seconds, and
 65,122 now.
 
-**On disk**, after the load and one run with the log on three servers:
+**On disk**, after the load and one run with the log on three
+servers. This cluster's figures are of three runs made after the
+others, on the same machine, with what the archive holds packed
+(`DESIGN.md`, "Pages in the archive"): the run in the middle by what
+it holds in all, and the least and the most of the three in brackets.
+CockroachDB's are of its run above.
 
 | | this cluster | CockroachDB, three nodes |
 |---|---:|---:|
-| Data files on the servers | 740.0 MB, once | 847.7 MB, three copies, besides 3,072 MB of ballast |
-| Log files on the servers | 87.2 MB, the followers' copies among them | 1,018.4 MB |
-| The archive the servers share | 1,994.4 MB | |
-| All of it | 2,821.6 MB | 1,866.1 MB |
+| Data files on the servers | 730.6 MB, once | 847.7 MB, three copies, besides 3,072 MB of ballast |
+| Log files on the servers | 89.9 MB, the followers' copies among them | 1,018.4 MB |
+| The archive the servers share | 932.7 MB | |
+| All of it | **1,753.2 MB** (1,718.4–1,773.7) | 1,866.1 MB |
 
-The servers' own disks hold 0.44 of what CockroachDB's hold. The
+In all this cluster holds 0.94 of CockroachDB's bytes for the same
+four warehouses (0.92 to 0.95), where G5 asks for no more than its.
+The servers' own disks hold 0.44 of what CockroachDB's hold, and the
 archive, which is where the pages and the log of every checkpoint go
-and what a database is restored from to any moment, takes more than
-twice that again, so in all this cluster holds 1.5 times
-CockroachDB's bytes for the same four warehouses, where G5 asks for no
-more than its. CockroachDB compresses its rows; pages here are not
-compressed yet (`SCALING.md`, section 6), and every checkpoint's
-changed pages are kept in the archive until a base stands in for them.
+and what a database is restored from to any moment, about as much
+again. CockroachDB compresses its rows on its nodes; here the data
+file on a server is not packed, and what the archive holds is.
+
+Before that the archive took twice as much. The build without it, in
+three runs taken in turn with these: 761.9 MB of data files, 90.3 MB
+of log files and 1,813.5 MB in the archive, 2,665.7 MB in all
+(2,623.0–2,689.3), which is 1.43 times CockroachDB's. Three things
+took it down. A layer's pages are packed, each by itself, to 0.6 of
+their bytes. A shard's layers are written again as one, each page
+once, when they hold more than one and a half times its pages: before,
+they came to hold a shard nearly twice. And the archive's log files
+are packed, to three quarters. What the archive holds still moves
+from run to run, 820.6 to 939.0 MB in these three, with where each
+shard's layers are when the run ends: once its pages, just after they
+are put together, or up to one and a half times. With every shard at
+the most of that, all of it would be level with CockroachDB's.
+
+It is paid for in the servers' CPU, which packs: 2.58 cores kept busy
+against 2.55. And it gave more back in what is not written to the
+disk the commits sync to: 56,901 New-Orders a minute (56,856–57,880)
+against 52,881 (52,645–53,128) for the build without it, in the same
+six runs, and 94 to 97 MB of memory at the most against 91 to 95.
 
 **When a server is killed.** `what_a_takeover_costs` in
 `server/tests/cluster.rs`: three servers, a database of two shards

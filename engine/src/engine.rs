@@ -427,7 +427,11 @@ impl Engine {
             // start: the log is kept in the data directory until it is.
             let within = options.archive_vfs.clone().unwrap_or_else(|| vfs.clone());
             let _ = within.create_dir_all(archive);
-            options.db.archive = Some(Arc::new(Archive::new(within, archive)));
+            let archive = Archive::new(within, archive);
+            // One that is given the pages as well keeps its log packed.
+            #[cfg(feature = "cluster")]
+            let archive = archive.packing(options.db.layers.is_some());
+            options.db.archive = Some(Arc::new(archive));
         }
         let paused = options.merging_paused;
         let inner = Arc::new(Inner {
@@ -1211,7 +1215,7 @@ impl Engine {
             // from wherever they are.
             #[cfg(feature = "cluster")]
             None if listing.from.is_some() && !listing.layers.is_empty() => {
-                let first = listing.layers.iter().map(|(_, to)| *to).min().expect("it has a layer");
+                let first = listing.layers.iter().map(|(_, to, _)| *to).min().expect("it has a layer");
                 let pages = crate::layer::Pages::open(archive, history, Some(first))?.ok_or_else(|| refused("the archive holds no pages of it".to_string()))?;
                 let before = match to {
                     Moment::End => true,
