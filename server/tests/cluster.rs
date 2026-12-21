@@ -2750,7 +2750,13 @@ fn accounts() -> TableDef {
 // on neither, whatever else is in flight on them.
 #[tokio::test(flavor = "multi_thread")]
 async fn money_moved_between_shards_by_many_at_once_is_neither_lost_nor_made() -> DbResult<()> {
-    let shared = Shared::new();
+    // Not a test of a transaction that another server finishes, which
+    // the tests with `SETTLE_AFTER` are: on a machine that runs this
+    // file's tests all at once, a transfer can take longer than the ten
+    // seconds after which another server finishes it, and its client is
+    // then told that its outcome is not known.
+    let mut shared = Shared::new();
+    shared.settle_after = Duration::from_secs(60);
     let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
     let router = shared.router().await;
     admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
