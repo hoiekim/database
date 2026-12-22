@@ -1468,7 +1468,7 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
     // Again if another noted the same database meanwhile, with what it
     // read before this one's change: the record ends as the database is.
     for _ in 0..64 {
-        if noted(state, name)? {
+        if noted(state, name, true)? {
             // A database was made, or what the cluster knows of one
             // changed: what that ran is run again at the next.
             crate::memory::settle_again();
@@ -1479,8 +1479,10 @@ pub(crate) fn note(state: &Arc<State>, name: &str) -> DbResult<()> {
 }
 
 /// One try of `note`: false if the record was replaced by another
-/// between its being read and its being written.
-fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
+/// between its being read and its being written. With `remove_here` false,
+/// also where the record is another server's or nobody's: the copy here
+/// is left for the caller, who reads the record again.
+fn noted(state: &Arc<State>, name: &str, remove_here: bool) -> DbResult<bool> {
     let Some(cluster) = &state.cluster else { return Ok(true) };
     let Ok(db) = state.engine.database(name) else { return Ok(true) };
     let history = state.engine.history_of(name).unwrap_or_default();
@@ -1508,12 +1510,18 @@ fn noted(state: &Arc<State>, name: &str) -> DbResult<bool> {
     let written = match now {
         Some(now) if !now.dropped && now.node == cluster.node => now.history == history && now.note == note && now.roles == roles && now.loaded || cluster.catalog.swap(name, now.epoch, &mine).map_err(io_error)?,
         Some(now) if !now.dropped => {
+            if !remove_here {
+                return Ok(false);
+            }
             remove(Some(&now));
             return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}, {}: the one made here was removed", if now.node.is_empty() { "in its archive".to_string() } else { format!("at {}", now.node) })));
         }
         other => {
             let after = other.map_or(0, |dropped| dropped.epoch);
             if !cluster.catalog.swap(name, after, &mine).map_err(io_error)? {
+                if !remove_here {
+                    return Ok(false);
+                }
                 remove(cluster.catalog.read(name).ok().flatten().as_ref());
                 return Err(DbError::new(ErrorCode::AlreadyExists, format!("the cluster already has a database {name:?}: the one made here was removed")));
             }
@@ -1760,24 +1768,42 @@ pub(crate) fn begin(state: &Arc<State>) -> DbResult<()> {
             }
             continue;
         }
-        let stale = match cluster.catalog.read(&name).map_err(io_error)? {
-            Some(now) => now.node != cluster.node,
-            None => false,
-        };
-        if stale {
+        // Read again until what is done with the file is what the record
+        // says when it is done: another server may finish a split or take
+        // a shard over meanwhile.
+        let mut done = false;
+        for _ in 0..64 {
             let history = state.engine.history_of(&name).unwrap_or_default();
-            // Whoever has the database now may be reading what the
-            // archive held of this history: nothing of it is removed.
-            if let Ok(db) = state.engine.database(&name) {
-                db.tidy_archive_if(Arc::new(|| false));
+            let now = cluster.catalog.read(&name).map_err(io_error)?;
+            // Given to this one to be taken up from a history that is not
+            // the file's, from which nothing was answered: a split's half,
+            // given here while this server had the shard it was split from.
+            let given_here = now.as_ref().is_some_and(|now| now.node == cluster.node && !now.loaded && !now.history.is_empty() && now.history != history);
+            // Or another server's, or nobody's.
+            let stale = given_here || now.as_ref().is_some_and(|now| now.node != cluster.node);
+            if stale {
+                // Whoever has the database now may be reading what the
+                // archive held of this history: nothing of it is removed.
+                if let Ok(db) = state.engine.database(&name) {
+                    db.tidy_archive_if(Arc::new(|| false));
+                }
+                let whose = if given_here { "given to this server to be taken up from a history that is not the copy's (as a split's half is, under the name of the shard this one was splitting when it stopped)" } else { "on another server, given to it while this one was away or there before this one joined" };
+                match let_go(state, &name, false, true) {
+                    Ok(()) => eprintln!("database: cluster: the cluster has, or had, a database {name:?} {whose}, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
+                    Err(e) => return Err(DbError::new(e.code, format!("the cluster has, or had, a database {name:?} {whose}, and the copy here could not be handed to the archive: {}", e.message))),
+                }
+                done = true;
+                break;
             }
-            match let_go(state, &name, false, true) {
-                Ok(()) => eprintln!("database: cluster: the cluster has, or had, a database {name:?} on another server, given to it while this one was away or there before this one joined, and the copy here is not served: it is in the archive as {history}, with every commit this server made (`database recover {history} --as <name>`)"),
-                Err(e) => return Err(DbError::new(e.code, format!("the cluster has, or had, a database {name:?} on another server, and the copy here could not be handed to the archive: {}", e.message))),
+            if noted(state, &name, false)? {
+                done = true;
+                break;
             }
         }
+        if !done {
+            return Err(DbError::new(ErrorCode::Unavailable, format!("the cluster's record of {name:?} changes faster than it can be brought up to date")));
+        }
     }
-    note_local(state)?;
     let rate = || Some(cluster.rate.load(Ordering::Relaxed)).filter(|_| !cluster.balance.is_zero());
     cluster.catalog.register(&cluster.node, cluster.uses.lock().unwrap().len(), rate()).map_err(io_error)?;
     // From here on, how many it has is said again whenever that changes,
@@ -2059,6 +2085,33 @@ mod tests {
         let own: Vec<String> = archive.histories().unwrap().into_iter().filter(|history| *history != asleep.history).collect();
         assert_eq!(own.len(), 1, "{own:?}");
         assert!(archive.ended(&own[0]).unwrap().is_some(), "the history of a copy nobody has was left as one that goes on");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R-O29. A server starts with a file of a database that the record
+    // gives it to take up from another history, from which nothing was
+    // answered: so is a split's half given to it while it was away, under
+    // the name of the shard it was splitting when it stopped. The file is
+    // not that database: it is handed to the archive, and the record is
+    // left as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_is_not_what_the_record_gives_this_server_is_not_served() {
+        let dir = place();
+        let state = State::open(config(&dir, "a:1")).await.unwrap();
+        let cluster = state.cluster.as_ref().unwrap();
+        assert!(claim(&state, "shop").unwrap());
+        state.engine.create_database("shop").unwrap();
+        state.access.lock().unwrap().set("shop", "a-password").unwrap();
+        note_local(&state).unwrap();
+        let file = cluster.catalog.read("shop").unwrap().unwrap();
+        let given = Record { epoch: file.epoch + 1, loaded: false, history: "shop.00000000000000000000000000000000".into(), ..file.clone() };
+        assert!(cluster.catalog.swap("shop", file.epoch, &given).unwrap());
+        let starting = state.clone();
+        crate::spawn_blocking(move || begin(&starting)).await.unwrap().unwrap();
+        assert!(state.engine.database("shop").is_err(), "the file is served as what the record gives this server");
+        let now = cluster.catalog.read("shop").unwrap().unwrap();
+        assert!(now.history == given.history && now.node == "a:1" && !now.loaded, "{now:?}");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

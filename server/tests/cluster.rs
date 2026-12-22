@@ -676,10 +676,18 @@ impl Process {
         Process::up(Process { child }, port).await
     }
 
-    async fn up(process: Process, port: u16) -> Process {
+    async fn up(mut process: Process, port: u16) -> Process {
         for _ in 0..400 {
             if Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{port}?connect_timeout=1")).await.is_ok() {
                 return process;
+            }
+            // Ended: what it said is why.
+            if let Ok(Some(status)) = process.child.try_wait() {
+                let mut said = String::new();
+                if let Some(mut stderr) = process.child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut said);
+                }
+                panic!("the server did not come up: it ended ({status}), saying: {said}");
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -2133,7 +2141,7 @@ async fn sharded_with_a_kill(after: Duration) -> DbResult<()> {
     tokio::time::sleep(after).await;
     servers[victim].take().unwrap().kill();
     let first = asking.await.unwrap();
-    eprintln!("{after:?}: asked first: {first:?}, then the database is {:?}", catalog.read("shop").unwrap().unwrap().shards);
+    eprintln!("{after:?}: asked first: {first:?}, then the database is {:?}; servers {ports:?}, {victim} killed", catalog.read("shop").unwrap().unwrap().shards);
     servers[victim] = Some(Process::start(&shared, dirs[victim].path(), ports[victim]).await);
     // Asked again until it is done: once, or for what was left.
     let began = std::time::Instant::now();

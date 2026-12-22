@@ -2031,7 +2031,17 @@ becomes the first of a cluster. One the record gives to another server
 was taken by force while this one was away: its copy holds commits the
 other line does not, so it is neither served nor thrown away. It is
 handed to the archive as its own history and its files removed. Both
-lines then exist, and which to keep is a person's decision.
+lines then exist, and which to keep is a person's decision. So is one
+the record gives to this server to be taken up from another history,
+from which nothing was answered yet: the file of a shard it was
+splitting when it stopped, whose name the record gives to a half. The
+file holds the other half's keys as well, and served as the half it
+would take writes of them from a server that sends by the map before
+the split. Each record is read again until what is done with the
+file is what the record says then, since another server may finish a
+split or take a shard over meanwhile: a record that comes to give the
+database to another server while the file is noted is a copy to hand
+to the archive, not an error that stops the start.
 
 **Scaling is stopping and starting servers.** A server that stops
 lets go of everything, so no database is tied to a server that is
