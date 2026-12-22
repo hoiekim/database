@@ -1023,3 +1023,55 @@ fn what_a_scan_costs() {
         println!("| {name} | {} | {} | {} |", rates[0], rates[1], rates[2]);
     }
 }
+
+/// Not a check that runs by itself: TPC-H's first and sixth queries
+/// answered here, by the scan and by the executor, set beside DuckDB's
+/// answers over the same rows (G6 of `docs/SCALING.md`). Writes the
+/// table as CSV and the answers as lines of text to `TPCH_DIR`, which
+/// `bench/tpch_duckdb.py` reads into DuckDB, asks the same two queries
+/// in SQL, and compares with:
+///
+/// `TPCH_DIR=/tmp/tpch cargo test --release -p hoie-database-engine --features cluster --test scan tpch_answers_for_duckdb -- --ignored`
+/// `python3 bench/tpch_duckdb.py /tmp/tpch`
+#[test]
+#[ignore = "writes files for a comparison with DuckDB, run by hand"]
+fn tpch_answers_for_duckdb() {
+    let _alone = alone();
+    let dir = std::path::PathBuf::from(std::env::var("TPCH_DIR").expect("TPCH_DIR: where to write the table and the answers"));
+    let rows: i64 = std::env::var("SCAN_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(600_000);
+    let engine = try_open_with(&MemVfs::new(), hoie_database_engine::engine::EngineOptions { cache_bytes: 1 << 30, ..Default::default() }).unwrap();
+    let db = engine.create_database("h").unwrap();
+    lineitem(&db, rows);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A value as DuckDB reads it from CSV: dates as days since 1970,
+    // which the script turns back into dates.
+    let text = |value: &Value| match value {
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Date(d) => d.to_string(),
+        Value::Text(t) => t.to_string(),
+        Value::Null => String::new(),
+        other => panic!("no CSV for {other:?}"),
+    };
+    let all = db.begin_read().query(&Query::table("lineitem").whole(), None).unwrap();
+    let mut csv = all.columns.join(",") + "\n";
+    for row in &all.rows {
+        csv += &row.iter().map(text).collect::<Vec<_>>().join(",");
+        csv.push('\n');
+    }
+    std::fs::write(dir.join("lineitem.csv"), csv).unwrap();
+    for (name, q) in [("q1", pricing_summary()), ("q6", forecast_revenue())] {
+        for plan in [true, false] {
+            let mut txn = db.begin_read();
+            txn.plan = plan;
+            let answer = txn.query(&q, None).unwrap();
+            let mut out = answer.columns.join("\t") + "\n";
+            for row in &answer.rows {
+                out += &row.iter().map(text).collect::<Vec<_>>().join("\t");
+                out.push('\n');
+            }
+            std::fs::write(dir.join(format!("{name}-{}.tsv", if plan { "scan" } else { "executor" })), out).unwrap();
+        }
+    }
+    println!("{rows} rows and the answers of Q1 and Q6 written to {}", dir.display());
+}
