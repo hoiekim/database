@@ -1119,18 +1119,41 @@ pub(crate) fn waits(given: &Option<Given>, rates: &[(String, u64)]) -> bool {
     given.as_ref().is_some_and(|given| given.at.elapsed() < WAIT_MOST && rates.iter().any(|(node, rate)| *node == given.to && *rate == given.said))
 }
 
+/// What each server this one gave databases to within `WAIT_MOST`
+/// had said it answers before the first of them, how many requests a
+/// second it gave it, and when it last gave.
+pub(crate) type Gave = HashMap<String, (u64, u64, std::time::Instant)>;
+
+/// `rates` with each server this one gave databases to (`gave`) as busy
+/// as it was before them and they together, at the least: what it says
+/// it answers is over the moments before it said so, and one that has
+/// just taken a database up, from a store above all, has answered little
+/// of it yet. Without this, it says so, is given more, and then has more
+/// than the other had.
+pub(crate) fn with_given(rates: &mut [(String, u64)], gave: &Gave) {
+    for (node, rate) in rates.iter_mut() {
+        if let Some((before, given, at)) = gave.get(node) {
+            if at.elapsed() < WAIT_MOST {
+                *rate = (*rate).max(before + given);
+            }
+        }
+    }
+}
+
 /// What a server that answers `rate` requests a second, of which
 /// `mine` are each of its databases', gives now, and to which server,
 /// as the catalog has the others: nothing while it waits for the last
 /// it gave to (`waits`), which it stops waiting for once that one has
-/// said. A server that does not take a connection is passed over: one
-/// that was killed is listed still.
-fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>) -> Option<(String, Vec<String>, u64)> {
+/// said; and the servers it gave to as busy as what it gave them made
+/// them (`with_given`). A server that does not take a connection is
+/// passed over: one that was killed is listed still.
+fn choose(catalog: &Catalog, me: &str, rate: u64, mine: &[(String, u64)], given: &mut Option<Given>, gave: &Gave) -> Option<(String, Vec<String>, u64)> {
     let mut rates = catalog.rates().ok()?;
     if waits(given, &rates) {
         return None;
     }
     *given = None;
+    with_given(&mut rates, gave);
     // This server as it is now, whatever it last said.
     rates.iter_mut().find(|(node, _)| node == me)?.1 = rate;
     for _ in 0..3 {
@@ -1172,6 +1195,7 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
         // until it has said what it answers since, or it was given
         // more than it should have.
         let mut given: Option<Given> = None;
+        let mut gave: Gave = HashMap::new();
         loop {
             tokio::time::sleep(every).await;
             let Some(state) = state.upgrade() else { return };
@@ -1203,9 +1227,11 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 came.retain(|_, at| at.elapsed() < WAIT_MOST);
                 staying(mine, &came)
             };
-            let (catalog, me) = (cluster.catalog.clone(), cluster.node.clone());
+            gave.retain(|_, (_, _, at)| at.elapsed() < WAIT_MOST);
+            let asked: HashMap<String, u64> = movable.iter().cloned().collect();
+            let (catalog, me, counted) = (cluster.catalog.clone(), cluster.node.clone(), gave.clone());
             let Ok((waiting, chosen)) = blocking(move || {
-                let chosen = choose(&catalog, &me, rate, &movable, &mut given);
+                let chosen = choose(&catalog, &me, rate, &movable, &mut given, &counted);
                 (given, chosen)
             })
             .await
@@ -1219,7 +1245,11 @@ fn balancing(state: &Arc<State>) -> tokio::task::JoinHandle<()> {
                 match give(&state, &name, &to).await {
                     Ok(()) => {
                         eprintln!("database: cluster: {name:?} is given to {to}, which has less to do");
-                        given = Some(Given { to: to.clone(), said, at: std::time::Instant::now() });
+                        let at = std::time::Instant::now();
+                        given = Some(Given { to: to.clone(), said, at });
+                        let counted = gave.entry(to.clone()).or_insert((said, 0, at));
+                        counted.1 += asked.get(&name).copied().unwrap_or(0);
+                        counted.2 = at;
                     }
                     // In the middle of a transaction, or gone meanwhile:
                     // it stays, and is looked at again.
@@ -2302,6 +2332,33 @@ mod tests {
         assert!(waits(&nearly.map(|at| Given { at, ..given.clone().unwrap() }), &rates(&[("x", 900), ("y", 40)])));
     }
 
+    // R-O27: a server that gave databases counts what they were asked as
+    // the other's for a minute, whatever that says it answers meanwhile:
+    // one that has just taken them up says less than it will. So it does
+    // not give more than it should have.
+    #[test]
+    fn what_a_server_gave_is_counted_as_the_other_s_while_it_says_less() {
+        let of = |list: &[(&str, u64)]| list.iter().map(|(name, rate)| (name.to_string(), *rate)).collect::<Vec<_>>();
+        let mine = of(&[("a", 200), ("b", 200)]);
+        // Given two of four at 200 a second, it says 100: counted 400,
+        // and the two are even.
+        let gave: Gave = HashMap::from([("y".to_string(), (0, 400, std::time::Instant::now()))]);
+        let mut rates = of(&[("x", 400), ("y", 100)]);
+        assert!(to_give("x", &rates, &mine).is_some(), "as it says, it would be given another");
+        with_given(&mut rates, &gave);
+        assert_eq!(rates, of(&[("x", 400), ("y", 400)]));
+        assert_eq!(to_give("x", &rates, &mine), None);
+        // What it says once it says more is what it is.
+        let mut rates = of(&[("x", 400), ("y", 500)]);
+        with_given(&mut rates, &gave);
+        assert_eq!(rates, of(&[("x", 400), ("y", 500)]));
+        // A minute on, what it says is all there is.
+        let long = std::time::Instant::now().checked_sub(WAIT_MOST + Duration::from_millis(10)).unwrap();
+        let mut rates = of(&[("x", 400), ("y", 100)]);
+        with_given(&mut rates, &HashMap::from([("y".to_string(), (0, 400, long))]));
+        assert_eq!(rates, of(&[("x", 400), ("y", 100)]));
+    }
+
     // R-O27: a server that does not take a connection, as one that was
     // killed and is listed still, is passed over for the next that
     // answers fewest; and one that gave waits for its word.
@@ -2328,20 +2385,20 @@ mod tests {
         catalog.register(&alive, 0, Some(10)).unwrap();
         let mine = [("a".to_string(), 300), ("b".to_string(), 300)];
         let mut given = None;
-        let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given).unwrap();
+        let (to, names, said) = choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).unwrap();
         // Worked out again without it: half of what is between the two.
         assert_eq!((to.as_str(), names, said), (alive.as_str(), vec!["a".to_string(), "b".to_string()], 10));
         // Waited for, until it says; and then given more, if that is
         // still due.
         given = Some(Given { to: alive.clone(), said: 10, at: std::time::Instant::now() });
-        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given), None);
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()), None);
         assert!(given.is_some());
         catalog.register(&alive, 1, Some(20)).unwrap();
-        assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given).is_some());
+        assert!(choose(&catalog, "me:1", 1_000, &mine, &mut given, &Gave::new()).is_some());
         assert!(given.is_none());
         // None that answers: nothing given.
         drop(listening);
-        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut None), None);
+        assert_eq!(choose(&catalog, "me:1", 1_000, &mine, &mut None, &Gave::new()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

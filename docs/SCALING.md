@@ -1003,7 +1003,10 @@ other no further up than that. Only the busiest gives, so two servers
 do not give to one at once and take it past the average between them;
 and it gives nothing more until the server it gave to has said what it
 answers since, nor does that server give it away for a minute, so
-nothing is given back and forth. A server asked
+nothing is given back and forth. For that minute it counts the other
+as asked at least what it was before and what it gave it: one that has
+just taken a database up from a store has answered little of it yet,
+and says so. A server asked
 under two hundred requests a second gives nothing and reads nothing of
 the others for this. As first written a shard was to go to the server
 with the most room for its measured load: with requests the only
