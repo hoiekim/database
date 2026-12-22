@@ -1294,9 +1294,17 @@ packed, a layer's pages and the log files, with a shard's layers put
 together when they hold it half over again (R-O23): three servers
 under TPC-C then hold 0.94 of CockroachDB's bytes for the same
 warehouses, where they held 1.43 times (`PERFORMANCE.md`, "A sharded
-database on three servers"), which is G5's disk. Not built: shards
-skipped, shards read where they sleep. Not shown: the total over
-servers, TPC-H's other queries, and any of them against DuckDB.
+database on three servers"), which is G5's disk. Shards are skipped
+by the shard key (section 6), not by each column's bounds. TPC-H's
+first and sixth queries are answered as DuckDB answers them; the other
+twenty join tables the benchmark does not make, and are not compared.
+The total over servers, as far as one machine of four cores shows it,
+four servers each held to a core of its own (`PERFORMANCE.md`, "A query
+over the servers of a sharded database"): 39.7 to 47.7M rows a second
+on the first query, 0.72 to 1.06 of four times one such server, 0.86 in
+the middle of five runs, where G6 asks 0.8; but 9.9 to 11.9M for each
+core, about half of G6's 20M, the engine's own scan reading 15.6M on a
+core that day. Not built: shards read where they sleep.
 
 **Phase 6, as built so far.** Section 7's placement by load: servers
 say how many requests a second they answer, and the busiest gives the

@@ -3536,9 +3536,17 @@ be one run is added row by row by the scan too, and the two are then
 the same to the last bit: `DESIGN.md`, "Counting and grouping a whole
 table".)
 
-What this has not shown is the rest of G6: the total over the servers
-of a sharded database, and TPC-H's other queries against DuckDB's
-answers.
+**Against DuckDB.** `tpch_answers_for_duckdb` (`engine/tests/scan.rs`,
+run by hand) writes the same table as CSV, with both queries' answers
+by the scan and by the executor beside it, and `bench/tpch_duckdb.py`
+reads the table into DuckDB and asks it TPC-H's own SQL of the two. At
+600,000 rows and at 6,000,000, with DuckDB 2.0.1, all four answers are
+DuckDB's: the same groups and counts, and every sum and average within
+a part in a billion, which is what adding the same floats in another
+order changes. With one figure changed by a part in a million the
+script names it and fails. TPC-H's other twenty queries join tables
+this benchmark does not make, and are not compared. The total over
+servers is the next section's.
 
 Where a row's 50 ns go, by the count of instructions it takes (560
 for a row of the first query: 55 to find the rows in their leaf, 380
@@ -3573,6 +3581,58 @@ nothing for 200 ms. Then, the same way, three runs each, back to back:
 code and 0.55 to 0.58 MB its own memory. Its own memory is still more
 than `main`'s, by its threads' stacks: its requests go deeper, and a
 stack keeps the pages a deep call touched.
+
+### A query over the servers of a sharded database
+
+G6 asks that a query's rows a second grow at 0.8 of linear with the
+servers that hold the database. One machine of four cores can add
+servers only as far as it has cores, and only by giving each its own:
+`what_an_analysis_over_servers_costs` (`server/tests/cluster.rs`, which
+says how to run it) writes the table above, six million rows, into a
+sharded database of four shards, shard n on server n of as many as
+there are, on one server, two and four, each a process held to a core
+of its own (`taskset`) with room for all its pages; and on one server
+with every core. Both queries are asked of the database, which asks
+each shard for its groups and what each aggregate came to there; the
+best of five after one that reads the pages in. Every server, the
+router and the client share the machine. On this day its own scan of
+the table on one thread read Q1 at 15.6M rows a second and Q6 at 18.5M,
+and on four 52.3M and 62.0M, where the table above has 18.6 to 21.0,
+20.0 to 22.4, 68 to 79 and 77 to 81: the host was not the same. Five
+runs:
+
+| | Q1, in all | for each server | of linear | Q6, in all | for each server | of linear |
+|---|---:|---:|---:|---:|---:|---:|
+| One server, a core | 9.3 to 16.7M | | | 12.0 to 17.9M | | |
+| Two, a core each | 19.1 to 32.7M | 9.5 to 16.4M | 0.86 to 1.02 | 23.0 to 34.1M | 11.5 to 17.0M | 0.79 to 1.05 |
+| Four, a core each | 39.7 to 47.7M | 9.9 to 11.9M | 0.72 to 1.06 | 44.7 to 51.5M | 11.2 to 12.9M | 0.69 to 1.07 |
+| One server, every core | 42.5 to 49.6M | | | 48.6 to 58.4M | | |
+
+"Of linear" is a run's total over its count of one server's figure
+in the same run; for four servers the middle of the five is 0.86 for
+both queries. One server's figure moved by almost twice between runs,
+and so does every ratio to it. Against four times the engine's own
+scan on one thread that day, four servers read Q1 at 0.64 to 0.76 of
+it.
+
+So, as far as one machine says: four servers of a core each answer
+both queries at 40 to 52M rows a second, about what one server reads
+with the same four cores, and their total grows with them at 0.72 to
+1.06 of linear, 0.86 in the middle, where G6 asks 0.8. That is not G6's
+own measure: servers of their own have memory and a bus each, which
+these share, and nothing here says how it goes past four. And for a
+core it is 9.9 to 11.9M rows a second, about half the 20M G6 asks and
+two thirds of what the engine's scan reads on one core the same day.
+Where that third goes was not measured: each shard is asked an average
+as a sum and a count, so for more sums than the query has; a server's
+shards are read side by side on its one core; and each run is a
+request through the database to the shards.
+
+The answers are one answer over one server, two, four and every core,
+but for the rounding of their sums: each shard's tree
+is shaped by the order its rows were written in, eight inserts at a
+time, and so is the order its runs are added in. From one run to the
+next on the same rows, they are the same to the last bit.
 
 ## One user's account list
 

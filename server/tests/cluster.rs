@@ -617,7 +617,25 @@ struct Process {
 
 impl Process {
     async fn start(shared: &Shared, dir: &Path, port: u16) -> Process {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_database"));
+        Process::serving(shared, dir, port, Command::new(env!("CARGO_BIN_EXE_database"))).await
+    }
+
+    /// A server of the cluster with room for 4 GB of pages, held to one
+    /// core where `core` says which.
+    async fn pinned(shared: &Shared, dir: &Path, port: u16, core: Option<usize>) -> Process {
+        let mut command = match core {
+            Some(core) => {
+                let mut command = Command::new("taskset");
+                command.arg("-c").arg(core.to_string()).arg(env!("CARGO_BIN_EXE_database"));
+                command
+            }
+            None => Command::new(env!("CARGO_BIN_EXE_database")),
+        };
+        command.env("DATABASE_CACHE_MB", "4096");
+        Process::serving(shared, dir, port, command).await
+    }
+
+    async fn serving(shared: &Shared, dir: &Path, port: u16, mut command: Command) -> Process {
         if let Some(objects) = shared.objects() {
             command.env("DATABASE_OBJECTS_ENDPOINT", objects.endpoint.unwrap_or_default()).env("AWS_REGION", objects.region).env("AWS_ACCESS_KEY_ID", objects.access_key).env("AWS_SECRET_ACCESS_KEY", objects.secret_key);
         }
@@ -3486,5 +3504,217 @@ async fn rows_named_by_keys_or_by_a_filter_are_found_on_the_shards_that_hold_the
     assert_eq!(shop.delete(Delete::from("orders").planned().filter(col("customer").eq(a))).await?.affected(), 1);
     let left = shop.query(Query::table("orders").planned().columns(["customer", "item"])).await?;
     assert_eq!((column::<i64>(&left, "customer"), column::<i64>(&left, "item")), (vec![b, b], vec![7, 7]));
+    Ok(())
+}
+
+/// TPC-H's `lineitem` as far as its first and sixth queries read it,
+/// drawn as `engine/tests/scan.rs` draws it, and split by its order.
+fn lineitem() -> (TableDef, [&'static str; 16]) {
+    let names = ["l_orderkey", "l_partkey", "l_suppkey", "l_linenumber", "l_quantity", "l_extendedprice", "l_discount", "l_tax", "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate", "l_receiptdate", "l_shipinstruct", "l_shipmode", "l_comment"];
+    let types = [Type::Int, Type::Int, Type::Int, Type::Int, Type::Float, Type::Float, Type::Float, Type::Float, Type::Text, Type::Text, Type::Date, Type::Date, Type::Date, Type::Text, Type::Text, Type::Text];
+    let def = names.iter().zip(types).fold(TableDef::new("lineitem"), |def, (name, ty)| def.column(ColumnDef::new(name, ty)));
+    (def.primary_key(["l_orderkey", "l_linenumber"]), names)
+}
+
+/// The rows of `lineitem`, in the order of their orders: 1 to 7 lines
+/// an order, as the benchmark draws them.
+struct Lines {
+    state: u64,
+    order: i64,
+    line: i64,
+    lines: i64,
+    ordered: i64,
+}
+
+impl Lines {
+    fn below(&mut self, n: u64) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state % n
+    }
+
+    fn next(&mut self) -> Vec<Value> {
+        if self.line == self.lines {
+            self.order += 1 + i64::from(self.order % 8 == 7) * 24;
+            (self.line, self.lines, self.ordered) = (0, 1 + self.below(7) as i64, 8_035 + self.below(2_406) as i64);
+        }
+        self.line += 1;
+        let quantity = 1 + self.below(50) as i64;
+        let shipped = self.ordered + 1 + self.below(121) as i64;
+        let received = shipped + 1 + self.below(30) as i64;
+        vec![
+            Value::Int(self.order),
+            Value::Int(1 + self.below(200_000) as i64),
+            Value::Int(1 + self.below(10_000) as i64),
+            Value::Int(self.line),
+            Value::Float(quantity as f64),
+            Value::Float(((90_000 + self.below(110_000) as i64) * quantity) as f64 / 100.0),
+            Value::Float(self.below(11) as f64 / 100.0),
+            Value::Float(self.below(9) as f64 / 100.0),
+            Value::Text(if received <= 9_298 { ["R", "A"][self.below(2) as usize] } else { "N" }.into()),
+            Value::Text(if shipped > 9_298 { "O" } else { "F" }.into()),
+            Value::Date(shipped as i32),
+            Value::Date((self.ordered + 30 + self.below(61) as i64) as i32),
+            Value::Date(received as i32),
+            Value::Text(["DELIVER IN PERSON", "COLLECT COD", "NONE", "TAKE BACK RETURN"][self.below(4) as usize].into()),
+            Value::Text(["REG AIR", "AIR", "RAIL", "SHIP", "TRUCK", "MAIL", "FOB"][self.below(7) as usize].into()),
+            Value::Text("carefully final deposits haggle furiously"[..10 + self.below(32) as usize].into()),
+        ]
+    }
+}
+
+/// TPC-H's first query, as `engine/tests/scan.rs` asks it.
+fn pricing_summary() -> Query {
+    let discounted = || col("l_extendedprice").mul(val(1).sub(col("l_discount")));
+    Query::table("lineitem")
+        .planned()
+        .filter(col("l_shipdate").le(Value::Date(10_471)))
+        .group_by([col("l_returnflag"), col("l_linestatus")])
+        .select("l_returnflag", col("l_returnflag"))
+        .select("l_linestatus", col("l_linestatus"))
+        .select("sum_qty", sum(col("l_quantity")))
+        .select("sum_base_price", sum(col("l_extendedprice")))
+        .select("sum_disc_price", sum(discounted()))
+        .select("sum_charge", sum(discounted().mul(val(1).add(col("l_tax")))))
+        .select("avg_qty", avg(col("l_quantity")))
+        .select("avg_price", avg(col("l_extendedprice")))
+        .select("avg_disc", avg(col("l_discount")))
+        .select("count_order", count())
+        .order_by(col("l_returnflag"))
+        .order_by(col("l_linestatus"))
+}
+
+/// Its sixth.
+fn forecast_revenue() -> Query {
+    let year = col("l_shipdate").ge(Value::Date(8_766)).and(col("l_shipdate").lt(Value::Date(9_131)));
+    Query::table("lineitem").planned().filter(year.and(col("l_discount").ge(0.05)).and(col("l_discount").le(0.07)).and(col("l_quantity").lt(24))).select("revenue", sum(col("l_extendedprice").mul(col("l_discount"))))
+}
+
+/// TPC-H's first and sixth queries over a database of `rows` lines in
+/// four shards, on `servers` servers, each a process held to a core of
+/// its own (`taskset`, cores 0 to `servers - 1`) with room for all its
+/// pages, or with `pinned` false on every core. Asked of the database,
+/// which asks each shard for its groups. Gives the rows a second each
+/// is answered at, the best of five runs after one that reads the
+/// pages in, how many shards each server has, and both answers.
+async fn analysis_over(servers: usize, pinned: bool, rows: i64) -> DbResult<([f64; 2], Vec<usize>, Vec<Vec<Vec<Value>>>)> {
+    use std::time::Instant;
+    const SHARDS: u32 = 4;
+    let mut shared = Shared::new();
+    // Nothing moves while it is measured.
+    shared.balance = Duration::from_secs(3600);
+    let dirs: Vec<TempDir> = (0..servers).map(|_| TempDir::new()).collect();
+    let ports: Vec<u16> = (0..servers).map(|_| free_port()).collect();
+    let mut running = Vec::new();
+    for n in 0..servers {
+        running.push(Process::pinned(&shared, dirs[n].path(), ports[n], pinned.then_some(n)).await);
+    }
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("h", PASSWORD, SHARDS).await?;
+    let h = Client::connect_url(&format!("{}?pool={}", url(&router, "h"), SHARDS * 4)).await?;
+    let (def, names) = lineitem();
+    h.create_sharded_table(def, ["l_orderkey"]).await?;
+    // Shard n on server n, as many over as there are servers: let go
+    // where it was made, and had where it is to be.
+    let catalog = shared.catalog();
+    for shard in 0..SHARDS {
+        let (name, to) = (format!("h--{shard}"), format!("127.0.0.1:{}", ports[shard as usize % servers]));
+        let at = catalog.read(&name).unwrap().map(|record| record.node).unwrap_or_default();
+        if at != to {
+            if !at.is_empty() {
+                Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{at}")).await?.admin().detach(&name).await?;
+            }
+            Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{to}")).await?.admin().attach(&name, false).await?;
+        }
+    }
+    // Each shard's rows in inserts of their own, which go straight to
+    // it, eight at a time.
+    let began = Instant::now();
+    let mut lines = Lines { state: 7, order: 0, line: 0, lines: 0, ordered: 0 };
+    let mut each: Vec<Vec<Vec<Value>>> = vec![Vec::new(); SHARDS as usize];
+    let mut sending = tokio::task::JoinSet::new();
+    for written in 0..rows {
+        let row = lines.next();
+        let shard = hoie_database::shard_of(&row[..1], SHARDS) as usize;
+        each[shard].push(row);
+        if each[shard].len() == 2_000 || written == rows - 1 {
+            for pending in each.iter_mut() {
+                if pending.len() < 2_000 && written < rows - 1 {
+                    continue;
+                }
+                let insert = std::mem::take(pending).into_iter().fold(Insert::into("lineitem").columns(names), |insert, row| insert.values(row));
+                let h = h.clone();
+                sending.spawn(async move { h.insert(insert).await.map(|_| ()) });
+                while sending.len() >= 8 {
+                    sending.join_next().await.expect("one is sent").expect("it ran")?;
+                }
+            }
+        }
+    }
+    while let Some(sent) = sending.join_next().await {
+        sent.expect("it ran")?;
+    }
+    println!("{servers} servers{}: {rows} rows written in {:.1} s", if pinned { ", a core each" } else { "" }, began.elapsed().as_secs_f64());
+    let held = ports.iter().map(|port| (0..SHARDS).filter(|shard| catalog.read(&format!("h--{shard}")).unwrap().is_some_and(|record| record.node == format!("127.0.0.1:{port}"))).count()).collect();
+    let mut rates = [0.0; 2];
+    let mut answers = Vec::new();
+    for (n, q) in [pricing_summary(), forecast_revenue()].into_iter().enumerate() {
+        let first = h.query(q.clone()).await?;
+        let mut least = f64::MAX;
+        for _ in 0..5 {
+            let began = Instant::now();
+            let answer = h.query(q.clone()).await?;
+            least = least.min(began.elapsed().as_secs_f64());
+            // Floats are written as the least digits that read back as
+            // the same bits: the same text is the same answer.
+            assert_eq!(format!("{answer:?}"), format!("{first:?}"), "the same answer each time");
+        }
+        rates[n] = rows as f64 / least;
+        answers.push(first.iter().map(|row| row.values().to_vec()).collect());
+    }
+    Ok((rates, held, answers))
+}
+
+/// Whether two answers are one but for the rounding of their sums: the
+/// order each shard's rows were written in shapes its tree, and the
+/// order the scan adds them in (R-O26).
+fn same_but_for_rounding(a: &[Vec<Vec<Value>>], b: &[Vec<Vec<Value>>]) -> bool {
+    let value = |x: &Value, y: &Value| match (x, y) {
+        (Value::Float(x), Value::Float(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()),
+        (x, y) => x == y,
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| value(x, y))))
+}
+
+/// How fast TPC-H's first and sixth queries are answered over the
+/// servers of a sharded database, as far as one machine can say: four
+/// shards of `ANALYSIS_ROWS` lines (six million, scale factor 1) on one
+/// server, two and four, each server a process held to a core of its
+/// own, and on one server with every core. Every server shares the
+/// machine's memory and its bus, which servers of their own would not.
+/// The figures of `docs/PERFORMANCE.md`, "A query over the servers of a
+/// sharded database".
+///
+/// `cargo test --release -p hoie-database --features cluster --test cluster what_an_analysis_over_servers_costs -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement, not a check: it writes six million rows four times over"]
+async fn what_an_analysis_over_servers_costs() -> DbResult<()> {
+    let rows: i64 = std::env::var("ANALYSIS_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(6_000_000);
+    let (one, _, answers) = analysis_over(1, true, rows).await?;
+    println!("| Servers | Shards each | Q1 | per server | of linear | Q6 | per server | of linear |\n|---|---|---:|---:|---:|---:|---:|---:|");
+    let line = |servers: &str, held: &[usize], rates: [f64; 2], n: f64| {
+        let shown: Vec<String> = rates.iter().zip(one).map(|(rate, alone)| format!("{:.1}M | {:.1}M | {:.2}", rate / 1e6, rate / n / 1e6, rate / n / alone)).collect();
+        println!("| {servers} | {held:?} | {} | {} |", shown[0], shown[1]);
+    };
+    line("1, a core", &[4], one, 1.0);
+    for servers in [2, 4] {
+        let (rates, held, theirs) = analysis_over(servers, true, rows).await?;
+        assert!(same_but_for_rounding(&theirs, &answers), "the same answers over {servers} servers");
+        line(&format!("{servers}, a core each"), &held, rates, servers as f64);
+    }
+    let (rates, held, theirs) = analysis_over(1, false, rows).await?;
+    assert!(same_but_for_rounding(&theirs, &answers), "the same answers on every core");
+    println!("| 1, every core | {held:?} | {:.1}M | | | {:.1}M | | |", rates[0] / 1e6, rates[1] / 1e6);
     Ok(())
 }
