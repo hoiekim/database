@@ -695,14 +695,24 @@ pub(crate) enum Outcome {
 /// it a place in the order, has each shard run its part there, and
 /// returns once every shard has recorded the one outcome.
 pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts: Vec<(u32, Part)>) -> DbResult<Outcome> {
-    let entry = append(state, database, role, parts.iter().map(|(shard, part)| (*shard, part.encode())).collect()).await?;
-    // From here on the transaction is in the order, and is finished by
-    // this server or by another: a failure here is not its outcome.
-    let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
-    let Some((commit, words)) = settle(state, database, &entry).await.map_err(unknown)? else {
-        return Err(DbError::new(ErrorCode::Internal, "an entry just put in the order was found settled long since"));
-    };
-    if !commit {
+    let encoded: Vec<(u32, Vec<u8>)> = parts.iter().map(|(shard, part)| (*shard, part.encode())).collect();
+    // What is run again where another server settled it first: anything
+    // but a transaction sealed on its shards, which its client runs again.
+    let again = !parts.iter().any(|(_, part)| matches!(part, Part::Sealed(_)));
+    let mut runs = 0;
+    loop {
+        runs += 1;
+        let entry = append(state, database, role, encoded.clone()).await?;
+        // From here on the transaction is in the order, and is finished
+        // by this server or by another: a failure here is not its
+        // outcome.
+        let unknown = |e: DbError| DbError::new(ErrorCode::Connection, format!("the transaction across shards was given its place in the database's order, and this server could not see it to its end ({}): whether it commits is not known here, and the server that has the order finishes it", e.message));
+        let Some((commit, words)) = settle(state, database, &entry).await.map_err(unknown)? else {
+            return Err(DbError::new(ErrorCode::Internal, "an entry just put in the order was found settled long since"));
+        };
+        if commit {
+            return Ok(Outcome::Committed(answered(words, &parts)?));
+        }
         // The statement that failed first, by its number, says why.
         let refusal = words.iter().filter_map(|word| match word {
             Word::No { step, error } => Some((*step, error)),
@@ -713,15 +723,23 @@ pub(crate) async fn across(state: &Arc<State>, database: &str, role: &str, parts
             error.message = format!("statement {} of the transaction: {}", step + 1, error.message);
             return Ok(Outcome::Refused(error));
         }
-        return Ok(Outcome::Refused(match sums_met(&entry, &words)? {
-            Some((n, affected, expected)) => DbError::new(ErrorCode::Unmet, format!("statement {} of the transaction affected {affected} rows over every shard where it had to affect {expected}: nothing of the transaction took effect", n + 1)),
-            // Another server recorded that it did not commit, and what
-            // the shards had answered went with their votes.
-            None => DbError::new(ErrorCode::Conflict, "the transaction across shards did not commit: run it again"),
-        }));
+        if let Some((n, affected, expected)) = sums_met(&entry, &words)? {
+            return Ok(Outcome::Refused(DbError::new(ErrorCode::Unmet, format!("statement {} of the transaction affected {affected} rows over every shard where it had to affect {expected}: nothing of the transaction took effect", n + 1))));
+        }
+        // Another server recorded that it did not commit, as one that
+        // settles a later entry settles those its shards missed, and
+        // what the shards had answered went with their votes: why is
+        // not known here. Nothing of it took effect, and it is run
+        // again, as a new entry, as its client would run it.
+        if !again || runs >= RUNS {
+            return Ok(Outcome::Refused(DbError::new(ErrorCode::Conflict, "the transaction across shards did not commit: run it again")));
+        }
     }
-    Ok(Outcome::Committed(answered(words, &parts)?))
 }
+
+/// How many times a write across shards is run where another server
+/// settled it first, and found it did not commit (`across`).
+const RUNS: usize = 8;
 
 /// What the statements of each part of an entry that committed
 /// answered, from what each shard said when it was asked to run its

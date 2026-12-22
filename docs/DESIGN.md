@@ -2196,7 +2196,14 @@ in another turn. No shard waits for another while it holds its turn,
 and no shard asks another anything. A shard runs the entries that
 touch it in the order of their positions: each part names the entry
 before it for that shard, and a shard that has not run that one says
-so and is brought it first.
+so and is brought it first. Whoever brings it may settle it before its
+author has every answer; its author then hears from the shards only
+that it did not commit, without the refusal that made it so. Nothing of
+it took effect, and its author runs it again as a new entry, eight
+times at the most, as its client would, so that the client hears the
+refusal or the commit and not a conflict it did not cause. A
+transaction sealed on its shards is told `Conflict` instead: its
+client runs it again, with what it read.
 
 **What is set aside** (`engine/src/aside.rs`) is spans of keys: the
 rows a part wrote, and the ranges it read. Until the outcome, readers
