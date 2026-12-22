@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 
 use database_engine::engine::shard_name;
-use database_protocol::query::{Insert, Select};
+use database_protocol::query::{Delete, Insert, Select, Update};
 use database_protocol::shard::{inner_queries, Route};
 
 use super::*;
@@ -172,6 +172,20 @@ fn with_statement(whole: &Request, statement: Request) -> Request {
         Request::Prepared { params, .. } => Request::Prepared { id: 0, statement: Some(Arc::new(statement)), params: params.clone() },
         _ => statement,
     }
+}
+
+/// `statement` as `shard` is to run it: where it names the rows of
+/// several shards by their keys, with that shard's keys alone
+/// (`Map::of_shard`).
+fn for_shard(known: &Sharded, statement: &Request, shard: u32) -> Request {
+    let (inner, params) = bare(statement);
+    let mine = match inner {
+        Request::Query(q) => known.map.of_shard(q, params, shard).map(Request::Query),
+        Request::Update(u) => known.map.of_shard(&u.rows, params, shard).map(|rows| Request::Update(Update { rows, ..u.clone() })),
+        Request::Delete(d) => known.map.of_shard(&d.rows, params, shard).map(|rows| Request::Delete(Delete { rows, ..d.clone() })),
+        _ => None,
+    };
+    mine.map_or_else(|| statement.clone(), |mine| with_statement(statement, mine))
 }
 
 fn reads_another_shard() -> DbError {
@@ -419,7 +433,7 @@ impl Session {
                 _ => (statement, Merge::Together),
             };
             for shard in &shards {
-                steps.entry(*shard).or_default().push(Step { n, statement: statement.clone(), expect, summed, seeded: reference });
+                steps.entry(*shard).or_default().push(Step { n, statement: for_shard(known, &statement, *shard), expect, summed, seeded: reference });
             }
             merges.push(merge);
         }
@@ -502,7 +516,7 @@ impl Session {
         let each = if params.is_empty() { Request::Query(each) } else { Request::Prepared { id: 0, statement: Some(Arc::new(Request::Query(each))), params: params.to_vec() } };
         let mut asked = tokio::task::JoinSet::new();
         for shard in Self::shards_of(known, route) {
-            let (state, name, role, each) = (self.state.clone(), shard_name(&self.name, shard), self.role_name(), each.clone());
+            let (state, name, role, each) = (self.state.clone(), shard_name(&self.name, shard), self.role_name(), for_shard(known, &each, shard));
             asked.spawn(async move {
                 let request = Request::Shard(Shard::As { role, request: Box::new(each) });
                 let answer = state.cluster.as_ref().expect("a sharded database is in a cluster").peers.ask(&state, &name, &request, 1).await;

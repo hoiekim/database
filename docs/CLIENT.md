@@ -1111,8 +1111,13 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
 - **A statement that names its shard key costs what it costs on any
   database.** That is a statement by primary key, or by an index that
   begins with the shard key, whose ranges fix the shard key to one
-  value, and an insert that gives it. Give the key as a value of the
-  column's own type: an int for an int column.
+  value; a `planned` one with no join whose filter says `eq` one value
+  for each column of the shard key, and otherwise only compares columns
+  of its own table with values (`eq`, `ne`, `lt`, `is_null` and the
+  like, joined by `and`); and an insert that gives it. Give the key,
+  and the values compared with, as values of the columns' own types: an
+  int for an int column. A statement by keys of several shards is
+  answered by those shards alone.
 - **A query that names no shard key is answered by every shard**, and
   its `order_by`, `distinct`, `limit` and `offset` hold over all of
   them. It may join a reference table, or a table split by the same key

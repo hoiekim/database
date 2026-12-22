@@ -277,9 +277,11 @@ it asks. From then on:
 - **A request that names its shard** goes on a connection to that
   shard, through the router, which reads the shard's name as it reads a
   database's now. These are: a query whose range fixes the shard key, by
-  the primary key or by an index that begins with it; an insert whose
-  rows all fall in one shard; an update or delete by key; and a batch
-  of such statements for one shard. A query inside such a statement
+  the primary key or by an index that begins with it; one that names no
+  way in whose filter gives the shard key one value, and fails on no
+  row (section 6, "Skipping shards"); an insert whose rows all fall in
+  one shard; an update or delete by key or by such a filter; and a
+  batch of such statements for one shard. A query inside such a statement
   (a join, a query in an expression) must itself read a reference table
   or name the same shard. Such a request costs what it costs now (G8).
 - **Anything else** goes to a **coordinator**, which is any server of
@@ -934,11 +936,28 @@ key ranges uses every core of one database as well as data split into
   | `join` | the query | correct only against a reference table, or a table split by the same key and joined on it; any other join is refused |
   | an aggregate with `distinct` | refused | needs a shuffle ("Not goals") |
 
-- **Skipping shards:** each shard keeps the least and greatest value of
-  each column, written with each layer (section 3). Writes only widen
-  them, and a new base makes them exact again, so they may be too wide
-  but never too narrow. The coordinator skips a shard that cannot
-  match: for data split by time, most of them.
+- **Skipping shards:** by the shard key. A query that names no way in,
+  whose filter gives each column of the shard key one value and
+  otherwise only compares columns of its table with values of their
+  types, runs on that key's shard alone, sent there by the coordinator
+  and by every client that routes; its shard refuses it for a key that
+  is not its own, as it does a range of another's keys. Such a filter
+  fails on no row, so the rows it leaves out on other shards change no
+  answer; one that could fail on a row (arithmetic, a cast, a value of
+  another type) is still asked of every shard, which reads its whole
+  table as one database would. And a query by keys of several shards
+  is asked of those shards alone, each for its own keys.
+
+  *As first written,* each shard was to keep the least and greatest
+  value of each column, written with each layer, and the coordinator
+  to skip a shard that cannot match: "for data split by time, most of
+  them". Not built, because a table is split by a hash of its key
+  (section 1), never by ranges of it: every shard holds keys from all
+  over the range of every column, data split by time included, so each
+  shard's least and greatest are about the table's own, and would skip
+  a shard only for a query that matches no row anywhere. Kept per page
+  or per layer within a shard, such bounds could spare a scan its
+  pages: that is open ("Open questions", "Bounds within a shard").
 - **Shards that sleep are read where they are,** from their layers in
   the object store, without being taken up. A query across 10,000
   sleeping tenants does not wake 10,000 shards.
@@ -1438,6 +1457,12 @@ What they say now stays true until the phase that changes it:
 - **A row format for scans**: columns stored apart, for data no longer
   written, against the measured gap to Parquet (848 MB against 146 MB
   with zstd).
+- **Bounds within a shard:** the least and greatest value of each
+  column, per page or per layer, so that a scan under a filter leaves
+  out pages that cannot match. They skip nothing across shards, which
+  hold keys from all over every column (section 6, "Skipping shards"),
+  and pay within one only where rows arrive in the order of the column
+  filtered on, as rows by time do; kept up by every write.
 - **Connections:** a client keeps a pool per shard it uses. One
   connection per server, carrying requests for every shard on it, would
   take fewer, at the cost of a change to the protocol.

@@ -519,7 +519,7 @@ errors the name of what was broken and its table.
 | 22 | Conflict | An optimistic transaction was told something that a commit made beside it has since changed. Nothing of it took effect |
 | 23 | NotPrepared | From version 3. A `Prepared` without its statement named a number the connection does not keep. Nothing was run: send it again with the statement (see "Prepared statements") |
 | 24 | Unmet | From version 3. A statement of a batch did not affect the number of rows its `expect` gave. Nothing of the batch took effect (see "Batches") |
-| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value): the sender's shard map is older than the shard's, as after a split. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
+| 25 | WrongShard | From version 11. A shard was sent a row whose shard key another shard holds, or a statement that reads, changes or removes rows by a shard key another shard holds (its primary-key ranges, or those of an index that begins with the shard key, each fixing the key to one value, or a filter that gives it one value, as under "A sharded database"): the sender's shard map is older than the shard's, as after a split. Nothing was written: read the map again and send the statement where it now says (see "A sharded database") |
 | 26 | SeveralShards | From version 11. An exclusive transaction of a sharded database (kind 1) was sent a statement for a second shard. The statement was not run, and the transaction can only be ended: every later statement is `TransactionAborted`, `Commit` undoes it and answers the same, and nothing of it takes effect. Run it again as an optimistic one, which may span shards (see "A sharded database") |
 
 A client reads a code it does not know as `Internal` (19), which is
@@ -1258,8 +1258,16 @@ same types that the foreign key's columns begin with.
 **Statements.** A statement that names the shard key of its rows runs
 on their shard: a query, update or delete whose primary-key ranges (or
 ranges of an index that begins with the shard key) each fix every column
-of the shard key to one value, written out or given as a parameter, and
-an insert whose rows each give the shard key so. A query that names no
+of the shard key to one value, written out or given as a parameter; one
+that names no way in (a single primary-key range unbounded at both
+ends), with no join, whose filter is a comparison or an `and` of
+comparisons and `is null`s, each of a column of its own table with a
+value of the column's own type (or NULL), and among them `=` (or `is
+not distinct from`) one value for each column of the shard key; and an
+insert whose rows each give the shard key so. Such a filter fails on no
+row, so the rows of the other shards, which it leaves out, are not
+read. One whose ranges name keys of several shards is run on those
+shards, each asked for its own keys alone. A query that names no
 shard key is run on every shard and the rows are put together; its
 `order_by`, `distinct`, `limit` and `offset` are then applied to all of
 them. One that is ordered, joins, and does not name the columns it

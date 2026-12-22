@@ -283,6 +283,25 @@ pub(crate) fn own_range(ctx: &Ctx, scope: &Scope, table: &Table, range: &KeyRang
     Err(Error::db(ErrorCode::WrongShard, format!("rows of table {:?} with this shard key are not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)))
 }
 
+/// Fails where a query that names no way in names one shard key by its
+/// filter (`shard::keyed_by_filter`), and that key is another shard's:
+/// as `own_range` does for one that names it by a run of keys.
+#[cfg(feature = "cluster")]
+fn own_filter(ctx: &Ctx, q: &Query, table: &Table) -> Result<()> {
+    if q.filter.is_none() || !q.access.is_unnamed() {
+        return Ok(());
+    }
+    let shard = &ctx.catalog.shard;
+    let Some(key) = shard.keys.get(&table.id).map(|key| *key as usize).filter(|key| *key > 0) else { return Ok(()) };
+    let columns: Vec<(String, Type)> = table.pk.iter().take(key).map(|i| (table.cols[*i].def.name.clone(), table.cols[*i].def.ty.clone())).collect();
+    let type_of = |name: &str| table.cols.iter().find(|column| column.def.name == name).map(|column| column.def.ty.clone());
+    let Some(values) = database_protocol::shard::keyed_by_filter(q, &columns, &type_of, ctx.params) else { return Ok(()) };
+    if database_protocol::shard::holds(shard.number, shard.bits, database_protocol::shard::hash(&values)) {
+        return Ok(());
+    }
+    Err(Error::db(ErrorCode::WrongShard, format!("rows of table {:?} with this shard key are not shard {}'s, by version {} of the map", table.name, shard.number, shard.map)))
+}
+
 /// Whether index `i` of `table` begins with the columns of its shard
 /// key, as an index a shard map routes by does (`Split::leading`).
 #[cfg(feature = "cluster")]
@@ -694,8 +713,16 @@ fn table_of<'a>(ctx: &Ctx<'a>, name: &str) -> Result<&'a Table> {
 pub fn for_each_match(ctx: &Ctx, q: &Query, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     let table = table_of(ctx, &q.table)?;
     let alias = q.alias.as_deref().unwrap_or(&table.name);
-    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+    let chosen = chosen(ctx, q, table, alias, outer, false)?;
     matches_through(ctx, q, table, alias, chosen, outer, stopped, f)
+}
+
+/// The way in chosen for a query, where it is the server's to choose
+/// (`chooses`): `None` where it is not.
+fn chosen(ctx: &Ctx, q: &Query, table: &Table, alias: &str, outer: &Scope, page: bool) -> Result<Option<Option<Choice>>> {
+    #[cfg(feature = "cluster")]
+    own_filter(ctx, q, table)?;
+    Ok(chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page)))
 }
 
 /// Whether a query's way in is the server's to choose: it names none,
@@ -920,7 +947,7 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // is in that order, and then needs no sort: it stops when it is
     // full (R-Q24).
     let page = !q.order_by.is_empty() && wanted.is_some() && !q.with_total && !q.distinct && q.joins.is_empty();
-    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page));
+    let chosen = chosen(ctx, q, table, alias, outer, page)?;
     let in_order = matches!(chosen, Some(Some(Choice::Ordered { .. })));
 
     if q.order_by.is_empty() || in_order {
@@ -1161,7 +1188,7 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     {
         let table = table_of(ctx, &q.table)?;
         let alias = q.alias.as_deref().unwrap_or(&table.name);
-        let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+        let chosen = chosen(ctx, q, table, alias, outer, false)?;
         match crate::fast::groups(ctx, q, table, alias, chosen.as_ref(), outer, &plain, &agg_nodes)? {
             Some(found) => groups = found,
             None => matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut row)?,

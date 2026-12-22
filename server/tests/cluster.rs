@@ -1957,20 +1957,22 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     shop.create_table(items()).await?;
     shop.insert((0..64i64).fold(Insert::into("accounts").columns(["id", "balance"]), |insert, id| insert.values([Value::Int(id), Value::Int(1)]))).await?;
     administrator.admin().shard_database("shop", 1, &[("accounts", &["id"]), ("items", &[])]).await?;
-    // Four clients that know the map of one shard, by which every row is
-    // shard 0's.
+    // Seven clients that know the map of one shard, by which every row
+    // is shard 0's.
     let mut early = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..7 {
         let client = Client::connect_url(&url(&router, "shop")).await?;
         assert_eq!(client.query(Query::table("accounts").key([0])).await?.len(), 1);
         early.push(client);
     }
     administrator.admin().shard_database("shop", 4, &[]).await?;
-    // Each connects to the shard 0 that is now: its connection to the
-    // one before was closed by the split. Key 0 is shard 0's by either
-    // map, and its map stays as it was.
+    // Each lets go of its connections, which the split closed, and
+    // keeps its map. A key that is shard 0's by either map is read on
+    // the shard 0 that is now.
+    let zero = (0..64i64).find(|id| hoie_database::shard_of(&[Value::Int(*id)], 4) == 0).unwrap();
     for client in &early {
-        assert_eq!(again(true, || client.query(Query::table("accounts").key([0]))).await?.len(), 1);
+        client.close();
+        assert_eq!(again(true, || client.query(Query::table("accounts").key([zero]))).await?.len(), 1);
     }
     // Rows that are another shard's than 0 now.
     let moved: Vec<i64> = (1..64).filter(|id| hoie_database::shard_of(&[Value::Int(*id)], 4) != 0).take(4).collect();
@@ -1979,10 +1981,18 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     assert_eq!(early[2].delete(Delete::from("accounts").key([moved[2]])).await?.affected(), 1, "removed by its key");
     let counted = early[3].query(Query::table("accounts").key([moved[3]]).select("n", count())).await?;
     assert_eq!(counted.one()?.get::<i64>("n")?, 1, "counted by its key");
+    // And named by a filter that gives the shard key one value.
+    let named: Vec<i64> = (1..64).filter(|id| hoie_database::shard_of(&[Value::Int(*id)], 4) != 0 && !moved.contains(id)).take(3).collect();
+    let by = |id: i64| col("id").eq(id);
+    assert_eq!(early[4].query(Query::table("accounts").planned().filter(by(named[0]))).await?.len(), 1, "read by its filter");
+    assert_eq!(early[5].update(Update::table("accounts").planned().filter(by(named[1])).set("balance", 6)).await?.affected(), 1, "changed by its filter");
+    assert_eq!(early[6].delete(Delete::from("accounts").planned().filter(by(named[2]))).await?.affected(), 1, "removed by its filter");
     let fresh = Client::connect_url(&url(&router, "shop")).await?;
     assert_eq!(column::<i64>(&fresh.query(Query::table("accounts").key([moved[1]])).await?, "balance"), [5]);
     assert!(fresh.query(Query::table("accounts").key([moved[2]])).await?.is_empty());
-    assert_eq!(again(true, || ids_of(&fresh, "accounts")).await?.len(), 63);
+    assert_eq!(column::<i64>(&fresh.query(Query::table("accounts").key([named[1]])).await?, "balance"), [6]);
+    assert!(fresh.query(Query::table("accounts").key([named[2]])).await?.is_empty());
+    assert_eq!(again(true, || ids_of(&fresh, "accounts")).await?.len(), 62);
     Ok(())
 }
 
@@ -3367,3 +3377,41 @@ async fn transactions_that_read_and_write_across_shards_are_serializable() -> Db
     Ok(())
 }
 
+
+// R-O21. A statement that names the rows of several shards by their
+// keys finds each of them: every shard is asked for its own keys, and
+// refuses another's. A query whose filter gives the shard key one value
+// runs on that key's shard alone, as one that names it by its key does:
+// it can be explained, as a statement for one shard only can.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_named_by_keys_or_by_a_filter_are_found_on_the_shards_that_hold_them() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 4).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_sharded_table(orders(), ["customer"]).await?;
+    let (a, b) = (customer_in(0, 4), customer_in(1, 4));
+    shop.insert(Insert::into("orders").columns(["customer", "n", "item"]).values([a, 1, 1]).values([a, 2, 2]).values([b, 1, 3])).await?;
+    let both = shop.query(Query::table("orders").keys([[b, 1], [a, 1], [a, 2]]).columns(["item"])).await?;
+    assert_eq!(column::<i64>(&both, "item").into_iter().collect::<BTreeSet<i64>>(), BTreeSet::from([1, 2, 3]));
+    let prepared = Prepared::new(Query::table("orders").keys([[param(0), param(1)], [param(2), param(3)]]).select("n", count()));
+    assert_eq!(shop.execute(&prepared, [b, 1, a, 2]).await?.one()?.get::<i64>("n")?, 2);
+    assert_eq!(shop.update(Update::table("orders").keys([[b, 1], [a, 1]]).set("item", 4)).await?.affected(), 2);
+    assert_eq!(shop.delete(Delete::from("orders").keys([[a, 2], [b, 1]])).await?.affected(), 2);
+    let left = shop.query(Query::table("orders").planned().columns(["customer", "item"])).await?;
+    assert_eq!((column::<i64>(&left, "customer"), column::<i64>(&left, "item")), (vec![a], vec![4]));
+
+    // By the filter: one shard, which says how it reads the row.
+    shop.insert(Insert::into("orders").columns(["customer", "n", "item"]).values([b, 1, 5]).values([b, 2, 6])).await?;
+    let filtered = Query::table("orders").planned().filter(col("customer").eq(b).and(col("item").gt(5)));
+    assert_eq!(column::<i64>(&shop.query(filtered.clone()).await?, "n"), [2]);
+    shop.explain(filtered).await?;
+    let refused = shop.explain(Query::table("orders").planned().filter(col("customer").ge(b))).await.unwrap_err();
+    assert!(refused.message.contains("only a statement that runs on one shard"), "{}", refused.message);
+    assert_eq!(shop.update(Update::table("orders").planned().filter(col("customer").eq(b)).set("item", 7)).await?.affected(), 2);
+    assert_eq!(shop.delete(Delete::from("orders").planned().filter(col("customer").eq(a))).await?.affected(), 1);
+    let left = shop.query(Query::table("orders").planned().columns(["customer", "item"])).await?;
+    assert_eq!((column::<i64>(&left, "customer"), column::<i64>(&left, "item")), (vec![b, b], vec![7, 7]));
+    Ok(())
+}

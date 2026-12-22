@@ -70,6 +70,26 @@ pub(crate) async fn sharded(state: &Arc<State>, name: &str, role: Option<&str>, 
     // The shard says its own bits; the record, every shard's.
     let text: String = said.lines().map(|line| if line.starts_with("shards ") { format!("shards {}\n", record.shards.iter().map(u8::to_string).collect::<Vec<_>>().join(",")) } else { format!("{line}\n") }).collect();
     let sharded = Arc::new(Sharded { map: Map::parse(&text, &tables)?, text, tables });
-    cluster.maps.lock().unwrap().entry(name.to_string()).or_default().insert(role.to_string(), sharded.clone());
+    // Shards split since the map this server kept, for any role: each
+    // that was split is a database of its name begun again, and the
+    // connections this server kept to the one before are closed. A
+    // write sent on one would be answered that the connection broke, as
+    // if it might have been run. The maps kept for other roles are as
+    // old, and are read again when next asked for.
+    let split = {
+        let mut maps = cluster.maps.lock().unwrap();
+        let kept = maps.entry(name.to_string()).or_default();
+        let before = kept.values().map(|before| before.map.bits.len()).max().filter(|_| kept.values().any(|before| before.map.bits != sharded.map.bits));
+        if before.is_some() {
+            kept.clear();
+        }
+        kept.insert(role.to_string(), sharded.clone());
+        before
+    };
+    if let Some(before) = split {
+        for shard in 0..before.max(sharded.map.bits.len()) {
+            cluster.peers.forget(&shard_name(name, shard as u32));
+        }
+    }
     Ok(sharded)
 }

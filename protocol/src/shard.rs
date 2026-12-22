@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::codec::{put_value, Writer};
 use crate::error::{DbError, DbResult};
-use crate::expr::Expr;
+use crate::expr::{CmpOp, Expr};
 use crate::message::Request;
 use crate::query::{Access, Bound, Insert, InsertSource, KeyRange, OnConflict, Query, Select};
 use crate::schema::{IndexKind, TableDef};
@@ -77,8 +77,8 @@ pub struct Split {
     pub key: Vec<(String, Type)>,
     /// Its indexes whose first columns are the shard key's.
     pub leading: Vec<String>,
-    /// The names of all its columns.
-    pub columns: Vec<String>,
+    /// All its columns, with their types.
+    pub columns: Vec<(String, Type)>,
 }
 
 /// A sharded database's shard map: its shards, and how each of its
@@ -156,7 +156,7 @@ impl Map {
                         .filter(|index| matches!(index.kind, IndexKind::Ordered) && index.keys.len() >= key && index.keys.iter().zip(&columns).all(|(k, column)| !k.each && matches!(&k.expr, Expr::Column(None, name) if name == *column)))
                         .map(|index| index.name.clone())
                         .collect();
-                    map.tables.insert(name, Split { key: typed, leading, columns: def.columns.iter().map(|column| column.name.clone()).collect() });
+                    map.tables.insert(name, Split { key: typed, leading, columns: def.columns.iter().map(|column| (column.name.clone(), column.ty.clone())).collect() });
                 }
                 // What a later version says, and this one does not need.
                 _ => {}
@@ -199,6 +199,13 @@ impl Map {
         if split.key.is_empty() {
             return Route::Any;
         }
+        if q.access.is_unnamed() {
+            let type_of = |name: &str| split.columns.iter().find(|(column, _)| column == name).map(|(_, ty)| ty.clone());
+            return match keyed_by_filter(q, &split.key, &type_of, params).and_then(|key| self.shard_of(&key)) {
+                Some(shard) => Route::Shards(BTreeSet::from([shard])),
+                None => Route::Every,
+            };
+        }
         let ranges = match &q.access {
             Access::Primary { ranges, .. } => ranges,
             Access::Index { index, ranges, .. } if split.leading.contains(index) => ranges,
@@ -208,6 +215,25 @@ impl Map {
             Some(shards) if !shards.is_empty() => Route::Shards(shards),
             _ => Route::Every,
         }
+    }
+
+    /// `q` as shard `shard` is to run it, where it names the rows of
+    /// several shards by their keys: with its runs of keys that are that
+    /// shard's alone. A shard refuses a run of another's keys, for it
+    /// would find none of their rows and say so as if there were none.
+    /// `None` where `q` does not name its rows' shards by their keys.
+    pub fn of_shard(&self, q: &Query, params: &[Value], shard: u32) -> Option<Query> {
+        let split = self.tables.get(&q.table).filter(|split| !split.key.is_empty())?;
+        let mut mine = q.clone();
+        let ranges = match &mut mine.access {
+            Access::Primary { ranges, .. } => ranges,
+            Access::Index { index, ranges, .. } if split.leading.contains(index) => ranges,
+            _ => return None,
+        };
+        let shards = ranges.iter().map(|range| self.fixed(split, range, params)).collect::<Option<Vec<u32>>>()?;
+        let mut shards = shards.into_iter();
+        ranges.retain(|_| shards.next() == Some(shard));
+        Some(mine)
     }
 
     /// Where a statement is to run. A statement that names its shard by
@@ -344,7 +370,7 @@ impl Map {
         let of_own = |expr: &Expr, column: &String| match expr {
             Expr::Column(table, name) if name == column => match table {
                 Some(table) => table == own.alias.as_ref().unwrap_or(&own.table),
-                None => !others.iter().filter(|other| **other != inner.table).any(|other| self.tables.get(other).is_none_or(|split| split.columns.contains(name))),
+                None => !others.iter().filter(|other| **other != inner.table).any(|other| self.tables.get(other).is_none_or(|split| split.columns.iter().any(|(column, _)| column == name))),
             },
             _ => false,
         };
@@ -374,6 +400,55 @@ impl Route {
             _ => None,
         }
     }
+}
+
+/// The shard key a query names by its filter alone, where it names no
+/// way in (`Access::is_unnamed`): its filter is a comparison, or an
+/// `and` of comparisons, each of a column of its table with a value of
+/// that column's own type, written out or given as a parameter, and
+/// some say each column of the shard key `=` one value. `type_of` gives
+/// the types of the table's columns. Such a filter fails on no row, so
+/// the rows of other shards, which it would leave out, are not read
+/// for it (`docs/SCALING.md`, section 6). A query that joins is left
+/// to every shard.
+pub fn keyed_by_filter<'q>(q: &'q Query, key: &[(String, Type)], type_of: &dyn Fn(&str) -> Option<Type>, params: &[Value]) -> Option<Vec<Value>> {
+    if key.is_empty() || !q.access.is_unnamed() || !q.joins.is_empty() || q.unnest.is_some() {
+        return None;
+    }
+    let mut conds = Vec::new();
+    let mut all = vec![q.filter.as_ref()?];
+    while let Some(expr) = all.pop() {
+        match expr {
+            Expr::And(parts) => all.extend(parts),
+            other => conds.push(other),
+        }
+    }
+    // Each condition, as the column it compares, how, and with what:
+    // a column of this table only, not one of a query it is inside.
+    let own = |expr: &'q Expr| match expr {
+        Expr::Column(table, name) if table.as_ref().is_none_or(|table| *table == q.table || q.alias.as_ref() == Some(table)) => Some(name.as_str()),
+        _ => None,
+    };
+    let mut compared = Vec::with_capacity(conds.len());
+    for cond in conds {
+        let (op, column, value) = match cond {
+            Expr::Cmp(op, a, b) => match (own(a), own(b)) {
+                (Some(column), None) => (Some(*op), column, known(b, params)?),
+                (None, Some(column)) => (Some(*op), column, known(a, params)?),
+                _ => return None,
+            },
+            Expr::IsNull(a, _) => (None, own(a)?, &Value::Null),
+            _ => return None,
+        };
+        let ty = type_of(column)?;
+        if !matches!(value, Value::Null) && stored(&ty, value).is_none() && !matches!((&ty, value), (Type::Float, Value::Float(_))) {
+            return None;
+        }
+        compared.push((op, column, value));
+    }
+    key.iter()
+        .map(|(column, ty)| compared.iter().find(|(op, name, _)| matches!(op, Some(CmpOp::Eq | CmpOp::IsNotDistinctFrom)) && name == column).and_then(|(_, _, value)| stored(ty, value)))
+        .collect()
 }
 
 /// The value an expression gives without a row: one written in the
@@ -510,7 +585,7 @@ mod tests {
         assert!(keys(&Type::Uuid) && !keys(&Type::Float) && !keys(&Type::Decimal(None)) && !keys(&Type::Json) && !keys(&Type::list(Type::Int)));
     }
 
-    use crate::expr::{col, param, scalar};
+    use crate::expr::{all, col, param, scalar, val};
     use crate::message::BatchItem;
     use crate::query::{Delete, Update};
     use crate::schema::{ColumnDef, IndexDef};
@@ -543,8 +618,8 @@ mod tests {
     fn the_map_is_read_as_it_was_written() {
         let map = map();
         assert_eq!((map.version, &map.bits), (9, &vec![2, 2, 2, 2]));
-        assert_eq!(map.tables["orders"], Split { key: vec![("customer".into(), Type::Int)], leading: vec!["orders_by_item".into()], columns: vec!["customer".into(), "n".into(), "item".into()] });
-        assert_eq!(map.tables["items"], Split { key: Vec::new(), leading: Vec::new(), columns: vec!["id".into(), "price".into()] });
+        assert_eq!(map.tables["orders"], Split { key: vec![("customer".into(), Type::Int)], leading: vec!["orders_by_item".into()], columns: vec![("customer".into(), Type::Int), ("n".into(), Type::Int), ("item".into(), Type::Int)] });
+        assert_eq!(map.tables["items"], Split { key: Vec::new(), leading: Vec::new(), columns: vec![("id".into(), Type::Int), ("price".into(), Type::Int)] });
         assert!(!map.tables.contains_key("gone"));
         assert!(Map::parse("map 1\n", &[]).is_err());
         assert!(Map::parse("shards 1,x\n", &[]).is_err());
@@ -573,7 +648,6 @@ mod tests {
         for every in [
             Query::table("orders").planned(),
             Query::table("orders").index("orders_item", KeyRange::eq([3])),
-            Query::table("orders").planned().filter(col("customer").eq(7)),
             Query::table("orders").range(KeyRange::new(Bound::included([7]), Bound::included([9]))),
             Query::table("orders").key([col("n"), col("n")]),
             Query::table("orders").key([Value::Text("7".into()), Value::Int(1)]),
@@ -586,6 +660,77 @@ mod tests {
         assert_eq!(route(Request::Update(Update::table("items").key([3]).set("price", 4))), Route::Every);
         assert_eq!(route(Request::Insert(Insert::into("items").set("id", 3).set("price", 4))), Route::Every);
         assert_eq!(route(Request::Query(Query::row().select("one", 1))), Route::Any);
+    }
+
+    // A query that names no way in, whose filter gives the shard key
+    // one value and fails on no row, is for that key's shard: the rows
+    // of the others are rows it leaves out.
+    #[test]
+    fn a_statement_whose_filter_names_its_shard_key_runs_on_that_shard() {
+        let map = map();
+        let route = |statement: Request| map.route(&statement, &[]);
+        let seven = || col("customer").eq(7);
+        let own = |column: &str| Expr::Column(Some("o".into()), column.into());
+        for one in [
+            Query::table("orders").planned().filter(seven()),
+            Query::table("orders").planned().filter(val(7).eq(col("customer"))),
+            Query::table("orders").planned().filter(col("customer").is_not_distinct_from(7)),
+            Query::table("orders").planned().filter(col("item").gt(3).and(seven()).and(col("n").is_null())),
+            Query::table("orders").planned().filter(col("n").ne(1).and(all([col("item").le(Value::Null), seven()]))),
+            Query::table("orders").alias("o").planned().filter(own("customer").eq(7)),
+            Query::table("orders").planned().filter(seven()).select("n", crate::expr::count()),
+        ] {
+            assert_eq!(route(Request::Query(one.clone())), on(&map, 7), "{one:?}");
+        }
+        assert_eq!(route(Request::Update(Update::table("orders").planned().filter(seven()).set("item", 4))), on(&map, 7));
+        assert_eq!(route(Request::Delete(Delete::from("orders").planned().filter(seven()))), on(&map, 7));
+        let prepared = Request::Prepared { id: 1, statement: Some(std::sync::Arc::new(Request::Query(Query::table("orders").planned().filter(col("customer").eq(param(0)))))), params: vec![Value::Int(7)] };
+        assert_eq!(route(prepared), on(&map, 7));
+        // Not one value, a filter that may fail on a row another shard
+        // has, a way in asked for, a join, or another query's column:
+        // every shard.
+        for every in [
+            Query::table("orders").planned().filter(col("customer").in_list(Value::List(vec![Value::Int(7), Value::Int(8)]))),
+            Query::table("orders").planned().filter(seven().or(col("customer").eq(8))),
+            Query::table("orders").planned().filter(col("customer").ge(7)),
+            Query::table("orders").planned().filter(col("customer").eq(col("n"))),
+            Query::table("orders").planned().filter(col("customer").eq(Value::Text("7".into()))),
+            Query::table("orders").planned().filter(col("customer").eq(Value::Null)),
+            Query::table("orders").planned().filter(seven().and(col("item").div(col("n")).eq(1))),
+            Query::table("orders").planned().filter(seven().and(col("item").eq("x"))),
+            Query::table("orders").planned().filter(seven().and(col("price").eq(1))),
+            Query::table("orders").planned().filter(seven().and(seven().not())),
+            Query::table("orders").planned().filter(Expr::Column(Some("x".into()), "customer".into()).eq(7)),
+            Query::table("orders").whole().filter(seven()),
+            Query::table("orders").planned().filter(seven()).join(Query::table("items").key([col("item")])),
+        ] {
+            assert_eq!(route(Request::Query(every.clone())), Route::Every, "{every:?}");
+        }
+        // A query inside a statement, by its filter, as by its key.
+        let other = (8..).find(|c| on(&map, *c) != on(&map, 7)).unwrap();
+        let theirs = scalar(Query::table("orders").planned().filter(col("customer").eq(other)).select("n", crate::expr::count()));
+        assert_eq!(route(Request::Query(Query::table("items").key([3]).select("x", theirs.clone()))), on(&map, other));
+        assert_eq!(route(Request::Update(Update::table("orders").key([7, 1]).set("item", theirs))), on(&map, 7).with(on(&map, other)));
+    }
+
+    // A statement that names the rows of several shards by their keys
+    // is asked of each with its own keys alone, in the order given.
+    #[test]
+    fn each_shard_is_asked_for_its_own_keys() {
+        let map = map();
+        let other = (8..).find(|c| on(&map, *c) != on(&map, 7)).unwrap();
+        let (seven, theirs) = (map.shard_of(&[Value::Int(7)]).unwrap(), map.shard_of(&[Value::Int(other)]).unwrap());
+        let both = Query::table("orders").keys([[7, 2], [other, 1], [7, 1]]);
+        assert_eq!(map.of_shard(&both, &[], seven), Some(Query::table("orders").keys([[7, 2], [7, 1]])));
+        assert_eq!(map.of_shard(&both, &[], theirs), Some(Query::table("orders").keys([[other, 1]])));
+        let indexed = Query::table("orders").index("orders_by_item", KeyRange::eq([param(0)]));
+        let indexed = Query { access: Access::Index { index: "orders_by_item".into(), ranges: vec![KeyRange::eq([param(0)]), KeyRange::eq([param(1)])], reverse: false }, ..indexed };
+        let Some(Query { access: Access::Index { ranges, .. }, .. }) = map.of_shard(&indexed, &[Value::Int(7), Value::Int(other)], theirs) else { panic!("by an index that begins with the key") };
+        assert_eq!(ranges, [KeyRange::eq([param(1)])]);
+        // Nothing to take apart where the keys do not say.
+        for whole in [Query::table("orders").planned(), Query::table("orders").index("orders_item", KeyRange::eq([3])), Query::table("items").keys([[1], [2]]), Query::table("orders").keys([[col("n"), col("n")]])] {
+            assert_eq!(map.of_shard(&whole, &[], seven), None, "{whole:?}");
+        }
     }
 
     #[test]

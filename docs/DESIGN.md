@@ -2283,10 +2283,18 @@ statement by the map as it was before a split. A shard refuses a row
 that is not its own (`Tx::own`), and a statement that names rows by a
 shard key that is not its own: one whose primary-key ranges, or those
 of an index that begins with the shard key, fix the key to one value
-(`exec::own_range`). Taken for its own, such a statement would find no
-row and say so, and an answered removal would leave its row where it
-was. The sender is told `WrongShard`, reads the map again, and sends
-the statement where the map now says.
+(`exec::own_range`), or one that names no way in whose filter gives
+the key one value (`exec::own_filter`, by the rule the map routes by,
+`shard::keyed_by_filter`). Taken for its own, such a statement would
+find no row and say so, and an answered removal would leave its row
+where it was. The sender is told `WrongShard`, reads the map again,
+and sends the statement where the map now says. So a statement that
+names keys of several shards is sent to each with that shard's keys
+alone (`Map::of_shard`). And a server that reads a map whose shards
+are not those of the map it kept lets go of the connections it kept
+to the shards: a shard that was split is a database begun again under
+its name, and a write sent on a connection to the one before would be
+answered that the connection broke, as if it might have run.
 
 A log file is read while it is written: a read ends where the file
 ended when the read began, and once the next file is begun, nothing
