@@ -309,10 +309,13 @@ struct Admin {
         action;
 };
 /// What a sharded database is asked that another database is not. Of the
-/// kinds docs/PROTOCOL.md lists under "The request `Shard`", this is the
-/// one the client sends: the others are for a client that sends
-/// statements to the shards itself, and for the servers of a cluster.
+/// kinds docs/PROTOCOL.md lists under "The request `Shard`", these are
+/// the ones the client sends: the others are for the transactions a
+/// client runs on the shards itself, and for the servers of a cluster.
 struct Shard {
+    /// Asks for the shard map, which is answered as text: see "The shard
+    /// map" in docs/PROTOCOL.md.
+    struct Map {};
     /// Makes a table, and says how its rows are split between the shards.
     struct CreateTable {
         ast::TableSpec table;
@@ -321,7 +324,7 @@ struct Shard {
         std::uint32_t key = 0;
         bool if_not_exists = false;
     };
-    CreateTable create_table;
+    std::variant<CreateTable, Map> asked;
 };
 }  // namespace request
 

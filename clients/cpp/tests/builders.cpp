@@ -477,9 +477,10 @@ TEST(a_sharded_database_and_its_tables_come_out_as_the_protocol_writes_them) {
     check::part("a sharded database split further",
                 [] { CHECK_EQ(encoded(rq::Admin{rq::ShardDatabase{"shop", 8, {}}}), spaced("e8 07 12 19 04 73 68 6f 70 08 00")); });
     check::part("a table split by a key", [] {
-        CHECK_EQ(encoded(rq::Shard{{orders_by_customer().spec(), 1, false}}), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
+        CHECK_EQ(encoded(rq::Shard{rq::Shard::CreateTable{orders_by_customer().spec(), 1, false}}), spaced(std::string("e8 07 17 02 ") + ORDERS_BY_CUSTOMER + " 01 00"));
     });
-    check::part("a reference table", [] { CHECK_EQ(encoded(rq::Shard{{items().spec(), 0, true}}), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 01")); });
+    check::part("a reference table", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::CreateTable{items().spec(), 0, true}}), spaced(std::string("e8 07 17 02 ") + ITEMS + " 00 01")); });
+    check::part("the shard map", [] { CHECK_EQ(encoded(rq::Shard{rq::Shard::Map{}}), spaced("e8 07 17 01")); });
 }
 
 TEST(the_methods_for_a_sharded_database_send_what_the_protocol_writes) {

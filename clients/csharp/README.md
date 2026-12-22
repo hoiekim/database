@@ -109,13 +109,26 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A sharded database is asked through one server.** The client sends
-  every statement of a sharded database to the server it is connected
-  to, which sends it on to the shard: one round trip more inside the
-  cluster, where the Rust client sends a statement for one shard
-  straight to it. So `ErrorCode.WrongShard`, which only a client that
-  sends statements to the shards itself is told, reaches no caller of
-  this one.
+- **A transaction of a sharded database goes through one server.**
+  Outside a transaction a statement for one shard goes straight to it,
+  as with the Rust client: told by the server's greeting that the
+  database is sharded, the client reads its shard map (and its tables)
+  once, and sends a query, insert, update, delete, prepared statement or
+  batch whose rows are all one shard's by their shard key to that
+  shard, as the database `shop--<n>` with the same password, role,
+  options and TLS; one that reads only reference tables to any shard;
+  and everything else to the server it is connected to. A statement
+  names its rows' shard by key ranges that fix the shard key, by the
+  rows it inserts, or, for a query of no way in (`Planned`), by a filter
+  of `and`ed comparisons of its own columns with values of their own
+  types, one of which is the shard key `Eq` one value. A shard that
+  refuses a statement with `ErrorCode.WrongShard` (the shards changed
+  since the map was read) has the client read the map again and send
+  the statement to the database itself, that once, so no caller is
+  told that code. A transaction, though, goes through the server the
+  client is connected to, which sends each of its statements on: one
+  round trip more inside the cluster, where the Rust client runs it on
+  the shards itself.
 
 `SerialAsync(work)` begins a serial transaction on a directory held in
 the application's process (below), and is `ExclusiveAsync` over a
@@ -549,14 +562,21 @@ dotnet test
   counters, and a Unix domain socket. Held in the application's process,
   a prepared query is run where it is asked and kept by no connection,
   so there the tests of a statement too large to keep are left out.
+- `ShardsTests.cs`: the hash of a shard key and the shard map as
+  `docs/PROTOCOL.md` gives them, which shard each kind of statement is
+  for, and, against a transport that stands in for the servers, that a
+  statement for one shard is sent on a connection to that shard, and
+  that one refused with `WrongShard` is sent to the database itself
+  once the map is read again.
 - `ServersTests.cs`: servers of their own for the archive (base,
   archive, recover), a hold and a move between two servers (one of them
   cancelled once the copy is whole, its drop held by a proxy until
   then, and one whose connection to the destination a forwarder cuts
   during the restore), a cluster's attach and detach, and a sharded
   database on a cluster of one server: its tables, a query answered by
-  both shards, and a transaction that writes on both, beside the other
-  writers and from a client that would run it as the only writer.
+  both shards, a transaction that writes on both, beside the other
+  writers and from a client that would run it as the only writer, and
+  statements of four shards each sent straight to its shard.
 - `IntegrationTests.cs`: every kind of request against a real server, in
   the clear and under TLS with the certificates of
   `protocol/fixtures/tls` (an intermediate authority, a certificate

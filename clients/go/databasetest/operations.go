@@ -492,8 +492,8 @@ var clusters = []test{
 		e.code(database.CodeInvalidRequest, shared.Admin(e).Admin().Detach(ctx, "shop"))
 	}},
 	// R-O21, R-O22: a sharded database is one database to this client,
-	// which sends every statement to the server it is connected to. A
-	// table says how it is split, a query that names no key is answered
+	// which sends a statement for one shard straight to it and the rest
+	// to the server it is connected to. A table says how it is split, a query that names no key is answered
 	// by every shard, and a transaction that writes on two shards takes
 	// effect on both or on neither, beside the other writers: none is
 	// the only writer of both.

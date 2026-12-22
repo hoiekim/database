@@ -764,6 +764,28 @@ public final class Client: Db {
     }
 
     override func exchange(_ request: Request) throws -> Response {
+        return try send(request) { conn in try conn.call(request) }
+    }
+
+    /// Sends `request` with `call` on a connection of the pool. Of a
+    /// sharded database, a statement or a batch goes straight to the shard
+    /// that holds every row it names, if there is one.
+    private func send<T>(_ request: Request, _ call: (Conn) throws -> T) throws -> T {
+        if forAShard(request), let shards = try pool.shards(), let shard = shards.shardFor(request) {
+            do {
+                return try on(shards.pool(pool, shard), call)
+            } catch let failure as DbError where failure.code == .wrongShard {
+                // The map this client keeps is old: it is read again, and
+                // the statement, which the shard did not run, goes the long
+                // way this once.
+                try shards.readAgain(pool)
+            }
+        }
+        return try on(pool, call)
+    }
+
+    /// Runs `call` with a connection of `pool`, which goes back after.
+    private func on<T>(_ pool: Pool, _ call: (Conn) throws -> T) throws -> T {
         let lease = try pool.acquire()
         defer {
             lease.release()
@@ -771,7 +793,18 @@ public final class Client: Db {
         guard let conn = lease.conn else {
             throw lost("the connection is closed")
         }
-        return try conn.call(request)
+        return try call(conn)
+    }
+
+    /// Whether a request may go straight to a shard: a statement or a
+    /// batch, which on a client is outside a transaction.
+    private func forAShard(_ request: Request) -> Bool {
+        switch request {
+        case .query, .insert, .update, .delete, .prepared, .batch:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Whether the server answers.
@@ -1011,14 +1044,8 @@ public final class Client: Db {
         if batch.items.isEmpty {
             return []
         }
-        let lease = try pool.acquire()
-        defer {
-            lease.release()
-        }
-        guard let conn = lease.conn else {
-            throw lost("the connection is closed")
-        }
-        let answers = try conn.callBatch(.batch(batch.items), statements: batch.items.count)
+        let request = Request.batch(batch.items)
+        let answers = try send(request) { conn in try conn.callBatch(request, statements: batch.items.count) }
         return try answers.map { try rowsOf($0) }
     }
 

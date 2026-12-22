@@ -1153,12 +1153,18 @@ admin.admin().shard_database("shop", 4, &[("orders", &["customer"]), ("items", &
   `base` and `recover` of the database as a whole (each shard is a
   database named `shop--0`, `shop--1` and so on, and is dumped as one).
 
-The Rust client reads the database's shard map when it first connects
-and sends each statement that is for one shard straight to it, so such
-a statement makes one round trip, as on any database. The TypeScript,
-Python, Go, Java, C#, Swift and C++ clients send every statement to
-the server they are connected to, which sends it on: one round trip
-more inside the cluster, and nothing else differs. Their names for the
+Every client reads the database's shard map once a server tells it
+the database is sharded, and sends each statement that is for one shard
+straight to it, by the rules above, so such a statement makes one round
+trip, as on any database; what reads only reference tables goes to the
+shards in turn, and anything else to the server it is connected to,
+which sends it on. A shard that has been split since says so, and the
+client reads the map again and sends that statement the long way once.
+A transaction is begun on each shard it comes to by the Rust client;
+the TypeScript, Python, Go, Java, C#, Swift and C++ clients send a
+transaction's statements to the server they are connected to, which
+does the same: one round trip more inside the cluster for each, and
+nothing else differs. Their names for the
 four requests: `createShardedDatabase`, `createShardedTable`,
 `createReferenceTable` and `shardDatabase` in TypeScript, Java and
 Swift, `CreateShardedDatabase`, `CreateShardedTable`,

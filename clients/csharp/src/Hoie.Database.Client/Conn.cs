@@ -1241,6 +1241,9 @@ internal sealed class Conn
     /// </summary>
     public bool NeverLeft { get; private set; }
 
+    /// <summary>Whether the server's answer to the greeting said the database is a sharded one.</summary>
+    public bool Sharded { get; private set; }
+
     private static string Unbracketed(string host) => host.StartsWith('[') && host.EndsWith(']') ? host[1..^1] : host;
 
     /// <summary>A configuration that asks for TLS over a Unix domain socket, which is never encrypted, is refused before anything is connected to.</summary>
@@ -1383,10 +1386,11 @@ internal sealed class Conn
         {
             var hello = new Request.Hello(Protocol.Version, config.GreetingDatabase, config.Password, config.Name);
             Response answer = await conn.ExchangeAsync(hello, Deadline.After(config.ConnectTimeout), cancellationToken).ConfigureAwait(false);
-            if (answer is not Response.Hello)
+            if (answer is not Response.Hello welcome)
             {
                 throw DbException.Lost("unexpected answer to the greeting");
             }
+            conn.Sharded = welcome.Server.EndsWith(Protocol.Sharded, StringComparison.Ordinal);
             return conn;
         }
         catch
@@ -1799,6 +1803,51 @@ internal sealed class Pool
 
     public Config Config { get; }
 
+    /// <summary>The connections to another database, as this pool's are made: the same address, password, role, options and TLS, or the same connector.</summary>
+    public Pool Of(string database) => new(Config with { Database = database }, _connector);
+
+    /// <summary>Whether a server has said that the database is a sharded one.</summary>
+    private volatile bool _sharded;
+
+    /// <summary>What the client keeps of the sharded database, once read: see <see cref="ShardsAsync"/>.</summary>
+    private Shards? _shards;
+
+    /// <summary>One reading of the shard map at a time.</summary>
+    private readonly SemaphoreSlim _reading = new(1, 1);
+
+    public bool Sharded => _sharded;
+
+    /// <summary>
+    /// What the client keeps of the sharded database this pool is connected
+    /// to, read from the server the first time it is asked for: null if no
+    /// server has said that the database is one.
+    /// </summary>
+    public async Task<Shards?> ShardsAsync(CancellationToken cancellationToken)
+    {
+        if (!_sharded)
+        {
+            return null;
+        }
+        if (Volatile.Read(ref _shards) is Shards known)
+        {
+            return known;
+        }
+        await _reading.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_shards is not Shards shards)
+            {
+                shards = await Shards.ReadAsync(this, cancellationToken).ConfigureAwait(false);
+                Volatile.Write(ref _shards, shards);
+            }
+            return shards;
+        }
+        finally
+        {
+            _reading.Release();
+        }
+    }
+
     /// <summary>The connections waiting for a request.</summary>
     public Conn[] Idle()
     {
@@ -1810,18 +1859,27 @@ internal sealed class Pool
 
     private async Task<Conn> OpenAsync(CancellationToken cancellationToken)
     {
+        Conn conn;
         if (_connector is not null)
         {
             ITransport transport = await _connector(cancellationToken).ConfigureAwait(false);
-            return await Conn.OverAsync(transport, Config, cancellationToken).ConfigureAwait(false);
+            conn = await Conn.OverAsync(transport, Config, cancellationToken).ConfigureAwait(false);
         }
-        // Refused before TLS is set up, and before anything is connected to.
-        Conn.CheckSocket(Config);
-        if (Config.Tls is not null)
+        else
         {
-            _context ??= new TlsContext(Config.Tls);
+            // Refused before TLS is set up, and before anything is connected to.
+            Conn.CheckSocket(Config);
+            if (Config.Tls is not null)
+            {
+                _context ??= new TlsContext(Config.Tls);
+            }
+            conn = await Conn.OpenAsync(Config, _context, cancellationToken).ConfigureAwait(false);
         }
-        return await Conn.OpenAsync(Config, _context, cancellationToken).ConfigureAwait(false);
+        if (conn.Sharded)
+        {
+            _sharded = true;
+        }
+        return conn;
     }
 
     /// <summary>Where <see cref="_conflicts"/> stops rising, and from where it counts as contention.</summary>
@@ -1982,5 +2040,6 @@ internal sealed class Pool
         {
             conn.Close();
         }
+        Volatile.Read(ref _shards)?.Clear();
     }
 }

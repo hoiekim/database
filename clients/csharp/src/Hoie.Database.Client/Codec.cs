@@ -25,6 +25,9 @@ public static class Protocol
 
     /// <summary>How deep expressions, queries, lists and list types may nest.</summary>
     public const int MaxDepth = 100;
+
+    /// <summary>What the server's name in its answer to the greeting ends in on a connection to a sharded database.</summary>
+    internal const string Sharded = " (sharded)";
 }
 
 internal sealed class Writer
@@ -1428,6 +1431,9 @@ internal static class Codec
     {
         switch (s)
         {
+            case ShardRequest.Map:
+                w.U8(1);
+                break;
             case ShardRequest.CreateTable c:
                 w.U8(2);
                 PutTable(w, c.Def);

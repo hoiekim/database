@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -344,5 +345,131 @@ func TestAClientThatVerifiesTheServerRunsItsStatementsUnderTLS(t *testing.T) {
 		if rows.Len() != 1 {
 			t.Fatalf("%d rows came back", rows.Len())
 		}
+	}
+}
+
+// A statement of a sharded database for one shard is sent straight to
+// that shard, on a connection of the client's own to it, and reads and
+// writes there what it would through the database; what names no one
+// shard, and a transaction, go through the server the client is
+// connected to.
+func TestAStatementForOneShardGoesStraightToIt(t *testing.T) {
+	// A server built without its cluster feature does not start as one
+	// of a cluster: one that is not says so first.
+	_, err := server(t, "").Admin(t).Admin().Hold(ctx, "nothing_here")
+	if c, _ := database.CodeOf(err); c == database.CodeInvalidRequest && strings.Contains(err.Error(), "without `cluster`") {
+		t.Skip("the server was built without `cluster`: cargo build -p hoie-database --features tls,cluster")
+	}
+	dir, err := os.MkdirTemp("", "dbgo-")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	must(t, os.Mkdir(filepath.Join(dir, "archive"), 0o755))
+	node := databasetest.NewServerWith(t, "",
+		"DATABASE_ARCHIVE="+filepath.Join(dir, "archive"),
+		"DATABASE_CLUSTER="+filepath.Join(dir, "cluster"),
+		"DATABASE_NODE=127.0.0.1:{port}",
+		"DATABASE_IDLE_SECONDS=0")
+	must(t, node.Admin(t).Admin().CreateShardedDatabase(ctx, "shop", databasetest.Password, 4))
+	connect := func(name string) *database.Client {
+		t.Helper()
+		db, err := database.ConnectConfig(ctx, node.Config(name))
+		must(t, err)
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	shop := connect("shop")
+	orders := database.NewTable("orders").
+		Column(database.NewColumn("customer", database.TypeInt)).
+		Column(database.NewColumn("n", database.TypeInt)).
+		Column(database.NewColumn("item", database.TypeInt)).
+		PrimaryKey("customer", "n")
+	items := database.NewTable("items").Column(database.NewColumn("id", database.TypeInt)).Column(database.NewColumn("price", database.TypeInt)).PrimaryKey("id")
+	must(t, shop.CreateShardedTable(ctx, orders, "customer"))
+	must(t, shop.CreateReferenceTable(ctx, items))
+	_, err = shop.Insert(ctx, database.InsertInto("items").Columns("id", "price").Values(1, 5).Values(2, 7))
+	must(t, err)
+
+	// Customer 1 is in shard 2 of the four, and customer 2 in shard 1. A
+	// query whose filter gives the shard key one value goes to its shard.
+	rows, err := shop.Query(ctx, database.QueryTable("orders").Planned().Filter(database.Col("customer").Eq(1)))
+	must(t, err)
+	if got := database.ShardsReached(shop); rows.Len() != 0 || !slices.Equal(got, []uint32{2}) {
+		t.Fatalf("%d rows, from the shards %v", rows.Len(), got)
+	}
+	item := func(customer, n int) any {
+		t.Helper()
+		row, found, err := shop.Get(ctx, "orders", customer, n)
+		must(t, err)
+		if !found {
+			return nil
+		}
+		return row.Get("item")
+	}
+	for _, customer := range []int{1, 2} {
+		_, err := shop.Insert(ctx, database.InsertInto("orders").Set("customer", customer).Set("n", 1).Set("item", customer*10))
+		must(t, err)
+	}
+	_, err = shop.Update(ctx, database.UpdateTable("orders").Key(1, 1).Set("item", 11))
+	must(t, err)
+	_, err = shop.Batch(ctx, database.NewBatch().
+		Add(database.UpdateTable("orders").Key(2, 1).Set("item", 21)).Expect(1).
+		Add(database.InsertInto("orders").Set("customer", 2).Set("n", 2).Set("item", 22)))
+	must(t, err)
+	byKey := database.NewPrepared(database.QueryTable("orders").Key(database.Param(0), database.Param(1)))
+	rows, err = shop.Execute(ctx, byKey, 2, 2)
+	must(t, err)
+	if got := rows.Column("item"); len(got) != 1 || got[0] != int64(22) {
+		t.Fatalf("read %v", got)
+	}
+	if got := []any{item(1, 1), item(2, 1)}; got[0] != int64(11) || got[1] != int64(21) {
+		t.Fatalf("read %v", got)
+	}
+	if got := database.ShardsReached(shop); !slices.Equal(got, []uint32{1, 2}) {
+		t.Fatalf("the client reached the shards %v, not 1 and 2", got)
+	}
+	// Each shard holds what was sent to it.
+	for shard, customer := range map[int]int64{1: 2, 2: 1} {
+		rows, err := connect(fmt.Sprintf("shop--%d", shard)).Query(ctx, database.QueryTable("orders").Planned())
+		must(t, err)
+		for _, held := range rows.Column("customer") {
+			if held != customer {
+				t.Fatalf("shard %d holds the orders of customer %v", shard, held)
+			}
+		}
+	}
+
+	// A reference table is read on a shard, and a query of every shard
+	// through the database.
+	row, err := shop.QueryOne(ctx, database.QueryTable("items").Key(2))
+	must(t, err)
+	if row.Get("price") != int64(7) {
+		t.Fatalf("read %v", row.Map())
+	}
+	if got := database.ShardsReached(shop); !slices.Equal(got, []uint32{0, 1, 2}) {
+		t.Fatalf("the client reached the shards %v", got)
+	}
+	rows, err = shop.Query(ctx, database.QueryTable("orders").Planned())
+	must(t, err)
+	if rows.Len() != 3 {
+		t.Fatalf("%d orders", rows.Len())
+	}
+	rows, err = shop.Query(ctx, database.QueryTable("orders").Planned().Filter(database.Col("customer").Eq(2)).OrderBy(database.Col("n")))
+	must(t, err)
+	if got := rows.Column("item"); len(got) != 2 || got[0] != int64(21) || got[1] != int64(22) {
+		t.Fatalf("read %v", got)
+	}
+	// A transaction across the two shards, and a delete of one.
+	must(t, shop.Transaction(ctx, func(tx *database.Transaction) error {
+		for _, customer := range []int{1, 2} {
+			if _, err := tx.Update(ctx, database.UpdateTable("orders").Key(customer, 1).Set("item", 30+customer)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	deleted, err := shop.Delete(ctx, database.DeleteFrom("orders").Key(2, 2))
+	must(t, err)
+	if got := []any{deleted.Affected, item(1, 1), item(2, 1), item(2, 2)}; got[0] != uint64(1) || got[1] != int64(31) || got[2] != int64(32) || got[3] != nil {
+		t.Fatalf("read %v", got)
 	}
 }

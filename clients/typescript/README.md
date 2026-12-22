@@ -91,10 +91,11 @@ full-table scans") to flag `.whole()`, `.planned()`, and unbounded
   greeting with `ProtocolMismatch`, which `connect` rejects with; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **Every statement of a sharded database goes to the server the client
-  is connected to,** which sends it on to its shard: one round trip more
-  inside the cluster. The Rust client sends a statement that is for one
-  shard straight to that shard.
+- **A transaction of a sharded database goes through the server the
+  client is connected to,** which sends each of its statements on to its
+  shard: one round trip more inside the cluster. The Rust client begins
+  it on the shards themselves. A statement outside a transaction is sent
+  to its shard as the Rust client sends it (see "Administration").
 - `serial(work)` begins a serial transaction on a directory held in
   the application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -411,6 +412,25 @@ so, it runs `work` beside the other writers again for as long as it
 conflicts, up to 24 runs in all, and then rejects with the last
 `Conflict`.
 
+A client whose server says in its greeting that the database is sharded
+reads the database's shard map and tables with its first statement, and
+from then on sends a statement outside a transaction (a query, insert,
+update or delete, a prepared one, or a batch) that is for one shard by
+its shard key straight to that shard: as the database `<name>--<n>`,
+with the same password or role, settings and TLS, on connections of its
+own. A query that names no way in (`planned()`) is for one shard too
+where its filter gives each column of the shard key one value (`eq` or
+`isNotDistinctFrom`) and holds nothing but comparisons of the table's
+own columns with values of their types, and `isNull`, joined by `and`. A
+statement that reads only reference tables goes to any shard, and
+everything else to the database itself, as does every statement of a
+transaction. A shard key counts only as values of its columns' own
+types: `1` for an int column, never `float(1)` or `"1"`. A shard that
+answers `WrongShard` (its shards were split since the map was read) has
+run nothing: the map is read again, and the statement goes to the
+database itself that once. A database that is not sharded is asked for
+nothing more.
+
 `shardDatabase(name, shards, tables)` makes a database sharded where it
 is, of at least `shards` shards, with nothing copied and writes refused
 only for moments (`docs/SCALING.md`, section 7). Of a database that is
@@ -505,6 +525,10 @@ npm test
   example `docs/PROTOCOL.md` gives where it gives one, and otherwise
   against bytes written out from the layout its tables give; what the
   builders refuse, and what a browser refuses.
+- `test/shards.test.ts`: the hash of a shard key against the vectors of
+  `docs/PROTOCOL.md`, the shard map read from its text, where each
+  statement is sent by it, and a client over a transport that answers
+  as a sharded database and its shards.
 - `test/values.test.ts`: JavaScript values, URLs and rows, without a server.
 - `test/integration.test.ts`: every kind of request against a real
   server, in the clear, under TLS with the certificates of

@@ -398,22 +398,33 @@ class NewRequestsTest {
 
     // ----------------------------------------------- against a scripted wire
 
-    /** One payload of a request, read as far as its tag. */
-    record Sent(int kind, byte[] payload) {
+    /** One payload of a request, read as far as its tag, and the database its connection greeted. */
+    record Sent(int kind, byte[] payload, String database) {
         String hex() {
             return Describe.hex(payload);
         }
     }
 
-    /** A transport that records each request and answers as the test says. */
+    /**
+     * A transport that records each request and answers as the test says,
+     * and the greeting with {@code name} as the server's name.
+     */
     static final class Recorder implements Conn.KeepsStatements {
         final List<Sent> sent;
         private final Function<Sent, byte[]> answer;
+        private final String name;
+        /** The database the greeting named. */
+        private String database;
         boolean closed;
 
         Recorder(List<Sent> sent, Function<Sent, byte[]> answer) {
+            this(sent, answer, "scripted");
+        }
+
+        Recorder(List<Sent> sent, Function<Sent, byte[]> answer, String name) {
             this.sent = sent;
             this.answer = answer;
+            this.name = name;
         }
 
         @Override
@@ -423,10 +434,12 @@ class NewRequestsTest {
             r.varintBits();
             int kind = r.u8();
             if (kind == Codec.HELLO) {
+                r.u32();
+                database = r.text();
                 Codec.Writer w = new Codec.Writer();
                 w.u8(Codec.R_HELLO);
                 w.u32(Codec.PROTOCOL_VERSION);
-                w.text("scripted");
+                w.text(name);
                 return frames(w);
             }
             if (kind == Codec.PING) {
@@ -435,7 +448,7 @@ class NewRequestsTest {
             if (kind == Codec.ADMIN) {
                 kind = 100 + r.u8();
             }
-            Sent request = new Sent(kind, payload);
+            Sent request = new Sent(kind, payload, database);
             sent.add(request);
             byte[] answered = answer.apply(request);
             if (answered == null) {

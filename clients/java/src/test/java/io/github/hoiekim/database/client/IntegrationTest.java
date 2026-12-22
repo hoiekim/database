@@ -2764,8 +2764,9 @@ class IntegrationTest {
 
     /**
      * A sharded database, on a server that is a cluster of one: the client
-     * sends it every statement, and the server sends each on to its shard.
-     * The server must be built with the cluster feature.
+     * sends a statement for one shard straight to it, and the rest to the
+     * server, which sends each on to its shard. The server must be built
+     * with the cluster feature.
      */
     @Nested
     @DisabledIfEnvironmentVariable(named = "DATABASE_TEST_EMBEDDED", matches = ".+", disabledReason = TestServer.SERVER_ALONE)
@@ -2865,6 +2866,59 @@ class IntegrationTest {
 
             admin.dropDatabase("shop");
             assertEquals(List.of(), admin.listDatabases());
+        }
+
+        /**
+         * A statement for one shard is sent straight to that shard, on a
+         * connection of the client's own to it, and reads and writes there
+         * what it would through the database; what names no one shard, and
+         * a transaction, go through the server.
+         */
+        @Test
+        void aStatementForOneShardGoesStraightToIt() {
+            TestServer own = new TestServer(null, Map.of("DATABASE_CLUSTER", "{dir}/cluster", "DATABASE_ARCHIVE", "{dir}/archive",
+                    "DATABASE_NODE", "127.0.0.1:{port}", "DATABASE_IDLE_SECONDS", "0"));
+            later(own::stop);
+            later(own.admin()).admin().createShardedDatabase("shop", TestServer.PASSWORD, 4);
+            Client shop = later(Client.connect(own.config("shop")));
+            shop.createShardedTable(new TableDef("orders").column(new ColumnDef("customer", Type.INT))
+                    .column(new ColumnDef("n", Type.INT)).column(new ColumnDef("item", Type.INT))
+                    .primaryKey(List.of("customer", "n")), List.of("customer"));
+            shop.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.INT))
+                    .column(new ColumnDef("price", Type.INT)).primaryKey(List.of("id")));
+            shop.insert(Insert.into("items").columns(List.of("id", "price")).values(List.of(1, 5)).values(List.of(2, 7)));
+
+            // Customer 1 is in shard 2 of the four, and customer 2 in shard 1.
+            // A query whose filter gives the shard key one value goes to its
+            // shard.
+            assertEquals(0, shop.query(Query.table("orders").planned().filter(col("customer").eq(1))).size());
+            assertEquals(List.of(2), shop.shards.reached());
+            for (long customer = 1; customer <= 2; customer++) {
+                shop.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", customer * 10));
+            }
+            shop.update(item(1, 11));
+            shop.batch(new Batch().add(item(2, 21)).expect(1)
+                    .add(Insert.into("orders").set("customer", 2).set("n", 2).set("item", 22)));
+            Prepared byKey = new Prepared(Query.table("orders").key(List.of(Expr.param(0), Expr.param(1))));
+            assertEquals(List.of(22L), shop.execute(byKey, List.of(2, 2)).column("item"));
+            assertEquals(List.of(11L, 21L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+            assertEquals(List.of(1, 2), shop.shards.reached(), "the client reached the shards of the two customers");
+            // Each shard holds what was sent to it.
+            assertEquals(List.of(2L, 2L), later(Client.connect(own.config("shop--1"))).query(Query.table("orders").planned()).column("customer"));
+            assertEquals(List.of(1L), later(Client.connect(own.config("shop--2"))).query(Query.table("orders").planned()).column("customer"));
+
+            // A reference table is read on a shard, and a query of every
+            // shard through the database.
+            assertEquals(7L, shop.queryOne(Query.table("items").key(List.of(2))).get("price"));
+            assertEquals(List.of(0, 1, 2), shop.shards.reached());
+            assertEquals(3, shop.query(Query.table("orders").planned()).size());
+            assertEquals(List.of(21L, 22L), shop.query(Query.table("orders").planned().filter(col("customer").eq(2))
+                    .orderBy(col("n"))).column("item"));
+            // A transaction across the two shards, and a delete on one.
+            assertEquals(2L, shop.<Long>transaction(tx -> tx.update(item(1, 31)).affected() + tx.update(item(2, 32)).affected()));
+            assertEquals(1L, shop.delete(Delete.from("orders").key(List.of(2, 2))).affected());
+            assertEquals(List.of(31L, 32L), List.of(itemOf(shop, 1), itemOf(shop, 2)));
+            assertTrue(shop.get("orders", List.of(2, 2)).isEmpty());
         }
     }
 }

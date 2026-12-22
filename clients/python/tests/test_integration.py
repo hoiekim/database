@@ -1774,6 +1774,70 @@ class Sharded(unittest.TestCase):
         self.assertEqual(admin.admin.list_databases(), [])
         self.code(ErrorCode.ACCESS_DENIED, Client.connect, own.config("shop--0"))
 
+    def test_a_statement_for_one_shard_is_sent_straight_to_it(self) -> None:
+        assert isinstance(server, Server)
+        if not cluster_built(server):
+            self.skipTest("the server was built without `cluster`")
+        own = Server(cluster=True)
+        self.addCleanup(own.stop)
+        admin = own.admin()
+        self.addCleanup(admin.close)
+        admin.admin.create_sharded_database("market", PASSWORD, 4)
+        market = Client.connect(own.config("market"))
+        self.addCleanup(market.close)
+        market.create_sharded_table(TableDef("orders").column(ColumnDef("customer", Type.INT)).column(ColumnDef("n", Type.INT)).column(ColumnDef("item", Type.INT)).primary_key(["customer", "n"]), ["customer"])
+        market.create_reference_table(TableDef("items").column(ColumnDef("id", Type.INT)).column(ColumnDef("price", Type.INT)).primary_key(["id"]))
+        # The map and the tables are read with the first statement, this
+        # write to a reference table, which then goes to the database.
+        market.insert(Insert.into("items").set("id", 1).set("price", 10))
+
+        # The database each statement is sent to: that of the connection
+        # it is sent on.
+        asked: List[str] = []
+        acquire = connections.Pool.acquire
+
+        def noted(pool: connections.Pool) -> connections.Lease:
+            asked.append(pool.config.database)
+            return acquire(pool)
+
+        customers = range(1, 9)
+        with mock.patch.object(connections.Pool, "acquire", noted):
+            for customer in customers:
+                market.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", customer * 10))
+            for customer in customers:
+                self.assertEqual(market.query_one(Query.table("orders").key([customer, 1]))["item"], customer * 10)
+            _, again = market.batch(Batch().add(Update.table("orders").key([1, 1]).set("item", 11)).add(Query.table("orders").key([1, 1])))
+            self.assertEqual(again.one()["item"], 11)
+        # None went to the database itself: each went to the shard that
+        # holds its customer, customer 1's to shard 2 and customer 2's to
+        # shard 1, as their hashes say.
+        self.assertNotIn("market", asked)
+        held: List[List[int]] = []
+        for n in range(4):
+            shard = Client.connect(own.config(f"market--{n}"))
+            self.addCleanup(shard.close)
+            held.append(shard.query(Query.table("orders").planned()).column("customer"))
+            self.assertEqual(asked.count(f"market--{n}"), 2 * len(held[n]) + (1 in held[n]), held)
+        self.assertEqual(sorted(sum(held, [])), list(customers))
+        self.assertIn(1, held[2])
+        self.assertIn(2, held[1])
+
+        # A reference table is read on a shard, and so is a query whose
+        # filter gives the shard key one value, on that value's shard; a
+        # query that names no shard key, and a transaction, go to the
+        # database itself.
+        del asked[:]
+        with mock.patch.object(connections.Pool, "acquire", noted):
+            self.assertEqual(market.query_one(Query.table("items").key([1]))["price"], 10)
+            self.assertEqual(market.query(Query.table("orders").planned().filter(col("customer").eq(3))).column("item"), [30])
+            self.assertEqual(len(market.query(Query.table("orders").planned())), len(customers))
+            market.transaction(lambda tx: tx.update(Update.table("orders").key([2, 1]).set("item", 21)))
+        self.assertRegex(asked[0], r"^market--[0-3]$")
+        third = next(n for n, customers_held in enumerate(held) if 3 in customers_held)
+        self.assertEqual(asked[1:], [f"market--{third}", "market", "market"])
+        self.assertEqual(market.query_one(Query.table("orders").key([2, 1]))["item"], 21)
+        admin.admin.drop_database("market")
+
 
 @unittest.skipIf(EMBEDDED, SERVER_ALONE)
 class OverASocket(unittest.TestCase):

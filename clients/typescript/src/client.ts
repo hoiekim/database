@@ -4,6 +4,7 @@ import type * as ast from "./ast.js";
 import { ColumnDef, Delete, IndexDef, Insert, Query, RIGHT_NAMES, type Rights, TableDef, TableDelete, TableQuery, TableUpdate, Update, rightsBits, type Arg } from "./builders.js";
 import { type Config, type Conn, type Connector, type Lease, Pool, configFromUrl } from "./conn.js";
 import { DbError, ErrorCode } from "./errors.js";
+import { Shards } from "./shards.js";
 import { type ReadValue, Timestamp, type Value, type WireValue, fromWire, toWire } from "./values.js";
 
 function unexpected(what: string): DbError {
@@ -605,9 +606,14 @@ export class LockGuard {
  */
 const RUNS_ACROSS = 24;
 
+/** The requests that go straight to a shard of a sharded database, where they are for one. */
+const ROUTED: ReadonlySet<ast.Request["kind"]> = new Set(["query", "insert", "update", "delete", "prepared", "batch"]);
+
 /** A handle on the database. It keeps a small pool of connections and opens them as they are needed. */
 export class Client extends Db {
   private readonly pool: Pool;
+  /** What the client keeps of a sharded database, from when a server says the database is one. */
+  private readonly shards: Shards;
 
   private constructor(readonly config: Config, connector?: Connector) {
     super();
@@ -615,6 +621,7 @@ export class Client extends Db {
     if (runs != null && (!Number.isSafeInteger(runs) || runs < 0)) throw new RangeError(`optimisticRuns must be a whole number of runs, not ${String(runs)}`);
     // A configuration without the setting, as one made before it was: the default.
     this.pool = new Pool(runs == null ? { ...config, optimisticRuns: 2 } : config, connector);
+    this.shards = new Shards(this.pool);
   }
 
   /**
@@ -638,8 +645,35 @@ export class Client extends Db {
     return client;
   }
 
-  call(request: ast.Request): Promise<ast.Response> {
+  async call(request: ast.Request): Promise<ast.Response> {
+    if (this.pool.sharded) {
+      const answers = await this.onItsShard(request, 1);
+      if (answers !== null) return answers[0]!;
+    }
     return this.pool.with((conn) => conn.call(request));
+  }
+
+  /**
+   * Sends a statement or a batch of a sharded database straight to the
+   * shard that holds every row it names, or to any shard if it reads
+   * only reference tables, and gives the answers of its `statements`.
+   * Gives `null` where there is no such shard: the request then goes to
+   * the database itself.
+   */
+  private async onItsShard(request: ast.Request, statements: number): Promise<ast.Response[] | null> {
+    if (!ROUTED.has(request.kind)) return null;
+    const shard = await this.shards.shardFor(request);
+    if (shard === null) return null;
+    try {
+      return await this.shards.pool(shard).with((conn) => (request.kind === "batch" ? conn.callBatch(request, statements) : conn.call(request).then((answer) => [answer])));
+    } catch (e) {
+      if (!(e instanceof DbError && e.code === ErrorCode.WrongShard)) throw e;
+      // The map this client keeps is old: it is read again, and the
+      // request, which the shard did not run, goes the long way this
+      // once.
+      await this.shards.readAgain();
+      return null;
+    }
   }
 
   /** Whether the server answers. */
@@ -680,6 +714,7 @@ export class Client extends Db {
    */
   close(): void {
     this.pool.clear();
+    this.shards.clear();
   }
 
   // ---- transactions
@@ -849,7 +884,8 @@ export class Client extends Db {
     if (!(batch instanceof Batch)) throw new TypeError("expected a Batch");
     const statements = batch.items.length;
     if (statements === 0) return [];
-    const answers = await this.pool.with((conn) => conn.callBatch({ kind: "batch", items: [...batch.items] }, statements));
+    const request: ast.Request & { kind: "batch" } = { kind: "batch", items: [...batch.items] };
+    const answers = (this.pool.sharded ? await this.onItsShard(request, statements) : null) ?? (await this.pool.with((conn) => conn.callBatch(request, statements)));
     return answers.map(rows);
   }
 

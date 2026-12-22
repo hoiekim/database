@@ -6,6 +6,7 @@ import java.io.PipedOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -30,6 +31,8 @@ public final class Client extends Db implements AutoCloseable {
 
     private final Config config;
     final Pool pool;
+    /** What the client keeps of a sharded database: see {@link #onItsShard}. */
+    final Shards shards = new Shards();
 
     private Client(Config config, Connector connector) {
         this.config = config;
@@ -89,9 +92,49 @@ public final class Client extends Db implements AutoCloseable {
 
     @Override
     Response call(Request request) {
+        Response answer = onItsShard(request, Conn::call);
+        if (answer != null) {
+            return answer;
+        }
         try (Lease lease = pool.acquire()) {
             return lease.conn().call(request);
         }
+    }
+
+    /**
+     * Sends a statement or a batch of a sharded database, outside a
+     * transaction, straight to the shard that holds every row it names, by
+     * {@code send} on a connection to that shard, and gives the answer. Gives
+     * null where there is no such shard, or the database is not sharded: the
+     * request then goes to the database itself. A shard that says the map
+     * this client keeps is old has run nothing: the map is read again, and
+     * null is given, so that the request goes to the database itself that
+     * once. Any other error is thrown, as on any connection, and nothing is
+     * sent again.
+     */
+    private <T> T onItsShard(Request request, BiFunction<Conn, Request, T> send) {
+        switch (request.kind) {
+            case Codec.QUERY, Codec.INSERT, Codec.UPDATE, Codec.DELETE, Codec.PREPARED, Codec.BATCH -> {}
+            default -> {
+                return null;
+            }
+        }
+        if (!pool.sharded) {
+            return null;
+        }
+        int shard = shards.shardFor(shards.read(pool), request);
+        if (shard < 0) {
+            return null;
+        }
+        try (Lease lease = shards.pool(pool, shard).acquire()) {
+            return send.apply(lease.conn(), Shards.fresh(request));
+        } catch (DbException e) {
+            if (e.code() != ErrorCode.WRONG_SHARD) {
+                throw e;
+            }
+        }
+        shards.readAgain(pool);
+        return null;
     }
 
     /** Whether the server answers: throws if it does not. */
@@ -135,6 +178,7 @@ public final class Client extends Db implements AutoCloseable {
     @Override
     public void close() {
         pool.clear();
+        shards.clear();
     }
 
     // ----------------------------------------------------------- transactions
@@ -427,9 +471,11 @@ public final class Client extends Db implements AutoCloseable {
             return List.of();
         }
         Request request = batch.request();
-        List<Response> answers;
-        try (Lease lease = pool.acquire()) {
-            answers = lease.conn().callBatch(request, statements);
+        List<Response> answers = onItsShard(request, (conn, sent) -> conn.callBatch(sent, statements));
+        if (answers == null) {
+            try (Lease lease = pool.acquire()) {
+                answers = lease.conn().callBatch(request, statements);
+            }
         }
         List<Rows> results = new ArrayList<>(statements);
         for (Response answer : answers) {

@@ -13,6 +13,7 @@ import { after, before, describe, test } from "node:test";
 import { createServer as createTlsServer } from "node:tls";
 import { promisify } from "node:util";
 
+import { Reader } from "../src/codec.js";
 import { Conn } from "../src/conn.js";
 import { dial, unlike } from "../src/socket.js";
 import {
@@ -2716,5 +2717,101 @@ describe("against a cluster of one server, a sharded database", { skip: serverAl
 
     await admin.admin.dropDatabase("shop");
     assert.deepEqual(await admin.admin.listDatabases(), []);
+  });
+
+  test("a statement for one shard is sent straight to it", async () => {
+    const admin = await server.admin();
+    opened.push(admin);
+    await admin.admin.createShardedDatabase("market", PASSWORD, 4);
+    // The client reaches the server through a forwarder, which counts
+    // the requests each database is sent after the greeting.
+    const asked = new Map<string, number>();
+    const sockets = new Set<Socket>();
+    const forwarder = createServer((client) => {
+      const upstream = createConnection(server.port, "127.0.0.1");
+      for (const socket of [client, upstream]) {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        socket.on("error", () => undefined);
+      }
+      client.on("close", () => upstream.destroy());
+      upstream.on("close", () => client.destroy());
+      upstream.pipe(client);
+      let database: string | null = null;
+      let held = Buffer.alloc(0);
+      client.on("data", (piece: Buffer) => {
+        upstream.write(piece);
+        held = Buffer.concat([held, piece]);
+        while (held.length >= 4 && held.length >= 4 + held.readUInt32LE(0)) {
+          const payload = held.subarray(4, 4 + held.readUInt32LE(0));
+          held = held.subarray(4 + payload.length);
+          if (database === null) {
+            // The greeting: its `timeout_ms`, its tag, the version, then the database.
+            const r = new Reader(payload);
+            r.varint();
+            r.u8();
+            r.u32();
+            database = r.text();
+          } else {
+            asked.set(database, (asked.get(database) ?? 0) + 1);
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => forwarder.listen(0, "127.0.0.1", resolve));
+    const count = (database: string): number => asked.get(database) ?? 0;
+    const toShards = (): number => [0, 1, 2, 3].reduce((sum, n) => sum + count(`market--${n}`), 0);
+    try {
+      const db = await Client.connect({ ...server.config("market"), port: (forwarder.address() as AddressInfo).port });
+      opened.push(db);
+      await db.createShardedTable(new TableDef("orders").column(new ColumnDef("customer", Type.Int)).column(new ColumnDef("n", Type.Int)).column(new ColumnDef("item", Type.Int)).primaryKey(["customer", "n"]), ["customer"]);
+      await db.createReferenceTable(new TableDef("items").column(new ColumnDef("id", Type.Int)).column(new ColumnDef("price", Type.Int)).primaryKey(["id"]));
+      // The map and the tables are read with the first statement, this
+      // write to a reference table, which then goes to the database.
+      await db.insert(Insert.into("items").set("id", 1).set("price", 10));
+      const whole = count("market");
+      assert.equal(toShards(), 0);
+
+      const customers = [1, 2, 3, 4, 5, 6, 7, 8];
+      for (const customer of customers) await db.insert(Insert.into("orders").set("customer", customer).set("n", 1).set("item", customer * 10));
+      for (const customer of customers) assert.equal((await db.get("orders", [customer, 1]))?.get("item"), customer * 10);
+      const [, again] = await db.batch(new Batch().add(Update.table("orders").key([1, 1]).set("item", 11)).add(Query.table("orders").key([1, 1])));
+      assert.equal(again!.one().get("item"), 11);
+      // None of them went to the database itself.
+      assert.equal(count("market"), whole);
+      // Each shard was sent the statements for the customers it holds:
+      // customer 1's in shard 2 and customer 2's in shard 1, as their
+      // hashes say.
+      const holders: number[][] = [];
+      for (let n = 0; n < 4; n++) {
+        const shard = await Client.connect(server.config(`market--${n}`));
+        opened.push(shard);
+        const held = (await shard.query(Query.table("orders").planned())).column("customer") as number[];
+        holders.push(held);
+        assert.equal(count(`market--${n}`), 2 * held.length + (held.includes(1) ? 1 : 0), `shard ${n} holds ${String(held)}`);
+      }
+      assert.deepEqual(holders.flat().sort((a, b) => a - b), customers);
+      assert.ok(holders[2]!.includes(1) && holders[1]!.includes(2), String(holders));
+
+      // A reference table is read on a shard, and so is a query whose
+      // filter gives the shard key one value, on that value's shard; a
+      // query that names no shard key, and a transaction, go to the
+      // database itself.
+      const sent = toShards();
+      assert.equal((await db.get("items", [1]))?.get("price"), 10);
+      const third = `market--${holders.findIndex((held) => held.includes(3))}`;
+      const before = count(third);
+      assert.deepEqual((await db.query(Query.table("orders").planned().filter(col("customer").eq(3)))).column("item"), [30]);
+      assert.equal(count(third), before + 1);
+      assert.deepEqual([count("market"), toShards()], [whole, sent + 2]);
+      assert.equal((await db.query(Query.table("orders").planned())).length, customers.length);
+      await db.transaction((tx) => tx.update(Update.table("orders").key([2, 1]).set("item", 21)));
+      assert.deepEqual([count("market"), toShards()], [whole + 3, sent + 2]);
+      assert.equal((await db.get("orders", [2, 1]))?.get("item"), 21);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => forwarder.close(resolve));
+    }
+    await admin.admin.dropDatabase("market");
   });
 });

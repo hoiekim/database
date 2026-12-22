@@ -864,6 +864,9 @@ type conn struct {
 	// unsent is whether the last request ended without having left: it
 	// was refused here, before a byte of it was written.
 	unsent bool
+	// sharded is whether the server's greeting said the database is a
+	// sharded one.
+	sharded bool
 }
 
 // rememberedStatements is how many statements a connection remembers
@@ -961,6 +964,7 @@ func openConn(ctx context.Context, config *Config, tlsConfig *tls.Config) (*conn
 		c.close()
 		return nil, err
 	}
+	c.sharded = strings.HasSuffix(answer.text, shardedSuffix)
 	return c, nil
 }
 
@@ -1276,6 +1280,8 @@ type pool struct {
 	// begunContended counts the transactions begun while conflicts were
 	// the rule: see firstRun.
 	begunContended atomic.Uint32
+	// sharded is whether a server has said the database is a sharded one.
+	sharded atomic.Bool
 }
 
 // conflictsMost is where pool.conflicts stops rising, and conflictsMany
@@ -1355,6 +1361,9 @@ func (p *pool) acquire(ctx context.Context) (*lease, error) {
 			if err != nil {
 				<-p.slots
 				return nil, err
+			}
+			if c.sharded {
+				p.sharded.Store(true)
 			}
 			return &lease{pool: p, conn: c, generation: generation}, nil
 		}

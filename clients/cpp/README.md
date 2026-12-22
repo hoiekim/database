@@ -85,10 +85,21 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   greeting with `ProtocolMismatch`, which the connection throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **Every statement of a sharded database goes to the server the client
-  is connected to**, which sends it on to the shard: one round trip more
-  inside the cluster. The Rust client sends a statement that is for one
-  shard straight to that shard.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on: one
+  round trip more inside the cluster, where the Rust client runs it on
+  the shards itself. Outside a transaction a statement for one shard
+  goes straight to it, as with the Rust client: told by the server's
+  greeting that the database is sharded, the client reads its shard map
+  (and its tables) once, and sends a query, insert, update, delete,
+  prepared statement or batch whose rows are all one shard's by their
+  shard key to that shard, as the database `shop--<n>` with the same
+  password, role, options and TLS; one that reads only reference tables
+  to any shard; and everything else to the server it is connected to.
+  A statement names its rows' shard by key ranges that fix the shard
+  key, by the rows it inserts, or, for a query of no way in (`planned`),
+  by a filter of `and`ed comparisons of its own columns with values of
+  their own types, one of which is the shard key `eq` one value.
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -440,8 +451,10 @@ same calls; `docs/CLIENT.md` says what else differs there. A shard key
 that is empty, or is not the first columns of the table's primary key,
 throws a `DbError` of code `InvalidRequest` before anything is sent.
 `ErrorCode::WrongShard` is what a shard answers when it is sent a row
-that is another shard's: only a client connected to a shard by the
-shard's own name (`shop--0`) can be told so.
+that is another shard's, as when the shards changed since the client
+read its map: the client then reads the map again and sends the
+statement to the database itself, that once, so only a client
+connected to a shard by the shard's own name (`shop--0`) is told so.
 
 `admin.admin().shard_database(name, shards, tables)` makes a database
 sharded where it is, of at least `shards` shards, with nothing copied
@@ -541,6 +554,12 @@ has no server to run against is reported as skipped.
   methods, and a shard key that is not the first columns of the primary
   key is refused before a connection is opened.
 - `tests/values.cpp`: values, URLs and rows, without a server.
+- `tests/shards.cpp`: the hash of a shard key and the shard map as
+  `docs/PROTOCOL.md` gives them, which shard each kind of statement is
+  for, and, against a sharded database played as a `Transport`, that a
+  statement for one shard is sent on a connection to that shard, and
+  that one refused with `WrongShard` is sent to the database itself
+  once the map is read again.
 - `tests/transport.cpp`: what a connection sends, seen by a server played
   by the test over a Unix domain socket: when a prepared statement goes
   with its text and when by its number, and that a transaction's
@@ -554,7 +573,8 @@ has no server to run against is reported as skipped.
   in the clear, under TLS with the certificates of
   `protocol/fixtures/tls` and over a Unix domain socket; connecting as a
   role; the archive, holds, moves, two servers of a cluster, and a
-  sharded database on a cluster of one server.
+  sharded database on a cluster of one server, whose statements for one
+  shard go straight to it.
   Skipped if no server binary is found; `DATABASE_BIN` names
   one, and a test fails if it names one that is not there. The tests of
   holds, moves, clusters and the sharded database are skipped when the

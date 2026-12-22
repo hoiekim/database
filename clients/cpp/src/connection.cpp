@@ -45,6 +45,10 @@ namespace {
 /// `shop/reader`.
 constexpr char ROLE_SEPARATOR = '/';
 
+/// What the server's name in its answer to the greeting ends in on a
+/// connection to a sharded database.
+constexpr std::string_view SHARDED = " (sharded)";
+
 /// The flag that makes `send` return an error instead of raising SIGPIPE
 /// when the peer has gone. Where there is none, the socket is told with
 /// SO_NOSIGPIPE instead when it is made.
@@ -1171,9 +1175,12 @@ Conn::Conn(const Config& config, std::shared_ptr<const detail::TlsContext> conte
         hello.password = config.password;
         hello.client = config.name;
         const codec::Response answer = exchange(hello, after(config.connect_timeout));
-        if (!std::holds_alternative<codec::response::Hello>(answer)) {
+        const auto* welcome = std::get_if<codec::response::Hello>(&answer);
+        if (welcome == nullptr) {
             throw lost("unexpected answer to the greeting");
         }
+        const std::string_view server = welcome->server;
+        sharded_ = server.size() >= SHARDED.size() && server.substr(server.size() - SHARDED.size()) == SHARDED;
     } catch (...) {
         close();
         throw;

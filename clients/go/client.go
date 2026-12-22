@@ -574,6 +574,9 @@ type Client struct {
 	statements
 	config Config
 	pool   *pool
+	// shards is what the client keeps of a sharded database: see
+	// onItsShard.
+	shards shards
 }
 
 var _ Db = (*Client)(nil)
@@ -628,6 +631,13 @@ func Connect(ctx context.Context, url string) (*Client, error) {
 func (c *Client) Config() Config { return c.config }
 
 func (c *Client) call(ctx context.Context, req request) (response, error) {
+	var res response
+	if done, err := c.onItsShard(ctx, req, func(l *lease) (err error) {
+		res, err = l.conn.call(ctx, req)
+		return err
+	}); done {
+		return res, err
+	}
 	l, err := c.pool.acquire(ctx)
 	if err != nil {
 		return response{}, err
@@ -643,6 +653,7 @@ func (c *Client) Ping(ctx context.Context) error { return ok(c.call(ctx, plain(r
 // reconnects.
 func (c *Client) Close() error {
 	c.pool.clear()
+	c.shards.clear()
 	return nil
 }
 

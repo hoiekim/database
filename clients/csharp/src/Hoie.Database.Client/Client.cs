@@ -586,7 +586,42 @@ public sealed class Client : Db, IAsyncDisposable
     }
 
     public override Task<Response> CallAsync(Request request, CancellationToken cancellationToken = default) =>
-        _pool.WithAsync(conn => conn.CallAsync(request, cancellationToken), cancellationToken);
+        SendAsync(request, conn => conn.CallAsync(request, cancellationToken), cancellationToken);
+
+    /// <summary>
+    /// Sends a request with <paramref name="call"/> on a connection of the
+    /// pool. Of a sharded database, a statement or a batch goes straight to
+    /// the shard that holds every row it names, if there is one.
+    /// </summary>
+    private Task<T> SendAsync<T>(Request request, Func<Conn, Task<T>> call, CancellationToken cancellationToken) =>
+        _pool.Sharded && request is Request.Query or Request.Insert or Request.Update or Request.Delete or Request.Prepared or Request.Batch
+            ? OnItsShardAsync(request, call, cancellationToken)
+            : _pool.WithAsync(call, cancellationToken);
+
+    /// <summary>
+    /// Sends a statement or a batch of a sharded database to the shard that
+    /// holds every row it names, or where there is no such shard to the
+    /// database itself.
+    /// </summary>
+    private async Task<T> OnItsShardAsync<T>(Request request, Func<Conn, Task<T>> call, CancellationToken cancellationToken)
+    {
+        Shards? shards = await _pool.ShardsAsync(cancellationToken).ConfigureAwait(false);
+        if (shards?.ShardFor(request) is uint shard)
+        {
+            try
+            {
+                return await shards.PoolOf(_pool, shard).WithAsync(call, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DbException e) when (e.Code == ErrorCode.WrongShard)
+            {
+                // The map this client keeps is old: it is read again, and the
+                // statement, which the shard did not run, goes the long way
+                // this once.
+                await shards.ReadAgainAsync(_pool, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        return await _pool.WithAsync(call, cancellationToken).ConfigureAwait(false);
+    }
 
     /// <summary>Whether the server answers.</summary>
     public async Task PingAsync(CancellationToken cancellationToken = default) =>
@@ -994,7 +1029,8 @@ public sealed class Client : Db, IAsyncDisposable
         {
             return [];
         }
-        Response[] answers = await _pool.WithAsync(conn => conn.CallBatchAsync(new Request.Batch(batch.Items), statements, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var request = new Request.Batch(batch.Items);
+        Response[] answers = await SendAsync(request, conn => conn.CallBatchAsync(request, statements, cancellationToken), cancellationToken).ConfigureAwait(false);
         return answers.Select(RowsOf).ToArray();
     }
 

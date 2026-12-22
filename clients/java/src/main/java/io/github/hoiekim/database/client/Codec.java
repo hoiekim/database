@@ -119,6 +119,8 @@ final class Codec {
     /** The admin request {@code Shard}, named apart from the request {@link #SHARD}. */
     static final int SHARD_DATABASE = 25;
 
+    /** Under {@link #SHARD}: the shard map of a sharded database. */
+    static final int SHARD_MAP = 1;
     /** Under {@link #SHARD}: a table of a sharded database, made with how it is split. */
     static final int SHARD_CREATE_TABLE = 2;
 
@@ -1418,14 +1420,15 @@ final class Codec {
     }
 
     /**
-     * What a sharded database is asked. A table is made with the number of
-     * leading columns of its primary key that are its shard key, 0 for a
-     * reference table.
+     * What a sharded database is asked: its map, or a table, made with the
+     * number of leading columns of its primary key that are its shard key, 0
+     * for a reference table.
      */
     private static void putShard(Writer w, Object[] args) {
         int sub = (Integer) args[0];
         w.u8(sub);
         switch (sub) {
+            case SHARD_MAP -> {}
             case SHARD_CREATE_TABLE -> {
                 putTable(w, (TableSpec) args[1]);
                 w.varint((Long) args[2]);

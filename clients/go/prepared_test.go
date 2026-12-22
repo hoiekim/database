@@ -203,32 +203,45 @@ func TestRightsAreNamedAsTheServerNamesThem(t *testing.T) {
 // ------------------------------------------------------------------ played
 
 // played is a server played by the test, over a Unix domain socket:
-// every request it is sent is kept, without its length and timeout, and
-// answered by answer, which is given that and how many requests came
-// before it. A greeting and a ping are answered by themselves, and not
-// kept. It is also a Transport, as the database held in a process is
-// (near): there each request is one Call, and calls counts them.
+// every request it is sent is kept, without its length and timeout, with
+// the database its connection greeted, and answered by answer, which is
+// given that and how many requests came before it. A greeting and a ping
+// are answered by themselves, and not kept: a greeting with name as the
+// server's name. It is also a Transport, as the database held in a
+// process is (near): there each request is one Call, and calls counts
+// them.
 type played struct {
 	mu     sync.Mutex
 	sent   [][]byte
+	on     []string
 	calls  int
+	name   string
 	answer func(req []byte, before int) [][]byte
+	// greetedNear is the database the Transport was last greeted with.
+	greetedNear string
 }
 
-// reply is the answer to one frame, without its length: each answer
-// after its own length.
-func (p *played) reply(payload []byte) []byte {
+// reply is the answer to one frame of a connection that greeted the
+// server with database, without its length: each answer after its own
+// length.
+func (p *played) reply(payload []byte, database *string) []byte {
 	_, n := binary.Uvarint(payload)
 	req := append([]byte(nil), payload[n:]...)
 	var answers [][]byte
 	switch req[0] {
 	case reqHello:
-		answers = [][]byte{{0x02, 0x0b, 0x00, 0x00, 0x00, 0x00}}
+		// The version, then the database's name after its length.
+		length, n := binary.Uvarint(req[5:])
+		p.mu.Lock()
+		*database = string(req[5+n : 5+n+int(length)])
+		p.mu.Unlock()
+		answers = [][]byte{append([]byte{0x02, 0x0b, 0x00, 0x00, 0x00, byte(len(p.name))}, p.name...)}
 	case reqPing:
 		answers = [][]byte{okAnswer}
 	default:
 		p.mu.Lock()
 		p.sent = append(p.sent, req)
+		p.on = append(p.on, *database)
 		before := len(p.sent) - 1
 		p.mu.Unlock()
 		answers = p.answer(req, before)
@@ -245,7 +258,7 @@ func (p *played) Call(_ context.Context, frame []byte) ([]byte, error) {
 	p.mu.Lock()
 	p.calls++
 	p.mu.Unlock()
-	return p.reply(frame[4:]), nil
+	return p.reply(frame[4:], &p.greetedNear), nil
 }
 
 func (p *played) Close() error { return nil }
@@ -283,6 +296,7 @@ func (p *played) client(t *testing.T) *Client {
 			}
 			go func() {
 				defer c.Close()
+				var greeted string
 				for {
 					var length [4]byte
 					if _, err := io.ReadFull(c, length[:]); err != nil {
@@ -292,7 +306,7 @@ func (p *played) client(t *testing.T) *Client {
 					if _, err := io.ReadFull(c, payload); err != nil {
 						return
 					}
-					if _, err := c.Write(p.reply(payload)); err != nil {
+					if _, err := c.Write(p.reply(payload, &greeted)); err != nil {
 						return
 					}
 				}

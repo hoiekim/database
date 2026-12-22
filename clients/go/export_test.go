@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"crypto/tls"
+	"slices"
 	"testing"
 	"time"
 )
@@ -81,6 +82,19 @@ func Idle(c *Client) int {
 	c.pool.mu.Lock()
 	defer c.pool.mu.Unlock()
 	return len(c.pool.idle)
+}
+
+// ShardsReached is the numbers of the shards of a sharded database the
+// client has sent a statement straight to.
+func ShardsReached(c *Client) []uint32 {
+	c.shards.mu.Lock()
+	defer c.shards.mu.Unlock()
+	reached := make([]uint32, 0, len(c.shards.pools))
+	for n := range c.shards.pools {
+		reached = append(reached, n)
+	}
+	slices.Sort(reached)
+	return reached
 }
 
 // CreateIndexIsVector checks that a request to create the index encodes

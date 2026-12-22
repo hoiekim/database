@@ -1134,6 +1134,8 @@ function putAdmin(w: Writer, a: ast.AdminRequest): void {
 
 function putShard(w: Writer, s: ast.ShardRequest): void {
   switch (s.kind) {
+    case "map":
+      return w.u8(1);
     case "create_table":
       w.u8(2);
       putTable(w, s.def);

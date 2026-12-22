@@ -1345,6 +1345,7 @@ void put_admin(Writer& w, const request::Admin& admin) {
 }
 
 // Which of a sharded database's requests `Shard` carries, after its tag.
+constexpr std::uint8_t SHARD_MAP = 1;
 constexpr std::uint8_t SHARD_CREATE_TABLE = 2;
 
 void put_request(Writer& w, const Request& request);
@@ -1415,10 +1416,15 @@ void put_request(Writer& w, const Request& request) {
         }
         void operator()(const request::Explain& r) const { put_inner(w, r.statement); }
         void operator()(const request::Shard& r) const {
+            if (std::holds_alternative<request::Shard::Map>(r.asked)) {
+                w.u8(SHARD_MAP);
+                return;
+            }
+            const request::Shard::CreateTable& create = std::get<request::Shard::CreateTable>(r.asked);
             w.u8(SHARD_CREATE_TABLE);
-            put_table(w, r.create_table.table);
-            w.varint(r.create_table.key);
-            w.flag(r.create_table.if_not_exists);
+            put_table(w, create.table);
+            w.varint(create.key);
+            w.flag(create.if_not_exists);
         }
     };
     std::visit(Visitor{w}, request);

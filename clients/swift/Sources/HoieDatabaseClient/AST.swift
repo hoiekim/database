@@ -657,8 +657,12 @@ struct ShardKeys: Equatable {
 }
 
 /// What a sharded database is asked beside what any database is. Of the
-/// requests of that kind, this client sends the one that makes a table.
+/// requests of that kind, this client sends the one that makes a table and
+/// the one for the map of the shards.
 enum ShardRequest: Equatable {
+    /// The shard map, answered as text: see "The shard map" in
+    /// docs/PROTOCOL.md.
+    case map
     /// `key` is how many of the first columns of the table's primary key
     /// are its shard key: 0 for a reference table, which every shard
     /// holds whole.

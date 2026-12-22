@@ -64,8 +64,9 @@ export const ErrorCode = {
   /**
    * A shard of a sharded database was sent a row whose shard key another
    * shard holds. Nothing was written. Only in answer to a statement sent
-   * to a shard by its own name: one sent to the database, as this client
-   * sends them, is taken to its shard by the server.
+   * to a shard by its own name: a client of the database that sends one
+   * to its shard and is answered so reads the shard map again and sends
+   * the statement to the database, which takes it to its shard.
    */
   WrongShard: 25,
   /**

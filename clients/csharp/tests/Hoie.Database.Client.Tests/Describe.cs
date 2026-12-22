@@ -423,6 +423,7 @@ internal static class Describe
             22 => new Ast.Request.Explain(GetRequest(r)),
             23 => new Ast.Request.Shard(r.U8() switch
             {
+                1 => new ShardRequest.Map(),
                 2 => new ShardRequest.CreateTable(Codec.GetTable(r), checked((uint)r.Varint()), r.Flag()),
                 _ => throw new ProtocolException("unknown request of a sharded database"),
             }),

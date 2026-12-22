@@ -72,11 +72,12 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   greeting with `ProtocolMismatch`, which `connect` raises; the client
   does not fall back to an older version. Upgrade the server first: a
   server answers every older client as before.
-- **A sharded database is reached through one server.** The client
-  sends every statement of a sharded database to the server it is
-  connected to, which sends it on to the shard: one round trip more
-  inside the cluster, where the Rust client sends a statement for one
-  shard straight to it.
+- **A transaction of a sharded database goes through the server the
+  client is connected to,** which sends each of its statements on to
+  its shard: one round trip more inside the cluster, where the Rust
+  client begins it on the shards themselves. A statement outside a
+  transaction is sent to its shard as the Rust client sends it (see
+  "Administration").
 - **Properties where Rust has methods without arguments:** `db.admin`
   and `db.roles`. Rights are `Rights`, an `enum.IntFlag`:
   `Rights.READ | Rights.INSERT`.
@@ -389,6 +390,25 @@ run as the only writer after conflicts and is refused so, it runs the
 work beside other writers again, up to 24 runs in all, and then raises
 the last conflict.
 
+A client whose server says in its greeting that the database is sharded
+reads the database's shard map and tables with its first statement, and
+from then on sends a statement outside a transaction (a query, insert,
+update or delete, a prepared one, or a batch) that is for one shard by
+its shard key straight to that shard: as the database `<name>--<n>`,
+with the same password or role, settings and TLS, on connections of its
+own. A query that names no way in (`planned()`) is for one shard too
+where its filter gives each column of the shard key one value (`eq` or
+`is_not_distinct_from`) and holds nothing but comparisons of the table's
+own columns with values of their types, and `is_null`, joined by `and`.
+A statement that reads only reference tables goes to any shard, and
+everything else to the database itself, as does every statement of a
+transaction. A shard key counts only as values of its columns' own
+types: `1` for an int column, never `1.0`, `True` or `"1"`. A shard that
+answers `WRONG_SHARD` (its shards were split since the map was read) has
+run nothing: the map is read again, and the statement goes to the
+database itself that once. A database that is not sharded is asked for
+nothing more.
+
 `shard_database(name, shards, tables)` makes a database sharded where
 it is, of at least `shards` shards, with nothing copied and writes
 refused only for moments (`docs/SCALING.md`, section 7). Of a database
@@ -462,6 +482,10 @@ python -m unittest discover -s tests -t .
   it on a server, describes it back as sent, and reads its totals after
   inserts, updates and deletes.
 - `tests/test_values.py`: Python values, URLs and rows, without a server.
+- `tests/test_shards.py`: the hash of a shard key against the vectors of
+  `docs/PROTOCOL.md`, the shard map read from its text, where each
+  statement is sent by it, and a client over a transport that answers
+  as a sharded database and its shards.
 - `tests/test_requests.py`: the requests the vectors do not hold
   (prepared statements, batches, `explain`, transactions that begin with
   a statement, roles, the archive, holds, sharded databases) encode to

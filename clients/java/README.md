@@ -86,10 +86,12 @@ tables. The bytes on the wire are `docs/PROTOCOL.md`.
   throws as a `DbException` of `ErrorCode.PROTOCOL_MISMATCH`; the client
   does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **Every statement of a sharded database goes to the server the client
-  is connected to**, which sends it on to its shard: one round trip more
-  inside the cluster. The Rust client reads the database's shard map and
-  sends a statement for one shard straight to it.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on to its
+  shard: one round trip more inside the cluster, where the Rust client
+  begins the transaction on each shard itself. A statement outside a
+  transaction that is for one shard goes straight to that shard, as in
+  the Rust client (below).
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -468,6 +470,29 @@ db.createReferenceTable(items);                                   // copied whol
   ("Transactions") and is refused so, it runs `work` beside the other
   writers again, up to 24 runs in all, and then throws the last
   conflict.
+- Where the server's greeting says the database is sharded, the client
+  reads its shard map once, with the tables, and from then on sends a
+  statement outside a transaction (`query`, `insert`, `update`,
+  `delete`, `execute` or `batch`) that names the shard key of every row
+  it is for, all in one shard, straight to that shard: shard `n` of
+  `shop` as the database `shop--<n>`, with the client's password, role,
+  options and TLS, on connections of its own opened when first needed.
+  It then costs what it costs on any database. A query that names no
+  way in (`planned()`), or the rows of an update or a delete, counts as
+  naming its shard key too where its filter is conditions joined by
+  `and` alone, each comparing a column of its table with a value of the
+  column's own type (or `isNull()`), and one says each column of the
+  shard key `eq` one value: such a filter fails on no row, so leaving
+  out the other shards' rows changes nothing. A statement that reads
+  only reference tables goes to any shard. Everything else, every
+  transaction included, goes through the server the client is connected
+  to, which sends it on. A value given for the shard key counts only if
+  it is of its column's own type (a `Long` or another integer for an int
+  column, never `"1"` or `1.0`); a statement given another goes to the
+  database itself. A shard that says the map is old
+  (`ErrorCode.WRONG_SHARD`) has run nothing: the client reads the map
+  again and sends the statement to the database itself that once. Any
+  other error is thrown, as on any connection, and nothing is sent twice.
 
 ## Roles
 
@@ -540,13 +565,19 @@ mvn verify
   prepared statements sent again when the server let them go, the
   retry loop, transactions begun with their first statement, and a
   move that fails at each step.
+- `ShardsTest`: the hash of a shard key, byte for byte as
+  `docs/PROTOCOL.md` gives it, the shard map read, the shard each kind
+  of statement goes to, and what a transport whose database is sharded
+  is sent: a statement for one shard on a connection to it, and after
+  `WRONG_SHARD` the map again and the statement, whole, to the database.
 - `IntegrationTest`: every kind of request against a real server, in the
   clear, under TLS with the certificates of `protocol/fixtures/tls` and
   with ones `Pki` makes as each test runs, by `openssl` (3.x) on the
   `PATH`, and over a Unix domain socket; roles made, granted and connected as; a
   server with an archive; holding, moving, letting go of and asking for
   databases on servers started with a cluster of their own; and a
-  sharded database on a server that is a cluster of one. Skipped
+  sharded database on a server that is a cluster of one, with a statement
+  for one shard sent straight to it. Skipped
   if no server binary is found; `DATABASE_BIN` names one, and the tests
   fail if it is not there. A binary built without the cluster feature
   fails the tests of moves, saying so.

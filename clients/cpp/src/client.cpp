@@ -15,6 +15,7 @@
 #include <thread>
 
 #include "pool.hpp"
+#include "shards.hpp"
 
 namespace hoie::database {
 
@@ -87,7 +88,11 @@ Lease Pool::acquire() {
                 }
             }
             if (!conn) {
-                return Lease(shared_from_this(), std::make_unique<Conn>(config_, context_, connector_ ? &connector_ : nullptr), generation);
+                auto made = std::make_unique<Conn>(config_, context_, connector_ ? &connector_ : nullptr);
+                if (made->sharded()) {
+                    sharded_.store(true, std::memory_order_relaxed);
+                }
+                return Lease(shared_from_this(), std::move(made), generation);
             }
             if (Conn::Clock::now() - conn->last_used() > IDLE_CHECK) {
                 try {
@@ -132,11 +137,45 @@ void Pool::give_back(std::unique_ptr<Conn> conn, bool keep, std::uint64_t genera
 
 void Pool::clear() {
     std::vector<std::unique_ptr<Conn>> idle;
+    std::shared_ptr<Shards> shards;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++generation_;
         idle.swap(idle_);
+        shards = shards_;
     }
+    if (shards) {
+        shards->clear();
+    }
+}
+
+std::shared_ptr<Pool> Pool::of(std::string database) const {
+    Config config = config_;
+    config.database = std::move(database);
+    return std::make_shared<Pool>(std::move(config), connector_);
+}
+
+std::shared_ptr<Shards> Pool::shards() {
+    if (!sharded()) {
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shards_) {
+            return shards_;
+        }
+    }
+    std::lock_guard<std::mutex> reading(reading_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shards_) {
+            return shards_;
+        }
+    }
+    std::shared_ptr<Shards> read = Shards::read(*this);
+    std::lock_guard<std::mutex> lock(mutex_);
+    shards_ = read;
+    return read;
 }
 
 void Pool::age_idle(std::chrono::seconds ago) {
@@ -144,6 +183,11 @@ void Pool::age_idle(std::chrono::seconds ago) {
     for (auto& conn : idle_) {
         conn->set_last_used(Conn::Clock::now() - ago);
     }
+}
+
+std::size_t Pool::idle_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return idle_.size();
 }
 
 void Pool::note_first_run(bool conflicted, std::uint32_t stood_for) noexcept {
@@ -636,9 +680,44 @@ const Config& Client::config() const noexcept {
     return pool_->config();
 }
 
+namespace {
+
+/// Whether a request may go straight to a shard: a statement or a batch,
+/// which on a client is outside a transaction.
+bool for_a_shard(const Request& request) noexcept {
+    return std::holds_alternative<rq::Query>(request) || std::holds_alternative<rq::Insert>(request) || std::holds_alternative<rq::Update>(request) ||
+           std::holds_alternative<rq::Delete>(request) || std::holds_alternative<rq::Prepared>(request) || std::holds_alternative<rq::Batch>(request);
+}
+
+/// Sends `request` with `call` on a connection of `whole`. Of a sharded
+/// database, a statement or a batch goes straight to the shard that holds
+/// every row it names, if there is one.
+template <class Call>
+auto send(detail::Pool& whole, const Request& request, Call call) -> decltype(call(std::declval<Conn&>())) {
+    if (std::shared_ptr<detail::Shards> shards = for_a_shard(request) ? whole.shards() : nullptr) {
+        if (std::optional<std::uint32_t> shard = shards->shard_for(request)) {
+            try {
+                detail::Lease lease = shards->pool(whole, *shard)->acquire();
+                return call(lease.conn());
+            } catch (const DbError& e) {
+                if (e.code() != ErrorCode::WrongShard) {
+                    throw;
+                }
+            }
+            // The map this client keeps is old: it is read again, and the
+            // statement, which the shard did not run, goes the long way
+            // this once.
+            shards->read_again(whole);
+        }
+    }
+    detail::Lease lease = whole.acquire();
+    return call(lease.conn());
+}
+
+}  // namespace
+
 Response Client::call(const Request& request) {
-    detail::Lease lease = pool_->acquire();
-    return lease.conn().call(request);
+    return send(*pool_, request, [&](Conn& conn) { return conn.call(request); });
 }
 
 void Client::ping() {
@@ -670,11 +749,11 @@ void Client::create_sharded_table(const TableDef& table, const std::vector<std::
         throw DbError(ErrorCode::InvalidRequest, "the shard key of table " + detail::quoted(spec.name) + " is the first columns of its primary key " +
                                                      listed(spec.primary_key) + ": not " + listed(key));
     }
-    ok(call(rq::Shard{{spec, static_cast<std::uint32_t>(key.size()), false}}));
+    ok(call(rq::Shard{rq::Shard::CreateTable{spec, static_cast<std::uint32_t>(key.size()), false}}));
 }
 
 void Client::create_reference_table(const TableDef& table) {
-    ok(call(rq::Shard{{table.spec(), 0, false}}));
+    ok(call(rq::Shard{rq::Shard::CreateTable{table.spec(), 0, false}}));
 }
 
 Transaction Client::begin_kind(TxnKind kind) {
@@ -705,8 +784,8 @@ std::vector<Rows> Client::batch(const Batch& batch) {
     if (statements == 0) {
         return {};
     }
-    detail::Lease lease = pool_->acquire();
-    std::vector<Response> answers = lease.conn().call_batch(rq::Batch{batch.items()}, statements);
+    const Request request = rq::Batch{batch.items()};
+    std::vector<Response> answers = send(*pool_, request, [&](Conn& conn) { return conn.call_batch(request, statements); });
     std::vector<Rows> out;
     out.reserve(answers.size());
     for (Response& answer : answers) {

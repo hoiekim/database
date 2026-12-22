@@ -1316,8 +1316,14 @@ commit kept, also with a server killed in the middle. Writes wait 13
 to 27 ms for the join and at most 103 to 221 ms for each split, at 10
 MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). Splits are asked
 for (`database shard`), and not made by placement for a shard's size or
-load. Not built: moves by a follower that takes over, merging shards,
-and zones.
+load. And routing in every client: the TypeScript, Python, Go, Java,
+C#, Swift and C++ clients read the map as the Rust client does and send
+a statement for one shard straight to it by the same rules, each ported
+with the same cases as tests and shown against a cluster to reach that
+shard alone; their transactions still go through the server they are
+connected to. A read so sent is the request the Rust client sends, and
+costs the shard's server what it does (G8). Not built: moves by a
+follower that takes over, merging shards, and zones.
 
 What the first figures say for the phases after:
 

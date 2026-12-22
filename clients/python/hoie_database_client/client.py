@@ -13,6 +13,7 @@ from . import ast, codec
 from .builders import ColumnDef, Delete, IndexDef, Insert, Query, TableDef, Update, _column, _index, _table
 from .conn import Config, Connector, Lease, Pool
 from .errors import DbError, ErrorCode
+from .shards import Shards
 from .values import Timestamp
 
 T = TypeVar("T")
@@ -590,6 +591,11 @@ class LockGuard:
         self.unlock()
 
 
+#: The requests that go straight to a shard of a sharded database, where
+#: they are for one.
+_ROUTED = frozenset({codec.QUERY, codec.INSERT, codec.UPDATE, codec.DELETE, codec.PREPARED, codec.BATCH})
+
+
 class Client(Db):
     """A handle on the database, safe to share between threads. It keeps
     a small pool of connections and opens them as they are needed."""
@@ -599,6 +605,9 @@ class Client(Db):
         the address in ``config`` is not used."""
         self.config = config
         self._pool = Pool(config, connector)
+        #: What the client keeps of a sharded database, from when a server
+        #: says the database is one.
+        self._shards = Shards(self._pool)
 
     @staticmethod
     def lazy(target: Union[str, Config], connector: Optional[Connector] = None) -> "Client":
@@ -619,8 +628,35 @@ class Client(Db):
         return client
 
     def _call(self, request: ast.Request) -> ast.Response:
+        if self._pool.sharded:
+            answers = self._on_its_shard(request, 1)
+            if answers is not None:
+                return answers[0]
         with self._pool.acquire() as conn:
             return conn.call(request)
+
+    def _on_its_shard(self, request: ast.Request, statements: int) -> Optional[List[ast.Response]]:
+        """Sends a statement or a batch of a sharded database straight to
+        the shard that holds every row it names, or to any shard if it
+        reads only reference tables, and gives the answers of its
+        ``statements``. Gives ``None`` where there is no such shard: the
+        request then goes to the database itself."""
+        if request.kind not in _ROUTED:
+            return None
+        shard = self._shards.shard_for(request)
+        if shard is None:
+            return None
+        try:
+            with self._shards.pool(shard).acquire() as conn:
+                return conn.call_batch(request, statements) if request.kind == codec.BATCH else [conn.call(request)]
+        except DbError as e:
+            if e.code != ErrorCode.WRONG_SHARD:
+                raise
+        # The map this client keeps is old: it is read again, and the
+        # request, which the shard did not run, goes the long way this
+        # once.
+        self._shards.read_again()
+        return None
 
     def ping(self) -> None:
         """Whether the server answers."""
@@ -651,6 +687,7 @@ class Client(Db):
         """Closes idle connections. The client can still be used and will
         reconnect."""
         self._pool.clear()
+        self._shards.clear()
 
     def __enter__(self) -> "Client":
         return self
@@ -829,8 +866,11 @@ class Client(Db):
             raise TypeError(f"expected a Batch, got {batch!r}")
         if not batch.items:
             return []
-        with self._pool.acquire() as conn:
-            answers = conn.call_batch(codec.request(codec.BATCH, batch.items), len(batch.items))
+        request = codec.request(codec.BATCH, batch.items)
+        answers = self._on_its_shard(request, len(batch.items)) if self._pool.sharded else None
+        if answers is None:
+            with self._pool.acquire() as conn:
+                answers = conn.call_batch(request, len(batch.items))
         return [_rows(answer) for answer in answers]
 
     def exclusive(self, work: Callable[[Transaction], T]) -> T:

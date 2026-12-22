@@ -656,6 +656,9 @@ namespace Hoie.Database.Client.Ast
         {
         }
 
+        /// <summary>The shard map, as text: see <c>docs/PROTOCOL.md</c>, "The shard map".</summary>
+        public sealed record Map : ShardRequest;
+
         /// <summary>
         /// Makes a table. <c>Key</c>: how many of the first columns of its
         /// primary key are its shard key, by which its rows are split between

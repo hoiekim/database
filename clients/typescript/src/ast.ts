@@ -362,13 +362,15 @@ export type AdminRequest =
 
 /**
  * What a sharded database is asked. The protocol has more under this
- * request than is here: the rest is for a client that sends statements
- * to the shards itself, and for the servers of a cluster.
+ * request than is here: the rest is for a transaction across shards,
+ * and for the servers of a cluster.
  *
- * `key` is how many of the primary key's first columns are the table's
- * shard key: 0 for a reference table, copied whole into every shard.
+ * `map` asks for the shard map, as text (docs/PROTOCOL.md, "The shard
+ * map"). `key` is how many of the primary key's first columns are the
+ * table's shard key: 0 for a reference table, copied whole into every
+ * shard.
  */
-export type ShardRequest = { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean };
+export type ShardRequest = { kind: "map" } | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean };
 
 /** A moment of a database's history: what a recovery restores to. */
 export type MomentSpec =

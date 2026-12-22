@@ -973,8 +973,10 @@ SHARD_DATABASE = 25
 MOMENT_END, MOMENT_TIME, MOMENT_POSITION = 0, 1, 2
 
 #: What a sharded database is asked with ``SHARD``. Of what the protocol
-#: has there, this client sends the making of a table.
-SHARD_CREATE_TABLE = 2
+#: has there, this client sends the asking for its map (answered with the
+#: map as text: ``docs/PROTOCOL.md``, "The shard map") and the making of a
+#: table.
+SHARD_MAP, SHARD_CREATE_TABLE = 1, 2
 
 R_OK, R_HELLO, R_ROWS, R_TABLES, R_FLAG, R_TIME, R_NAMES, R_TEXT, R_CHUNK, R_ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 
@@ -1106,7 +1108,9 @@ def _put_admin(w: Writer, sub: int, args: Sequence[Any]) -> None:
 
 def _put_shard(w: Writer, sub: int, args: Sequence[Any]) -> None:
     w.u8(sub)
-    if sub == SHARD_CREATE_TABLE:
+    if sub == SHARD_MAP:
+        pass
+    elif sub == SHARD_CREATE_TABLE:
         # ``key`` is how many of the primary key's first columns are the
         # table's shard key: 0 for a reference table.
         table, key, if_not_exists = args

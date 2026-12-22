@@ -64,10 +64,11 @@ class ErrorCode(IntEnum):
     #: said it must (``Batch.expect``). Nothing of the batch took effect.
     UNMET = 24
     #: A shard of a sharded database was sent a row whose shard key
-    #: another shard holds. Nothing was written. This client sends its
-    #: statements to the database it is connected to, so only an
-    #: application that connects to a shard by the shard's own name meets
-    #: this.
+    #: another shard holds. Nothing was written. Only in answer to a
+    #: statement sent to a shard by its own name: a client of the database
+    #: that sends one to its shard and is answered so reads the shard map
+    #: again and sends the statement to the database, which takes it to
+    #: its shard.
     WRONG_SHARD = 25
     #: A transaction that is its shard's only writer (``exclusive``,
     #: ``begin``) was sent a statement for a second shard of a sharded

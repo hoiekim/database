@@ -93,6 +93,11 @@ final class Conn {
      * sent whole, every time, and none is noted as kept.
      */
     private final boolean near;
+    /** Whether the server's greeting said the database is a sharded one. */
+    final boolean sharded;
+
+    /** What ends the server's name in its answer to a greeting that named a sharded database. */
+    static final String SHARDED = " (sharded)";
 
     /**
      * A transport that plays a server's part and keeps prepared statements
@@ -195,6 +200,7 @@ final class Conn {
             if (answer.kind != Codec.R_HELLO) {
                 throw lost("unexpected answer to the greeting");
             }
+            sharded = ((String) ((Object[]) answer.value)[1]).endsWith(SHARDED);
         } catch (RuntimeException e) {
             close();
             throw e;
@@ -611,6 +617,8 @@ final class Conn {
                 return answers((Request) request.args[2]);
             case Codec.DESCRIBE:
                 return Codec.R_TABLES;
+            case Codec.SHARD:
+                return (Integer) request.args[0] == Codec.SHARD_MAP ? Codec.R_TEXT : Codec.R_OK;
             case Codec.LOCK:
                 return Codec.R_FLAG;
             case Codec.NOW:

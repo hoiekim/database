@@ -1033,4 +1033,67 @@ public sealed class ServersTests
             Assert.Empty(await admin.Admin.ListDatabasesAsync());
         });
     }
+
+    // A statement of a sharded database that names its shard key goes
+    // straight to its shard, on a connection to the shard's own database,
+    // and is answered there as the database itself would answer it.
+    [Fact]
+    public async Task AStatementForOneShardGoesStraightToIt()
+    {
+        await WithClusterAsync(1, async servers =>
+        {
+            await using DbClient admin = await servers[0].AdminAsync();
+            await admin.Admin.CreateShardedDatabaseAsync("shop", Server.Password, 4);
+            await using DbClient shop = await DbClient.ConnectAsync(servers[0].Config("shop"));
+            await shop.CreateShardedTableAsync(Orders(), ["customer"]);
+            await shop.CreateReferenceTableAsync(Items());
+            await shop.InsertAsync(Insert.Into("items").Set("id", 1).Set("price", 10));
+
+            // Customers 1 to 16 are in all four shards.
+            long[] customers = Enumerable.Range(1, 16).Select(n => (long)n).ToArray();
+            foreach (long customer in customers)
+            {
+                await shop.InsertAsync(Insert.Into("orders").Set("customer", customer).Set("n", 1).Set("item", customer));
+            }
+            var second = new Prepared(Insert.Into("orders").Set("customer", Param(0)).Set("n", 2).Set("item", Param(1)));
+            foreach (long customer in customers)
+            {
+                Assert.Equal(customer, await ItemAsync(shop, customer));
+                Assert.Equal(1, (await shop.UpdateAsync(SetItem(customer, customer * 10))).Affected);
+                await shop.ExecuteAsync(second, [customer, 1]);
+            }
+            IReadOnlyList<Rows> both = await shop.BatchAsync(new Batch().Add(SetItem(7, 70)).Add(Query.Table("orders").Range(KeyRange.Eq([7]))));
+            Assert.Equal(new long[] { 70, 1 }, both[1].Column("item").Cast<long>().ToArray());
+            Assert.Equal(1, (await shop.DeleteAsync(Delete.From("orders").Key([7, 2]))).Affected);
+            Assert.Equal(10L, (await shop.QueryOneAsync(Query.Table("items").Key([1]))).Get<long>("price"));
+
+            // Each shard was reached on a connection of its own, which waits
+            // in that shard's pool.
+            Shards shards = (await shop.Pool.ShardsAsync(default))!;
+            Assert.Equal(new byte[] { 2, 2, 2, 2 }, shards.Map.Bits);
+            foreach (uint n in customers.Select(customer => shards.Map.ShardOf([customer])!.Value).Distinct())
+            {
+                Assert.NotEmpty(shards.PoolOf(shop.Pool, n).Idle());
+            }
+            Assert.Equal(4, customers.Select(customer => shards.Map.ShardOf([customer])).Distinct().Count());
+
+            // A query that names no way in, whose filter gives the shard key
+            // one value, goes to that key's shard: a client that has asked
+            // nothing else has a connection to that shard alone.
+            await using DbClient fresh = await DbClient.ConnectAsync(servers[0].Config("shop"));
+            long[] fives = (await fresh.QueryAsync(Query.Table("orders").Planned().Filter(Col("customer").Eq(5)).OrderBy(Col("n").Asc()))).Column("item").Cast<long>().ToArray();
+            Assert.Equal(new long[] { 50, 1 }, fives);
+            Shards seen = (await fresh.Pool.ShardsAsync(default))!;
+            uint five = seen.Map.ShardOf([5L])!.Value;
+            for (uint n = 0; n < 4; n++)
+            {
+                Assert.Equal(n == five, seen.PoolOf(fresh.Pool, n).Idle().Length > 0);
+            }
+
+            // The database itself answers for all of it.
+            long[] items = (await shop.QueryAsync(Query.Table("orders").Planned().Filter(Col("n").Eq(1)).OrderBy(Col("customer").Asc()))).Column("item").Cast<long>().ToArray();
+            Assert.Equal(customers.Select(customer => customer * 10).ToArray(), items);
+            Assert.Equal(31, (await shop.QueryAsync(Query.Table("orders").Planned())).Count);
+        });
+    }
 }

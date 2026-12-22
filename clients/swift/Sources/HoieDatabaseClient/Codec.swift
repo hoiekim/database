@@ -1324,6 +1324,8 @@ private func putAdmin(_ w: Writer, _ a: AdminRequest) {
 
 private func putShard(_ w: Writer, _ s: ShardRequest) throws {
     switch s {
+    case .map:
+        w.u8(1)
     case .createTable(let table, let key, let ifNotExists):
         w.u8(2)
         try putTable(w, table)

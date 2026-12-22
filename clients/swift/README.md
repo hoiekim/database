@@ -103,10 +103,24 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
 - **`moveDatabase(_:from:to:)` is a function of its own**, as in the
   Rust client, and needs no feature to be turned on: it works with any
   source server built with `cluster`.
-- **Every statement of a sharded database goes to the server the client
-  is connected to**, which sends it on to the shard: one round trip more
-  inside the cluster. The Rust client sends a statement for one shard
-  straight to it.
+- **A transaction of a sharded database goes through the server the
+  client is connected to**, which sends each of its statements on: one
+  round trip more inside the cluster, where the Rust client runs it on
+  the shards itself. Outside a transaction a statement for one shard
+  goes straight to it, as with the Rust client: told by the server's
+  greeting that the database is sharded, the client reads its shard map
+  (and its tables) once, and sends a query, insert, update, delete,
+  prepared statement or batch whose rows are all one shard's by their
+  shard key to that shard, as the database `shop--<n>` with the same
+  password, role, options and TLS; one that reads only reference tables
+  to any shard; and everything else to the server it is connected to.
+  A statement names its rows' shard by key ranges that fix the shard
+  key, by the rows it inserts, or, for a query of no way in (`planned`),
+  by a filter of `and`ed comparisons of its own columns with values of
+  their own types, one of which is the shard key `eq` one value. A
+  shard that refuses a statement with `.wrongShard` (the shards changed
+  since the map was read) has the client read the map again and send
+  the statement to the database itself, that once.
 - **TLS is the system's**: OpenSSL on Linux, the Network framework on
   macOS (see "TLS" below).
 - **`serial(work)` begins a serial transaction** on a directory held in
@@ -474,11 +488,18 @@ swift test --filter HoieDatabaseClientTests    # from the repository's root, whe
   server's certificate and the authorities above it, which certificates
   of `tls_ca` issued themselves, and, on Linux, a Unix domain socket whose queue
   is full, waited for until the connect timeout.
+- `ShardsTests.swift`: the hash of a shard key and the shard map as
+  `docs/PROTOCOL.md` gives them, which shard each kind of statement is
+  for, and, through a transport that plays a sharded database, that a
+  statement for one shard is sent on a connection to that shard, and
+  that one refused with `.wrongShard` is sent to the database itself
+  once the map is read again.
 - `IntegrationTests.swift` and `ServerFeatureTests.swift`: every kind of
   request against a real server, connecting as a role, the archive,
   holding and moving a database (skipped where the server was built
   without `cluster`), a cluster of one server and a sharded database on
-  it, the Unix domain socket,
+  it, whose statements for one shard go straight to it, the Unix domain
+  socket,
   and TLS with the certificates of `protocol/fixtures/tls` and with
   certificates the `openssl` command makes for the test (that test is
   skipped where there is no `openssl`). Skipped if
