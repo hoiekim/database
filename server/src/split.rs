@@ -242,6 +242,9 @@ pub(crate) async fn shard(state: &Arc<State>, name: &str, shards: u32, tables: V
     } else if !tables.is_empty() {
         return Err(DbError::invalid(format!("{name:?} is sharded already: its tables say their keys, and are not told them again")));
     }
+    // A split whose server stopped before it gave the halves their
+    // records: asked again, they are given them, and it is done.
+    finish_split(cluster, name)?;
     loop {
         let Some(record) = read(name)?.filter(Record::sharded) else { return Err(DbError::new(ErrorCode::Unavailable, format!("{name:?} changed while it was being sharded: try again"))) };
         let numbers: Vec<u32> = (0..record.shards.len() as u32).filter(|number| exists(&record.shards, *number)).collect();
@@ -354,8 +357,10 @@ fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -
             cluster.depose(name);
             // The shard's record first, which nothing reads before the
             // database's says it is sharded; then that one, which does.
-            let now = cluster.catalog.read(&shard).map_err(cluster::io_error)?;
-            let copies = now.as_ref().map_or(0, |now| now.copies).max(if cluster::copies_for(cluster)? { 3 } else { 0 });
+            // As for a half (`finish_split`): after the newest record of
+            // the name, also one that says it was dropped.
+            let now = cluster.catalog.newest(&shard).map_err(cluster::io_error)?;
+            let copies = now.as_ref().filter(|now| !now.dropped).map_or(0, |now| now.copies).max(if cluster::copies_for(cluster)? { 3 } else { 0 });
             let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), history: made_history, note: record.note.clone(), roles: record.roles.clone(), copies, ..Record::default() };
             let _ = cluster.catalog.swap(&shard, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)?;
             let sharded = Record { epoch: record.epoch + 1, note: record.note.clone(), roles: record.roles.clone(), shards: vec![0], map: 1, ..Record::default() };
@@ -408,12 +413,17 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
         }
         for (number, history) in &record.split {
             let half = shard_name(database, *number);
-            let now = cluster.catalog.read(&half).map_err(cluster::io_error)?;
-            if now.as_ref().is_some_and(|now| now.history == *history) {
+            // The newest record of the name, also one that says it was
+            // dropped: a database of this name before, sharded, leaves
+            // its shards' names so, and the record written is the one
+            // after it.
+            let now = cluster.catalog.newest(&half).map_err(cluster::io_error)?;
+            let live = now.as_ref().filter(|now| !now.dropped);
+            if live.is_some_and(|now| now.history == *history) {
                 continue;
             }
             // Given to no server: whichever is asked for it takes it up.
-            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies: now.as_ref().map_or(record.copies, |now| now.copies), ..Record::default() };
+            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies: live.map_or(record.copies, |now| now.copies), ..Record::default() };
             let _ = cluster.catalog.swap(&half, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)?;
         }
         let done = Record { epoch: record.epoch + 1, split: Vec::new(), ..record.clone() };

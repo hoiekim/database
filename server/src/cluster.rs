@@ -813,8 +813,23 @@ pub(crate) async fn admit(state: &Arc<State>, database: &str, password: &str) ->
     if name.is_empty() || database_engine::engine::check_stored_name(name).is_err() || (state.engine.database(name).is_ok() && !cluster.is_arriving(name)) {
         return Ok(false);
     }
-    let (catalog, known) = (cluster.catalog.clone(), name.to_string());
-    let Some(record) = blocking(move || catalog.read(&known)).await?.map_err(io_error)? else { return Ok(false) };
+    let (work, known) = (state.clone(), name.to_string());
+    let record = blocking(move || {
+        let cluster = work.cluster.as_ref().expect("a server of a cluster");
+        let record = cluster.catalog.read(&known).map_err(io_error)?;
+        // A half of a shard that was split by a server that stopped
+        // before it gave the half its record: given it now, as `attach`
+        // would give it (`split::finish_split`).
+        match (&record, database_engine::engine::sharded_of(&known)) {
+            (None, Some(database)) => {
+                crate::split::finish_split(cluster, database)?;
+                cluster.catalog.read(&known).map_err(io_error)
+            }
+            _ => Ok(record),
+        }
+    })
+    .await??;
+    let Some(record) = record else { return Ok(false) };
     // Before a turn is taken, a record written or anything read from
     // the archive: the password, against what the record holds of it.
     let admin = crate::access::same(&crate::access::sha256(password.as_bytes()), &crate::access::sha256(state.config.admin_password.as_bytes()));

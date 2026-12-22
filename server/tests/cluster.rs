@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use hoie_database::cluster::Catalog;
+use hoie_database::cluster::{Catalog, Record};
 use hoie_database::route::{Router, RouterConfig};
 use hoie_database::ClusterConfig;
 
@@ -1993,6 +1993,79 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     assert_eq!(column::<i64>(&fresh.query(Query::table("accounts").key([named[1]])).await?, "balance"), [6]);
     assert!(fresh.query(Query::table("accounts").key([named[2]])).await?.is_empty());
     assert_eq!(again(true, || ids_of(&fresh, "accounts")).await?.len(), 62);
+    Ok(())
+}
+
+// R-O29. A database made sharded where it is under the name of a
+// sharded database that was dropped has shards under the names the
+// dropped one's records still hold: each is given a record after those,
+// and is reached with its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_made_sharded_under_the_name_of_one_dropped_has_every_shard() -> DbResult<()> {
+    let shared = Shared::new();
+    let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
+    let router = shared.router().await;
+    let administrator = admin(&router).await;
+    administrator.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    administrator.admin().drop_database("shop").await?;
+    administrator.admin().create_database("shop", PASSWORD).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    shop.create_table(accounts()).await?;
+    shop.insert((0..64i64).fold(Insert::into("accounts").columns(["id", "balance"]), |insert, id| insert.values([Value::Int(id), Value::Int(1)]))).await?;
+    administrator.admin().shard_database("shop", 2, &[("accounts", &["id"])]).await?;
+    let held = accounts_by_shard(&router, 2).await?;
+    for (n, ids) in held.iter().enumerate() {
+        assert!(ids.iter().all(|id| hoie_database::shard_of(&[Value::Int(*id)], 2) == n as u32), "shard {n} holds a row of another");
+    }
+    assert_eq!(held.iter().flatten().copied().collect::<BTreeSet<i64>>(), (0..64).collect());
+    Ok(())
+}
+
+// R-O29. A split whose server stopped after the database's record named
+// the halves, and before it gave a half a record of its own, is
+// finished by whichever server is asked for the half, and by the
+// database's being asked to be sharded again: the half is reached,
+// with what it holds. Staged here in the catalog as such a split leaves
+// it: a half in the archive, whose name has no record but one that says
+// it was dropped, as a name used before has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_that_a_stopped_split_left_without_a_record_is_reached() -> DbResult<()> {
+    let shared = Shared::new();
+    // Databases let go a second after their last request. One taken up
+    // or let go meanwhile is `Unavailable` for a moment, which is said
+    // before anything is run.
+    let _nodes = [shared.node(Duration::from_secs(1)).await, shared.node(Duration::from_secs(1)).await];
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&url(&router, "shop")).await?;
+    again(false, || shop.create_sharded_table(accounts(), ["id"])).await?;
+    let ids = [customer_in(0, 2), customer_in(1, 2)];
+    for (n, id) in ids.iter().enumerate() {
+        again(false, || shop.insert(Insert::into("accounts").set("id", *id).set("balance", 7 + n as i64))).await?;
+    }
+    shop.close();
+    let unwritten = |n: u32| {
+        let half = catalog.read(&format!("shop--{n}")).unwrap().unwrap();
+        assert!(catalog.swap(&format!("shop--{n}"), half.epoch, &Record { epoch: half.epoch + 1, dropped: true, ..half.clone() }).unwrap());
+        let record = catalog.read("shop").unwrap().unwrap();
+        assert!(catalog.swap("shop", record.epoch, &Record { epoch: record.epoch + 1, split: vec![(n, half.history.clone())], ..record.clone() }).unwrap());
+        half.history
+    };
+    // Asked for by a client.
+    until("shop--1 let go", || catalog.read("shop--1").unwrap().is_some_and(|record| !record.loaded && record.node.is_empty())).await;
+    unwritten(1);
+    let read = again(true, || async { Client::connect_url(&url(&router, "shop--1")).await?.query(Query::table("accounts").key([ids[1]])).await }).await?;
+    assert_eq!(column::<i64>(&read, "balance"), [8]);
+    assert!(catalog.read("shop").unwrap().unwrap().split.is_empty());
+    // Or the database asked to be sharded again.
+    until("shop--0 let go", || catalog.read("shop--0").unwrap().is_some_and(|record| !record.loaded && record.node.is_empty())).await;
+    let history = unwritten(0);
+    again(false, || async { admin(&router).await.admin().shard_database("shop", 2, &[]).await }).await?;
+    assert!(catalog.read("shop").unwrap().unwrap().split.is_empty());
+    assert_eq!(catalog.read("shop--0").unwrap().unwrap().history, history);
+    let fresh = Client::connect_url(&url(&router, "shop")).await?;
+    assert_eq!(column::<i64>(&again(true, || fresh.query(Query::table("accounts").key([ids[0]]))).await?, "balance"), [7]);
     Ok(())
 }
 

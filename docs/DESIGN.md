@@ -2265,8 +2265,10 @@ the shard (`Cluster::turn`), on a blocking thread:
    <history>` for each half. Until then the shard answers as before,
    and a split given up abandons the halves and lets the shard go on.
 4. The halves' records are written from the database's
-   (`finish_split`), by the splitter or by whichever server is first
-   asked for a half (`attach`); the shard's file goes
+   (`finish_split`), by the splitter, by whichever server is first
+   asked for a half (`admit`, `attach`), or by `database shard` asked
+   again, each the record after the newest of its name, also one that
+   says a database of that name was dropped; the shard's file goes
    (`let_go_held`); the halves are taken up here, from where placement
    may give one away. What a database that was held, or a half that
    removed rows, lets go of when it is dropped grows with its size, and
