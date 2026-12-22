@@ -406,7 +406,7 @@ pub(crate) fn leftover(cluster: &cluster::Cluster, name: &str) -> DbResult<bool>
 /// the shard, or any that is asked for a half. Returns the database's
 /// record as it is then.
 pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResult<Option<Record>> {
-    for _ in 0..16 {
+    'again: for _ in 0..16 {
         let Some(record) = cluster.catalog.read(database).map_err(cluster::io_error)? else { return Ok(None) };
         if record.split.is_empty() {
             return Ok(Some(record));
@@ -421,6 +421,12 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
             let live = now.as_ref().filter(|now| !now.dropped);
             if live.is_some_and(|now| now.history == *history) {
                 continue;
+            }
+            // Or a half taken up since, under a history of its own, by a
+            // server that found the split finished by another: the
+            // database's record, read again after the half's, says so.
+            if cluster.catalog.read(database).map_err(cluster::io_error)?.is_none_or(|now| now.epoch != record.epoch) {
+                continue 'again;
             }
             // Given to no server: whichever is asked for it takes it up.
             let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies: live.map_or(record.copies, |now| now.copies), ..Record::default() };

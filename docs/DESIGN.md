@@ -2290,9 +2290,13 @@ the shard (`Cluster::turn`), on a blocking thread:
    (`finish_split`), by the splitter, by whichever server is first
    asked for a half (`admit`, `attach`), or by `database shard` asked
    again, each the record after the newest of its name, also one that
-   says a database of that name was dropped; the shard's file goes
-   (`let_go_held`); the halves are taken up here, from where placement
-   may give one away. What a database that was held, or a half that
+   says a database of that name was dropped. Whoever writes one reads
+   the database's record again after the half's, and writes nothing
+   where it changed: a half taken up since, under a history of its own,
+   was given its record by a server that finished the split first. The
+   shard's file goes (`let_go_held`); the halves are taken up here,
+   from where placement may give one away. What a database that was
+   held, or a half that
    removed rows, lets go of when it is dropped grows with its size, and
    is dropped on a thread of its own.
 
