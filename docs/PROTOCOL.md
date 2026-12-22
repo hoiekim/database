@@ -7,8 +7,8 @@ differ, the code is right and this file has a bug.
 
 Three things keep them from differing:
 
-- `protocol/fixtures/vectors.json` holds 110 named messages of
-  version 10, each described in JSON and given as the bytes the Rust
+- `protocol/fixtures/vectors.json` holds 112 named messages of
+  version 11, each described in JSON and given as the bytes the Rust
   crate encodes it to. A test of that crate (`protocol/tests/vectors.rs`)
   fails when the file is no longer what the crate encodes, and another
   checks the limits this document states.
@@ -21,10 +21,10 @@ What a request *means* (what a query reads, when a transaction
 conflicts) is in `CLIENT.md`. This file says how each one is written and
 what the server answers.
 
-This document describes protocol version **10**. What a version after 2
+This document describes protocol version **11**. What a version after 2
 added is marked "from version N" where it is described; "Versions" lists
-it all in one place. The golden vectors are of version 10, and the
-clients in `clients/` greet with version 10.
+it all in one place. The golden vectors are of version 11, and the
+clients in `clients/` greet with version 11.
 
 ## The connection
 
@@ -1705,11 +1705,12 @@ meets the tag; it can still read a summary index by naming it in a
 query, which is a query of version 2. The server takes a summary index
 in `CreateTable` or `CreateIndex` from a client of any version.
 
-**Version 11** adds one admin request, `CreateSharded`, one request,
-`Shard`, and two error codes, `WrongShard` and `SeveralShards`, and
-changes nothing a client of an earlier version sends or reads. Such a
-client reads either code as `Internal`. A server built without its
-`cluster` feature answers both requests `InvalidRequest`. A client of
+**Version 11** adds two admin requests, `CreateSharded` (24) and
+`Shard` (25), one request, `Shard` (23), and two error codes,
+`WrongShard` and `SeveralShards`, and changes nothing a client of an
+earlier version sends or reads. Such a client reads either code as
+`Internal`. A server built without its `cluster` feature answers all
+three requests `InvalidRequest`. A client of
 any version may connect to a sharded database by its name and has it
 as one database, through whichever server answers; and to a shard or
 to an order by its name, which is a database's like any other. Only a
