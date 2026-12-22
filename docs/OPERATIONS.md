@@ -1692,12 +1692,14 @@ mapped of its own code (on Linux), and so does its router: starting
 runs a small part of the code once, and the system maps sixteen pages
 for each one run. What runs afterwards comes back as it is run. A
 server does the same after what it does seldom and runs much code for
-only then: a database made, taken up or let go. The next requests
-bring back the code they run, which is some dozens of pages read from
-the system's copy of the file, once. Idle, such a server then holds
-about 2.1 MB where it held 3.7 MB, and about 3.1 MB with a database
-made and a client connected, where it held 3.4 MB (the benchmark's
-measure, `PERFORMANCE.md`). Neither it nor the router does anything of
+only then: a database made, taken up or let go; and whenever it has
+been asked nothing for 200 ms. The next requests bring back the code
+they run, which is some dozens of pages read from the system's copy of
+the file, once. Idle, such a server then holds about 1.0 MB with a
+database made and its router started, where `main`'s holds 1.5 MB and
+it held 2.4 MB letting go of its code only when it started and after
+what it does seldom (the benchmark's measure, `PERFORMANCE.md`, "An
+idle server"). Neither it nor the router does anything of
 the kind while a debugger is attached, whose breakpoints are in those
 pages.
 

@@ -3560,6 +3560,20 @@ cluster's server now lets go of its code's pages once it has started
 counts it (`Pss`), the same day: 2.5 MB on `main`, 3.6 MB on this
 branch before the scan, 3.8 MB with it, 2.1 MB with the pages let go.
 
+Later, with growing in place added, the same server read 2.36 to 2.44
+MB against `main`'s 1.86 to 1.97, a database made and the router
+started as the benchmark's cluster suite does (three runs each, the
+release builds, on the 4-core machine of "Against rqlite"): 1.82 to
+1.88 MB of it code, where `main`'s was 1.46 to 1.56, and 0.54 to 0.56
+MB its own memory, where `main`'s was 0.41. The code was what ran after
+it last let go of its pages, making the database and answering for it.
+So a server of a cluster also lets go of them once it has been asked
+nothing for 200 ms. Then, the same way, three runs each, back to back:
+0.97 to 1.00 MB against `main`'s 1.50 to 1.53, of which 0.41 to 0.42 MB
+code and 0.55 to 0.58 MB its own memory. Its own memory is still more
+than `main`'s, by its threads' stacks: its requests go deeper, and a
+stack keeps the pages a deep call touched.
+
 ## One user's account list
 
 The mail application asks for a user's accounts on every account list

@@ -330,6 +330,10 @@ pub(crate) struct State {
     /// How a request wakes the task that hands freed memory back, while
     /// that rests: see `tidy`.
     pub(crate) rest: Arc<Rest>,
+    /// The same for the task that lets go of the code a server of a
+    /// cluster ran, once it is asked nothing for a moment (`settling`).
+    #[cfg(all(target_os = "linux", feature = "cluster"))]
+    pub(crate) settle: Arc<Rest>,
     /// Each database's queue of writers.
     pub gates: Mutex<HashMap<String, Arc<gate::Gate>>>,
     /// Optimistic transactions that wrote, by how their commit went: the
@@ -425,6 +429,8 @@ impl State {
             connections: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             rest: Arc::default(),
+            #[cfg(all(target_os = "linux", feature = "cluster"))]
+            settle: Arc::default(),
             gates: Mutex::new(HashMap::new()),
             forks: Default::default(),
         }
@@ -443,6 +449,10 @@ impl State {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if self.rest.resting.load(Ordering::SeqCst) {
             self.rest.stir();
+        }
+        #[cfg(all(target_os = "linux", feature = "cluster"))]
+        if self.settle.resting.load(Ordering::SeqCst) {
+            self.settle.stir();
         }
     }
 }
@@ -517,6 +527,54 @@ fn tidy_every(state: &Arc<State>, stopping: &watch::Receiver<bool>, every: Durat
             tokio::select! {
                 _ = rest.wake.notified() => {}
                 _ = stopping.changed() => return,
+            }
+        }
+    })
+}
+
+/// How long a server of a cluster is asked nothing before it lets go of
+/// the code it ran meanwhile (`settling`).
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+const QUIET: Duration = Duration::from_millis(200);
+
+/// Once a server of a cluster has been asked nothing for `QUIET`, it
+/// lets go of the code it ran since it last did (`memory::settle_again`),
+/// as it does once it has started: an idle server holds only what it
+/// runs from then on, which comes back from the system's copy of its
+/// file. With no request it rests, on no timer, until one is counted,
+/// as `tidy` does.
+#[cfg(all(target_os = "linux", feature = "cluster"))]
+pub(crate) fn settling(state: &Arc<State>, stopping: &watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
+    let (rest, state, mut stopping) = (state.settle.clone(), Arc::downgrade(state), stopping.clone());
+    tokio::spawn(async move {
+        let requests = || state.upgrade().map(|state| state.requests.load(Ordering::SeqCst));
+        let Some(mut seen) = requests() else { return };
+        loop {
+            // Rests until a request is counted after the last look.
+            rest.resting.store(true, Ordering::SeqCst);
+            match requests() {
+                None => return,
+                Some(now) if now != seen => rest.resting.store(false, Ordering::SeqCst),
+                Some(_) => {
+                    tokio::select! {
+                        _ = rest.wake.notified() => {}
+                        _ = stopping.changed() => return,
+                    }
+                }
+            }
+            // Then until one moment goes by with none.
+            loop {
+                let Some(before) = requests() else { return };
+                tokio::select! {
+                    _ = tokio::time::sleep(QUIET) => {}
+                    _ = stopping.changed() => return,
+                }
+                let Some(now) = requests() else { return };
+                if now == before {
+                    seen = now;
+                    memory::settle_again();
+                    break;
+                }
             }
         }
     })
@@ -673,6 +731,10 @@ impl Server {
         }
         let (stop, stopping) = watch::channel(false);
         let mut tasks = vec![tidy(&state, &stopping)];
+        #[cfg(all(target_os = "linux", feature = "cluster"))]
+        if state.cluster.is_some() {
+            tasks.push(settling(&state, &stopping));
+        }
         let (accept_state, accept_stopping) = (state.clone(), stopping.clone());
         tasks.push(tokio::spawn(async move {
             let mut stopped = accept_stopping.clone();
