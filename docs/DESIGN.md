@@ -2290,10 +2290,12 @@ the shard (`Cluster::turn`), on a blocking thread:
    (`finish_split`), by the splitter, by whichever server is first
    asked for a half (`admit`, `attach`), or by `database shard` asked
    again, each the record after the newest of its name, also one that
-   says a database of that name was dropped. Whoever writes one reads
-   the database's record again after the half's, and writes nothing
-   where it changed: a half taken up since, under a history of its own,
-   was given its record by a server that finished the split first. The
+   says a database of that name was dropped, with its log on as many
+   servers as a part made now (`claim`), or as the live record of its
+   name had where that is more. Whoever writes one reads the
+   database's record again after the half's, and writes nothing where
+   it changed: a half taken up since, under a history of its own, was
+   given its record by a server that finished the split first. The
    shard's file goes (`let_go_held`); the halves are taken up here,
    from where placement may give one away, unless a server that a
    client's map sent to one first took it up there, which serves as

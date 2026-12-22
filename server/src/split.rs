@@ -442,7 +442,10 @@ pub(crate) fn finish_split(cluster: &cluster::Cluster, database: &str) -> DbResu
                 continue 'again;
             }
             // Given to no server: whichever is asked for it takes it up.
-            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies: live.map_or(record.copies, |now| now.copies), ..Record::default() };
+            // Its log on as many servers as a part made now has (`claim`),
+            // or as the live record of its name had where that is more.
+            let copies = live.map_or(0, |now| now.copies).max(if cluster::copies_for(cluster)? { 3 } else { 0 });
+            let fresh = Record { epoch: now.as_ref().map_or(0, |now| now.epoch + 1), node: String::new(), loaded: false, history: history.clone(), note: record.note.clone(), roles: record.roles.clone(), copies, ..Record::default() };
             let _ = cluster.catalog.swap(&half, now.map_or(0, |now| now.epoch), &fresh).map_err(cluster::io_error)?;
         }
         let done = Record { epoch: record.epoch + 1, split: Vec::new(), ..record.clone() };

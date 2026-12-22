@@ -2156,6 +2156,10 @@ async fn sharded_with_a_kill(after: Duration) -> DbResult<()> {
     stop.store(true, Ordering::Relaxed);
     writer.await.unwrap();
     assert_eq!(catalog.read("shop").unwrap().unwrap().shards, [2, 2, 2, 2]);
+    // Every shard, a split's half too, keeps its log on three servers.
+    for n in 0..4 {
+        assert_eq!(catalog.read(&format!("shop--{n}")).unwrap().unwrap().copies, 3, "{after:?}: the log of shard {n} is kept on fewer than three servers");
+    }
     let held = accounts_by_shard(&router, 4).await?;
     for (n, ids) in held.iter().enumerate() {
         assert!(ids.iter().all(|id| hoie_database::shard_of(&[Value::Int(*id)], 4) == n as u32), "{after:?}: shard {n} holds a row of another");
