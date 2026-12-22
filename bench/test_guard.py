@@ -1270,7 +1270,7 @@ class GuardTests(unittest.TestCase):
     def test_thresholds_json_matches_bench_workload_names(self) -> None:
         root = Path(__file__).resolve().parent
         thresholds = json.loads((root / "thresholds.json").read_text(encoding="utf-8"))
-        main_rs = (root / "src" / "main.rs").read_text(encoding="utf-8")
+        main_rs = (root / "src" / "lib.rs").read_text(encoding="utf-8")
 
         bulk_match = re.search(r'const BULK_LOAD:\s*&str\s*=\s*"([^"]+)"', main_rs)
         self.assertIsNotNone(bulk_match)
