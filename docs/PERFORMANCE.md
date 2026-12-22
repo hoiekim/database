@@ -3016,8 +3016,9 @@ not what a node's death costs, not how either spreads load.
 
 The cluster's design (`SCALING.md`) is measured by TPC-C and YCSB,
 and its phase 0 is where each stands before any of it is built.
-`bench --tpcc` and `bench --ycsb` run them (`bench/src/tpcc.rs`,
-`bench/src/ycsb.rs`). The design asks for these on three servers
+`bench-standard --tpcc` and `bench-standard --ycsb` run them
+(`bench/src/bin/bench-standard`, a program of its own beside `bench`,
+so that the benchmark guard's program holds none of it). The design asks for these on three servers
 against CockroachDB and TiDB; what is here is one node of each target
 on one machine, the 4-core machine of "Against rqlite", with client and
 servers on the same cores, commits synced, and each server at the
@@ -3027,8 +3028,8 @@ ships. TiDB has no target yet (see "What is left" below). Median of
 three runs taken in turn, the least and most in brackets.
 
 ```sh
-BENCH_TPCC_WAREHOUSES=4 BENCH_TPCC_SECONDS=60 target/release/bench --tpcc --only ours,cluster,postgres,cockroach --cluster-binary target/release/database-cluster
-target/release/bench --ycsb --only ours,cluster,postgres,cockroach --cluster-binary target/release/database-cluster
+BENCH_TPCC_WAREHOUSES=4 BENCH_TPCC_SECONDS=60 target/release/bench-standard --tpcc --only ours,cluster,postgres,cockroach --cluster-binary target/release/database-cluster
+target/release/bench-standard --ycsb --only ours,cluster,postgres,cockroach --cluster-binary target/release/database-cluster
 ```
 
 **TPC-C**, at its standard mix, 4 warehouses (about 200 MB on disk
@@ -3165,7 +3166,8 @@ times Postgres's. Neither was looked into further here.
 
 ### Transactions across shards: what the order costs a shard
 
-Before any of phase 1 was built, `bench --order` (`bench/src/order.rs`)
+Before any of phase 1 was built, `bench-standard --order`
+(`bench/src/bin/bench-standard/order.rs`)
 measured section 5 of `SCALING.md` on a model of it made of the
 engine: four shards, each a database with one writer whose jobs run one
 after another as the write turn does and share their syncs, and an order
@@ -3180,7 +3182,7 @@ clients set the rate; two runs, which agreed to within a tenth. A
 transaction writes 24 rows, as a New-Order about does.
 
 ```sh
-BENCH_ORDER_WRITES=24 BENCH_ORDER_HOP_US=250 target/release/bench --order
+BENCH_ORDER_WRITES=24 BENCH_ORDER_HOP_US=250 target/release/bench-standard --order
 ```
 
 | How a shard runs its part of an entry | 1% across | 5% | 11% (TPC-C's) | 25% |
@@ -3262,9 +3264,10 @@ the run on three machines that G3 names: it shows what the servers do
 with the same cores between them, and nothing of a network.
 
 ```sh
-BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only sharded --cluster-binary target/release/database-cluster
-DATABASE_COPIES=1 BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only sharded --cluster-binary target/release/database-cluster
-BENCH_TPCC_SECONDS=30 target/release/bench --tpcc --only cockroaches
+cargo build --release -p database-bench --features cluster   # the `sharded` target
+BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench-standard --tpcc --only sharded --cluster-binary target/release/database-cluster
+DATABASE_COPIES=1 BENCH_TPCC_BATCH=1 BENCH_TPCC_SECONDS=30 target/release/bench-standard --tpcc --only sharded --cluster-binary target/release/database-cluster
+BENCH_TPCC_SECONDS=30 target/release/bench-standard --tpcc --only cockroaches
 ```
 
 4 warehouses, split by warehouse over the shards, 16 terminals, 30
@@ -3372,8 +3375,8 @@ cluster's router and server are what a shard's are, three runs each
 taken in turn and the middle one given:
 
 ```sh
-BENCH_SERVERS=1 BENCH_SHARDS=1 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
-BENCH_SERVERS=1 BENCH_SHARDS=4 target/release/bench --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
+BENCH_SERVERS=1 BENCH_SHARDS=1 target/release/bench-standard --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
+BENCH_SERVERS=1 BENCH_SHARDS=4 target/release/bench-standard --ycsb --only cluster,sharded --cluster-binary target/release/database-cluster
 ```
 
 | Reads only (workload C) | a database of the cluster | a sharded database of one shard | | a database of the cluster | of four shards |
@@ -3785,10 +3788,10 @@ BENCH_CONNECTIONS=1 BENCH_WORKLOADS=upsert ./target/release/bench --only ours
 BENCH_SOCKET=1 ./target/release/bench  # both servers through Unix domain sockets, not TCP
 BENCH_TLS=1 BENCH_WORKLOADS=session ./target/release/bench --only ours   # this server under TLS
 ./target/release/bench --connections   # what a connection costs: also with BENCH_TLS=1 or BENCH_SOCKET=1
-./target/release/bench --tpcc --only ours,postgres,cockroach   # TPC-C: BENCH_TPCC_WAREHOUSES (4) and BENCH_TPCC_SECONDS (60)
-./target/release/bench --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
-BENCH_TPCC_BATCH=1 ./target/release/bench --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
-./target/release/bench --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/order.rs
+./target/release/bench-standard --tpcc --only ours,postgres,cockroach   # TPC-C: BENCH_TPCC_WAREHOUSES (4) and BENCH_TPCC_SECONDS (60)
+./target/release/bench-standard --ycsb --only ours,postgres   # YCSB A, B, C, F: BENCH_YCSB_RECORDS and BENCH_YCSB_OPERATIONS (100,000)
+BENCH_TPCC_BATCH=1 ./target/release/bench-standard --tpcc --only ours   # TPC-C's writing transactions sent to this server as batches
+./target/release/bench-standard --order   # transactions across shards, on a model of the cluster's order: see BENCH_ORDER_* in bench/src/bin/bench-standard/order.rs
 ./target/release/bench --accounts      # one user's account list, over the rows and from a summary index
 BENCH_SERVER_LOG=server.log ./target/release/bench --only ours
 BENCH_SERVER_CPUS=1 BENCH_SERVER_MEMORY_MB=256 ./target/release/bench   # each server on one CPU, under 256 MB

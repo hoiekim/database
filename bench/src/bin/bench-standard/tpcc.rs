@@ -3,8 +3,8 @@
 //! conditions checked after each run.
 //!
 //! ```text
-//! ./target/release/bench --tpcc --only ours,postgres
-//! BENCH_TPCC_WAREHOUSES=8 BENCH_TPCC_SECONDS=120 ./target/release/bench --tpcc --only cluster --cluster-binary target/release/database-cluster
+//! ./target/release/bench-standard --tpcc --only ours,postgres
+//! BENCH_TPCC_WAREHOUSES=8 BENCH_TPCC_SECONDS=120 ./target/release/bench-standard --tpcc --only cluster --cluster-binary target/release/database-cluster
 //! ```
 //!
 //! The data, the five transactions and the mix are those of the TPC's

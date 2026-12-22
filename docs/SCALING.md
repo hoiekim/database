@@ -1225,9 +1225,9 @@ without those after it.
 | 5 | **Analytics** (section 6): the specialized and parallel scans, merging, skipping, packed pages and log | G6 met; G5's disk |
 | 6 | **Placement and growth** (section 7) and routing in the clients of the other languages | G7 met; G8's cost of a read on one shard in every client |
 
-**Phase 0, as built.** `bench --tpcc` runs TPC-C at its standard mix
-and checks its twelve consistency conditions after the run; `bench
---ycsb` runs YCSB's workloads A, B, C and F. Each has targets for this
+**Phase 0, as built.** `bench-standard --tpcc` runs TPC-C at its
+standard mix and checks its twelve consistency conditions after the
+run; `bench-standard --ycsb` runs YCSB's workloads A, B, C and F. Each has targets for this
 server, the cluster's router in front of it, Postgres and a single
 node of CockroachDB, and their first figures, one node each on one
 machine, are in `PERFORMANCE.md` ("TPC-C and YCSB, one node each").

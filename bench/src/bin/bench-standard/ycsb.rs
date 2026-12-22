@@ -2,8 +2,8 @@
 //! cluster's router in front of it, Postgres and CockroachDB.
 //!
 //! ```text
-//! ./target/release/bench --ycsb --only ours,postgres
-//! BENCH_YCSB_RECORDS=1000000 ./target/release/bench --ycsb --only cluster --cluster-binary target/release/database-cluster
+//! ./target/release/bench-standard --ycsb --only ours,postgres
+//! BENCH_YCSB_RECORDS=1000000 ./target/release/bench-standard --ycsb --only cluster --cluster-binary target/release/database-cluster
 //! ```
 //!
 //! As YCSB's own core workload defines them: a table of records of ten

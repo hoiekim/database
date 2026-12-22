@@ -3,8 +3,8 @@
 //! server has any of it.
 //!
 //! ```text
-//! ./target/release/bench --order
-//! BENCH_ORDER_HOP_US=250 BENCH_ORDER_SHARES=0,11,25 ./target/release/bench --order
+//! ./target/release/bench-standard --order
+//! BENCH_ORDER_HOP_US=250 BENCH_ORDER_SHARES=0,11,25 ./target/release/bench-standard --order
 //! ```
 //!
 //! Each shard is a database of its own with one writer, a thread that
@@ -700,7 +700,7 @@ fn percentile(times: &mut [Duration], part: usize) -> String {
     format!("{:.2} ms", times[(times.len() * part / 100).min(times.len() - 1)].as_secs_f64() * 1000.0)
 }
 
-/// `bench --order`: transfers on `BENCH_ORDER_SHARDS` shards (4) from
+/// `bench-standard --order`: transfers on `BENCH_ORDER_SHARDS` shards (4) from
 /// `BENCH_ORDER_CLIENTS` clients (512: enough that the shards, not the
 /// clients waiting for their answers, set the rate), for `BENCH_ORDER_SECONDS` (10) at
 /// each share across shards in `BENCH_ORDER_SHARES` (percent:
