@@ -80,10 +80,23 @@ pub(crate) async fn split(state: &Arc<State>, database: &str, number: u32, bits:
     };
     // Taken up here, from the halves' histories, which the records name.
     for half in [name, sibling] {
-        cluster::attach(state, &half, false, false).await?;
+        take_up(state, &half).await?;
     }
     let _ = made;
     Ok(())
+}
+
+/// Takes up here a shard that this server made: unless a server asked
+/// for it first, by a client its map sent there, has taken it up, which
+/// serves as well.
+async fn take_up(state: &Arc<State>, name: &str) -> DbResult<()> {
+    let Err(e) = cluster::attach(state, name, false, false).await else { return Ok(()) };
+    let cluster = state.cluster.as_ref().unwrap();
+    let elsewhere = cluster.catalog.read(name).map_err(cluster::io_error)?.is_some_and(|now| !now.node.is_empty() && now.node != cluster.node);
+    if elsewhere {
+        return Ok(());
+    }
+    Err(e)
 }
 
 /// `split`, but for taking the halves up. Returns the database's record
@@ -273,7 +286,7 @@ pub(crate) async fn make(state: &Arc<State>, name: &str, tables: Vec<(String, Ve
         let (work, name) = (state.clone(), name.to_string());
         cluster::blocking(move || make_here(&work, &name, &tables)).await??;
     }
-    cluster::attach(state, &shard_name(name, 0), false, false).await
+    take_up(state, &shard_name(name, 0)).await
 }
 
 fn make_here(state: &Arc<State>, name: &str, tables: &[(String, Vec<String>)]) -> DbResult<()> {

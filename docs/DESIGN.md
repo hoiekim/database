@@ -2295,8 +2295,9 @@ the shard (`Cluster::turn`), on a blocking thread:
    where it changed: a half taken up since, under a history of its own,
    was given its record by a server that finished the split first. The
    shard's file goes (`let_go_held`); the halves are taken up here,
-   from where placement may give one away. What a database that was
-   held, or a half that
+   from where placement may give one away, unless a server that a
+   client's map sent to one first took it up there, which serves as
+   well (`take_up`). What a database that was held, or a half that
    removed rows, lets go of when it is dropped grows with its size, and
    is dropped on a thread of its own.
 
@@ -2336,7 +2337,8 @@ checked as any sharded database's tables are
 (`Tx::check_shard_tables`), with nothing changed where one is refused.
 Its order is made, it is caught up, the database is held for its last
 commits, and shard 0's record and then the database's, now sharded of
-one shard with map version 1, are written; the database's file goes.
+one shard with map version 1, are written; the database's file goes,
+and shard 0 is taken up here as a half is (`take_up`).
 An order left by a making that was given up is dropped before the next
 (`leftover` at a start, and `make_here`). `split::shard` then asks
 `Shard::Split` of the shard of fewest bits, one at a time, until the
