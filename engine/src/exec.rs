@@ -713,16 +713,10 @@ fn table_of<'a>(ctx: &Ctx<'a>, name: &str) -> Result<&'a Table> {
 pub fn for_each_match(ctx: &Ctx, q: &Query, outer: &Scope, stopped: &Cell<bool>, f: &mut dyn FnMut(&Scope, &Hit) -> Result<bool>) -> Result<()> {
     let table = table_of(ctx, &q.table)?;
     let alias = q.alias.as_deref().unwrap_or(&table.name);
-    let chosen = chosen(ctx, q, table, alias, outer, false)?;
-    matches_through(ctx, q, table, alias, chosen, outer, stopped, f)
-}
-
-/// The way in chosen for a query, where it is the server's to choose
-/// (`chooses`): `None` where it is not.
-fn chosen(ctx: &Ctx, q: &Query, table: &Table, alias: &str, outer: &Scope, page: bool) -> Result<Option<Option<Choice>>> {
     #[cfg(feature = "cluster")]
     own_filter(ctx, q, table)?;
-    Ok(chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page)))
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
+    matches_through(ctx, q, table, alias, chosen, outer, stopped, f)
 }
 
 /// Whether a query's way in is the server's to choose: it names none,
@@ -947,7 +941,9 @@ pub fn query(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     // is in that order, and then needs no sort: it stops when it is
     // full (R-Q24).
     let page = !q.order_by.is_empty() && wanted.is_some() && !q.with_total && !q.distinct && q.joins.is_empty();
-    let chosen = chosen(ctx, q, table, alias, outer, page)?;
+    #[cfg(feature = "cluster")]
+    own_filter(ctx, q, table)?;
+    let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, page));
     let in_order = matches!(chosen, Some(Some(Choice::Ordered { .. })));
 
     if q.order_by.is_empty() || in_order {
@@ -1188,7 +1184,8 @@ fn aggregate(ctx: &Ctx, q: &Query, outer: &Scope) -> Result<RowSet> {
     {
         let table = table_of(ctx, &q.table)?;
         let alias = q.alias.as_deref().unwrap_or(&table.name);
-        let chosen = chosen(ctx, q, table, alias, outer, false)?;
+        own_filter(ctx, q, table)?;
+        let chosen = chooses(ctx, q).then(|| plan::choose(ctx, q, table, alias, outer, false));
         match crate::fast::groups(ctx, q, table, alias, chosen.as_ref(), outer, &plain, &agg_nodes)? {
             Some(found) => groups = found,
             None => matches_through(ctx, q, table, alias, chosen, outer, &stopped, &mut row)?,
