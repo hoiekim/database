@@ -593,10 +593,10 @@ same record number, and the catalog lets one of the two through. A
 primary that has lost both followers replaces both, since every commit
 it answered is on its disk. In a test of five servers, each a process
 on one machine, with `DATABASE_REPLACE_SECONDS` at 2 and the database
-written to all the while, every shard was on three servers again 5.1
-to 6.1 s after one was killed and its volume removed; the shard's own
+written to all the while, every shard was on three servers again 5.6
+to 6.5 s after one was killed and its volume removed; the shard's own
 server then lost as well, the shard took writes again on the follower
-in place of the first and the one left in 3.3 to 3.7 s, with every
+in place of the first and the one left in 3.4 to 4.0 s, with every
 answered commit (five runs each; `PERFORMANCE.md`, "When a server is
 lost for good").
 

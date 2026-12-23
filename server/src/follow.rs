@@ -702,7 +702,19 @@ impl Following {
                     match state.engine.database(&leading.name).ok().and_then(|db| db.log_kept().1) {
                         Some(layered) if layered > forgotten => {
                             forgotten = layered;
-                            leading.sent.lock().unwrap().ends.retain(|generation, _| *generation >= layered);
+                            // A copy of this history, which this one is
+                            // since it answered, needs none of the files
+                            // before the archive's newest pages: a new
+                            // follower of a database that wrote nothing
+                            // since its last checkpoint has all there is.
+                            // Learned only here, with nothing to send: the
+                            // log's place is read under the lock a sync
+                            // holds while it waits for the followers.
+                            let mut sent = leading.sent.lock().unwrap();
+                            sent.ack(&follower, (layered, 0));
+                            sent.ends.retain(|generation, _| *generation >= layered);
+                            drop(sent);
+                            leading.acked.notify_all();
                             Follow::Forget { generation: layered }
                         }
                         _ => Follow::Lead,
@@ -748,16 +760,8 @@ impl Following {
                             at = Some(if known { theirs } else { (oldest, 0) });
                             if known {
                                 leading.sent.lock().unwrap().ack(&follower, theirs);
+                                leading.acked.notify_all();
                             }
-                            // A copy of this history has all that is needed
-                            // of the files before the archive's newest
-                            // pages, which is none of them: a new follower
-                            // of a database that wrote nothing since its
-                            // last checkpoint has, by that, all there is.
-                            if let Some(layered) = state.engine.database(&leading.name).ok().and_then(|db| db.log_kept().1).filter(|_| position.history == leading.history) {
-                                leading.sent.lock().unwrap().ack(&follower, (layered, 0));
-                            }
-                            leading.acked.notify_all();
                         }
                         None => {}
                     }
@@ -1506,4 +1510,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
 

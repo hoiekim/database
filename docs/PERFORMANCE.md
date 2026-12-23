@@ -3375,10 +3375,10 @@ at 2, five runs each:
 
 | What is lost | What is measured | Five runs |
 |---|---|---|
-| A follower of a shard, killed and its volume removed, under a write load | until every shard of the database is on three servers that are there | 5.1 to 6.1 s |
-| Then the server that has that shard, the same way | until the shard takes a write again, on the follower given in place of the first and the one left | 3.3 to 3.7 s |
+| A follower of a shard, killed and its volume removed, under a write load | until every shard of the database is on three servers that are there | 5.6 to 6.5 s |
+| Then the server that has that shard, the same way | until the shard takes a write again, on the follower given in place of the first and the one left | 3.4 to 4.0 s |
 | Both followers of a shard, its own server left, under a write load | until the shard is on three servers again | 2.5 to 2.6 s |
-| A shard's server and one follower, the shard left on one copy | from `database last-copy --yes` until the shard takes a write | 1.9 to 2.7 s |
+| A shard's server and one follower, the shard left on one copy | from `database last-copy --yes` until the shard takes a write | 0.9 to 2.7 s |
 
 Every row that was answered was there afterwards, in each run. Two
 seconds of the first and the third is the setting; the first also
@@ -3389,7 +3389,7 @@ promise of the new follower: without it the one old follower is not a
 majority. A shard left on one copy took no write in the ten seconds it
 was waited on before the command, nor would it have later. And with
 servers in two zones and then a server of a third, every shard's
-copies were in three zones 28.6 s after it came, in each of the five
+copies were in three zones 28.9 to 29.0 s after it came, in the five
 runs: a primary looks at the zones every thirty seconds. What a
 replacement sends a new follower is the log since the archive's last
 pages, which a checkpoint keeps to about 8 MiB beside the file being

@@ -646,7 +646,7 @@ shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
   it began, the part's record names it in place of the old one, and
   the server logs `the log of "shop--0" is kept on <new> in place of
   <old>`. In a test with five servers and the database written to all
-  the while, every part was on three servers again 5.1 to 6.1 seconds
+  the while, every part was on three servers again 5.6 to 6.5 seconds
   after a follower was killed and its volume removed, at
   `DATABASE_REPLACE_SECONDS=2` (`PERFORMANCE.md`, "When a server is
   lost for good"). A server
