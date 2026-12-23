@@ -986,9 +986,10 @@ key ranges uses every core of one database as well as data split into
   database nobody uses (`DATABASE_IDLE_SECONDS`), and a query that
   comes to it again within that time takes it up. Measured against the
   stand-in store of the tests (`PERFORMANCE.md`, "A query over shards
-  that sleep"): a count over 64 sleeping shards answered in 49 ms with
-  726 requests of the store and none of them taken up, where taking
-  each up took 411 ms and 3,072 requests.
+  that sleep"): a count over 64 sleeping shards answered in 35 to 41
+  ms with 785 to 789 requests of the store and none of them taken up,
+  where `main` took each up to answer it, in 306 to 330 ms and 3,074
+  requests.
 - **One moment for the whole query** when asked, through the order
   (section 5). Without it, each shard is read at its newest commit.
   Built (`order::moment`; `PROTOCOL.md`, "One moment across shards"),
@@ -1006,11 +1007,13 @@ key ranges uses every core of one database as well as data split into
   promised one moment, and of one query is enough, so no request was
   added. Measured on one machine, three servers and four shards
   (`PERFORMANCE.md`, "Queries at one moment"): a batch of two queries
-  over every shard in a median of 1.76 ms, where it took 5.67 ms as an
-  entry with votes, and the two on their own 0.67 ms; with four writers
-  moving money between the shards, 4.25, 7.41 and 0.98 ms. Of 140 such
-  batches each found every transfer whole, while 28 of as many queries
-  on their own found one torn.
+  over every shard in a median of 0.89 to 1.00 ms, where it took 3.29
+  to 3.35 ms as an entry with votes, and the two on their own 0.34 to
+  0.37 ms; with four writers moving money between the shards, 2.54 to
+  2.84 ms against 4.91 to 5.62 ms, and the writers made a quarter more
+  transfers meanwhile, since the reads set nothing aside. In the test
+  of it, each of 140 such batches found every transfer whole, while 28
+  of as many queries on their own found one torn.
 
   *The default, outside a transaction,* which "Open questions" asked:
   each shard at its newest commit, and one moment when asked, by a
@@ -1371,8 +1374,9 @@ core, about half of G6's 20M, the engine's own scan reading 15.6M on a
 core that day. And shards that sleep are read where they lie, from
 their pages in the archive, and taken up only when read again within
 the time a server keeps a database nobody uses (section 6): a count
-over 64 sleeping shards in 49 ms and 726 requests of the stand-in
-store, with none taken up, against 411 ms and 3,072 requests taking
+over 64 sleeping shards in 35 to 41 ms and about 790 requests of the
+stand-in store, with none taken up, against 306 to 330 ms and 3,074
+requests taking
 each up (`PERFORMANCE.md`, "A query over shards that sleep").
 
 **Phase 6, as built so far.** Section 7's placement by load: servers
