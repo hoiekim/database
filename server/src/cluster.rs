@@ -1996,6 +1996,25 @@ mod tests {
         (Catalog::open(&dir).unwrap(), dir)
     }
 
+    // A record read a moment ago is taken as it is while no record has
+    // been made after it, and the newest is read where one has: also
+    // one that says the database was dropped.
+    #[test]
+    fn a_record_read_a_moment_ago_is_known_for_the_newest_by_the_one_after_it() {
+        let (catalog, dir) = catalog();
+        let first = Record { node: "a:1".into(), history: "shop.00".into(), note: vec![7; 48], ..Record::default() };
+        assert!(catalog.swap("shop", 0, &first).unwrap());
+        let read = catalog.read("shop").unwrap().unwrap();
+        assert_eq!(catalog.still("shop", &read).unwrap(), Some(read.clone()));
+        let second = Record { node: "b:1".into(), ..read.clone() };
+        assert!(catalog.swap("shop", read.epoch, &second).unwrap());
+        let newest = catalog.still("shop", &read).unwrap().unwrap();
+        assert_eq!((newest.epoch, newest.node.as_str()), (read.epoch + 1, "b:1"));
+        assert!(catalog.swap("shop", newest.epoch, &Record { dropped: true, ..newest.clone() }).unwrap());
+        assert_eq!(catalog.still("shop", &newest).unwrap(), None, "dropped since");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_record_is_replaced_by_one_of_those_who_would() {
         let (catalog, dir) = catalog();
