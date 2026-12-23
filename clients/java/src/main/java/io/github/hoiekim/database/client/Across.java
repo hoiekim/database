@@ -76,13 +76,8 @@ final class Across {
         return shard;
     }
 
-    /** The transaction's connection to a shard, begun there if it has not been. */
-    private Conn on(int shard) {
-        for (Open o : open) {
-            if (o.shard() == shard) {
-                return o.lease().conn();
-            }
-        }
+    /** Refuses an exclusive transaction a second shard. */
+    private void second() {
         if (kind == TxnKind.EXCLUSIVE && !open.isEmpty()) {
             refused = true;
             throw new DbException(
@@ -90,6 +85,86 @@ final class Across {
                     "a transaction that is its shard's only writer is on one shard: this one has come to a second. "
                             + "Run it with `transaction`, which runs beside other writers and may span shards");
         }
+    }
+
+    /**
+     * Whether the transaction is begun on {@code shard} with {@code request},
+     * its first statement there, in one round trip: where it has not begun
+     * there yet, is not one that only reads, which goes on past a statement
+     * that failed, and has no savepoint the shard must be given first.
+     */
+    private boolean withBegin(int shard, Request request) {
+        boolean statement = switch (request.kind) {
+            case Codec.QUERY, Codec.INSERT, Codec.UPDATE, Codec.DELETE, Codec.PREPARED -> true;
+            default -> false;
+        };
+        return statement && kind != TxnKind.READ && savepoints.isEmpty() && open.stream().noneMatch(o -> o.shard() == shard);
+    }
+
+    /**
+     * Begins the transaction on {@code shard} with its first statement there,
+     * and answers what the statement does. Whatever the answer, the shard
+     * holds the transaction from then on, unless the connection was lost.
+     */
+    private Response beginWith(int shard, Request request) {
+        second();
+        Pool pool = shards.pool(whole, shard);
+        try {
+            return first(shard, pool.acquire(), request);
+        } catch (DbException e) {
+            if (e.code() != ErrorCode.CONNECTION) {
+                throw e;
+            }
+        }
+        // As in on: the shard was let go where the connection was kept, and
+        // what was sent on it was undone with it.
+        pool.clear();
+        return first(shard, pool.acquire(), request);
+    }
+
+    /** Sends a shard the transaction's begin and its first statement there. */
+    private Response first(int shard, Lease lease, Request statement) {
+        Conn conn = lease.conn();
+        List<Response> answers;
+        try {
+            answers = kind == TxnKind.OPTIMISTIC
+                    ? conn.callBatch(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, time, statement), 2)
+                    : List.of(conn.call(new Request(Codec.BEGIN_WITH, kind, lockWaitMs, statement)));
+        } catch (DbException e) {
+            // Lost, the connection took the transaction with it; otherwise
+            // the shard holds it, to be ended.
+            if (e.code() == ErrorCode.CONNECTION) {
+                lease.release();
+            } else {
+                held(shard, lease);
+            }
+            throw e;
+        } catch (RuntimeException | Error e) {
+            lease.release();
+            throw e;
+        }
+        held(shard, lease);
+        if (kind != TxnKind.OPTIMISTIC) {
+            return answers.get(0);
+        }
+        time = (Long) answers.get(0).value;
+        return answers.get(1);
+    }
+
+    /** Notes a connection that holds the transaction on its shard. */
+    private void held(int shard, Lease lease) {
+        lease.held = true;
+        open.add(new Open(shard, lease));
+    }
+
+    /** The transaction's connection to a shard, begun there if it has not been. */
+    private Conn on(int shard) {
+        for (Open o : open) {
+            if (o.shard() == shard) {
+                return o.lease().conn();
+            }
+        }
+        second();
         Pool pool = shards.pool(whole, shard);
         Lease lease = pool.acquire();
         try {
@@ -152,8 +227,10 @@ final class Across {
             }
             savepoints.subList(request.kind == Codec.ROLLBACK_TO ? at + 1 : at, savepoints.size()).clear();
         }
-        for (Open o : open) {
-            Db.ok(o.lease().conn().call(request));
+        for (Object answer : Conn.callEach(conns(open), open.stream().map(o -> request).toList())) {
+            if (answer instanceof DbException e) {
+                throw e;
+            }
         }
         return new Response(Codec.R_OK, null, false);
     }
@@ -187,9 +264,9 @@ final class Across {
     }
 
     private Response statement(Request request) {
-        Conn conn = on(shardFor(request));
+        int shard = shardFor(request);
         try {
-            return conn.call(request);
+            return withBegin(shard, request) ? beginWith(shard, request) : on(shard).call(request);
         } catch (DbException e) {
             if (e.code() != ErrorCode.WRONG_SHARD) {
                 throw e;
@@ -201,15 +278,28 @@ final class Across {
         throw new DbException(ErrorCode.CONFLICT, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again");
     }
 
-    /** Ends a shard's part with {@code kind}, a commit or a rollback, and gives its connection back. */
-    private static void end(Lease lease, int kind) {
-        try {
-            Db.ok(lease.conn().call(new Request(kind)));
-        } finally {
+    /** The connections the shards are held on. */
+    private static List<Conn> conns(List<Open> on) {
+        return on.stream().map(o -> o.lease().conn()).toList();
+    }
+
+    /**
+     * Ends each shard's part with {@code kind}, a commit or a rollback, all
+     * at once, and gives their connections back. The first error, if any.
+     */
+    private static DbException end(List<Open> ending, int kind) {
+        List<Object> answers = Conn.callEach(conns(ending), ending.stream().map(o -> new Request(kind)).toList());
+        DbException outcome = null;
+        for (int i = 0; i < ending.size(); i++) {
             // Whatever the answer, the shard has ended it.
+            Lease lease = ending.get(i).lease();
             lease.held = false;
             lease.release();
+            if (outcome == null && answers.get(i) instanceof DbException e) {
+                outcome = e;
+            }
         }
+        return outcome;
     }
 
     /** Commits the transaction, or rolls it back, on every shard it has begun on. */
@@ -222,16 +312,7 @@ final class Across {
         List<Open> ending = new ArrayList<>(open);
         open.clear();
         if (!commit || ending.size() < 2 || kind != TxnKind.OPTIMISTIC) {
-            RuntimeException outcome = null;
-            for (Open o : ending) {
-                try {
-                    end(o.lease(), commit ? Codec.COMMIT : Codec.ROLLBACK);
-                } catch (DbException e) {
-                    if (outcome == null) {
-                        outcome = e;
-                    }
-                }
-            }
+            DbException outcome = end(ending, commit ? Codec.COMMIT : Codec.ROLLBACK);
             if (refusedCommit) {
                 throw new DbException(ErrorCode.TRANSACTION_ABORTED, "the transaction was refused a second shard: nothing of it took effect");
             }
@@ -243,32 +324,29 @@ final class Across {
             }
             return;
         }
-        // On several shards: each seals its part, and the database commits
-        // them at one place in its order, or none of them.
+        // On several shards: each seals its part, all at once, and the
+        // database commits them at one place in its order, or none of them.
+        List<Object> sealed = Conn.callEach(conns(ending), ending.stream().map(o -> new Request(Codec.SHARD, Codec.SHARD_SEAL)).toList());
         List<Object[]> parts = new ArrayList<>();
+        List<Open> unsealed = new ArrayList<>();
         DbException sealing = null;
-        for (Open o : ending) {
-            if (sealing == null) {
-                try {
-                    Response answer = o.lease().conn().call(new Request(Codec.SHARD, Codec.SHARD_SEAL));
-                    if (answer.kind != Codec.R_CHUNK) {
-                        throw unexpected("the sealing of a transaction");
-                    }
-                    o.lease().held = false;
-                    o.lease().release();
-                    parts.add(new Object[] {o.shard(), answer.value});
-                    continue;
-                } catch (DbException e) {
-                    sealing = e;
+        for (int i = 0; i < ending.size(); i++) {
+            Open o = ending.get(i);
+            if (sealed.get(i) instanceof Response answer) {
+                o.lease().held = false;
+                o.lease().release();
+                parts.add(new Object[] {o.shard(), answer.value});
+            } else {
+                if (sealing == null) {
+                    sealing = (DbException) sealed.get(i);
                 }
-            }
-            try {
-                end(o.lease(), Codec.ROLLBACK);
-            } catch (DbException e) {
-                // The connection is closed, which ends it there too.
+                unsealed.add(o);
             }
         }
         if (sealing != null) {
+            // What was sealed is never committed, and is let go of in time;
+            // what was not is rolled back.
+            end(unsealed, Codec.ROLLBACK);
             throw sealing;
         }
         try (Lease lease = whole.acquire()) {

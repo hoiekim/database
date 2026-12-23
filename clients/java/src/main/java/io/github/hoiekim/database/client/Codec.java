@@ -130,7 +130,7 @@ final class Codec {
      * (answered with a ticket); and its commit by the database itself, from
      * each shard's number and ticket.
      */
-    static final int SHARD_BEGIN = 6, SHARD_SEAL = 7, SHARD_COMMIT = 8;
+    static final int SHARD_BEGIN = 6, SHARD_SEAL = 7, SHARD_COMMIT = 8, SHARD_BEGIN_WITH = 13;
 
     static final int R_OK = 1, R_HELLO = 2, R_ROWS = 3, R_TABLES = 4, R_FLAG = 5, R_TIME = 6, R_NAMES = 7,
             R_TEXT = 8, R_CHUNK = 9, R_ERROR = 10;
@@ -1448,6 +1448,16 @@ final class Codec {
                 if (at != null) {
                     w.zigzag(at);
                 }
+            }
+            case SHARD_BEGIN_WITH -> {
+                // SHARD_BEGIN and the transaction's first statement on the
+                // shard, in one round trip. From protocol version 12.
+                Long at = (Long) args[1];
+                w.flag(at != null);
+                if (at != null) {
+                    w.zigzag(at);
+                }
+                putRequest(w, (Request) args[2]);
             }
             case SHARD_SEAL -> {}
             case SHARD_COMMIT -> {

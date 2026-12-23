@@ -47,7 +47,7 @@ class AcrossTest {
             Map.entry(Codec.UPDATE, "update"), Map.entry(Codec.DELETE, "delete"), Map.entry(Codec.DESCRIBE, "describe"),
             Map.entry(Codec.PREPARED, "prepared"), Map.entry(Codec.BEGIN_WITH, "begin_with"), Map.entry(Codec.BATCH, "batch"));
     static final Map<Integer, String> SHARD_ASKED = Map.of(Codec.SHARD_MAP, "shard map", Codec.SHARD_BEGIN, "shard begin",
-            Codec.SHARD_SEAL, "shard seal", Codec.SHARD_COMMIT, "shard commit");
+            Codec.SHARD_SEAL, "shard seal", Codec.SHARD_COMMIT, "shard commit", Codec.SHARD_BEGIN_WITH, "shard begin_with");
 
     /**
      * The played servers: each request after the greeting is noted in
@@ -76,7 +76,7 @@ class AcrossTest {
             String asked = tag == Codec.SHARD ? SHARD_ASKED.get(r.u8()) : ASKED.get(tag);
             StringBuilder noted = new StringBuilder(request.database() + " " + asked);
             switch (asked) {
-                case "shard begin" -> {
+                case "shard begin", "shard begin_with" -> {
                     if (r.flag()) {
                         noted.append(" at ").append(r.zigzag());
                     }
@@ -88,15 +88,27 @@ class AcrossTest {
                     }
                     noted.append(" ").append(String.join(",", parts));
                 }
-                case "begin" -> noted.append(" ").append(List.of("read", "exclusive", "optimistic").get(r.u8()));
+                case "begin", "begin_with" -> noted.append(" ").append(List.of("read", "exclusive", "optimistic").get(r.u8()));
                 case "savepoint", "rollback_to", "release" -> noted.append(" ").append(r.text());
                 default -> {}
+            }
+            // Begun with a statement: the statement, as it would be alone.
+            String within = null;
+            if (asked.equals("begin_with") || asked.equals("shard begin_with")) {
+                if (asked.equals("begin_with")) {
+                    r.varint();
+                }
+                within = ASKED.get(r.u8());
+                noted.append(" ").append(within);
             }
             log.add(noted.toString());
             if (closing.remove(request.database() + " " + asked)) {
                 return null;
             }
             ErrorCode code = errors.get(request.database() + " " + asked);
+            if (code == null && within != null) {
+                code = errors.get(request.database() + " " + within);
+            }
             Codec.Writer w = new Codec.Writer();
             if (code != null) {
                 return frames(error(code));
@@ -126,6 +138,11 @@ class AcrossTest {
                 }
                 case "query", "insert", "update", "delete", "prepared", "begin_with" -> {
                     return frames(rows(false));
+                }
+                case "shard begin_with" -> {
+                    w.u8(Codec.R_TIME);
+                    w.zigzag(BEGUN_AT);
+                    return frames(w, rows(false));
                 }
                 default -> {
                     return frames(ok());
@@ -165,10 +182,11 @@ class AcrossTest {
             // Begun, it has been sent nowhere.
             Transaction tx = db.beginOptimistic();
             assertEquals(List.of(), s.noted());
-            // Its first statement begins it on its shard, with no time: the
-            // one that shard answers is the transaction's clock. Each further
-            // shard is begun at that time, and given the savepoints that
-            // stand, oldest first, before anything else.
+            // Its first statement begins it on its shard, in the same round
+            // trip, with no time: the one that shard answers is the
+            // transaction's clock. Each further shard is begun at that time,
+            // and given the savepoints that stand, oldest first, before
+            // anything else: then it is begun on its own.
             tx.query(key(IN_TWO));
             tx.savepoint("a");
             tx.savepoint("b");
@@ -182,22 +200,23 @@ class AcrossTest {
             assertTrue(tx.spansShards());
             // Each seals its part, and the database commits the parts by their tickets.
             tx.commit();
-            assertEquals(List.of("shop shard map", "shop describe", "shop--2 shard begin", "shop--2 query", "shop--2 savepoint a",
+            assertEquals(List.of("shop shard map", "shop describe", "shop--2 shard begin_with query", "shop--2 savepoint a",
                     "shop--2 savepoint b", "shop--2 release b", "shop--2 savepoint c", "shop--1 shard begin " + AT, "shop--1 savepoint a",
                     "shop--1 savepoint c", "shop--1 update", "shop--2 query", "shop--2 rollback_to a", "shop--1 rollback_to a",
                     "shop--2 insert", "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), s.noted());
             // On one shard it is that shard's transaction, and commits there.
             db.transaction(t -> t.query(key(IN_TWO)));
-            assertEquals(List.of("shop--2 shard begin", "shop--2 query", "shop--2 commit"), s.noted());
+            assertEquals(List.of("shop--2 shard begin_with query", "shop--2 commit"), s.noted());
             // A transaction that sent nothing has nothing to end.
             db.beginOptimistic().commit();
             assertEquals(List.of(), s.noted());
-            // Rolled back, on each shard.
+            // Rolled back, on each shard; a later shard is begun with its
+            // first statement at the first shard's time.
             Transaction rolled = db.beginOptimistic();
             rolled.query(key(IN_TWO));
             rolled.query(key(IN_ONE));
             rolled.rollback();
-            assertEquals(List.of("shop--2 shard begin", "shop--2 query", "shop--1 shard begin " + AT, "shop--1 query", "shop--2 rollback",
+            assertEquals(List.of("shop--2 shard begin_with query", "shop--1 shard begin_with " + AT + " query", "shop--2 rollback",
                     "shop--1 rollback"), s.noted());
             refused(ErrorCode.TRANSACTION_ABORTED, () -> rolled.query(key(IN_TWO)), "");
             // A reading transaction is begun with Begin on each shard, and
@@ -218,9 +237,10 @@ class AcrossTest {
             assertTrue(conflicting.isConflicted());
             s.clear();
             List<String> log = s.noted();
-            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), log.subList(4, log.size()));
-            // A shard that cannot seal its part: the rest are rolled back,
-            // and the database is asked nothing.
+            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), log.subList(2, log.size()));
+            // A shard that cannot seal its part: every shard is asked at
+            // once, the one that could not is rolled back, and the database
+            // is asked nothing.
             ShardMap map = ShardsTest.shop();
             int third = 3;
             while (List.of(1, 2).contains(map.shardOf(ShardsTest.key((long) third)))) {
@@ -234,8 +254,8 @@ class AcrossTest {
             refused(ErrorCode.TRANSACTION_ABORTED, sealing::commit, "");
             s.clear();
             log = s.noted();
-            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop--1 rollback",
-                    "shop--" + map.shardOf(ShardsTest.key((long) third)) + " rollback"), log.subList(6, log.size()));
+            assertEquals(List.of("shop--2 shard seal", "shop--1 shard seal", "shop--" + map.shardOf(ShardsTest.key((long) third)) + " shard seal",
+                    "shop--1 rollback"), log.subList(3, log.size()));
         }
     }
 
@@ -252,7 +272,7 @@ class AcrossTest {
             refused(ErrorCode.SEVERAL_SHARDS, () -> alone.query(key(IN_ONE)), "one shard");
             refused(ErrorCode.TRANSACTION_ABORTED, () -> alone.query(key(IN_TWO)), "");
             refused(ErrorCode.TRANSACTION_ABORTED, alone::commit, "");
-            assertEquals(List.of("shop shard map", "shop describe", "shop--2 begin exclusive", "shop--2 query", "shop--2 rollback"), s.noted());
+            assertEquals(List.of("shop shard map", "shop describe", "shop--2 begin_with exclusive query", "shop--2 rollback"), s.noted());
 
             // A statement that names no one shard is refused before any shard
             // hears of it, and the transaction can then only be rolled back,
@@ -268,7 +288,7 @@ class AcrossTest {
             refused(ErrorCode.INVALID_REQUEST, () -> tx.createTable(new TableDef("t").column(new ColumnDef("id", Type.INT)).primaryKey(List.of("id"))),
                     "outside a transaction");
             refused(ErrorCode.TRANSACTION_ABORTED, tx::commit, "");
-            assertEquals(List.of("shop--2 shard begin", "shop--2 query", "shop--2 savepoint s", "shop--2 rollback_to s",
+            assertEquals(List.of("shop--2 shard begin_with query", "shop--2 savepoint s", "shop--2 rollback_to s",
                     "shop--1 shard begin " + AT, "shop--1 savepoint s", "shop--1 query", "shop--2 rollback", "shop--1 rollback"), s.noted());
             // A statement a shard refuses does the same; in a transaction that
             // only reads, it leaves it reading.
@@ -281,7 +301,7 @@ class AcrossTest {
             reading.query(key(IN_TWO));
             reading.commit();
             s.clear();
-            assertEquals(List.of("shop--2 shard begin", "shop--2 update", "shop--2 rollback", "shop--2 begin read", "shop--2 update",
+            assertEquals(List.of("shop--2 shard begin_with update", "shop--2 rollback", "shop--2 begin read", "shop--2 update",
                     "shop--2 query", "shop--2 commit"), s.noted());
 
             // A shard whose connection kept in the pool was closed by its
@@ -292,12 +312,21 @@ class AcrossTest {
             before.rollback();
             s.noted();
             synchronized (s) {
-                s.closing.add("shop--1 shard begin");
+                s.closing.add("shop--1 shard begin_with");
             }
             Transaction again = db.beginOptimistic();
             again.query(key(IN_ONE));
             again.commit();
-            assertEquals(List.of("shop--1 shard begin", "shop--1 shard begin", "shop--1 query", "shop--1 commit"), s.noted());
+            assertEquals(List.of("shop--1 shard begin_with query", "shop--1 shard begin_with query", "shop--1 commit"), s.noted());
+            // So does one begun on its own, where a savepoint stands.
+            synchronized (s) {
+                s.closing.add("shop--1 shard begin");
+            }
+            Transaction saved = db.beginOptimistic();
+            saved.savepoint("s");
+            saved.query(key(IN_ONE));
+            saved.commit();
+            assertEquals(List.of("shop--1 shard begin", "shop--1 shard begin", "shop--1 savepoint s", "shop--1 query", "shop--1 commit"), s.noted());
 
             // A shard that says the map is old: the map is read again, and the
             // transaction conflicts, to be run again by the map as it is now.
@@ -308,7 +337,7 @@ class AcrossTest {
             assertTrue(moved.isConflicted());
             moved.rollback();
             s.clear();
-            assertEquals(List.of("shop--2 shard begin", "shop--2 query", "shop--1 shard begin " + AT, "shop--1 query", "shop shard map",
+            assertEquals(List.of("shop--2 shard begin_with query", "shop--1 shard begin_with " + AT + " query", "shop shard map",
                     "shop describe", "shop--2 rollback", "shop--1 rollback"), s.noted());
         }
     }
@@ -323,7 +352,7 @@ class AcrossTest {
             tx.query(key(IN_TWO));
             return tx.query(key(IN_ONE));
         };
-        Predicate<String> exclusive = line -> line.endsWith("begin exclusive");
+        Predicate<String> exclusive = line -> line.contains(" exclusive");
         try (Client db = s.client(2)) {
             // Every run conflicts at its commit. One that came to two shards
             // is never run as the only writer: 24 runs, each beside the others.
@@ -355,8 +384,8 @@ class AcrossTest {
             });
             assertEquals(3, runs[0]);
             List<String> ends = s.noted().stream().filter(line -> line.matches(".*(begin|commit|rollback|seal).*")).toList();
-            assertEquals(List.of("shop--2 begin exclusive", "shop--2 rollback", "shop--2 shard begin", "shop--1 shard begin " + AT,
-                    "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1", "shop--2 shard begin", "shop--1 shard begin " + AT,
+            assertEquals(List.of("shop--2 begin_with exclusive query", "shop--2 rollback", "shop--2 shard begin_with query", "shop--1 shard begin_with " + AT + " query",
+                    "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1", "shop--2 shard begin_with query", "shop--1 shard begin_with " + AT + " query",
                     "shop--2 shard seal", "shop--1 shard seal", "shop shard commit 2:2,1:1"), ends);
         }
     }
@@ -380,5 +409,11 @@ class AcrossTest {
         assertEquals("1707", bytes.apply(new Request(Codec.SHARD, Codec.SHARD_SEAL)));
         assertEquals("170802" + "0010" + "0102030405060708090a0b0c0d0e0f10" + "0310" + "1112131415161718191a1b1c1d1e1f20",
                 bytes.apply(new Request(Codec.SHARD, Codec.SHARD_COMMIT, List.of(new Object[] {0, first}, new Object[] {3, second}))));
+        // "Requests of version 12, byte by byte": a shard begun with its
+        // first statement, prepared as 7 and sent by its number alone.
+        Request statement = new Request(Codec.PREPARED, 7L, null, List.of(1L));
+        assertEquals("170d00" + "13070001" + "0302", bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, null, statement)));
+        assertEquals("170d01" + "8080f2818389850" + "6" + "13070001" + "0302",
+                bytes.apply(new Request(Codec.SHARD, Codec.SHARD_BEGIN_WITH, BEGUN_AT, statement)));
     }
 }

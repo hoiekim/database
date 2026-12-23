@@ -3040,8 +3040,9 @@ class IntegrationTest {
             java.util.function.BiFunction<Long, Object, Update> to = (id, value) -> Update.table("accounts").key(List.of(id)).set("balance", value);
 
             // Read on two shards, written on two, committed on both. Each
-            // shard is sent its statements alone, with the transaction's
-            // beginning and its seal; the database, the commit of the two.
+            // shard is sent its statements alone, the first with the
+            // transaction's beginning, and its seal; the database, the
+            // commit of the two.
             List<Integer> before = forwarder.of(databases);
             long moved = bank.<Long>transaction(tx -> {
                 long from = balance.apply(tx, here);
@@ -3055,10 +3056,10 @@ class IntegrationTest {
                 assertEquals(clock.apply(here), clock.apply(there));
                 return price;
             });
-            // Shard 2: begin, a read, the item, an update, a read, the clock,
-            // the seal. Shard 1: begin, a read, an update, a read, the clock,
-            // the seal. The database: the commit.
-            assertEquals(List.of(1, 0, 6, 7), since.apply(before));
+            // Shard 2: begin with a read, the item, an update, a read, the
+            // clock, the seal. Shard 1: begin with a read, an update, a read,
+            // the clock, the seal. The database: the commit.
+            assertEquals(List.of(1, 0, 5, 6), since.apply(before));
             assertEquals(5L, moved);
             assertEquals(List.of(95L, 105L), balances.get());
 
@@ -3078,7 +3079,7 @@ class IntegrationTest {
             tx.update(to.apply(here, 1L));
             tx.update(to.apply(there, 1L));
             tx.rollback();
-            assertEquals(List.of(0, 0, 3, 3), since.apply(before));
+            assertEquals(List.of(0, 0, 2, 2), since.apply(before));
             assertEquals(List.of(95L, 0L), balances.get());
             // A savepoint stands on every shard it comes to, before and after.
             tx = bank.beginOptimistic();
@@ -3096,7 +3097,7 @@ class IntegrationTest {
             before = forwarder.of(databases);
             bank.transaction(t -> t.update(to.apply(elsewhere, col("balance").add(val(1)))));
             bank.exclusive(t -> t.update(to.apply(elsewhere, col("balance").add(val(1)))));
-            assertEquals(List.of(0, 6, 0, 0), since.apply(before));
+            assertEquals(List.of(0, 4, 0, 0), since.apply(before));
             assertEquals(102L, balance.apply(bank, elsewhere));
             // The only writer of one shard is not the only writer of two.
             Transaction alone = bank.begin();
