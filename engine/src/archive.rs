@@ -281,8 +281,23 @@ impl Archive {
     /// The bases and log files of a history. A file still being written
     /// is not one yet.
     pub fn list(&self, history: &str) -> Result<Listing> {
+        self.list_with(history, |vfs, dir| vfs.list(dir))
+    }
+
+    /// `list`, as far as the log files, which it does not list: what a
+    /// history's pages are found by (`Pages::open`). A history that
+    /// keeps many days of its log has thousands of log files, and in an
+    /// object store a listing of them takes a request for each thousand,
+    /// one after another; the names of its other files all come before
+    /// theirs.
+    #[cfg(feature = "cluster")]
+    pub fn list_pages(&self, history: &str) -> Result<Listing> {
+        self.list_with(history, |vfs, dir| vfs.list_before(dir, "wal-"))
+    }
+
+    fn list_with(&self, history: &str, list: impl Fn(&dyn Vfs, &Path) -> std::io::Result<Vec<String>>) -> Result<Listing> {
         let mut listing = Listing::default();
-        let files = match self.vfs.list(&self.history_dir(history)) {
+        let files = match list(&*self.vfs, &self.history_dir(history)) {
             Ok(files) => files,
             // No directory of that name in an archive that can be read
             // is a history with nothing in it yet. An archive that

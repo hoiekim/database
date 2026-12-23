@@ -670,6 +670,13 @@ impl Objects {
     /// empty: the keys there, and the prefixes one part deeper, each
     /// without `prefix`, the latter without their slash.
     pub fn list(&self, prefix: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+        self.list_before(prefix, None)
+    }
+
+    /// `list`, of the names that sort before `before` where one is
+    /// given: the listing is given in order, and no further page is
+    /// asked for once one reaches it.
+    pub fn list_before(&self, prefix: &str, before: Option<&str>) -> io::Result<(Vec<String>, Vec<String>)> {
         let (mut keys, mut deeper) = (Vec::new(), Vec::new());
         let mut token: Option<String> = None;
         loop {
@@ -690,6 +697,14 @@ impl Objects {
             }
             keys.extend(tags(&body, "Key").into_iter().filter_map(within));
             token = tag(&body, "NextContinuationToken").filter(|_| tag(&body, "IsTruncated").as_deref() == Some("true"));
+            if let Some(before) = before {
+                let reached = keys.last().is_some_and(|last| last.as_str() >= before) || deeper.last().is_some_and(|last| last.as_str() >= before);
+                if reached || token.is_none() {
+                    keys.retain(|key| key.as_str() < before);
+                    deeper.retain(|key| key.as_str() < before);
+                    return Ok((keys, deeper));
+                }
+            }
             if token.is_none() {
                 return Ok((keys, deeper));
             }
@@ -1029,6 +1044,11 @@ impl Vfs for ObjectVfs {
 
     fn list_dirs(&self, dir: &Path) -> io::Result<Vec<String>> {
         Ok(self.objects.list(&prefix_of(dir)?)?.1)
+    }
+
+    #[cfg(feature = "cluster")]
+    fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
+        Ok(self.objects.list_before(&prefix_of(dir)?, Some(before))?.0)
     }
 
     /// Nothing: a directory is the objects under its name.

@@ -75,6 +75,13 @@ pub trait Vfs: Send + Sync {
     /// layer's index is (`layer.rs`). As `open`, where nothing is gained:
     /// a store across a network fetches its beginning and its end at
     /// once.
+    /// `list`, of the names that sort before `before` alone: a store
+    /// that lists names in order, a page at a time, stops at the first
+    /// page that reaches it.
+    #[cfg(feature = "cluster")]
+    fn list_before(&self, dir: &Path, before: &str) -> io::Result<Vec<String>> {
+        Ok(self.list(dir)?.into_iter().filter(|name| name.as_str() < before).collect())
+    }
     #[cfg(feature = "cluster")]
     fn open_with_tail(&self, path: &Path, _tail: u64) -> io::Result<Arc<dyn File>> {
         self.open(path, false)

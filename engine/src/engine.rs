@@ -818,8 +818,9 @@ impl Engine {
         if self.inner.databases().contains_key(name) {
             return Err(Error::db(ErrorCode::AlreadyExists, format!("database {name:?} already exists")));
         }
-        // Listed once, for its pages and its log.
-        let listing = archive.list(history)?;
+        // Listed once, for its pages: as far as its log files, which are
+        // looked for by name below.
+        let listing = archive.list_pages(history)?;
         let Some(pages) = Pages::open_listed(&archive, history, upto, listing.clone())?.filter(|pages| upto.is_none_or(|upto| pages.generation == upto)) else { return Ok(false) };
         let with_log = upto.is_none();
         // Opened once for all of this: in an object store each layer
@@ -859,9 +860,42 @@ impl Engine {
                 None => listing.clone(),
             };
             let (mut generation, mut commits) = (meta.wal_gen, 0u64);
+            // Without a copy, the archive's log files from there on are
+            // read only to find whether any holds a commit: two at a
+            // time, by name, until one is not there. In an object store
+            // a listing of a history with many log files is several
+            // requests one after another; this is one, or two where the
+            // database was let go and its last file holds nothing.
+            if with_log && copy.is_none() {
+                let (archive, old) = (&archive, &old);
+                'files: loop {
+                    let jobs: Vec<Box<dyn FnOnce() -> Result<u64> + Send + '_>> = [generation, generation + 1]
+                        .into_iter()
+                        .map(|at| -> Box<dyn FnOnce() -> Result<u64> + Send + '_> {
+                            Box::new(move || {
+                                let mut found = 0;
+                                archive.read_log(history, old, at, &mut |_| {
+                                    found += 1;
+                                    Ok(())
+                                })?;
+                                Ok(found)
+                            })
+                        })
+                        .collect();
+                    for read in crate::layer::at_once(jobs) {
+                        match read {
+                            // Restored whole, as before.
+                            Ok(found) if found > 0 => return Ok(None),
+                            Ok(_) => generation += 1,
+                            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => break 'files,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
             // As of that checkpoint: what follows is the caller's.
             loop {
-                if !with_log {
+                if !with_log || copy.is_none() {
                     break;
                 }
                 let out = wal::wal_path(dir, &temp, generation);
@@ -871,18 +905,6 @@ impl Engine {
                         commits += 1;
                         Ok(())
                     })?;
-                    // Without a copy of the log, a file that holds a
-                    // commit is the end of this: the database is
-                    // restored whole. And one that holds none is not
-                    // needed here: it is read again only to be copied,
-                    // which in an object store is a request.
-                    if copy.is_none() {
-                        if commits > 0 {
-                            return Ok(None);
-                        }
-                        generation += 1;
-                        continue;
-                    }
                     let out = vfs.open(&out, true)?;
                     out.set_len(0)?;
                     archive.copy_log(history, generation, read.at.max(wal::FIRST_RECORD), &*out)?;

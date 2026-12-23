@@ -1071,6 +1071,9 @@ async fn what_a_cluster_costs() -> DbResult<()> {
             holder.admin().detach(&name).await?;
             let_go.push(ms(from));
             let gone = shared.asked().unwrap_or(0);
+            if std::env::var_os("DATABASE_TEST_OBJECTS_TRACE").is_some() {
+                eprintln!("woken from here");
+            }
             let from = Instant::now();
             let db = Client::connect_url(&url(&router, &name)).await?;
             assert!(db.get("events", [rows]).await?.is_some());

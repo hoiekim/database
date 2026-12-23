@@ -189,7 +189,8 @@ fn serve(mut stream: TcpStream, held: &Mutex<Held>, faults: &Faults) {
             std::thread::sleep(std::time::Duration::from_micros(latency));
         }
         if std::env::var_os("DATABASE_TEST_OBJECTS_TRACE").is_some() {
-            eprintln!("store: {method} {target} {}", headers.get("range").map_or("", |range| range.as_str()));
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            eprintln!("store: {}.{:03} {method} {target} {}", at.as_secs() % 1000, at.subsec_millis(), headers.get("range").map_or("", |range| range.as_str()));
         }
         // A request is signed, or it is nobody's.
         if !headers.get("authorization").is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")) || !headers.contains_key("x-amz-content-sha256") {

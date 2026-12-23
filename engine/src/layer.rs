@@ -96,7 +96,7 @@ const MERGED: usize = 16;
 const AT_A_TIME: usize = 128;
 
 /// How many of `at_once`'s jobs run at a time, at most.
-const AT_ONCE: usize = 32;
+const AT_ONCE: usize = 64;
 
 /// Runs `jobs` at once, each on a thread of its own but the first of
 /// every `AT_ONCE`, and returns what each gave, in their order. For what
@@ -609,11 +609,12 @@ impl Pages {
     /// after log file `upto`, or of all if none is given. `None` if the
     /// archive holds neither a base nor a layer of it by then.
     pub fn open(archive: &Archive, history: &str, upto: Option<u64>) -> Result<Option<Pages>> {
-        let listing = archive.list(history)?;
+        let listing = archive.list_pages(history)?;
         Pages::open_listed(archive, history, upto, listing)
     }
 
-    /// `open`, with what the archive lists of `history` already read.
+    /// `open`, with what the archive lists of `history` already read
+    /// (`Archive::list_pages`).
     ///
     /// In an object store each listing and each file opened is a
     /// request, and requests made at once take about as long as one. So
@@ -647,14 +648,14 @@ impl Pages {
                     // The next history listed, and at the same time what
                     // this one says lies beyond it.
                     let jobs: Vec<Box<dyn FnOnce() -> Result<(Option<Listing>, Vec<(u64, String)>)> + Send + '_>> = vec![
-                        Box::new(|| Ok((Some(archive.list(&parent)?), Vec::new()))),
+                        Box::new(|| Ok((Some(archive.list_pages(&parent)?), Vec::new()))),
                         Box::new(|| Ok((None, from.map(|from| archive.carried_through(&history, from)).unwrap_or_default()))),
                     ];
                     let mut done = at_once(jobs).into_iter();
                     let next = done.next().expect("two")?.0.expect("a listing");
                     let beyond = done.next().expect("two")?.1;
                     let beyond: Vec<String> = beyond.into_iter().map(|(_, history)| history).filter(|beyond| *beyond != parent && !chain.iter().any(|(listed, ..)| listed == beyond)).collect();
-                    let jobs: Vec<Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_>> = beyond.into_iter().map(|beyond| -> Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_> { Box::new(move || { let listed = archive.list(&beyond); (beyond, listed) }) }).collect();
+                    let jobs: Vec<Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_>> = beyond.into_iter().map(|beyond| -> Box<dyn FnOnce() -> (String, Result<Listing>) + Send + '_> { Box::new(move || { let listed = archive.list_pages(&beyond); (beyond, listed) }) }).collect();
                     // One that cannot be listed now is listed again when
                     // it is come to, and fails there if it still cannot.
                     ahead.extend(at_once(jobs).into_iter().filter_map(|(beyond, listed)| Some((beyond, listed.ok()?))));
