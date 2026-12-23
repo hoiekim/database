@@ -2026,9 +2026,19 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     Ok(())
 }
 
+/// How long a writer of `noting` waits for one insert's answer before
+/// it notes the row as never answered and goes on: far longer than any
+/// step of a split, a merge or a move makes a write wait.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(30);
+
+/// The rows whose insert `noting` was not answered within
+/// `ANSWERED_WITHIN`.
+static UNANSWERED: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+
 /// Writes rows to the table `notes` of `shop` all the while, from
 /// `writers` clients, each its own run of ids: each answered one is
-/// noted with when it was answered.
+/// noted with when it was answered, and one not answered within
+/// `ANSWERED_WITHIN` in `UNANSWERED`.
 fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>, pause: Duration) -> Vec<tokio::task::JoinHandle<()>> {
     (0..writers as i64)
         .map(|writer| {
@@ -2037,10 +2047,11 @@ fn noting(shop: &Client, writers: usize, from: i64, stop: &Arc<AtomicBool>, answ
                 let mut id = from + writer * 10_000_000;
                 while !stop.load(Ordering::Relaxed) {
                     id += 1;
-                    match shop.insert(Insert::into("notes").set("id", id).set("body", "x")).await {
-                        Ok(_) => answered.lock().unwrap().push((id, std::time::Instant::now())),
+                    match tokio::time::timeout(ANSWERED_WITHIN, shop.insert(Insert::into("notes").set("id", id).set("body", "x"))).await {
+                        Ok(Ok(_)) => answered.lock().unwrap().push((id, std::time::Instant::now())),
                         // Not answered: it may be there or not.
-                        Err(_) => tokio::time::sleep(Duration::from_millis(2)).await,
+                        Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(2)).await,
+                        Err(_) => UNANSWERED.lock().unwrap().push(id),
                     }
                     if !pause.is_zero() {
                         tokio::time::sleep(pause).await;
@@ -2055,9 +2066,23 @@ fn notes() -> TableDef {
     TableDef::new("notes").column(ColumnDef::new("id", Type::Int)).column(ColumnDef::new("body", Type::Text)).primary_key(["id"])
 }
 
+/// Checks that every insert of rows of `ids` was answered, whatever it
+/// answered, and says where each shard of `shop` is where one was not.
+fn none_unanswered(catalog: &Catalog, ids: std::ops::Range<i64>) {
+    let stuck: Vec<i64> = UNANSWERED.lock().unwrap().iter().copied().filter(|id| ids.contains(id)).collect();
+    if stuck.is_empty() {
+        return;
+    }
+    let bits = catalog.read("shop").unwrap().map(|record| record.shards).unwrap_or_default();
+    let shards: Vec<String> = stuck.iter().map(|id| format!("{id} in shop--{}", database_protocol_shard_of(&bits, *id))).collect();
+    let records: Vec<String> = (0..bits.len() as u32).map(|n| catalog.read(&format!("shop--{n}")).unwrap().map_or("none".into(), |record| format!("{n}: {} loaded {} copies {} followers {:?}", record.node, record.loaded, record.copies, record.followers))).collect();
+    panic!("{} inserts were not answered within {ANSWERED_WITHIN:?}: {shards:?}; the map {bits:?}, the shards {records:?}", stuck.len());
+}
+
 /// Checks that every row that was answered is in `notes`.
 async fn every_answered_row(shop: &Client, answered: &Arc<Mutex<Vec<(i64, std::time::Instant)>>>) -> DbResult<usize> {
-    let there: BTreeSet<i64> = column::<i64>(&again(true, || shop.query(Query::table("notes").whole().select("id", col("id")))).await?, "id").into_iter().collect();
+    let read = again(true, || shop.query(Query::table("notes").whole().select("id", col("id"))));
+    let there: BTreeSet<i64> = column::<i64>(&tokio::time::timeout(Duration::from_secs(60), read).await.expect("the rows read within a minute")?, "id").into_iter().collect();
     let answered: Vec<i64> = answered.lock().unwrap().iter().map(|(id, _)| *id).collect();
     let lost: Vec<&i64> = answered.iter().filter(|id| !there.contains(id)).collect();
     assert!(lost.is_empty(), "{} of the {} rows answered are not there: {:?}", lost.len(), answered.len(), &lost[..lost.len().min(10)]);
@@ -2084,13 +2109,13 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     let stop = Arc::new(AtomicBool::new(false));
     let answered: Arc<Mutex<Vec<(i64, std::time::Instant)>>> = Arc::default();
     // A writer at about 50 commits a second splits nothing.
-    let mut writing = noting(&shop, 1, 0, &stop, &answered, Duration::from_millis(20));
+    let mut writing = noting(&shop, 1, 1_000_000_000, &stop, &answered, Duration::from_millis(20));
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(shards(), 1, "split under a load below what splits a shard");
     // Then more writers, one at a time, each with no pause, until the
     // database has four shards or more.
     for more in 1..=8 {
-        writing.extend(noting(&shop, 1, i64::from(more) * 100_000_000, &stop, &answered, Duration::ZERO));
+        writing.extend(noting(&shop, 1, 1_000_000_000 + i64::from(more) * 100_000_000, &stop, &answered, Duration::ZERO));
         let began = std::time::Instant::now();
         while shards() < 4 && began.elapsed() < Duration::from_secs(15) {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2140,6 +2165,7 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     for writer in writing {
         writer.await.unwrap();
     }
+    none_unanswered(&catalog, 1_000_000_000..2_000_000_000);
     assert!(by_server.iter().all(|rows| *rows > 0), "the rows answered in the last second, by server: {by_server:?}, with the shards at {shared_out:?}");
     let rows = every_answered_row(&shop, &answered).await?;
     assert!(rows > 1_000, "{rows} rows were answered");
@@ -2214,6 +2240,7 @@ async fn two_shards_that_hold_and_commit_little_are_merged_with_every_answered_r
     for writer in writing {
         writer.await.unwrap();
     }
+    none_unanswered(&catalog, 1_000..100_000_000);
     let rows = every_answered_row(&shop, &answered).await?;
     assert!(rows > 600, "{rows} rows were answered");
     // A connection to the shard that is gone is refused each statement as
