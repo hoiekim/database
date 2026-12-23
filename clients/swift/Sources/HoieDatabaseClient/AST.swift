@@ -667,6 +667,24 @@ enum ShardRequest: Equatable {
     /// are its shard key: 0 for a reference table, which every shard
     /// holds whole.
     case createTable(TableSpec, key: UInt32, ifNotExists: Bool)
+    /// Begins an optimistic transaction on a shard, its clock at `at`
+    /// (microseconds since the epoch, the time it began at on the first
+    /// shard it came to) or, with nil, at the shard's own: answered with
+    /// that time.
+    case begin(at: Int64?)
+    /// Ends a shard's part of a transaction across shards without
+    /// committing it: answered with a ticket of 16 bytes.
+    case seal
+    /// Asked of the database itself: commits a transaction across shards
+    /// from each shard's part, on every shard or on none.
+    case commit([SealedPart])
+}
+
+/// A shard's part of a transaction across shards: the shard's number, and
+/// the ticket it sealed the part with.
+struct SealedPart: Equatable {
+    var shard: UInt32
+    var ticket: [UInt8]
 }
 
 /// One statement of a batch, and the rows it must affect, if that is

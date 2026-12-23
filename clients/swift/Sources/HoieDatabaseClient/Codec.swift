@@ -1331,6 +1331,21 @@ private func putShard(_ w: Writer, _ s: ShardRequest) throws {
         try putTable(w, table)
         w.varint(UInt64(key))
         w.flag(ifNotExists)
+    case .begin(let at):
+        w.u8(6)
+        w.flag(at != nil)
+        if let at = at {
+            w.zigzag(at)
+        }
+    case .seal:
+        w.u8(7)
+    case .commit(let parts):
+        w.u8(8)
+        w.varint(UInt64(parts.count))
+        for part in parts {
+            w.varint(UInt64(part.shard))
+            w.blob(part.ticket)
+        }
     }
 }
 

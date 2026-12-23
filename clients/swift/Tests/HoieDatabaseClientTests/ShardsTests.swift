@@ -434,13 +434,9 @@ final class ShardRoutingTests: XCTestCase {
         _ = try db.query(Query.table("items").key([3]))
         _ = try db.query(Query.table("items").key([3]))
         // Everything else to the database itself: a statement for several
-        // shards, a batch for two, a transaction, and what is not a
-        // statement.
+        // shards, a batch for two, and what is not a statement.
         _ = try db.query(Query.table("orders").planned())
         _ = try db.batch(Batch().add(Delete.from("orders").key([1, 2])).add(Delete.from("orders").key([2, 2])))
-        try db.transaction { tx -> Void in
-            _ = try tx.query(Query.table("orders").key([1, 1]))
-        }
         _ = try db.explain(Query.table("orders").key([1, 1]))
         XCTAssertEqual(cluster.taken(), [
             "shop \(kPing)",
@@ -456,8 +452,6 @@ final class ShardRoutingTests: XCTestCase {
             "shop--1 \(kQuery)",
             "shop \(kQuery)",
             "shop \(kBatch)",
-            "shop \(kBeginWith)",
-            "shop \(kCommit)",
             "shop \(kExplain)",
         ])
     }

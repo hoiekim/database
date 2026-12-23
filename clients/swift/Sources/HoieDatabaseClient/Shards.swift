@@ -8,10 +8,11 @@
 // server's name in its answer to the greeting says so) asks once for its
 // map, which says how many shards there are and which columns of each
 // table decide a row's shard, and from then on sends a statement that
-// names those columns, outside a transaction, straight to its shard: it
-// then costs what it costs on any database. Whatever names no one shard,
-// and every transaction, still goes to the server the client is connected
-// to, which answers for the whole database.
+// names those columns straight to its shard: it then costs what it costs
+// on any database. Whatever names no one shard still goes to the server
+// the client is connected to, which answers for the whole database. A
+// transaction is begun on each shard a statement of it comes to, and its
+// statements go straight to their shards too (`Across`, below).
 //
 // A shard that is sent a row that is not its own, or a statement for rows
 // by a key that is not its own, refuses it (`.wrongShard`): the map
@@ -804,5 +805,269 @@ final class Shards {
         for pool in all {
             pool.clear()
         }
+    }
+}
+
+// MARK: - Transactions
+
+/// A transaction of a sharded database: begun on each shard a statement of
+/// it comes to, with the one clock, and ended on all of them at once.
+///
+/// A statement inside it names its shard, or reads tables every shard
+/// holds whole. A transaction that stays on one shard is that shard's, and
+/// commits there as on any database. One that came to several commits
+/// through the database's order: each shard seals its part (ends it
+/// without committing, keeping its requests), and a server that answers
+/// for the database has every shard run its part again at one place in the
+/// order, where each request must answer as it did.
+final class Across {
+    /// The connections to the database itself.
+    private let whole: Pool
+    private let shards: Shards
+    private let kind: TxnKind
+    private let lockWaitMs: UInt64
+    /// What `now()` reads in it, once it has begun somewhere.
+    private var time: Int64?
+    /// The shards it has begun on, each with the connection it holds, in
+    /// the order it came to them.
+    private var begun: [(shard: UInt32, lease: Lease)] = []
+    /// The savepoints that stand, the oldest first: a shard it comes to
+    /// later is given them before anything else.
+    private var savepoints: [String] = []
+    /// It was refused a second shard, as its first shard's only writer: it
+    /// can only be ended, and nothing of it takes effect.
+    private var refused = false
+    /// A statement of it failed: only a rollback is left.
+    private var failed = false
+
+    init(_ whole: Pool, _ shards: Shards, _ kind: TxnKind, lockWaitMs: UInt64) {
+        self.whole = whole
+        self.shards = shards
+        self.kind = kind
+        self.lockWaitMs = lockWaitMs
+    }
+
+    /// Whether it has begun on more than one shard.
+    var spans: Bool {
+        return begun.count > 1
+    }
+
+    private static func failedBefore() -> DbError {
+        return DbError(.transactionAborted, "an earlier statement failed: the transaction can only be rolled back")
+    }
+
+    private static func unexpectedOfShard(_ what: String) -> DbError {
+        return DbError(.internal, "a shard gave an unexpected answer to \(what)")
+    }
+
+    private static func ok(_ response: Response) throws {
+        guard case .ok = response else {
+            throw unexpectedOfShard("a command")
+        }
+    }
+
+    private static func connOf(_ lease: Lease) throws -> Conn {
+        guard let conn = lease.conn else {
+            throw lost("the connection is closed")
+        }
+        return conn
+    }
+
+    /// The shard a request of the transaction is for.
+    private func shardFor(_ request: Request) throws -> UInt32 {
+        if case .ddl = request {
+            throw DbError(.invalidRequest, "the tables of a sharded database are changed outside a transaction")
+        }
+        let route = shards.map.route(request, [])
+        if route == .anywhere {
+            // What any shard answers alike, a shard it is on already does.
+            if let first = begun.first {
+                return first.shard
+            }
+            return shards.shardFor(request) ?? 0
+        }
+        guard let shard = route.one else {
+            throw DbError(.invalidRequest, "inside a transaction on a sharded database a statement names the shard key of its rows, or reads only reference tables: this one is for several shards, or for all of them. Send it on its own, or in a batch")
+        }
+        return shard
+    }
+
+    /// The transaction's connection to a shard, begun there if it has not
+    /// been.
+    private func on(_ shard: UInt32) throws -> Conn {
+        if let found = begun.first(where: { $0.shard == shard }) {
+            return try Across.connOf(found.lease)
+        }
+        if kind == .exclusive && !begun.isEmpty {
+            refused = true
+            throw DbError(.severalShards, "a transaction that is its shard's only writer is on one shard: this one has come to a second. Run it with `transaction`, which runs beside other writers and may span shards")
+        }
+        let lease = try shards.pool(whole, shard).acquire()
+        do {
+            let conn = try Across.connOf(lease)
+            if kind == .optimistic {
+                guard case .time(let micros) = try conn.call(.shard(.begin(at: time))) else {
+                    throw Across.unexpectedOfShard("the beginning of a transaction")
+                }
+                time = micros
+            } else {
+                guard case .ok = try conn.call(.begin(kind, lockWaitMs: lockWaitMs)) else {
+                    throw Across.unexpectedOfShard("the beginning of a transaction")
+                }
+            }
+            lease.held = true
+            for name in savepoints {
+                try Across.ok(conn.call(.savepoint(name)))
+            }
+            begun.append((shard: shard, lease: lease))
+            return conn
+        } catch {
+            // Still held, the connection is closed, and the shard ends
+            // what it began.
+            lease.release()
+            throw error
+        }
+    }
+
+    /// A savepoint made, gone back to or let go of: on every shard the
+    /// transaction has begun on.
+    private func savepoint(_ request: Request, _ name: String, back: Bool) throws -> Response {
+        if case .savepoint = request {
+            savepoints.append(name)
+        } else {
+            guard let at = savepoints.lastIndex(of: name) else {
+                throw DbError(.notFound, "no savepoint \(String(reflecting: name))")
+            }
+            savepoints.removeSubrange((back ? at + 1 : at)...)
+        }
+        for part in begun {
+            try Across.ok(Across.connOf(part.lease).call(request))
+        }
+        return .ok
+    }
+
+    func call(_ request: Request) throws -> Response {
+        var name: String? = nil
+        var back = false
+        switch request {
+        case .savepoint(let n), .release(let n):
+            name = n
+        case .rollbackTo(let n):
+            name = n
+            back = true
+        default:
+            break
+        }
+        // After a statement that failed, only a rollback is left, to the
+        // transaction's beginning or to a savepoint: as on one database,
+        // where the server holds to it. Here a statement can fail before
+        // any shard is sent it, and no shard knows.
+        if failed && !back {
+            throw Across.failedBefore()
+        }
+        if let name = name {
+            let answer = try savepoint(request, name, back: back)
+            // Every savepoint that stands was made before anything failed:
+            // back at one, nothing has.
+            if back {
+                failed = false
+            }
+            return answer
+        }
+        do {
+            return try statement(request)
+        } catch {
+            // One that only reads has nothing to commit, and goes on.
+            if kind != .read {
+                failed = true
+            }
+            throw error
+        }
+    }
+
+    private func statement(_ request: Request) throws -> Response {
+        let conn = try on(try shardFor(request))
+        do {
+            return try conn.call(request)
+        } catch let failure as DbError where failure.code == .wrongShard {
+            // The shards changed under it: nothing was run, and the
+            // transaction can be run again by the map as it is now.
+            try shards.readAgain(whole)
+            throw DbError(.conflict, "the shards of the database changed while the transaction ran: nothing of it took effect, and it can be run again")
+        }
+    }
+
+    /// Ends a shard's part with a commit or a rollback, and gives its
+    /// connection back.
+    private static func end(_ lease: Lease, _ request: Request) throws {
+        defer {
+            // Whatever the answer, the shard has ended it.
+            lease.held = false
+            lease.release()
+        }
+        try ok(connOf(lease).call(request))
+    }
+
+    /// Commits the transaction, or rolls it back, on every shard it has
+    /// begun on.
+    func finish(commit asked: Bool) throws {
+        let failedEarlier = asked && failed && !refused
+        let refusedCommit = asked && refused
+        // Refused a second shard, what it did on the first is undone: also
+        // for whoever goes on to commit regardless.
+        let commit = asked && !refused && !failed
+        let ending = begun
+        begun = []
+        if !commit || ending.count < 2 || kind != .optimistic {
+            var outcome: Error? = nil
+            for part in ending {
+                do {
+                    try Across.end(part.lease, commit ? .commit : .rollback)
+                } catch {
+                    if outcome == nil {
+                        outcome = error
+                    }
+                }
+            }
+            if refusedCommit {
+                throw DbError(.transactionAborted, "the transaction was refused a second shard: nothing of it took effect")
+            }
+            if failedEarlier {
+                throw Across.failedBefore()
+            }
+            if let outcome = outcome {
+                throw outcome
+            }
+            return
+        }
+        // On several shards: each seals its part, and the database commits
+        // them at one place in its order, or none of them.
+        var parts: [SealedPart] = []
+        var sealing: Error? = nil
+        for part in ending {
+            if sealing == nil {
+                do {
+                    guard case .chunk(let ticket) = try Across.connOf(part.lease).call(.shard(.seal)) else {
+                        throw Across.unexpectedOfShard("the sealing of a transaction")
+                    }
+                    part.lease.held = false
+                    part.lease.release()
+                    parts.append(SealedPart(shard: part.shard, ticket: ticket))
+                    continue
+                } catch {
+                    sealing = error
+                }
+            }
+            // A failure here closes the connection, which ends it there too.
+            _ = try? Across.end(part.lease, .rollback)
+        }
+        if let sealing = sealing {
+            throw sealing
+        }
+        let lease = try whole.acquire()
+        defer {
+            lease.release()
+        }
+        try Across.ok(Across.connOf(lease).call(.shard(.commit(parts))))
     }
 }
