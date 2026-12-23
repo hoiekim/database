@@ -85,11 +85,8 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   greeting with `ProtocolMismatch`, which the connection throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through the server the
-  client is connected to**, which sends each of its statements on: one
-  round trip more inside the cluster, where the Rust client runs it on
-  the shards itself. Outside a transaction a statement for one shard
-  goes straight to it, as with the Rust client: told by the server's
+- **A statement of a sharded database for one shard goes straight to
+  it**, as with the Rust client: told by the server's
   greeting that the database is sharded, the client reads its shard map
   (and its tables) once, and sends a query, insert, update, delete,
   prepared statement or batch whose rows are all one shard's by their
@@ -99,7 +96,10 @@ rest; `ast.hpp` holds what the builders build, as plain data.
   A statement names its rows' shard by key ranges that fix the shard
   key, by the rows it inserts, or, for a query of no way in (`planned`),
   by a filter of `and`ed comparisons of its own columns with values of
-  their own types, one of which is the shard key `eq` one value.
+  their own types, one of which is the shard key `eq` one value. A
+  transaction is begun on each shard a statement of it comes to, and
+  each of its statements goes straight to its shard, as the Rust client
+  runs it.
 - `serial(work)` begins a serial transaction on a directory held in the
   application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).

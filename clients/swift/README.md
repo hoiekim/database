@@ -103,11 +103,8 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
 - **`moveDatabase(_:from:to:)` is a function of its own**, as in the
   Rust client, and needs no feature to be turned on: it works with any
   source server built with `cluster`.
-- **A transaction of a sharded database goes through the server the
-  client is connected to**, which sends each of its statements on: one
-  round trip more inside the cluster, where the Rust client runs it on
-  the shards itself. Outside a transaction a statement for one shard
-  goes straight to it, as with the Rust client: told by the server's
+- **A statement of a sharded database for one shard goes straight to
+  it**, as with the Rust client: told by the server's
   greeting that the database is sharded, the client reads its shard map
   (and its tables) once, and sends a query, insert, update, delete,
   prepared statement or batch whose rows are all one shard's by their
@@ -120,7 +117,9 @@ scans") to flag `.whole()`, `.planned()`, and unbounded
   their own types, one of which is the shard key `eq` one value. A
   shard that refuses a statement with `.wrongShard` (the shards changed
   since the map was read) has the client read the map again and send
-  the statement to the database itself, that once.
+  the statement to the database itself, that once. A transaction is
+  begun on each shard a statement of it comes to, and each of its
+  statements goes straight to its shard, as the Rust client runs it.
 - **TLS is the system's**: OpenSSL on Linux, the Network framework on
   macOS (see "TLS" below).
 - **`serial(work)` begins a serial transaction** on a directory held in

@@ -9,10 +9,11 @@
 // server's name in its answer to the greeting says so) asks once for its
 // map, which says how many shards there are and which columns of each
 // table decide a row's shard, and from then on sends a statement that
-// names those columns, outside a transaction, straight to its shard: it
-// then costs what it costs on any database. Whatever names no one shard,
-// and every transaction, still goes to the server the client is connected
-// to, which answers for the whole database.
+// names those columns straight to its shard: it then costs what it costs
+// on any database. Whatever names no one shard still goes to the server
+// the client is connected to, which answers for the whole database. A
+// transaction is begun on each shard a statement of it comes to, and its
+// statements go straight to their shards too (`Across`, below).
 //
 // A shard that is sent a row that is not its own, or a statement for rows
 // by a key that is not its own, refuses it (`WrongShard`): the map

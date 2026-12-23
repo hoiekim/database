@@ -91,11 +91,6 @@ full-table scans") to flag `.whole()`, `.planned()`, and unbounded
   greeting with `ProtocolMismatch`, which `connect` rejects with; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through the server the
-  client is connected to,** which sends each of its statements on to its
-  shard: one round trip more inside the cluster. The Rust client begins
-  it on the shards themselves. A statement outside a transaction is sent
-  to its shard as the Rust client sends it (see "Administration").
 - `serial(work)` begins a serial transaction on a directory held in
   the application's process, and is `exclusive` over a server
   (`docs/CLIENT.md`).
@@ -423,8 +418,10 @@ where its filter gives each column of the shard key one value (`eq` or
 `isNotDistinctFrom`) and holds nothing but comparisons of the table's
 own columns with values of their types, and `isNull`, joined by `and`. A
 statement that reads only reference tables goes to any shard, and
-everything else to the database itself, as does every statement of a
-transaction. A shard key counts only as values of its columns' own
+everything else to the database itself. A transaction is begun on each
+shard a statement of it comes to, and each of its statements goes to
+its shard so too: one that names no one shard is refused
+(`InvalidRequest`). A shard key counts only as values of its columns' own
 types: `1` for an int column, never `float(1)` or `"1"`. A shard that
 answers `WrongShard` (its shards were split since the map was read) has
 run nothing: the map is read again, and the statement goes to the

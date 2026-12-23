@@ -109,9 +109,8 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   greeting with `ProtocolMismatch`, which `ConnectAsync` throws; the
   client does not fall back to an older version. Upgrade the server
   first: a server answers every older client as before.
-- **A transaction of a sharded database goes through one server.**
-  Outside a transaction a statement for one shard goes straight to it,
-  as with the Rust client: told by the server's greeting that the
+- **A statement of a sharded database for one shard goes straight to
+  it**, as with the Rust client: told by the server's greeting that the
   database is sharded, the client reads its shard map (and its tables)
   once, and sends a query, insert, update, delete, prepared statement or
   batch whose rows are all one shard's by their shard key to that
@@ -125,10 +124,9 @@ scans") to flag `.Whole()`, `.Planned()`, and unbounded
   refuses a statement with `ErrorCode.WrongShard` (the shards changed
   since the map was read) has the client read the map again and send
   the statement to the database itself, that once, so no caller is
-  told that code. A transaction, though, goes through the server the
-  client is connected to, which sends each of its statements on: one
-  round trip more inside the cluster, where the Rust client runs it on
-  the shards itself.
+  told that code. A transaction is begun on each shard a statement of
+  it comes to, and each of its statements goes straight to its shard,
+  as the Rust client runs it.
 
 `SerialAsync(work)` begins a serial transaction on a directory held in
 the application's process (below), and is `ExclusiveAsync` over a
