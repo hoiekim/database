@@ -3708,9 +3708,9 @@ stays at each shard's newest commit, and the batch is how a client asks
 for one moment (`SCALING.md`, section 6, "The default, outside a
 transaction"). The test `a_batch_of_queries_reads_every_shard_at_one_place_in_the_order`
 shows what the moment is for: in a debug build, while six writers moved
-money, each of 140 batches found the total whole, and of 140 sums
-asked as a query on its own, 28 found a transfer on one shard and not
-yet on the other.
+money, each of its 20 batches found the total whole, and of 20 sums
+asked as a query on its own beside them, 1 to 8 in three runs found a
+transfer on one shard and not yet on the other.
 
 ## One user's account list
 

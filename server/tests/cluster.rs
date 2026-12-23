@@ -3750,10 +3750,11 @@ fn records(catalog: &Catalog, database: &str, shards: u32) -> Vec<Record> {
 async fn shards_that_sleep_are_read_where_they_lie() -> DbResult<()> {
     const SHARDS: u32 = 8;
     let shared = Shared::new();
-    // Long enough that the second query below comes within it however
-    // slow the machine, and short enough to wait for every shard to sleep.
-    let idle = Duration::from_millis(1500);
-    let _nodes = [shared.node(idle).await, shared.node(idle).await];
+    // Nothing goes to sleep by itself while the test runs, however slow
+    // the machine: each shard is sent to the archive below, and a shard
+    // read twice within this is taken up.
+    let idle = Duration::from_secs(600);
+    let nodes = [shared.node(idle).await, shared.node(idle).await];
     let router = shared.router().await;
     let catalog = shared.catalog();
     admin(&router).await.admin().create_sharded_database("shop", PASSWORD, SHARDS).await?;
@@ -3766,19 +3767,27 @@ async fn shards_that_sleep_are_read_where_they_lie() -> DbResult<()> {
     shop.roles().create("reporting", "role-password").await?;
     shop.roles().grant("reporting", Rights::READ, "orders").await?;
     drop(shop);
-    until("every shard to sleep", || sleeping(&catalog, "shop", SHARDS).len() == SHARDS as usize).await;
+    // Every shard to the archive, by the server that has it.
+    for n in 0..SHARDS {
+        let name = format!("shop--{n}");
+        let Some(record) = catalog.read(&name).unwrap().filter(|record| record.loaded) else { continue };
+        let holder = Client::connect_url(&format!("database://{ADMIN_PASSWORD}@{}", record.node)).await?;
+        let holder = holder.admin();
+        again(false, || holder.detach(&name)).await?;
+    }
+    assert_eq!(sleeping(&catalog, "shop", SHARDS).len(), SHARDS as usize, "every shard sleeps");
     let before = records(&catalog, "shop", SHARDS);
 
+    // Both connections to one server, which notes what it read.
+    let at_first = |user: &str| format!("database://shop:{user}@{}", at(&nodes[0]));
     let counted = || Query::table("orders").whole().select("n", count());
-    let shop = Client::connect_url(&url(&router, "shop")).await?;
-    assert_eq!(column::<i64>(&shop.query(counted()).await?, "n"), [200]);
-    assert_eq!(records(&catalog, "shop", SHARDS), before, "no shard was taken up, and no record changed");
-    let reporting = Client::connect_url(&format!("database://shop:role-password@{}?role=reporting", router.addr())).await?;
+    let reporting = Client::connect_url(&format!("{}?role=reporting", at_first("role-password"))).await?;
     let grouped = reporting.query(Query::table("orders").whole().group_by([col("item")]).select("item", col("item")).select("n", count()).order_by(col("item"))).await?;
     assert_eq!(column::<i64>(&grouped, "n"), (0..7).map(|item| (1..=200).filter(|c| c % 7 == item).count() as i64).collect::<Vec<_>>());
-    assert_eq!(records(&catalog, "shop", SHARDS), before);
+    assert_eq!(records(&catalog, "shop", SHARDS), before, "no shard was taken up, and no record changed");
 
-    // Asked again at once: in use, and taken up.
+    // Asked again at once: in use, and taken up. It answers the same.
+    let shop = Client::connect_url(&at_first(PASSWORD)).await?;
     assert_eq!(column::<i64>(&shop.query(counted()).await?, "n"), [200]);
     assert!(sleeping(&catalog, "shop", SHARDS).len() < SHARDS as usize, "a shard read twice in a moment is taken up");
     Ok(())
@@ -3854,9 +3863,10 @@ async fn a_batch_of_queries_reads_every_shard_at_one_place_in_the_order() -> DbR
     }
     let total = || Query::table("accounts").whole().select("total", sum(col("balance"))).select("n", count());
     let stop = Arc::new(AtomicBool::new(false));
+    let made = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut movers = Vec::new();
     for mover in 0..6u64 {
-        let (shop, stop) = (shop.clone(), stop.clone());
+        let (shop, stop, made) = (shop.clone(), stop.clone(), made.clone());
         movers.push(tokio::spawn(async move {
             let mut seed = mover * 7919 + 1;
             let mut next = |below: i64| {
@@ -3871,7 +3881,10 @@ async fn a_batch_of_queries_reads_every_shard_at_one_place_in_the_order() -> DbR
                 }
                 let transfer = Batch::new().add(Update::table("accounts").key([from]).filter(col("balance").ge(amount)).set("balance", col("balance") - amount)).expect(1).add(Update::table("accounts").key([to]).set("balance", col("balance") + amount)).expect(1);
                 match shop.batch(transfer).await {
-                    Ok(_) => moved += 1,
+                    Ok(_) => {
+                        moved += 1;
+                        made.fetch_add(1, Ordering::Relaxed);
+                    }
                     Err(e) if e.code == ErrorCode::Unmet => {}
                     Err(e) => return Err(e),
                 }
@@ -3881,7 +3894,8 @@ async fn a_batch_of_queries_reads_every_shard_at_one_place_in_the_order() -> DbR
     }
     let (mut reads, mut torn) = (0, 0);
     let began = std::time::Instant::now();
-    while began.elapsed() < Duration::from_secs(3) {
+    // Until enough of both have happened, however slow the machine.
+    while (reads < 20 || made.load(Ordering::Relaxed) < 30) && began.elapsed() < Duration::from_secs(120) {
         let read = shop.batch(Batch::new().add(total()).add(Query::table("accounts").whole().columns(["id", "balance"]))).await?;
         assert_eq!((column::<i64>(&read[0], "total"), column::<i64>(&read[0], "n")), (vec![ACCOUNTS * 100], vec![ACCOUNTS]), "read {reads}");
         assert_eq!(column::<i64>(&read[1], "balance").iter().sum::<i64>(), ACCOUNTS * 100, "both queries of the batch at the one moment");
@@ -3896,7 +3910,7 @@ async fn a_batch_of_queries_reads_every_shard_at_one_place_in_the_order() -> DbR
     for mover in movers {
         moved += mover.await.unwrap()?;
     }
-    assert!(reads > 10 && moved > 20, "{reads} reads at one moment while {moved} transfers were made");
+    assert!(reads >= 20 && moved >= 30, "{reads} reads at one moment while {moved} transfers were made");
     println!("{reads} batches of queries read whole; of as many queries on their own, {torn} saw a transfer on one shard and not on the other");
     // What a query must return is checked over every shard.
     let unmet = shop.batch(Batch::new().add(Query::table("accounts").whole()).expect(3)).await.unwrap_err();

@@ -1012,8 +1012,8 @@ key ranges uses every core of one database as well as data split into
   0.37 ms; with four writers moving money between the shards, 2.54 to
   2.84 ms against 4.91 to 5.62 ms, and the writers made a quarter more
   transfers meanwhile, since the reads set nothing aside. In the test
-  of it, each of 140 such batches found every transfer whole, while 28
-  of as many queries on their own found one torn.
+  of it, each of 20 such batches found every transfer whole, while 1 to
+  8 of as many queries on their own, in three runs, found one torn.
 
   *The default, outside a transaction,* which "Open questions" asked:
   each shard at its newest commit, and one moment when asked, by a
