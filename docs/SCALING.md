@@ -6,7 +6,8 @@ scan, on every core of a server; the rest proposed.** What is built is said unde
 the code has it in `DESIGN.md` ("A sharded database", "Pages in the
 archive", "Copies of a log", "Counting and grouping a whole table"),
 `OPERATIONS.md` and `PROTOCOL.md`. Section 6 says of each of its parts
-whether it is built; section 7 describes what is not built yet.
+whether it is built; section 7 says of placement, splits, merges and
+moves what is built and what is not.
 
 ## Goals
 
@@ -1366,16 +1367,26 @@ directory as it is (R-O28), and a database of the cluster is made
 sharded where it is and its shards split (R-O29), with every answered
 commit kept, also with a server killed in the middle. Writes wait 13
 to 27 ms for the join and at most 103 to 221 ms for each split, at 10
-MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). Splits are asked
-for (`database shard`), and not made by placement for a shard's size or
-load. And routing in every client: the TypeScript, Python, Go, Java,
+MB as at 1 GB (`PERFORMANCE.md`, "Growing in place"). And shards split
+and merged by themselves (section 7; R-O30): a server says what each
+shard it has holds and commits, a shard is split past 1 GB or 5,000
+commits a second, and two small, quiet ones are merged. Measured
+(`PERFORMANCE.md`, "Shards split and merged by themselves"): a database
+made with one shard, under eight writers on one server, split to 16
+shards in 136 s, the first split 17 s after the load began; three
+servers added afterwards each answered a fifth of the rows or more
+21.8 to 22.1 s after they were added, which is G7's share within a
+minute whatever the shards a database began with; no writer waited
+more than 139 to 196 ms over the run; and two shards merged while
+written to, writes waiting at most 131 to 142 ms at 10 MB and 302 to
+326 ms at 250 MB, with every answered commit kept. And routing in every client: the TypeScript, Python, Go, Java,
 C#, Swift and C++ clients read the map as the Rust client does and send
 a statement for one shard straight to it by the same rules, each ported
 with the same cases as tests and shown against a cluster to reach that
 shard alone; their transactions still go through the server they are
 connected to. A read so sent is the request the Rust client sends, and
 costs the shard's server what it does (G8). Not built: moves by a
-follower that takes over, merging shards, and zones.
+follower that takes over, and zones.
 
 What the first figures say for the phases after:
 

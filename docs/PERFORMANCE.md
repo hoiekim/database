@@ -3498,6 +3498,64 @@ dropped while the shard was held, and for a page cache rebuilt whole
 under its lock for each database dropped. Each is done otherwise now
 (`SCALING.md`, section 7).
 
+### Shards split and merged by themselves
+
+A sharded database made with one shard, under load, and servers added
+afterwards: `what_growing_by_itself_costs` in `server/tests/cluster.rs`,
+which says how to run it. A release build on the 4-core machine of
+"Against rqlite", the servers in the test's process with the archive a
+directory on its disk, at their own settings: a look every five
+seconds, a shard split past 5,000 commits a second (or 1 GB). Eight
+writers of single-row inserts that each wait for their answer; once no
+shard has been split for twenty seconds, three servers are added.
+Three runs:
+
+| | |
+|---|---:|
+| Rows answered a second, one server | 31,600 to 38,700 while it splits; 44,200 to 50,500 once it no longer does |
+| Split from one shard to two | 16.7 to 17.0 s after the load began |
+| To four, eight, sixteen | 41.5 to 42.0 s, 76.6 to 77.3 s, 135.5 to 135.9 s |
+| Shards it has, at that load | 16 in every run, none split after |
+| The three servers added given their first shard | 0.3, 10.9 to 11.1 and 21.4 to 21.6 s after they were added |
+| Each of the four answering a fifth of the rows or more | 21.8 to 22.1 s after |
+| Longest a writer waited for a row, over the whole run | 139 to 196 ms |
+| Rows answered and not there afterwards | 0, of 10.8 to 11.6 million a run |
+
+So a database that began with one shard is spread over servers added
+later, each answering its share within a minute (G7), with no number of
+shards given by anyone. The first split comes two looks after the load
+passes what splits a shard, and the splits after it one every seven or
+eight seconds: the next shard in order is hot too, and is split at the
+next look. Each takes as long as a split asked for (above, "Growing
+in place"). The three servers added are given shards one after another,
+each when the server given to before has said what it answers since.
+A shard counts its commits, which ran about a third above the rows its
+clients saw answered. Sixteen shards at about 35,000 commits a second
+is more than four cores need: the threshold is a shard's rate, not a
+server's, so that the shards are ready for the servers that come.
+
+Merging, by `what_a_merge_costs`, which says how to run it: two shards
+loaded with rows of 1,000 bytes on a server that does not look, then
+both taken up by one that does, merged under a quarter of what splits
+a shard, while one writer of single-row inserts waits for each answer.
+Two sizes, the larger the most two shards may hold to be merged at the
+default settings. Five runs at each:
+
+| | 10 MB | 250 MB |
+|---|---:|---:|
+| From both on the server to the map's change (twelve looks of a quarter second first) | 3.30 to 3.37 s | 4.45 to 4.99 s |
+| Longest without a write | 131 to 142 ms | 302 to 326 ms |
+| Rows answered and not there afterwards | 0 | 0 |
+
+The merge copies the rows of the last shard and so grows with it, and
+is made only of small shards. Writes wait for less than either figure
+on the server: timed in five merges at 250 MB, both shards are held
+for 24 to 43 ms, their files let go in 23 to 31 ms more and the merged
+shard taken up in 7 to 13 ms. The rest, not timed apart, is the
+writer's way to the merged shard: its connections to the two close,
+and its next insert finds the shard it sends to gone or not yet taken
+up, and is asked again.
+
 ### A query that reads a whole table
 
 What phase 5 of `SCALING.md` has built so far of its scans: a query
