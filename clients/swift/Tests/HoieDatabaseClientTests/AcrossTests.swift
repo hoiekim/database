@@ -175,7 +175,7 @@ private func refused(_ code: ErrorCode, _ says: String = "", file: StaticString 
     XCTAssertThrowsError(try work(), file: file, line: line) { error in
         let failure = error as? DbError
         XCTAssertEqual(failure?.code, code, "\(error)", file: file, line: line)
-        XCTAssertTrue(failure?.message.contains(says) ?? false, "\(error)", file: file, line: line)
+        XCTAssertTrue(says.isEmpty || failure?.message.contains(says) == true, "\(error)", file: file, line: line)
     }
 }
 
