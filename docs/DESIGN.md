@@ -2518,13 +2518,17 @@ being written is an upload nobody can see, sent in parts of 8 MiB as
 they fill, and the rename completes it under the file's own name: so
 "whole or not at all" is the store's own promise and costs no copy. A
 file is opened by reading its first 128 KiB, which says its length and
-is most files whole. A read that goes on forward from what was fetched
-last, by no more than 8 MiB, as a base or a log file is read from front
-to back or a layer's pages in their order, fetches 8 MiB ahead; a read
-anywhere else, as a page of a layer is read, fetches 128 KiB
-from where it is, since at tens of megabytes a second 8 MiB would take
-longer than the request. Nothing is held while the store is asked, so
-readers of one file wait on no one's request but their own. The names
+is most files whole. A file of 8 MiB or less is fetched whole at its
+first read past that: one request, as one for a part of it would be.
+In a larger one, a read that goes on forward from what was fetched, by
+no more than 8 MiB, as a base or a log file is read from front to back
+or a layer's pages in their order, fetches 8 MiB ahead; a read anywhere
+else, as one page of a layer is read, fetches 128 KiB from where it is,
+since at tens of megabytes a second 8 MiB would take longer than the
+request. A file keeps the last four stretches it fetched, one for each
+of several readers, as a count reads a layer from every core; nothing
+is held while the store is asked, so readers wait on no one's request
+but their own. The names
 are the archive's, so a history in a bucket is the directory it would
 have been, and the commands that read an archive read it.
 

@@ -393,13 +393,14 @@ only if it is not there, and expects to be refused.
 What is different from a directory:
 
 - **Each step is a request, and costs what a request costs.** Waking a
-  database from the archive is about 25 requests and the database's
-  bytes, read once and written once; from the file its server kept, 17
-  requests and no bytes; a connection to a database that is awake, 2.
-  `docs/PERFORMANCE.md`, "In an object store", has the counts. With a
-  store that answers in 20 ms, a database that was let go and kept is
-  back in about a third of a second, where a directory has it back in
-  ten milliseconds.
+  database from the archive is a few dozen requests, most of them made
+  at once, and none of its pages but those its first request reads;
+  from the file its server kept, 17 or 18; a connection to a database
+  that is awake, 2. `docs/PERFORMANCE.md`, "In an object store", has
+  the counts. With a store that answers in 20 ms, a database is back
+  and answering in about a third of a second, from the archive at any
+  size measured as from the file its server kept, where a directory has
+  it back in ten milliseconds.
 - **The key is the environment's, and is not renewed.** A temporary key
   that expires stops the archive until the server is started with
   another. Credentials that a platform hands out and renews by itself
