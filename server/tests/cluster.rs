@@ -2676,12 +2676,15 @@ async fn a_transaction_of_one_shard_waits_for_the_transactions_across_shards_tha
 /// Stands between the servers of a cluster and one of them, which
 /// names this as its address: carries what they send each other, and
 /// can be told to lose one answer, with its connection, once the
-/// server has given it.
+/// server has given it; or to hold it first until told to lose it.
 struct Between {
     port: u16,
     /// The database whose connection is to be broken, and what the
     /// request holds whose answer is lost.
     lose: Arc<Mutex<Option<(String, String)>>>,
+    /// For an answer that is held: told when it has come, and waited
+    /// for before it is lost.
+    hold: Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>,
 }
 
 impl Between {
@@ -2690,10 +2693,11 @@ impl Between {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let lose: Arc<Mutex<Option<(String, String)>>> = Arc::default();
-        let losing = lose.clone();
+        let hold: Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>> = Arc::default();
+        let (losing, holding) = (lose.clone(), hold.clone());
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
-                let lose = losing.clone();
+                let (lose, hold) = (losing.clone(), holding.clone());
                 tokio::spawn(async move {
                     let Ok(mut far) = tokio::net::TcpStream::connect(("127.0.0.1", server)).await else { return };
                     let holds = |all: &[u8], part: &str| all.windows(part.len()).any(|window| window == part.as_bytes());
@@ -2718,7 +2722,15 @@ impl Between {
                                 let Ok(n @ 1..) = read else { return };
                                 // Answered, so run: and the answer goes
                                 // no further, nor the connection.
-                                if lost || near.write_all(&back[..n]).await.is_err() {
+                                if lost {
+                                    let held = hold.lock().unwrap().take();
+                                    if let Some((came, lose)) = held {
+                                        let _ = came.send(());
+                                        let _ = lose.await;
+                                    }
+                                    return;
+                                }
+                                if near.write_all(&back[..n]).await.is_err() {
                                     return;
                                 }
                             }
@@ -2727,11 +2739,21 @@ impl Between {
                 });
             }
         });
-        Between { port, lose }
+        Between { port, lose, hold }
     }
 
     fn lose(&self, database: &str, mark: &str) {
         *self.lose.lock().unwrap() = Some((database.to_string(), mark.to_string()));
+    }
+
+    /// As `lose`, but the answer is first held: what is returned is
+    /// told when it has come, and the answer is lost when what is
+    /// returned with it is sent or dropped.
+    fn hold(&self, database: &str, mark: &str) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let ((came, come), (lose, losing)) = (tokio::sync::oneshot::channel(), tokio::sync::oneshot::channel());
+        *self.hold.lock().unwrap() = Some((came, losing));
+        self.lose(database, mark);
+        (come, lose)
     }
 
     fn lost(&self) -> bool {
@@ -2807,6 +2829,66 @@ async fn a_write_sent_on_to_another_server_is_run_once_though_its_answer_is_lost
     }
     assert!(order.query(Query::table("entries").planned()).await?.is_empty(), "the order holds what nobody finishes");
     assert_eq!((counted(here).await?, counted(there).await?), (2, 1), "the write across shards was run, and once");
+    Ok(())
+}
+
+// R-O22. A write across shards whose outcome another server records
+// before its author has heard a shard's vote is answered as any write
+// that commits is: with what its statements answered. The shard keeps
+// that with the outcome, and gives it to the author when it asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_across_shards_that_another_server_settles_first_is_answered_what_it_did() -> DbResult<()> {
+    let mut shared = Shared::new();
+    shared.settle_after = SETTLE_AFTER;
+    // One server, reached through what stands between: so is each shard
+    // by the server itself.
+    let listen = free_port();
+    let between = Between::start(listen).await;
+    let (archive, cluster, objects, settle_after) = (shared.archive(), shared.cluster(), shared.objects(), shared.settle_after);
+    let _node = TestServer::start_with(TempDir::new(), move |config| {
+        config.objects = objects;
+        config.listen = ([127, 0, 0, 1], listen).into();
+        config.archive = Some(archive);
+        config.cluster = Some(ClusterConfig { idle: Duration::ZERO, settle_after, ..ClusterConfig::new(cluster, &format!("127.0.0.1:{}", between.port)) });
+    })
+    .await;
+    let direct = |database: &str| format!("database://{database}:{PASSWORD}@127.0.0.1:{listen}");
+    Client::connect_url(&format!("database://{ADMIN_PASSWORD}@127.0.0.1:{listen}")).await?.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    let shop = Client::connect_url(&direct("shop")).await?;
+    shop.create_sharded_table(accounts(), ["id"]).await?;
+    let (here, there) = (customer_in(0, 2), customer_in(1, 2));
+    for id in [here, there] {
+        shop.insert(Insert::into("accounts").set("id", id).set("balance", 100)).await?;
+    }
+    let order = Client::connect_url(&direct("shop--order")).await?;
+
+    // Shard 1 votes yes, and its answer is held on the way to the
+    // server that carries the entry.
+    let (came, lose) = between.hold("shop--1", "balance");
+    let transfer = Batch::new().add(Update::table("accounts").key([here]).filter(col("balance").ge(30)).set("balance", col("balance") - 30).returning(["balance"])).expect(1).add(Update::table("accounts").key([there]).set("balance", col("balance") + 30).returning(["balance"])).expect(1);
+    let moving = tokio::spawn({
+        let shop = shop.clone();
+        async move { shop.batch(transfer).await }
+    });
+    tokio::time::timeout(Duration::from_secs(60), came).await.expect("shard 1 answers").expect("shard 1 answers");
+    // Meanwhile the server that has the order finds the entry left there
+    // and settles it: it commits on both shards, and leaves the order.
+    for _ in 0..1000 {
+        if order.query(Query::table("entries").planned()).await?.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(order.query(Query::table("entries").planned()).await?.is_empty(), "another server settled the entry");
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (70, 130), "it committed");
+    assert!(!moving.is_finished(), "its author has not heard shard 1");
+    // The answer is lost, and the author asks shard 1 again: it is told
+    // what the shard's statement answered, as its client is.
+    drop(lose);
+    let answers = moving.await.unwrap()?;
+    assert_eq!(answers.iter().map(|rows| rows.affected()).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(answers.iter().map(|rows| column::<i64>(rows, "balance")).collect::<Vec<_>>(), [vec![70], vec![130]]);
+    assert_eq!((balance(&shop, here).await?, balance(&shop, there).await?), (70, 130), "and once");
     Ok(())
 }
 

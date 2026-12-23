@@ -153,6 +153,11 @@ pub struct Shard {
     /// committed. Those of entries that every shard has recorded are
     /// let go of with the next vote (`Tx::vote`).
     pub decided: BTreeMap<u64, bool>,
+    /// What the shard answered with its vote on each entry of `decided`
+    /// that committed, kept as long as its outcome: the server that
+    /// carried the entry is given it whenever it asks, though another
+    /// server recorded the outcome before it heard the vote.
+    pub answered: BTreeMap<u64, Arc<[u8]>>,
 }
 
 impl Shard {
@@ -183,6 +188,18 @@ impl Shard {
         self.ran = position;
         self.votes.insert(position, Arc::new(vote));
         self.decided.retain(|decided, _| *decided > settled);
+        self.answered.retain(|decided, _| *decided > settled);
+    }
+
+    /// The entry at `position`, which the shard voted on, has its
+    /// outcome: its vote, which is let go of, if it had one.
+    pub fn decide(&mut self, position: u64, commit: bool) -> Option<Arc<Vote>> {
+        let vote = self.votes.remove(&position)?;
+        self.decided.insert(position, commit);
+        if commit {
+            self.answered.insert(position, Arc::from(vote.word.as_slice()));
+        }
+        Some(vote)
     }
 
     /// The entry that has set a key of this run aside, if one has: by
@@ -216,6 +233,12 @@ impl Shard {
             w.varint(*position);
             w.bool(*committed);
         }
+        // Last, so that a build from before it reads the rest and stops.
+        w.varint(self.answered.len() as u64);
+        for (position, word) in &self.answered {
+            w.varint(*position);
+            w.bytes(word);
+        }
     }
 
     pub fn get(r: &mut Reader) -> DbResult<Shard> {
@@ -232,6 +255,14 @@ impl Shard {
         for _ in 0..r.count()? {
             let position = r.varint()?;
             shard.decided.insert(position, r.bool()?);
+        }
+        // Stored by a build from before it: the outcomes it holds are
+        // said without what the shard answered.
+        if !r.is_empty() {
+            for _ in 0..r.count()? {
+                let position = r.varint()?;
+                shard.answered.insert(position, Arc::from(r.bytes()?));
+            }
         }
         Ok(shard)
     }
@@ -310,13 +341,22 @@ mod tests {
 
     #[test]
     fn what_the_catalog_keeps_of_the_order_is_read_back_as_it_was_written() {
-        let mut order = Shard { number: 3, bits: 2, map: 9, keys: BTreeMap::from([(1, 2), (4, 0)]), ran: 12, votes: BTreeMap::new(), decided: BTreeMap::from([(8, true), (10, false)]) };
+        let mut order = Shard { number: 3, bits: 2, map: 9, keys: BTreeMap::from([(1, 2), (4, 0)]), ran: 12, votes: BTreeMap::new(), decided: BTreeMap::from([(8, true), (10, false)]), answered: BTreeMap::from([(8, Arc::from(&[1u8, 0, 4][..]))]) };
         order.votes.insert(11, Arc::new(Vote { word: vec![1, 2], writes: vec![3], all: false, read: vec![Span::key(1, 0, b"b"), Span::table(2)], wrote: vec![Span::prefix(1, 2, b"k")] }));
         order.votes.insert(12, Arc::new(Vote { all: true, ..Vote::default() }));
         let mut w = Writer::new();
         order.put(&mut w);
         let mut r = Reader::new(&w.buf);
         assert_eq!(Shard::get(&mut r).unwrap(), order);
+        assert!(r.is_empty());
+        // As a build from before the answers were kept stored it: its
+        // outcomes are read, with no answers.
+        let before = Shard { answered: BTreeMap::new(), ..order };
+        let mut w = Writer::new();
+        before.put(&mut w);
+        assert_eq!(w.buf.pop(), Some(0), "the count of answers, which such a build did not write");
+        let mut r = Reader::new(&w.buf);
+        assert_eq!(Shard::get(&mut r).unwrap(), before);
         assert!(r.is_empty());
     }
 
@@ -366,12 +406,18 @@ mod tests {
         if let Err(e) = part(&mut txn) {
             return Err(txn.aside().unwrap_or_else(|| panic!("{e}")));
         }
-        let vote = txn.watched().unwrap();
+        let vote = crate::aside::Vote { word: answer(position), ..txn.watched().unwrap() };
         drop(txn);
         let mut txn = db.begin_write(WAIT, false).unwrap();
         txn.vote(position, 0, vote).unwrap();
         txn.commit().unwrap();
         Ok(())
+    }
+
+    /// What the server keeps with the vote on the entry at `position`,
+    /// as `run` casts it.
+    fn answer(position: u64) -> Vec<u8> {
+        format!("answered at {position}").into_bytes()
     }
 
     fn decide(db: &Arc<Database>, position: u64, commit: bool) {
@@ -449,9 +495,12 @@ mod tests {
             assert_eq!(balances(&db), [(1, 70), (2, 100), (3, 100), (5, 30)]);
             assert_eq!(db.shard().ran, 7);
             assert!(db.shard().votes.is_empty());
+            assert_eq!(db.shard().answered, BTreeMap::from([(7, Arc::from(answer(7)))]), "what the part answered is kept with the outcome");
             db.checkpoint().unwrap();
         }
-        // The outcome is kept until a later vote says every shard has it.
+        // The outcome is kept until a later vote says every shard has it,
+        // and what the part answered with it; an entry that did not
+        // commit keeps no answer.
         assert_eq!(db.shard().decided, BTreeMap::from([(7, true)]));
         for (position, settled, kept) in [(8, 6, vec![7, 8]), (9, 7, vec![8, 9]), (10, 20, vec![])] {
             run(&db, position, |_| Ok(())).unwrap();
@@ -461,6 +510,7 @@ mod tests {
             let mut txn = db.begin_write(WAIT, false).unwrap();
             txn.vote(position + 100, settled, Vote::default()).unwrap();
             assert_eq!(txn.raw().unwrap().catalog.shard.decided.keys().copied().collect::<Vec<_>>(), kept, "{position}");
+            assert_eq!(txn.raw().unwrap().catalog.shard.answered.keys().copied().collect::<Vec<_>>(), if kept.contains(&7) { vec![7] } else { vec![] }, "{position}");
         }
         drop(db);
         db = open(&vfs, false);
