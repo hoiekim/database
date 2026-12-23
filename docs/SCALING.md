@@ -615,7 +615,7 @@ time in a zone none of its copies is in yet, where there is one. So
 with servers in three zones every shard's three copies are in three,
 and a shard whose copies share a zone, made before the third zone's
 servers came, gives one of them to a server there as a lost one is
-replaced.
+replaced, and only there: a copy is not moved within the zones it has.
 
 **What is not built.** A copy is replaced when its server is silent,
 not when its disk is slow or full; and a shard of a cluster of three

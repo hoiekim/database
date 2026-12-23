@@ -826,6 +826,9 @@ impl Following {
                         let lost: Vec<String> = sent.followers.iter().filter(|follower| sent.answered.get(*follower).is_none_or(|at| at.elapsed() > following.replace_after)).cloned().collect();
                         (sent.followers.clone(), lost)
                     };
+                    // For a lost follower, or else only to put the copies in
+                    // more zones.
+                    let for_zones = lost.is_empty();
                     let out = match (&zones, lost.is_empty()) {
                         (_, false) => lost,
                         (Some(zones), true) => {
@@ -839,7 +842,7 @@ impl Following {
                     }
                     let (replacing, state) = (following.clone(), state.clone());
                     following.runtime().spawn(async move {
-                        if let Err(e) = replacing.replace(&state, &leading, &out, None).await {
+                        if let Err(e) = replacing.replace(&state, &leading, &out, None, for_zones).await {
                             eprintln!("database: cluster: the copies of {:?} on {} could not be given to another server yet: {}", leading.name, out.join(" and "), e.message);
                             // Not tried again at once: what kept it from
                             // being done is still so for a while.
@@ -872,7 +875,12 @@ impl Following {
     ///
     /// What a move of a database to a server that is to keep its log
     /// first (and then take it over) is built on: with `to`, that server.
-    pub(crate) async fn replace(self: &Arc<Self>, state: &Arc<State>, leading: &Arc<Leading>, out: &[String], to: Option<Vec<String>>) -> DbResult<bool> {
+    ///
+    /// With `for_zones`, the copies of `out` are not lost, and are given
+    /// away only if that puts the copies in more zones than they are in:
+    /// the server of a zone they are not in may be on the list and not
+    /// take a connection, and a copy is then not moved for nothing.
+    pub(crate) async fn replace(self: &Arc<Self>, state: &Arc<State>, leading: &Arc<Leading>, out: &[String], to: Option<Vec<String>>, for_zones: bool) -> DbResult<bool> {
         let Some(cluster) = &state.cluster else { return Ok(false) };
         let (catalog, name) = (cluster.catalog.clone(), leading.name.clone());
         let record = tokio::task::spawn_blocking(move || catalog.read(&name)).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
@@ -883,7 +891,13 @@ impl Following {
         let kept: Vec<String> = followers.iter().filter(|follower| !out.contains(follower)).cloned().collect();
         let joining = match to {
             Some(to) => kept.iter().cloned().chain(to.into_iter().filter(|node| !kept.contains(node) && *node != cluster.node)).collect::<Vec<String>>(),
-            None => self.choose(state, &kept, &followers, followers.len()).await?,
+            None => {
+                let (chosen, nodes) = self.choose(state, &kept, &followers, followers.len()).await?;
+                if for_zones && !crate::cluster::in_more_zones(&cluster.zone, &followers, &chosen, &nodes) {
+                    return Ok(false);
+                }
+                chosen
+            }
         };
         let added: Vec<String> = joining.iter().filter(|node| !followers.contains(node)).cloned().collect();
         if added.is_empty() || joining.len() < followers.len() {
@@ -957,15 +971,17 @@ impl Following {
     /// zones allow, and else of the servers that are neither `kept` nor
     /// `not` those that take a connection now, since a server killed for
     /// good is still on the cluster's list.
-    async fn choose(&self, state: &Arc<State>, kept: &[String], not: &[String], count: usize) -> DbResult<Vec<String>> {
-        let Some(cluster) = &state.cluster else { return Ok(Vec::new()) };
+    /// Returns the servers chosen, and every server on the list with its
+    /// zone.
+    async fn choose(&self, state: &Arc<State>, kept: &[String], not: &[String], count: usize) -> DbResult<(Vec<String>, Vec<(String, String)>)> {
+        let Some(cluster) = &state.cluster else { return Ok((Vec::new(), Vec::new())) };
         let catalog = cluster.catalog.clone();
         let nodes = tokio::task::spawn_blocking(move || catalog.zones()).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?.map_err(io)?;
         // Tried all at once, each for a second at most.
         let others: Vec<String> = nodes.iter().map(|(node, _)| node.clone()).filter(|node| *node != cluster.node && !kept.contains(node) && !not.contains(node)).collect();
         let reached = tokio::task::spawn_blocking(move || std::thread::scope(|scope| others.iter().map(|node| (node, scope.spawn(|| crate::cluster::reachable(node)))).collect::<Vec<_>>().into_iter().filter_map(|(node, up)| up.join().unwrap_or(false).then(|| node.clone())).collect::<Vec<String>>())).await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?;
-        let candidates: Vec<(String, String)> = nodes.into_iter().filter(|(node, _)| kept.contains(node) || reached.contains(node)).collect();
-        Ok(crate::cluster::followers_for(&cluster.zone, count, kept, &candidates))
+        let candidates: Vec<(String, String)> = nodes.iter().filter(|(node, _)| kept.contains(node) || reached.contains(node)).cloned().collect();
+        Ok((crate::cluster::followers_for(&cluster.zone, count, kept, &candidates), nodes))
     }
 
     /// What a primary does when a copy has promised a term later than
@@ -1162,7 +1178,7 @@ impl Following {
             false => others.clone(),
             true => {
                 let answered: Vec<String> = promised.iter().map(|(node, _)| node.clone()).collect();
-                self.choose(state, &answered, &others, others.len()).await?
+                self.choose(state, &answered, &others, others.len()).await?.0
             }
         };
         if alone {

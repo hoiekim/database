@@ -3991,6 +3991,38 @@ async fn a_server_whose_two_followers_are_lost_gives_their_copies_to_others() ->
     Ok(())
 }
 
+// R-O30. The only server of a zone is lost for good, and stays on the
+// cluster's list. Its copies go to servers of the zones that are left
+// (a part it had is taken over first), and then stay where they are: a copy is not moved again and again for
+// a zone whose server takes no connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_not_moved_for_a_zone_whose_only_server_is_lost() -> DbResult<()> {
+    let shared = Shared::new();
+    let zones = ["east", "east", "west", "west", "north"];
+    let (dirs, ports, mut servers) = cluster_of(&shared, 5, |n| vec![("DATABASE_ZONE", zones[n].to_string()), ("DATABASE_REPLACE_SECONDS", "2".to_string())]).await;
+    let router = shared.router().await;
+    let catalog = shared.catalog();
+    admin(&router).await.admin().create_sharded_database("shop", PASSWORD, 2).await?;
+    Client::connect_url(&url(&router, "shop")).await?.create_sharded_table(accounts(), ["id"]).await?;
+    let parts = ["shop--0", "shop--1", "shop--order"];
+    // The north server, a follower of each part or the server of one,
+    // which is then taken over.
+    let north = format!("127.0.0.1:{}", ports[4]);
+    assert!(parts.iter().all(|part| { let record = catalog.read(part).unwrap().unwrap(); record.node == north || record.followers.contains(&north) }), "every part has a copy in the third zone");
+    drop(servers[4].take().unwrap().kill());
+    std::fs::remove_dir_all(dirs[4].path()).unwrap();
+    let lost = [north.clone()];
+    within("every part on three servers of the two zones left", Duration::from_secs(60), || three_copies(&catalog, &parts, &lost)).await;
+    let settled: Vec<u64> = parts.iter().map(|part| catalog.read(part).unwrap().unwrap().epoch).collect();
+    // Past the next look at the zones, which every primary makes within
+    // thirty seconds.
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let now: Vec<u64> = parts.iter().map(|part| catalog.read(part).unwrap().unwrap().epoch).collect();
+    assert_eq!(now, settled, "a part's record was written again with no server lost: {:?}", parts.iter().map(|part| catalog.read(part).unwrap().unwrap()).collect::<Vec<_>>());
+    drop(servers);
+    Ok(())
+}
+
 /// `database last-copy`, as an operator runs it.
 fn last_copy(shared: &Shared, name: &str, yes: bool) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_database"));

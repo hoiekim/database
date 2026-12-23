@@ -1700,6 +1700,20 @@ pub(crate) fn out_of_place(zone: &str, followers: &[String], nodes: &[(String, S
     followers.iter().enumerate().rev().find(|(at, follower)| held[..*at + 1].contains(&zone_of(follower))).map(|(_, follower)| follower.clone())
 }
 
+/// Whether the copies of a log, one on a server in zone `zone` and the
+/// others on `after`, are in more zones than with the others on
+/// `before`; `nodes` gives each server's zone.
+pub(crate) fn in_more_zones(zone: &str, before: &[String], after: &[String], nodes: &[(String, String)]) -> bool {
+    let zones = |followers: &[String]| {
+        let mut held: Vec<&str> = followers.iter().map(|follower| nodes.iter().find(|(node, _)| node == follower).map_or("", |(_, zone)| zone.as_str())).collect();
+        held.push(zone);
+        held.sort_unstable();
+        held.dedup();
+        held.len()
+    };
+    zones(after) > zones(before)
+}
+
 pub(crate) fn copies_for(cluster: &Cluster) -> DbResult<bool> {
     Ok(cluster.copies >= 3 && cluster.catalog.nodes().map_err(io_error)?.len() >= 3)
 }
@@ -2688,6 +2702,12 @@ mod tests {
         assert_eq!(out_of_place("a", &followers(&["b1", "b2"]), &two), None);
         // Nobody says a zone.
         assert_eq!(out_of_place("", &followers(&["n1", "n2"]), &zoned(&[("n1", ""), ("n2", ""), ("n3", "")])), None);
+        // A copy is moved for its zone only into more zones: not to
+        // another server of a zone the copies are in, as when the
+        // server of the missing zone takes no connection.
+        assert!(in_more_zones("a", &followers(&["a2", "b1"]), &followers(&["c1", "b1"]), &nodes));
+        assert!(!in_more_zones("a", &followers(&["b1", "b2"]), &followers(&["b1", "a2"]), &nodes));
+        assert!(!in_more_zones("a", &followers(&["a2", "b1"]), &followers(&["a2", "b1"]), &nodes));
     }
 
     // R-O31. What an operator says of a record, that the one copy of

@@ -2481,7 +2481,11 @@ begun with the first database it leads and ended with the last
 follower last answered. One silent for `DATABASE_REPLACE_SECONDS` is
 replaced; so, every thirty seconds and only on a server that says its
 zone, is one that shares a zone with another copy where a server of a
-zone none of them is in is on the list (`cluster::out_of_place`).
+zone none of them is in is on the list (`cluster::out_of_place`), and
+only if the servers that take a connection put the copies in more zones
+than they are in (`cluster::in_more_zones`): the server of the missing
+zone may be listed and dead, and a copy is then not moved within the
+zones it has.
 Silence, and not the catalog, says a follower is lost: a killed
 server's file stays in the catalog, and one stopped in good order
 removes its file and is back a moment later. The primary then:

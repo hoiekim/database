@@ -695,7 +695,9 @@ shop--0	10.0.0.4:5432, its log also on 10.0.0.5:5432 and 10.0.0.6:5432
   of a zone leaves each part a majority. A part whose copies share a
   zone while a server of a zone they are not in is there, as when the
   third zone's servers come after the database was made, gives the
-  copy to that server as a lost one is given, within half a minute.
+  copy to that server as a lost one is given, within half a minute; not
+  if that server takes no connection, as when the only server of a zone
+  was lost and is still listed: the copy then stays where it is.
   With fewer than three zones the copies are on three servers in as
   many zones as there are. A server that says no zone does not look
   again every half minute.
