@@ -649,7 +649,7 @@ namespace Hoie.Database.Client.Ast
         public sealed record Shard(string Name, uint Shards, IReadOnlyList<(string Table, IReadOnlyList<string> Columns)> Tables) : AdminRequest;
     }
 
-    /// <summary>What a sharded database is asked.</summary>
+    /// <summary>What a sharded database, or one of its shards, is asked.</summary>
     public abstract record ShardRequest
     {
         private ShardRequest()
@@ -665,6 +665,24 @@ namespace Hoie.Database.Client.Ast
         /// the shards; 0 for a reference table, copied whole into every shard.
         /// </summary>
         public sealed record CreateTable(TableSpec Def, uint Key, bool IfNotExists) : ShardRequest;
+
+        /// <summary>
+        /// Begins an optimistic transaction on a shard, its clock at
+        /// <c>At</c> (microseconds since the epoch, the time it began at on
+        /// the first shard it came to) or, null, at the shard's own: answered
+        /// with that time.
+        /// </summary>
+        public sealed record Begin(long? At) : ShardRequest;
+
+        /// <summary>Ends a shard's part of a transaction across shards without committing it: answered with a ticket of 16 bytes.</summary>
+        public sealed record Seal : ShardRequest;
+
+        /// <summary>
+        /// Asked of the database itself: commits a transaction across shards
+        /// from each shard's number and the ticket it sealed its part with,
+        /// on every shard or on none.
+        /// </summary>
+        public sealed record Commit(IReadOnlyList<(uint Shard, byte[] Ticket)> Parts) : ShardRequest;
     }
 
     public abstract record Request
