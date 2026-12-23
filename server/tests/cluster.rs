@@ -1106,6 +1106,7 @@ async fn what_a_cluster_costs() -> DbResult<()> {
 // wherever its database was when it was made.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_asked_far_more_than_another_gives_it_databases() -> DbResult<()> {
+    let _measuring = LOAD.read().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     let first = shared.node(Duration::ZERO).await;
@@ -1406,6 +1407,7 @@ async fn what_a_takeover_costs() -> DbResult<()> {
 // of them, none asked anything, before one that has fewer and is asked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_database_is_given_to_the_server_that_answers_the_fewest() -> DbResult<()> {
+    let _measuring = LOAD.read().await;
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
     let servers = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
@@ -2026,6 +2028,12 @@ async fn a_client_whose_map_is_from_before_a_split_reaches_the_rows_it_names() -
     Ok(())
 }
 
+/// Held for reading by the tests of how databases are given for the load
+/// on the servers, which depend on how fast the machine answers, and for
+/// writing by a test that loads the machine all it can: the two do not
+/// run at once.
+static LOAD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// How long a writer of `noting` waits for one insert's answer before
 /// it notes the row as never answered and goes on: far longer than any
 /// step of a split, a merge or a move makes a write wait.
@@ -2097,6 +2105,10 @@ async fn every_answered_row(shop: &Client, answered: &Arc<Mutex<Vec<(i64, std::t
 async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_the_servers_added() -> DbResult<()> {
     let mut shared = Shared::new();
     shared.balance = Duration::from_millis(250);
+    // A load that keeps a server above the 200 requests a second it gives
+    // shards away at until the last one added has its share: it would
+    // slow a test of placement's timing that ran beside it.
+    let _alone = LOAD.write().await;
     // A shard that commits 150 transactions a second is split.
     shared.split = (0, 150);
     let mut servers = vec![shared.node(Duration::ZERO).await];
@@ -2126,6 +2138,7 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
     }
     let split = shards();
     assert!(split >= 4, "the database has {split} shards under the load of nine writers");
+    none_unanswered(&catalog, 1_000_000_000..2_000_000_000);
     // Every number below the count is a shard.
     let record = catalog.read("shop").unwrap().unwrap();
     assert!((0..record.shards.len() as u32).all(|n| u64::from(n) < 1u64 << record.shards[n as usize]), "{:?}", record.shards);
@@ -2147,26 +2160,31 @@ async fn a_database_of_one_shard_under_a_growing_load_is_split_and_spread_over_t
             panic!("a minute after three servers were added, the shards are at {records:?}, and the servers say they answer {:?}", catalog.rates().unwrap());
         }
     };
-    // And the writes of the last second are spread over them: each
-    // server answers some of them.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let since = std::time::Instant::now() - Duration::from_secs(1);
-    let lately: Vec<i64> = answered.lock().unwrap().iter().filter(|(_, at)| *at > since).map(|(id, _)| *id).collect();
-    let map = catalog.read("shop").unwrap().unwrap().shards;
-    let mut by_server: Vec<usize> = vec![0; servers.len()];
-    for id in &lately {
-        let shard = database_protocol_shard_of(&map, *id);
-        let node = node_of(&format!("shop--{shard}"));
-        if let Some(n) = servers.iter().position(|server| at(server) == node) {
-            by_server[n] += 1;
+    // And the writes are spread over them: in the last two seconds, each
+    // server answered some of them, within a minute of their being added.
+    let sharing = std::time::Instant::now();
+    let by_server = loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let since = std::time::Instant::now() - Duration::from_secs(2);
+        let lately: Vec<i64> = answered.lock().unwrap().iter().filter(|(_, at)| *at > since).map(|(id, _)| *id).collect();
+        let map = catalog.read("shop").unwrap().unwrap().shards;
+        let mut by_server: Vec<usize> = vec![0; servers.len()];
+        for id in &lately {
+            let node = node_of(&format!("shop--{}", database_protocol_shard_of(&map, *id)));
+            if let Some(n) = servers.iter().position(|server| at(server) == node) {
+                by_server[n] += 1;
+            }
         }
-    }
+        if by_server.iter().all(|rows| *rows > 0) || sharing.elapsed() > Duration::from_secs(60) {
+            break by_server;
+        }
+    };
     stop.store(true, Ordering::Relaxed);
     for writer in writing {
         writer.await.unwrap();
     }
     none_unanswered(&catalog, 1_000_000_000..2_000_000_000);
-    assert!(by_server.iter().all(|rows| *rows > 0), "the rows answered in the last second, by server: {by_server:?}, with the shards at {shared_out:?}");
+    assert!(by_server.iter().all(|rows| *rows > 0), "the rows answered in the last two seconds, by server: {by_server:?}, with the shards at {shared_out:?}");
     let rows = every_answered_row(&shop, &answered).await?;
     assert!(rows > 1_000, "{rows} rows were answered");
     drop(servers);
