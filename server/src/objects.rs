@@ -1037,7 +1037,9 @@ impl Vfs for ObjectVfs {
             let first = self.objects.begin(&key, NEAR);
             (first, last.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
         });
-        match (first?, last?) {
+        // The end is only fetched ahead: where its request failed, it is
+        // read when it is asked for.
+        match (first?, last.ok().flatten()) {
             (Some((first, len)), Some((last, also))) if also == len => {
                 let at = len - last.len() as u64;
                 Ok(Arc::new(Object::new(self.objects.clone(), key, len, first, (at, last))))

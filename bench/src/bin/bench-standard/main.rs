@@ -333,6 +333,9 @@ async fn start_tidb(connections: usize) -> Option<(Server, &'static str, mysql::
         .arg(dir.join("store"))
         .args(["-P", &port.to_string(), "-status", &free_port().to_string(), "-host", "127.0.0.1", "-log-file"])
         .arg(dir.join("tidb.log"))
+        // What it writes beside its log, its slow queries among them,
+        // goes there too.
+        .current_dir(&dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();

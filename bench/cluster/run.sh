@@ -117,14 +117,14 @@ up() {
       DATABASE_DATA=$DATA_DIR/$n DATABASE_LISTEN=0.0.0.0:$(address "$n" | cut -d: -f2) DATABASE_NODE=$(address "$n") \
       DATABASE_ADMIN_PASSWORD=$ADMIN_PASSWORD DATABASE_ARCHIVE=$place/archive DATABASE_CLUSTER=$place/cluster \
       DATABASE_IDLE_SECONDS=0 DATABASE_WARM_MB=0 DATABASE_PAGES_MB=$PAGES_MB DATABASE_CACHE_MB=$CACHE_MB DATABASE_BALANCE_SECONDS=0 \
-      nohup ./database serve > run/server-$n.log 2>&1 & echo \$! > run/server-$n.pid; }"
+      nohup ./database serve < /dev/null > run/server-$n.log 2>&1 & echo \$! > run/server-$n.pid; }"
   done
   # The routers once every server is in the catalog: a router places
   # each part of a sharded database on the server with the fewest.
   sleep "${SETTLE_SECONDS:-5}"
   for n in "${!clients[@]}"; do
     on "${clients[$n]}" "mkdir -p run && { DATABASE_LISTEN=0.0.0.0:$(router "$n" | cut -d: -f2) DATABASE_CLUSTER=$place/cluster \
-      nohup ./database route > run/router-$n.log 2>&1 & echo \$! > run/router-$n.pid; }"
+      nohup ./database route < /dev/null > run/router-$n.log 2>&1 & echo \$! > run/router-$n.pid; }"
   done
   sleep 2
 }
