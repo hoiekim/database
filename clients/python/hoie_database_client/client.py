@@ -873,25 +873,6 @@ class Client(Db):
                 answers = conn.call_batch(request, len(batch.items))
         return [_rows(answer) for answer in answers]
 
-    def batch_at_one_moment(self, batch: Batch) -> List[Rows]:
-        """Runs a batch of queries with every shard of a sharded database
-        read at one moment, the same for all of them: no transaction
-        across shards is seen on one shard and not on another. Without
-        it, a query or a batch over several shards reads each shard as of
-        its newest commit. On a database that is not sharded, a batch of
-        queries reads one moment already, and this is ``batch``
-        (``docs/PROTOCOL.md``, "One moment across shards")."""
-        if not isinstance(batch, Batch):
-            raise TypeError(f"expected a Batch, got {batch!r}")
-        if not self._pool.sharded:
-            return self.batch(batch)
-        if not batch.items:
-            return []
-        request = codec.request(codec.SHARD, codec.SHARD_MOMENT, codec.request(codec.BATCH, batch.items))
-        with self._pool.acquire() as conn:
-            answers = conn.call_batch(request, len(batch.items))
-        return [_rows(answer) for answer in answers]
-
     def exclusive(self, work: Callable[[Transaction], T]) -> T:
         """Runs ``work(tx)``, once, in a transaction that is the
         database's only writer while it runs (see ``begin``). It becomes

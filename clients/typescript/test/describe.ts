@@ -122,7 +122,7 @@ const camel = (key: string): string => key.replace(/_([a-z])/g, (_, c: string) =
 const snake = (key: string): string => key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 
 /** The fields that hold unsigned 64-bit numbers, written as strings in the fixtures. */
-const U64 = new Set(["offset", "limit", "lock_wait_ms", "wait_ms", "expect"]);
+const U64 = new Set(["offset", "limit", "lock_wait_ms", "wait_ms"]);
 
 /**
  * A request, or any part of one, from its description. Not for
@@ -161,8 +161,6 @@ export function toJson(d: unknown): unknown {
 }
 
 export function requestFrom(d: Json): ast.Request {
-  // Read at one moment: a request of a sharded database.
-  if (d.kind === "moment") return { kind: "shard", shard: { kind: "moment", request: requestFrom(d.request as Json) } };
   return fromJson(d) as ast.Request;
 }
 

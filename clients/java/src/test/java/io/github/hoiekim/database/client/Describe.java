@@ -585,16 +585,6 @@ final class Describe {
                 return new Request(Codec.DDL, ddlFrom(m(d.get("ddl"))));
             case "admin":
                 return new Request(Codec.ADMIN, adminFrom(m(d.get("admin"))));
-            case "batch": {
-                List<Batch.Item> items = new ArrayList<>();
-                for (Object item : (List<?>) d.get("items")) {
-                    Map<String, Object> i = m(item);
-                    items.add(new Batch.Item(requestFrom(i.get("statement")), i.get("expect") == null ? null : Long.parseLong((String) i.get("expect"))));
-                }
-                return new Request(Codec.BATCH, items);
-            }
-            case "moment":
-                return new Request(Codec.SHARD, Codec.SHARD_MOMENT, requestFrom(d.get("request")));
             default:
                 throw new IllegalArgumentException("a request of kind " + d.get("kind"));
         }

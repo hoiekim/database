@@ -300,8 +300,6 @@ internal static class Describe
         Ast.Request.Unlock u => Kind("unlock", ("name", u.Name)),
         Ast.Request.Now => Kind("now"),
         Ast.Request.Admin a => Kind("admin", ("admin", Admin(a.Command))),
-        Ast.Request.Batch b => Kind("batch", ("items", Many(b.Items, item => new JsonObject { ["statement"] = Request(item.Statement), ["expect"] = item.Expect?.ToString(System.Globalization.CultureInfo.InvariantCulture) }))),
-        Ast.Request.Shard { Asked: ShardRequest.Moment m } => Kind("moment", ("request", Request(m.Asked))),
         _ => throw new ArgumentException(r.ToString()),
     };
 
@@ -427,7 +425,6 @@ internal static class Describe
             {
                 1 => new ShardRequest.Map(),
                 2 => new ShardRequest.CreateTable(Codec.GetTable(r), checked((uint)r.Varint()), r.Flag()),
-                12 => new ShardRequest.Moment(GetRequest(r)),
                 _ => throw new ProtocolException("unknown request of a sharded database"),
             }),
             _ => throw new ProtocolException("unknown request"),

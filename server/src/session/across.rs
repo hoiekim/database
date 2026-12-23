@@ -310,7 +310,6 @@ impl Session {
                     Outcome::Refused(e) => Err(e),
                 }
             }
-            Request::Shard(Shard::Moment(request)) => self.moment_across(*request).await,
             Request::Shard(_) => Err(DbError::invalid("this is asked of a shard, by a client that has begun a transaction there or by a server of its cluster")),
             Request::Ddl(Ddl::CreateTable { def, .. }) => Err(DbError::invalid(format!("table {:?} of a sharded database says how it is split: its shard key, or that it is a reference table, copied to every shard", def.name))),
             Request::Ddl(ddl) => self.change_tables(ddl, None).await,
@@ -501,61 +500,19 @@ impl Session {
             return self.to_shard(shard, Request::Batch(batch), answers).await;
         }
         let count = statements.len();
+        let reads = statements.iter().all(|(statement, _)| matches!(bare(statement).0, Request::Query(_)));
         let (parts, merges) = Self::parts(&known, statements)?;
         let held = Self::held(&parts);
+        // Queries alone are read at one place in the order with no turn
+        // and no vote, where the shards are found there (`order::moment`).
+        if reads {
+            if let Some(answers) = order::moment(&self.state, &self.name, &self.role_name(), &parts).await? {
+                return by_statement(count, held, answers, merges);
+            }
+        }
         let answers = match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
             Outcome::Committed(answers) => answers,
             Outcome::Refused(e) => return Err(e),
-        };
-        by_statement(count, held, answers, merges)
-    }
-
-    /// Queries, alone or as a batch, that read every shard at one moment
-    /// (`Shard::Moment`): each shard at one place in the order, with no
-    /// turn taken and no vote (`order::moment`). Where a shard was past
-    /// its place each time, they are read as a batch of the order is
-    /// run, with a vote on what each shard read.
-    async fn moment_across(&mut self, request: Request) -> DbResult<Vec<Response>> {
-        let (items, alone) = match request {
-            Request::Batch(items) => (items, false),
-            other => (vec![BatchItem { statement: other, expect: None }], true),
-        };
-        if items.is_empty() {
-            return Err(DbError::invalid("a batch of no statements"));
-        }
-        let mut statements = Vec::with_capacity(items.len());
-        for item in items {
-            let statement = self.whole(item.statement)?;
-            if !matches!(bare(&statement).0, Request::Query(_)) {
-                return Err(DbError::invalid("what is read at one moment is a query, or a batch of queries"));
-            }
-            statements.push((statement, item.expect));
-        }
-        let known = self.map_for(&statements.iter().map(|(statement, _)| statement).collect::<Vec<_>>()).await?;
-        // All of it on one shard: one version of it is one moment.
-        let route = statements.iter().fold(Route::Any, |route, (statement, _)| route.with(known.map.route(statement, &[])));
-        let one = match &route {
-            Route::Any => Some(self.id as u32 % known.map.bits.len() as u32),
-            route => route.one(),
-        };
-        if let Some(shard) = one {
-            if alone {
-                let (statement, _) = statements.pop().expect("one");
-                return self.to_shard(shard, statement, 1).await;
-            }
-            let answers = statements.len();
-            let batch = statements.into_iter().map(|(statement, expect)| BatchItem { statement, expect }).collect();
-            return self.to_shard(shard, Request::Batch(batch), answers).await;
-        }
-        let count = statements.len();
-        let (parts, merges) = Self::parts(&known, statements)?;
-        let held = Self::held(&parts);
-        let answers = match order::moment(&self.state, &self.name, &self.role_name(), &parts).await? {
-            Some(answers) => answers,
-            None => match order::across(&self.state, &self.name, &self.role_name(), parts).await? {
-                Outcome::Committed(answers) => answers,
-                Outcome::Refused(e) => return Err(e),
-            },
         };
         by_statement(count, held, answers, merges)
     }

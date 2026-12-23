@@ -500,10 +500,6 @@ def request_from(d: Dict[str, Any]) -> ast.Request:
         return codec.request(codec.DDL, *_ddl_from(d["ddl"]))
     if kind == "admin":
         return codec.request(codec.ADMIN, *_admin_from(d["admin"]))
-    if kind == "batch":
-        return codec.request(codec.BATCH, tuple((request_from(item["statement"]), None if item["expect"] is None else int(item["expect"])) for item in d["items"]))
-    if kind == "moment":
-        return codec.request(codec.SHARD, codec.SHARD_MOMENT, request_from(d["request"]))
     raise ValueError(f"a request of kind {kind}")
 
 

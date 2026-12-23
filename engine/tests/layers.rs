@@ -811,7 +811,7 @@ fn a_history_two_carry_on_is_ended_once_neither_needs_it() {
     assert!(ended(), "neither needs it");
 }
 
-// A database that no server has is read where it lies: its layers, and
+// R-O30. A database that no server has is read where it lies: its layers, and
 // the base under them, through every history it was carried on by. It
 // answers as it did when it was let go, and nothing is written: no data
 // file, no history, nothing in the archive. A history whose log holds

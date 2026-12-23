@@ -263,14 +263,6 @@ impl Session {
                 let db = self.among_servers()?;
                 self.read_at_entry(db, position, prev, time, role, &part, deadline).await
             }
-            // One database, a shard among them, is one moment whenever
-            // it is read: what is asked is answered as it is.
-            Shard::Moment(request) => {
-                if !matches!(*request, Request::Query(_) | Request::Prepared { .. } | Request::Batch(_)) {
-                    return Err(DbError::invalid("what is read at one moment is a query, or a batch of queries"));
-                }
-                Box::pin(self.answer(request, deadline)).await
-            }
             Shard::As { role, request } => {
                 self.among_servers()?;
                 // A statement or a batch, alone or in a transaction that

@@ -670,16 +670,6 @@ db::codec::Request request_from(const Node& d) {
     if (kind == "now") return rq::Now{};
     if (kind == "ddl") return ddl_from(d["ddl"]);
     if (kind == "admin") return admin_from(d["admin"]);
-    if (kind == "batch") {
-        rq::Batch batch;
-        for (const Node& item : d["items"].items()) {
-            std::optional<std::uint64_t> expect;
-            if (!item["expect"].is_null()) expect = item["expect"].unsigned_integer();
-            batch.items.push_back({db::codec::boxed(request_from(item["statement"])), expect});
-        }
-        return batch;
-    }
-    if (kind == "moment") return rq::Shard{rq::Shard::Moment{db::codec::boxed(request_from(d["request"]))}};
     throw std::runtime_error("a request of kind " + kind);
 }
 

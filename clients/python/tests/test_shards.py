@@ -242,11 +242,6 @@ class Servers:
                 w.text("database 0.2 (sharded)" if self.sharded and self.database == "shop" else "database 0.2")
 
             return framed(hello)
-        # Queries read at one moment: answered for each of a batch's.
-        if tag == 23 and frame[r.pos + 4] == 12:
-            r.u8()
-            self.log.append(f"{self.database} at one moment")
-            return answer("response.rows.empty") * (r.count() if r.u8() == 21 else 1)
         self.log.append(f"{self.database} {ASKED[tag]}")
         if tag == 23:
 
@@ -309,11 +304,6 @@ class Routed(unittest.TestCase):
         del log[:]
         db.batch(Batch().add(Delete.from_("orders").key([2, 1])))
         self.assertEqual(log, ["shop--1 batch", "shop shard map", "shop describe", "shop batch"])
-        del log[:]
-        # Queries read at one moment go to the database, which reads
-        # every shard at one place in its order.
-        self.assertEqual(len(db.batch_at_one_moment(Batch().add(Query.table("orders").planned()).add(Query.table("items").key([3])))), 2)
-        self.assertEqual(log, ["shop at one moment"])
 
     def test_a_client_of_a_database_that_is_not_sharded_asks_for_no_map(self) -> None:
         log: List[str] = []
@@ -321,9 +311,7 @@ class Routed(unittest.TestCase):
         self.addCleanup(db.close)
         db.get("orders", [1, 1])
         db.batch(Batch().add(Delete.from_("orders").key([2, 1])))
-        # One database is one moment: a batch of queries is read so already.
-        db.batch_at_one_moment(Batch().add(Query.table("orders").planned()))
-        self.assertEqual(log, ["shop ping", "shop query", "shop batch", "shop batch"])
+        self.assertEqual(log, ["shop ping", "shop query", "shop batch"])
 
 
 if __name__ == "__main__":

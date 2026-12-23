@@ -30,9 +30,20 @@ use database_protocol::message::{Request, Response};
 use crate::State;
 
 /// The shards this server read where they lie, with when: one read
-/// again in the time a database stays awake unused is taken up.
-#[derive(Default)]
-pub(crate) struct Slept(Mutex<HashMap<String, Instant>>);
+/// again in the time a database stays awake unused is taken up. And the
+/// reads in place that may run at once: each keeps a cache of its pages
+/// while it runs (`asleep::CACHE_BYTES`), so a query over a thousand
+/// shards that sleep holds that many times no more than `READING`.
+pub(crate) struct Slept(Mutex<HashMap<String, Instant>>, tokio::sync::Semaphore);
+
+/// How many shards a server reads where they lie at once.
+const READING: usize = 8;
+
+impl Default for Slept {
+    fn default() -> Slept {
+        Slept(Mutex::default(), tokio::sync::Semaphore::new(READING))
+    }
+}
 
 impl Slept {
     /// Whether `name` is to be read where it lies now, and if so notes
@@ -76,6 +87,7 @@ pub(crate) async fn answer(state: &Arc<State>, name: &str, role: &str, request: 
         return Ok(None);
     }
     let (role, plan, shard) = ((!role.is_empty()).then(|| role.to_string()), state.config.plan, name.to_string());
+    let _reading = cluster.peers.slept.1.acquire().await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?;
     let read = crate::cluster::blocking(move || {
         let asleep = database_engine::asleep::Asleep::open(&archive, &record.history)?;
         Ok::<_, database_engine::error::Error>(asleep.map(|asleep| asleep.query(role.as_deref(), &query, &params, plan, None).0))
@@ -119,6 +131,8 @@ async fn sleeping(state: &Arc<State>, name: &str) -> DbResult<Option<(Arc<databa
 pub(crate) async fn map_of(state: &Arc<State>, name: &str, role: &str) -> DbResult<Option<(String, Vec<database_protocol::schema::TableDef>)>> {
     let Some((archive, record)) = sleeping(state, name).await? else { return Ok(None) };
     let role = (!role.is_empty()).then(|| role.to_string());
+    let cluster = state.cluster.as_ref().expect("a sharded database is in a cluster");
+    let _reading = cluster.peers.slept.1.acquire().await.map_err(|e| DbError::new(ErrorCode::Internal, e.to_string()))?;
     let read = crate::cluster::blocking(move || {
         let asleep = database_engine::asleep::Asleep::open(&archive, &record.history)?;
         Ok::<_, database_engine::error::Error>(asleep.map(|asleep| (asleep.map_text(role.as_deref()), asleep.describe(role.as_deref()))))

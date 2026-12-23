@@ -1141,9 +1141,6 @@ function putShard(w: Writer, s: ast.ShardRequest): void {
       putTable(w, s.def);
       w.varint(fits(s.key, 0xffff_ffff));
       return w.flag(s.ifNotExists);
-    case "moment":
-      w.u8(12);
-      return putRequest(w, s.request);
   }
 }
 

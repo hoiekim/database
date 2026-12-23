@@ -1347,7 +1347,6 @@ void put_admin(Writer& w, const request::Admin& admin) {
 // Which of a sharded database's requests `Shard` carries, after its tag.
 constexpr std::uint8_t SHARD_MAP = 1;
 constexpr std::uint8_t SHARD_CREATE_TABLE = 2;
-constexpr std::uint8_t SHARD_MOMENT = 12;
 
 void put_request(Writer& w, const Request& request);
 
@@ -1419,11 +1418,6 @@ void put_request(Writer& w, const Request& request) {
         void operator()(const request::Shard& r) const {
             if (std::holds_alternative<request::Shard::Map>(r.asked)) {
                 w.u8(SHARD_MAP);
-                return;
-            }
-            if (const auto* moment = std::get_if<request::Shard::Moment>(&r.asked)) {
-                w.u8(SHARD_MOMENT);
-                put_inner(w, moment->request);
                 return;
             }
             const request::Shard::CreateTable& create = std::get<request::Shard::CreateTable>(r.asked);

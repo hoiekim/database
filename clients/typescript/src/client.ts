@@ -890,25 +890,6 @@ export class Client extends Db {
   }
 
   /**
-   * Runs a batch of queries with every shard of a sharded database read
-   * at one moment, the same for all of them: no transaction across
-   * shards is seen on one shard and not on another. Without it, a query
-   * or a batch over several shards reads each shard as of its newest
-   * commit. On a database that is not sharded, a batch of queries reads
-   * one moment already, and this is `batch` (docs/PROTOCOL.md, "One
-   * moment across shards").
-   */
-  async batchAtOneMoment(batch: Batch): Promise<Rows[]> {
-    if (!(batch instanceof Batch)) throw new TypeError("expected a Batch");
-    if (!this.pool.sharded) return this.batch(batch);
-    const statements = batch.items.length;
-    if (statements === 0) return [];
-    const request: ast.Request = { kind: "shard", shard: { kind: "moment", request: { kind: "batch", items: [...batch.items] } } };
-    const answers = await this.pool.with((conn) => conn.callBatch(request, statements));
-    return answers.map(rows);
-  }
-
-  /**
    * Runs `work(tx)`, once, in a transaction that is the database's only
    * writer while it runs (see `begin`). It becomes the writer with its
    * first statement, which is when it begins on the server.

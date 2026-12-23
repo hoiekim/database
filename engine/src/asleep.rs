@@ -106,7 +106,7 @@ impl File for InPlace {
 
 /// How many bytes of pages a read in place keeps while it runs: those
 /// at the top of each tree, read again for every row a query looks up.
-const CACHE_BYTES: usize = 4 << 20;
+pub const CACHE_BYTES: usize = 1 << 20;
 
 /// A history opened where it lies, to be queried.
 pub struct Asleep {

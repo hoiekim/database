@@ -498,14 +498,6 @@ public:
     /// rest: see `Batch::expect`. A batch of queries alone reads one moment
     /// of the database and holds nobody up.
     std::vector<Rows> batch(const Batch& batch);
-    /// Runs a batch of queries with every shard of a sharded database read
-    /// at one moment, the same for all of them: no transaction across
-    /// shards is seen on one shard and not on another. Without it, a query
-    /// or a batch over several shards reads each shard as of its newest
-    /// commit. On a database that is not sharded, a batch of queries reads
-    /// one moment already, and this is `batch` (docs/PROTOCOL.md, "One
-    /// moment across shards").
-    std::vector<Rows> batch_at_one_moment(const Batch& batch);
     /// Takes the named lock, waiting as long as it takes. The lock belongs
     /// to the guard, not to a transaction: it is held until the guard
     /// unlocks it or is destroyed. For work that only one process should

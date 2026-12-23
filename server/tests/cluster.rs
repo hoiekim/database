@@ -3741,7 +3741,7 @@ fn records(catalog: &Catalog, database: &str, shards: u32) -> Vec<Record> {
     (0..shards).map(|n| catalog.read(&format!("{database}--{n}")).unwrap().unwrap()).collect()
 }
 
-// A query over shards that no server has reads each where it lies, from
+// R-O30. A query over shards that no server has reads each where it lies, from
 // its pages in the archive: it answers as the shards would, as each
 // role may read them, and takes none of them up, so that the record of
 // each is as it was. Read again in the time a database stays awake,
@@ -3750,7 +3750,9 @@ fn records(catalog: &Catalog, database: &str, shards: u32) -> Vec<Record> {
 async fn shards_that_sleep_are_read_where_they_lie() -> DbResult<()> {
     const SHARDS: u32 = 8;
     let shared = Shared::new();
-    let idle = Duration::from_millis(300);
+    // Long enough that the second query below comes within it however
+    // slow the machine, and short enough to wait for every shard to sleep.
+    let idle = Duration::from_millis(1500);
     let _nodes = [shared.node(idle).await, shared.node(idle).await];
     let router = shared.router().await;
     let catalog = shared.catalog();
@@ -3832,13 +3834,13 @@ async fn what_reading_sleeping_shards_costs() -> DbResult<()> {
     Ok(())
 }
 
-// A batch of queries that asks for one moment reads every shard at one
-// place in the database's order: while money moves between accounts on
-// different shards, each such read finds all of it, none made and none
-// lost, though no shard takes its turn or votes for it. The place is
-// taken out of the order once read.
+// R-O31. A batch of queries reads every shard at one place in the
+// database's order: while money moves between accounts on different
+// shards, each such read finds all of it, none made and none lost,
+// though no shard takes its turn or votes for it. The place is taken out
+// of the order once read.
 #[tokio::test(flavor = "multi_thread")]
-async fn queries_that_ask_for_one_moment_read_every_shard_at_one_place_in_the_order() -> DbResult<()> {
+async fn a_batch_of_queries_reads_every_shard_at_one_place_in_the_order() -> DbResult<()> {
     let mut shared = Shared::new();
     shared.settle_after = Duration::from_secs(60);
     let _nodes = [shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await, shared.node(Duration::ZERO).await];
@@ -3880,11 +3882,11 @@ async fn queries_that_ask_for_one_moment_read_every_shard_at_one_place_in_the_or
     let (mut reads, mut torn) = (0, 0);
     let began = std::time::Instant::now();
     while began.elapsed() < Duration::from_secs(3) {
-        let read = shop.batch_at_one_moment(Batch::new().add(total()).add(Query::table("accounts").whole().columns(["id", "balance"]))).await?;
+        let read = shop.batch(Batch::new().add(total()).add(Query::table("accounts").whole().columns(["id", "balance"]))).await?;
         assert_eq!((column::<i64>(&read[0], "total"), column::<i64>(&read[0], "n")), (vec![ACCOUNTS * 100], vec![ACCOUNTS]), "read {reads}");
         assert_eq!(column::<i64>(&read[1], "balance").iter().sum::<i64>(), ACCOUNTS * 100, "both queries of the batch at the one moment");
         reads += 1;
-        // Each shard at its newest commit, as a query without it reads.
+        // Each shard at its newest commit, as a query on its own reads.
         if column::<i64>(&shop.query(total()).await?, "total") != [ACCOUNTS * 100] {
             torn += 1;
         }
@@ -3895,17 +3897,14 @@ async fn queries_that_ask_for_one_moment_read_every_shard_at_one_place_in_the_or
         moved += mover.await.unwrap()?;
     }
     assert!(reads > 10 && moved > 20, "{reads} reads at one moment while {moved} transfers were made");
-    println!("{reads} reads at one moment, all whole; of as many without, {torn} saw a transfer on one shard and not on the other");
-    // One shard's rows: one shard's version.
-    let one = shop.batch_at_one_moment(Batch::new().add(Query::table("accounts").key([3])).add(Query::table("accounts").key([3]).columns(["balance"]))).await?;
-    assert_eq!(one[0].len(), 1);
-    // Queries alone: a write is refused, whatever else is in the batch.
-    let refused = shop.batch_at_one_moment(Batch::new().add(total()).add(Update::table("accounts").key([3]).set("balance", 0))).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::InvalidRequest, "{}", refused.message);
+    println!("{reads} batches of queries read whole; of as many queries on their own, {torn} saw a transfer on one shard and not on the other");
     // What a query must return is checked over every shard.
-    let unmet = shop.batch_at_one_moment(Batch::new().add(Query::table("accounts").whole()).expect(3)).await.unwrap_err();
+    let unmet = shop.batch(Batch::new().add(Query::table("accounts").whole()).expect(3)).await.unwrap_err();
     assert_eq!(unmet.code, ErrorCode::Unmet, "{}", unmet.message);
-    assert_eq!(shop.batch_at_one_moment(Batch::new().add(Query::table("accounts").whole()).expect(ACCOUNTS as u64)).await?[0].len() as i64, ACCOUNTS);
+    assert_eq!(shop.batch(Batch::new().add(Query::table("accounts").whole()).expect(ACCOUNTS as u64)).await?[0].len() as i64, ACCOUNTS);
+    // A query of a table that is not there is refused as on one database.
+    let refused = shop.batch(Batch::new().add(total()).add(Query::table("nothing").whole())).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotFound, "{}", refused.message);
     let order = Client::connect_url(&url(&router, "shop--order")).await?;
     until_async("every place to be taken out of the order", || async { order.query(Query::table("entries").planned()).await.is_ok_and(|rows| rows.is_empty()) }).await;
     Ok(())
@@ -3921,12 +3920,13 @@ async fn until_async<F: std::future::Future<Output = bool>>(what: &str, mut hold
     panic!("waited six seconds for {what}");
 }
 
-/// What reading every shard at one moment costs, against reading each
-/// at its newest commit and against a batch of the order with a vote on
-/// each shard's reads, which was the way to one moment before: one
-/// reader at a time, with no other load and with transfers between
-/// shards. `docs/PERFORMANCE.md`, "Queries at one moment", has a run of
-/// it.
+/// What a batch of queries over every shard costs, read at one moment,
+/// against the same queries each on its own, which read each shard at its
+/// newest commit: one reader at a time, with no other load and with
+/// transfers between shards. Run on a build from before such a batch was
+/// read by snapshots, it gives what it cost as an entry of the order with
+/// a vote from each shard. `docs/PERFORMANCE.md`, "Queries at one
+/// moment", has a run of it.
 ///
 /// ```sh
 /// cargo test --release -p hoie-database --features cluster --test cluster what_one_moment_costs -- --ignored --nocapture
@@ -3969,14 +3969,13 @@ async fn what_one_moment_costs() -> DbResult<()> {
             }));
         }
         println!("{shards} shards on 3 servers, {}:", if load { "with 4 writers moving money between shards" } else { "nothing else running" });
-        for what in ["each shard at its newest commit", "at one moment", "a batch of the order, with votes"] {
+        for what in ["each shard at its newest commit", "a batch, at one moment"] {
             let mut took = Vec::new();
             let from = Instant::now();
             while from.elapsed() < Duration::from_secs(3) {
                 let one = Instant::now();
                 let read = match what {
                     "each shard at its newest commit" => vec![shop.query(total()).await?, shop.query(Query::table("accounts").whole().select("n", count())).await?],
-                    "at one moment" => shop.batch_at_one_moment(reads()).await?,
                     _ => shop.batch(reads()).await?,
                 };
                 took.push(one.elapsed().as_secs_f64() * 1e3);

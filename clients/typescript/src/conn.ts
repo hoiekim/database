@@ -731,7 +731,7 @@ export class Conn {
   }
 
   /** Sends a batch of `statements` and reads the answer of each. An error from the server is thrown and leaves the connection usable. */
-  callBatch(request: ast.Request, statements: number): Promise<ast.Response[]> {
+  callBatch(request: ast.Request & { kind: "batch" }, statements: number): Promise<ast.Response[]> {
     return this.exchangeKept(request, statements);
   }
 }

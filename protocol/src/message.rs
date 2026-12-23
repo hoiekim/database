@@ -234,13 +234,9 @@ pub enum Shard {
     /// still; if it holds more, it was split already, and is not split
     /// again (section 7).
     Split { number: u32, bits: u8 },
-    /// To a sharded database: answer this query, or this batch of
-    /// queries, with every shard read at one moment, the same for all
-    /// of them (`docs/PROTOCOL.md`, "One moment across shards"). Its
-    /// answers are those the request would have.
-    Moment(Box<Request>),
     /// To a shard, from a server of its cluster: answer the queries of
-    /// this part as of the place of the order's entry at `position`,
+    /// this part, a batch of queries across shards, as of the place of
+    /// the order's entry at `position`,
     /// with every earlier entry's outcome and no later one's, at the
     /// entry's `time` and as `role`. `prev` is the position of the last
     /// entry before it that touched this shard. Nothing is written,
@@ -674,12 +670,8 @@ fn put_request(w: &mut Writer, request: &Request) {
                     w.varint(u64::from(*number));
                     w.u8(*bits);
                 }
-                Shard::Moment(request) => {
-                    w.u8(12);
-                    put_request(w, request);
-                }
                 Shard::Read { position, prev, time, role, part } => {
-                    w.u8(13);
+                    w.u8(12);
                     w.varint(*position);
                     w.varint(*prev);
                     w.zigzag(*time);
@@ -785,8 +777,7 @@ fn get_request(r: &mut Reader, depth: u32) -> DbResult<Request> {
             },
             10 => Shard::Make { tables: get_keys(r)? },
             11 => Shard::Split { number: u32::try_from(r.varint()?).map_err(|_| DbError::invalid("a shard numbered past what a u32 counts"))?, bits: r.u8()? },
-            12 => Shard::Moment(Box::new(get_request(r, depth + 1)?)),
-            13 => Shard::Read { position: r.varint()?, prev: r.varint()?, time: r.zigzag()?, role: r.str()?, part: r.bytes()?.to_vec() },
+            12 => Shard::Read { position: r.varint()?, prev: r.varint()?, time: r.zigzag()?, role: r.str()?, part: r.bytes()?.to_vec() },
             other => return Err(DbError::invalid(format!("no request of a sharded database is numbered {other}"))),
         }),
         _ => return Err(DbError::new(ErrorCode::InvalidRequest, "unknown request")),
@@ -1392,8 +1383,6 @@ mod tests {
                 Request::Admin(Admin::Shard { name: "shop".into(), shards: u32::MAX, tables: Vec::new() }),
                 Request::Shard(Shard::Make { tables: vec![("orders".into(), vec!["customer".into(), "n".into()])] }),
                 Request::Shard(Shard::Split { number: 1023, bits: 9 }),
-                Request::Shard(Shard::Moment(Box::new(Request::Batch(vec![BatchItem { statement: Request::Query(sample_query()), expect: None }, BatchItem { statement: Request::Query(Query::table("t").planned()), expect: Some(2) }])))),
-                Request::Shard(Shard::Moment(Box::new(Request::Query(sample_query())))),
                 Request::Shard(Shard::Read { position: 9, prev: 4, time: -3, role: "reader".into(), part: vec![1, 0] }),
             ])
             .collect();

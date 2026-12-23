@@ -2252,6 +2252,61 @@ column of a split table is dealt in strides, each shard its own
 numbers, so that they are unique across the database with no shard
 asking another.
 
+### Shards that sleep, and one moment across shards (`engine/src/asleep.rs`, `server/src/asleep.rs`, `order::moment`)
+
+**A shard that no server has is read where it lies.** A query that
+names no one shard is asked of every shard. For each, the server that
+answers for the database asks the server it last found the shard on,
+if it knows one; where that server no longer has it, or it knows none,
+it reads the shard's record in the catalog. If no server has the shard
+(the record says it is not taken up), the server opens the shard's
+newest pages in the archive (`layer::Pages`: its layers over its base,
+through every history it carries on) as a data file that is only read
+(`asleep::Asleep`), and runs the shard's part of the query on it with
+the same executor, as the connection's role. What opening writes (a
+store writes its header again as it opens) is kept in memory, and
+nothing reaches the archive; no record is written, and the shard stays
+on no server. The pages are read as the query asks for them, one
+request of an object store each, into a cache of the read's own of a
+megabyte, and a server runs at most eight such reads at once, so a
+query over a thousand sleeping shards holds no more than eight
+megabytes of their pages. A history whose log holds commits after its
+newest pages is not read so, and is taken up: its pages are not all of
+it. The shard map and the tables, which a server reads of the first
+shard, are read the same way. A shard is noted when it is read where it
+lies, and a query that comes to it again within the time a server
+keeps a database nobody uses takes it up: read again, it costs less on
+a server that keeps its pages than read from the store each time.
+
+**A batch of queries across shards** is read at one moment, as any batch
+is, without the entry a batch that writes is given. It is given a place
+in the order: one commit of the order, an entry that touches the shards
+it reads, with no rows in `ran`, so that no later entry follows it on a
+shard or waits for it. The same commit reads, for each shard, the last
+entry before it that touched the shard. Each shard is sent its part
+with `Shard::Read`, and answers from a version of its own that is at
+the entry's place: one where it has run that last entry, has no vote
+waiting for the outcome of an entry before the place, and has seen no
+entry after it commit. The last is what a shard keeps beside its votes
+(`aside::Shard::committed`, the newest position whose outcome here was
+a commit, recorded with the outcome), so it needs nothing kept of the
+entries that settled long since. The shard looks in the version it
+reads: its catalog holds what it knows of the order as of that version.
+It waits for the first two, and says `Passed` past the third; it takes
+no turn and writes nothing. A shard that is passed has the queries
+given a new place, eight times at the most, and after that they run as
+a batch of the order, which votes on what each shard read and always
+finds its place. The entry is taken out of the order once the shards
+have answered, without the reader waiting for it, and by the server
+that has the order if its author goes first.
+
+Rows set aside by an entry after the place are read as they were before
+it, as any reader reads them, and its writes are not made until its
+outcome: so a vote after the place changes nothing the version shows.
+A commit of the shard's own that the version holds writes no row such
+an entry set aside, so it comes before that entry in the shard's order
+as well as after the place.
+
 ## Growing in place (`server/src/split.rs`)
 
 A shard is split in two, and a database made sharded, where it is:

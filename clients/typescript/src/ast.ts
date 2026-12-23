@@ -368,11 +368,9 @@ export type AdminRequest =
  * `map` asks for the shard map, as text (docs/PROTOCOL.md, "The shard
  * map"). `key` is how many of the primary key's first columns are the
  * table's shard key: 0 for a reference table, copied whole into every
- * shard. `moment` asks for a query, or a batch of queries, with every
- * shard read at one moment (docs/PROTOCOL.md, "One moment across
- * shards").
+ * shard.
  */
-export type ShardRequest = { kind: "map" } | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean } | { kind: "moment"; request: Request };
+export type ShardRequest = { kind: "map" } | { kind: "create_table"; def: TableSpec; key: number; ifNotExists: boolean };
 
 /** A moment of a database's history: what a recovery restores to. */
 export type MomentSpec =
